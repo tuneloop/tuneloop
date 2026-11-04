@@ -40,11 +40,17 @@ def test_kubernetes_defaults():
 
 
 def test_kubernetes_settings():
-    p = provider_for("kubernetes", environ={
-        "SNAPSHOT_REGISTRY": "registry.example.com:5000/team/snaps",
-        "SANDBOX_NAMESPACE": "sbx", "SANDBOX_RUNTIME_CLASS": "", "SANDBOX_NODE_SELECTOR": "pool=gvisor, zone=a",
-        "REGISTRY_USERNAME": "u", "REGISTRY_PASSWORD": "p",
-    })
+    p = provider_for(
+        "kubernetes",
+        environ={
+            "SNAPSHOT_REGISTRY": "registry.example.com:5000/team/snaps",
+            "SANDBOX_NAMESPACE": "sbx",
+            "SANDBOX_RUNTIME_CLASS": "",
+            "SANDBOX_NODE_SELECTOR": "pool=gvisor, zone=a",
+            "REGISTRY_USERNAME": "u",
+            "REGISTRY_PASSWORD": "p",
+        },
+    )
     assert (p.namespace, p.runtime_class, p.node_selector) == ("sbx", "", {"pool": "gvisor", "zone": "a"})
     assert (p.snapshots.host, p.snapshots.repo) == ("registry.example.com:5000", "team/snaps")
     # The credentials are for the snapshot registry's host and no other.
@@ -73,8 +79,9 @@ def test_modal_takes_the_organization_credentials():
 
 
 def test_modal_takes_the_organization_registry_secret():
-    p = provider_for("modal", modal_token_id="ak-1", modal_token_secret="as-2", modal_registry_secret="ecr-pull",
-                     environ={})
+    p = provider_for(
+        "modal", modal_token_id="ak-1", modal_token_secret="as-2", modal_registry_secret="ecr-pull", environ={}
+    )
     assert p.registry_secret == "ecr-pull"
 
 

@@ -70,7 +70,14 @@ PROVIDERS = {
     "fireworks": {
         "env": ["FIREWORKS_API_KEY"],
         "yaml": lambda: "  - id: fireworks\n    type: fireworks\n    api_key_env: FIREWORKS_API_KEY\n",
-        "models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "qwen3.8-max", "kimi-k3", "muse-spark-open"],
+        "models": [
+            "glm-5.3-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "qwen3.8-max",
+            "kimi-k3",
+            "muse-spark-open",
+        ],
     },
     "meta": {
         "env": ["META_API_KEY"],
@@ -95,8 +102,7 @@ PROVIDERS = {
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",
-        "models": ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.5-flash-lite",
-                   "gemini-3.1-pro-preview"],
+        "models": ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"],
     },
     "bedrock": {
         "env": ["AWS_BEARER_TOKEN_BEDROCK"],
@@ -109,8 +115,7 @@ PROVIDERS = {
         # and MiniMax, in-region only, over chat completions.
         # gpt-5.5 rather than 5.4: Bedrock's streaming Responses for gpt-5.4
         # stalls after `response.created` (TBD.md).
-        "models": ["claude-haiku-4-5", "gpt-5.5", "glm-5.3", "kimi-k3", "grok-4.6", "grok-4.7",
-                   "minimax-m2.5"],
+        "models": ["claude-haiku-4-5", "gpt-5.5", "glm-5.3", "kimi-k3", "grok-4.6", "grok-4.7", "minimax-m2.5"],
     },
     "azure": {
         "env": ["AZURE_QWEN_KEY", "AZURE_QWEN_ENDPOINT"],
@@ -146,10 +151,7 @@ def config_yaml(chosen, models_for):
         spec = PROVIDERS[name]
         lines.append(spec["yaml"]().rstrip("\n"))
         names = spec.get("upstream_ids", lambda: {})()
-        entries = [
-            json.dumps({"id": m, "upstream_id": names[m]}) if m in names else m
-            for m in models_for[name]
-        ]
+        entries = [json.dumps({"id": m, "upstream_id": names[m]}) if m in names else m for m in models_for[name]]
         lines.append(f"    models: [{', '.join(entries)}]")
     return "\n".join(lines) + "\n"
 
@@ -247,42 +249,73 @@ def run_model(gateway_model, key, results):
     """`gateway_model` is `provider/model`."""
     say = "Reply with exactly one word: pong"
 
-    status, sse = post("/v1/messages", key, {
-        "model": gateway_model, "stream": True, "max_tokens": 400,
-        "messages": [{"role": "user", "content": say}]})
+    status, sse = post(
+        "/v1/messages",
+        key,
+        {"model": gateway_model, "stream": True, "max_tokens": 400, "messages": [{"role": "user", "content": say}]},
+    )
     text = anthropic_text(sse) if status == 200 else ""
-    results.add(gateway_model, "messages: one turn", status == 200 and "message_stop" in sse,
-                f"{status} {text.strip()[:40]!r}" if status == 200 else f"{status} {sse[:200]}")
+    results.add(
+        gateway_model,
+        "messages: one turn",
+        status == 200 and "message_stop" in sse,
+        f"{status} {text.strip()[:40]!r}" if status == 200 else f"{status} {sse[:200]}",
+    )
 
     # The reply is one word, so the size of the ask costs nothing; only a host
     # that refuses it outright fails here.
-    status, sse = post("/v1/messages", key, {
-        "model": gateway_model, "stream": True, "max_tokens": CLAUDE_CODE_MAX_TOKENS,
-        "messages": [{"role": "user", "content": say}]})
-    results.add(gateway_model, f"messages: max_tokens {CLAUDE_CODE_MAX_TOKENS}",
-                status == 200 and "message_stop" in sse,
-                str(status) if status == 200 else f"{status} {sse[:200]}")
+    status, sse = post(
+        "/v1/messages",
+        key,
+        {
+            "model": gateway_model,
+            "stream": True,
+            "max_tokens": CLAUDE_CODE_MAX_TOKENS,
+            "messages": [{"role": "user", "content": say}],
+        },
+    )
+    results.add(
+        gateway_model,
+        f"messages: max_tokens {CLAUDE_CODE_MAX_TOKENS}",
+        status == 200 and "message_stop" in sse,
+        str(status) if status == 200 else f"{status} {sse[:200]}",
+    )
 
     # At Codex's default effort, which every Codex turn carries. Without one,
     # z.ai's `medium` went upstream unrounded and 400'd, and this turn passed.
-    status, sse = post("/v1/responses", key, {
-        "model": gateway_model, "stream": True, "max_output_tokens": 400,
-        "reasoning": {"effort": "medium"},
-        "input": [{"role": "user", "content": say}]})
+    status, sse = post(
+        "/v1/responses",
+        key,
+        {
+            "model": gateway_model,
+            "stream": True,
+            "max_output_tokens": 400,
+            "reasoning": {"effort": "medium"},
+            "input": [{"role": "user", "content": say}],
+        },
+    )
     # `incomplete` is a finished stream too: a reasoning model can spend the
     # whole budget thinking, which is the model's answer, not a failure.
-    done = any(isinstance(d, dict) and d.get("type") in ("response.completed", "response.incomplete")
-               for _, d in events(sse))
-    results.add(gateway_model, "responses: one turn", status == 200 and done,
-                str(status) if status == 200 else f"{status} {sse[:200]}")
+    done = any(
+        isinstance(d, dict) and d.get("type") in ("response.completed", "response.incomplete") for _, d in events(sse)
+    )
+    results.add(
+        gateway_model,
+        "responses: one turn",
+        status == 200 and done,
+        str(status) if status == 200 else f"{status} {sse[:200]}",
+    )
 
     # The second turn is the one that breaks: the first turn's tool call, and
     # any reasoning that came with it, go back upstream.
     first = {
-        "model": gateway_model, "stream": True, "max_tokens": 1024,
+        "model": gateway_model,
+        "stream": True,
+        "max_tokens": 1024,
         # `auto`, as Claude Code sends it. A forced choice is refused outright by
         # Qwen in thinking mode, and breaks gpt-oss's stream on Together.
-        "tools": [WEATHER_TOOL], "tool_choice": {"type": "auto"},
+        "tools": [WEATHER_TOOL],
+        "tool_choice": {"type": "auto"},
         "messages": [{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
     }
     status, sse = post("/v1/messages", key, first)
@@ -291,25 +324,42 @@ def run_model(gateway_model, key, results):
     # The block types say whether reasoning came back, and so whether the
     # second turn hands the host its own thinking blocks.
     kinds = ",".join(b.get("type", "?") for b in content)
-    results.add(gateway_model, "tools: call", status == 200 and bool(calls),
-                f"{status} stop={stop} [{kinds}]" if status == 200 else f"{status} {sse[:200]}")
+    results.add(
+        gateway_model,
+        "tools: call",
+        status == 200 and bool(calls),
+        f"{status} stop={stop} [{kinds}]" if status == 200 else f"{status} {sse[:200]}",
+    )
     if not calls:
         return
-    second = dict(first, messages=first["messages"] + [
-        {"role": "assistant", "content": content},
-        {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": c["id"], "content": "18C and sunny"} for c in calls]},
-    ])
+    second = dict(
+        first,
+        messages=first["messages"]
+        + [
+            {"role": "assistant", "content": content},
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": c["id"], "content": "18C and sunny"} for c in calls],
+            },
+        ],
+    )
     status, sse = post("/v1/messages", key, second)
     text = anthropic_text(sse) if status == 200 else ""
-    results.add(gateway_model, "tools: result turn", status == 200 and "message_stop" in sse,
-                f"{status} {text.strip()[:40]!r}" if status == 200 else f"{status} {sse[:300]}")
+    results.add(
+        gateway_model,
+        "tools: result turn",
+        status == 200 and "message_stop" in sse,
+        f"{status} {text.strip()[:40]!r}" if status == 200 else f"{status} {sse[:300]}",
+    )
 
 
 def captured(spool, n):
     out = subprocess.run(
         [gateway.ROUTER, "--spool", spool, "tail", "-n", str(n), "--json"],
-        cwd=gateway.ROOT, capture_output=True, text=True)
+        cwd=gateway.ROOT,
+        capture_output=True,
+        text=True,
+    )
     return [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
 
 
@@ -330,10 +380,7 @@ def main():
             chosen.append(name)
     if not chosen:
         raise SystemExit("no provider has its variables set")
-    models_for = {
-        name: [m for m in PROVIDERS[name]["models"] if not args.model or m in args.model]
-        for name in chosen
-    }
+    models_for = {name: [m for m in PROVIDERS[name]["models"] if not args.model or m in args.model] for name in chosen}
     chosen = [name for name in chosen if models_for[name]]
 
     spool = tempfile.mkdtemp(prefix="tlr-live-")
@@ -356,10 +403,12 @@ def main():
             cost = record.get("cost", {})
             # The client's path and the wire that served it: the two differ
             # exactly when the gateway translated.
-            line = (f"  {record['status']:<4} {record['path']:<14} {record['wire']:<24} "
-                    f"{record['provider_id']}/{record['model_upstream']:<44} "
-                    f"in={usage.get('input_tokens', 0):<6} out={usage.get('output_tokens', 0):<5} "
-                    f"cache_r={usage.get('cache_read_tokens', 0):<6} usd={cost.get('usd')}")
+            line = (
+                f"  {record['status']:<4} {record['path']:<14} {record['wire']:<24} "
+                f"{record['provider_id']}/{record['model_upstream']:<44} "
+                f"in={usage.get('input_tokens', 0):<6} out={usage.get('output_tokens', 0):<5} "
+                f"cache_r={usage.get('cache_read_tokens', 0):<6} usd={cost.get('usd')}"
+            )
             print(line)
             if record["status"] == 200 and not cost.get("usd"):
                 unpriced.append(f"{record['provider_id']}/{record['model_upstream']}: {cost.get('absent')}")

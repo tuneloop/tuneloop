@@ -57,9 +57,18 @@ def resolve(doc: Document, mirrors: Mirrors, started: float) -> Checkout:
     if not cwd:
         raise StartError("the session's start names no working directory")
     mirror, commit, how, guessed = _repo_and_commit(start, cwd, mirrors, started)
-    return Checkout(path=_root(doc, cwd, mirror, commit), cwd=cwd, repo=mirror.name or "", commit=commit,
-                    branch=start.get("branch"), home=home_of(cwd), how=how, guessed=guessed,
-                    dirty=list(start.get("dirtyFiles") or []), mirror=mirror)
+    return Checkout(
+        path=_root(doc, cwd, mirror, commit),
+        cwd=cwd,
+        repo=mirror.name or "",
+        commit=commit,
+        branch=start.get("branch"),
+        home=home_of(cwd),
+        how=how,
+        guessed=guessed,
+        dirty=list(start.get("dirtyFiles") or []),
+        mirror=mirror,
+    )
 
 
 def _repo_and_commit(start: dict, cwd: str, mirrors: Mirrors, started: float) -> tuple[Mirror, str, str, bool]:
@@ -71,9 +80,13 @@ def _repo_and_commit(start: dict, cwd: str, mirrors: Mirrors, started: float) ->
     if mirror is None:
         # The working directory's folders, deepest first, against the mirrors' names.
         names = [p for p in reversed(cwd.strip("/").split("/")) if p]
-        mirror = next((m for name in names for m in mirrors.all() if m.name.split("/")[1].lower() == name.lower()), None)
+        mirror = next(
+            (m for name in names for m in mirrors.all() if m.name.split("/")[1].lower() == name.lower()), None
+        )
     if mirror is None:
-        raise StartError(f"no mirrored repo holds {cwd}{f' at {rev}' if rev else ''}: is it installed on the GitHub App?")
+        raise StartError(
+            f"no mirrored repo holds {cwd}{f' at {rev}' if rev else ''}: is it installed on the GitHub App?"
+        )
     if rev:
         full = mirror.full_sha(rev)
         if not full:
@@ -101,7 +114,7 @@ def _root(doc: Document, cwd: str, mirror: Mirror, commit: str) -> str:
         d = os.path.dirname(d)
     best, score = cwd.rstrip("/"), 0
     for root in candidates:
-        rels = [p[len(root) + 1:] for p in paths if p.startswith(root + "/")]
+        rels = [p[len(root) + 1 :] for p in paths if p.startswith(root + "/")]
         if not rels:
             continue
         query = "".join(f"{commit}:{r}\n" for r in rels)

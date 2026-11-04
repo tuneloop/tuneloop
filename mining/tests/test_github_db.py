@@ -18,10 +18,12 @@ pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is n
 
 
 def connected(c, org="org_alpha", installation_id=456):
-    c.execute("insert into org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, "
-              "client_secret, installation_id, created_by) values (%s, 123, 'tuneloop-acme', 'Iv23liTest', 'acme', "
-              "'Organization', %s, %s, %s, 'u_owner')",
-              (org, json.dumps(sealed(TEST_KEY, org)), json.dumps(sealed("client-secret", org)), installation_id))
+    c.execute(
+        "insert into org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, "
+        "client_secret, installation_id, created_by) values (%s, 123, 'tuneloop-acme', 'Iv23liTest', 'acme', "
+        "'Organization', %s, %s, %s, 'u_owner')",
+        (org, json.dumps(sealed(TEST_KEY, org)), json.dumps(sealed("client-secret", org)), installation_id),
+    )
 
 
 def github_for(c, tmp_path, http):
@@ -48,9 +50,13 @@ def test_syncing_mirrors_the_repos_the_installation_reaches(conn, tmp_path, caps
     connected(conn)
     up = Upstream(tmp_path, "router")
     tip = up.commit("src/a.rs", 1_790_000_000)
-    repos = {"total_count": 2, "repositories": [
-        {"full_name": "acme/router", "default_branch": "main", "clone_url": up.url},
-        {"full_name": "acme/gone", "default_branch": "main", "clone_url": f"file://{tmp_path}/nowhere"}]}
+    repos = {
+        "total_count": 2,
+        "repositories": [
+            {"full_name": "acme/router", "default_branch": "main", "clone_url": up.url},
+            {"full_name": "acme/gone", "default_branch": "main", "clone_url": f"file://{tmp_path}/nowhere"},
+        ],
+    }
     gh = github_for(conn, tmp_path, Answers(TOKEN, repos))
 
     gh.sync("org_alpha")
@@ -72,11 +78,14 @@ def test_an_organization_without_an_installed_app_is_refused(conn, tmp_path):  #
 
 def test_mirror_by_hand_syncs_now_and_says_what_each_repo_holds(conn, tmp_path):  # noqa: F811
     from tuneloop_mining.__main__ import mirror
+
     connected(conn)
     up = Upstream(tmp_path, "router")
     tip = up.commit("src/a.rs", 1_790_000_000)
-    repos = {"total_count": 1, "repositories": [{"full_name": "acme/router", "default_branch": "main",
-                                                  "clone_url": up.url}]}
+    repos = {
+        "total_count": 1,
+        "repositories": [{"full_name": "acme/router", "default_branch": "main", "clone_url": up.url}],
+    }
     gh = github_for(conn, tmp_path, None)
     lines = mirror(gh.settings, gh.key, "org_alpha", tip[:7], http=Answers(TOKEN, repos))
     assert lines[0] == "org_alpha: the GitHub App reaches 1 repo(s)"

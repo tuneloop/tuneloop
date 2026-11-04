@@ -40,25 +40,55 @@ def mirrors(tmp_path):
 
 
 def document(commit):
-    return {"source": "claude-code", "sessionId": "s1", "startedAt": at(0), "project": {"cwd": "/Users/b/router"},
-            "git": {"start": {"source": "claude_code_git_status", "cwd": "/Users/b/router", "branch": "main",
-                              "commit": commit[:7]}},
-            "events": [{"kind": "user", "requestId": "s1-r1", "ts": at(1), "blocks": []},
-                       {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
-                       {"kind": "user", "requestId": "s1-r2", "ts": at(10), "blocks": []},
-                       {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]}],
-            "toolCalls": [{"id": "c1", "name": "Read", "action": "file_read", "input": {"file_path": "/Users/b/router/a.py"},
-                           "result": {"raw": "1\tx = 1\n"}, "ts": at(2)},
-                          {"id": "c2", "name": "Edit", "action": "file_write",
-                           "input": {"file_path": "/Users/b/router/a.py", "old_string": "x = 1", "new_string": "x = 2"},
-                           "result": {"raw": "ok"}, "ts": at(11)}]}
+    return {
+        "source": "claude-code",
+        "sessionId": "s1",
+        "startedAt": at(0),
+        "project": {"cwd": "/Users/b/router"},
+        "git": {
+            "start": {
+                "source": "claude_code_git_status",
+                "cwd": "/Users/b/router",
+                "branch": "main",
+                "commit": commit[:7],
+            }
+        },
+        "events": [
+            {"kind": "user", "requestId": "s1-r1", "ts": at(1), "blocks": []},
+            {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
+            {"kind": "user", "requestId": "s1-r2", "ts": at(10), "blocks": []},
+            {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]},
+        ],
+        "toolCalls": [
+            {
+                "id": "c1",
+                "name": "Read",
+                "action": "file_read",
+                "input": {"file_path": "/Users/b/router/a.py"},
+                "result": {"raw": "1\tx = 1\n"},
+                "ts": at(2),
+            },
+            {
+                "id": "c2",
+                "name": "Edit",
+                "action": "file_write",
+                "input": {"file_path": "/Users/b/router/a.py", "old_string": "x = 1", "new_string": "x = 2"},
+                "result": {"raw": "ok"},
+                "ts": at(11),
+            },
+        ],
+    }
 
 
 def stored(conn, doc):  # noqa: F811
-    conn.execute("insert into sessions (org_id, session_id, source, first_request_at, last_request_at) "
-                 "values ('o1', 's1', 'claude-code', now(), now())")
-    conn.execute("insert into session_blobs (org_id, session_id, gz) values ('o1', 's1', %s)",
-                 (gzip.compress(json.dumps(doc).encode()),))
+    conn.execute(
+        "insert into sessions (org_id, session_id, source, first_request_at, last_request_at) "
+        "values ('o1', 's1', 'claude-code', now(), now())"
+    )
+    conn.execute(
+        "insert into session_blobs (org_id, session_id, gz) values ('o1', 's1', %s)",
+        (gzip.compress(json.dumps(doc).encode()),),
+    )
 
 
 class GitHub:
@@ -74,17 +104,25 @@ def test_a_claimed_task_ends_as_a_snapshot_row(conn, mirrors, tmp_path):  # noqa
     seed(conn, sessions=("s1",))
     stored(conn, document(commit))
     for rid in ("s1-r1", "s1-r2"):
-        conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
-                     "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
-                     "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
-                     "'gateway', 1, 1, '{}')", (rid,))
+        conn.execute(
+            "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+            "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+            "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
+            "'gateway', 1, 1, '{}')",
+            (rid,),
+        )
 
-    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
-              "before.json": json.dumps({"cwd": "/Users/b/router"}),
-              "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
-    task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n", "task.json": "{}",
-            "ended.json": json.dumps({"a.py": "x = 2\n"}),
-            "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"}
+    before = {
+        "log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+        "before.json": json.dumps({"cwd": "/Users/b/router"}),
+        "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []}),
+    }
+    task = {
+        "log-task.jsonl": json.dumps({"phase": "task"}) + "\n",
+        "task.json": "{}",
+        "ended.json": json.dumps({"a.py": "x = 2\n"}),
+        "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n",
+    }
     session_box, task_boxes = Recorded(), []
 
     class Provider:
@@ -101,21 +139,32 @@ def test_a_claimed_task_ends_as_a_snapshot_row(conn, mirrors, tmp_path):  # noqa
 
     settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1")
     t = db.claim_task(conn, version=worker.VERSION)
-    line = worker.snapshot_one(conn, t, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), key=None,
-                               provider_of=lambda setup, key: Provider())
+    line = worker.snapshot_one(
+        conn, t, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), key=None, provider_of=lambda setup, key: Provider()
+    )
     assert "ok" in line, line
     status, ref, reference, ended, session_key = conn.execute(
-        "select status, ref, reference, ended, session_key from tr_snapshots where key = %s", (t.key,)).fetchone()
+        "select status, ref, reference, ended, session_key from tr_snapshots where key = %s", (t.key,)
+    ).fetchone()
     assert (status, ref) == ("ok", "task-image")
     assert reference["files"] == ["a.py"]
     assert LocalBlobs(tmp_path / "blobs").get(ended["a.py"]) == b"x = 2\n"
-    assert conn.execute("select status, ref from tr_session_snapshots where key = %s", (session_key,)).fetchone() \
-        == ("ok", "recorded-1")
+    assert conn.execute("select status, ref from tr_session_snapshots where key = %s", (session_key,)).fetchone() == (
+        "ok",
+        "recorded-1",
+    )
 
     # The session's next task reuses its snapshot: one session sandbox, ever.
     t2 = db.claim_task(conn, version=worker.VERSION)
-    worker.snapshot_one(conn, t2, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), key=None,
-                        provider_of=lambda setup, key: Provider())
+    worker.snapshot_one(
+        conn,
+        t2,
+        settings,
+        GitHub(),
+        LocalBlobs(tmp_path / "blobs"),
+        key=None,
+        provider_of=lambda setup, key: Provider(),
+    )
     assert session_box.snapshots == 1 and len(task_boxes) == 2
 
 
@@ -127,8 +176,15 @@ def test_a_task_whose_session_cant_be_placed_is_dropped_with_why(conn, mirrors, 
     doc["git"]["start"].pop("commit")
     stored(conn, doc)
     t = db.claim_task(conn, version=worker.VERSION)
-    line = worker.snapshot_one(conn, t, worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"), GitHub(),
-                               LocalBlobs(tmp_path), key=None, provider_of=lambda setup, key: None)
+    line = worker.snapshot_one(
+        conn,
+        t,
+        worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"),
+        GitHub(),
+        LocalBlobs(tmp_path),
+        key=None,
+        provider_of=lambda setup, key: None,
+    )
     assert "dropped" in line
     status, reasons = conn.execute("select status, reasons from tr_snapshots where key = %s", (t.key,)).fetchone()
     assert status == "dropped" and "no mirrored repo" in reasons[0]
@@ -136,10 +192,13 @@ def test_a_task_whose_session_cant_be_placed_is_dropped_with_why(conn, mirrors, 
 
 def requested(conn, ids):  # noqa: F811
     for rid in ids:
-        conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
-                     "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
-                     "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
-                     "'gateway', 1, 1, '{}')", (rid,))
+        conn.execute(
+            "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+            "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+            "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
+            "'gateway', 1, 1, '{}')",
+            (rid,),
+        )
 
 
 def ready_session(conn, commit):
@@ -149,9 +208,11 @@ def ready_session(conn, commit):
 
 
 def scripted_provider(session_box, task_boxes):
-    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
-              "before.json": json.dumps({"cwd": "/Users/b/router"}),
-              "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
+    before = {
+        "log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+        "before.json": json.dumps({"cwd": "/Users/b/router"}),
+        "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []}),
+    }
     task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n", "task.json": "{}", "reference.patch": ""}
 
     class Provider:
@@ -170,8 +231,15 @@ def test_a_task_whose_session_snapshot_another_worker_is_making_is_handed_back(c
     monkeypatch.setattr(db, "claim_session_snapshot", lambda *a, **k: False)
     monkeypatch.setattr(db, "session_snapshot", lambda *a, **k: ("running", None, []))
     t = db.claim_task(conn, version=worker.VERSION)
-    line = worker.snapshot_one(conn, t, worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"), GitHub(),
-                               LocalBlobs(tmp_path), key=None, provider_of=lambda setup, key: scripted_provider(Recorded(), []))
+    line = worker.snapshot_one(
+        conn,
+        t,
+        worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"),
+        GitHub(),
+        LocalBlobs(tmp_path),
+        key=None,
+        provider_of=lambda setup, key: scripted_provider(Recorded(), []),
+    )
     assert "waiting" in line
     assert conn.execute("select attempts from tr_snapshots where key = %s", (t.key,)).fetchone()[0] == 0
 
@@ -181,9 +249,15 @@ def test_a_provider_switch_makes_the_session_snapshot_again(conn, mirrors, tmp_p
     ready_session(conn, commit)
     settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1")
     session_box = Recorded()
-    run = lambda: worker.snapshot_one(conn, db.claim_task(conn, version=worker.VERSION), settings, GitHub(),
-                                      LocalBlobs(tmp_path), key=None,
-                                      provider_of=lambda setup, key: scripted_provider(session_box, []))
+    run = lambda: worker.snapshot_one(
+        conn,
+        db.claim_task(conn, version=worker.VERSION),
+        settings,
+        GitHub(),
+        LocalBlobs(tmp_path),
+        key=None,
+        provider_of=lambda setup, key: scripted_provider(session_box, []),
+    )
     run()
     conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}'")
     run()
@@ -202,8 +276,15 @@ def test_tasks_whose_session_snapshot_cant_be_made_fail_rather_than_wait_forever
         t = db.claim_task(conn, version=worker.VERSION)
         if t is None:
             break
-        worker.snapshot_one(conn, t, settings, GitHub(), LocalBlobs(tmp_path), key=None,
-                            provider_of=lambda setup, key: scripted_provider(broken, []))
+        worker.snapshot_one(
+            conn,
+            t,
+            settings,
+            GitHub(),
+            LocalBlobs(tmp_path),
+            key=None,
+            provider_of=lambda setup, key: scripted_provider(broken, []),
+        )
     else:
         pytest.fail("the claims never ended")
     rows = conn.execute("select first_request_id, status, attempts from tr_snapshots order by 1").fetchall()
@@ -224,14 +305,19 @@ KEY_HEX = "11" * 32
 
 def sealed(text, org):
     nonce = os.urandom(12)
-    return {"nonce": nonce.hex(), "ciphertext": AESGCM(bytes.fromhex(KEY_HEX)).encrypt(nonce, text.encode(), org.encode()).hex(),
-            "key_version": 1}
+    return {
+        "nonce": nonce.hex(),
+        "ciphertext": AESGCM(bytes.fromhex(KEY_HEX)).encrypt(nonce, text.encode(), org.encode()).hex(),
+        "key_version": 1,
+    }
 
 
 def with_mining_model(conn, minutes_ago=0):  # noqa: F811
-    conn.execute("update org_sandbox set mining_model = 'bedrock/claude-opus-5-5', mining_key_id = 'k1', mining_key = %s, "
-                 "updated_at = now() - make_interval(mins => %s) where org_id = 'o1'",
-                 (json.dumps(sealed("tl_sk_mining", "o1")), minutes_ago))
+    conn.execute(
+        "update org_sandbox set mining_model = 'bedrock/claude-opus-5-5', mining_key_id = 'k1', mining_key = %s, "
+        "updated_at = now() - make_interval(mins => %s) where org_id = 'o1'",
+        (json.dumps(sealed("tl_sk_mining", "o1")), minutes_ago),
+    )
 
 
 def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirrors, tmp_path):  # noqa: F811
@@ -240,12 +326,17 @@ def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirr
     conn.execute("update tr_candidates set task_type = 'coding:explore' where first_request_id = 's1-r2'")
     with_mining_model(conn, minutes_ago=2)
     key = db.snapshot_key("s1", "main", "s1-r2", "s1-r2", "coding:explore", "docker", None, snapshot.VERSION)
-    conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
-                 "provider, status, version, state, ended, summary) values ('o1', %s, 's1', 'main', 's1-r2', 's1-r2', "
-                 "'coding:explore', 'docker', 'ok', %s, %s, '{}', %s)",
-                 (key, snapshot.VERSION, json.dumps({"checkouts": {"/Users/b/router": {"files": {}, "deleted": [], "base": commit}},
-                                                "outside": {}}),
-                  json.dumps({"start": {"repo": "acme/router", "path": "/Users/b/router", "commit": commit}})))
+    conn.execute(
+        "insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
+        "provider, status, version, state, ended, summary) values ('o1', %s, 's1', 'main', 's1-r2', 's1-r2', "
+        "'coding:explore', 'docker', 'ok', %s, %s, '{}', %s)",
+        (
+            key,
+            snapshot.VERSION,
+            json.dumps({"checkouts": {"/Users/b/router": {"files": {}, "deleted": [], "base": commit}}, "outside": {}}),
+            json.dumps({"start": {"repo": "acme/router", "path": "/Users/b/router", "commit": commit}}),
+        ),
+    )
     model, made = ScriptedModel(CLAIMS), []
 
     def model_of(setup, key, settings, dataset):
@@ -257,8 +348,9 @@ def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirr
     line = worker.draft_one(conn, job, settings, LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=model_of)
     assert "ok" in line, line
     assert made == [("bedrock/claude-opus-5-5", "tl_sk_mining", "d1")]
-    rows = conn.execute("select version, stage, parent_version, model, spec->'reference'->>'kind' from tr_task_drafts "
-                        "order by version").fetchall()
+    rows = conn.execute(
+        "select version, stage, parent_version, model, spec->'reference'->>'kind' from tr_task_drafts order by version"
+    ).fetchall()
     assert rows == [(1, "draft", None, None, "text"), (2, "curated", 1, "bedrock/claude-opus-5-5", "claims")]
     assert conn.execute("select status, input_tokens from tr_draft_jobs").fetchone() == ("ok", 10)
 
@@ -280,25 +372,36 @@ def test_the_setup_check_asks_the_mining_model_once_its_key_has_reached_the_gate
         def ping(self):
             raise RuntimeError("the gateway answered 401: unknown key")
 
-    check = lambda: worker.check_setups(conn, ConfigKey.from_hex(KEY_HEX), settings, provider_of=lambda s, k: Provider(),
-                                        model_of=lambda s, k, st, d: Refusing())
+    check = lambda: worker.check_setups(
+        conn,
+        ConfigKey.from_hex(KEY_HEX),
+        settings,
+        provider_of=lambda s, k: Provider(),
+        model_of=lambda s, k, st, d: Refusing(),
+    )
     check()
-    assert conn.execute("select checked_at is not null, check_error from org_sandbox").fetchone() == (
-        False, None), "saved just now: its key may not be live yet"
+    assert conn.execute("select checked_at is not null, check_error from org_sandbox").fetchone() == (False, None), (
+        "saved just now: its key may not be live yet"
+    )
     conn.execute("update org_sandbox set updated_at = now() - interval '2 minutes'")
     check()
     assert "no mining model" in conn.execute("select check_error from org_sandbox").fetchone()[0]
     with_mining_model(conn, minutes_ago=2)
     conn.execute("update org_sandbox set checked_at = null")
     check()
-    assert "the mining model: RuntimeError: the gateway answered 401" in conn.execute("select check_error from org_sandbox").fetchone()[0]
+    assert (
+        "the mining model: RuntimeError: the gateway answered 401"
+        in conn.execute("select check_error from org_sandbox").fetchone()[0]
+    )
 
 
 def test_a_modal_setup_pulls_with_the_registry_secret_it_names(conn):  # noqa: F811
     seed(conn)
-    conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = %s, "
-                 "base_image = 'acme.example/base:1', modal_registry_secret = 'ecr-pull'",
-                 (json.dumps(sealed("as-2", "o1")),))
+    conn.execute(
+        "update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = %s, "
+        "base_image = 'acme.example/base:1', modal_registry_secret = 'ecr-pull'",
+        (json.dumps(sealed("as-2", "o1")),),
+    )
     provider = worker.provider_for_setup(db.setup(conn, "o1"), ConfigKey.from_hex(KEY_HEX))
     assert provider.name == "modal" and provider.registry_secret == "ecr-pull"
 

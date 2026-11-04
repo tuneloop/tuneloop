@@ -50,6 +50,7 @@ class Check:
 @dataclass
 class Facts:
     """What the checks read besides the spec."""
+
     turns: list[Turn]  # the session's main-thread turns
     summary: dict  # the snapshot's: its start, the files it left uncertain, divergences
     checkouts: list[str]  # every checkout in the sandbox, the task's own first
@@ -70,6 +71,7 @@ class Files(Protocol):
 
 class SandboxFiles:
     """The starting tree, read from the task's own sandbox."""
+
     MAX = 2_000_000
 
     def __init__(self, box):
@@ -114,60 +116,110 @@ def citation_checks(spec: TaskSpec, files: Files, facts: Facts) -> list[Check]:
         return [citations(data.get("claims") or [], files, facts.checkouts, facts.outside, len(facts.turns))]
     if spec.reference.kind == "review":
         located = [f for f in data.get("findings") or [] if f.get("location")]
-        return [citations([{"claim": f["finding"], "citations": [f["location"]], "central": True} for f in located],
-                          files, facts.checkouts, facts.outside, len(facts.turns), name="finding_locations_resolve")]
+        return [
+            citations(
+                [{"claim": f["finding"], "citations": [f["location"]], "central": True} for f in located],
+                files,
+                facts.checkouts,
+                facts.outside,
+                len(facts.turns),
+                name="finding_locations_resolve",
+            )
+        ]
     return []
 
 
 # --- the starting state ------------------------------------------------------------------
+
 
 def _start(facts: Facts) -> Check:
     """Work the developer left uncommitted before the session is not in the
     sandbox: the session started from its commit."""
     start = facts.summary.get("start") or {}
     dirty, guessed = start.get("dirty") or [], bool(start.get("guessed"))
-    why = ([f"the session started with {len(dirty)} uncommitted files, which the sandbox lacks: {dirty[:5]}"]
-           if dirty else []) + (["its start commit was guessed from where the session ran"] if guessed else [])
-    return Check("start_clean", not why, "warn", "; ".join(why) or "it started from a clean, known commit",
-                 {"dirty": dirty[:50], "guessed": guessed})
+    why = (
+        [f"the session started with {len(dirty)} uncommitted files, which the sandbox lacks: {dirty[:5]}"]
+        if dirty
+        else []
+    ) + (["its start commit was guessed from where the session ran"] if guessed else [])
+    return Check(
+        "start_clean",
+        not why,
+        "warn",
+        "; ".join(why) or "it started from a clean, known commit",
+        {"dirty": dirty[:50], "guessed": guessed},
+    )
 
 
 def _starting_state(facts: Facts) -> Check:
     """What the snapshot left uncertain: files it could not confirm, which the
     task never touches (its gate dropped the task when it touches one)."""
     uncertain = facts.summary.get("uncertain_files") or []
-    return Check("starting_state_confirmed", not uncertain, "warn",
-                 f"{len(uncertain)} files of the starting tree may differ from the developer's, none of which the task "
-                 f"touches: {uncertain[:5]}" if uncertain else "every file the session showed matches the snapshot",
-                 {"uncertain": uncertain[:50], "diverged": facts.summary.get("diverged")})
+    return Check(
+        "starting_state_confirmed",
+        not uncertain,
+        "warn",
+        f"{len(uncertain)} files of the starting tree may differ from the developer's, none of which the task "
+        f"touches: {uncertain[:5]}"
+        if uncertain
+        else "every file the session showed matches the snapshot",
+        {"uncertain": uncertain[:50], "diverged": facts.summary.get("diverged")},
+    )
 
 
 def _input(spec: TaskSpec) -> Check:
     kinds = Counter(i.kind for i in spec.input.issues)
-    return Check("input_issues", not kinds, "warn", ", ".join(f"{k} {n}" for k, n in kinds.most_common()) or "none",
-                 {"issues": [asdict(i) for i in spec.input.issues]})
+    return Check(
+        "input_issues",
+        not kinds,
+        "warn",
+        ", ".join(f"{k} {n}" for k, n in kinds.most_common()) or "none",
+        {"issues": [asdict(i) for i in spec.input.issues]},
+    )
 
 
 # --- references --------------------------------------------------------------------------
+
 
 def _code(spec: TaskSpec, facts: Facts) -> list[Check]:
     """A code task's reference is what its own calls changed when its snapshot
     ran them: no change, no task, however the change would have been made."""
     ref = spec.reference
     has = ref.kind == "code" and bool(facts.patch.strip())
-    out = [Check("reference_has_patch", has, "drop",
-                 f"{len(ref.data.get('files') or [])} files changed" if has
-                 else "the task's own calls changed nothing in its checkout")]
+    out = [
+        Check(
+            "reference_has_patch",
+            has,
+            "drop",
+            f"{len(ref.data.get('files') or [])} files changed"
+            if has
+            else "the task's own calls changed nothing in its checkout",
+        )
+    ]
     if has:
         missing = ref.data.get("files_without_evidence") or []
         kept = (ref.data.get("evidence") or {}).get("kept")
-        out.append(Check("reference_landed", not missing, "warn", f"{kept} of its changed lines are in a commit"
-                         + (f"; no commit holds {missing[:5]}" if missing else ""), {"files_without_evidence": missing}))
+        out.append(
+            Check(
+                "reference_landed",
+                not missing,
+                "warn",
+                f"{kept} of its changed lines are in a commit"
+                + (f"; no commit holds {missing[:5]}" if missing else ""),
+                {"files_without_evidence": missing},
+            )
+        )
     return out
 
 
-_PROBLEM_SEVERITY = {"rejected": "drop", "superseded": "drop", "not_a_task": "drop",
-                     "underspecified": "fix", "needs_unavailable": "fix", "other": "warn"}
+_PROBLEM_SEVERITY = {
+    "rejected": "drop",
+    "superseded": "drop",
+    "not_a_task": "drop",
+    "underspecified": "fix",
+    "needs_unavailable": "fix",
+    "other": "warn",
+}
 _RANK = {"drop": 0, "fix": 1, "warn": 2}
 
 
@@ -175,11 +227,23 @@ def _text(spec: TaskSpec) -> list[Check]:
     data = spec.reference.data
     problems = data.get("problems") or []
     sev = min((_PROBLEM_SEVERITY.get(p.get("kind"), "warn") for p in problems), key=_RANK.get, default="warn")
-    out = [Check("curation_found_no_problems", not problems, sev,
-                 "; ".join(f"{p.get('kind')} (turn {p.get('turn')}): {p.get('detail')}" for p in problems)[:600] or "none",
-                 {"problems": problems}),
-           Check("reference_nonempty", bool((data.get("document") or "").strip()), "drop",
-                 "the reference has a document" if (data.get("document") or "").strip() else "the reference document is empty")]
+    out = [
+        Check(
+            "curation_found_no_problems",
+            not problems,
+            sev,
+            "; ".join(f"{p.get('kind')} (turn {p.get('turn')}): {p.get('detail')}" for p in problems)[:600] or "none",
+            {"problems": problems},
+        ),
+        Check(
+            "reference_nonempty",
+            bool((data.get("document") or "").strip()),
+            "drop",
+            "the reference has a document"
+            if (data.get("document") or "").strip()
+            else "the reference document is empty",
+        ),
+    ]
     if spec.reference.kind == "claims":
         claims = data.get("claims") or []
         central = [c for c in claims if c.get("central")]
@@ -196,8 +260,14 @@ _IDENT = re.compile(r"[A-Za-z_][\w.]*[A-Za-z_\d]")
 _PATHLIKE = re.compile(r"^[`'\"]?(?:[/~]?[\w.*-]+/[\w./*-]*|[\w*-]+\.[A-Za-z]\w{0,6}\b)")
 
 
-def citations(claims: list[dict], files: Files, checkouts: list[str], outside: list[str], n_turns: int,
-              name: str = "citations_resolve") -> Check:
+def citations(
+    claims: list[dict],
+    files: Files,
+    checkouts: list[str],
+    outside: list[str],
+    n_turns: int,
+    name: str = "citations_resolve",
+) -> Check:
     """Each claim's citations, looked up in the starting tree: fix when more
     than half fail or a central claim has none that resolves, else warn."""
     total, bad, central_lost, loose = 0, [], [], []
@@ -211,11 +281,15 @@ def citations(claims: list[dict], files: Files, checkouts: list[str], outside: l
         if c.get("central") and checked and all(w for _, w in checked):
             central_lost.append(c.get("claim"))
     share = len(bad) / total if total else 0.0
-    return Check(name, not bad, "fix" if share > 0.5 or central_lost else "warn",
-                 f"{len(bad)} of {total} do not resolve in the sandbox"
-                 + (f"; {len(central_lost)} central claims have none that do" if central_lost else "")
-                 + (f"; {len(loose)} name no file and were not checked" if loose else ""),
-                 {"unresolved": bad[:12], "central_without_evidence": central_lost[:5], "not_checked": loose[:8]})
+    return Check(
+        name,
+        not bad,
+        "fix" if share > 0.5 or central_lost else "warn",
+        f"{len(bad)} of {total} do not resolve in the sandbox"
+        + (f"; {len(central_lost)} central claims have none that do" if central_lost else "")
+        + (f"; {len(loose)} name no file and were not checked" if loose else ""),
+        {"unresolved": bad[:12], "central_without_evidence": central_lost[:5], "not_checked": loose[:8]},
+    )
 
 
 def _cite(cite: str, files: Files, checkouts: list[str], outside: list[str], n_turns: int) -> str | None:
@@ -252,12 +326,14 @@ def _cite_one(c: str, files: Files, checkouts: list[str], outside: list[str]) ->
         later = re.search(r"~?L(\d+)(?:\s*[-–]\s*L?(\d+))?", rest)
         lines = later.group(0).lstrip("~") if later else None
     explicit = re.match(r"^:(\w[\w.]*)", rest)  # path:symbol
-    symbols = [explicit.group(1)] if explicit else [w for w in _IDENT.findall(re.sub(r"~?L\d+", " ", rest)) if _code_name(w)]
+    symbols = (
+        [explicit.group(1)] if explicit else [w for w in _IDENT.findall(re.sub(r"~?L\d+", " ", rest)) if _code_name(w)]
+    )
     if path.startswith("/"):
         if path.rstrip("/") in outside:
             return None  # a file the session wrote outside every checkout
         owners = sorted((r for r in checkouts if path.startswith(r.rstrip("/") + "/")), key=len, reverse=True)
-        targets = [(owners[0], path[len(owners[0].rstrip("/")) + 1:].rstrip("/"))] if owners else []
+        targets = [(owners[0], path[len(owners[0].rstrip("/")) + 1 :].rstrip("/"))] if owners else []
     else:
         rel = path.removeprefix("./").rstrip("/")
         targets = [(r, rel) for r in checkouts]
@@ -298,17 +374,23 @@ def _code_name(word: str) -> bool:
 
 # --- leakage -----------------------------------------------------------------------------
 
+
 def _grams(text: str) -> set[tuple[str, ...]]:
     words = re.findall(r"[a-z0-9_]+", text.lower())
-    return {tuple(words[i:i + N]) for i in range(len(words) - N + 1)}
+    return {tuple(words[i : i + N]) for i in range(len(words) - N + 1)}
 
 
 def _reference_text(spec: TaskSpec, patch: str) -> str:
     if spec.reference.kind == "code":
         return "\n".join(ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
     data = spec.reference.data
-    return "\n".join([data.get("document") or "", *(c.get("claim", "") for c in data.get("claims") or []),
-                      *(f.get("finding", "") for f in data.get("findings") or [])])
+    return "\n".join(
+        [
+            data.get("document") or "",
+            *(c.get("claim", "") for c in data.get("claims") or []),
+            *(f.get("finding", "") for f in data.get("findings") or []),
+        ]
+    )
 
 
 def _leakage(spec: TaskSpec, facts: Facts) -> Check:
@@ -332,15 +414,27 @@ def _leakage(spec: TaskSpec, facts: Facts) -> Check:
     serious = {k: v for k, v in share.items() if v >= 0.5 and k in ("prior_agent", "replay_user", "starting_files")}
     noted = {k: v for k, v in share.items() if k != "input" and v >= 0.15}
     detail = ", ".join(f"{k} {v:.0%}" for k, v in sorted(share.items(), key=lambda kv: -kv[1]) if v >= 0.05) or "none"
-    return Check("no_leakage", not noted, "fix" if serious else "warn", f"share of the reference already in: {detail}",
-                 {"share": share, "reference_shingles": len(ref)})
+    return Check(
+        "no_leakage",
+        not noted,
+        "fix" if serious else "warn",
+        f"share of the reference already in: {detail}",
+        {"share": share, "reference_shingles": len(ref)},
+    )
 
 
 def _outside_writes(spec: TaskSpec) -> Check:
     writes = [c for c in spec.captured_calls if c.in_task and c.write]
     kinds = Counter(c.kind for c in writes)
-    return Check("no_outside_writes_in_task", not writes, "warn",
-                 f"{len(writes)} calls in the task change outside systems ("
-                 + ", ".join(f"{k} {n}" for k, n in kinds.most_common()) + "): a replay refuses them, "
-                 "or the span should end before them" if writes else "none",
-                 {"calls": [{"turn": c.turn, "kind": c.kind, "detail": c.detail} for c in writes[:10]]})
+    return Check(
+        "no_outside_writes_in_task",
+        not writes,
+        "warn",
+        f"{len(writes)} calls in the task change outside systems ("
+        + ", ".join(f"{k} {n}" for k, n in kinds.most_common())
+        + "): a replay refuses them, "
+        "or the span should end before them"
+        if writes
+        else "none",
+        {"calls": [{"turn": c.turn, "kind": c.kind, "detail": c.detail} for c in writes[:10]]},
+    )

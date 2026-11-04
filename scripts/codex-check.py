@@ -32,21 +32,40 @@ gateway.use(BIN)
 received = {}
 
 RESPONSES_EVENTS = [
-    ("response.created", {"type": "response.created", "response": {
-        "id": "resp_mock_1", "model": "gpt-5.3-codex", "status": "in_progress"}}),
-    ("response.output_item.added", {"type": "response.output_item.added", "output_index": 0,
-                                    "item": {"type": "message", "role": "assistant"}}),
+    (
+        "response.created",
+        {
+            "type": "response.created",
+            "response": {"id": "resp_mock_1", "model": "gpt-5.3-codex", "status": "in_progress"},
+        },
+    ),
+    (
+        "response.output_item.added",
+        {"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "role": "assistant"}},
+    ),
     ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "codex "}),
     ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "works"}),
     ("response.output_text.done", {"type": "response.output_text.done", "text": "codex works"}),
-    ("response.completed", {"type": "response.completed", "response": {
-        "id": "resp_mock_1", "model": "gpt-5.3-codex", "status": "completed",
-        "usage": {"input_tokens": 1200,
-                  "input_tokens_details": {"cached_tokens": 1024},
-                  "output_tokens": 96,
-                  "output_tokens_details": {"reasoning_tokens": 64},
-                  "total_tokens": 1296}}}),
+    (
+        "response.completed",
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_mock_1",
+                "model": "gpt-5.3-codex",
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 1200,
+                    "input_tokens_details": {"cached_tokens": 1024},
+                    "output_tokens": 96,
+                    "output_tokens_details": {"reasoning_tokens": 64},
+                    "total_tokens": 1296,
+                },
+            },
+        },
+    ),
 ]
+
 
 class MockOpenAI(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -65,8 +84,8 @@ class MockOpenAI(BaseHTTPRequestHandler):
         self.end_headers()
 
         blob = b"".join(
-            f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
-            for name, payload in RESPONSES_EVENTS)
+            f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode() for name, payload in RESPONSES_EVENTS
+        )
         blob += b"data: [DONE]\n\n"
 
         # Split mid-frame: SSE events do not align to socket writes.
@@ -84,9 +103,7 @@ def check(name, ok, detail=""):
 
 
 def post(port, path, payload, key):
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=json.dumps(payload).encode(), method="POST")
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(payload).encode(), method="POST")
     request.add_header("content-type", "application/json")
     # Codex sends its key as a bearer token, per `env_key` in config.toml.
     request.add_header("authorization", f"Bearer {key}")
@@ -97,9 +114,12 @@ def post(port, path, payload, key):
 
 
 def tail(spool, n=1):
-    out = subprocess.run([os.path.join(BIN, "router"), "--spool", spool,
-                          "tail", "-n", str(n), "--json"],
-                         capture_output=True, text=True, check=True)
+    out = subprocess.run(
+        [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", str(n), "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     return [json.loads(line) for line in out.stdout.strip().splitlines()]
 
 
@@ -119,12 +139,14 @@ def main():
 """
 
     env = dict(os.environ)
-    env.update({
-        "ROUTER_BIND": "127.0.0.1:4334",
-        "ROUTER_SPOOL_DIR": spool,
-        "MOCK_OPENAI_KEY": "sk-mock-upstream-key",
-        "RUST_LOG": "warn",
-    })
+    env.update(
+        {
+            "ROUTER_BIND": "127.0.0.1:4334",
+            "ROUTER_SPOOL_DIR": spool,
+            "MOCK_OPENAI_KEY": "sk-mock-upstream-key",
+            "RUST_LOG": "warn",
+        }
+    )
 
     org = gateway.org_id("codexcheck")
     key, env = gateway.provision(config, org, env)
@@ -138,8 +160,7 @@ def main():
             "stream": True,
             "instructions": "You are a coding agent.",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
-            "tools": [{"type": "function", "name": "shell"},
-                      {"type": "function", "name": "apply_patch"}],
+            "tools": [{"type": "function", "name": "shell"}, {"type": "function", "name": "apply_patch"}],
             "reasoning": {"effort": "medium"},
             "store": False,
             "previous_response_id": "resp_previous_turn",
@@ -147,64 +168,97 @@ def main():
         sse = post(4334, "/v1/responses", request_payload, key)
 
         print("── what the gateway sent upstream ─────────────────")
-        failures += [not check("path preserved", received["path"] == "/v1/responses",
-                               received["path"])]
-        failures += [not check(
-            "body relayed byte-for-byte",
-            received["raw"] == json.dumps(request_payload).encode(),
-            "verbatim" if received["raw"] == json.dumps(request_payload).encode() else "REWRITTEN")]
-        failures += [not check("provider credential substituted",
-                               received["headers"].get("authorization") == "Bearer sk-mock-upstream-key")]
-        failures += [not check("gateway key did not travel upstream",
-                               key not in json.dumps(received["headers"]))]
+        failures += [not check("path preserved", received["path"] == "/v1/responses", received["path"])]
+        failures += [
+            not check(
+                "body relayed byte-for-byte",
+                received["raw"] == json.dumps(request_payload).encode(),
+                "verbatim" if received["raw"] == json.dumps(request_payload).encode() else "REWRITTEN",
+            )
+        ]
+        failures += [
+            not check(
+                "provider credential substituted",
+                received["headers"].get("authorization") == "Bearer sk-mock-upstream-key",
+            )
+        ]
+        failures += [not check("gateway key did not travel upstream", key not in json.dumps(received["headers"]))]
 
         print("── what the client received ───────────────────────")
-        kinds = [line[len("event: "):] for line in sse.splitlines() if line.startswith("event: ")]
-        failures += [not check("SSE relayed intact across a split write",
-                               len(kinds) == len(RESPONSES_EVENTS), f"{len(kinds)} events")]
-        failures += [not check("terminal event present", kinds[-1] == "response.completed",
-                               kinds[-1] if kinds else "none")]
-        failures += [not check("text deltas intact", '"delta": "codex "' in sse
-                               or '"delta":"codex "' in sse)]
+        kinds = [line[len("event: ") :] for line in sse.splitlines() if line.startswith("event: ")]
+        failures += [
+            not check(
+                "SSE relayed intact across a split write", len(kinds) == len(RESPONSES_EVENTS), f"{len(kinds)} events"
+            )
+        ]
+        failures += [
+            not check("terminal event present", kinds[-1] == "response.completed", kinds[-1] if kinds else "none")
+        ]
+        failures += [not check("text deltas intact", '"delta": "codex "' in sse or '"delta":"codex "' in sse)]
 
         print("── what was captured ──────────────────────────────")
         time.sleep(1.0)
         record = tail(spool)[-1]
         usage = record["usage"]
-        failures += [not check("recorded as the openai_responses format",
-                               record["inbound_protocol"] == "openai_responses", record["inbound_protocol"])]
+        failures += [
+            not check(
+                "recorded as the openai_responses format",
+                record["inbound_protocol"] == "openai_responses",
+                record["inbound_protocol"],
+            )
+        ]
         failures += [not check("stream recognised", record["stream"] is True)]
-        failures += [not check(
-            "input made disjoint from the cached prefix",
-            usage["input_tokens"] == 176 and usage["cache_read_tokens"] == 1024,
-            f"in {usage['input_tokens']} cache_read {usage['cache_read_tokens']} (1200 - 1024 = 176)")]
-        failures += [not check("output and reasoning captured",
-                               usage["output_tokens"] == 96 and usage["thinking_tokens"] == 64)]
-        failures += [not check("no phantom cache write on an openai turn",
-                               usage["cache_creation_tokens"] == 0
-                               and usage["cache_creation_5m"] == 0
-                               and usage["cache_creation_1h"] == 0)]
-        failures += [not check("response id captured",
-                               record.get("upstream_message_id") == "resp_mock_1")]
-        failures += [not check("previous_response_id captured",
-                               record.get("previous_response_id") == "resp_previous_turn",
-                               str(record.get("previous_response_id")))]
-        failures += [not check("store captured", record.get("store") is False,
-                               str(record.get("store")))]
-        failures += [not check("stop reason read from status",
-                               record["stop_reason"] == "completed", str(record["stop_reason"]))]
+        failures += [
+            not check(
+                "input made disjoint from the cached prefix",
+                usage["input_tokens"] == 176 and usage["cache_read_tokens"] == 1024,
+                f"in {usage['input_tokens']} cache_read {usage['cache_read_tokens']} (1200 - 1024 = 176)",
+            )
+        ]
+        failures += [
+            not check("output and reasoning captured", usage["output_tokens"] == 96 and usage["thinking_tokens"] == 64)
+        ]
+        failures += [
+            not check(
+                "no phantom cache write on an openai turn",
+                usage["cache_creation_tokens"] == 0
+                and usage["cache_creation_5m"] == 0
+                and usage["cache_creation_1h"] == 0,
+            )
+        ]
+        failures += [not check("response id captured", record.get("upstream_message_id") == "resp_mock_1")]
+        failures += [
+            not check(
+                "previous_response_id captured",
+                record.get("previous_response_id") == "resp_previous_turn",
+                str(record.get("previous_response_id")),
+            )
+        ]
+        failures += [not check("store captured", record.get("store") is False, str(record.get("store")))]
+        failures += [
+            not check("stop reason read from status", record["stop_reason"] == "completed", str(record["stop_reason"]))
+        ]
         shape = record["shape"]
-        failures += [not check("shape read in the Responses vocabulary",
-                               shape["message_count"] == 1 and shape["tool_count"] == 2
-                               and shape["system_bytes"] == 23,
-                               f"msgs {shape['message_count']} tools {shape['tool_count']} "
-                               f"system {shape['system_bytes']}")]
-        failures += [not check("reasoning effort captured",
-                               shape.get("reasoning_effort") == "medium",
-                               str(shape.get("reasoning_effort")))]
+        failures += [
+            not check(
+                "shape read in the Responses vocabulary",
+                shape["message_count"] == 1 and shape["tool_count"] == 2 and shape["system_bytes"] == 23,
+                f"msgs {shape['message_count']} tools {shape['tool_count']} system {shape['system_bytes']}",
+            )
+        ]
+        failures += [
+            not check(
+                "reasoning effort captured",
+                shape.get("reasoning_effort") == "medium",
+                str(shape.get("reasoning_effort")),
+            )
+        ]
         cost = record["cost"]
-        failures += [not check("turn priced", cost.get("usd") is not None,
-                               f"${cost.get('usd'):.6f}" if cost.get("usd") else str(cost))]
+        failures += [
+            not check(
+                "turn priced", cost.get("usd") is not None, f"${cost.get('usd'):.6f}" if cost.get("usd") else str(cost)
+            )
+        ]
 
     finally:
         proc.terminate()

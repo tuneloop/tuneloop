@@ -48,18 +48,37 @@ _SNAPSHOT_KEY = """left(encode(sha256(convert_to(concat_ws('|', c.session_id, c.
                        'hex'), 24)"""
 
 
-def snapshot_key(session_id: str, agent_id: str, first_request_id: str, last_request_id: str, task_type: str,
-                 provider: str, modal_token_id: str | None, version: int) -> str:
-    body = "|".join([session_id, agent_id, first_request_id, last_request_id, task_type, provider, modal_token_id or "",
-                     str(version)])
+def snapshot_key(
+    session_id: str,
+    agent_id: str,
+    first_request_id: str,
+    last_request_id: str,
+    task_type: str,
+    provider: str,
+    modal_token_id: str | None,
+    version: int,
+) -> str:
+    body = "|".join(
+        [
+            session_id,
+            agent_id,
+            first_request_id,
+            last_request_id,
+            task_type,
+            provider,
+            modal_token_id or "",
+            str(version),
+        ]
+    )
     return hashlib.sha256(body.encode()).hexdigest()[:24]
 
 
 def task_key(session_id: str, agent_id: str, first_request_id: str, last_request_id: str, task_type: str) -> str:
     """A task, hashed from its span and type: the same for every snapshot,
     draft and verdict of it. `tr_mining_candidates.task_key` is the same in SQL."""
-    return hashlib.sha256("|".join([session_id, agent_id, first_request_id, last_request_id, task_type])
-                          .encode()).hexdigest()[:24]
+    return hashlib.sha256(
+        "|".join([session_id, agent_id, first_request_id, last_request_id, task_type]).encode()
+    ).hexdigest()[:24]
 
 
 LEASE_VERIFY_S = 2 * 3600  # a verifier's turns; its sandbox lives longer (3h)
@@ -74,17 +93,22 @@ _SANDBOXES = """(
   + (select count(*) from tr_verifications v where v.org_id = d.org_id and v.status = 'running'
        and v.claimed_at > now() - make_interval(secs => %(verify_lease)s)))"""
 
-_CLAIM = """
+_CLAIM = (
+    """
 with next as (
     select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, c.task_type, o.provider,
-           """ + _SNAPSHOT_KEY.format(version="version") + """ as key
+           """
+    + _SNAPSHOT_KEY.format(version="version")
+    + """ as key
     from datasets d
     join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
     join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
                         and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
     join org_sandbox o on o.org_id = d.org_id
     where d.status = 'ready'
-      and """ + _SANDBOXES + """ < o.max_sandboxes
+      and """
+    + _SANDBOXES
+    + """ < o.max_sandboxes
       -- A session whose snapshot is being made: its tasks wait for it.
       and not exists (select 1 from tr_session_snapshots ss where ss.org_id = c.org_id and ss.session_id = c.session_id
                         and ss.status = 'running' and ss.claimed_at > now() - make_interval(secs => %(lease)s))
@@ -107,34 +131,64 @@ on conflict (org_id, key) do update
            or (tr_snapshots.status = 'running' and tr_snapshots.claimed_at <= now() - make_interval(secs => %(lease)s)))
 returning org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, provider
 """
+)
 
 
-def claim_task(conn: psycopg.Connection, version: int, lease_s: int = LEASE_S,
-               cap_attempts: int = MAX_ATTEMPTS) -> Task | None:
+def claim_task(
+    conn: psycopg.Connection, version: int, lease_s: int = LEASE_S, cap_attempts: int = MAX_ATTEMPTS
+) -> Task | None:
     """The next task to snapshot, claimed; None when there is none."""
-    row = conn.execute(_CLAIM, {"version": version, "lease": lease_s, "cap": cap_attempts,
-                                "verify_lease": LEASE_VERIFY_S}).fetchone()
+    row = conn.execute(
+        _CLAIM, {"version": version, "lease": lease_s, "cap": cap_attempts, "verify_lease": LEASE_VERIFY_S}
+    ).fetchone()
     return Task(*row) if row else None
 
 
-def finish_task(conn: psycopg.Connection, task: Task, *, status: str, ref: str | None, reasons: list[str],
-                state: dict | None, reference: dict | None, summary: dict | None, seconds: float,
-                session_key: str | None, ended: dict | None = None) -> None:
+def finish_task(
+    conn: psycopg.Connection,
+    task: Task,
+    *,
+    status: str,
+    ref: str | None,
+    reasons: list[str],
+    state: dict | None,
+    reference: dict | None,
+    summary: dict | None,
+    seconds: float,
+    session_key: str | None,
+    ended: dict | None = None,
+) -> None:
     """What the run came to. A failure's lease is let go, so it is tried again
     at once, up to its cap."""
     conn.execute(
         "update tr_snapshots set status = %s, ref = %s, reasons = %s, state = %s, reference = %s, ended = %s, "
         "summary = %s, seconds = %s, session_key = %s, claimed_at = case when %s = 'failed' then null else claimed_at end "
         "where org_id = %s and key = %s",
-        (status, ref, json.dumps(reasons), _json(state), _json(reference), _json(ended), _json(summary), seconds,
-         session_key, status, task.org_id, task.key))
+        (
+            status,
+            ref,
+            json.dumps(reasons),
+            _json(state),
+            _json(reference),
+            _json(ended),
+            _json(summary),
+            seconds,
+            session_key,
+            status,
+            task.org_id,
+            task.key,
+        ),
+    )
 
 
 def release_task(conn: psycopg.Connection, task: Task, why: str) -> None:
     """Hand a claim back without spending an attempt: the task can't start
     yet (its session's snapshot is another worker's to make)."""
-    conn.execute("update tr_snapshots set status = 'failed', attempts = greatest(attempts - 1, 0), claimed_at = null, "
-                 "reasons = %s where org_id = %s and key = %s", (json.dumps([why]), task.org_id, task.key))
+    conn.execute(
+        "update tr_snapshots set status = 'failed', attempts = greatest(attempts - 1, 0), claimed_at = null, "
+        "reasons = %s where org_id = %s and key = %s",
+        (json.dumps([why]), task.org_id, task.key),
+    )
 
 
 def _json(value) -> str | None:
@@ -143,14 +197,18 @@ def _json(value) -> str | None:
 
 def document(conn: psycopg.Connection, org_id: str, session_id: str) -> dict | None:
     """A session's stored document (`session_blobs`, gzipped JSON)."""
-    row = conn.execute("select gz from session_blobs where org_id = %s and session_id = %s", (org_id, session_id)).fetchone()
+    row = conn.execute(
+        "select gz from session_blobs where org_id = %s and session_id = %s", (org_id, session_id)
+    ).fetchone()
     return json.loads(gzip.decompress(row[0])) if row else None
 
 
 def openings(conn: psycopg.Connection, org_id: str, request_ids: list[str]) -> set[str]:
     """Which of these requests open a turn: `user` and `subagent` ones."""
-    rows = conn.execute("select id from requests where org_id = %s and id = any(%s) and turn_kind in ('user', 'subagent')",
-                        (org_id, request_ids)).fetchall()
+    rows = conn.execute(
+        "select id from requests where org_id = %s and id = any(%s) and turn_kind in ('user', 'subagent')",
+        (org_id, request_ids),
+    ).fetchall()
     return {r[0] for r in rows}
 
 
@@ -166,6 +224,7 @@ class Dataset:
     """A dataset claimed to mine its candidates. `claimed_at` is the lease:
     the writes that say how far mining got present it, and a worker whose
     lease lapsed has no say."""
+
     org_id: str
     id: str
     size: int
@@ -192,8 +251,9 @@ returning d.org_id, d.id, d.size, d.since, d.until, d.owners, d.attempts, d.clai
 """
 
 
-def claim_dataset(conn: psycopg.Connection, lease_s: float = LEASE_DATASET_S,
-                  max_attempts: int = MAX_ATTEMPTS) -> Dataset | None:
+def claim_dataset(
+    conn: psycopg.Connection, lease_s: float = LEASE_DATASET_S, max_attempts: int = MAX_ATTEMPTS
+) -> Dataset | None:
     """The oldest dataset waiting to be mined, claimed: one queued, or one
     whose worker's lease lapsed, tried fewer than `max_attempts` times.
 
@@ -202,10 +262,13 @@ def claim_dataset(conn: psycopg.Connection, lease_s: float = LEASE_DATASET_S,
     attempt that never said how it ended has then left nothing to claim the
     dataset with, so a lapsed lease with no tries left is a failure, recorded
     here."""
-    conn.execute("update datasets set status = 'failed', claimed_at = null, finished_at = now(), "
-                 "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "
-                 "where status = 'running' and claimed_at < now() - make_interval(secs => %(lease)s) "
-                 "and attempts >= %(cap)s", {"lease": lease_s, "cap": max_attempts})
+    conn.execute(
+        "update datasets set status = 'failed', claimed_at = null, finished_at = now(), "
+        "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "
+        "where status = 'running' and claimed_at < now() - make_interval(secs => %(lease)s) "
+        "and attempts >= %(cap)s",
+        {"lease": lease_s, "cap": max_attempts},
+    )
     row = conn.execute(_CLAIM_DATASET, {"lease": lease_s, "cap": max_attempts}).fetchone()
     return Dataset(*row) if row else None
 
@@ -214,9 +277,11 @@ def renew_dataset(conn: psycopg.Connection, ds: Dataset, spent_usd: float) -> bo
     """Move the lease on, and add what was spent since the last renewal.
     False when the lease had lapsed: another worker may have the dataset, and
     this one stops."""
-    row = conn.execute("update datasets set claimed_at = now(), spent_usd = spent_usd + %s "
-                       "where org_id = %s and id = %s and claimed_at = %s returning claimed_at",
-                       (spent_usd, ds.org_id, ds.id, ds.claimed_at)).fetchone()
+    row = conn.execute(
+        "update datasets set claimed_at = now(), spent_usd = spent_usd + %s "
+        "where org_id = %s and id = %s and claimed_at = %s returning claimed_at",
+        (spent_usd, ds.org_id, ds.id, ds.claimed_at),
+    ).fetchone()
     if row is None:
         return False
     ds.claimed_at = row[0]
@@ -255,8 +320,16 @@ def dataset_question(conn: psycopg.Connection, ds: Dataset, fingerprint: str, se
     what that attempt cut no longer counts, so the sessions it finished are
     done again: labelled under this question (no calls where the question is
     the same) and segmented again. The sample is kept."""
-    row = conn.execute(_DATASET_QUESTION, {"org": ds.org_id, "id": ds.id, "claimed": ds.claimed_at,
-                                           "fingerprint": fingerprint, "version": segmenter_version}).fetchone()
+    row = conn.execute(
+        _DATASET_QUESTION,
+        {
+            "org": ds.org_id,
+            "id": ds.id,
+            "claimed": ds.claimed_at,
+            "fingerprint": fingerprint,
+            "version": segmenter_version,
+        },
+    ).fetchone()
     return row[0] > 0
 
 
@@ -289,13 +362,17 @@ def pick_dataset_sessions(conn: psycopg.Connection, ds: Dataset, limit: int) -> 
     on its owners' keys when it names any, not marked synthetic, and not picked
     before. Owner is the person whose key opened the session, as the Sessions
     tab has it."""
-    in_hand = conn.execute("select session_id from dataset_sessions where org_id = %s and dataset_id = %s "
-                           "and segmented_at is null order by picked_at, session_id limit %s",
-                           (ds.org_id, ds.id, limit)).fetchall()
+    in_hand = conn.execute(
+        "select session_id from dataset_sessions where org_id = %s and dataset_id = %s "
+        "and segmented_at is null order by picked_at, session_id limit %s",
+        (ds.org_id, ds.id, limit),
+    ).fetchall()
     if in_hand:
         return [r[0] for r in in_hand]
-    rows = conn.execute(_PICK_SESSIONS, {"org": ds.org_id, "id": ds.id, "since": ds.since, "until": ds.until,
-                                         "owners": ds.owners, "limit": limit}).fetchall()
+    rows = conn.execute(
+        _PICK_SESSIONS,
+        {"org": ds.org_id, "id": ds.id, "since": ds.since, "until": ds.until, "owners": ds.owners, "limit": limit},
+    ).fetchall()
     return [r[0] for r in rows]
 
 
@@ -322,53 +399,88 @@ do update set last_request_id = excluded.last_request_id, turns = excluded.turns
 """
 
 
-def replace_candidates(conn: psycopg.Connection, org_id: str, session_id: str, fingerprint: str, segmenter_version: int,
-                       candidates: list) -> None:
+def replace_candidates(
+    conn: psycopg.Connection, org_id: str, session_id: str, fingerprint: str, segmenter_version: int, candidates: list
+) -> None:
     """Replace a session's candidates under one question and segmenter, in
     one statement: the rows it no longer has go, and the rest are written
     over, two sets that do not meet. No lease: candidates belong to the
     session, and are the same whichever worker cuts them."""
-    rows = [{"agent_id": c.agent_id, "first_request_id": c.first_request_id, "last_request_id": c.last_request_id,
-             "turns": c.turns, "task_type": c.task_type, "labels": c.labels, "first_prompt": c.first_prompt}
-            for c in candidates]
-    conn.execute(_REPLACE_CANDIDATES, {"rows": json.dumps(rows), "org": org_id, "session": session_id,
-                                       "fingerprint": fingerprint, "version": segmenter_version})
+    rows = [
+        {
+            "agent_id": c.agent_id,
+            "first_request_id": c.first_request_id,
+            "last_request_id": c.last_request_id,
+            "turns": c.turns,
+            "task_type": c.task_type,
+            "labels": c.labels,
+            "first_prompt": c.first_prompt,
+        }
+        for c in candidates
+    ]
+    conn.execute(
+        _REPLACE_CANDIDATES,
+        {
+            "rows": json.dumps(rows),
+            "org": org_id,
+            "session": session_id,
+            "fingerprint": fingerprint,
+            "version": segmenter_version,
+        },
+    )
 
 
 def session_segmented(conn: psycopg.Connection, ds: Dataset, session_id: str) -> bool:
     """The dataset is done with this session. False when the lease had
     lapsed: the session is the worker's that took the dataset over."""
-    n = conn.execute("update dataset_sessions s set segmented_at = now() from datasets d "
-                     "where s.org_id = %s and s.dataset_id = %s and s.session_id = %s "
-                     "and d.org_id = s.org_id and d.id = s.dataset_id and d.claimed_at = %s",
-                     (ds.org_id, ds.id, session_id, ds.claimed_at)).rowcount
+    n = conn.execute(
+        "update dataset_sessions s set segmented_at = now() from datasets d "
+        "where s.org_id = %s and s.dataset_id = %s and s.session_id = %s "
+        "and d.org_id = s.org_id and d.id = s.dataset_id and d.claimed_at = %s",
+        (ds.org_id, ds.id, session_id, ds.claimed_at),
+    ).rowcount
     return n > 0
 
 
 def dataset_candidates(conn: psycopg.Connection, ds: Dataset) -> int:
     """How many candidates the dataset's sessions hold, under its question
     and segmenter."""
-    return conn.execute("""
+    return conn.execute(
+        """
         select count(*)
           from datasets d
           join dataset_sessions s on s.org_id = d.org_id and s.dataset_id = d.id
           join tr_candidates c on c.org_id = s.org_id and c.session_id = s.session_id
                               and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
-         where d.org_id = %s and d.id = %s""", (ds.org_id, ds.id)).fetchone()[0]
+         where d.org_id = %s and d.id = %s""",
+        (ds.org_id, ds.id),
+    ).fetchone()[0]
 
 
-def finish_dataset(conn: psycopg.Connection, ds: Dataset, outcome: str, reason: str | None,
-                   max_attempts: int = MAX_ATTEMPTS) -> bool:
+def finish_dataset(
+    conn: psycopg.Connection, ds: Dataset, outcome: str, reason: str | None, max_attempts: int = MAX_ATTEMPTS
+) -> bool:
     """Record what mining the dataset came to, while the lease is still this
     worker's: `ready`; `refused`, which no retry would change; or `failed`,
     queued again until its attempts run out. False when the lease had lapsed."""
-    status = {"ready": "ready", "refused": "failed"}.get(outcome) \
-        or ("failed" if ds.attempts >= max_attempts else "queued")
-    return conn.execute("update datasets set status = %(status)s, error = %(error)s, claimed_at = null, "
-                        "finished_at = case when %(status)s = 'queued' then null else now() end "
-                        "where org_id = %(org)s and id = %(id)s and claimed_at = %(claimed)s",
-                        {"status": status, "error": None if outcome == "ready" else reason, "org": ds.org_id,
-                         "id": ds.id, "claimed": ds.claimed_at}).rowcount > 0
+    status = {"ready": "ready", "refused": "failed"}.get(outcome) or (
+        "failed" if ds.attempts >= max_attempts else "queued"
+    )
+    return (
+        conn.execute(
+            "update datasets set status = %(status)s, error = %(error)s, claimed_at = null, "
+            "finished_at = case when %(status)s = 'queued' then null else now() end "
+            "where org_id = %(org)s and id = %(id)s and claimed_at = %(claimed)s",
+            {
+                "status": status,
+                "error": None if outcome == "ready" else reason,
+                "org": ds.org_id,
+                "id": ds.id,
+                "claimed": ds.claimed_at,
+            },
+        ).rowcount
+        > 0
+    )
 
 
 @dataclass
@@ -384,8 +496,10 @@ class Setup:
     modal_registry_secret: str | None = None  # a Secret's name in the organization's Modal workspace
 
 
-_SETUP = ("select org_id, provider, modal_token_id, modal_token_secret, base_image, max_sandboxes, mining_model, "
-          "mining_key, modal_registry_secret from org_sandbox")
+_SETUP = (
+    "select org_id, provider, modal_token_id, modal_token_secret, base_image, max_sandboxes, mining_model, "
+    "mining_key, modal_registry_secret from org_sandbox"
+)
 
 
 def setup(conn: psycopg.Connection, org_id: str) -> Setup | None:
@@ -397,8 +511,9 @@ def unchecked(conn: psycopg.Connection, settle_s: int = 0) -> list[Setup]:
     """Setups saved since the service last checked them, at least `settle_s`
     ago: a key minted with the setup reaches the gateway on its next reconcile
     pass, every 30s."""
-    rows = conn.execute(f"{_SETUP} where checked_at is null and updated_at <= now() - make_interval(secs => %s)",
-                        (settle_s,)).fetchall()
+    rows = conn.execute(
+        f"{_SETUP} where checked_at is null and updated_at <= now() - make_interval(secs => %s)", (settle_s,)
+    ).fetchall()
     return [Setup(*r) for r in rows]
 
 
@@ -408,13 +523,21 @@ def checked(conn: psycopg.Connection, org_id: str, error: str | None) -> None:
 
 def session_snapshot(conn: psycopg.Connection, org_id: str, key: str) -> tuple[str, str | None, list[str]] | None:
     """(status, ref, reasons) of a session snapshot, if one was started."""
-    row = conn.execute("select status, ref, reasons from tr_session_snapshots where org_id = %s and key = %s",
-                       (org_id, key)).fetchone()
+    row = conn.execute(
+        "select status, ref, reasons from tr_session_snapshots where org_id = %s and key = %s", (org_id, key)
+    ).fetchone()
     return (row[0], row[1], row[2] or []) if row else None
 
 
-def claim_session_snapshot(conn: psycopg.Connection, org_id: str, key: str, session_id: str, provider: str,
-                           checkouts: list[dict], lease_s: int = LEASE_S) -> bool:
+def claim_session_snapshot(
+    conn: psycopg.Connection,
+    org_id: str,
+    key: str,
+    session_id: str,
+    provider: str,
+    checkouts: list[dict],
+    lease_s: int = LEASE_S,
+) -> bool:
     """Take the making of a session snapshot: True when this worker should."""
     row = conn.execute(
         "insert into tr_session_snapshots (org_id, key, session_id, provider, status, checkouts, claimed_at, attempts) "
@@ -423,15 +546,20 @@ def claim_session_snapshot(conn: psycopg.Connection, org_id: str, key: str, sess
         "attempts = tr_session_snapshots.attempts + 1 "
         "where tr_session_snapshots.status = 'failed' and tr_session_snapshots.attempts < %s "
         "or (tr_session_snapshots.status = 'running' and tr_session_snapshots.claimed_at <= now() - make_interval(secs => %s)) "
-        "returning key", (org_id, key, session_id, provider, json.dumps(checkouts), MAX_ATTEMPTS, lease_s)).fetchone()
+        "returning key",
+        (org_id, key, session_id, provider, json.dumps(checkouts), MAX_ATTEMPTS, lease_s),
+    ).fetchone()
     return row is not None
 
 
-def finish_session_snapshot(conn: psycopg.Connection, org_id: str, key: str, *, status: str, ref: str | None,
-                            reasons: list[str], seconds: float) -> None:
-    conn.execute("update tr_session_snapshots set status = %s, ref = %s, reasons = %s, seconds = %s, "
-                 "claimed_at = case when %s = 'failed' then null else claimed_at end where org_id = %s and key = %s",
-                 (status, ref, json.dumps(reasons), seconds, status, org_id, key))
+def finish_session_snapshot(
+    conn: psycopg.Connection, org_id: str, key: str, *, status: str, ref: str | None, reasons: list[str], seconds: float
+) -> None:
+    conn.execute(
+        "update tr_session_snapshots set status = %s, ref = %s, reasons = %s, seconds = %s, "
+        "claimed_at = case when %s = 'failed' then null else claimed_at end where org_id = %s and key = %s",
+        (status, ref, json.dumps(reasons), seconds, status, org_id, key),
+    )
 
 
 # --- drafts (migration 034) ----------------------------------------------------------
@@ -458,7 +586,8 @@ class DraftJob:
     labels: dict = field(default_factory=dict)
 
 
-_CLAIM_DRAFT = """
+_CLAIM_DRAFT = (
+    """
 with next as (
     select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, s.key as snapshot_key,
            d.id as dataset_id, c.task_key
@@ -469,7 +598,9 @@ with next as (
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
                       and o.updated_at <= now() - make_interval(secs => %(settle)s)
     -- The snapshot the snapshot claim makes for it now: with this provider, at this version.
-    join tr_snapshots s on s.org_id = c.org_id and s.key = """ + _SNAPSHOT_KEY.format(version="snapshots") + """
+    join tr_snapshots s on s.org_id = c.org_id and s.key = """
+    + _SNAPSHOT_KEY.format(version="snapshots")
+    + """
                        and s.status = 'ok'
     where d.status = 'ready'
       and (select count(*) from tr_draft_jobs j where j.org_id = d.org_id and j.status = 'running'
@@ -495,16 +626,32 @@ on conflict (org_id, task_key, draft_version) do update
 returning org_id, task_key, draft_version, session_id, agent_id, first_request_id, last_request_id, snapshot_key,
           dataset_id
 """
+)
 
 
-def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: int, lease_s: int = LEASE_DRAFT_S,
-                cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_DRAFTS,
-                settle_s: int = SETTLE_S) -> DraftJob | None:
+def claim_draft(
+    conn: psycopg.Connection,
+    draft_version: int,
+    snapshot_version: int,
+    lease_s: int = LEASE_DRAFT_S,
+    cap_attempts: int = MAX_ATTEMPTS,
+    per_org: int = MAX_DRAFTS,
+    settle_s: int = SETTLE_S,
+) -> DraftJob | None:
     """The next task to draft, claimed: one of a ready dataset whose snapshot
     is ok, in an organization that has chosen its mining model, saved long
     enough ago for its key to work."""
-    row = conn.execute(_CLAIM_DRAFT, {"version": draft_version, "snapshots": snapshot_version, "lease": lease_s,
-                                      "cap": cap_attempts, "per_org": per_org, "settle": settle_s}).fetchone()
+    row = conn.execute(
+        _CLAIM_DRAFT,
+        {
+            "version": draft_version,
+            "snapshots": snapshot_version,
+            "lease": lease_s,
+            "cap": cap_attempts,
+            "per_org": per_org,
+            "settle": settle_s,
+        },
+    ).fetchone()
     if not row:
         return None
     job = DraftJob(*row)
@@ -513,14 +660,24 @@ def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: 
         "select c.task_type, c.turns, c.labels from tr_mining_candidates c "
         "join datasets d on d.org_id = c.org_id and d.id = %s "
         "and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version "
-        "where c.org_id = %s and c.task_key = %s limit 1", (job.dataset_id, job.org_id, job.task_key)).fetchone()
+        "where c.org_id = %s and c.task_key = %s limit 1",
+        (job.dataset_id, job.org_id, job.task_key),
+    ).fetchone()
     if cand:
         job.task_type, job.turns, job.labels = cand
     return job
 
 
-def finish_draft(conn: psycopg.Connection, job: DraftJob, *, status: str, reasons: list[str], input_tokens: int,
-                 output_tokens: int, seconds: float) -> None:
+def finish_draft(
+    conn: psycopg.Connection,
+    job: DraftJob,
+    *,
+    status: str,
+    reasons: list[str],
+    input_tokens: int,
+    output_tokens: int,
+    seconds: float,
+) -> None:
     """What the run came to. A failure's lease is let go, so it is tried again
     at once, up to its cap. Tokens add up across tries: each was paid for."""
     conn.execute(
@@ -528,13 +685,26 @@ def finish_draft(conn: psycopg.Connection, job: DraftJob, *, status: str, reason
         "output_tokens = output_tokens + %s, seconds = %s, "
         "claimed_at = case when %s = 'failed' then null else claimed_at end "
         "where org_id = %s and task_key = %s and draft_version = %s",
-        (status, json.dumps(reasons), input_tokens, output_tokens, seconds, status, job.org_id, job.task_key,
-         job.draft_version))
+        (
+            status,
+            json.dumps(reasons),
+            input_tokens,
+            output_tokens,
+            seconds,
+            status,
+            job.org_id,
+            job.task_key,
+            job.draft_version,
+        ),
+    )
 
 
 def snapshot_row(conn: psycopg.Connection, org_id: str, key: str) -> dict | None:
-    row = conn.execute("select state, reference, ended, summary, ref, status, provider from tr_snapshots "
-                       "where org_id = %s and key = %s", (org_id, key)).fetchone()
+    row = conn.execute(
+        "select state, reference, ended, summary, ref, status, provider from tr_snapshots "
+        "where org_id = %s and key = %s",
+        (org_id, key),
+    ).fetchone()
     return dict(zip(("state", "reference", "ended", "summary", "ref", "status", "provider"), row)) if row else None
 
 
@@ -548,9 +718,12 @@ class Draft:
 
 
 def latest_draft(conn: psycopg.Connection, org_id: str, task_key: str, stage: str | None = None) -> Draft | None:
-    row = conn.execute("select version, parent_version, stage, spec, spec_hash from tr_task_drafts "
-                       "where org_id = %s and task_key = %s and (%s::text is null or stage = %s) "
-                       "order by version desc limit 1", (org_id, task_key, stage, stage)).fetchone()
+    row = conn.execute(
+        "select version, parent_version, stage, spec, spec_hash from tr_task_drafts "
+        "where org_id = %s and task_key = %s and (%s::text is null or stage = %s) "
+        "order by version desc limit 1",
+        (org_id, task_key, stage, stage),
+    ).fetchone()
     return Draft(*row) if row else None
 
 
@@ -567,8 +740,19 @@ def save_draft(conn: psycopg.Connection, org_id: str, task_key: str, spec, paren
         "insert into tr_task_drafts (org_id, task_key, version, parent_version, stage, spec, spec_hash, produced_by, model) "
         "select %s, %s, coalesce(max(version), 0) + 1, %s, %s, %s, %s, %s, %s from tr_task_drafts "
         "where org_id = %s and task_key = %s returning version",
-        (org_id, task_key, parent, stage, json.dumps(spec.to_dict()), digest, spec.provenance.produced_by,
-         spec.provenance.model, org_id, task_key)).fetchone()
+        (
+            org_id,
+            task_key,
+            parent,
+            stage,
+            json.dumps(spec.to_dict()),
+            digest,
+            spec.provenance.produced_by,
+            spec.provenance.model,
+            org_id,
+            task_key,
+        ),
+    ).fetchone()
     return row[0]
 
 
@@ -583,27 +767,52 @@ class Findings:
 def findings(conn: psycopg.Connection, org_id: str, session_id: str) -> Findings:
     """What classify-calls found about a session's calls, at this version."""
     from .outside import VERSION, WRITE_VERSION
-    classes = conn.execute("select tool_id, outside, kind, write, what from tr_call_classes "
-                           "where org_id = %s and session_id = %s and version = %s",
-                           (org_id, session_id, VERSION)).fetchall()
-    writes = conn.execute("select tool_id, write from tr_call_writes where org_id = %s and session_id = %s and version = %s",
-                          (org_id, session_id, WRITE_VERSION)).fetchall()
-    return Findings({t: {"outside": o, "kind": k, "write": w, "what": what} for t, o, k, w, what in classes if o},
-                    dict(writes), {r[0] for r in classes}, {r[0] for r in writes})
+
+    classes = conn.execute(
+        "select tool_id, outside, kind, write, what from tr_call_classes "
+        "where org_id = %s and session_id = %s and version = %s",
+        (org_id, session_id, VERSION),
+    ).fetchall()
+    writes = conn.execute(
+        "select tool_id, write from tr_call_writes where org_id = %s and session_id = %s and version = %s",
+        (org_id, session_id, WRITE_VERSION),
+    ).fetchall()
+    return Findings(
+        {t: {"outside": o, "kind": k, "write": w, "what": what} for t, o, k, w, what in classes if o},
+        dict(writes),
+        {r[0] for r in classes},
+        {r[0] for r in writes},
+    )
 
 
 def save_findings(conn: psycopg.Connection, org_id: str, session_id: str, model: str, found) -> None:
     from .outside import VERSION, WRITE_VERSION
+
     with conn.cursor() as cur:
         cur.executemany(
             "insert into tr_call_classes (org_id, session_id, tool_id, version, outside, kind, write, what, why, model) "
             "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing",
-            [(org_id, session_id, f["tool_id"], VERSION, f["outside"], f["kind"], f["write"], f["what"], f["why"], model)
-             for f in found.classes])
+            [
+                (
+                    org_id,
+                    session_id,
+                    f["tool_id"],
+                    VERSION,
+                    f["outside"],
+                    f["kind"],
+                    f["write"],
+                    f["what"],
+                    f["why"],
+                    model,
+                )
+                for f in found.classes
+            ],
+        )
         cur.executemany(
             "insert into tr_call_writes (org_id, session_id, tool_id, version, write, why, model) "
             "values (%s, %s, %s, %s, %s, %s, %s) on conflict do nothing",
-            [(org_id, session_id, w["tool_id"], WRITE_VERSION, w["write"], w["why"], model) for w in found.writes])
+            [(org_id, session_id, w["tool_id"], WRITE_VERSION, w["write"], w["why"], model) for w in found.writes],
+        )
 
 
 def session_lock(conn: psycopg.Connection, org_id: str, session_id: str):
@@ -626,9 +835,11 @@ class _AdvisoryLock:
 
 # --- verify, fix and freeze (migration 035) --------------------------------------------
 
+
 @dataclass
 class FixSpan:
     """A span the verifier asked for, as a task of its own (`tr_fix_spans`)."""
+
     org_id: str
     session_id: str
     agent_id: str
@@ -656,9 +867,25 @@ def save_fix_span(conn: psycopg.Connection, span: FixSpan) -> str:
         "insert into tr_fix_spans (org_id, task_key, session_id, agent_id, first_request_id, last_request_id, turns, "
         "task_type, labels, fingerprint, segmenter_version, derived_from, fix_version, fix_root, supersedes, reference) "
         "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing",
-        (span.org_id, span.task_key, span.session_id, span.agent_id, span.first_request_id, span.last_request_id,
-         span.turns, span.task_type, json.dumps(span.labels), span.fingerprint, span.segmenter_version,
-         span.derived_from, span.fix_version, span.fix_root, span.supersedes, _json(span.reference)))
+        (
+            span.org_id,
+            span.task_key,
+            span.session_id,
+            span.agent_id,
+            span.first_request_id,
+            span.last_request_id,
+            span.turns,
+            span.task_type,
+            json.dumps(span.labels),
+            span.fingerprint,
+            span.segmenter_version,
+            span.derived_from,
+            span.fix_version,
+            span.fix_root,
+            span.supersedes,
+            _json(span.reference),
+        ),
+    )
     return span.task_key
 
 
@@ -674,7 +901,8 @@ class VerifyJob:
     verify_version: int = 0
 
 
-_CLAIM_VERIFY = """
+_CLAIM_VERIFY = (
+    """
 with next as (
     select c.org_id, c.task_key, ld.version, ld.spec_hash, s.key as snapshot_key, d.id as dataset_id
     from datasets d
@@ -682,14 +910,18 @@ with next as (
     join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
                                and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
-    join tr_snapshots s on s.org_id = c.org_id and s.key = """ + _SNAPSHOT_KEY.format(version="snapshots") + """
+    join tr_snapshots s on s.org_id = c.org_id and s.key = """
+    + _SNAPSHOT_KEY.format(version="snapshots")
+    + """
                        and s.status = 'ok'
     -- Drafted, and curated where it is curated, at this drafting version: its latest spec stands.
     join tr_draft_jobs j on j.org_id = c.org_id and j.task_key = c.task_key and j.draft_version = %(drafts)s
                         and j.status = 'ok'
     join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
     where d.status = 'ready'
-      and """ + _SANDBOXES + """ < o.max_sandboxes
+      and """
+    + _SANDBOXES
+    + """ < o.max_sandboxes
     order by d.created_at, c.session_id, c.first_request_id, c.agent_id
 )
 insert into tr_verifications (org_id, task_key, version, spec_hash, verify_version, snapshot_key, dataset_id, status,
@@ -711,22 +943,50 @@ on conflict (org_id, task_key, version, verify_version) do update
                and tr_verifications.claimed_at <= now() - make_interval(secs => %(verify_lease)s)))
 returning org_id, task_key, version, spec_hash, snapshot_key, dataset_id, verdict, verify_version
 """
+)
 
 
-def claim_verify(conn: psycopg.Connection, verify_version: int, draft_version: int, snapshot_version: int,
-                 lease_s: int = LEASE_S, cap_attempts: int = MAX_ATTEMPTS) -> VerifyJob | None:
+def claim_verify(
+    conn: psycopg.Connection,
+    verify_version: int,
+    draft_version: int,
+    snapshot_version: int,
+    lease_s: int = LEASE_S,
+    cap_attempts: int = MAX_ATTEMPTS,
+) -> VerifyJob | None:
     """The next task to judge: the latest spec of a drafted task of a ready
     dataset, not yet judged at this version, while its organization has a
     sandbox to spare."""
-    row = conn.execute(_CLAIM_VERIFY, {"version": verify_version, "drafts": draft_version, "snapshots": snapshot_version,
-                                       "lease": lease_s, "verify_lease": LEASE_VERIFY_S, "cap": cap_attempts}).fetchone()
+    row = conn.execute(
+        _CLAIM_VERIFY,
+        {
+            "version": verify_version,
+            "drafts": draft_version,
+            "snapshots": snapshot_version,
+            "lease": lease_s,
+            "verify_lease": LEASE_VERIFY_S,
+            "cap": cap_attempts,
+        },
+    ).fetchone()
     return VerifyJob(*row) if row else None
 
 
-def finish_verify(conn: psycopg.Connection, job: VerifyJob, *, status: str, verdict: str | None,
-                  checks: list[dict] | None, findings: dict | None, model: str | None, session: dict | None,
-                  reasons: list[str], input_tokens: int, output_tokens: int, seconds: float,
-                  snapshot_ref: str | None) -> None:
+def finish_verify(
+    conn: psycopg.Connection,
+    job: VerifyJob,
+    *,
+    status: str,
+    verdict: str | None,
+    checks: list[dict] | None,
+    findings: dict | None,
+    model: str | None,
+    session: dict | None,
+    reasons: list[str],
+    input_tokens: int,
+    output_tokens: int,
+    seconds: float,
+    snapshot_ref: str | None,
+) -> None:
     """What the judgement came to. A failure's lease is let go, so it is tried
     again at once, up to its cap; its verdict, if it reached one, is kept for
     the next try, and so is what an earlier try found (None leaves it). Tokens
@@ -737,20 +997,40 @@ def finish_verify(conn: psycopg.Connection, job: VerifyJob, *, status: str, verd
         "reasons = %s, input_tokens = input_tokens + %s, output_tokens = output_tokens + %s, seconds = %s, "
         "snapshot_ref = %s, claimed_at = case when %s = 'failed' then null else claimed_at end "
         "where org_id = %s and task_key = %s and version = %s and verify_version = %s",
-        (status, verdict, _json(checks), _json(findings), model, _json(session), json.dumps(reasons),
-         input_tokens, output_tokens, seconds, snapshot_ref, status, job.org_id, job.task_key, job.version,
-         job.verify_version))
+        (
+            status,
+            verdict,
+            _json(checks),
+            _json(findings),
+            model,
+            _json(session),
+            json.dumps(reasons),
+            input_tokens,
+            output_tokens,
+            seconds,
+            snapshot_ref,
+            status,
+            job.org_id,
+            job.task_key,
+            job.version,
+            job.verify_version,
+        ),
+    )
 
 
 def draft_version(conn: psycopg.Connection, org_id: str, task_key: str, version: int) -> Draft | None:
-    row = conn.execute("select version, parent_version, stage, spec, spec_hash from tr_task_drafts "
-                       "where org_id = %s and task_key = %s and version = %s", (org_id, task_key, version)).fetchone()
+    row = conn.execute(
+        "select version, parent_version, stage, spec, spec_hash from tr_task_drafts "
+        "where org_id = %s and task_key = %s and version = %s",
+        (org_id, task_key, version),
+    ).fetchone()
     return Draft(*row) if row else None
 
 
 @dataclass
 class Frozen:
     """A frozen task (`tr_tasks`)."""
+
     org_id: str
     id: str
     task_key: str
@@ -772,8 +1052,22 @@ def save_task(conn: psycopg.Connection, t: Frozen) -> bool:
         "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo, "
         "spec_version, sandbox, host, frozen_by) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "on conflict do nothing returning id",
-        (t.org_id, t.id, t.task_key, t.draft_version, t.spec_hash, t.session_id, t.task_type, json.dumps(t.labels),
-         t.repo, t.spec_version, json.dumps(t.sandbox), json.dumps(t.host), t.frozen_by)).fetchone()
+        (
+            t.org_id,
+            t.id,
+            t.task_key,
+            t.draft_version,
+            t.spec_hash,
+            t.session_id,
+            t.task_type,
+            json.dumps(t.labels),
+            t.repo,
+            t.spec_version,
+            json.dumps(t.sandbox),
+            json.dumps(t.host),
+            t.frozen_by,
+        ),
+    ).fetchone()
     return row is not None
 
 
@@ -786,50 +1080,80 @@ def add_to_datasets(conn: psycopg.Connection, org_id: str, task_id: str, key: st
         "join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id "
         "join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id "
         "  and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version "
-        "where d.org_id = %s and d.status = 'ready' and c.task_key = %s", (org_id, key)).fetchall()
+        "where d.org_id = %s and d.status = 'ready' and c.task_key = %s",
+        (org_id, key),
+    ).fetchall()
     done = []
     for (dataset,) in held:
         with conn.transaction():
-            size = conn.execute("select size from datasets where org_id = %s and id = %s and status = 'ready' "
-                                "for update", (org_id, dataset)).fetchone()
+            size = conn.execute(
+                "select size from datasets where org_id = %s and id = %s and status = 'ready' for update",
+                (org_id, dataset),
+            ).fetchone()
             if size is None:
                 continue
-            have = conn.execute("select count(*), count(*) filter (where t.task_key = %s) from dataset_tasks x "
-                                "join tr_tasks t on t.org_id = x.org_id and t.id = x.task_id "
-                                "where x.org_id = %s and x.dataset_id = %s", (key, org_id, dataset)).fetchone()
+            have = conn.execute(
+                "select count(*), count(*) filter (where t.task_key = %s) from dataset_tasks x "
+                "join tr_tasks t on t.org_id = x.org_id and t.id = x.task_id "
+                "where x.org_id = %s and x.dataset_id = %s",
+                (key, org_id, dataset),
+            ).fetchone()
             if have[1] or have[0] >= size[0]:
                 continue
-            conn.execute("insert into dataset_tasks (org_id, dataset_id, task_id) values (%s, %s, %s)",
-                         (org_id, dataset, task_id))
+            conn.execute(
+                "insert into dataset_tasks (org_id, dataset_id, task_id) values (%s, %s, %s)",
+                (org_id, dataset, task_id),
+            )
             if have[0] + 1 >= size[0]:
-                conn.execute("update datasets set status = 'done', done_at = now() where org_id = %s and id = %s",
-                             (org_id, dataset))
+                conn.execute(
+                    "update datasets set status = 'done', done_at = now() where org_id = %s and id = %s",
+                    (org_id, dataset),
+                )
                 done.append(dataset)
     return done
 
 
 def verification(conn: psycopg.Connection, job: VerifyJob) -> dict:
-    row = conn.execute("select verdict, checks, findings, model from tr_verifications "
-                       "where org_id = %s and task_key = %s and version = %s and verify_version = %s",
-                       (job.org_id, job.task_key, job.version, job.verify_version)).fetchone()
+    row = conn.execute(
+        "select verdict, checks, findings, model from tr_verifications "
+        "where org_id = %s and task_key = %s and version = %s and verify_version = %s",
+        (job.org_id, job.task_key, job.version, job.verify_version),
+    ).fetchone()
     return dict(zip(("verdict", "checks", "findings", "model"), row)) if row else {}
 
 
 def mining_candidate(conn: psycopg.Connection, org_id: str, key: str) -> dict | None:
     """A task as the claims see it (`tr_mining_candidates`): its span, labels,
     question, and where it came from. None once a span fix replaced it."""
-    row = conn.execute("select session_id, agent_id, first_request_id, last_request_id, turns, task_type, labels, "
-                       "fingerprint, segmenter_version, task_key, origin, derived_from, fix_root "
-                       "from tr_mining_candidates where org_id = %s and task_key = %s limit 1", (org_id, key)).fetchone()
-    names = ("session_id", "agent_id", "first_request_id", "last_request_id", "turns", "task_type", "labels",
-             "fingerprint", "segmenter_version", "task_key", "origin", "derived_from", "fix_root")
+    row = conn.execute(
+        "select session_id, agent_id, first_request_id, last_request_id, turns, task_type, labels, "
+        "fingerprint, segmenter_version, task_key, origin, derived_from, fix_root "
+        "from tr_mining_candidates where org_id = %s and task_key = %s limit 1",
+        (org_id, key),
+    ).fetchone()
+    names = (
+        "session_id",
+        "agent_id",
+        "first_request_id",
+        "last_request_id",
+        "turns",
+        "task_type",
+        "labels",
+        "fingerprint",
+        "segmenter_version",
+        "task_key",
+        "origin",
+        "derived_from",
+        "fix_root",
+    )
     return dict(zip(names, row)) if row else None
 
 
 def root_of(conn: psycopg.Connection, org_id: str, key: str) -> str:
     """The task a line of fixes started from."""
-    row = conn.execute("select fix_root from tr_fix_spans where org_id = %s and task_key = %s limit 1",
-                       (org_id, key)).fetchone()
+    row = conn.execute(
+        "select fix_root from tr_fix_spans where org_id = %s and task_key = %s limit 1", (org_id, key)
+    ).fetchone()
     return row[0] if row else key
 
 
@@ -837,27 +1161,48 @@ def fix_history(conn: psycopg.Connection, org_id: str, root: str) -> list[str]:
     """The fixes a line has had, for the verifier: what was asked, what was done."""
     out = []
     for rnd, key, actions, result in conn.execute(
-            "select round, task_key, actions, result from tr_llm_fixes where org_id = %s and fix_root = %s "
-            "and status = 'ok' order by created_at", (org_id, root)):
-        done = "; ".join(filter(None, [f"made the task {result['derived']}" if result.get("derived") else "",
-                                       ("changed " + ", ".join(result["edits"])) if result.get("edits") else ""]))
+        "select round, task_key, actions, result from tr_llm_fixes where org_id = %s and fix_root = %s "
+        "and status = 'ok' order by created_at",
+        (org_id, root),
+    ):
+        done = "; ".join(
+            filter(
+                None,
+                [
+                    f"made the task {result['derived']}" if result.get("derived") else "",
+                    ("changed " + ", ".join(result["edits"])) if result.get("edits") else "",
+                ],
+            )
+        )
         asked = " | ".join(f"{a['action']}: {a['detail']}" for a in actions)
         out.append(f"Round {rnd} (on {key}): {done or 'nothing applied'}. Fixes asked for: {asked}")
     return out
 
 
 def has_title(conn: psycopg.Connection, org_id: str, task_id: str) -> bool:
-    return conn.execute("select 1 from tr_task_titles where org_id = %s and task_id = %s",
-                        (org_id, task_id)).fetchone() is not None
+    return (
+        conn.execute("select 1 from tr_task_titles where org_id = %s and task_id = %s", (org_id, task_id)).fetchone()
+        is not None
+    )
 
 
-def save_title(conn: psycopg.Connection, org_id: str, task_id: str, title: str, produced_by: str, model: str | None,
-               input_tokens: int, output_tokens: int) -> None:
-    conn.execute("insert into tr_task_titles (org_id, task_id, title, produced_by, model, input_tokens, output_tokens) "
-                 "values (%s, %s, %s, %s, %s, %s, %s) on conflict (org_id, task_id) do update set title = excluded.title, "
-                 "produced_by = excluded.produced_by, model = excluded.model, input_tokens = excluded.input_tokens, "
-                 "output_tokens = excluded.output_tokens, created_at = now()",
-                 (org_id, task_id, title, produced_by, model, input_tokens, output_tokens))
+def save_title(
+    conn: psycopg.Connection,
+    org_id: str,
+    task_id: str,
+    title: str,
+    produced_by: str,
+    model: str | None,
+    input_tokens: int,
+    output_tokens: int,
+) -> None:
+    conn.execute(
+        "insert into tr_task_titles (org_id, task_id, title, produced_by, model, input_tokens, output_tokens) "
+        "values (%s, %s, %s, %s, %s, %s, %s) on conflict (org_id, task_id) do update set title = excluded.title, "
+        "produced_by = excluded.produced_by, model = excluded.model, input_tokens = excluded.input_tokens, "
+        "output_tokens = excluded.output_tokens, created_at = now()",
+        (org_id, task_id, title, produced_by, model, input_tokens, output_tokens),
+    )
 
 
 MAX_FIXES = 4  # fixes at once per organization: each asks its model, and none needs a sandbox
@@ -878,10 +1223,13 @@ class FixJob:
 _ROUNDS = """(select count(*) from tr_llm_fixes f where f.org_id = c.org_id
                 and f.fix_root = coalesce(c.fix_root, c.task_key) and f.status = 'ok')"""
 
-_CLAIM_FIX = """
+_CLAIM_FIX = (
+    """
 with next as (
     select c.org_id, c.task_key, v.version, v.spec_hash, coalesce(c.fix_root, c.task_key) as fix_root,
-           """ + _ROUNDS + """ + 1 as round, d.id as dataset_id
+           """
+    + _ROUNDS
+    + """ + 1 as round, d.id as dataset_id
     from datasets d
     join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
     join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
@@ -892,7 +1240,9 @@ with next as (
                            and v.verify_version = %(verify)s
                            and v.status = 'ok' and v.verdict = 'fix'
     where d.status = 'ready'
-      and """ + _ROUNDS + """ < %(rounds)s
+      and """
+    + _ROUNDS
+    + """ < %(rounds)s
       and (select count(*) from tr_llm_fixes f where f.org_id = d.org_id and f.status = 'running'
              and f.claimed_at > now() - make_interval(secs => %(lease)s)) < %(per_org)s
     order by d.created_at, c.session_id, c.first_request_id, c.agent_id
@@ -914,26 +1264,59 @@ on conflict (org_id, task_key, version) do update
            or (tr_llm_fixes.status = 'running' and tr_llm_fixes.claimed_at <= now() - make_interval(secs => %(lease)s)))
 returning org_id, task_key, version, spec_hash, fix_root, round, dataset_id
 """
+)
 
 
-def claim_fix(conn: psycopg.Connection, verify_version: int, max_rounds: int, lease_s: int = LEASE_FIX_S,
-              cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_FIXES) -> FixJob | None:
+def claim_fix(
+    conn: psycopg.Connection,
+    verify_version: int,
+    max_rounds: int,
+    lease_s: int = LEASE_FIX_S,
+    cap_attempts: int = MAX_ATTEMPTS,
+    per_org: int = MAX_FIXES,
+) -> FixJob | None:
     """The next task to fix: one whose latest spec was judged fix, in a line
     of fixes with rounds left."""
-    row = conn.execute(_CLAIM_FIX, {"verify": verify_version, "rounds": max_rounds, "lease": lease_s,
-                                    "cap": cap_attempts, "per_org": per_org}).fetchone()
+    row = conn.execute(
+        _CLAIM_FIX,
+        {"verify": verify_version, "rounds": max_rounds, "lease": lease_s, "cap": cap_attempts, "per_org": per_org},
+    ).fetchone()
     return FixJob(*row) if row else None
 
 
-def finish_fix(conn: psycopg.Connection, job: FixJob, *, status: str, actions: list[dict], result: dict,
-               model: str | None, reasons: list[str], input_tokens: int, output_tokens: int, seconds: float) -> None:
+def finish_fix(
+    conn: psycopg.Connection,
+    job: FixJob,
+    *,
+    status: str,
+    actions: list[dict],
+    result: dict,
+    model: str | None,
+    reasons: list[str],
+    input_tokens: int,
+    output_tokens: int,
+    seconds: float,
+) -> None:
     conn.execute(
         "update tr_llm_fixes set status = %s, actions = %s, result = %s, model = %s, reasons = %s, "
         "input_tokens = input_tokens + %s, output_tokens = output_tokens + %s, seconds = %s, "
         "claimed_at = case when %s = 'failed' then null else claimed_at end "
         "where org_id = %s and task_key = %s and version = %s",
-        (status, json.dumps(actions), json.dumps(result), model, json.dumps(reasons), input_tokens, output_tokens,
-         seconds, status, job.org_id, job.task_key, job.version))
+        (
+            status,
+            json.dumps(actions),
+            json.dumps(result),
+            model,
+            json.dumps(reasons),
+            input_tokens,
+            output_tokens,
+            seconds,
+            status,
+            job.org_id,
+            job.task_key,
+            job.version,
+        ),
+    )
 
 
 def save_edits(conn: psycopg.Connection, org_id: str, edits: list, fix_key: str, fix_version: int) -> None:
@@ -944,48 +1327,68 @@ def save_edits(conn: psycopg.Connection, org_id: str, edits: list, fix_key: str,
             "values (%s, %s, %s, %s, %s, %s, %s) on conflict (org_id, task_key, field) do update set "
             "original_sha = excluded.original_sha, value = excluded.value, fix_key = excluded.fix_key, "
             "fix_version = excluded.fix_version, created_at = now()",
-            (org_id, e.task_key, e.field, e.original_sha, json.dumps(e.value), fix_key, fix_version))
+            (org_id, e.task_key, e.field, e.original_sha, json.dumps(e.value), fix_key, fix_version),
+        )
 
 
 def edits(conn: psycopg.Connection, org_id: str, key: str) -> list:
     from .fix import Edit
-    rows = conn.execute("select task_key, field, original_sha, value from tr_task_edits where org_id = %s and task_key = %s",
-                        (org_id, key)).fetchall()
+
+    rows = conn.execute(
+        "select task_key, field, original_sha, value from tr_task_edits where org_id = %s and task_key = %s",
+        (org_id, key),
+    ).fetchall()
     return [Edit(*r) for r in rows]
 
 
-def session_tasks(conn: psycopg.Connection, org_id: str, session_id: str, fingerprint: str,
-                  segmenter_version: int) -> list[dict]:
+def session_tasks(
+    conn: psycopg.Connection, org_id: str, session_id: str, fingerprint: str, segmenter_version: int
+) -> list[dict]:
     """A session's tasks under one question, as the claims see them."""
     names = ("task_key", "agent_id", "first_request_id", "last_request_id")
-    rows = conn.execute("select task_key, agent_id, first_request_id, last_request_id from tr_mining_candidates "
-                        "where org_id = %s and session_id = %s and fingerprint = %s and segmenter_version = %s",
-                        (org_id, session_id, fingerprint, segmenter_version)).fetchall()
+    rows = conn.execute(
+        "select task_key, agent_id, first_request_id, last_request_id from tr_mining_candidates "
+        "where org_id = %s and session_id = %s and fingerprint = %s and segmenter_version = %s",
+        (org_id, session_id, fingerprint, segmenter_version),
+    ).fetchall()
     return [dict(zip(names, r)) for r in rows]
 
 
 def frozen_keys(conn: psycopg.Connection, org_id: str, keys: list[str]) -> set[str]:
-    rows = conn.execute("select distinct task_key from tr_tasks where org_id = %s and task_key = any(%s)",
-                        (org_id, keys)).fetchall()
+    rows = conn.execute(
+        "select distinct task_key from tr_tasks where org_id = %s and task_key = any(%s)", (org_id, keys)
+    ).fetchall()
     return {r[0] for r in rows}
 
 
 def carried_reference(conn: psycopg.Connection, org_id: str, key: str) -> tuple[dict, str] | None:
     """(reference, the task it was kept from) for a span that carries one."""
-    row = conn.execute("select reference, derived_from from tr_fix_spans where org_id = %s and task_key = %s "
-                       "and reference is not null limit 1", (org_id, key)).fetchone()
+    row = conn.execute(
+        "select reference, derived_from from tr_fix_spans where org_id = %s and task_key = %s "
+        "and reference is not null limit 1",
+        (org_id, key),
+    ).fetchone()
     return (row[0], row[1]) if row else None
 
 
 def findings_at(conn: psycopg.Connection, org_id: str, key: str, version: int, verify_version: int) -> dict:
     """What the verifier found about one spec version."""
-    row = conn.execute("select findings from tr_verifications where org_id = %s and task_key = %s and version = %s "
-                       "and verify_version = %s", (org_id, key, version, verify_version)).fetchone()
+    row = conn.execute(
+        "select findings from tr_verifications where org_id = %s and task_key = %s and version = %s "
+        "and verify_version = %s",
+        (org_id, key, version, verify_version),
+    ).fetchone()
     return row[0] if row else {}
 
 
-def record_versions(conn: psycopg.Connection, snapshot_version: int, draft_version: int, verify_version: int,
-                    max_rounds: int, max_attempts: int = MAX_ATTEMPTS) -> None:
+def record_versions(
+    conn: psycopg.Connection,
+    snapshot_version: int,
+    draft_version: int,
+    verify_version: int,
+    max_rounds: int,
+    max_attempts: int = MAX_ATTEMPTS,
+) -> None:
     """The versions this worker's claims take, and its limits, for
     `tr_task_progress` (migration 039) to read each task's rows at: what
     closing a dataset and the Benchmarks tab both go by. Written as the
@@ -996,7 +1399,8 @@ def record_versions(conn: psycopg.Connection, snapshot_version: int, draft_versi
         "snapshot_version = excluded.snapshot_version, draft_version = excluded.draft_version, "
         "verify_version = excluded.verify_version, max_rounds = excluded.max_rounds, "
         "max_attempts = excluded.max_attempts, updated_at = now()",
-        (snapshot_version, draft_version, verify_version, max_rounds, max_attempts))
+        (snapshot_version, draft_version, verify_version, max_rounds, max_attempts),
+    )
 
 
 def close_datasets(conn: psycopg.Connection) -> list[str]:
@@ -1008,11 +1412,16 @@ def close_datasets(conn: psycopg.Connection) -> list[str]:
     pass. The datasets that became done."""
     done = attach_frozen(conn)
     for org, dataset in conn.execute("select org_id, id from datasets where status = 'ready'").fetchall():
-        (every,) = conn.execute("select coalesce(bool_and(ended), true) from tr_task_progress "
-                                "where org_id = %s and dataset_id = %s", (org, dataset)).fetchone()
+        (every,) = conn.execute(
+            "select coalesce(bool_and(ended), true) from tr_task_progress where org_id = %s and dataset_id = %s",
+            (org, dataset),
+        ).fetchone()
         if every:
-            conn.execute("update datasets set status = 'done', done_at = now() where org_id = %s and id = %s "
-                         "and status = 'ready'", (org, dataset))
+            conn.execute(
+                "update datasets set status = 'done', done_at = now() where org_id = %s and id = %s "
+                "and status = 'ready'",
+                (org, dataset),
+            )
             done.append(dataset)
     return done
 
@@ -1041,10 +1450,14 @@ def attach_frozen(conn: psycopg.Connection) -> list[str]:
 
 
 # Each step's claims, by the lease its claim takes them with.
-_IN_FLIGHT = [("datasets", "datasets", LEASE_DATASET_S),
-              ("snapshots", "tr_snapshots", LEASE_S), ("session snapshots", "tr_session_snapshots", LEASE_S),
-              ("drafts", "tr_draft_jobs", LEASE_DRAFT_S), ("verifications", "tr_verifications", LEASE_VERIFY_S),
-              ("fixes", "tr_llm_fixes", LEASE_FIX_S)]
+_IN_FLIGHT = [
+    ("datasets", "datasets", LEASE_DATASET_S),
+    ("snapshots", "tr_snapshots", LEASE_S),
+    ("session snapshots", "tr_session_snapshots", LEASE_S),
+    ("drafts", "tr_draft_jobs", LEASE_DRAFT_S),
+    ("verifications", "tr_verifications", LEASE_VERIFY_S),
+    ("fixes", "tr_llm_fixes", LEASE_FIX_S),
+]
 
 
 def in_flight(conn: psycopg.Connection) -> dict[str, int]:
@@ -1053,8 +1466,10 @@ def in_flight(conn: psycopg.Connection) -> dict[str, int]:
     it to wait out its lease before another takes it over."""
     held = {}
     for step, table, lease_s in _IN_FLIGHT:
-        n = conn.execute(f"select count(*) from {table} where status = 'running' "
-                         "and claimed_at > now() - make_interval(secs => %s)", (lease_s,)).fetchone()[0]
+        n = conn.execute(
+            f"select count(*) from {table} where status = 'running' and claimed_at > now() - make_interval(secs => %s)",
+            (lease_s,),
+        ).fetchone()[0]
         if n:
             held[step] = n
     return held

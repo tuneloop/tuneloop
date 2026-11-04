@@ -59,23 +59,39 @@ from .registry import Snapshots
 CAPTURE = (resources.files(__package__) / "capture.sh").read_text()
 
 NETWORK_LABEL = "tuneloop.dev/sandbox-network"
-SCRATCH = "/.tuneloop"   # the provider's own files in the pod; capture.sh leaves it out
-FRAME = 256 << 10        # characters per stdin frame
-TRANSFER_TIMEOUT = 600   # one piece of a file, in or out
-CAPTURE_TIMEOUT = 3600   # listing and tarring a whole root filesystem
-GRACE = 60               # beyond a command's own deadline, for the stream to close
-WAITING_FAILED = {"ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull", "CreateContainerConfigError",
-                  "CreateContainerError", "RunContainerError"}
+SCRATCH = "/.tuneloop"  # the provider's own files in the pod; capture.sh leaves it out
+FRAME = 256 << 10  # characters per stdin frame
+TRANSFER_TIMEOUT = 600  # one piece of a file, in or out
+CAPTURE_TIMEOUT = 3600  # listing and tarring a whole root filesystem
+GRACE = 60  # beyond a command's own deadline, for the stream to close
+WAITING_FAILED = {
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "ErrImageNeverPull",
+    "CreateContainerConfigError",
+    "CreateContainerError",
+    "RunContainerError",
+}
 
 
 class KubernetesProvider:
     name = "kubernetes"
 
-    def __init__(self, *, snapshots: Snapshots, namespace: str = "tuneloop-sandboxes",
-                 runtime_class: str = "gvisor", node_selector: dict[str, str] | None = None,
-                 api: Any = None, connect: Callable[[str, list[str], bool], Any] | None = None,
-                 scratch: str = SCRATCH, chunk_size: int = 8 << 20, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep, start_timeout: int = 900):
+    def __init__(
+        self,
+        *,
+        snapshots: Snapshots,
+        namespace: str = "tuneloop-sandboxes",
+        runtime_class: str = "gvisor",
+        node_selector: dict[str, str] | None = None,
+        api: Any = None,
+        connect: Callable[[str, list[str], bool], Any] | None = None,
+        scratch: str = SCRATCH,
+        chunk_size: int = 8 << 20,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        start_timeout: int = 900,
+    ):
         self.snapshots = snapshots
         self.namespace, self.runtime_class, self.node_selector = namespace, runtime_class, node_selector or {}
         self.scratch, self.chunk_size, self.start_timeout = scratch, chunk_size, start_timeout
@@ -103,11 +119,19 @@ class KubernetesProvider:
 
         self.api()
         own = client.CoreV1Api(client.ApiClient())
-        return stream(own.connect_get_namespaced_pod_exec, pod, self.namespace, command=argv, stdin=stdin,
-                      stdout=True, stderr=True, tty=False, _preload_content=False)
+        return stream(
+            own.connect_get_namespaced_pod_exec,
+            pod,
+            self.namespace,
+            command=argv,
+            stdin=stdin,
+            stdout=True,
+            stderr=True,
+            tty=False,
+            _preload_content=False,
+        )
 
-    def pod_manifest(self, name: str, image: str, network: bool, limits: Limits,
-                     labels: dict[str, str] | None) -> dict:
+    def pod_manifest(self, name: str, image: str, network: bool, limits: Limits, labels: dict[str, str] | None) -> dict:
         resources_ = {"cpu": f"{round(limits.cpu * 1000)}m", "memory": f"{limits.memory_mb}Mi"}
         spec: dict[str, Any] = {}
         if self.runtime_class:
@@ -120,24 +144,37 @@ class KubernetesProvider:
             "restartPolicy": "Never",
             "activeDeadlineSeconds": limits.timeout_s,
             "terminationGracePeriodSeconds": 0,
-            "containers": [{
-                "name": "sandbox", "image": image, "imagePullPolicy": "IfNotPresent",
-                # A command and no args: the image's entrypoint and cmd both give way.
-                "command": ["sleep", "infinity"], "workingDir": "/",
-                "securityContext": {"runAsUser": 0, "runAsGroup": 0},
-                "resources": {"requests": dict(resources_), "limits": dict(resources_)},
-            }],
+            "containers": [
+                {
+                    "name": "sandbox",
+                    "image": image,
+                    "imagePullPolicy": "IfNotPresent",
+                    # A command and no args: the image's entrypoint and cmd both give way.
+                    "command": ["sleep", "infinity"],
+                    "workingDir": "/",
+                    "securityContext": {"runAsUser": 0, "runAsGroup": 0},
+                    "resources": {"requests": dict(resources_), "limits": dict(resources_)},
+                }
+            ],
         }
         return {
-            "apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": name, "namespace": self.namespace, "labels": {
-                **(labels or {}), NETWORK_LABEL: "egress" if network else "none",
-                "app.kubernetes.io/managed-by": "tuneloop-mining"}},
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": self.namespace,
+                "labels": {
+                    **(labels or {}),
+                    NETWORK_LABEL: "egress" if network else "none",
+                    "app.kubernetes.io/managed-by": "tuneloop-mining",
+                },
+            },
             "spec": spec,
         }
 
-    def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
-              labels: dict[str, str] | None = None) -> KubernetesSandbox:
+    def start(
+        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+    ) -> KubernetesSandbox:
         from kubernetes import client
 
         pinned = self.snapshots.ensure(image)
@@ -262,7 +299,7 @@ class KubernetesSandbox:
         self._sh('mkdir -p "$(dirname "$1")" && : > "$1"', path)
         step = self._provider.chunk_size
         for i in range(0, len(data), step):
-            text = base64.b64encode(data[i:i + step]).decode()
+            text = base64.b64encode(data[i : i + step]).decode()
             # head -c, not EOF: the v4 exec protocol can't close stdin.
             self._sh('head -c "$1" | base64 -d >> "$2"', str(len(text)), path, stdin=text)
         size = self._sh('wc -c < "$1"', path).strip()
@@ -280,8 +317,14 @@ class KubernetesSandbox:
                 raise SandboxError(f"read {len(data)} of {n} bytes at {offset} of {path} in pod {self.pod}")
             out.write(data)
 
-    def _sh(self, script: str, *args: str, timeout: int = TRANSFER_TIMEOUT, stdin: str | None = None,
-            script_name: str = "tuneloop") -> str:
+    def _sh(
+        self,
+        script: str,
+        *args: str,
+        timeout: int = TRANSFER_TIMEOUT,
+        stdin: str | None = None,
+        script_name: str = "tuneloop",
+    ) -> str:
         """One of the provider's own commands, its arguments passed as $1…
         rather than quoted into it. Its stdout, or SandboxError."""
         argv = deadline.argv(script, timeout)
@@ -302,7 +345,7 @@ class KubernetesSandbox:
         out, err = [], []
         try:
             for i in range(0, len(stdin or ""), FRAME):
-                ws.write_stdin(stdin[i:i + FRAME])
+                ws.write_stdin(stdin[i : i + FRAME])
             give_up = started + timeout + GRACE
             while ws.is_open():
                 if self._provider._clock() > give_up:

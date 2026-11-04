@@ -16,9 +16,11 @@ def drafted(c, n=1, status="ok"):
     """Candidate `n` of s1, snapshotted, its draft job done and a spec kept."""
     snapshotted(c, n=n)
     key = db.task_key("s1", "main", f"s1-r{n}", f"s1-r{n}", "coding:implement")
-    c.execute("insert into tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id, "
-              "last_request_id, snapshot_key, dataset_id, status) values ('o1', %s, %s, 's1', 'main', %s, %s, 'k', 'd1', %s)",
-              (key, DRAFT, f"s1-r{n}", f"s1-r{n}", status))
+    c.execute(
+        "insert into tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id, "
+        "last_request_id, snapshot_key, dataset_id, status) values ('o1', %s, %s, 's1', 'main', %s, %s, 'k', 'd1', %s)",
+        (key, DRAFT, f"s1-r{n}", f"s1-r{n}", status),
+    )
     db.save_draft(c, "o1", key, spec(task_type="coding:implement"))
     return key
 
@@ -36,8 +38,21 @@ def test_a_drafted_task_is_claimed_once_to_verify_its_latest_version(conn):  # n
     assert (job.task_key, job.version, job.dataset_id, job.verdict) == (key, 1, "d1", None)
     assert job.spec_hash == spec(task_type="coding:implement").content_hash()
     assert claim(conn) is None
-    db.finish_verify(conn, job, status="ok", verdict="fix", checks=[], findings={}, model="m", session=None, reasons=[],
-                     input_tokens=1, output_tokens=1, seconds=1.0, snapshot_ref="img")
+    db.finish_verify(
+        conn,
+        job,
+        status="ok",
+        verdict="fix",
+        checks=[],
+        findings={},
+        model="m",
+        session=None,
+        reasons=[],
+        input_tokens=1,
+        output_tokens=1,
+        seconds=1.0,
+        snapshot_ref="img",
+    )
     assert claim(conn) is None, "judged"
     db.save_draft(conn, "o1", key, spec(task_type="coding:debug"))  # a fix wrote a new version
     assert claim(conn).version == 2
@@ -58,9 +73,21 @@ def test_a_failed_verification_is_tried_again_and_a_pass_that_never_froze_keeps_
     with_model(conn)
     drafted(conn)
     job = claim(conn)
-    db.finish_verify(conn, job, status="failed", verdict="pass", checks=[], findings={"verdict": "pass"}, model="m",
-                     session=None, reasons=["freeze: boom"], input_tokens=5, output_tokens=1, seconds=1.0,
-                     snapshot_ref="img")
+    db.finish_verify(
+        conn,
+        job,
+        status="failed",
+        verdict="pass",
+        checks=[],
+        findings={"verdict": "pass"},
+        model="m",
+        session=None,
+        reasons=["freeze: boom"],
+        input_tokens=5,
+        output_tokens=1,
+        seconds=1.0,
+        snapshot_ref="img",
+    )
     again = claim(conn)
     assert (again.task_key, again.verdict) == (job.task_key, "pass"), "only the freeze is left to do"
     assert conn.execute("select attempts, input_tokens from tr_verifications").fetchone() == (2, 5)
@@ -72,17 +99,34 @@ def test_a_judged_task_does_not_hold_up_the_next(conn):  # noqa: F811
     drafted(conn)
     second = drafted(conn, n=2)
     job = claim(conn)
-    db.finish_verify(conn, job, status="ok", verdict="drop", checks=[], findings={}, model=None, session=None,
-                     reasons=[], input_tokens=0, output_tokens=0, seconds=0.1, snapshot_ref=None)
+    db.finish_verify(
+        conn,
+        job,
+        status="ok",
+        verdict="drop",
+        checks=[],
+        findings={},
+        model=None,
+        session=None,
+        reasons=[],
+        input_tokens=0,
+        output_tokens=0,
+        seconds=0.1,
+        snapshot_ref=None,
+    )
     assert claim(conn).task_key == second
 
 
 # --- fixes -------------------------------------------------------------------------------
 
+
 def judged(c, key, verdict, version=1):
-    c.execute("insert into tr_verifications (org_id, task_key, version, spec_hash, verify_version, snapshot_key, "
-              "dataset_id, status, verdict) select 'o1', %s, %s, spec_hash, %s, 'k', 'd1', 'ok', %s from tr_task_drafts "
-              "where task_key = %s and version = %s", (key, version, VERIFY, verdict, key, version))
+    c.execute(
+        "insert into tr_verifications (org_id, task_key, version, spec_hash, verify_version, snapshot_key, "
+        "dataset_id, status, verdict) select 'o1', %s, %s, spec_hash, %s, 'k', 'd1', 'ok', %s from tr_task_drafts "
+        "where task_key = %s and version = %s",
+        (key, version, VERIFY, verdict, key, version),
+    )
 
 
 def claim_fix(c):
@@ -100,8 +144,18 @@ def test_a_task_judged_fix_is_claimed_once_to_fix(conn):  # noqa: F811
     job = claim_fix(conn)
     assert (job.task_key, job.version, job.fix_root, job.round, job.dataset_id) == (key, 1, key, 1, "d1")
     assert claim_fix(conn) is None
-    db.finish_fix(conn, job, status="ok", actions=[], result={"edits": ["input"]}, model="m", reasons=[],
-                  input_tokens=1, output_tokens=1, seconds=1.0)
+    db.finish_fix(
+        conn,
+        job,
+        status="ok",
+        actions=[],
+        result={"edits": ["input"]},
+        model="m",
+        reasons=[],
+        input_tokens=1,
+        output_tokens=1,
+        seconds=1.0,
+    )
     assert claim_fix(conn) is None, "fixed"
 
 
@@ -115,8 +169,18 @@ def test_a_line_of_fixes_stops_after_its_rounds_whichever_task_of_it_is_judged(c
         judged(conn, key, "fix", version=version)
         job = claim_fix(conn)
         assert job.round == version
-        db.finish_fix(conn, job, status="ok", actions=[], result={}, model="m", reasons=[], input_tokens=0,
-                      output_tokens=0, seconds=0.1)
+        db.finish_fix(
+            conn,
+            job,
+            status="ok",
+            actions=[],
+            result={},
+            model="m",
+            reasons=[],
+            input_tokens=0,
+            output_tokens=0,
+            seconds=0.1,
+        )
     db.save_draft(conn, "o1", key, spec(task_type="coding:testing"))
     judged(conn, key, "fix", version=3)
     assert claim_fix(conn) is None, "two rounds spent"
@@ -124,12 +188,20 @@ def test_a_line_of_fixes_stops_after_its_rounds_whichever_task_of_it_is_judged(c
 
 def test_an_edit_is_kept_per_task_and_field(conn):  # noqa: F811
     from tuneloop_mining.fix import Edit
-    db.save_edits(conn, "o1", [Edit("t1", "input", "sha1", "new words"), Edit("t1", "replay", "sha2", [{"x": 1}])],
-                  fix_key="t1", fix_version=1)
+
+    db.save_edits(
+        conn,
+        "o1",
+        [Edit("t1", "input", "sha1", "new words"), Edit("t1", "replay", "sha2", [{"x": 1}])],
+        fix_key="t1",
+        fix_version=1,
+    )
     db.save_edits(conn, "o1", [Edit("t1", "input", "sha3", "newer words")], fix_key="t1", fix_version=2)
     got = sorted(db.edits(conn, "o1", "t1"), key=lambda e: e.field)
-    assert [(e.field, e.original_sha, e.value) for e in got] == [("input", "sha3", "newer words"),
-                                                                ("replay", "sha2", [{"x": 1}])]
+    assert [(e.field, e.original_sha, e.value) for e in got] == [
+        ("input", "sha3", "newer words"),
+        ("replay", "sha2", [{"x": 1}]),
+    ]
     assert db.edits(conn, "o2", "t1") == []
 
 
@@ -140,6 +212,16 @@ def test_a_fixed_task_does_not_hold_up_the_next(conn):  # noqa: F811
     judged(conn, first, "fix")
     judged(conn, second, "fix")
     job = claim_fix(conn)
-    db.finish_fix(conn, job, status="ok", actions=[], result={}, model="m", reasons=[], input_tokens=0, output_tokens=0,
-                  seconds=0.1)
+    db.finish_fix(
+        conn,
+        job,
+        status="ok",
+        actions=[],
+        result={},
+        model="m",
+        reasons=[],
+        input_tokens=0,
+        output_tokens=0,
+        seconds=0.1,
+    )
     assert claim_fix(conn).task_key == second

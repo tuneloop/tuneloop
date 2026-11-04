@@ -21,10 +21,14 @@ SIGNALS = {"task_type": ["coding:implement", "coding:debug"], "complexity": ["tr
 
 def with_document(c, session, *turns):
     """`session`'s document: one developer message per request, in order."""
-    events = [{"kind": "user", "isSidechain": False, "requestId": r, "text": t, "blocks": [{"type": "text", "text": t}]}
-              for r, t in turns]
-    c.execute("update session_blobs set gz = %s where session_id = %s",
-              (gzip.compress(json.dumps({"sessionId": session, "events": events}).encode()), session))
+    events = [
+        {"kind": "user", "isSidechain": False, "requestId": r, "text": t, "blocks": [{"type": "text", "text": t}]}
+        for r, t in turns
+    ]
+    c.execute(
+        "update session_blobs set gz = %s where session_id = %s",
+        (gzip.compress(json.dumps({"sessionId": session, "events": events}).encode()), session),
+    )
 
 
 class Classifier:
@@ -32,15 +36,22 @@ class Classifier:
     at `cost` a session, under `fingerprint`."""
 
     def __init__(self, labels, fingerprint="fp_1", signals=SIGNALS, cost=0.5, on_call=None):
-        self.labels, self.fingerprint, self.signals, self.cost, self.on_call = labels, fingerprint, signals, cost, on_call
+        self.labels, self.fingerprint, self.signals, self.cost, self.on_call = (
+            labels,
+            fingerprint,
+            signals,
+            cost,
+            on_call,
+        )
         self.calls = []
 
     def __call__(self, org_id, sessions):
         self.calls.append(list(sessions))
         if self.on_call:
             self.on_call(len(self.calls))
-        return mine.Answer(self.fingerprint, self.signals, self.cost * len(sessions),
-                           {s: self.labels.get(s, {}) for s in sessions})
+        return mine.Answer(
+            self.fingerprint, self.signals, self.cost * len(sessions), {s: self.labels.get(s, {}) for s in sessions}
+        )
 
 
 def setup(c, sessions, size=10):
@@ -54,8 +65,10 @@ def setup(c, sessions, size=10):
 
 
 def candidates(c):
-    return c.execute("select session_id, first_request_id, last_request_id, turns, task_type, fingerprint, "
-                     "segmenter_version from tr_candidates order by session_id, first_request_id").fetchall()
+    return c.execute(
+        "select session_id, first_request_id, last_request_id, turns, task_type, fingerprint, "
+        "segmenter_version from tr_candidates order by session_id, first_request_id"
+    ).fetchall()
 
 
 def test_the_routers_answer_reads_as_the_fixture_says():
@@ -75,13 +88,19 @@ def test_a_datasets_sessions_are_labelled_and_segmented_into_candidates(conn):  
     ds = setup(conn, ["s1", "s2"])
     with_document(conn, "s1", ("r1", "add the endpoint"), ("r2", "and its test"), ("r3", "why does it fail?"))
     with_document(conn, "s2", ("q1", "fix the writer"))
-    label = Classifier({"s1": {"r1": {"task_type": "coding:implement"}, "r2": None, "r3": {"task_type": "coding:debug"}},
-                        "s2": {"q1": {"task_type": "coding:debug"}}})
+    label = Classifier(
+        {
+            "s1": {"r1": {"task_type": "coding:implement"}, "r2": None, "r3": {"task_type": "coding:debug"}},
+            "s2": {"q1": {"task_type": "coding:debug"}},
+        }
+    )
 
     assert mine.mine_one(conn, ds, label) == "dataset o1 d1: ready"
-    assert candidates(conn) == [("s1", "r1", "r2", 2, "coding:implement", "fp_1", SEGMENTER_VERSION),
-                                ("s1", "r3", "r3", 1, "coding:debug", "fp_1", SEGMENTER_VERSION),
-                                ("s2", "q1", "q1", 1, "coding:debug", "fp_1", SEGMENTER_VERSION)]
+    assert candidates(conn) == [
+        ("s1", "r1", "r2", 2, "coding:implement", "fp_1", SEGMENTER_VERSION),
+        ("s1", "r3", "r3", 1, "coding:debug", "fp_1", SEGMENTER_VERSION),
+        ("s2", "q1", "q1", 1, "coding:debug", "fp_1", SEGMENTER_VERSION),
+    ]
     assert status(conn, "d1") == ("ready", None, 1.0, True), "each session's labels paid for"
     assert sorted(label.calls) == [[], ["s1"], ["s2"]], "the question first, then a session at a time"
     assert conn.execute("select count(*) from dataset_sessions where segmented_at is null").fetchone()[0] == 0
@@ -93,8 +112,9 @@ def test_mining_stops_at_the_batch_that_holds_enough_candidates(conn):  # noqa: 
     ds = setup(conn, sessions, size=1)  # 2.5 candidates asked for: three
     for s in sessions:
         with_document(conn, s, (f"{s}-a", "a"), (f"{s}-b", "b"))
-    label = Classifier({s: {f"{s}-a": {"task_type": "coding:implement"}, f"{s}-b": {"task_type": "coding:debug"}}
-                        for s in sessions})
+    label = Classifier(
+        {s: {f"{s}-a": {"task_type": "coding:implement"}, f"{s}-b": {"task_type": "coding:debug"}} for s in sessions}
+    )
 
     assert mine.mine_one(conn, ds, label) == "dataset o1 d1: ready"
     assert len(label.calls) == 1 + mine.BATCH, "one batch held enough"
@@ -104,7 +124,9 @@ def test_mining_stops_at_the_batch_that_holds_enough_candidates(conn):  # noqa: 
 def test_a_question_with_no_task_type_is_refused_before_anything_is_labelled(conn):  # noqa: F811
     ds = setup(conn, ["s1"])
     label = Classifier({}, signals={"complexity": ["trivial"]})
-    assert mine.mine_one(conn, ds, label) == "dataset o1 d1: refused (its signals have no `task_type` to split tasks on)"
+    assert (
+        mine.mine_one(conn, ds, label) == "dataset o1 d1: refused (its signals have no `task_type` to split tasks on)"
+    )
     assert label.calls == [[]]
     assert status(conn, "d1")[:2] == ("failed", "its signals have no `task_type` to split tasks on")
 
@@ -114,6 +136,7 @@ def test_a_refusal_ends_the_dataset_and_a_failure_queues_it_again(conn):  # noqa
 
     def refuses(org_id, sessions):
         raise mine.Refused("the organization has published no configuration")
+
     mine.mine_one(conn, ds, refuses)
     assert status(conn, "d1")[:2] == ("failed", "the organization has published no configuration")
 
@@ -122,6 +145,7 @@ def test_a_refusal_ends_the_dataset_and_a_failure_queues_it_again(conn):  # noqa
 
     def breaks(org_id, sessions):
         raise RuntimeError("router labels failed: connection refused")
+
     assert mine.mine_one(conn, ds, breaks).startswith("dataset o1 d1: failed (RuntimeError: router labels failed")
     assert status(conn, "d1")[0] == "queued"
 
@@ -147,8 +171,11 @@ def test_a_worker_that_lost_its_lease_stops_without_a_say_in_how_the_dataset_end
     def taken_over(n):
         if n == 2:  # while the first session is being labelled
             conn.execute("update datasets set claimed_at = now() + interval '1 second'")
-    label = Classifier({"s1": {"r1": {"task_type": "coding:implement"}}, "s2": {"q1": {"task_type": "coding:debug"}}},
-                       on_call=taken_over)
+
+    label = Classifier(
+        {"s1": {"r1": {"task_type": "coding:implement"}}, "s2": {"q1": {"task_type": "coding:debug"}}},
+        on_call=taken_over,
+    )
 
     assert mine.mine_one(conn, ds, label) == "dataset o1 d1: lost its lease"
     assert len(label.calls) == 2, "it stopped at its next write"
@@ -168,6 +195,7 @@ def test_a_session_whose_document_went_is_done_with_nothing_cut(conn):  # noqa: 
 def test_the_worker_mines_a_queued_dataset(conn, tmp_path):  # noqa: F811
     from tuneloop_mining import worker
     from tuneloop_mining.blobs import LocalBlobs
+
     org(conn, "o1")
     key_of(conn, "o1", "k1", "u1")
     rebuilt_session(conn, "o1", "s1", "k1", 1)
@@ -177,8 +205,9 @@ def test_the_worker_mines_a_queued_dataset(conn, tmp_path):  # noqa: F811
     url = f"{URL}{'&' if '?' in URL else '?'}options=-csearch_path%3D{schema}"
     label = Classifier({"s1": {"r1": {"task_type": "coding:implement"}}})
 
-    worker.run(worker.Settings(database_url=url, mirror_dir=str(tmp_path)), LocalBlobs(tmp_path), None, once=True,
-               label=label)
+    worker.run(
+        worker.Settings(database_url=url, mirror_dir=str(tmp_path)), LocalBlobs(tmp_path), None, once=True, label=label
+    )
     # Ready, and then done at once: an organization with no sandbox setup has no task to wait on.
     assert status(conn, "d1")[0] in ("ready", "done")
     assert status(conn, "d1")[2] == 0.5, "its session's labels paid for"

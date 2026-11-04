@@ -56,8 +56,12 @@ class Usage:
     cache_write: int = 0
 
     def add(self, other: Usage) -> Usage:
-        return Usage(self.input + other.input, self.output + other.output, self.cache_read + other.cache_read,
-                     self.cache_write + other.cache_write)
+        return Usage(
+            self.input + other.input,
+            self.output + other.output,
+            self.cache_read + other.cache_read,
+            self.cache_write + other.cache_write,
+        )
 
 
 @dataclass
@@ -69,6 +73,7 @@ class Answer:
 @dataclass
 class Reply:
     """One streamed reply, put back together."""
+
     blocks: list[dict]
     stop_reason: str | None
     usage: Usage
@@ -81,17 +86,37 @@ class Refused(ModelError):
 
 
 class Model:
-    def __init__(self, gateway_url: str, key: str, model: str, dataset: str | None = None, timeout: float = 900,
-                 retries: int = 2, backoff: float = 2.0):
+    def __init__(
+        self,
+        gateway_url: str,
+        key: str,
+        model: str,
+        dataset: str | None = None,
+        timeout: float = 900,
+        retries: int = 2,
+        backoff: float = 2.0,
+    ):
         self.url = gateway_url.rstrip("/") + "/v1/messages"
         self.model, self.timeout, self.retries, self.backoff = model, timeout, retries, backoff
-        self.headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json",
-                        "x-tuneloop-synthetic": "mining",
-                        **({"x-tuneloop-dataset": dataset} if dataset else {})}
+        self.headers = {
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+            "x-tuneloop-synthetic": "mining",
+            **({"x-tuneloop-dataset": dataset} if dataset else {}),
+        }
         self.session = requests.Session()
 
-    def structured(self, system: str, context: list[str], prompt: str, tool: dict, *, effort: str = "medium",
-                   max_tokens: int = 32000) -> Answer:
+    def structured(
+        self,
+        system: str,
+        context: list[str],
+        prompt: str,
+        tool: dict,
+        *,
+        effort: str = "medium",
+        max_tokens: int = 32000,
+    ) -> Answer:
         """`tool` is {name, description, input_schema}; the answer is its call's
         input. The last three non-empty `context` blocks end cache entries:
         put what changes least first."""
@@ -112,8 +137,14 @@ class Model:
         while True:
             reply = self._turn(body)
             used = used.add(reply.usage)
-            call = next((b for b in reply.blocks if b["type"] == "tool_use" and b.get("name") == tool["name"]
-                         and not b.get("cut")), None)
+            call = next(
+                (
+                    b
+                    for b in reply.blocks
+                    if b["type"] == "tool_use" and b.get("name") == tool["name"] and not b.get("cut")
+                ),
+                None,
+            )
             if call is not None:
                 return Answer(call["input"], used)
             if reply.stop_reason == "max_tokens" and not grown:  # thinking counts against the limit
@@ -123,8 +154,9 @@ class Model:
             if missed == 2:
                 raise ModelError(f"{self.model} answered without calling {tool['name']}, twice")
 
-    def converse(self, system: str, messages: list[dict], tools: list[dict], *, effort: str = "medium",
-                 max_tokens: int = 32000) -> Reply:
+    def converse(
+        self, system: str, messages: list[dict], tools: list[dict], *, effort: str = "medium", max_tokens: int = 32000
+    ) -> Reply:
         """One turn of an agent's conversation: the reply as it came, so it
         can be sent back with the next turn (thinking keeps its signature).
         The caller keeps the messages, and marks where they cache."""
@@ -156,14 +188,21 @@ class Model:
 
     def ping(self) -> None:
         """One small call: that the key works and the gateway serves the model."""
-        self._ask({"model": self.model, "max_tokens": 8, "stream": True,
-                   "messages": [{"role": "user", "content": "Reply with OK."}]})
+        self._ask(
+            {
+                "model": self.model,
+                "max_tokens": 8,
+                "stream": True,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+            }
+        )
 
     def _ask(self, body: dict) -> Reply:
         for attempt in range(self.retries + 1):
             try:
-                with self.session.post(self.url, headers=self.headers, json=body, stream=True,
-                                       timeout=(30, self.timeout)) as r:
+                with self.session.post(
+                    self.url, headers=self.headers, json=body, stream=True, timeout=(30, self.timeout)
+                ) as r:
                     if r.status_code != 200:
                         raise Refused(r.status_code, _message(r))
                     # UTF-8 whatever the headers say: `requests` takes a bare
@@ -198,8 +237,12 @@ def _read(lines) -> Reply:
         kind = event.get("type")
         if kind == "message_start":
             u = event["message"].get("usage") or {}
-            usage = Usage(u.get("input_tokens") or 0, u.get("output_tokens") or 0,
-                          u.get("cache_read_input_tokens") or 0, u.get("cache_creation_input_tokens") or 0)
+            usage = Usage(
+                u.get("input_tokens") or 0,
+                u.get("output_tokens") or 0,
+                u.get("cache_read_input_tokens") or 0,
+                u.get("cache_creation_input_tokens") or 0,
+            )
         elif kind == "content_block_start":
             blocks[event["index"]] = dict(event["content_block"])
         elif kind == "content_block_delta":
@@ -219,9 +262,12 @@ def _read(lines) -> Reply:
             stop = event["delta"].get("stop_reason") or stop
             # The final count, as Anthropic reports it; a translated stream may restate the input too.
             u = event.get("usage") or {}
-            usage = Usage(u.get("input_tokens") or usage.input, u.get("output_tokens") or usage.output,
-                          u.get("cache_read_input_tokens") or usage.cache_read,
-                          u.get("cache_creation_input_tokens") or usage.cache_write)
+            usage = Usage(
+                u.get("input_tokens") or usage.input,
+                u.get("output_tokens") or usage.output,
+                u.get("cache_read_input_tokens") or usage.cache_read,
+                u.get("cache_creation_input_tokens") or usage.cache_write,
+            )
         elif kind == "error":
             raise ModelError(f"the stream ended in an error: {event['error'].get('message')}")
     # A tool call's input is read once the reply says why it stopped: one cut

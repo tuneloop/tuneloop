@@ -43,7 +43,7 @@ if len(args) >= 2 and args[0] == "-f" and "%" in args[1]:
 real = next(p for p in ("/usr/bin/stat", "/bin/stat") if os.path.exists(p))
 os.execv(real, ["stat", *args])
 """,
-    "python": "#!/bin/sh\nexec python3 \"$@\"\n",
+    "python": '#!/bin/sh\nexec python3 "$@"\n',
     **{name: "#!/bin/sh\nexit 0\n" for name in ("open", "pbcopy", "osascript", "say", "afplay", "terminal-notifier")},
     "pbpaste": "#!/bin/sh\nexit 0\n",
 }

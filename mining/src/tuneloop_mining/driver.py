@@ -109,13 +109,22 @@ ASIDE = os.path.join(WORK, "aside")  # repos the session made, set aside while t
 MAX_FILE = 2_000_000  # bytes: a larger file of the starting state stays in the image only
 CLIP = 2000
 REDACT = None  # the planner's pattern for key-like strings (plan["redact"])
-FAKETIME_LIB = next((p for p in ("/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1",
-                                 "/usr/lib/aarch64-linux-gnu/faketime/libfaketime.so.1") if os.path.exists(p)), None)
+FAKETIME_LIB = next(
+    (
+        p
+        for p in (
+            "/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1",
+            "/usr/lib/aarch64-linux-gnu/faketime/libfaketime.so.1",
+        )
+        if os.path.exists(p)
+    ),
+    None,
+)
 
 
 def clip(s, n=CLIP):
     s = s or ""
-    return s if len(s) <= n else s[: n // 2] + f"\n…[{len(s) - n} chars]…\n" + s[-n // 2:]
+    return s if len(s) <= n else s[: n // 2] + f"\n…[{len(s) - n} chars]…\n" + s[-n // 2 :]
 
 
 def masked(text):
@@ -153,7 +162,9 @@ class Trees:
     scratch index per checkout, so the checkout's own index is never touched."""
 
     def __init__(self, roots):
-        self.roots = [r for r in roots if os.path.isdir(os.path.join(r, ".git")) or os.path.isfile(os.path.join(r, ".git"))]
+        self.roots = [
+            r for r in roots if os.path.isdir(os.path.join(r, ".git")) or os.path.isfile(os.path.join(r, ".git"))
+        ]
         # A worktree the replay made, by EnterWorktree or a `git worktree add` of its own: its HEAD when found.
         self.made = {}
         # The checkout whose `git worktree list` named it: its repo, which holds its objects once its folder is gone.
@@ -167,7 +178,7 @@ class Trees:
         known = {os.path.realpath(r) for r in self.roots}
         for root in list(self.roots):
             for line in git(root, "worktree", "list", "--porcelain").stdout.splitlines():
-                path = line[len("worktree "):] if line.startswith("worktree ") else None
+                path = line[len("worktree ") :] if line.startswith("worktree ") else None
                 if path and os.path.isdir(path) and os.path.realpath(path) not in known:
                     known.add(os.path.realpath(path))
                     self.roots.append(path)
@@ -206,17 +217,26 @@ class Trees:
             now = self.tree(root)
             before = self.last.get(root)
             if before and now and before != now:
-                out[root] = git(root, "diff-tree", "-r", "--name-status", "--no-renames", before, now).stdout.split("\n")[:200]
+                out[root] = git(root, "diff-tree", "-r", "--name-status", "--no-renames", before, now).stdout.split(
+                    "\n"
+                )[:200]
                 out[root] = [x.replace("\t", " ") for x in out[root] if x]
             self.last[root] = now
         return out
 
     def heads(self):
-        return {root: {"tree": self.tree(root), "head": git(root, "rev-parse", "HEAD").stdout.strip(),
-                       "head_tree": git(root, "rev-parse", "HEAD^{tree}").stdout.strip()} for root in self.roots}
+        return {
+            root: {
+                "tree": self.tree(root),
+                "head": git(root, "rev-parse", "HEAD").stdout.strip(),
+                "head_tree": git(root, "rev-parse", "HEAD^{tree}").stdout.strip(),
+            }
+            for root in self.roots
+        }
 
 
 # --- file edits -----------------------------------------------------------------------------
+
 
 def apply_hunks(content, hunks):
     """Claude Code's structuredPatch: [{oldStart, oldLines, lines: [' ctx', '-old', '+new']}], applied last
@@ -226,9 +246,9 @@ def apply_hunks(content, hunks):
         old = [x[1:] for x in h.get("lines", []) if x[:1] in (" ", "-")]
         new = [x[1:] for x in h.get("lines", []) if x[:1] in (" ", "+")]
         at = max(h.get("oldStart", 1) - 1, 0)
-        if lines[at: at + len(old)] != old:
+        if lines[at : at + len(old)] != old:
             return None
-        lines[at: at + len(old)] = new
+        lines[at : at + len(old)] = new
     return "\n".join(lines)
 
 
@@ -241,10 +261,16 @@ def edit(step):
         if masked(content) != original:
             status, why = "noted", "the file differed from the (redacted) original the edit recorded"
     elif original is not None and content != original:
-        status, why = "resynced", "the file differed from the original the edit recorded" if content is not None \
-            else "the file was missing; the edit recorded its original"
+        status, why = (
+            "resynced",
+            "the file differed from the original the edit recorded"
+            if content is not None
+            else "the file was missing; the edit recorded its original",
+        )
         content = original
-    edits = step.get("edits") or [{"old": step.get("old"), "new": step.get("new"), "replace_all": step.get("replace_all")}]
+    edits = step.get("edits") or [
+        {"old": step.get("old"), "new": step.get("new"), "replace_all": step.get("replace_all")}
+    ]
     for e in edits:
         old, new = e.get("old") or "", e.get("new") or ""
         if content is None and not old:
@@ -254,7 +280,11 @@ def edit(step):
         elif content is not None and new and new in content:
             why = (why + "; " if why else "") + "already in"  # the commit the tree moved to holds it
         else:
-            patched = apply_hunks(content, step["hunks"]) if step.get("hunks") and content is not None and len(edits) == 1 else None
+            patched = (
+                apply_hunks(content, step["hunks"])
+                if step.get("hunks") and content is not None and len(edits) == 1
+                else None
+            )
             if patched is None:
                 return "diverged", "missing file" if content is None else "old text not found"
             content, why = patched, (why + "; " if why else "") + "applied from the recorded hunks"
@@ -315,8 +345,13 @@ def check_read(step, may_reset=True):
     covered the whole file, so it never puts a file back."""
     path, want = step["path"], step["content"]
     content = read(path)
-    whole = step.get("total") is not None and step.get("start", 1) == 1 and step.get("lines") == step["total"] \
-        and not step.get("redacted") and may_reset
+    whole = (
+        step.get("total") is not None
+        and step.get("start", 1) == 1
+        and step.get("lines") == step["total"]
+        and not step.get("redacted")
+        and may_reset
+    )
     if step.get("redacted"):
         content = masked(content)  # compared as recorded; a file is never put back from a redacted read
     if content is None:
@@ -326,7 +361,7 @@ def check_read(step, may_reset=True):
         return "diverged", "missing file"
     lines = content.split("\n")
     at = max(step.get("start", 1) - 1, 0)
-    got = "\n".join(lines[at: at + (step.get("lines") or 0)])
+    got = "\n".join(lines[at : at + (step.get("lines") or 0)])
     if got.rstrip("\n") == want.rstrip("\n"):
         return "ok", ""
     if whole:
@@ -336,6 +371,7 @@ def check_read(step, may_reset=True):
 
 
 # --- shell -----------------------------------------------------------------------------------
+
 
 def existing(path):
     """The path, or its nearest folder that exists."""
@@ -356,13 +392,26 @@ def shell(step, state, faketime):
     cwd = state["cwd"] if os.path.isdir(state["cwd"]) else existing(state["home"])
     command = step["command"] if step.get("error") else new_branches(step["command"])
     with open(SCRIPT, "w") as f:
-        f.write(f"[ -n \"$ZSH_VERSION\" ] && setopt nonomatch noextendedglob nobareglobqual\ntrap 'pwd -P > {CWD_FILE}' EXIT\n"
-                f"cd {shlex.quote(cwd)} || exit 97\n{command}\n")
-    env = {**os.environ, "PATH": f"{SHIMS}:{os.environ.get('PATH', '')}", "GIT_EDITOR": "true", "EDITOR": "true",
-           "VISUAL": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat", "GIT_PAGER": "cat",
-           # the sandbox has no network: toolchains that would download (rustup's auto-install, cargo's index) fail
-           # at once rather than retrying to the step's timeout
-           "RUSTUP_AUTO_INSTALL": "0", "RUSTUP_MAX_RETRIES": "0", "CARGO_NET_OFFLINE": "true", "CARGO_NET_RETRY": "0"}
+        f.write(
+            f"[ -n \"$ZSH_VERSION\" ] && setopt nonomatch noextendedglob nobareglobqual\ntrap 'pwd -P > {CWD_FILE}' EXIT\n"
+            f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
+        )
+    env = {
+        **os.environ,
+        "PATH": f"{SHIMS}:{os.environ.get('PATH', '')}",
+        "GIT_EDITOR": "true",
+        "EDITOR": "true",
+        "VISUAL": "true",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PAGER": "cat",
+        "GIT_PAGER": "cat",
+        # the sandbox has no network: toolchains that would download (rustup's auto-install, cargo's index) fail
+        # at once rather than retrying to the step's timeout
+        "RUSTUP_AUTO_INSTALL": "0",
+        "RUSTUP_MAX_RETRIES": "0",
+        "CARGO_NET_OFFLINE": "true",
+        "CARGO_NET_RETRY": "0",
+    }
     if faketime and FAKETIME_LIB and step.get("time"):
         env.update({"LD_PRELOAD": FAKETIME_LIB, "FAKETIME": "@" + step["time"], "FAKETIME_DONT_FAKE_MONOTONIC": "1"})
     try:
@@ -372,9 +421,15 @@ def shell(step, state, faketime):
     shell_bin = state["shell"]
     t0 = time.time()
     with open(STDOUT, "w") as out:
-        p = subprocess.Popen([shell_bin, "-f", SCRIPT] if shell_bin.endswith("zsh") else [shell_bin, SCRIPT],
-                             stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=cwd,
-                             start_new_session=True)
+        p = subprocess.Popen(
+            [shell_bin, "-f", SCRIPT] if shell_bin.endswith("zsh") else [shell_bin, SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        )
         try:
             rc = p.wait(timeout=step.get("timeout") or 600)
         except subprocess.TimeoutExpired:
@@ -410,6 +465,7 @@ def worktree(step, state):
 
 
 # --- the run ------------------------------------------------------------------------------
+
 
 def inside(plan, path, trees=None):
     """In a checkout: one the plan names, or a worktree the replay made (`trees`)."""
@@ -492,7 +548,11 @@ def restore_made(plan, trees):
         made = c["path"] + ".replayed"
         # the session's own work is what its run left uncommitted; what it committed, the real history holds (the run's
         # version of a committed file may have drifted, and is no part of the starting state)
-        head = git(c["path"], "rev-parse", "-q", "--verify", "HEAD").stdout.strip() if os.path.isdir(os.path.join(c["path"], ".git")) else ""
+        head = (
+            git(c["path"], "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+            if os.path.isdir(os.path.join(c["path"], ".git"))
+            else ""
+        )
         own = ""
         if head:
             env = {**os.environ, "GIT_INDEX_FILE": os.path.join(IDX, "made-" + re.sub(r"\W", "_", c["path"]))}
@@ -506,13 +566,25 @@ def restore_made(plan, trees):
             patch = os.path.join(WORK, "made-" + re.sub(r"\W", "_", c["path"]) + ".patch")
             with open(patch, "w") as f:
                 f.write(own)
-            ok = not own or git(c["path"], "apply", "--whitespace=nowarn", patch).returncode == 0 or \
-                git(c["path"], "apply", "--3way", "--whitespace=nowarn", patch).returncode == 0
+            ok = (
+                not own
+                or git(c["path"], "apply", "--whitespace=nowarn", patch).returncode == 0
+                or git(c["path"], "apply", "--3way", "--whitespace=nowarn", patch).returncode == 0
+            )
             git(c["path"], "reset", "-q")
-            out[c["path"]] = {"how": "its uncommitted work carried onto the repo as the image has it",
-                              "files": len(re.findall(r"^diff --git ", own, re.M)), "applied": ok}
+            out[c["path"]] = {
+                "how": "its uncommitted work carried onto the repo as the image has it",
+                "files": len(re.findall(r"^diff --git ", own, re.M)),
+                "applied": ok,
+            }
         else:  # the run made no repository there: every file it left is laid over the real checkout
-            subprocess.run(["bash", "-c", f"cd {shlex.quote(made)} && tar cf - --exclude=./.git . | (cd {shlex.quote(c['path'])} && tar xf -)"])
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"cd {shlex.quote(made)} && tar cf - --exclude=./.git . | (cd {shlex.quote(c['path'])} && tar xf -)",
+                ]
+            )
             out[c["path"]] = {"how": "the files the run left, laid over the repo as the image has it"}
         subprocess.run(["rm", "-rf", made])
     trees.changed()
@@ -529,8 +601,13 @@ def mark_start(plan, trees, current=None):
     for root in sorted(trees.roots, key=lambda r: r == current):
         tree = trees.tree(root)
         head = git(root, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
-        env = {**os.environ, "GIT_AUTHOR_NAME": "replay", "GIT_AUTHOR_EMAIL": "replay@tuneloop",
-               "GIT_COMMITTER_NAME": "replay", "GIT_COMMITTER_EMAIL": "replay@tuneloop"}
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "replay",
+            "GIT_AUTHOR_EMAIL": "replay@tuneloop",
+            "GIT_COMMITTER_NAME": "replay",
+            "GIT_COMMITTER_EMAIL": "replay@tuneloop",
+        }
         if plan.get("started"):
             env.update(GIT_AUTHOR_DATE=f"{plan['started']} +0000", GIT_COMMITTER_DATE=f"{plan['started']} +0000")
         args = ["commit-tree", tree, "-m", "start"] + (["-p", head] if head else [])
@@ -606,8 +683,11 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
             elif kind == "move":
                 rec_ = carry(step["checkout"], step["to"], trees)
                 trees.changed()
-                rec.update(status="ok" if rec_ else "diverged", why=f"moved to {step['to'][:9]}" if rec_ else "commit not here",
-                           moved=rec_)
+                rec.update(
+                    status="ok" if rec_ else "diverged",
+                    why=f"moved to {step['to'][:9]}" if rec_ else "commit not here",
+                    moved=rec_,
+                )
             elif kind == "exit_worktree":
                 if step.get("remove") and os.path.isdir(state["cwd"]):
                     trees.changed()  # its tree as it is left: the edits since the last command are in nothing else
@@ -627,16 +707,25 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                     got = git(state["cwd"], "rev-parse", "HEAD^{tree}").stdout.strip()
                     rec["commit_tree"] = "same" if got == step["expect_tree"] else "differs"
                     if got != step["expect_tree"]:
-                        rec["commit_diff"] = git(state["cwd"], "diff", "--stat", step["expect_tree"], got).stdout[-1500:] \
-                            if git(state["cwd"], "cat-file", "-e", step["expect_tree"]).returncode == 0 else "the recorded commit is not here"
+                        rec["commit_diff"] = (
+                            git(state["cwd"], "diff", "--stat", step["expect_tree"], got).stdout[-1500:]
+                            if git(state["cwd"], "cat-file", "-e", step["expect_tree"]).returncode == 0
+                            else "the recorded commit is not here"
+                        )
                 if status != "ok":
-                    rec.update(command=clip(step["command"], 600), out=clip(output, 1500), recorded=clip(step.get("result"), 1500))
+                    rec.update(
+                        command=clip(step["command"], 600),
+                        out=clip(output, 1500),
+                        recorded=clip(step.get("result"), 1500),
+                    )
             else:
                 rec.update(status="skipped", why=f"unknown step {kind}")
         except Exception as e:  # a step the driver could not take is a divergence, not the end of the run
             rec.update(status="diverged", why=f"driver error: {type(e).__name__}: {e}")
         if rec.get("status") in ("diverged", "resynced") and rec.get("path") and not inside(plan, rec["path"], trees):
-            rec["status"] = "noted"  # outside every checkout (the harness's own files, scratch space): not the tree's state
+            rec["status"] = (
+                "noted"  # outside every checkout (the harness's own files, scratch space): not the tree's state
+            )
         rec.setdefault("secs", round(time.time() - t0, 2))
         log.write(json.dumps(rec) + "\n")
         log.flush()
@@ -661,10 +750,12 @@ def ended(home, names, removed=None):
     out = {}
     for rel in names:
         if removed:
-            got = subprocess.run(["git", "-C", removed[0], "cat-file", "blob", f"{removed[1]}:{rel}"], capture_output=True)
+            got = subprocess.run(
+                ["git", "-C", removed[0], "cat-file", "blob", f"{removed[1]}:{rel}"], capture_output=True
+            )
             if got.returncode:
                 continue
-            data = got.stdout[:ENDED_MAX + 1]
+            data = got.stdout[: ENDED_MAX + 1]
         else:
             try:
                 with open(os.path.join(home, rel), "rb") as f:
@@ -691,20 +782,29 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     phase = plan.get("phase", "before")
     faketime = plan.get("faketime", True)
-    state = {"cwd": plan["cwd"], "home": plan.get("home") or plan["cwd"],
-             "shell": "/usr/bin/zsh" if os.path.exists("/usr/bin/zsh") else "/bin/bash"}
+    state = {
+        "cwd": plan["cwd"],
+        "home": plan.get("home") or plan["cwd"],
+        "shell": "/usr/bin/zsh" if os.path.exists("/usr/bin/zsh") else "/bin/bash",
+    }
     notes = prepare(plan) if phase == "before" else []
     trees = Trees([c["path"] for c in plan["checkouts"] if not c.get("remove")])
     trees.discover()  # phase task: the worktrees phase before made are in the snapshot
     trees.changed()
     there = set(trees.roots)
     with open(os.path.join(OUT, f"log-{phase}.jsonl"), "w") as log:
-        log.write(json.dumps({"phase": phase, "prepare": notes, "faketime": bool(faketime and FAKETIME_LIB),
-                              "shell": state["shell"]}) + "\n")
+        log.write(
+            json.dumps(
+                {"phase": phase, "prepare": notes, "faketime": bool(faketime and FAKETIME_LIB), "shell": state["shell"]}
+            )
+            + "\n"
+        )
         if phase == "task":
             start = {root: trees.tree(root) for root in trees.roots}
         outside = run_steps(plan, plan["steps"], state, trees, log, phase, faketime)
-    trees.roots = [r for r in dict.fromkeys([*trees.roots, *[c["path"] for c in plan["checkouts"]]]) if os.path.isdir(r)]
+    trees.roots = [
+        r for r in dict.fromkeys([*trees.roots, *[c["path"] for c in plan["checkouts"]]]) if os.path.isdir(r)
+    ]
     trees.discover()
     if phase == "before":
         # Where the task starts: the checkout the shell is in (a worktree entered, a `cd` into one), else the plan's.
@@ -712,8 +812,11 @@ def main():
         made = restore_made(plan, trees)
         marks = mark_start(plan, trees, current)
         export_state(plan, marks, outside, trees)
-        json.dump({"cwd": state["cwd"], "made": made, "marks": marks, "task_checkout": current,
-                   "worktrees": trees.made}, open(os.path.join(OUT, "before.json"), "w"), indent=1)
+        json.dump(
+            {"cwd": state["cwd"], "made": made, "marks": marks, "task_checkout": current, "worktrees": trees.made},
+            open(os.path.join(OUT, "before.json"), "w"),
+            indent=1,
+        )
         return
     end = {**trees.gone(), **{root: trees.tree(root) for root in trees.roots}}
     # A worktree the task made starts from the commit it was made at.
@@ -723,14 +826,31 @@ def main():
     home = task_checkout(plan, start, end, trees.at)
     if start.get(home) and end.get(home):
         with open(os.path.join(OUT, "reference.patch"), "w") as f:
-            f.write(git(trees.at(home), "diff", "--binary", "--no-color", "--no-renames", start[home], end[home]).stdout)
+            f.write(
+                git(trees.at(home), "diff", "--binary", "--no-color", "--no-renames", start[home], end[home]).stdout
+            )
         names = changed_names(trees.at(home), start[home], end[home], "--diff-filter=d")
-        json.dump(ended(home, names, None if os.path.isdir(home) else (trees.at(home), end[home])),
-                  open(os.path.join(OUT, "ended.json"), "w"))
-    others = {root: changed_names(trees.at(root), start[root], end[root])
-              for root in end if root != home and start.get(root) and start[root] != end[root]}
-    json.dump({"cwd": state["cwd"], "checkout": home, "made": made, "start": start, "end": end,
-               "other_checkouts_changed": others}, open(os.path.join(OUT, "task.json"), "w"), indent=1)
+        json.dump(
+            ended(home, names, None if os.path.isdir(home) else (trees.at(home), end[home])),
+            open(os.path.join(OUT, "ended.json"), "w"),
+        )
+    others = {
+        root: changed_names(trees.at(root), start[root], end[root])
+        for root in end
+        if root != home and start.get(root) and start[root] != end[root]
+    }
+    json.dump(
+        {
+            "cwd": state["cwd"],
+            "checkout": home,
+            "made": made,
+            "start": start,
+            "end": end,
+            "other_checkouts_changed": others,
+        },
+        open(os.path.join(OUT, "task.json"), "w"),
+        indent=1,
+    )
 
 
 def task_checkout(plan, start, end, at=lambda root: root):
@@ -742,6 +862,7 @@ def task_checkout(plan, start, end, at=lambda root: root):
         if start.get(root) and tree and start[root] != tree:
             changed[root] = len(changed_names(at(root), start[root], tree))
     return max(changed, key=lambda r: (changed[r], len(r))) if changed else plan["task_checkout"]
+
 
 if __name__ == "__main__":
     sys.exit(main())

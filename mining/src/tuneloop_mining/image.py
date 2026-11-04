@@ -37,8 +37,10 @@ INSTALL_TIMEOUT = 3600
 # it whatever the base image: an identity for the commits a replay makes (the
 # session's own, `start`), and every checkout trusted, since a tar unpacked as
 # root keeps its files' owners.
-GIT_SYSTEM = ("git config --system user.name replay && git config --system user.email replay@tuneloop "
-              "&& git config --system advice.detachedHead false && git config --system --add safe.directory '*'")
+GIT_SYSTEM = (
+    "git config --system user.name replay && git config --system user.email replay@tuneloop "
+    "&& git config --system advice.detachedHead false && git config --system --add safe.directory '*'"
+)
 
 
 def _git(repo: Path, *args: str, env: dict | None = None, check: bool = True) -> str:
@@ -74,9 +76,19 @@ def fill_mirror(mirror: Mirror, revs: list[str]) -> int:
         raise RuntimeError(f"git rev-list failed: {listed.stderr.strip()[:300]}")
     missing = [line[1:] for line in listed.stdout.splitlines() if line.startswith("?")]
     if missing:
-        fetched = mirror.run("-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "origin", "--no-tags",
-                             "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin",
-                             input="\n".join(missing) + "\n")
+        fetched = mirror.run(
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "-q",
+            "origin",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+            input="\n".join(missing) + "\n",
+        )
         if fetched.returncode:
             raise RuntimeError(f"git fetch into the mirror failed: {fetched.stderr.strip()[:300]}")
     return len(missing)
@@ -93,8 +105,17 @@ def build_checkout(start: Checkout, started: float, into: Path) -> dict[str, str
     fill_mirror(mirror, [start.commit, *sorted(set(tips.values()))])
     # Any commit by hash, from a mirror that only advertises its branches.
     upload = "git -c uploadpack.allowAnySHA1InWant=true upload-pack"
-    _git(into, "fetch", "-q", "--no-tags", f"--upload-pack={upload}", str(mirror.path), start.commit,
-         *sorted(set(tips.values())), env=mirror.env())
+    _git(
+        into,
+        "fetch",
+        "-q",
+        "--no-tags",
+        f"--upload-pack={upload}",
+        str(mirror.path),
+        start.commit,
+        *sorted(set(tips.values())),
+        env=mirror.env(),
+    )
     for name, tip in tips.items():
         _git(into, "update-ref", f"refs/remotes/origin/{name}", tip)
     _git(into, "checkout", "-q", "-B", branch, start.commit)
@@ -119,12 +140,20 @@ def checkout_tar(start: Checkout, started: float) -> bytes:
 def needs_pack(mirror: Mirror, needs: list[str], have: list[str]) -> bytes:
     """The objects of `needs` that `have` doesn't reach, as a pack for the
     sandbox's `git index-pack`. Empty when there are none."""
-    objects = subprocess.run(["git", "-C", str(mirror.path), "rev-list", "--objects", *needs, "--not", *have],
-                             capture_output=True, text=True, env=mirror.env())
+    objects = subprocess.run(
+        ["git", "-C", str(mirror.path), "rev-list", "--objects", *needs, "--not", *have],
+        capture_output=True,
+        text=True,
+        env=mirror.env(),
+    )
     if objects.returncode or not objects.stdout.strip():
         return b""
-    pack = subprocess.run(["git", "-C", str(mirror.path), "pack-objects", "--stdout", "-q"],
-                          input=objects.stdout.encode(), capture_output=True, env=mirror.env())
+    pack = subprocess.run(
+        ["git", "-C", str(mirror.path), "pack-objects", "--stdout", "-q"],
+        input=objects.stdout.encode(),
+        capture_output=True,
+        env=mirror.env(),
+    )
     if pack.returncode:
         raise RuntimeError(f"git pack-objects failed: {pack.stderr.decode(errors='replace')[:300]}")
     return pack.stdout
@@ -137,15 +166,20 @@ def install_script(path: str, steps: list[str], started: float) -> str:
     q = shlex.quote
     lines = [f"{GIT_SYSTEM} || exit 96", f"cd {q(path)} || exit 97"]
     for i, step in enumerate(steps):
-        lines.append(f"( {step} ) > /tmp/install-{i}.log 2>&1 || echo \"[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log)\"")
+        lines.append(
+            f'( {step} ) > /tmp/install-{i}.log 2>&1 || echo "[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log)"'
+        )
     when = int(started)
-    lines.append(f"cd {q(path)} && git add -A && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
-                 "git commit -qm start --allow-empty --no-verify && git tag -f start && git reset -q base")
+    lines.append(
+        f"cd {q(path)} && git add -A && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
+        "git commit -qm start --allow-empty --no-verify && git tag -f start && git reset -q base"
+    )
     return "\n".join(lines)
 
 
-def session_snapshot(provider: Provider, base_image: str, start: Checkout, started: float,
-                     labels: dict[str, str] | None = None) -> tuple[str, dict]:
+def session_snapshot(
+    provider: Provider, base_image: str, start: Checkout, started: float, labels: dict[str, str] | None = None
+) -> tuple[str, dict]:
     """Make the session's snapshot; (its reference, what was installed)."""
     t0 = time.time()
     with tempfile.TemporaryDirectory() as tmp:

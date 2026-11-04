@@ -17,20 +17,37 @@ SNAPSHOT_VERSION = 2
 
 def snapshotted(c, org="o1", session="s1", n=1, status="ok", version=SNAPSHOT_VERSION, provider="docker"):
     """A task snapshot of candidate `n`, under the key the snapshot claim gives it."""
-    key = db.snapshot_key(session, "main", f"{session}-r{n}", f"{session}-r{n}", "coding:implement", provider, None, version)
-    c.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
-              "provider, status, version, state, summary) values (%s, %s, %s, 'main', %s, %s, 'coding:implement', %s, %s, "
-              "%s, '{}', %s)", (org, key, session, f"{session}-r{n}", f"{session}-r{n}", provider, status, version,
-                                json.dumps({"start": {"repo": "acme/router", "path": "/r"}})))
+    key = db.snapshot_key(
+        session, "main", f"{session}-r{n}", f"{session}-r{n}", "coding:implement", provider, None, version
+    )
+    c.execute(
+        "insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
+        "provider, status, version, state, summary) values (%s, %s, %s, 'main', %s, %s, 'coding:implement', %s, %s, "
+        "%s, '{}', %s)",
+        (
+            org,
+            key,
+            session,
+            f"{session}-r{n}",
+            f"{session}-r{n}",
+            provider,
+            status,
+            version,
+            json.dumps({"start": {"repo": "acme/router", "path": "/r"}}),
+        ),
+    )
     return key
 
 
 def with_model(c, org="o1", seconds_ago=120):
     """The org's mining model and key, saved `seconds_ago`: long enough by
     default for its key to have reached the gateway."""
-    c.execute("update org_sandbox set mining_model = 'bedrock/claude-opus-5-5', mining_key_id = 'k1', "
-              "mining_key = '{\"nonce\": \"n\"}', updated_at = now() - make_interval(secs => %s) "
-              "where org_id = %s", (seconds_ago, org))
+    c.execute(
+        "update org_sandbox set mining_model = 'bedrock/claude-opus-5-5', mining_key_id = 'k1', "
+        'mining_key = \'{"nonce": "n"}\', updated_at = now() - make_interval(secs => %s) '
+        "where org_id = %s",
+        (seconds_ago, org),
+    )
 
 
 def test_a_task_whose_snapshot_is_ok_is_claimed_once_for_drafting(conn):  # noqa: F811
@@ -41,9 +58,12 @@ def test_a_task_whose_snapshot_is_ok_is_claimed_once_for_drafting(conn):  # noqa
     job = db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION)
     assert (job.session_id, job.first_request_id, job.snapshot_key, job.dataset_id) == ("s1", "s1-r1", key, "d1")
     assert (job.task_type, job.turns, job.labels) == ("coding:implement", 1, {})
-    assert db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION) is None, "running, and the other dropped"
-    assert db.claim_draft(conn, draft_version=2, snapshot_version=SNAPSHOT_VERSION).task_key == job.task_key, \
+    assert db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION) is None, (
+        "running, and the other dropped"
+    )
+    assert db.claim_draft(conn, draft_version=2, snapshot_version=SNAPSHOT_VERSION).task_key == job.task_key, (
         "a new drafting version drafts it again"
+    )
 
 
 def test_no_draft_is_claimed_without_a_mining_model_or_on_an_older_snapshot(conn):  # noqa: F811
@@ -68,7 +88,9 @@ def test_the_snapshot_key_in_python_is_the_claims(conn):  # noqa: F811
     seed(conn)
     conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}'")
     t = db.claim_task(conn, version=SNAPSHOT_VERSION)
-    assert t.key == db.snapshot_key("s1", "main", "s1-r1", "s1-r1", "coding:implement", "modal", "ak-1", SNAPSHOT_VERSION)
+    assert t.key == db.snapshot_key(
+        "s1", "main", "s1-r1", "s1-r1", "coding:implement", "modal", "ak-1", SNAPSHOT_VERSION
+    )
 
 
 def test_no_draft_is_claimed_until_a_new_key_can_have_reached_the_gateway(conn):  # noqa: F811
@@ -106,14 +128,20 @@ def test_a_spec_is_kept_as_a_new_version_only_when_it_changed(conn):  # noqa: F8
     latest = db.latest_draft(conn, "o1", "t1")
     assert (latest.version, latest.stage, latest.spec["task_type"]) == (3, "draft", "coding:debug")
     assert db.latest_draft(conn, "o1", "t1", stage="curated").version == 2
-    assert conn.execute("select parent_version, model from tr_task_drafts where version = 2").fetchone() \
-        == (1, "bedrock/claude-opus-5-5")
+    assert conn.execute("select parent_version, model from tr_task_drafts where version = 2").fetchone() == (
+        1,
+        "bedrock/claude-opus-5-5",
+    )
 
 
 def test_what_classify_calls_found_comes_back_per_session(conn):  # noqa: F811
-    found = Found(classes=[{"tool_id": "a", "outside": True, "kind": "local-db-read", "write": False, "what": "db", "why": "w"},
-                           {"tool_id": "b", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}],
-                  writes=[{"tool_id": "k", "write": True, "why": "an update"}])
+    found = Found(
+        classes=[
+            {"tool_id": "a", "outside": True, "kind": "local-db-read", "write": False, "what": "db", "why": "w"},
+            {"tool_id": "b", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"},
+        ],
+        writes=[{"tool_id": "k", "write": True, "why": "an update"}],
+    )
     db.save_findings(conn, "o1", "s1", "m", found)
     db.save_findings(conn, "o1", "s1", "m", found)  # asked again: kept once
     got = db.findings(conn, "o1", "s1")
@@ -128,9 +156,11 @@ def test_the_drafted_task_is_the_datasets_own_candidate_not_an_older_questions(c
     with_model(conn)
     # The older question's candidate is stored first, as it would have been.
     conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
-    candidate = ("insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, "
-                 "task_type, labels, fingerprint, segmenter_version) values ('o1', 's1', 'main', 's1-r1', 's1-r1', %s, "
-                 "%s, %s, %s, 1)")
+    candidate = (
+        "insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, "
+        "task_type, labels, fingerprint, segmenter_version) values ('o1', 's1', 'main', 's1-r1', 's1-r1', %s, "
+        "%s, %s, %s, 1)"
+    )
     conn.execute(candidate, (3, "coding:explore", '{"task_type": "coding:explore"}', "fa_old"))  # sorts first
     conn.execute(candidate, (1, "coding:implement", "{}", "fp"))
     snapshotted(conn, n=1)

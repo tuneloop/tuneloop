@@ -45,9 +45,31 @@ _OPENCODE_LINE = re.compile(r"^(\d+): ?(.*)$")
 _OPENCODE_END = re.compile(r"\(End of file - total (\d+) lines\)")
 # The harness does not call a line failed when it ends in one of these with exit 1 (no match, a difference, false).
 _NO_MATCH_IS_OK = {"grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "test", "["}
-_NO_FILES = {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "WebFetch", "WebSearch", "AskUserQuestion",
-             "EnterPlanMode", "ExitPlanMode", "Skill", "Glob", "Grep", "LS", "BashOutput", "KillShell", "KillBash",
-             "ToolSearch", "ListMcpResourcesTool", "ReadMcpResourceTool", "SlashCommand", "Monitor", "ScheduleWakeup"}
+_NO_FILES = {
+    "TodoWrite",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "WebFetch",
+    "WebSearch",
+    "AskUserQuestion",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "Skill",
+    "Glob",
+    "Grep",
+    "LS",
+    "BashOutput",
+    "KillShell",
+    "KillBash",
+    "ToolSearch",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "SlashCommand",
+    "Monitor",
+    "ScheduleWakeup",
+}
 # Agents whose shell doesn't keep a `cd` from one command to the next.
 _FRESH_SHELL = {"opencode", "Anthropic", "codex"}
 # What Codex's `exec` programs call that the replay reads: its own tools, and
@@ -107,7 +129,9 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
             step.update(command=lighter, checks_removed=True)
     out = rules.redact(step)
     if out != step:
-        out["redacted"] = True  # the driver compares it with the file redacted the same way, and never puts a file back from it
+        out["redacted"] = (
+            True  # the driver compares it with the file redacted the same way, and never puts a file back from it
+        )
     return out
 
 
@@ -121,8 +145,11 @@ def _step_of(call: Call, ctx: Context) -> dict:
         return {"kind": "skip", "why": "reads credentials"}
     if call.name == "EnterWorktree":
         m = _CREATED.search(call.result) if not call.is_error else None
-        return {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True} if m \
+        return (
+            {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True}
+            if m
             else {"kind": "skip", "why": "failed"}
+        )
     if call.name == "ExitWorktree":
         ok = not call.is_error and call.result.startswith("Exited")
         remove = isinstance(call.input, dict) and call.input.get("action") == "remove"
@@ -133,8 +160,11 @@ def _step_of(call: Call, ctx: Context) -> dict:
         return _read(call, ctx)
     if call.action == "shell":
         return _shell(call, ctx)
-    if call.name in _NO_FILES or call.action in ("search", "task_spawn", "web", "todo", "mcp_call") \
-            or call.name.startswith("mcp__"):
+    if (
+        call.name in _NO_FILES
+        or call.action in ("search", "task_spawn", "web", "todo", "mcp_call")
+        or call.name.startswith("mcp__")
+    ):
         return {"kind": "skip", "why": call.name}
     return {"kind": "skip", "why": f"not rerun: {call.name or call.action}"}
 
@@ -144,8 +174,11 @@ def _edit(call: Call, ctx: Context) -> dict:
         return {"kind": "skip", "why": "the edit failed or was refused"}
     i = call.input if isinstance(call.input, dict) else {}
     if isinstance(call.input, str) or isinstance(i.get("patchText"), str):  # a Codex-style patch envelope
-        return {"kind": "patch", "text": call.input if isinstance(call.input, str) else i["patchText"],
-                "cwd": _workdir(call) or ctx.cwd}
+        return {
+            "kind": "patch",
+            "text": call.input if isinstance(call.input, str) else i["patchText"],
+            "cwd": _workdir(call) or ctx.cwd,
+        }
     raw = _path(call)
     if raw is None:
         return {"kind": "skip", "why": "no path"}
@@ -160,7 +193,7 @@ def _edit(call: Call, ctx: Context) -> dict:
         return {"kind": "skip", "why": f"an edit the replay can't read ({call.name})"}
     if isinstance(i.get("edits"), list):
         return {"kind": "edit", "path": path, "edits": [dict(zip(("old", "new", "replace_all"), p)) for p in pairs]}
-    (old, new, every), = pairs
+    ((old, new, every),) = pairs
     return {"kind": "edit", "path": path, "old": old, "new": new, "replace_all": every}
 
 
@@ -171,8 +204,13 @@ def _read(call: Call, ctx: Context) -> dict:
     lines, total = _numbered(call.result, ctx.source)
     if not lines:
         return {"kind": "skip", "why": "not a text read"}
-    step = {"kind": "read", "path": _abs(raw, ctx, call), "content": "\n".join(t for _, t in lines),
-            "start": lines[0][0], "lines": len(lines)}
+    step = {
+        "kind": "read",
+        "path": _abs(raw, ctx, call),
+        "content": "\n".join(t for _, t in lines),
+        "start": lines[0][0],
+        "lines": len(lines),
+    }
     if total is not None:
         step["total"] = total
     return step
@@ -212,8 +250,15 @@ def _shell(call: Call, ctx: Context) -> dict:
     pull, updating = _PULL.match(cmd), _UPDATING.search(call.result or "")
     if pull and updating:  # no network: the fast-forward its output shows, from the history the sandbox has
         where = f"cd {pull.group(1)} && " if pull.group(1) else ""
-        return {"kind": "shell", "command": f"{where}git merge -q --ff-only {updating.group(2)}", "error": False,
-                "time": when(call.ts), "timeout": 120, "result": call.result[-2000:], "fast_forward": updating.group(2)}
+        return {
+            "kind": "shell",
+            "command": f"{where}git merge -q --ff-only {updating.group(2)}",
+            "error": False,
+            "time": when(call.ts),
+            "timeout": 120,
+            "result": call.result[-2000:],
+            "fast_forward": updating.group(2),
+        }
     ext = rules.outside(call.name, call.action, cmd)
     if ext:
         return {"kind": "skip", "why": f"outside: {ext.kind}"}
@@ -223,8 +268,14 @@ def _shell(call: Call, ctx: Context) -> dict:
     timeout = min(int(ms / 1000 * 2) if isinstance(ms, (int, float)) and ms > 0 else 360, 1800)
     workdir = _workdir(call)
     command = f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd
-    step = {"kind": "shell", "command": command, "error": call.is_error, "time": when(call.ts), "timeout": max(timeout, 120),
-            "result": (call.result or "")[-2000:]}
+    step = {
+        "kind": "shell",
+        "command": command,
+        "error": call.is_error,
+        "time": when(call.ts),
+        "timeout": max(timeout, 120),
+        "result": (call.result or "")[-2000:],
+    }
     last = rules.words((segments(cmd) or [""])[-1])
     if last and last[0] in _NO_MATCH_IS_OK:
         step["ok_codes"] = [0, 1]
@@ -262,6 +313,7 @@ def cap_timeouts(steps: list[dict]) -> None:
 
 # --- where the tree stood ---------------------------------------------------------
 
+
 def probes(steps: list[dict], root: str, roots: list[str]) -> list[dict]:
     """{step, rel, start, lines, content, time} for each read in checkout
     `root` (the deepest holding the path) of a file the session hasn't
@@ -274,11 +326,19 @@ def probes(steps: list[dict], root: str, roots: list[str]) -> list[dict]:
         path = st.get("path") or ""
         if not path.startswith(root.rstrip("/") + "/") or any(path.startswith(d.rstrip("/") + "/") for d in deeper):
             continue
-        rel = path[len(root.rstrip("/")) + 1:]
+        rel = path[len(root.rstrip("/")) + 1 :]
         if rel not in written and not st.get("redacted") and not any(os.path.basename(rel) in cmd for cmd in shell):
             if st["kind"] == "read" and st.get("lines"):
-                out.append({"step": i, "rel": rel, "start": st["start"], "lines": st["lines"], "content": st["content"],
-                            "time": unix_of(st.get("time"))})
+                out.append(
+                    {
+                        "step": i,
+                        "rel": rel,
+                        "start": st["start"],
+                        "lines": st["lines"],
+                        "content": st["content"],
+                        "time": unix_of(st.get("time")),
+                    }
+                )
         if st["kind"] in ("edit", "write"):
             written.add(rel)
     return out
@@ -288,7 +348,7 @@ def fits(text: str | None, probe: dict) -> bool:
     if text is None:
         return False
     at = probe["start"] - 1
-    return "\n".join(text.split("\n")[at: at + probe["lines"]]).rstrip("\n") == probe["content"].rstrip("\n")
+    return "\n".join(text.split("\n")[at : at + probe["lines"]]).rstrip("\n") == probe["content"].rstrip("\n")
 
 
 def _states(repo, extra: list[str], since: int, until: int, rels: list[str]) -> dict[str, tuple[int, dict]]:
@@ -297,7 +357,9 @@ def _states(repo, extra: list[str], since: int, until: int, rels: list[str]) -> 
     --batch-check`. Trees only: a partial clone has them all."""
     out: dict[str, tuple[int, dict]] = {}
     for d in repo.dirs:
-        log = repo.git("log", "--all", "--format=%H %at", f"--since={since}", f"--until={until}", "-n", str(MAX_COMMITS), cwd=d)
+        log = repo.git(
+            "log", "--all", "--format=%H %at", f"--since={since}", f"--until={until}", "-n", str(MAX_COMMITS), cwd=d
+        )
         commits = [(line.split()[0], int(line.split()[1])) for line in log.splitlines() if len(line.split()) == 2]
         for sha in extra:
             t = repo.git("show", "-s", "--format=%at", sha, cwd=d).strip()
@@ -307,8 +369,13 @@ def _states(repo, extra: list[str], since: int, until: int, rels: list[str]) -> 
         if not commits:
             continue
         query = "".join(f"{c}:{rel}\n" for c, _ in commits for rel in rels)
-        res = subprocess.run(["git", "-C", str(d), "cat-file", "--batch-check=%(objectname) %(objecttype)"], input=query,
-                             capture_output=True, text=True, env=repo.env() if hasattr(repo, "env") else None).stdout.splitlines()
+        res = subprocess.run(
+            ["git", "-C", str(d), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            input=query,
+            capture_output=True,
+            text=True,
+            env=repo.env() if hasattr(repo, "env") else None,
+        ).stdout.splitlines()
         k = 0
         for c, t in commits:
             blobs = {}
@@ -404,21 +471,39 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
     if span.isolated:
         return {"drop": "a subagent in a worktree of its own, which the wire doesn't place"}
     # Subagents in worktrees of their own: their edits never touched the session's checkout.
-    isolated = {s.get("agentId") for s in doc.subagents
-                for c in doc.calls if c.id == s.get("toolUseId")
-                and isinstance(c.input, dict) and c.input.get("isolation") == "worktree"}
+    isolated = {
+        s.get("agentId")
+        for s in doc.subagents
+        for c in doc.calls
+        if c.id == s.get("toolUseId") and isinstance(c.input, dict) and c.input.get("isolation") == "worktree"
+    }
     if doc.source == "codex":
         for c in [c for c in span.before if c.agent not in isolated] + span.task:
             if why := _unread(c):
                 return {"drop": why}
     ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
-    openings = sorted(t for e in doc.events if e.get("kind") == "user" and not e.get("agentId")
-                      and e.get("requestId") and (t := unix(e.get("ts"))) is not None)
+    openings = sorted(
+        t
+        for e in doc.events
+        if e.get("kind") == "user"
+        and not e.get("agentId")
+        and e.get("requestId")
+        and (t := unix(e.get("ts"))) is not None
+    )
     turn = lambda ts: sum(1 for t in openings if ts is not None and t <= ts)
 
     def steps(calls, first):
-        return [{"n": first + i, "turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "time": when(c.ts),
-                 **step_of(c, ctx, checks)} for i, c in enumerate(calls)]
+        return [
+            {
+                "n": first + i,
+                "turn": turn(c.ts),
+                "agent": c.agent or "main",
+                "tool": c.name,
+                "time": when(c.ts),
+                **step_of(c, ctx, checks),
+            }
+            for i, c in enumerate(calls)
+        ]
 
     before = steps([c for c in span.before if c.agent not in isolated], 0)
     task = steps(span.task, len(before))
@@ -433,13 +518,34 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
         if found[0][1] != start.commit:
             entry["assumed"], entry["reset_to"] = start.commit, found[0][1]
     for st, sha in sorted(found[1:], reverse=True):  # a move goes in just before the read that shows it
-        before.insert(st, {"n": f"move-{st}", "turn": before[st]["turn"], "agent": "snapshot", "tool": "move",
-                           "kind": "move", "checkout": start.path, "to": sha})
+        before.insert(
+            st,
+            {
+                "n": f"move-{st}",
+                "turn": before[st]["turn"],
+                "agent": "snapshot",
+                "tool": "move",
+                "kind": "move",
+                "checkout": start.path,
+                "to": sha,
+            },
+        )
     needs = {entry["reset_to"], *(sha for _, sha in found)}
     for st in before:
         if st.get("fast_forward") and start.mirror and (full := start.mirror.full_sha(st["fast_forward"])):
             needs.add(full)
-    return {"checkouts": [entry], "before": before, "task": task, "cwd": start.cwd, "home": start.cwd,
-            "task_checkout": start.path, "base": start.commit, "repo": start.repo,
-            "started": int(span.start) if span.start else None, "faketime": True,
-            "redact": rules.SECRET_TEXT.pattern, "user_home": start.home, "needs": sorted(needs)}
+    return {
+        "checkouts": [entry],
+        "before": before,
+        "task": task,
+        "cwd": start.cwd,
+        "home": start.cwd,
+        "task_checkout": start.path,
+        "base": start.commit,
+        "repo": start.repo,
+        "started": int(span.start) if span.start else None,
+        "faketime": True,
+        "redact": rules.SECRET_TEXT.pattern,
+        "user_home": start.home,
+        "needs": sorted(needs),
+    }

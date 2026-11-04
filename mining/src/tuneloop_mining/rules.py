@@ -23,30 +23,104 @@ _CHECK = re.compile(
     r"^(cargo\s+(test|nextest|check|clippy|build|doc|bench|tree|metadata)"
     r"|(npm|pnpm|yarn|bun)\s+(test|run\s+(test|typecheck|type-check|lint|build|check|tsc)[\w:-]*|exec\s+(tsc|vitest|jest|eslint))"
     r"|tsc|vitest|jest|mocha|eslint|mypy|pyright|pytest|ruff\s+check|go\s+(test|vet|build)|make\s+(test|check|lint)"
-    r"|python3?\s+-m\s+(pytest|unittest|mypy|pyright))\b")
+    r"|python3?\s+-m\s+(pytest|unittest|mypy|pyright))\b"
+)
 _WRITES = re.compile(r"(--fix\b|--write\b|\s-u\b|--update|--accept|\bbless\b|INSTA_UPDATE|INSTA_FORCE_PASS)")
 _FORMAT = re.compile(r"^(cargo\s+fmt|prettier|black|ruff\s+format|gofmt|go\s+fmt|rustfmt)\b")
-_RUNNERS = re.compile(r"^(npx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn\s+dlx|uv\s+run|poetry\s+run|timeout\s+\d+[smh]?|time|nice)\s+")
-_QUIET = {"ls", "cat", "head", "tail", "grep", "egrep", "rg", "wc", "echo", "printf", "pwd", "which", "type", "tree", "stat",
-          "file", "du", "df", "sort", "uniq", "cut", "tr", "jq", "diff", "test", "[", "true", "false", "env", "printenv",
-          "date", "whoami", "sleep", "basename", "dirname", "realpath", "readlink", "column", "nl", "less", "more", "cd",
-          "source", ".", "export", "set", "awk", "sed"}
-_QUIET_GIT = {"status", "log", "diff", "show", "rev-parse", "remote", "ls-files", "blame", "grep", "describe", "reflog",
-              "shortlog", "branch"}
+_RUNNERS = re.compile(
+    r"^(npx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn\s+dlx|uv\s+run|poetry\s+run|timeout\s+\d+[smh]?|time|nice)\s+"
+)
+_QUIET = {
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "rg",
+    "wc",
+    "echo",
+    "printf",
+    "pwd",
+    "which",
+    "type",
+    "tree",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "jq",
+    "diff",
+    "test",
+    "[",
+    "true",
+    "false",
+    "env",
+    "printenv",
+    "date",
+    "whoami",
+    "sleep",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "column",
+    "nl",
+    "less",
+    "more",
+    "cd",
+    "source",
+    ".",
+    "export",
+    "set",
+    "awk",
+    "sed",
+}
+_QUIET_GIT = {
+    "status",
+    "log",
+    "diff",
+    "show",
+    "rev-parse",
+    "remote",
+    "ls-files",
+    "blame",
+    "grep",
+    "describe",
+    "reflog",
+    "shortlog",
+    "branch",
+}
 
-SECRET_NAME = re.compile(r"(^|/)(\.env(\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|\.pgpass|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)"
-                         r"|credentials(\.json)?|secrets?(\.[^/]*)?)$", re.I)
-SECRET_TEXT = re.compile(r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}"
-                         r"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-(ant-)?[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
-                         r"|\bABSK[A-Za-z0-9+/=]{20,}|\bAIza[0-9A-Za-z_-]{35}")
+SECRET_NAME = re.compile(
+    r"(^|/)(\.env(\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|\.pgpass|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)"
+    r"|credentials(\.json)?|secrets?(\.[^/]*)?)$",
+    re.I,
+)
+SECRET_TEXT = re.compile(
+    r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-(ant-)?[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\bABSK[A-Za-z0-9+/=]{20,}|\bAIza[0-9A-Za-z_-]{35}"
+)
 # Reading a credential file (not merely using one: `source .env && psql` is fine), or asking for a token outright.
-_CREDENTIAL_FILE = (r"((~|\$HOME|/(?:Users|home)/[^/\s]+)/\.(aws|ssh|gnupg|docker/config\.json|kube/config|netrc|npmrc|pgpass)\b"
-                    r"|[^\s'\"]*\.pem\b|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s/'\"])\.env(\.[\w.-]+)?\b)")
-_READS_CREDENTIALS = re.compile(r"\b(cat|head|tail|less|more|bat|grep|egrep|rg|jq|cp|base64|xxd|od|strings|ls|find|stat|mdfind)"
-                                r"\b[^|;&\n]*" + _CREDENTIAL_FILE)
-_ASKS_FOR_TOKENS = re.compile(r"\b(gh auth token|aws sts get-session-token|aws configure (get|list|export-credentials)|"
-                              r"aws sso get-role-credentials|security find-(generic|internet)-password|printenv)\b|"
-                              r"(^|[;&|]\s*)env\s*($|[|;&])", re.M)
+_CREDENTIAL_FILE = (
+    r"((~|\$HOME|/(?:Users|home)/[^/\s]+)/\.(aws|ssh|gnupg|docker/config\.json|kube/config|netrc|npmrc|pgpass)\b"
+    r"|[^\s'\"]*\.pem\b|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s/'\"])\.env(\.[\w.-]+)?\b)"
+)
+_READS_CREDENTIALS = re.compile(
+    r"\b(cat|head|tail|less|more|bat|grep|egrep|rg|jq|cp|base64|xxd|od|strings|ls|find|stat|mdfind)"
+    r"\b[^|;&\n]*" + _CREDENTIAL_FILE
+)
+_ASKS_FOR_TOKENS = re.compile(
+    r"\b(gh auth token|aws sts get-session-token|aws configure (get|list|export-credentials)|"
+    r"aws sso get-role-credentials|security find-(generic|internet)-password|printenv)\b|"
+    r"(^|[;&|]\s*)env\s*($|[|;&])",
+    re.M,
+)
 _MCP_LOCAL = ("mcp__node_repl__",)
 
 
@@ -76,7 +150,11 @@ def _part(seg: str) -> str:
     """One part of a shell line: `check`, `quiet` (reads only) or `other`
     (anything that may write: a redirect other than to /dev or /tmp, `sed -i`,
     a fixing or updating flag)."""
-    if _WRITES.search(seg) or re.search(r"(?<![0-9&])>>?\s*(?!/dev/|/tmp/|&)\S", seg) or re.search(r"\bsed\s+-i|\btee\b", seg):
+    if (
+        _WRITES.search(seg)
+        or re.search(r"(?<![0-9&])>>?\s*(?!/dev/|/tmp/|&)\S", seg)
+        or re.search(r"\bsed\s+-i|\btee\b", seg)
+    ):
         return "other"
     ws = words(seg)
     if not ws:
@@ -86,8 +164,12 @@ def _part(seg: str) -> str:
         text = _RUNNERS.sub("", text, count=1)
     if _CHECK.match(text) or (_FORMAT.match(text) and "--check" in ws):
         return "check"
-    if ws[0] == "git" and len(ws) > 1 and ws[1] in _QUIET_GIT \
-            and not (ws[1] == "branch" and len(ws) > 2 and not ws[2].startswith("-")):
+    if (
+        ws[0] == "git"
+        and len(ws) > 1
+        and ws[1] in _QUIET_GIT
+        and not (ws[1] == "branch" and len(ws) > 2 and not ws[2].startswith("-"))
+    ):
         return "quiet"
     return "quiet" if ws[0] in _QUIET else "other"
 
@@ -133,7 +215,9 @@ def outside(name: str, action: str, command: str | None) -> External | None:
     if name.startswith("mcp__") and not name.startswith(_MCP_LOCAL):
         server, _, tool = name[5:].partition("__")
         spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|_", " ", tool)
-        return External(f"mcp:{server}", tool, bool(reach.WRITE_HINT.search(spaced)) or tool.startswith(("create", "add")))
+        return External(
+            f"mcp:{server}", tool, bool(reach.WRITE_HINT.search(spaced)) or tool.startswith(("create", "add"))
+        )
     if name in ("WebFetch", "WebSearch", "webfetch", "websearch", "web__run") or action == "web":
         return External("web", name, False)
     if action != "shell" or not command:

@@ -50,7 +50,7 @@ class FakeWS:
             except subprocess.TimeoutExpired as e:
                 out, err, self.code = (e.stdout or b"").decode(), (e.stderr or b"").decode(), 137
         # Small frames, so output arrives over many updates.
-        self.frames = [(1, out[i:i + 4096]) for i in range(0, len(out), 4096)] + [(2, err)]
+        self.frames = [(1, out[i : i + 4096]) for i in range(0, len(out), 4096)] + [(2, err)]
 
     def update(self, timeout=0):
         if self.fake.broken:
@@ -99,9 +99,16 @@ class FakeCluster:
         phase = self.phases.pop(0) if len(self.phases) > 1 else self.phases[0]
         status = {"phase": phase}
         if self.waiting:
-            status["containerStatuses"] = [{
-                "name": "sandbox", "image": "x", "imageID": "", "ready": False, "restartCount": 0,
-                "state": {"waiting": {"reason": self.waiting, "message": "pull access denied"}}}]
+            status["containerStatuses"] = [
+                {
+                    "name": "sandbox",
+                    "image": "x",
+                    "imageID": "",
+                    "ready": False,
+                    "restartCount": 0,
+                    "state": {"waiting": {"reason": self.waiting, "message": "pull access denied"}},
+                }
+            ]
         return client.V1Pod.model_validate({"metadata": {"name": name}, "status": status})
 
     def delete_namespaced_pod(self, name, namespace, grace_period_seconds=None):
@@ -151,12 +158,17 @@ def cluster(tmp_path):
 
 def make(cluster, ours, **kw):
     return KubernetesProvider(
-        snapshots=Snapshots(f"{ours.host}/snaps", Registry()), api=cluster, connect=cluster.connect,
-        scratch=cluster.scratch, sleep=lambda s: None, **kw)
+        snapshots=Snapshots(f"{ours.host}/snaps", Registry()),
+        api=cluster,
+        connect=cluster.connect,
+        scratch=cluster.scratch,
+        sleep=lambda s: None,
+        **kw,
+    )
 
 
 def pod_dict(cluster):
-    (namespace, body), = cluster.pods.values()
+    ((namespace, body),) = cluster.pods.values()
     return namespace, client.ApiClient().sanitize_for_serialization(body)
 
 
@@ -168,10 +180,17 @@ def test_pod_is_isolated_and_limited(cluster, ours, base):
     assert namespace == "sbx"
     name = pod["metadata"]["name"]
     assert pod == {
-        "apiVersion": "v1", "kind": "Pod",
-        "metadata": {"name": name, "namespace": "sbx", "labels": {
-            "tuneloop.dev/org": "o", "tuneloop.dev/sandbox-network": "none",
-            "app.kubernetes.io/managed-by": "tuneloop-mining"}},
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": "sbx",
+            "labels": {
+                "tuneloop.dev/org": "o",
+                "tuneloop.dev/sandbox-network": "none",
+                "app.kubernetes.io/managed-by": "tuneloop-mining",
+            },
+        },
         "spec": {
             "runtimeClassName": "gvisor",
             "nodeSelector": {"pool": "gvisor"},
@@ -180,13 +199,20 @@ def test_pod_is_isolated_and_limited(cluster, ours, base):
             "restartPolicy": "Never",
             "activeDeadlineSeconds": 900,
             "terminationGracePeriodSeconds": 0,
-            "containers": [{
-                "name": "sandbox", "image": base, "imagePullPolicy": "IfNotPresent",
-                "command": ["sleep", "infinity"], "workingDir": "/",
-                "securityContext": {"runAsUser": 0, "runAsGroup": 0},
-                "resources": {"requests": {"cpu": "1500m", "memory": "2048Mi"},
-                              "limits": {"cpu": "1500m", "memory": "2048Mi"}},
-            }],
+            "containers": [
+                {
+                    "name": "sandbox",
+                    "image": base,
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": ["sleep", "infinity"],
+                    "workingDir": "/",
+                    "securityContext": {"runAsUser": 0, "runAsGroup": 0},
+                    "resources": {
+                        "requests": {"cpu": "1500m", "memory": "2048Mi"},
+                        "limits": {"cpu": "1500m", "memory": "2048Mi"},
+                    },
+                }
+            ],
         },
     }
     sb.close()
@@ -202,8 +228,13 @@ def test_network_and_optional_scheduling(cluster, ours, base):
 def test_start_waits_for_running_then_records_a_baseline(cluster, ours, base):
     cluster.phases = ["Pending", "Pending", "Running"]
     sleeps = []
-    provider = KubernetesProvider(snapshots=Snapshots(f"{ours.host}/snaps", Registry()), api=cluster,
-                                  connect=cluster.connect, scratch=cluster.scratch, sleep=sleeps.append)
+    provider = KubernetesProvider(
+        snapshots=Snapshots(f"{ours.host}/snaps", Registry()),
+        api=cluster,
+        connect=cluster.connect,
+        scratch=cluster.scratch,
+        sleep=sleeps.append,
+    )
     provider.start(base)
 
     assert len(sleeps) == 2
@@ -226,9 +257,15 @@ def test_a_pod_that_never_runs_times_out(cluster, ours, base):
     def sleep(s):
         now[0] += s
 
-    provider = KubernetesProvider(snapshots=Snapshots(f"{ours.host}/snaps", Registry()), api=cluster,
-                                  connect=cluster.connect, scratch=cluster.scratch, sleep=sleep,
-                                  clock=lambda: now[0], start_timeout=30)
+    provider = KubernetesProvider(
+        snapshots=Snapshots(f"{ours.host}/snaps", Registry()),
+        api=cluster,
+        connect=cluster.connect,
+        scratch=cluster.scratch,
+        sleep=sleep,
+        clock=lambda: now[0],
+        start_timeout=30,
+    )
     with pytest.raises(SandboxError, match="not running after 30s"):
         provider.start(base)
     assert cluster.pods == {}
@@ -249,8 +286,9 @@ def test_start_copies_a_foreign_image_first(cluster, ours):
 
 def test_exec_collects_every_frame(cluster, ours, base):
     sb = make(cluster, ours).start(base)
-    result = sb.exec("for i in $(seq 3000); do printf 'line %s\\n' $i; done; echo \"$A\" >&2; exit 3",
-                     timeout=20, env={"A": "a b"})
+    result = sb.exec(
+        "for i in $(seq 3000); do printf 'line %s\\n' $i; done; echo \"$A\" >&2; exit 3", timeout=20, env={"A": "a b"}
+    )
 
     assert result.code == 3
     assert result.stdout.splitlines() == [f"line {i}" for i in range(1, 3001)]
@@ -351,7 +389,9 @@ def test_capture_script_in_a_real_container(tmp_path):
         sb.put("/tmp/capture.sh", CAPTURE.encode())
         assert sb.exec("bash /tmp/capture.sh /.tuneloop baseline", timeout=120).code == 0
         sb.put_tar("/srv/repo", tar_of({"a.py": b"1\n"}))  # old mtimes: only ctime says it is new
-        change = "rm /etc/issue && rm -rf /usr/share/doc/apt && rm -rf /var/lib/apt/lists && ln -s /x /var/lib/apt/lists"
+        change = (
+            "rm /etc/issue && rm -rf /usr/share/doc/apt && rm -rf /var/lib/apt/lists && ln -s /x /var/lib/apt/lists"
+        )
         assert sb.exec(change, timeout=30).code == 0
         assert sb.exec("bash /tmp/capture.sh /.tuneloop diff", timeout=300).code == 0
 
@@ -360,6 +400,7 @@ def test_capture_script_in_a_real_container(tmp_path):
             gone = parse_listing(t.extractfile("./gone").read())
         build_layer(str(tmp_path / "layer.tar"), gone, str(tmp_path / "layer.gz"))
         import gzip
+
         with tarfile.open(fileobj=io.BytesIO(gzip.decompress((tmp_path / "layer.gz").read_bytes()))) as t:
             names = set(t.getnames())
         assert {"srv/repo/a.py", "etc/.wh.issue", "usr/share/doc/.wh.apt", "var/lib/apt/lists"} <= names

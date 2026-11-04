@@ -47,7 +47,8 @@ def database_url():
 def query(sql):
     out = subprocess.run(
         ["psql", database_url(), "-At", "-F", "\t", "-c", sql],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     )
     if out.returncode != 0:
         sys.exit(out.stderr.strip())
@@ -73,8 +74,11 @@ def list_records(session, limit):
         from requests where {where}
         order by received_at desc limit {int(limit)}
     """)
-    print("{:<22} {:<15} {:<26} {:>4} {:>9} {:>9} {:>8}  {}".format(
-        "ID", "TIME", "MODEL", "MSGS", "BYTES", "CACHE-R", "CACHE-W", "SESSION/AGENT"))
+    print(
+        "{:<22} {:<15} {:<26} {:>4} {:>9} {:>9} {:>8}  {}".format(
+            "ID", "TIME", "MODEL", "MSGS", "BYTES", "CACHE-R", "CACHE-W", "SESSION/AGENT"
+        )
+    )
     for r in reversed(rows):
         print(f"{r[0]:<22} {r[1]:<15} {r[2][:26]:<26} {r[3]:>4} {r[4]:>9} {r[5]:>9} {r[6]:>8}  {r[7]}/{r[8]}")
 
@@ -90,12 +94,13 @@ def cache_segments(b):
     tools, then system, then messages -- with the breakpoints marked.
 
     Yields (label, serialized_bytes, ttl_or_None) per unit."""
+
     def size(o):
         return len(json.dumps(o, separators=(",", ":")))
 
     def ttl_of(o):
         cc = o.get("cache_control") if isinstance(o, dict) else None
-        return (cc.get("ttl", "5m") if isinstance(cc, dict) else None)
+        return cc.get("ttl", "5m") if isinstance(cc, dict) else None
 
     for i, t in enumerate(b.get("tools") or []):
         yield "tools[{}] {}".format(i, t.get("name", "")), size(t), ttl_of(t)
@@ -113,9 +118,11 @@ def cache_segments(b):
             yield f"messages[{i}]", size(m), ttl_of(m)
             continue
         for j, blk in enumerate(content):
-            yield ("messages[{}].{} {}".format(i, j, blk.get("type", "")
-                                               if isinstance(blk, dict) else ""),
-                   size(blk), ttl_of(blk))
+            yield (
+                "messages[{}].{} {}".format(i, j, blk.get("type", "") if isinstance(blk, dict) else ""),
+                size(blk),
+                ttl_of(blk),
+            )
 
 
 def cache_summary(b, usage=None):
@@ -139,17 +146,18 @@ def cache_summary(b, usage=None):
 
     if usage:
         read, write, five, hour = usage
-        print(f"  response reported:  cache_read {read:,}   cache_write {write:,}"
-              f"   (5m {five:,} / 1h {hour:,})")
+        print(f"  response reported:  cache_read {read:,}   cache_write {write:,}   (5m {five:,} / 1h {hour:,})")
         if read:
-            print(f"  -> the live prefix was {read + write:,} tokens; a switch to another model "
-                  "rebuilds all of it")
+            print(f"  -> the live prefix was {read + write:,} tokens; a switch to another model rebuilds all of it")
 
 
 def outline(b, usage=None):
     print("top-level:", ", ".join(sorted(b)))
-    print("model={} max_tokens={} stream={} thinking={}".format(
-        b.get("model"), b.get("max_tokens"), b.get("stream"), json.dumps(b.get("thinking"))))
+    print(
+        "model={} max_tokens={} stream={} thinking={}".format(
+            b.get("model"), b.get("max_tokens"), b.get("stream"), json.dumps(b.get("thinking"))
+        )
+    )
     meta = b.get("metadata")
     if meta:
         print("metadata:", json.dumps(meta)[:200])
@@ -159,8 +167,10 @@ def outline(b, usage=None):
     tools = b.get("tools") or []
     if tools:
         total = sum(len(json.dumps(t)) for t in tools)
-        print(f"\ntools ({len(tools)}, {total // 1024}KB total): " + ", ".join(
-            "{}({}KB)".format(t.get("name"), len(json.dumps(t)) // 1024) for t in tools))
+        print(
+            f"\ntools ({len(tools)}, {total // 1024}KB total): "
+            + ", ".join("{}({}KB)".format(t.get("name"), len(json.dumps(t)) // 1024) for t in tools)
+        )
 
     system = b.get("system")
     if system is not None:
@@ -190,21 +200,19 @@ def outline(b, usage=None):
                 desc = repr(blk.get("text", "")[:60])
             elif kind == "thinking":
                 desc = "[{}ch thinking, {}ch signature]".format(
-                    len(blk.get("thinking", "")), len(blk.get("signature", "")))
+                    len(blk.get("thinking", "")), len(blk.get("signature", ""))
+                )
             elif kind == "tool_use":
-                desc = "{} input={}b".format(
-                    blk.get("name"), len(json.dumps(blk.get("input", {}))))
+                desc = "{} input={}b".format(blk.get("name"), len(json.dumps(blk.get("input", {}))))
             elif kind == "tool_result":
-                desc = "<- {} {}b".format(
-                    str(blk.get("tool_use_id", ""))[-8:], len(json.dumps(blk.get("content", ""))))
+                desc = "<- {} {}b".format(str(blk.get("tool_use_id", ""))[-8:], len(json.dumps(blk.get("content", ""))))
             else:
                 desc = json.dumps(blk)[:60]
             print(f"  [{i:>2}.{j}] {role:<9} {kind:<12} {desc}{mark}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("id", nargs="?", help="record id, or a unique suffix of one")
     ap.add_argument("--raw", action="store_true", help="print the full JSON body")
     ap.add_argument("--list", action="store_true", help="list recent records instead")
@@ -216,10 +224,11 @@ def main():
         list_records(args.session, args.n)
         return
 
-    rows = query("select id, request_blob, cache_read_tokens, cache_creation_tokens, "
-                 "cache_creation_5m, cache_creation_1h from requests "
-                 "where id like '%{}' and request_blob is not null limit 2"
-                 .format(args.id.replace("'", "")))
+    rows = query(
+        "select id, request_blob, cache_read_tokens, cache_creation_tokens, "
+        "cache_creation_5m, cache_creation_1h from requests "
+        "where id like '%{}' and request_blob is not null limit 2".format(args.id.replace("'", ""))
+    )
     if not rows:
         sys.exit(f"no record matching {args.id}")
     if len(rows) > 1:

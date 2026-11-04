@@ -31,10 +31,10 @@ from typing import BinaryIO
 
 @dataclass(frozen=True)
 class Layer:
-    path: str     # the gzipped layer
-    digest: str   # sha256 of the gzip: the blob's name in the manifest
+    path: str  # the gzipped layer
+    digest: str  # sha256 of the gzip: the blob's name in the manifest
     diff_id: str  # sha256 of the tar: the config's rootfs.diff_ids entry
-    size: int     # bytes of the gzip
+    size: int  # bytes of the gzip
 
 
 def parse_listing(data: bytes) -> list[str]:
@@ -89,8 +89,7 @@ def build_layer(tar_path: str, gone: list[str], out_path: str) -> Layer:
                     info = tarfile.TarInfo(name)
                     info.mode, info.mtime = 0o644, 0
                     t.addfile(info, io.BytesIO(b""))
-    return Layer(out_path, "sha256:" + compressed.sha.hexdigest(), "sha256:" + tar.sha.hexdigest(),
-                 compressed.size)
+    return Layer(out_path, "sha256:" + compressed.sha.hexdigest(), "sha256:" + tar.sha.hexdigest(), compressed.size)
 
 
 def _scan(tar_path: str) -> tuple[int, set[str]]:
@@ -118,4 +117,3 @@ def _copy(src: BinaryIO, dst, n: int) -> None:
             raise ValueError("tar ended early")
         dst.write(chunk)
         n -= len(chunk)
-

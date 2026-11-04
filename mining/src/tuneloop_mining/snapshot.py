@@ -44,9 +44,18 @@ class RunError(Exception):
 
 
 def _driver_plan(plan: dict, phase: str, cwd: str, task_checkout: str | None = None) -> dict:
-    return {"phase": phase, "checkouts": plan["checkouts"], "steps": plan[phase], "cwd": cwd, "home": plan["home"],
-            "task_checkout": task_checkout or plan["task_checkout"], "base": plan["base"], "started": plan["started"],
-            "faketime": plan["faketime"], "redact": plan["redact"]}
+    return {
+        "phase": phase,
+        "checkouts": plan["checkouts"],
+        "steps": plan[phase],
+        "cwd": cwd,
+        "home": plan["home"],
+        "task_checkout": task_checkout or plan["task_checkout"],
+        "base": plan["base"],
+        "started": plan["started"],
+        "faketime": plan["faketime"],
+        "redact": plan["redact"],
+    }
 
 
 def _setup(box) -> None:
@@ -66,15 +75,22 @@ def _files(tar: bytes) -> dict[str, bytes]:
     return out
 
 
-def _phase(box, plan: dict, phase: str, cwd: str, env: dict | None, timeout: int,
-           task_checkout: str | None = None) -> tuple[Exec, dict[str, bytes]]:
+def _phase(
+    box, plan: dict, phase: str, cwd: str, env: dict | None, timeout: int, task_checkout: str | None = None
+) -> tuple[Exec, dict[str, bytes]]:
     box.put("/rerun/plan.json", json.dumps(_driver_plan(plan, phase, cwd, task_checkout)).encode())
     ran = box.exec("python3 /rerun/driver.py", timeout=timeout, env=env)
     return ran, _files(box.get_tar("/rerun/out"))
 
 
-def run(provider: Provider, session_ref: str, plan: dict, pack: bytes = b"", timeout: int = 3 * 3600,
-        labels: dict[str, str] | None = None) -> dict:
+def run(
+    provider: Provider,
+    session_ref: str,
+    plan: dict,
+    pack: bytes = b"",
+    timeout: int = 3 * 3600,
+    labels: dict[str, str] | None = None,
+) -> dict:
     """Both phases in one sandbox, the snapshot between them."""
     t0 = time.time()
     env = {"HOME": plan["user_home"]} if plan.get("user_home") else None
@@ -83,8 +99,9 @@ def run(provider: Provider, session_ref: str, plan: dict, pack: bytes = b"", tim
         _setup(box)
         if pack:
             box.put("/rerun/needs.pack", pack)
-            got = box.exec(f"cd {shlex.quote(plan['task_checkout'])} && git index-pack --stdin < /rerun/needs.pack",
-                           timeout=600)
+            got = box.exec(
+                f"cd {shlex.quote(plan['task_checkout'])} && git index-pack --stdin < /rerun/needs.pack", timeout=600
+            )
             if got.code != 0:
                 raise RunError(f"the commits the replay needs would not go in: {got.stderr[-300:]}")
         ran, before = _phase(box, plan, "before", plan["cwd"], env, timeout)
@@ -105,6 +122,7 @@ def run(provider: Provider, session_ref: str, plan: dict, pack: bytes = b"", tim
 
 
 # --- what came out ------------------------------------------------------------------------------
+
 
 def _records(ran: dict) -> tuple[list[dict], dict]:
     """(every step's record, both phases in order; the before phase's header)."""
@@ -150,8 +168,19 @@ def evidence(mirror, files: dict[str, dict[str, list[str]]], started: int | None
     if mirror is None or not started or not files:
         return {"kept": None, "why": "no repo, start time or lines"}
     since, until = started - 3600, started + LANDING_DAYS * 86400
-    log = mirror.git("log", "--all", "-p", "--unified=0", "--no-color", "--no-renames", "--format=%x00%H",
-                     f"--since={since}", f"--until={until}", "--", *sorted(files)[:200])
+    log = mirror.git(
+        "log",
+        "--all",
+        "-p",
+        "--unified=0",
+        "--no-color",
+        "--no-renames",
+        "--format=%x00%H",
+        f"--since={since}",
+        f"--until={until}",
+        "--",
+        *sorted(files)[:200],
+    )
     committed: dict[str, Counter] = {}
     path, header = None, False
     for line in log.split("\n"):
@@ -186,8 +215,12 @@ def unlanded(ev: dict) -> str | None:
 def _changed_paths(rec: dict) -> set[str]:
     """What a command changed, as paths: its record's `changed` names them by
     checkout and status (`M a.py`)."""
-    return {root.rstrip("/") + "/" + x.split(" ", 1)[1] for root, changed in (rec.get("changed") or {}).items()
-            for x in changed if " " in x}
+    return {
+        root.rstrip("/") + "/" + x.split(" ", 1)[1]
+        for root, changed in (rec.get("changed") or {}).items()
+        for x in changed
+        if " " in x
+    }
 
 
 def start_gate(recs: list[dict], home: str) -> tuple[bool, list[str], list[str]]:
@@ -198,7 +231,7 @@ def start_gate(recs: list[dict], home: str) -> tuple[bool, list[str], list[str]]
     doesn't fit before the task wrote the file. A wrong file the task never
     touches is kept, listed as uncertain."""
     mine = lambda r: str(r.get("path") or "").startswith(home.rstrip("/") + "/")
-    rel = lambda p: p[len(home.rstrip("/")) + 1:]
+    rel = lambda p: p[len(home.rstrip("/")) + 1 :]
     wrong: set[str] = set()
     for r in (r for r in recs if not r.get("in_task")):
         if r.get("path") and mine(r):
@@ -210,7 +243,13 @@ def start_gate(recs: list[dict], home: str) -> tuple[bool, list[str], list[str]]
     touched |= {p for r in recs if r.get("in_task") for p in _changed_paths(r)}
     misfits, written = [], set()
     for r in (r for r in recs if r.get("in_task")):
-        if r.get("path") and mine(r) and r["kind"] in ("read", "edit") and r["status"] == "diverged" and r["path"] not in written:
+        if (
+            r.get("path")
+            and mine(r)
+            and r["kind"] in ("read", "edit")
+            and r["status"] == "diverged"
+            and r["path"] not in written
+        ):
             misfits.append(r)
         if r["kind"] in ("edit", "write", "patch") and r.get("path"):
             written.add(r["path"])
@@ -237,24 +276,45 @@ def verdict(plan: dict, ran: dict, task_type: str, evidence_of=None) -> dict:
     reference = None
     if task_type in CODE_TYPES and patch.strip():
         ev = (evidence_of or (lambda files: {"kept": None, "why": "no repo"}))(mine)
-        misfits = [r for r in recs if r.get("in_task") and r["status"] == "diverged"
-                   and str(r.get("path") or "").startswith(home.rstrip("/") + "/")]
+        misfits = [
+            r
+            for r in recs
+            if r.get("in_task")
+            and r["status"] == "diverged"
+            and str(r.get("path") or "").startswith(home.rstrip("/") + "/")
+        ]
         if misfits:
             reasons.append(f"{len(misfits)} of the task's own steps diverged in its checkout")
         if why := unlanded(ev):
             reasons.append(why)
-        reference = {"patch": patch, "files": sorted(mine), "evidence": ev,
-                     "files_without_evidence": sorted(f for f, d in (ev.get("files") or {}).items() if d["lines"] and not d["kept"])}
+        reference = {
+            "patch": patch,
+            "files": sorted(mine),
+            "evidence": ev,
+            "files_without_evidence": sorted(
+                f for f, d in (ev.get("files") or {}).items() if d["lines"] and not d["kept"]
+            ),
+        }
     diverged = [r for r in recs if r["status"] == "diverged"]
     summary = {
-        "started": plan["started"], "prepare": head.get("prepare"),
+        "started": plan["started"],
+        "prepare": head.get("prepare"),
         "steps": {"before": len(plan["before"]), "task": len(plan["task"])},
-        "stats": {" ".join(k): v for k, v in sorted(Counter(("task" if r.get("in_task") else "before", r["kind"], r["status"])
-                                                              for r in recs).items())},
-        "diverged": {"before": sum(1 for r in diverged if not r.get("in_task")), "task": sum(1 for r in diverged if r.get("in_task"))},
+        "stats": {
+            " ".join(k): v
+            for k, v in sorted(
+                Counter(("task" if r.get("in_task") else "before", r["kind"], r["status"]) for r in recs).items()
+            )
+        },
+        "diverged": {
+            "before": sum(1 for r in diverged if not r.get("in_task")),
+            "task": sum(1 for r in diverged if r.get("in_task")),
+        },
         "resynced": sum(1 for r in recs if r["status"] == "resynced"),
-        "first_divergences": [{k: r.get(k) for k in ("n", "turn", "kind", "in_task", "why", "path", "command") if r.get(k) is not None}
-                              for r in diverged[:12]],
+        "first_divergences": [
+            {k: r.get(k) for k in ("n", "turn", "kind", "in_task", "why", "path", "command") if r.get(k) is not None}
+            for r in diverged[:12]
+        ],
         "uncertain_files": uncertain,
         "shell_secs": round(sum(r.get("secs") or 0 for r in recs if r["kind"] == "shell"), 1),
     }
@@ -285,5 +345,8 @@ def ended_of(ran: dict, blobs: Blobs) -> dict[str, str]:
     as they ended: what a text task's reference is written from. A file named
     like a credential is never kept, as the planner never replays a write of
     one."""
-    return {rel: blobs.put(text.encode()) for rel, text in json.loads(ran["task"].get("ended.json", b"{}")).items()
-            if not rules.SECRET_NAME.search(rel)}
+    return {
+        rel: blobs.put(text.encode())
+        for rel, text in json.loads(ran["task"].get("ended.json", b"{}")).items()
+        if not rules.SECRET_NAME.search(rel)
+    }

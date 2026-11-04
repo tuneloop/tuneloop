@@ -121,7 +121,7 @@ class FakeRegistry:
             # Like a presigned S3 URL: a second credential is an error.
             if h.headers.get("Authorization"):
                 return self._reply(h, 400, b"two credentials")
-            repo, digest = url.path[len("/storage/"):].rsplit("/", 1)
+            repo, digest = url.path[len("/storage/") :].rsplit("/", 1)
             return self._reply(h, 200, self.blobs[(repo, digest)])
 
         if url.path == "/v2/":
@@ -145,7 +145,7 @@ class FakeRegistry:
         if kind == "manifests":
             return self._manifests(h, method, repo, rest, body)
         if rest.startswith("uploads/"):
-            return self._upload(h, method, repo, rest[len("uploads/"):], query, body)
+            return self._upload(h, method, repo, rest[len("uploads/") :], query, body)
         return self._blob(h, method, repo, rest)
 
     def _manifests(self, h, method, repo, ref, body):
@@ -166,8 +166,9 @@ class FakeRegistry:
             return self._error(h, 400, "MANIFEST_UNKNOWN")
         self.manifests[(repo, ref)] = (media_type, body)
         self.manifests[(repo, sha(body))] = (media_type, body)
-        return self._reply(h, 201, b"", headers={"Docker-Content-Digest": sha(body),
-                                                  "Location": f"/v2/{repo}/manifests/{sha(body)}"})
+        return self._reply(
+            h, 201, b"", headers={"Docker-Content-Digest": sha(body), "Location": f"/v2/{repo}/manifests/{sha(body)}"}
+        )
 
     def _blob(self, h, method, repo, digest):
         if (repo, digest) not in self.blobs:
@@ -185,9 +186,16 @@ class FakeRegistry:
                 return self._finish(h, repo, query["digest"], bytearray(body))
             upload = uuid.uuid4().hex
             self.uploads[upload] = bytearray()
-            return self._reply(h, 202, b"", headers={
-                "Location": f"/v2/{repo}/blobs/uploads/{upload}?_state=0",
-                "Docker-Upload-UUID": upload, "Range": "0-0"})
+            return self._reply(
+                h,
+                202,
+                b"",
+                headers={
+                    "Location": f"/v2/{repo}/blobs/uploads/{upload}?_state=0",
+                    "Docker-Upload-UUID": upload,
+                    "Range": "0-0",
+                },
+            )
         data = self.uploads.get(upload)
         if data is None:
             return self._error(h, 404, "BLOB_UPLOAD_UNKNOWN")
@@ -197,9 +205,15 @@ class FakeRegistry:
                 if start != len(data):
                     return self._reply(h, 416, b"out of order")
             data += body
-            return self._reply(h, 202, b"", headers={
-                "Location": f"/v2/{repo}/blobs/uploads/{upload}?_state={len(data)}",
-                "Range": f"0-{len(data) - 1}"})
+            return self._reply(
+                h,
+                202,
+                b"",
+                headers={
+                    "Location": f"/v2/{repo}/blobs/uploads/{upload}?_state={len(data)}",
+                    "Range": f"0-{len(data) - 1}",
+                },
+            )
         data += body  # PUT may carry the last bytes, or all of them
         del self.uploads[upload]
         return self._finish(h, repo, query.get("digest", ""), data)
@@ -208,8 +222,9 @@ class FakeRegistry:
         if sha(bytes(data)) != digest:
             return self._error(h, 400, "DIGEST_INVALID")
         self.blobs[(repo, digest)] = bytes(data)
-        return self._reply(h, 201, b"", headers={"Location": f"/v2/{repo}/blobs/{digest}",
-                                                  "Docker-Content-Digest": digest})
+        return self._reply(
+            h, 201, b"", headers={"Location": f"/v2/{repo}/blobs/{digest}", "Docker-Content-Digest": digest}
+        )
 
     # Auth.
 
@@ -262,6 +277,7 @@ class FakeRegistry:
 
 # Building images.
 
+
 def tar_of(files: dict[str, bytes | None]) -> bytes:
     """A tar; a None value is a directory."""
     buf = io.BytesIO()
@@ -284,13 +300,22 @@ def push_blob(reg: FakeRegistry, repo: str, data: bytes) -> dict:
     return {"size": len(data), "digest": sha(data)}
 
 
-def push_image(reg: FakeRegistry, repo: str, tag: str, files: dict[str, bytes | None], *,
-               oci: bool = False, history: bool = True, platform: str = "amd64") -> str:
+def push_image(
+    reg: FakeRegistry,
+    repo: str,
+    tag: str,
+    files: dict[str, bytes | None],
+    *,
+    oci: bool = False,
+    history: bool = True,
+    platform: str = "amd64",
+) -> str:
     """A one-layer image; returns its manifest digest."""
     layer_tar = tar_of(files)
     layer = gzip.compress(layer_tar, mtime=0)
     config = {
-        "architecture": platform, "os": "linux",
+        "architecture": platform,
+        "os": "linux",
         "config": {"Cmd": ["bash"], "Env": ["PATH=/usr/bin:/bin"]},
         "rootfs": {"type": "layers", "diff_ids": [sha(layer_tar)]},
     }
@@ -310,18 +335,26 @@ def push_image(reg: FakeRegistry, repo: str, tag: str, files: dict[str, bytes | 
     return sha(body)
 
 
-def push_index(reg: FakeRegistry, repo: str, tag: str, files: dict[str, bytes | None], *,
-               oci: bool = False) -> tuple[str, str]:
+def push_index(
+    reg: FakeRegistry, repo: str, tag: str, files: dict[str, bytes | None], *, oci: bool = False
+) -> tuple[str, str]:
     """An arm64 image, an attestation and an amd64 image behind one index,
     in that order; returns (index digest, amd64 manifest digest)."""
     entries = []
     amd64 = ""
     for platform in ("arm64", "unknown", "amd64"):
-        digest = push_image(reg, repo, f"{tag}-{platform}", {**files, f"etc/{platform}": b"x"}, oci=oci,
-                            platform=platform)
+        digest = push_image(
+            reg, repo, f"{tag}-{platform}", {**files, f"etc/{platform}": b"x"}, oci=oci, platform=platform
+        )
         media_type, body = reg.manifests[(repo, digest)]
-        entries.append({"mediaType": media_type, "size": len(body), "digest": digest,
-                        "platform": {"architecture": platform, "os": "unknown" if platform == "unknown" else "linux"}})
+        entries.append(
+            {
+                "mediaType": media_type,
+                "size": len(body),
+                "digest": digest,
+                "platform": {"architecture": platform, "os": "unknown" if platform == "unknown" else "linux"},
+            }
+        )
         if platform == "amd64":
             amd64 = digest
     index = {"schemaVersion": 2, "mediaType": OCI_INDEX if oci else DOCKER_LIST, "manifests": entries}

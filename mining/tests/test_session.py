@@ -12,27 +12,74 @@ def tool_use(id, name, input):
 
 
 def call(id, name, action, input, raw="", second=0, error=False):
-    return {"id": id, "name": name, "action": action, "input": input, "target": {},
-            "result": {"ok": not error, "isError": error, "raw": raw}, "isSidechain": False, "ts": ts(second)}
+    return {
+        "id": id,
+        "name": name,
+        "action": action,
+        "input": input,
+        "target": {},
+        "result": {"ok": not error, "isError": error, "raw": raw},
+        "isSidechain": False,
+        "ts": ts(second),
+    }
 
 
 def document():
     """A main thread of three turns; the second spawns an isolated subagent."""
     return {
-        "source": "claude-code", "sessionId": "s1", "git": {"start": {"source": "claude_code_git_status"}},
+        "source": "claude-code",
+        "sessionId": "s1",
+        "git": {"start": {"source": "claude_code_git_status"}},
         "project": {"cwd": "/r"},
         "events": [
-            {"kind": "user", "requestId": "r1", "ts": ts(1), "isSidechain": False, "blocks": [{"type": "text", "text": "look"}]},
-            {"kind": "assistant", "ts": ts(2), "isSidechain": False,
-             "blocks": [tool_use("c1", "Read", {"file_path": "/r/a.py"})]},
-            {"kind": "user", "requestId": "r2", "ts": ts(10), "isSidechain": False, "blocks": [{"type": "text", "text": "fix it"}]},
-            {"kind": "assistant", "ts": ts(11), "isSidechain": False,
-             "blocks": [tool_use("c2", "Edit", {}), tool_use("c3", "Agent", {"isolation": "worktree"})]},
-            {"kind": "user", "requestId": "rs", "agentId": "ag1", "ts": ts(12), "isSidechain": True,
-             "blocks": [{"type": "text", "text": "review"}]},
-            {"kind": "assistant", "agentId": "ag1", "ts": ts(13), "isSidechain": True,
-             "blocks": [tool_use("c4", "Bash", {"command": "ls"})]},
-            {"kind": "user", "requestId": "r3", "ts": ts(20), "isSidechain": False, "blocks": [{"type": "text", "text": "docs"}]},
+            {
+                "kind": "user",
+                "requestId": "r1",
+                "ts": ts(1),
+                "isSidechain": False,
+                "blocks": [{"type": "text", "text": "look"}],
+            },
+            {
+                "kind": "assistant",
+                "ts": ts(2),
+                "isSidechain": False,
+                "blocks": [tool_use("c1", "Read", {"file_path": "/r/a.py"})],
+            },
+            {
+                "kind": "user",
+                "requestId": "r2",
+                "ts": ts(10),
+                "isSidechain": False,
+                "blocks": [{"type": "text", "text": "fix it"}],
+            },
+            {
+                "kind": "assistant",
+                "ts": ts(11),
+                "isSidechain": False,
+                "blocks": [tool_use("c2", "Edit", {}), tool_use("c3", "Agent", {"isolation": "worktree"})],
+            },
+            {
+                "kind": "user",
+                "requestId": "rs",
+                "agentId": "ag1",
+                "ts": ts(12),
+                "isSidechain": True,
+                "blocks": [{"type": "text", "text": "review"}],
+            },
+            {
+                "kind": "assistant",
+                "agentId": "ag1",
+                "ts": ts(13),
+                "isSidechain": True,
+                "blocks": [tool_use("c4", "Bash", {"command": "ls"})],
+            },
+            {
+                "kind": "user",
+                "requestId": "r3",
+                "ts": ts(20),
+                "isSidechain": False,
+                "blocks": [{"type": "text", "text": "docs"}],
+            },
             {"kind": "assistant", "ts": ts(21), "isSidechain": False, "blocks": [tool_use("c5", "Write", {})]},
         ],
         # As the rebuild writes them: the main thread's calls, then each subagent's.
@@ -82,9 +129,14 @@ def test_a_codex_subagent_whose_task_was_sent_encrypted_is_an_error():
     2026-11-02. Nothing in the session says what the subagent was asked."""
     d = document()
     d["source"] = "codex"
-    d["toolCalls"][2] = call("c3", "spawn_agent", "task_spawn",
-                             {"message": "gAAAAABq47JzP_Unaf_xcSD3", "task_name": "review"},
-                             '{"task_name":"/root/review"}', 11)
+    d["toolCalls"][2] = call(
+        "c3",
+        "spawn_agent",
+        "task_spawn",
+        {"message": "gAAAAABq47JzP_Unaf_xcSD3", "task_name": "review"},
+        '{"task_name":"/root/review"}',
+        11,
+    )
     with pytest.raises(SpanError, match="encrypted"):
         Document(d).span("ag1", "rs", "rs", OPENINGS)
     d["toolCalls"][2]["input"]["message"] = "Review the change."
@@ -105,8 +157,9 @@ def test_a_result_is_the_text_the_model_saw():
 
 def test_turns_open_at_the_developers_messages_and_hold_the_main_threads_calls_and_last_words():
     d = document()
-    d["events"].insert(2, {"kind": "assistant", "ts": ts(3), "isSidechain": False,
-                           "blocks": [{"type": "text", "text": "a.py sets x"}]})
+    d["events"].insert(
+        2, {"kind": "assistant", "ts": ts(3), "isSidechain": False, "blocks": [{"type": "text", "text": "a.py sets x"}]}
+    )
     turns = Document(d).turns(OPENINGS)
     assert [(t.idx, t.request_id) for t in turns] == [(0, "r1"), (1, "r2"), (2, "r3")]
     assert [t.user for t in turns] == ["look", "fix it", "docs"]
@@ -116,8 +169,10 @@ def test_turns_open_at_the_developers_messages_and_hold_the_main_threads_calls_a
 
 def test_a_turn_reads_what_the_developer_wrote_without_reminders():
     d = document()
-    d["events"][0]["blocks"] = [{"type": "text", "text": "<system-reminder>\nnotes\n</system-reminder>"},
-                                {"type": "text", "text": "look   \nat it"}]
+    d["events"][0]["blocks"] = [
+        {"type": "text", "text": "<system-reminder>\nnotes\n</system-reminder>"},
+        {"type": "text", "text": "look   \nat it"},
+    ]
     assert Document(d).turns(OPENINGS)[0].user == "look\nat it"
 
 
@@ -130,14 +185,23 @@ def test_a_message_that_opens_no_turn_or_that_a_rewind_left_is_not_a_turn():
 
 def test_a_subagents_run_is_its_brief_its_calls_and_its_report():
     d = document()
-    d["events"].insert(6, {"kind": "assistant", "agentId": "ag1", "ts": ts(14), "isSidechain": True,
-                           "blocks": [{"type": "text", "text": "looks fine"}]})
+    d["events"].insert(
+        6,
+        {
+            "kind": "assistant",
+            "agentId": "ag1",
+            "ts": ts(14),
+            "isSidechain": True,
+            "blocks": [{"type": "text", "text": "looks fine"}],
+        },
+    )
     run = Document(d).run("ag1")
     assert (run.brief, run.report, ids(run.calls), run.spawn.id) == ("review", "looks fine", ["c4"], "c3")
 
 
 def test_a_write_sets_a_file_and_an_edit_changes_it_even_to_nothing():
     from tuneloop_mining.session import Call, applied, path_of
+
     c = lambda **inp: Call("x", "Edit", "file_write", inp, "", False, 1.0, None, 0)
     assert applied(None, c(file_path="/p", content="keep\nremove\n")) == "keep\nremove\n"
     assert applied("keep\nremove\n", c(file_path="/p", old_string="remove\n", new_string="")) == "keep\n"
@@ -145,14 +209,26 @@ def test_a_write_sets_a_file_and_an_edit_changes_it_even_to_nothing():
     assert applied("a a", c(file_path="/p", old_string="a", new_string="b", replace_all=True)) == "b b"
     assert applied(None, c(file_path="/p", old_string="a", new_string="b")) is None, "an edit of a file never seen"
     assert applied("x", c(file_path="/p", old_string="a", new_string="b")) == "x", "an edit that doesn't fit"
-    assert [path_of(c(file_path="/a")), path_of(c(filePath="/b")), path_of(c(path="/c")), path_of(c(path=3))] == \
-        ["/a", "/b", "/c", None]
+    assert [path_of(c(file_path="/a")), path_of(c(filePath="/b")), path_of(c(path="/c")), path_of(c(path=3))] == [
+        "/a",
+        "/b",
+        "/c",
+        None,
+    ]
 
 
 def test_messages_one_request_placed_are_one_turn_as_the_segmenter_counts_them():
     d = document()
-    d["events"].insert(1, {"kind": "user", "requestId": "r1", "ts": ts(1), "isSidechain": False,
-                           "blocks": [{"type": "text", "text": "additional context"}]})
+    d["events"].insert(
+        1,
+        {
+            "kind": "user",
+            "requestId": "r1",
+            "ts": ts(1),
+            "isSidechain": False,
+            "blocks": [{"type": "text", "text": "additional context"}],
+        },
+    )
     turns = Document(d).turns(OPENINGS)
     assert [t.request_id for t in turns] == ["r1", "r2", "r3"]
     assert turns[0].user == "look\n\nadditional context"
@@ -161,15 +237,19 @@ def test_messages_one_request_placed_are_one_turn_as_the_segmenter_counts_them()
 
 def test_every_edit_shape_the_replay_reads_rebuilds_a_file():
     from tuneloop_mining.session import Call, applied
+
     c = lambda **inp: Call("x", "Edit", "file_write", inp, "", False, 1.0, None, 0)
-    multi = c(file_path="/p", edits=[{"old_string": "a", "new_string": "b"},
-                                     {"old_string": "b", "new_string": "c", "replace_all": True}])
+    multi = c(
+        file_path="/p",
+        edits=[{"old_string": "a", "new_string": "b"}, {"old_string": "b", "new_string": "c", "replace_all": True}],
+    )
     assert applied("a b", multi) == "c c", "a MultiEdit's edits, in order"
     assert applied("a", c(path="/p", oldText="a", newText="b")) == "b", "pi's names"
     assert applied("a", c(file_path="/p", edits=[{"old_string": "a"}])) == "a", "an edit missing its new text"
 
 
 # --- Codex: the calls in an `exec` program ---------------------------------
+
 
 def printed(*results):
     """The blocks an `exec` call printed for one of its calls, as the rebuild gives them."""
@@ -178,11 +258,13 @@ def printed(*results):
 
 def ran(exit_code, output, **more):
     import json
+
     return json.dumps({"chunk_id": "a1", "wall_time_seconds": 0.1, "exit_code": exit_code, "output": output, **more})
 
 
 def running(session_id, output):
     import json
+
     return json.dumps({"chunk_id": "b2", "wall_time_seconds": 1.0, "session_id": session_id, "output": output})
 
 
@@ -192,33 +274,65 @@ def child(id, parent, name, action, input, raw, second, error=False):
 
 def codex_document(calls, subagent_blocks=()):
     return {
-        "source": "codex", "sessionId": "s1", "git": {}, "project": {"cwd": "/r"},
+        "source": "codex",
+        "sessionId": "s1",
+        "git": {},
+        "project": {"cwd": "/r"},
         "events": [
-            {"kind": "user", "requestId": "r1", "ts": ts(1), "isSidechain": False, "blocks": [{"type": "text", "text": "fix it"}]},
+            {
+                "kind": "user",
+                "requestId": "r1",
+                "ts": ts(1),
+                "isSidechain": False,
+                "blocks": [{"type": "text", "text": "fix it"}],
+            },
             {"kind": "assistant", "ts": ts(2), "isSidechain": False, "blocks": [tool_use("e1", "exec", "text(...)")]},
-            {"kind": "user", "requestId": "rs", "agentId": "th_2", "ts": ts(5), "isSidechain": True,
-             "blocks": [{"type": "text", "text": "audit"}]},
-            {"kind": "assistant", "agentId": "th_2", "ts": ts(6), "isSidechain": True,
-             "blocks": [tool_use("e1", "exec", "text(...)"), *subagent_blocks]},
+            {
+                "kind": "user",
+                "requestId": "rs",
+                "agentId": "th_2",
+                "ts": ts(5),
+                "isSidechain": True,
+                "blocks": [{"type": "text", "text": "audit"}],
+            },
+            {
+                "kind": "assistant",
+                "agentId": "th_2",
+                "ts": ts(6),
+                "isSidechain": True,
+                "blocks": [tool_use("e1", "exec", "text(...)"), *subagent_blocks],
+            },
         ],
         "toolCalls": calls,
     }
 
 
 def test_a_call_in_an_exec_program_is_made_by_its_envelopes_thread_in_its_turn():
-    doc = Document(codex_document(
-        [child("e1:0", "e1", "exec_command", "shell", {"cmd": "ls"}, printed(ran(0, "a.py\n")), 2),
-         child("e2:0", "e2", "exec_command", "shell", {"cmd": "pwd"}, printed(ran(0, "/r\n")), 6)],
-        [tool_use("e2", "exec", "text(...)")]))
+    doc = Document(
+        codex_document(
+            [
+                child("e1:0", "e1", "exec_command", "shell", {"cmd": "ls"}, printed(ran(0, "a.py\n")), 2),
+                child("e2:0", "e2", "exec_command", "shell", {"cmd": "pwd"}, printed(ran(0, "/r\n")), 6),
+            ],
+            [tool_use("e2", "exec", "text(...)")],
+        )
+    )
     assert [(c.id, c.parent, c.agent) for c in doc.calls] == [("e1:0", "e1", None), ("e2:0", "e2", "th_2")]
     assert [c.id for c in doc.turns({"r1"})[0].calls] == ["e1:0"]
 
 
 def test_a_call_a_forked_thread_copied_is_the_thread_that_made_it_first():
     """The fork's history holds the parent's `exec` call too: the call is the parent's."""
-    d = codex_document([child("e1:0", "e1", "exec_command", "shell", {"cmd": "ls"}, printed(ran(0, "")), 2),
-                        call("c9", "update_plan", "todo", {}, "", 3)], [tool_use("c9", "update_plan", {})])
-    d["events"].insert(2, {"kind": "assistant", "ts": ts(3), "isSidechain": False, "blocks": [tool_use("c9", "update_plan", {})]})
+    d = codex_document(
+        [
+            child("e1:0", "e1", "exec_command", "shell", {"cmd": "ls"}, printed(ran(0, "")), 2),
+            call("c9", "update_plan", "todo", {}, "", 3),
+        ],
+        [tool_use("c9", "update_plan", {})],
+    )
+    d["events"].insert(
+        2, {"kind": "assistant", "ts": ts(3), "isSidechain": False, "blocks": [tool_use("c9", "update_plan", {})]}
+    )
     doc = Document(d)
     assert [c.agent for c in doc.calls] == [None, None]
     assert doc.run("th_2").calls == []
@@ -226,19 +340,36 @@ def test_a_call_a_forked_thread_copied_is_the_thread_that_made_it_first():
 
 def test_an_exec_programs_call_reads_as_what_its_command_printed():
     settled = '{"i": 1, "status": "fulfilled", "value": ' + ran(2, "no match\n") + "}"
-    d = codex_document([
-        child("e1:0", "e1", "exec_command", "shell", {"cmd": "make"}, printed(ran(1, "boom\n")), 2),
-        child("e1:1", "e1", "exec_command", "shell", {"cmd": "grep x a"}, printed(settled), 2),
-        child("e1:2", "e1", "exec_command", "shell", {"cmd": "npm test"}, printed(running(42, "> test\n")), 2),
-        child("e1:3", "e1", "exec_command", "shell", {"cmd": "npm run dev"}, printed(running(43, "listening\n")), 2),
-        child("e1:4", "e1", "exec_command", "shell", {"cmd": "sleep 60"}, ["aborted by user after 24.4s"], 2),
-        child("e1:5", "e1", "exec_command", "shell", {"cmd": "ls"}, None, 2),
-        # Later polls: this thread's, of `npm test`; another thread's, of a process it shares a number with.
-        child("e2:0", "e2", "write_stdin", "other", {"session_id": 42, "chars": ""}, printed(running(42, "1 passing\n")), 4),
-        child("e2:1", "e2", "write_stdin", "other", {"session_id": 42, "chars": ""}, printed(ran(1, "1 failing\n")), 4),
-        child("e3:0", "e3", "write_stdin", "other", {"session_id": 43, "chars": ""}, printed(ran(0, "")), 6),
-    ], [tool_use("e3", "exec", "text(...)")])
-    d["events"].insert(2, {"kind": "assistant", "ts": ts(4), "isSidechain": False, "blocks": [tool_use("e2", "exec", "text(...)")]})
+    d = codex_document(
+        [
+            child("e1:0", "e1", "exec_command", "shell", {"cmd": "make"}, printed(ran(1, "boom\n")), 2),
+            child("e1:1", "e1", "exec_command", "shell", {"cmd": "grep x a"}, printed(settled), 2),
+            child("e1:2", "e1", "exec_command", "shell", {"cmd": "npm test"}, printed(running(42, "> test\n")), 2),
+            child(
+                "e1:3", "e1", "exec_command", "shell", {"cmd": "npm run dev"}, printed(running(43, "listening\n")), 2
+            ),
+            child("e1:4", "e1", "exec_command", "shell", {"cmd": "sleep 60"}, ["aborted by user after 24.4s"], 2),
+            child("e1:5", "e1", "exec_command", "shell", {"cmd": "ls"}, None, 2),
+            # Later polls: this thread's, of `npm test`; another thread's, of a process it shares a number with.
+            child(
+                "e2:0",
+                "e2",
+                "write_stdin",
+                "other",
+                {"session_id": 42, "chars": ""},
+                printed(running(42, "1 passing\n")),
+                4,
+            ),
+            child(
+                "e2:1", "e2", "write_stdin", "other", {"session_id": 42, "chars": ""}, printed(ran(1, "1 failing\n")), 4
+            ),
+            child("e3:0", "e3", "write_stdin", "other", {"session_id": 43, "chars": ""}, printed(ran(0, "")), 6),
+        ],
+        [tool_use("e3", "exec", "text(...)")],
+    )
+    d["events"].insert(
+        2, {"kind": "assistant", "ts": ts(4), "isSidechain": False, "blocks": [tool_use("e2", "exec", "text(...)")]}
+    )
     doc = Document(d)
     got = {c.id: (c.result, c.exit_code, c.is_error, c.polled, c.left_running) for c in doc.calls}
     assert got == {

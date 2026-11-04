@@ -12,9 +12,14 @@ from kubernetes import client
 from tuneloop_mining.sandbox.kubernetes import NETWORK_LABEL, KubernetesProvider
 
 MANIFESTS = Path(__file__).resolve().parents[2] / "deploy" / "k8s" / "sandboxes.yaml"
-MODELS = {"Namespace": client.V1Namespace, "RuntimeClass": client.V1RuntimeClass,
-          "NetworkPolicy": client.V1NetworkPolicy, "ServiceAccount": client.V1ServiceAccount,
-          "Role": client.V1Role, "RoleBinding": client.V1RoleBinding}
+MODELS = {
+    "Namespace": client.V1Namespace,
+    "RuntimeClass": client.V1RuntimeClass,
+    "NetworkPolicy": client.V1NetworkPolicy,
+    "ServiceAccount": client.V1ServiceAccount,
+    "Role": client.V1Role,
+    "RoleBinding": client.V1RoleBinding,
+}
 
 
 @pytest.fixture(scope="module")

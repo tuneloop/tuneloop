@@ -32,6 +32,7 @@ SPEC_VERSION = 1
 @dataclass
 class Source:
     """Where the task came from: a candidate (`tr_candidates`)."""
+
     session_id: str
     agent_id: str  # 'main', or the subagent whose run it is
     first_request_id: str
@@ -59,6 +60,7 @@ class Prefix:
     before `before_request_id`. A subagent's task has none: it starts from its
     brief. Rendered as plain text where an agent reads it, cut to that agent's
     budget."""
+
     session_id: str
     agent_id: str
     before_request_id: str | None
@@ -69,6 +71,7 @@ class Prefix:
 @dataclass
 class ReplayMessage:
     """A later message of the task, for the user simulator."""
+
     request_id: str
     user: str
     replying_to: str  # the agent's last words before it, clipped
@@ -80,6 +83,7 @@ class CapturedCall:
     """A call to a system the sandbox lacks, up to the task's end: material for
     the environment agent. Its output stays in the session's document, found
     by `tool_id`."""
+
     tool_id: str
     turn: int | None
     in_task: bool
@@ -96,10 +100,11 @@ class CapturedCall:
 @dataclass
 class Reference:
     """What the grader compares against. `data` by kind:
-      code    the snapshot's: {patch_blob, files, evidence, files_without_evidence}
-      text    before curation {final_answer, final_answer_chars, files}; after, {document, source, accepted, problems, raw}
-      claims  {claims: [{claim, citations, central}], document, accepted, problems, raw}  (explore, curated)
-      review  {findings: [...], document, accepted, problems, raw}  (review, curated)"""
+    code    the snapshot's: {patch_blob, files, evidence, files_without_evidence}
+    text    before curation {final_answer, final_answer_chars, files}; after, {document, source, accepted, problems, raw}
+    claims  {claims: [{claim, citations, central}], document, accepted, problems, raw}  (explore, curated)
+    review  {findings: [...], document, accepted, problems, raw}  (review, curated)"""
+
     kind: str  # code | text | claims | review
     status: str  # code: snapshot; else raw | curated
     data: dict

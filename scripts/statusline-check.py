@@ -80,8 +80,7 @@ PLAN_MARKER = "PLANNING-PHASE"
 COMPLEXITY = "substantial"
 
 SYSTEM = [
-    {"type": "text", "text": "You are Claude Code. " + "guidance. " * 200,
-     "cache_control": {"type": "ephemeral"}},
+    {"type": "text", "text": "You are Claude Code. " + "guidance. " * 200, "cache_control": {"type": "ephemeral"}},
 ]
 
 RECEIVED = []
@@ -105,18 +104,22 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
             prompt = ""
 
         label = "coding:plan" if PLAN_MARKER in prompt else "coding:explore"
-        payload = json.dumps({
-            "content": [
-                {"type": "tool_use", "name": "classify_turn",
-                 # Both fields: the tool schema marks them required and sets
-                 # `additionalProperties: false`, so a mock answering with
-                 # `task_type` alone is a `parse` failure and every routed
-                 # assertion below falls through to the default tier.
-                 "input": {"task_type": label,
-                           "complexity": COMPLEXITY}},
-            ],
-            "usage": {"input_tokens": 1200, "output_tokens": 9},
-        }).encode()
+        payload = json.dumps(
+            {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "classify_turn",
+                        # Both fields: the tool schema marks them required and sets
+                        # `additionalProperties: false`, so a mock answering with
+                        # `task_type` alone is a `parse` failure and every routed
+                        # assertion below falls through to the default tier.
+                        "input": {"task_type": label, "complexity": COMPLEXITY},
+                    },
+                ],
+                "usage": {"input_tokens": 1200, "output_tokens": 9},
+            }
+        ).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(payload)))
@@ -141,18 +144,25 @@ class MockAnthropic(BaseHTTPRequestHandler):
             RECEIVED.append(None)
 
         events = [
-            {"type": "message_start", "message": {
-                "id": "msg_sl", "model": "mock", "role": "assistant", "content": [],
-                "usage": {"input_tokens": 10, "output_tokens": 0,
-                          "cache_creation_input_tokens": 4096,
-                          "cache_read_input_tokens": 0}}},
-            {"type": "content_block_start", "index": 0,
-             "content_block": {"type": "text", "text": ""}},
-            {"type": "content_block_delta", "index": 0,
-             "delta": {"type": "text_delta", "text": "ok"}},
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_sl",
+                    "model": "mock",
+                    "role": "assistant",
+                    "content": [],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 0,
+                        "cache_creation_input_tokens": 4096,
+                        "cache_read_input_tokens": 0,
+                    },
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
             {"type": "content_block_stop", "index": 0},
-            {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-             "usage": {"output_tokens": 2}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
             {"type": "message_stop"},
         ]
         self.send_response(200)
@@ -230,10 +240,12 @@ def post(payload):
     request = urllib.request.Request(
         f"http://127.0.0.1:{PORT}/v1/messages",
         data=json.dumps(payload).encode(),
-        headers={"content-type": "application/json",
-                 "x-tuneloop-key": KEY,
-                 "anthropic-version": "2023-06-01",
-                 "x-claude-code-session-id": SESSION},
+        headers={
+            "content-type": "application/json",
+            "x-tuneloop-key": KEY,
+            "anthropic-version": "2023-06-01",
+            "x-claude-code-session-id": SESSION,
+        },
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         headers = dict(response.headers)
@@ -265,13 +277,13 @@ def get_route(session_id, headers=None):
 
 def run_script(stdin, env_extra, cache_dir):
     """`deploy/statusline.sh` exactly as Claude Code runs it: JSON on stdin."""
-    env = {"PATH": os.environ.get("PATH", ""),
-           "HOME": os.environ.get("HOME", ""),
-           "TUNELOOP_STATUSLINE_CACHE_DIR": cache_dir}
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        "TUNELOOP_STATUSLINE_CACHE_DIR": cache_dir,
+    }
     env.update(env_extra)
-    done = subprocess.run([SCRIPT], input=json.dumps(stdin).encode(),
-                          env=env, capture_output=True,
-                          timeout=30)
+    done = subprocess.run([SCRIPT], input=json.dumps(stdin).encode(), env=env, capture_output=True, timeout=30)
     return done.returncode, done.stdout.decode().strip()
 
 
@@ -283,9 +295,11 @@ def statusline(env_extra, cache_dir, session_id=SESSION, model_id="tuneloop-auto
     the one after it shows the answer. Asserting on the first would be testing
     a different program.
     """
-    stdin = {"session_id": session_id,
-             "model": {"id": model_id, "display_name": model_id},
-             "cost": {"total_cost_usd": 12.34}}
+    stdin = {
+        "session_id": session_id,
+        "model": {"id": model_id, "display_name": model_id},
+        "cost": {"total_cost_usd": 12.34},
+    }
     code, first = run_script(stdin, env_extra, cache_dir)
     if code != 0:
         return code, first
@@ -310,13 +324,15 @@ def main():
     config = CONFIG.format(upstream=upstream_port, classifier=classifier_port)
 
     env = dict(os.environ)
-    env.update({
-        "ROUTER_BIND": f"127.0.0.1:{PORT}",
-        "ROUTER_SPOOL_DIR": spool,
-        "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
-        "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
-        "RUST_LOG": "warn",
-    })
+    env.update(
+        {
+            "ROUTER_BIND": f"127.0.0.1:{PORT}",
+            "ROUTER_SPOOL_DIR": spool,
+            "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
+            "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
+            "RUST_LOG": "warn",
+        }
+    )
     env.pop("REDIS_URL", None)
 
     base_url = f"http://127.0.0.1:{PORT}"
@@ -332,15 +348,20 @@ def main():
         # Asked first, so that "no decision held" is observed on a lineage that
         # genuinely has none rather than inferred from an unknown session id.
         status, body = get_route(SESSION)
-        failures += [not check(
-            "an unrouted session holds no decision",
-            status == 200 and body.get("state") == "no_decision",
-            f"{status} {body}")]
-        failures += [not check(
-            "a miss names no model rather than a stale one",
-            body is not None and body.get("model") is None
-            and body.get("tier") is None,
-            f"{body}")]
+        failures += [
+            not check(
+                "an unrouted session holds no decision",
+                status == 200 and body.get("state") == "no_decision",
+                f"{status} {body}",
+            )
+        ]
+        failures += [
+            not check(
+                "a miss names no model rather than a stale one",
+                body is not None and body.get("model") is None and body.get("tier") is None,
+                f"{body}",
+            )
+        ]
 
         # --- the round trip --------------------------------------------------
         post(routed_turn(PLAN_MARKER + ": plan the migration"))
@@ -350,147 +371,163 @@ def main():
 
         served = RECEIVED[-1] if RECEIVED else None
         status, pinned = get_route(SESSION)
-        failures += [not check(
-            "the routed request reached an upstream",
-            served is not None, f"{served}")]
-        failures += [not check(
-            "a routed session is pinned",
-            status == 200 and pinned is not None and pinned.get("state") == "pinned",
-            f"{status} {pinned}")]
+        failures += [not check("the routed request reached an upstream", served is not None, f"{served}")]
+        failures += [
+            not check(
+                "a routed session is pinned",
+                status == 200 and pinned is not None and pinned.get("state") == "pinned",
+                f"{status} {pinned}",
+            )
+        ]
 
         endpoint_model = (pinned or {}).get("model")
         # THE assertion. Compared against what the mock received, never against
         # a string written in this file: a lineage-key or tenant-constant drift
         # shows up here and nowhere else.
-        failures += [not check(
-            "the endpoint names the model that actually served",
-            endpoint_model is not None and endpoint_model == served,
-            f"endpoint {endpoint_model} vs upstream {served}")]
-        failures += [not check(
-            "the endpoint carries the task type, which is on no wire",
-            (pinned or {}).get("task_type") == "coding:plan",
-            "{}".format((pinned or {}).get("task_type")))]
+        failures += [
+            not check(
+                "the endpoint names the model that actually served",
+                endpoint_model is not None and endpoint_model == served,
+                f"endpoint {endpoint_model} vs upstream {served}",
+            )
+        ]
+        failures += [
+            not check(
+                "the endpoint carries the task type, which is on no wire",
+                (pinned or {}).get("task_type") == "coding:plan",
+                "{}".format((pinned or {}).get("task_type")),
+            )
+        ]
         # The same argument for the second label: it rides the pin and appears
         # on no wire, so the endpoint is the only thing that can show it. Note
         # it survives a *round trip through the pin encoding* to get here,
         # which no unit test of the endpoint alone would exercise.
-        failures += [not check(
-            "and the complexity, which rode the pin to get here",
-            (pinned or {}).get("predicted_complexity") == COMPLEXITY,
-            "{}".format((pinned or {}).get("predicted_complexity")))]
+        failures += [
+            not check(
+                "and the complexity, which rode the pin to get here",
+                (pinned or {}).get("predicted_complexity") == COMPLEXITY,
+                "{}".format((pinned or {}).get("predicted_complexity")),
+            )
+        ]
 
         tier = (pinned or {}).get("tier") or {}
-        failures += [not check(
-            "the tier is derived at read time, with rank and ladder size",
-            tier.get("id") == "t3" and tier.get("rank") == 2 and tier.get("of") == 3,
-            f"{tier}")]
+        failures += [
+            not check(
+                "the tier is derived at read time, with rank and ladder size",
+                tier.get("id") == "t3" and tier.get("rank") == 2 and tier.get("of") == 3,
+                f"{tier}",
+            )
+        ]
 
         # --- S3, and the agreement between the two halves --------------------
         headers = PROXY_HEADERS[-1] if PROXY_HEADERS else {}
-        failures += [not check(
-            "the proxy response names what served, for clients with no statusline",
-            headers.get("x-tuneloop-route-model") == served,
-            "{}".format(headers.get("x-tuneloop-route-model")))]
-        failures += [not check(
-            "the header and the endpoint agree",
-            headers.get("x-tuneloop-route-model") == endpoint_model
-            and headers.get("x-tuneloop-task-type") == (pinned or {}).get("task_type"),
-            "{} / {}".format(headers.get("x-tuneloop-route-model"),
-                             headers.get("x-tuneloop-task-type")))]
+        failures += [
+            not check(
+                "the proxy response names what served, for clients with no statusline",
+                headers.get("x-tuneloop-route-model") == served,
+                "{}".format(headers.get("x-tuneloop-route-model")),
+            )
+        ]
+        failures += [
+            not check(
+                "the header and the endpoint agree",
+                headers.get("x-tuneloop-route-model") == endpoint_model
+                and headers.get("x-tuneloop-task-type") == (pinned or {}).get("task_type"),
+                "{} / {}".format(headers.get("x-tuneloop-route-model"), headers.get("x-tuneloop-task-type")),
+            )
+        ]
 
         # --- auth ------------------------------------------------------------
         status, _ = get_route(SESSION, headers={})
-        failures += [not check(
-            "the endpoint refuses a caller with no credential", status == 401,
-            f"{status}")]
+        failures += [not check("the endpoint refuses a caller with no credential", status == 401, f"{status}")]
         status, _ = get_route(SESSION, headers={"x-tuneloop-key": "tl_sk_wrong"})
-        failures += [not check(
-            "the endpoint refuses a key it does not know", status == 401,
-            f"{status}")]
-        for name, value in [("x-tuneloop-key", KEY), ("x-api-key", KEY),
-                            ("authorization", "Bearer " + KEY)]:
+        failures += [not check("the endpoint refuses a key it does not know", status == 401, f"{status}")]
+        for name, value in [("x-tuneloop-key", KEY), ("x-api-key", KEY), ("authorization", "Bearer " + KEY)]:
             status, _ = get_route(SESSION, headers={name: value})
-            failures += [not check(
-                "the endpoint accepts the key in " + name, status == 200,
-                f"{status}")]
+            failures += [not check("the endpoint accepts the key in " + name, status == 200, f"{status}")]
 
         # --- the script, with the environment CONNECT.md produces ------------
-        documented = {"ANTHROPIC_BASE_URL": base_url,
-                      "ANTHROPIC_CUSTOM_HEADERS": "x-tuneloop-key: " + KEY}
+        documented = {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_CUSTOM_HEADERS": "x-tuneloop-key: " + KEY}
 
         code, line = statusline(documented, cache_dir)
-        failures += [not check(
-            "the script renders the pinned line", code == 0
-            and served in line and "t3" in line and "coding:plan" in line,
-            f"exit {code} -> {line!r}")]
-        failures += [not check(
-            "and the complexity rides alongside the task type, not apart from it",
-            "coding:plan/" + COMPLEXITY in line,
-            f"{line!r}")]
-        failures += [not check(
-            "and quotes no dollar figure, though stdin offered one",
-            "12.34" not in line and "$" not in line, f"{line!r}")]
+        failures += [
+            not check(
+                "the script renders the pinned line",
+                code == 0 and served in line and "t3" in line and "coding:plan" in line,
+                f"exit {code} -> {line!r}",
+            )
+        ]
+        failures += [
+            not check(
+                "and the complexity rides alongside the task type, not apart from it",
+                "coding:plan/" + COMPLEXITY in line,
+                f"{line!r}",
+            )
+        ]
+        failures += [
+            not check(
+                "and quotes no dollar figure, though stdin offered one",
+                "12.34" not in line and "$" not in line,
+                f"{line!r}",
+            )
+        ]
 
         # CONNECT.md's two-header form, one header per line as Claude Code
         # reads the variable, which a key-parsing script gets wrong. The script
         # replays the whole string as headers instead. The comma-separated list
         # CONNECT.md used to show still works here too.
         for name, headers in [
-            ("the two-header form works unchanged",
-             "x-tuneloop-key: " + KEY + "\nx-tuneloop-repo: router"),
-            ("a comma-separated list still works",
-             "x-tuneloop-key: " + KEY + ", x-tuneloop-repo: router"),
+            ("the two-header form works unchanged", "x-tuneloop-key: " + KEY + "\nx-tuneloop-repo: router"),
+            ("a comma-separated list still works", "x-tuneloop-key: " + KEY + ", x-tuneloop-repo: router"),
         ]:
             two_header = dict(documented)
             two_header["ANTHROPIC_CUSTOM_HEADERS"] = headers
             code, line = statusline(two_header, tempfile.mkdtemp(prefix="tlr-sl-two-"))
-            failures += [not check(name, code == 0 and served in line,
-                                   f"exit {code} -> {line!r}")]
+            failures += [not check(name, code == 0 and served in line, f"exit {code} -> {line!r}")]
 
         # The `Authorization: Bearer` fallback, which is what
         # `.claude.env.example` sets.
         token_only = {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_AUTH_TOKEN": KEY}
         code, line = statusline(token_only, tempfile.mkdtemp(prefix="tlr-sl-tok-"))
-        failures += [not check(
-            "the auth-token fallback works", code == 0 and served in line,
-            f"exit {code} -> {line!r}")]
+        failures += [
+            not check("the auth-token fallback works", code == 0 and served in line, f"exit {code} -> {line!r}")
+        ]
 
         # --- the ladder, forced ----------------------------------------------
         # Each rung is a shorter true statement, and none of them may blank the
         # line -- which means a zero exit AND non-empty stdout, since Claude
         # Code blanks on either.
         rungs = [
-            ("no decision held",
-             documented, "sess-never-routed", "no decision held"),
+            ("no decision held", documented, "sess-never-routed", "no decision held"),
             # A closed port: curl fails, and the line says so rather than
             # showing the last model we happened to remember.
-            ("gateway unreachable",
-             {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9",
-              "ANTHROPIC_CUSTOM_HEADERS": "x-tuneloop-key: " + KEY},
-             "sess-unreachable", "?"),
+            (
+                "gateway unreachable",
+                {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "ANTHROPIC_CUSTOM_HEADERS": "x-tuneloop-key: " + KEY},
+                "sess-unreachable",
+                "?",
+            ),
             # Neither credential variable set. The previous implementation of
             # this script exited non-zero here, under `set -u`, and rendered
             # nothing at all.
-            ("neither credential variable set",
-             {"ANTHROPIC_BASE_URL": base_url}, "sess-nocreds", "auto"),
+            ("neither credential variable set", {"ANTHROPIC_BASE_URL": base_url}, "sess-nocreds", "auto"),
         ]
         for label, env_extra, session, expected in rungs:
-            code, line = statusline(
-                env_extra, tempfile.mkdtemp(prefix="tlr-sl-rung-"),
-                session_id=session)
-            failures += [not check(
-                "rung: " + label,
-                code == 0 and line != "" and expected in line,
-                f"exit {code} -> {line!r}")]
+            code, line = statusline(env_extra, tempfile.mkdtemp(prefix="tlr-sl-rung-"), session_id=session)
+            failures += [
+                not check("rung: " + label, code == 0 and line != "" and expected in line, f"exit {code} -> {line!r}")
+            ]
 
         # A named model short-circuits before the network, so this must hold
         # with no credential and no base URL at all.
-        code, line = statusline({}, tempfile.mkdtemp(prefix="tlr-sl-named-"),
-                                model_id="bedrock-claude-opus-5")
-        failures += [not check(
-            "a named model is displayed without asking the gateway",
-            code == 0 and line == "bedrock-claude-opus-5",
-            f"exit {code} -> {line!r}")]
+        code, line = statusline({}, tempfile.mkdtemp(prefix="tlr-sl-named-"), model_id="bedrock-claude-opus-5")
+        failures += [
+            not check(
+                "a named model is displayed without asking the gateway",
+                code == 0 and line == "bedrock-claude-opus-5",
+                f"exit {code} -> {line!r}",
+            )
+        ]
 
     finally:
         proc.terminate()

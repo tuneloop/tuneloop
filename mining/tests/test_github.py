@@ -43,11 +43,16 @@ def test_the_control_plane_signs_the_same_jwt():
     byte for byte. Regenerate the fixture with `npx tsx -e
     "…appJwt('Iv23liTest', pem, 1793000000)"` from `control-plane/` if either
     side's claims change on purpose."""
-    assert github.app_jwt("Iv23liTest", TEST_KEY, 1_793_000_000) == (FIXTURES / "github-app-test-jwt.txt").read_text().strip()
+    assert (
+        github.app_jwt("Iv23liTest", TEST_KEY, 1_793_000_000)
+        == (FIXTURES / "github-app-test-jwt.txt").read_text().strip()
+    )
 
 
 def test_a_pkcs8_key_signs_the_same_and_anything_else_is_refused():
-    assert github.app_jwt("Iv23liTest", TEST_KEY_PKCS8, 1_793_000_000) == github.app_jwt("Iv23liTest", TEST_KEY, 1_793_000_000)
+    assert github.app_jwt("Iv23liTest", TEST_KEY_PKCS8, 1_793_000_000) == github.app_jwt(
+        "Iv23liTest", TEST_KEY, 1_793_000_000
+    )
     with pytest.raises(github.GitHubError, match="not a PEM RSA key"):
         github.app_jwt("Iv23liTest", "not a key", 1_793_000_000)
     with pytest.raises(github.GitHubError):
@@ -82,16 +87,23 @@ def test_a_token_is_asked_for_the_installation_as_the_app_and_read_with_its_expi
 
 
 def test_repos_are_read_a_page_at_a_time_until_the_last():
-    repo = lambda n: {"full_name": f"acme/r{n}", "default_branch": "main",
-                      "clone_url": f"https://github.com/acme/r{n}.git", "archived": n == 0}
-    http = Answers({"total_count": 101, "repositories": [repo(n) for n in range(100)]},
-                   {"total_count": 101, "repositories": [repo(100)]})
+    repo = lambda n: {
+        "full_name": f"acme/r{n}",
+        "default_branch": "main",
+        "clone_url": f"https://github.com/acme/r{n}.git",
+        "archived": n == 0,
+    }
+    http = Answers(
+        {"total_count": 101, "repositories": [repo(n) for n in range(100)]},
+        {"total_count": 101, "repositories": [repo(100)]},
+    )
     repos = app(http).repos(github.Token("ghs_abc", time.time() + 3600))
     assert len(repos) == 101
     assert repos[0] == github.Repo("acme/r0", "main", "https://github.com/acme/r0.git", archived=True)
     assert [u for _, u, _ in http.asked] == [
         "https://api.github.com/installation/repositories?per_page=100&page=1",
-        "https://api.github.com/installation/repositories?per_page=100&page=2"]
+        "https://api.github.com/installation/repositories?per_page=100&page=2",
+    ]
     assert http.asked[0][2]["authorization"] == "Bearer ghs_abc", "as the installation"
     with pytest.raises(github.GitHubError, match="no repositories"):
         app(Answers({"message": "Not Found"})).repos(github.Token("t", time.time() + 3600))

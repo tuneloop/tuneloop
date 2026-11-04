@@ -7,8 +7,12 @@ from tuneloop_mining.curate import TOOLS, curate, reference_kind, render_session
 from tuneloop_mining.draft import Candidate, Snapshot, draft
 from tuneloop_mining.session import Call, Document, Turn
 
-CLAIMS = {"claims": [{"claim": "auth checks the key", "citations": ["src/api.ts"], "central": True}],
-          "document": "Auth checks the key.", "accepted": "turn 2 builds on it", "problems": []}
+CLAIMS = {
+    "claims": [{"claim": "auth checks the key", "citations": ["src/api.ts"], "central": True}],
+    "document": "Auth checks the key.",
+    "accepted": "turn 2 builds on it",
+    "problems": [],
+}
 
 
 def call(name, action, result="", **inp):
@@ -16,25 +20,40 @@ def call(name, action, result="", **inp):
 
 
 def test_the_reference_kind_follows_the_task_type():
-    assert [reference_kind(t) for t in ("coding:explore", "coding:review", "coding:plan", "writing:doc")] == \
-        ["claims", "review", "text", "text"]
+    assert [reference_kind(t) for t in ("coding:explore", "coding:review", "coding:plan", "writing:doc")] == [
+        "claims",
+        "review",
+        "text",
+        "text",
+    ]
 
 
 def test_a_turn_shows_what_the_agent_did_and_the_developers_answers():
-    ask = call("AskUserQuestion", "other", 'User has answered your questions: "Which store?"="Postgres".',
-               questions=[{"question": "Which store?"}])
+    ask = call(
+        "AskUserQuestion",
+        "other",
+        'User has answered your questions: "Which store?"="Postgres".',
+        questions=[{"question": "Which store?"}],
+    )
     assert tool_line(ask) == "asked \"Which store?\" -> 'Postgres'"
     assert tool_line(call("Read", "file_read", file_path="/r/a.py")) == "read /r/a.py"
-    text = render_session(Document(document()), [Turn(0, "r1", None, "go", "done", [call("Bash", "shell", command="pnpm test")])])
+    text = render_session(
+        Document(document()), [Turn(0, "r1", None, "go", "done", [call("Bash", "shell", command="pnpm test")])]
+    )
     assert "=== turn 0 ===\nUSER: go\nAGENT DID:\n  $ pnpm test\nAGENT: done" in text
 
 
 def test_files_written_outside_the_checkout_are_rebuilt_from_the_tasks_writes(tmp_path):
     blobs = LocalBlobs(tmp_path)
     snap = Snapshot(**{**SNAP.__dict__, "ended": {"src/api.ts": blobs.put(b"export const api = 1\n")}})
-    calls = [call("Write", "file_write", file_path="/tmp/plan.md", content="# Plan\nstep one"),
-             call("Edit", "file_write", file_path="/tmp/plan.md", old_string="step one", new_string="step two")]
-    assert written_files(snap, calls, blobs) == {"src/api.ts": "export const api = 1\n", "/tmp/plan.md": "# Plan\nstep two"}
+    calls = [
+        call("Write", "file_write", file_path="/tmp/plan.md", content="# Plan\nstep one"),
+        call("Edit", "file_write", file_path="/tmp/plan.md", old_string="step one", new_string="step two"),
+    ]
+    assert written_files(snap, calls, blobs) == {
+        "src/api.ts": "export const api = 1\n",
+        "/tmp/plan.md": "# Plan\nstep two",
+    }
 
 
 def test_an_explore_task_is_curated_into_claims_from_the_whole_session(tmp_path):
@@ -70,14 +89,18 @@ def test_a_subagents_task_is_curated_from_its_run():
 
 
 def test_a_deletion_is_kept_when_a_file_is_rebuilt():
-    calls = [call("Write", "file_write", file_path="/tmp/plan.md", content="keep\nremove\n"),
-             call("Edit", "file_write", file_path="/tmp/plan.md", old_string="remove\n", new_string="")]
+    calls = [
+        call("Write", "file_write", file_path="/tmp/plan.md", content="keep\nremove\n"),
+        call("Edit", "file_write", file_path="/tmp/plan.md", old_string="remove\n", new_string=""),
+    ]
     assert written_files(Snapshot(**{**SNAP.__dict__, "ended": {}}), calls, None) == {"/tmp/plan.md": "keep\n"}
 
 
 def test_a_credentials_file_is_never_rebuilt_or_sent(tmp_path):
-    calls = [call("Write", "file_write", file_path="/tmp/.env", content="DB_PASSWORD=my-database-password\n"),
-             call("Write", "file_write", file_path="/tmp/plan.md", content="the plan\n")]
+    calls = [
+        call("Write", "file_write", file_path="/tmp/.env", content="DB_PASSWORD=my-database-password\n"),
+        call("Write", "file_write", file_path="/tmp/plan.md", content="the plan\n"),
+    ]
     snap = Snapshot(**{**SNAP.__dict__, "ended": {}})
     assert written_files(snap, calls, None) == {"/tmp/plan.md": "the plan\n"}
     blobs = LocalBlobs(tmp_path)
@@ -87,9 +110,16 @@ def test_a_credentials_file_is_never_rebuilt_or_sent(tmp_path):
 
 def test_curation_never_sends_a_password_the_task_wrote():
     d = document()
-    d["toolCalls"].append({"id": "env", "name": "Write", "action": "file_write", "ts": "2026-10-29T10:00:31.500Z",
-                           "input": {"file_path": "/tmp/.env", "content": "DB_PASSWORD=my-database-password\n"},
-                           "result": {"isError": False, "raw": "ok"}})
+    d["toolCalls"].append(
+        {
+            "id": "env",
+            "name": "Write",
+            "action": "file_write",
+            "ts": "2026-10-29T10:00:31.500Z",
+            "input": {"file_path": "/tmp/.env", "content": "DB_PASSWORD=my-database-password\n"},
+            "result": {"isError": False, "raw": "ok"},
+        }
+    )
     d["events"][-4]["blocks"].append({"type": "tool_use", "id": "env", "name": "Write", "input": {}})
     doc = Document(d)
     explore = Candidate("s1", "main", "r2", "r3", "coding:explore", 2, {"task_type": "coding:explore"})

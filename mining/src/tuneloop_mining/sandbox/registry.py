@@ -50,8 +50,10 @@ DOCKER_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 DOCKER_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
-IMAGES = {DOCKER_MANIFEST: "application/vnd.docker.image.rootfs.diff.tar.gzip",
-          OCI_MANIFEST: "application/vnd.oci.image.layer.v1.tar+gzip"}  # manifest type -> its gzip layer type
+IMAGES = {
+    DOCKER_MANIFEST: "application/vnd.docker.image.rootfs.diff.tar.gzip",
+    OCI_MANIFEST: "application/vnd.oci.image.layer.v1.tar+gzip",
+}  # manifest type -> its gzip layer type
 INDEXES = {DOCKER_LIST, OCI_INDEX}
 ACCEPT = ", ".join([OCI_INDEX, DOCKER_LIST, OCI_MANIFEST, DOCKER_MANIFEST])
 
@@ -112,9 +114,15 @@ class Registry:
     so neither side of a copy holds a layer in memory.
     """
 
-    def __init__(self, *, credentials: dict[str, tuple[str, str]] | None = None,
-                 ecr: Callable[[str], Any] | None = None, endpoints: dict[str, str] | None = None,
-                 chunk_size: int = 64 << 20, session: requests.Session | None = None):
+    def __init__(
+        self,
+        *,
+        credentials: dict[str, tuple[str, str]] | None = None,
+        ecr: Callable[[str], Any] | None = None,
+        endpoints: dict[str, str] | None = None,
+        chunk_size: int = 64 << 20,
+        session: requests.Session | None = None,
+    ):
         self._credentials = credentials or {}
         self._ecr = ecr or _boto3_ecr
         self._endpoints = endpoints or {}
@@ -143,8 +151,15 @@ class Registry:
         return r.status_code == 200
 
     def put_manifest(self, host: str, repo: str, reference: str, media_type: str, body: bytes) -> str:
-        r = self._request("PUT", host, repo, f"/v2/{repo}/manifests/{reference}", push=True,
-                          headers={"Content-Type": media_type}, data=body)
+        r = self._request(
+            "PUT",
+            host,
+            repo,
+            f"/v2/{repo}/manifests/{reference}",
+            push=True,
+            headers={"Content-Type": media_type},
+            data=body,
+        )
         _expect(r, 201, f"pushing manifest {host}/{repo}:{reference}")
         digest = _sha(body)
         served = r.headers.get("Docker-Content-Digest")
@@ -182,17 +197,33 @@ class Registry:
             offset = 0
             while offset < size:
                 chunk = data.read(self.chunk_size)
-                r = self._request("PATCH", host, repo, location, push=True, data=chunk, headers={
-                    "Content-Type": "application/octet-stream",
-                    "Content-Range": f"{offset}-{offset + len(chunk) - 1}"})
+                r = self._request(
+                    "PATCH",
+                    host,
+                    repo,
+                    location,
+                    push=True,
+                    data=chunk,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Range": f"{offset}-{offset + len(chunk) - 1}",
+                    },
+                )
                 _expect(r, 202, f"uploading to {host}/{repo}")
                 location = self._location(host, r)
                 offset += len(chunk)
             body = b""
         else:
             body = data.read()
-        r = self._request("PUT", host, repo, _with_query(location, digest=digest), push=True, data=body,
-                          headers={"Content-Type": "application/octet-stream"})
+        r = self._request(
+            "PUT",
+            host,
+            repo,
+            _with_query(location, digest=digest),
+            push=True,
+            data=body,
+            headers={"Content-Type": "application/octet-stream"},
+        )
         _expect(r, 201, f"finishing the upload of {digest} to {host}/{repo}")
 
     def ping(self, host: str, repo: str) -> None:
@@ -216,8 +247,17 @@ class Registry:
     def _location(self, host: str, r: requests.Response) -> str:
         return urljoin(self._url(host, "/"), r.headers["Location"])
 
-    def _request(self, method: str, host: str, repo: str, path: str, *, push: bool = False,
-                 headers: dict[str, str] | None = None, **kw) -> requests.Response:
+    def _request(
+        self,
+        method: str,
+        host: str,
+        repo: str,
+        path: str,
+        *,
+        push: bool = False,
+        headers: dict[str, str] | None = None,
+        **kw,
+    ) -> requests.Response:
         scope = f"repository:{repo}:pull,push" if push else f"repository:{repo}:pull"
         url = self._url(host, path)
         try:
@@ -269,8 +309,9 @@ class Registry:
         query = {"scope": scope}
         if "service" in params:
             query["service"] = params["service"]
-        r = self._session.get(params["realm"], params=query, timeout=(30, 60),
-                              headers={"Authorization": basic} if basic else {})
+        r = self._session.get(
+            params["realm"], params=query, timeout=(30, 60), headers={"Authorization": basic} if basic else {}
+        )
         _expect(r, 200, f"a token from {params['realm']}")
         body = r.json()
         token = body.get("token") or body.get("access_token")
@@ -367,8 +408,9 @@ class Snapshots:
         with open(layer.path, "rb") as f:
             self.registry.put_blob(self.host, self.repo, layer.digest, f, os.path.getsize(layer.path))
         self.registry.put_blob(self.host, self.repo, config_digest, io.BytesIO(config_bytes), len(config_bytes))
-        digest = self.registry.put_manifest(self.host, self.repo, _tag_for(_sha(manifest_bytes)), media_type,
-                                            manifest_bytes)
+        digest = self.registry.put_manifest(
+            self.host, self.repo, _tag_for(_sha(manifest_bytes)), media_type, manifest_bytes
+        )
         return f"{self.host}/{self.repo}@{digest}"
 
 

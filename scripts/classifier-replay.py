@@ -84,15 +84,14 @@ def spool_frames(spool_dir):
             data = f.read()
         off = 0
         while off + 16 <= len(data):
-            if data[off:off + 4] != b"TLR1":
+            if data[off : off + 4] != b"TLR1":
                 break
             meta_len, req_len, resp_len = struct.unpack_from("<III", data, off + 4)
             start = off + 16
             end = start + meta_len + req_len + resp_len
             if end > len(data):
                 break
-            yield (json.loads(data[start:start + meta_len]),
-                   data[start + meta_len:start + meta_len + req_len])
+            yield (json.loads(data[start : start + meta_len]), data[start + meta_len : start + meta_len + req_len])
             off = end
 
 
@@ -133,17 +132,39 @@ def prod_rows():
              from requests
              where turn_kind in ('user', 'subagent') and status = 200
                and request_blob is not null and path in ('/v1/messages', '/v1/responses')"""
-    out = subprocess.run(["kubectl", "exec", "-n", NAMESPACE, "postgres-0", "--", "psql",
-                          "-U", "router", "-d", "router", "-At", "-c", sql],
-                         capture_output=True, text=True, check=True)
+    out = subprocess.run(
+        [
+            "kubectl",
+            "exec",
+            "-n",
+            NAMESPACE,
+            "postgres-0",
+            "--",
+            "psql",
+            "-U",
+            "router",
+            "-d",
+            "router",
+            "-At",
+            "-c",
+            sql,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     return [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
 
 
 def prod_body(ref):
-    fetched = subprocess.run(["aws", "s3", "cp", f"s3://{BUCKET}/blobs/{ref[:2]}/{ref[2:]}.zst",
-                              "-", "--profile", PROFILE], capture_output=True, check=True)
-    return subprocess.run(["zstd", "-dc"], input=fetched.stdout, capture_output=True,
-                          check=True).stdout.decode("utf-8", "replace")
+    fetched = subprocess.run(
+        ["aws", "s3", "cp", f"s3://{BUCKET}/blobs/{ref[:2]}/{ref[2:]}.zst", "-", "--profile", PROFILE],
+        capture_output=True,
+        check=True,
+    )
+    return subprocess.run(["zstd", "-dc"], input=fetched.stdout, capture_output=True, check=True).stdout.decode(
+        "utf-8", "replace"
+    )
 
 
 def from_prod(turns, per_session, seed, min_run, workers, ids=None):
@@ -165,7 +186,7 @@ def from_prod(turns, per_session, seed, min_run, workers, ids=None):
             continue
         rows.sort(key=lambda row: row["at"])
         start = rng.randrange(len(rows) - per_session + 1) if len(rows) > per_session else 0
-        runs.append(rows[start:start + per_session])
+        runs.append(rows[start : start + per_session])
     rng.shuffle(runs)
     chosen = []
     for run in runs:
@@ -174,15 +195,24 @@ def from_prod(turns, per_session, seed, min_run, workers, ids=None):
         chosen.extend(run)
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         bodies = list(pool.map(lambda row: prod_body(row["blob"]), chosen))
-    return {row["id"]: {"id": row["id"], "wire": WIRES[row["path"]], "headers": row["headers"],
-                        "body": body, "session": row["session"], "agent": row["agent"],
-                        "at": row["at"]}
-            for row, body in zip(chosen, bodies)}, len(lineages)
+    return {
+        row["id"]: {
+            "id": row["id"],
+            "wire": WIRES[row["path"]],
+            "headers": row["headers"],
+            "body": body,
+            "session": row["session"],
+            "agent": row["agent"],
+            "at": row["at"],
+        }
+        for row, body in zip(chosen, bodies)
+    }, len(lineages)
 
 
 def example(mode, rows):
-    out = subprocess.run([EXAMPLE, mode], input="".join(json.dumps(r) + "\n" for r in rows),
-                         capture_output=True, text=True, check=True)
+    out = subprocess.run(
+        [EXAMPLE, mode], input="".join(json.dumps(r) + "\n" for r in rows), capture_output=True, text=True, check=True
+    )
     return [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
 
 
@@ -210,14 +240,12 @@ def sample(lines, turns, per_session, seed, min_run):
 
 
 def context():
-    cafile = os.environ.get("SSL_CERT_FILE") or (
-        "/etc/ssl/cert.pem" if os.path.exists("/etc/ssl/cert.pem") else None)
+    cafile = os.environ.get("SSL_CERT_FILE") or ("/etc/ssl/cert.pem" if os.path.exists("/etc/ssl/cert.pem") else None)
     return ssl.create_default_context(cafile=cafile)
 
 
 def send(call, key, tls):
-    request = urllib.request.Request(call["url"], data=json.dumps(call["body"]).encode(),
-                                     method="POST")
+    request = urllib.request.Request(call["url"], data=json.dumps(call["body"]).encode(), method="POST")
     for name, value in call["headers"].items():
         request.add_header(name, value)
     request.add_header("authorization", f"Bearer {key}")
@@ -240,20 +268,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--turns", type=int, default=200)
     parser.add_argument("--per-session", type=int, default=30)
-    parser.add_argument("--min-run", type=int, default=1,
-                        help="skip lineages with fewer labellable turns than this")
+    parser.add_argument("--min-run", type=int, default=1, help="skip lineages with fewer labellable turns than this")
     parser.add_argument("--seed", type=int, default=56)
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--spool", default=os.path.join(ROOT, "spool"))
-    parser.add_argument("--prod", action="store_true",
-                        help="sample the cluster's captured turns instead of the local spool")
+    parser.add_argument(
+        "--prod", action="store_true", help="sample the cluster's captured turns instead of the local spool"
+    )
     parser.add_argument("--ids", help="with --prod: replay the turns in this labels.jsonl")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="sample and render, and stop before any call is made")
+    parser.add_argument("--dry-run", action="store_true", help="sample and render, and stop before any call is made")
     args = parser.parse_args()
 
-    subprocess.run(["cargo", "build", "--release", "-q", "-p", "tuneloop-core",
-                    "--example", "classifier-replay"], cwd=ROOT, check=True)
+    subprocess.run(
+        ["cargo", "build", "--release", "-q", "-p", "tuneloop-core", "--example", "classifier-replay"],
+        cwd=ROOT,
+        check=True,
+    )
 
     keys = {}
     for classifier, names in KEYS.items():
@@ -271,19 +301,23 @@ def main():
         if args.ids:
             with open(args.ids) as f:
                 ids = {json.loads(line)["id"] for line in f if line.strip()}
-        lines, sessions = from_prod(args.turns if ids is None else len(ids), args.per_session,
-                                    args.seed, args.min_run, args.workers, ids)
+        lines, sessions = from_prod(
+            args.turns if ids is None else len(ids), args.per_session, args.seed, args.min_run, args.workers, ids
+        )
         found = {row["id"]: row for row in example("turns", lines.values())}
         chosen = sorted(found, key=lambda id: (lines[id]["session"] or "", lines[id]["at"]))
-        print(f"{sessions} lineages on the cluster; {len(lines)} turns sampled, "
-              f"{len(found)} labellable; replaying {len(chosen)}")
+        print(
+            f"{sessions} lineages on the cluster; {len(lines)} turns sampled, "
+            f"{len(found)} labellable; replaying {len(chosen)}"
+        )
     else:
         source = args.spool
         lines = captured(args.spool)
-        chosen, found, sessions = sample(lines, args.turns, args.per_session, args.seed,
-                                         args.min_run)
-        print(f"{len(lines)} captured requests, {len(found)} labellable turns in {sessions} "
-              f"lineages; replaying {len(chosen)}")
+        chosen, found, sessions = sample(lines, args.turns, args.per_session, args.seed, args.min_run)
+        print(
+            f"{len(lines)} captured requests, {len(found)} labellable turns in {sessions} "
+            f"lineages; replaying {len(chosen)}"
+        )
 
     calls = [c for c in example("render", [lines[id] for id in chosen]) if c["classifier"] in keys]
     if args.dry_run:
@@ -291,10 +325,11 @@ def main():
         for call in calls:
             sizes[(call["arm"], call["classifier"], call["url"])].append(len(json.dumps(call["body"])))
         for (arm, classifier, url), n in sorted(sizes.items()):
-            print(f"  {classifier:<11} {arm:<6} {len(n)} calls to {url}, "
-                  f"median body {sorted(n)[len(n) // 2]:,} bytes, max {max(n):,}")
-        print(f"  asks: {sum(1 for id in chosen if follows_up(found[id]['ask']))} "
-              f"read as a follow-up")
+            print(
+                f"  {classifier:<11} {arm:<6} {len(n)} calls to {url}, "
+                f"median body {sorted(n)[len(n) // 2]:,} bytes, max {max(n):,}"
+            )
+        print(f"  asks: {sum(1 for id in chosen if follows_up(found[id]['ask']))} read as a follow-up")
         return
     tls = context()
     out_dir = tempfile.mkdtemp(prefix="classifier-replay-")
@@ -307,8 +342,9 @@ def main():
             if error:
                 failures[(call["arm"], call["classifier"], error[:120])] += 1
             else:
-                responses.append({"id": call["id"], "arm": call["arm"],
-                                  "classifier": call["classifier"], "response": response})
+                responses.append(
+                    {"id": call["id"], "arm": call["arm"], "classifier": call["classifier"], "response": response}
+                )
             if done % 100 == 0:
                 print(f"  {done}/{len(calls)} calls")
 
@@ -318,8 +354,18 @@ def main():
             f.write(json.dumps(row) + "\n")
     with open(os.path.join(out_dir, "turns.jsonl"), "w") as f:
         for id in chosen:
-            f.write(json.dumps({"id": id, "ask": found[id]["ask"], "session": lines[id]["session"],
-                                "agent": lines[id]["agent"], "at": lines[id]["at"]}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "id": id,
+                        "ask": found[id]["ask"],
+                        "session": lines[id]["session"],
+                        "agent": lines[id]["agent"],
+                        "at": lines[id]["at"],
+                    }
+                )
+                + "\n"
+            )
     labels = collections.defaultdict(dict)
     for row in read:
         if "labels" in row:
@@ -363,9 +409,11 @@ def main():
         for before_id, id in zip(ids, ids[1:]):
             previous[id] = before_id
     follow_ups = [id for id in chosen if id in previous and follows_up(found[id]["ask"])]
-    say(f"\n## Continuations\n\n{len(follow_ups)} turns are a short follow-up "
-        "(\"ok\", \"yes\", \"use your judgment\", or 12 characters or fewer, after any "
-        "harness timestamp) to a turn in the sample.\n")
+    say(
+        f"\n## Continuations\n\n{len(follow_ups)} turns are a short follow-up "
+        '("ok", "yes", "use your judgment", or 12 characters or fewer, after any '
+        "harness timestamp) to a turn in the sample.\n"
+    )
     say("| classifier | keeps the previous turn's task_type | labelled `other` |\n|---|---|---|")
     for key, got in sorted(labels.items()):
         scored = [id for id in follow_ups if id in got and previous[id] in got]

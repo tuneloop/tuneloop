@@ -13,8 +13,15 @@ from tuneloop_mining.mirror import Mirrors
 
 def git(d, *a, when=1_790_000_000):
     date = f"@{when} +0000"
-    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-           "GIT_COMMITTER_EMAIL": "t@t", "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "GIT_AUTHOR_DATE": date,
+        "GIT_COMMITTER_DATE": date,
+    }
     return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
@@ -104,7 +111,10 @@ def test_syncing_mirrors_every_repo_and_says_which_would_not_clone(tmp_path):
 
     synced = mirrors.sync(repos)
     assert [(r.full_name, error is None) for r, error in synced] == [
-        ("acme/router", True), ("acme/gone", False), ("acme/web", True)]
+        ("acme/router", True),
+        ("acme/gone", False),
+        ("acme/web", True),
+    ]
     assert "clone" in str(synced[1][1])
 
     # Again, after the repo moved on: fetched, not cloned afresh.

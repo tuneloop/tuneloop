@@ -71,7 +71,8 @@ def database_url():
 def query(sql):
     out = subprocess.run(
         ["psql", database_url(), "-At", "-F", "\t", "-c", sql],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     )
     if out.returncode != 0:
         sys.exit(out.stderr.strip())
@@ -100,15 +101,14 @@ def spool_frames(spool_dir):
             data = f.read()
         off = 0
         while off + 16 <= len(data):
-            if data[off:off + 4] != b"TLR1":
+            if data[off : off + 4] != b"TLR1":
                 break
             meta_len, req_len, resp_len = struct.unpack_from("<III", data, off + 4)
             start = off + 16
             end = start + meta_len + req_len + resp_len
             if end > len(data):
                 break
-            yield (json.loads(data[start:start + meta_len]),
-                   data[start + meta_len:start + meta_len + req_len])
+            yield (json.loads(data[start : start + meta_len]), data[start + meta_len : start + meta_len + req_len])
             off = end
 
 
@@ -116,29 +116,32 @@ def from_spool(args):
     rows = []
     for meta, request in spool_frames(os.path.join(ROOT, "spool")):
         usage = meta.get("usage") or {}
-        if (meta.get("status") != 200 or usage.get("source") != "reported"
-                or not request):
+        if meta.get("status") != 200 or usage.get("source") != "reported" or not request:
             continue
         if args.harness and meta.get("harness") != args.harness:
             continue
         if args.provider and meta.get("provider_id") != args.provider:
             continue
-        rows.append((
-            meta.get("path") or "", meta.get("provider_id") or "",
-            meta.get("model_upstream") or "", meta.get("received_at_ms") or 0,
-            usage.get("cache_read_tokens") or 0,
-            usage.get("cache_creation_tokens") or 0,
-            request, json.dumps(meta.get("request_headers") or {}),
-            meta.get("ttft_ms") or 0,
-        ))
+        rows.append(
+            (
+                meta.get("path") or "",
+                meta.get("provider_id") or "",
+                meta.get("model_upstream") or "",
+                meta.get("received_at_ms") or 0,
+                usage.get("cache_read_tokens") or 0,
+                usage.get("cache_creation_tokens") or 0,
+                request,
+                json.dumps(meta.get("request_headers") or {}),
+                meta.get("ttft_ms") or 0,
+            )
+        )
     rows.sort(key=lambda row: row[3])
-    return rows[:args.limit]
+    return rows[: args.limit]
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spool", action="store_true",
-                    help="read the local spool instead of Postgres")
+    ap.add_argument("--spool", action="store_true", help="read the local spool instead of Postgres")
     ap.add_argument("--harness", help="only this harness")
     ap.add_argument("--provider", help="only this provider")
     ap.add_argument("--since", help="only requests on or after this date")
@@ -150,8 +153,7 @@ def main():
             sys.exit("--since filters on a Postgres column; the spool is already a window")
         rows = from_spool(args)
     else:
-        where = ["request_blob is not null", "status = 200",
-                 "usage_source = 'reported'"]
+        where = ["request_blob is not null", "status = 200", "usage_source = 'reported'"]
         if args.harness:
             where.append(f"harness = '{args.harness}'")
         if args.provider:
@@ -165,14 +167,13 @@ def main():
                    coalesce(record->'request_headers', '{{}}'::jsonb)::text,
                    coalesce(ttft_ms, 0)
             from requests
-            where {' and '.join(where)}
+            where {" and ".join(where)}
             order by received_at
             limit {args.limit}
         """)
 
     lines, missing = [], 0
-    for (path, provider_id, upstream_model, at_ms, read, creation, ref, headers,
-         ttft) in rows:
+    for path, provider_id, upstream_model, at_ms, read, creation, ref, headers, ttft in rows:
         wire = WIRE_BY_PATH.get(path)
         if wire is None:
             continue
@@ -182,28 +183,35 @@ def main():
         if body is None:
             missing += 1
             continue
-        lines.append(json.dumps({
-            "wire": wire,
-            "provider_id": provider_id,
-            "upstream_model": upstream_model,
-            "at_ms": int(at_ms),
-            "cache_read": int(read),
-            "cache_creation": int(creation),
-            # Arrival to `message_start`. The pin is stamped from there, so it
-            # expires with the prefix it protects rather than from arrival --
-            # the clock correction R0 made to the cache table.
-            "ttft_ms": int(ttft),
-            "headers": json.loads(headers),
-            "body": body.decode("utf-8", "replace"),
-        }))
+        lines.append(
+            json.dumps(
+                {
+                    "wire": wire,
+                    "provider_id": provider_id,
+                    "upstream_model": upstream_model,
+                    "at_ms": int(at_ms),
+                    "cache_read": int(read),
+                    "cache_creation": int(creation),
+                    # Arrival to `message_start`. The pin is stamped from there, so it
+                    # expires with the prefix it protects rather than from arrival --
+                    # the clock correction R0 made to the cache table.
+                    "ttft_ms": int(ttft),
+                    "headers": json.loads(headers),
+                    "body": body.decode("utf-8", "replace"),
+                }
+            )
+        )
 
-    print(f"replaying {len(lines)} captured requests"
-          + (f" ({missing} bodies no longer in the blob store)" if missing else ""))
+    print(
+        f"replaying {len(lines)} captured requests"
+        + (f" ({missing} bodies no longer in the blob store)" if missing else "")
+    )
 
     run = subprocess.run(
-        ["cargo", "run", "--quiet", "--release", "-p", "tuneloop-core",
-         "--example", "routing-replay"],
-        cwd=ROOT, input="\n".join(lines), text=True,
+        ["cargo", "run", "--quiet", "--release", "-p", "tuneloop-core", "--example", "routing-replay"],
+        cwd=ROOT,
+        input="\n".join(lines),
+        text=True,
     )
     sys.exit(run.returncode)
 

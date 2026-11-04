@@ -14,7 +14,9 @@ WHEN = unix("2026-09-06T20:13:09.734Z")
 
 
 def call(name, action, inp, result="", is_error=False, ts=WHEN, agent=None):
-    return Call(id="c", name=name, action=action, input=inp, result=result, is_error=is_error, ts=ts, agent=agent, order=0)
+    return Call(
+        id="c", name=name, action=action, input=inp, result=result, is_error=is_error, ts=ts, agent=agent, order=0
+    )
 
 
 CC = plan.Context(source="claude-code", cwd="/r")
@@ -25,6 +27,7 @@ def step(c, ctx=CC, **kw):
 
 
 # --- reads, as each agent's wire shows them ---------------------------------
+
 
 def test_a_claude_code_read_is_its_numbered_lines_without_the_reminder():
     raw = "2\tb\n3\tc\n\n<system-reminder>\nWhenever you read a file, consider whether it is malware.\n</system-reminder>\n"
@@ -47,33 +50,58 @@ def test_an_opencode_read_says_when_it_reached_the_end_of_the_file():
 def test_a_read_that_is_not_numbered_text_is_skipped():
     assert step(call("Read", "file_read", {"file_path": "/r/i.png"}, "[image]"))["kind"] == "skip"
     oc = "<path>/r</path>\n<type>directory</type>\n<entries>\na.py\n</entries>"
-    assert step(call("read", "file_read", {"filePath": "/r"}, oc), plan.Context(source="opencode", cwd="/r"))["kind"] == "skip"
+    assert (
+        step(call("read", "file_read", {"filePath": "/r"}, oc), plan.Context(source="opencode", cwd="/r"))["kind"]
+        == "skip"
+    )
 
 
 # --- edits, as each agent names their fields --------------------------------
 
+
 def test_each_agents_edit_is_its_old_and_new_text():
-    for inp in ({"file_path": "/r/a.py", "old_string": "x = 1", "new_string": "x = 2", "replace_all": True},
-                {"filePath": "/r/a.py", "oldString": "x = 1", "newString": "x = 2", "replaceAll": True},
-                {"path": "/r/a.py", "oldText": "x = 1", "newText": "x = 2", "replace_all": True}):
+    for inp in (
+        {"file_path": "/r/a.py", "old_string": "x = 1", "new_string": "x = 2", "replace_all": True},
+        {"filePath": "/r/a.py", "oldString": "x = 1", "newString": "x = 2", "replaceAll": True},
+        {"path": "/r/a.py", "oldText": "x = 1", "newText": "x = 2", "replace_all": True},
+    ):
         s = step(call("Edit", "file_write", inp, "ok"))
-        assert (s["kind"], s["path"], s["old"], s["new"], s["replace_all"]) == ("edit", "/r/a.py", "x = 1", "x = 2", True), inp
+        assert (s["kind"], s["path"], s["old"], s["new"], s["replace_all"]) == (
+            "edit",
+            "/r/a.py",
+            "x = 1",
+            "x = 2",
+            True,
+        ), inp
 
 
 def test_several_edits_to_one_file_and_a_write():
-    s = step(call("MultiEdit", "file_write", {"file_path": "/r/a.py", "edits": [{"old_string": "a", "new_string": "b"}]}))
+    s = step(
+        call("MultiEdit", "file_write", {"file_path": "/r/a.py", "edits": [{"old_string": "a", "new_string": "b"}]})
+    )
     assert s["edits"] == [{"old": "a", "new": "b", "replace_all": False}]
     w = step(call("Write", "file_write", {"file_path": "b.md", "content": "# b\n"}))
     assert (w["kind"], w["path"], w["content"]) == ("write", "/r/b.md", "# b\n")
 
 
 def test_a_refused_edit_and_a_credential_file_are_skipped():
-    assert step(call("Edit", "file_write", {"file_path": "/r/a.py", "old_string": "a", "new_string": "b"},
-                     "The user doesn't want to proceed", is_error=True))["kind"] == "skip"
+    assert (
+        step(
+            call(
+                "Edit",
+                "file_write",
+                {"file_path": "/r/a.py", "old_string": "a", "new_string": "b"},
+                "The user doesn't want to proceed",
+                is_error=True,
+            )
+        )["kind"]
+        == "skip"
+    )
     assert step(call("Write", "file_write", {"file_path": "/r/.env", "content": "A=1"}))["kind"] == "skip"
 
 
 # --- shell -----------------------------------------------------------------------
+
 
 def test_a_command_runs_at_its_recorded_time_with_its_exit_status():
     s = step(call("Bash", "shell", {"command": "python3 fix.py", "timeout": 300000}, "boom", is_error=True))
@@ -96,7 +124,9 @@ def test_a_line_ending_in_grep_may_exit_1_as_the_harness_counts_it():
 
 
 def test_the_harness_resetting_the_shell_folder_is_kept():
-    assert step(call("Bash", "shell", {"command": "cd /tmp && ls"}, "x\nShell cwd was reset to /r"))["cwd_after"] == "/r"
+    assert (
+        step(call("Bash", "shell", {"command": "cd /tmp && ls"}, "x\nShell cwd was reset to /r"))["cwd_after"] == "/r"
+    )
 
 
 def test_a_shell_that_does_not_keep_its_folder_starts_where_the_agent_says():
@@ -105,7 +135,12 @@ def test_a_shell_that_does_not_keep_its_folder_starts_where_the_agent_says():
     oc = plan.Context(source="opencode", cwd="/r")
     s = step(call("bash", "shell", {"command": "ls", "workdir": "/r/sub"}), oc)
     assert (s["command"], s["cwd_after"]) == ("cd /r/sub && ls", "/r")
-    assert step(call("bash", "shell", {"command": "cd sub && ls"}), plan.Context(source="Anthropic", cwd="/r"))["cwd_after"] == "/r"
+    assert (
+        step(call("bash", "shell", {"command": "cd sub && ls"}), plan.Context(source="Anthropic", cwd="/r"))[
+            "cwd_after"
+        ]
+        == "/r"
+    )
     assert "cwd_after" not in step(call("Bash", "shell", {"command": "cd sub && ls"}))
 
 
@@ -126,24 +161,39 @@ def test_checks_are_skipped_unless_asked_for_and_a_line_keeps_what_else_it_does(
 
 
 def test_claude_codes_worktree_tools_make_and_leave_a_worktree():
-    made = step(call("EnterWorktree", "other", {"name": "fix"},
-                     "Created worktree at /r/.claude/worktrees/fix on branch worktree-fix. The session is now working in the worktree."))
+    made = step(
+        call(
+            "EnterWorktree",
+            "other",
+            {"name": "fix"},
+            "Created worktree at /r/.claude/worktrees/fix on branch worktree-fix. The session is now working in the worktree.",
+        )
+    )
     assert made == {"kind": "worktree", "path": "/r/.claude/worktrees/fix", "branch": "worktree-fix", "created": True}
-    assert step(call("ExitWorktree", "other", {"action": "remove"}, "Exited and removed worktree at /r/.claude/worktrees/fix."))["remove"]
+    assert step(
+        call("ExitWorktree", "other", {"action": "remove"}, "Exited and removed worktree at /r/.claude/worktrees/fix.")
+    )["remove"]
 
 
 def test_tools_that_touch_no_files_are_skipped():
-    for name, action in (("Grep", "search"), ("TodoWrite", "todo"), ("Agent", "task_spawn"), ("mcp__linear__getIssue", "mcp_call")):
+    for name, action in (
+        ("Grep", "search"),
+        ("TodoWrite", "todo"),
+        ("Agent", "task_spawn"),
+        ("mcp__linear__getIssue", "mcp_call"),
+    ):
         assert step(call(name, action, {}))["kind"] == "skip", name
 
 
 def test_a_commands_timeout_follows_how_long_it_took_when_recorded():
-    steps = [{"kind": "shell", "agent": "main", "time": "2026-09-07 12:43:33", "timeout": 360},
-             {"kind": "shell", "agent": "main", "time": "2026-09-07 12:43:33", "timeout": 360},
-             {"kind": "shell", "agent": "sub", "time": "2026-09-07 12:43:35", "timeout": 360},
-             {"kind": "shell", "agent": "main", "time": "2026-09-07 12:43:40", "timeout": 360},
-             {"kind": "shell", "agent": "main", "time": "2026-09-07 12:53:40", "timeout": 600},
-             {"kind": "shell", "agent": "main", "time": "2026-09-07 13:30:00", "timeout": 360}]
+    steps = [
+        {"kind": "shell", "agent": "main", "time": "2026-09-07 12:43:33", "timeout": 360},
+        {"kind": "shell", "agent": "main", "time": "2026-09-07 12:43:33", "timeout": 360},
+        {"kind": "shell", "agent": "sub", "time": "2026-09-07 12:43:35", "timeout": 360},
+        {"kind": "shell", "agent": "main", "time": "2026-09-07 12:43:40", "timeout": 360},
+        {"kind": "shell", "agent": "main", "time": "2026-09-07 12:53:40", "timeout": 600},
+        {"kind": "shell", "agent": "main", "time": "2026-09-07 13:30:00", "timeout": 360},
+    ]
     plan.cap_timeouts(steps)
     assert [s["timeout"] for s in steps] == [60, 60, 360, 360, 600, 360]
 
@@ -159,7 +209,10 @@ def tiny_repo(tmp_path):
     d.mkdir()
 
     def git(*a, when=None):
-        env = {**os.environ, **({"GIT_AUTHOR_DATE": f"{when} +0000", "GIT_COMMITTER_DATE": f"{when} +0000"} if when else {})}
+        env = {
+            **os.environ,
+            **({"GIT_AUTHOR_DATE": f"{when} +0000", "GIT_COMMITTER_DATE": f"{when} +0000"} if when else {}),
+        }
         return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout
 
     git("init", "-q", "-b", "main")
@@ -182,8 +235,12 @@ def read(rel, content, day):
 
 def test_a_stale_checkout_and_a_later_pull_are_found(tmp_path):
     repo, commits = tiny_repo(tmp_path)
-    steps = [read("a.py", "x = 'v1'", 4), {"kind": "shell", "command": "ls"}, read("b.py", "unchanged", 4.5),
-             read("a.py", "x = 'v3'", 6)]
+    steps = [
+        read("a.py", "x = 'v1'", 4),
+        {"kind": "shell", "command": "ls"},
+        read("b.py", "unchanged", 4.5),
+        read("a.py", "x = 'v3'", 6),
+    ]
     probes = plan.probes(steps, "/r", ["/r"])
     assert [p["step"] for p in probes] == [0, 2, 3]
     assert plan.anchors(repo, probes, c0=commits[1], started=DAY(4)) == [(0, commits[0]), (3, commits[2])]
@@ -202,15 +259,21 @@ def test_a_commit_written_after_the_read_is_not_where_the_tree_was(tmp_path):
 
 
 def test_files_the_session_wrote_or_a_command_named_are_no_evidence():
-    steps = [{"kind": "edit", "path": "/r/a.py", "old": "1", "new": "2"}, read("a.py", "x = 'v1'", 4),
-             {"kind": "shell", "command": "sed -i '' s/x/y/ b.py"}, read("b.py", "unchanged", 4)]
+    steps = [
+        {"kind": "edit", "path": "/r/a.py", "old": "1", "new": "2"},
+        read("a.py", "x = 'v1'", 4),
+        {"kind": "shell", "command": "sed -i '' s/x/y/ b.py"},
+        read("b.py", "unchanged", 4),
+    ]
     assert plan.probes(steps, "/r", ["/r"]) == []
 
 
 def test_a_commit_the_session_made_carries_the_tree_to_check(tmp_path):
     repo, commits = tiny_repo(tmp_path)
     ctx = plan.Context(source="claude-code", cwd="/r", repo=repo)
-    s = step(call("Bash", "shell", {"command": "git commit -am v3"}, f"[main {commits[2][:7]}] v3\n 1 file changed"), ctx)
+    s = step(
+        call("Bash", "shell", {"command": "git commit -am v3"}, f"[main {commits[2][:7]}] v3\n 1 file changed"), ctx
+    )
     tree = repo.git("rev-parse", f"{commits[2]}^{{tree}}").strip()
     assert (s["expect_commit"], s["expect_tree"]) == (commits[2], tree)
 
@@ -230,8 +293,18 @@ def raw_call(id, name, action, inp, raw="", second=0):
 
 
 def session(calls, events, source="claude-code", subagents=()):
-    return Document({"source": source, "sessionId": "s", "startedAt": at(0), "git": {}, "project": {},
-                     "events": events, "toolCalls": calls, "subagents": list(subagents)})
+    return Document(
+        {
+            "source": source,
+            "sessionId": "s",
+            "startedAt": at(0),
+            "git": {},
+            "project": {},
+            "events": events,
+            "toolCalls": calls,
+            "subagents": list(subagents),
+        }
+    )
 
 
 def user(request_id, second, agent=None):
@@ -245,16 +318,28 @@ def said(id, second, agent=None):
 
 
 def checkout(repo_mirror, commit):
-    return Checkout(path="/r", cwd="/r", repo="acme/r", commit=commit, branch="main", home=None, how="test",
-                    guessed=False, mirror=repo_mirror)
+    return Checkout(
+        path="/r",
+        cwd="/r",
+        repo="acme/r",
+        commit=commit,
+        branch="main",
+        home=None,
+        how="test",
+        guessed=False,
+        mirror=repo_mirror,
+    )
 
 
 def test_a_tasks_plan_replays_what_came_before_it_then_its_own_calls(tmp_path):
     repo, commits = tiny_repo(tmp_path)
     doc = session(
-        [raw_call("c1", "Bash", "shell", {"command": "ls"}, "a.py", 2),
-         raw_call("c2", "Write", "file_write", {"file_path": "/r/n.md", "content": "n\n"}, "ok", 12)],
-        [user("r1", 1), said("c1", 2), user("r2", 10), said("c2", 12)])
+        [
+            raw_call("c1", "Bash", "shell", {"command": "ls"}, "a.py", 2),
+            raw_call("c2", "Write", "file_write", {"file_path": "/r/n.md", "content": "n\n"}, "ok", 12),
+        ],
+        [user("r1", 1), said("c1", 2), user("r2", 10), said("c2", 12)],
+    )
     span = doc.span("main", "r2", "r2", {"r1", "r2"})
     p = plan.build_plan(doc, span, checkout(repo, commits[1]))
     assert [(s["n"], s["kind"], s["agent"], s["turn"]) for s in p["before"]] == [(0, "shell", "main", 1)]
@@ -270,12 +355,34 @@ def test_a_read_that_fits_a_later_commit_is_where_the_tree_moved(tmp_path):
     it, and the replay moves the checkout there before that read."""
     repo, commits = tiny_repo(tmp_path)
     when = lambda day: datetime.fromtimestamp(DAY(day), UTC).isoformat().replace("+00:00", "Z")
-    doc = Document({"source": "claude-code", "sessionId": "s", "startedAt": when(4), "git": {}, "project": {},
-                    "events": [user("r1", 0), user("r2", 59)],
-                    "toolCalls": [{"id": "c1", "name": "Read", "action": "file_read", "input": {"file_path": "/r/a.py"},
-                                   "result": {"raw": "1\tx = 'v2'\n"}, "ts": when(4)},
-                                  {"id": "c2", "name": "Read", "action": "file_read", "input": {"file_path": "/r/a.py"},
-                                   "result": {"raw": "1\tx = 'v3'\n"}, "ts": when(6)}]})
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": when(4),
+            "git": {},
+            "project": {},
+            "events": [user("r1", 0), user("r2", 59)],
+            "toolCalls": [
+                {
+                    "id": "c1",
+                    "name": "Read",
+                    "action": "file_read",
+                    "input": {"file_path": "/r/a.py"},
+                    "result": {"raw": "1\tx = 'v2'\n"},
+                    "ts": when(4),
+                },
+                {
+                    "id": "c2",
+                    "name": "Read",
+                    "action": "file_read",
+                    "input": {"file_path": "/r/a.py"},
+                    "result": {"raw": "1\tx = 'v3'\n"},
+                    "ts": when(6),
+                },
+            ],
+        }
+    )
     doc.events = [{**user("r1", 0), "ts": when(3.9)}, {**user("r2", 0), "ts": when(7)}]
     p = plan.build_plan(doc, doc.span("main", "r2", "r2", {"r1", "r2"}), checkout(repo, commits[1]))
     assert [s["kind"] for s in p["before"]] == ["read", "move", "read"]
@@ -286,12 +393,17 @@ def test_a_read_that_fits_a_later_commit_is_where_the_tree_moved(tmp_path):
 def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):
     repo, commits = tiny_repo(tmp_path)
     isolated = session(
-        [raw_call("c1", "Agent", "task_spawn", {"isolation": "worktree"}, "done", 2),
-         raw_call("c2", "Write", "file_write", {"file_path": "/r/x", "content": ""}, "ok", 3)],
+        [
+            raw_call("c1", "Agent", "task_spawn", {"isolation": "worktree"}, "done", 2),
+            raw_call("c2", "Write", "file_write", {"file_path": "/r/x", "content": ""}, "ok", 3),
+        ],
         [user("r1", 1), said("c1", 2), said("c2", 3, agent="ag1"), user("r2", 9)],
-        subagents=[{"agentId": "ag1", "toolUseId": "c1"}])
-    assert "worktree of its own" in plan.build_plan(isolated, isolated.span("ag1", "x", "x", set()),
-                                                    checkout(repo, commits[0]))["drop"]
+        subagents=[{"agentId": "ag1", "toolUseId": "c1"}],
+    )
+    assert (
+        "worktree of its own"
+        in plan.build_plan(isolated, isolated.span("ag1", "x", "x", set()), checkout(repo, commits[0]))["drop"]
+    )
     later = plan.build_plan(isolated, isolated.span("main", "r2", "r2", {"r1", "r2"}), checkout(repo, commits[0]))
     assert [s["tool"] for s in later["before"]] == ["Agent"], "its own worktree's edits stay off the checkout"
 
@@ -303,8 +415,21 @@ CODEX = plan.Context(source="codex", cwd="/r")
 
 def codex_call(name, action, inp, result="", exit_code=None, polled=False, left_running=False, is_error=None):
     is_error = bool(exit_code) if is_error is None else is_error
-    return Call(id="e1:0", name=name, action=action, input=inp, result=result, is_error=is_error, ts=WHEN,
-                agent=None, order=0, parent="e1", exit_code=exit_code, polled=polled, left_running=left_running)
+    return Call(
+        id="e1:0",
+        name=name,
+        action=action,
+        input=inp,
+        result=result,
+        is_error=is_error,
+        ts=WHEN,
+        agent=None,
+        order=0,
+        parent="e1",
+        exit_code=exit_code,
+        polled=polled,
+        left_running=left_running,
+    )
 
 
 def test_a_codex_command_is_its_cmd_run_in_its_workdir_in_a_fresh_shell():
@@ -316,7 +441,9 @@ def test_a_codex_command_is_its_cmd_run_in_its_workdir_in_a_fresh_shell():
 def test_a_codex_command_whose_exit_wasnt_printed_takes_any_exit():
     assert step(codex_call("exec_command", "shell", {"cmd": "make gen"}), CODEX)["exit_unknown"] is True
     # One its output says failed (a refused approval) is replayed as failed, as a refused Bash is.
-    refused = step(codex_call("exec_command", "shell", {"cmd": "make gen"}, "exec_command failed: Rejected", is_error=True), CODEX)
+    refused = step(
+        codex_call("exec_command", "shell", {"cmd": "make gen"}, "exec_command failed: Rejected", is_error=True), CODEX
+    )
     assert (refused["error"], "exit_unknown" in refused) == (True, False)
 
 
@@ -334,8 +461,10 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
     repo, commits = tiny_repo(tmp_path)
 
     def planned(*calls):
-        made = [{**raw_call(id, name, action, inp, "", 2), **({"parentId": "e1"} if ":" in id else {})}
-                for id, name, action, inp in calls]
+        made = [
+            {**raw_call(id, name, action, inp, "", 2), **({"parentId": "e1"} if ":" in id else {})}
+            for id, name, action, inp in calls
+        ]
         doc = session(made, [user("r1", 1), said("e1", 2)], source="codex")
         return plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
 
@@ -347,8 +476,10 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
     typed = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "echo new > a.txt\n"}))
     assert "input" in typed["drop"], "what it typed into a running command is not replayed"
     # A skill's SKILL.md read: the rebuild names the call after the skill.
-    skill = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md"}),
-                    ("e1:1", "write_stdin", "other", {"session_id": 42, "chars": ""}))
+    skill = planned(
+        ("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md"}),
+        ("e1:1", "write_stdin", "other", {"session_id": 42, "chars": ""}),
+    )
     assert "drop" not in skill
     chained = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md; printf new > a.py"}))
     assert "skill" in chained["drop"], "what it did after the read would be skipped with it"
