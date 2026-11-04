@@ -3,6 +3,8 @@
 writes the gateway's capture, and fake models for the simulated user."""
 
 import gzip
+import io
+import tarfile
 import hashlib
 import json
 import os
@@ -14,7 +16,7 @@ import pytest
 
 from tuneloop_mining.llm import Answer, Usage
 from tuneloop_mining.replay import cell as cell_mod
-from tuneloop_mining.replay import db, harness
+from tuneloop_mining.replay import db, harness, rubrics
 from tuneloop_mining.sandbox.base import Exec, Recorded
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
@@ -56,9 +58,29 @@ def result_stream(session: str, reply: str) -> str:
         {"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": session}])
 
 
+PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+
+
+def verifier_tar() -> bytes:
+    """What the verifier phase leaves in /logs/verifier: the candidate's patch."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for name, data in {"agent.patch": PATCH.encode(), "agent.diffstat": b" a.py | 2 +-"}.items():
+            info = tarfile.TarInfo(f"./{name}")
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def full_marks() -> dict:
+    return {"criteria": {c["name"]: {"evidence": "checked", "label": c["labels"][0]["label"]}
+                         for c in rubrics.RUBRICS["implement"]["criteria"]},
+            "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False}, "analysis": "Good."}
+
+
 class CellSandbox(Recorded):
     """The cell's sandbox: the harness's command answers as Claude Code would, and each run's model calls go
-    through the relay and land in the gateway's capture."""
+    through the relay and land in the gateway's capture. The grader's run (`--json-schema`) answers with a grade."""
 
     def __init__(self, test, **kw):
         super().__init__(**kw)
@@ -68,7 +90,7 @@ class CellSandbox(Recorded):
         if "claude -p" in command:
             self.commands.append(command)
             self.envs.append(env)
-            return self.test.harness_run(command)
+            return self.test.grader_run(command) if "--json-schema" in command else self.test.harness_run(command)
         return super().exec(command, timeout=timeout, env=env)
 
 
@@ -83,7 +105,7 @@ class Provider:
             self.test, answers=[("ls -1A", Exec(0, 'package-lock.json\npackage.json\n---TR-PACKAGE-JSON---\n'
                                                       '{"scripts": {"test": "jest"}}', ""))])
         if not network:
-            sb.files["/logs/verifier/<tar>"] = b""
+            sb.files["/logs/verifier/<tar>"] = verifier_tar()
         self.started.append((image, network, sb))
         return sb
 
@@ -113,28 +135,46 @@ class SimModel:
 
 
 MODEL = "bedrock/claude-sonnet-5-5"
+SUPPORT = ("bedrock/sim", "bedrock/env", "bedrock/grader")
 
 
 class Harness:
-    def __init__(self, conn, blobs, cancel_after=None, listed=None):
+    def __init__(self, conn, blobs, cancel_after=None, listed=None, grade=None):
         self.conn, self.blobs, self.cancel_after = conn, blobs, cancel_after
         self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
-        self.listed = {MODEL: {"id": MODEL}} if listed is None else listed  # the gateway's GET /v1/models, by id
+        # the gateway's GET /v1/models, by id
+        self.listed = {m: {"id": m} for m in (MODEL, *SUPPORT)} if listed is None else listed
         self.listing_asked = []
+        self.grade = full_marks() if grade is None else grade
+        self.grader_parts = []
+
+    def _capture(self, rid: str, part: str, session: str, cost: float) -> None:
+        self.conn.execute(
+            "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+            "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+            "session_id, cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', "
+            "true, 200, 1, 'gateway', 1, 1, %s, %s, %s)",
+            (rid, session, cost, json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})))
 
     def harness_run(self, command):
         self.runs += 1
         part = self.relay.tag()
         self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": 200})
-        self.conn.execute(
-            "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
-            "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
-            "session_id, cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', "
-            "true, 200, 1, 'gateway', 1, 1, 'cand-sess', 0.5, %s)",
-            (f"req-{self.runs}", json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})))
+        self._capture(f"req-{self.runs}", part, "cand-sess", 0.5)
         if self.cancel_after and self.runs >= self.cancel_after:
             self.conn.execute("update replay_runs set status = 'cancelled'")
         return Exec(0, result_stream("sess-1", f"reply {self.runs}"), "")
+
+    def grader_run(self, command):
+        part = self.relay.tag()
+        self.grader_parts.append(part)
+        self._capture(f"grade-{len(self.grader_parts)}", part, "grader-sess", 0.25)
+        if self.grade is False:
+            final = {"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "result": "budget"}
+        else:
+            final = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 7,
+                     "structured_output": self.grade}
+        return Exec(0, json.dumps(final), "")
 
     def context(self):
         def open_relay(sb, url, key, tag, environment):
@@ -175,15 +215,18 @@ def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-ta
         {"kind": "user", "text": "use option 2", "requestId": "r2", "ts": "2026-10-01T11:05:00Z", "blocks": []},
     ], "toolCalls": []}
     sandbox = {"snapshot": {"provider": provider, "ref": ref, "key": "sk"}, "input": "add a parser",
+               "task_type": "coding:implement",
                "cwd": HOME, "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}], "started": 1790000000,
                "history": {"blob": blobs.put(json.dumps(history).encode())}}
     host = {"source": {"first_request_id": "r1", "last_request_id": "r2"},
             "replay": [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
-            "session": {"blob": blobs.put(json.dumps(session).encode())}, "captured_calls": []}
+            "session": {"blob": blobs.put(json.dumps(session).encode())}, "captured_calls": [],
+            "reference": {"kind": "code", "status": "snapshot", "data": {"patch_blob": blobs.put(PATCH.encode())}}}
     conn.execute("insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
                  "repo, spec_version, sandbox, host, frozen_by) values ('o1', 'tr-1', 'k', 1, 'h', 's', "
                  "'coding:implement', '{}', 'acme/app', 1, %s, %s, 'freeze v1')", (json.dumps(sandbox), json.dumps(host)))
-    settings = {"effort": "high", "parallel": 2, "grader": "g", "simulator": "bedrock/sim", "environment": "bedrock/env"}
+    settings = {"effort": "high", "parallel": 2, "grader": "bedrock/grader", "simulator": "bedrock/sim",
+                "environment": "bedrock/env"}
     conn.execute("insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by) "
                  "values ('o1', 'run_1', 'd1', 'l', %s, '{bedrock/claude-sonnet-5-5}', %s, 1, 'u')",
                  (harness_name, json.dumps(settings)))
@@ -206,7 +249,7 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     assert conn.execute("select status, ref from replay_images").fetchone() == ("ok", "recorded-1")
 
     assert sb.files[harness.MESSAGE].startswith(b"[Current time: "), "the session's own time, not today's"
-    runs = [c for c in sb.commands if "claude -p" in c]
+    runs = [c for c in sb.commands if "claude -p" in c and "--json-schema" not in c]
     assert len(runs) == 2
     assert "--resume" not in runs[0] and "--resume sess-1" in runs[1]
     assert "--effort high" in runs[0] and "--model bedrock/claude-sonnet-5-5 " in runs[0]
@@ -256,7 +299,7 @@ def test_a_model_the_gateway_lists_with_a_million_tokens_is_given_to_claude_code
     candidate's gets the same id, and its history is cut to a million tokens."""
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, listed={f"{MODEL}[1m]": {"id": f"{MODEL}[1m]"}})
+    h = Harness(conn, blobs, listed={f"{MODEL}[1m]": {"id": f"{MODEL}[1m]"}, **{m: {"id": m} for m in SUPPORT}})
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "ok", out.error
     assert h.listing_asked == [("http://gateway", "tl_sk_mining")], "on the Mining key"
@@ -271,7 +314,7 @@ def test_a_model_the_gateway_lists_with_a_million_tokens_is_given_to_claude_code
 def test_a_declared_window_sizes_the_history(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, listed={MODEL: {"id": MODEL, "max_input_tokens": 131072}})
+    h = Harness(conn, blobs, listed={MODEL: {"id": MODEL, "max_input_tokens": 131072}, **{m: {"id": m} for m in SUPPORT}})
     out = cell_mod.run(h.context(), claimed)
     assert f"--model {MODEL} " in _claude(h.provider.started[-1][2])[0]
     assert out.detail["settings"]["window"] == 131072
@@ -284,6 +327,48 @@ def test_a_model_the_gateway_does_not_serve_is_an_error_before_any_sandbox(conn)
     h = Harness(conn, blobs, listed={"bedrock/other": {"id": "bedrock/other"}})
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "error" and MODEL in out.error and "serve" in out.error
+    assert h.provider.started == []
+
+
+def test_a_cell_is_graded_in_its_own_sandbox_by_claude_code_after_the_verifier(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    sb = h.provider.started[-1][2]
+    graded = [(c, e) for c, e in zip(sb.commands, sb.envs) if "--json-schema" in c]
+    assert len(graded) == 1
+    command, env = graded[0]
+    assert "--model bedrock/grader " in command and "cd /grader" in command
+    assert env["CLAUDE_CONFIG_DIR"] == "/grader/.claude", "none of the candidate's hook or settings"
+    assert "TR_ENV_URL" not in env and env["ANTHROPIC_MODEL"] == "bedrock/grader"
+    assert h.grader_parts == ["cell_1/grader"], "its calls are the cell's grader part"
+    assert b"Grading a replay" in sb.files["/grader/GRADE.md"] and "/grader/schema.json" in sb.files
+    assert b"[candidate]\nreply 1" in sb.files["/grader/conversation.txt"]
+    verify_at = next(i for i, c in enumerate(sb.commands) if c.startswith("bash /tr/verify.sh"))
+    assert verify_at < sb.commands.index(command), "after the verifier phase, on what it left"
+    assert (out.score, out.verdict) == (1.0, "resolved")
+    assert any(c["name"] == "grader:implement" for c in out.checks)
+    assert out.detail["grade"]["ok"] and out.detail["grade"]["analysis"] == "Good."
+    assert "grader/session" in out.blobs
+
+
+def test_a_grader_with_no_answer_leaves_the_cell_ok_and_ungraded(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    out = cell_mod.run(Harness(conn, blobs, grade=False).context(), claimed)
+    assert out.status == "ok"
+    assert (out.score, out.verdict) == (None, "ungraded")
+    assert "budget" in out.detail["grade"]["error"]
+
+
+def test_a_support_model_the_gateway_does_not_serve_is_an_error_before_any_sandbox(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, listed={m: {"id": m} for m in (MODEL, "bedrock/sim", "bedrock/env")})
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "error" and "bedrock/grader" in out.error
     assert h.provider.started == []
 
 
@@ -333,13 +418,18 @@ def test_a_cells_outcome_is_written_with_its_costs_as_the_gateway_priced_them(co
                  "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
                  "cost_usd, record) values ('q1', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
                  "'gateway', 1, 1, 0.75, %s)", (json.dumps({"request_headers": {"x-tuneloop-replay-cell": "cell_1/agent-1"}}),))
+    checks = [{"name": "grader:implement", "kind": "judge", "score": 0.9, "weight": 3.0, "passed": True,
+               "detail": "d", "informational": False}]
     line = loop.replay_one(Harness(conn, blobs).context(), claimed,
                            runner=lambda ctx, c: outcome("ok", stopped_reason="the simulated user ended",
-                                                         detail={"runs": [1]}, blobs={"transcript": "sha"}))
+                                                         detail={"runs": [1]}, blobs={"transcript": "sha"},
+                                                         score=0.9, verdict="resolved", checks=checks))
     assert "ok" in line
-    row = conn.execute("select status, stopped_reason, agent_cost_usd, detail, blobs, score from replay_cells").fetchone()
+    row = conn.execute("select status, stopped_reason, agent_cost_usd, detail, blobs, score, verdict, checks "
+                       "from replay_cells").fetchone()
     assert row[:3] == ("ok", "the simulated user ended", 0.75)
-    assert (row[3], row[4], row[5]) == ({"runs": [1]}, {"transcript": "sha"}, None), "ungraded until the grader"
+    assert (row[3], row[4]) == ({"runs": [1]}, {"transcript": "sha"})
+    assert (round(row[5], 3), row[6], row[7]) == (0.9, "resolved", checks)
     assert loop.close(conn) == [("o1", "run_1")]
     assert conn.execute("select status from replay_runs").fetchone() == ("done",)
 

@@ -9,15 +9,14 @@ harness, in a sandbox started from the task's harness layer. Enterprise's
   runs       up to MAX_RUNS agent runs, one per message: the first is the task's first message with the
              session before it as text above it; after each, the simulated user decides what comes next
   verifier   the patch from `start`, the repo's tests, fail-on-base
-  outputs    blobs: the patch, the candidate's rebuilt session, the environment's log, each run's own output;
-             the cell's row: what came of it, its costs as the gateway priced them
+  grader     Claude Code on the run's grader model, in the same sandbox, then the score (`grader.py`, `score.py`)
+  outputs    blobs: the patch, the candidate's rebuilt session, the environment's log, each run's own output,
+             the grader's; the cell's row: what came of it, its score, its costs as the gateway priced them
 
 Every model call goes through the gateway on the organization's Mining key,
 marked as a replay and tagged with the cell's part, so its costs are sums of
-`requests` (§7). The candidate's calls go through the relay; the simulated
-user's and the environment agent's from here.
-
-Cells finish ungraded until the grader is built (§12, step 3).
+`requests` (§7). The candidate's and the grader's calls go through the relay;
+the simulated user's and the environment agent's from here.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -38,7 +38,7 @@ from ..llm import Model
 from ..messages import ModelError
 from ..sandbox import Limits, Provider, SandboxError
 from ..session import unix
-from . import db, env_agent, harness, history, layer, prep, relay, simulator, verifier
+from . import db, env_agent, grader, harness, history, layer, prep, relay, score, simulator, verifier
 from . import task as task_mod
 
 PREP_VERSION = 1
@@ -103,6 +103,9 @@ class Outcome:
     error: str | None = None
     detail: dict = field(default_factory=dict)
     blobs: dict = field(default_factory=dict)
+    score: float | None = None  # None for an ok cell: ungraded
+    verdict: str | None = None  # resolved | partial | unresolved | ungraded
+    checks: list = field(default_factory=list)  # the grade's gates and criteria (`score.evaluate`)
 
 
 def stamped(message: str, when: float | None) -> str:
@@ -165,6 +168,11 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
     window = window_of(cell.model, listed)
     if window is None:
         return Outcome("error", error=f"the gateway does not serve {cell.model} to this organization")
+    grader_model = cell.settings.get("grader") or setup.mining_model
+    for role, m in (("simulated user", cell.settings.get("simulator") or cell.model),
+                    ("environment agent", cell.settings.get("environment") or cell.model), ("grader", grader_model)):
+        if window_of(m, listed) is None:
+            return Outcome("error", error=f"the gateway does not serve the {role}'s model, {m}, to this organization")
     provider: Provider = ctx.provider_of(setup)
     state, ref = layer.ensure(conn, provider, cell.org_id, snapshot)
     if state == "wait":
@@ -175,18 +183,20 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
                         labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"})
     out = Outcome("ok")
     candidate = Candidate(adapter.model_id(cell.model, listed), window)
+    grader_id = harness.CLAUDE_CODE.model_id(grader_model, listed)  # the grader is always Claude Code
+    seen: dict = {}  # the candidate's rebuilt session, once the grader has read it
     try:
-        _replay(ctx, cell, task, adapter, candidate, sb, key, out)
+        _replay(ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen)
     except (SandboxError, relay.RelayError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
         sb.close()
-    _outputs(ctx, cell, out)
+    _outputs(ctx, cell, out, seen)
     return out
 
 
-def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, candidate: Candidate, sb, key: str,
-            out: Outcome) -> None:
+def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, candidate: Candidate, grader_id: str, sb,
+            key: str, out: Outcome, seen: dict) -> None:
     conn, settings, model = ctx.conn, cell.settings, cell.model
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
     dev_home = home_of(cwd)
@@ -216,29 +226,76 @@ def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, can
     for path, data in adapter.files(task_mod.mcp_tools(task)).items():
         sb.put(path, data)
 
-    n = 0
+    part = ["agent-0"]  # what the relay tags the calls with: the agent run in progress, then the grader
 
-    def set_part(k: int) -> None:  # the relay tags the candidate's calls with the agent run in progress
-        nonlocal n
-        n = k
+    def set_part(k: int) -> None:
+        part[0] = f"agent-{k}"
 
-    link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/agent-{n}", env.dispatch)
+    link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
     try:
         _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part)
+        if out.status == "ok":
+            found = verifier.run(sb, home or cwd, test_cmd)
+            out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat")}
+            for name, data in found["files"].items():
+                out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)
+            part[0] = "grader"
+            _grade(ctx, cell, task, grader_id, candidate, sb, link, env.log, found["files"], baseline, home or cwd,
+                   out, seen)
     finally:
         link.close()
-        out.detail["models_called"] = sorted({c["model"] for c in link.calls if c.get("model")})
+        agents = f"{cell.id}/agent-"
+        out.detail["models_called"] = sorted({c["model"] for c in link.calls
+                                              if c.get("model") and str(c.get("part") or "").startswith(agents)})
         db.keep_decisions(conn, cell.org_id, task.id, env.decisions())
         out.blobs["environment"] = ctx.blobs.put(json.dumps(env.log).encode())
         out.detail["environment"] = [{**{k: v for k, v in e.items() if k not in ("stdout", "stderr")},
                                       "stdout": str(e.get("stdout") or "")[:ENV_LOG_CLIP],
                                       "stderr": str(e.get("stderr") or "")[:ENV_LOG_CLIP]} for e in env.log]
 
-    if out.status == "ok":
-        found = verifier.run(sb, home or cwd, test_cmd)
-        out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat")}
-        for name, data in found["files"].items():
-            out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)
+
+def _grade(ctx: Context, cell, task, grader_id: str, candidate: Candidate, sb, link, entries: list[dict],
+           files: dict[str, bytes], baseline: dict | None, work: str, out: Outcome, seen: dict) -> None:
+    """The grader phase, in the same sandbox, then the score (§5.7): the grader's answer composed with the
+    verifier's gates. A grader with no answer leaves the cell ungraded, never scored 0."""
+    held = db.renew(ctx.conn, cell)  # the grader can take most of a lease
+    if held != "mine":
+        out.status = held
+        out.stopped_reason = "the run was cancelled" if held == "cancelled" else "its lease lapsed and another worker has it"
+        return
+    runs = out.detail.get("runs") or []
+    last = max((int(c["part"].rsplit("-", 1)[1]) for c in link.calls
+                if str(c.get("part") or "").startswith(f"{cell.id}/agent-")), default=0)
+    if last:
+        _wait_captured(ctx, cell, link, f"agent-{last}")
+    seen["doc"] = doc = _candidate_document(ctx, cell, out)
+    notes = grader.history_notes(out.detail.get("history"), candidate.window) if out.detail.get("history") else []
+    got = grader.run(sb, ctx.blobs.get, task, grader_id, doc, [r["message"] for r in runs],
+                     [r.get("reply") or "" for r in runs], entries,
+                     work_dir=(files.get("work_dir") or b"").decode(errors="replace").strip() or work,
+                     has_tests="tests.exit" in files, baseline=baseline, notes=notes)
+    out.blobs["grader/session"] = ctx.blobs.put(got["stream"].encode())
+    if got["written"]:
+        out.blobs["grader/written"] = ctx.blobs.put(json.dumps(got["written"]).encode())
+
+    ref = task.host.get("reference") or {}
+    data = ref.get("data") or {}
+    patch = task_mod.text(ctx.blobs.get, data.get("patch_blob")) if data.get("patch_blob") else ""
+    with tempfile.TemporaryDirectory() as d:  # the cell's files where the checks read them
+        trial = Path(d)
+        (trial / "grader").mkdir()
+        (trial / "grader" / "grade.json").write_text(json.dumps(got["grade"]))
+        if baseline is not None:
+            (trial / "baseline.json").write_text(json.dumps(baseline))
+        for name, blob in files.items():
+            (trial / "verifier" / name).parent.mkdir(parents=True, exist_ok=True)
+            (trial / "verifier" / name).write_bytes(blob)
+        scored = score.evaluate({"type": task.sandbox.get("task_type") or "", "gt_git": bool(patch)},
+                                "\n\n".join(r.get("reply") or "" for r in runs),
+                                (files.get("agent.patch") or b"").decode(errors="replace"),
+                                patch or data.get("document") or "", trial_dir=d)
+    out.score, out.verdict, out.checks = scored["score"], scored["verdict"], scored["checks"]
+    out.detail["grade"] = {**{k: v for k, v in got["grade"].items()}, "analysis": scored["analysis"]}
 
 
 def _runs(ctx: Context, cell, task, adapter, candidate: Candidate, sb, link, env, cwd, dev_home, out: Outcome,
@@ -344,11 +401,7 @@ def _runs(ctx: Context, cell, task, adapter, candidate: Candidate, sb, link, env
 def _rerun(ctx: Context, cell, link, n: int, sent: list[str], runs: list[dict]) -> list[str]:
     """The re-run so far, from the candidate's own session as the gateway rebuilds it once capture holds this
     run's calls; else what the harness itself said, so a slow capture never stops the cell."""
-    part = f"{cell.id}/agent-{n}"
-    want = sum(1 for c in link.calls if c["part"] == part and c.get("status"))
-    deadline = ctx.clock() + CAPTURE_WAIT_S
-    while db.calls_captured(ctx.conn, cell.org_id, cell.id, f"agent-{n}") < want and ctx.clock() < deadline:
-        ctx.sleep(1.0)
+    _wait_captured(ctx, cell, link, f"agent-{n}")
     sessions = db.candidate_sessions(ctx.conn, cell.org_id, cell.id)
     doc = ctx.document_of(cell.org_id, sessions[0]) if sessions else None
     if doc:
@@ -358,18 +411,32 @@ def _rerun(ctx: Context, cell, link, n: int, sent: list[str], runs: list[dict]) 
     return [f"USER: {m}\n\nCANDIDATE: {r.get('reply') or '(no reply)'}" for m, r in zip(sent, runs)]
 
 
-def _outputs(ctx: Context, cell: db.Cell, out: Outcome) -> None:
-    """The candidate's whole session, rebuilt from capture, kept as its transcript."""
+def _wait_captured(ctx: Context, cell, link, part: str) -> None:
+    """Until the gateway's capture holds the calls of this part that the relay saw answered, or a minute."""
+    want = sum(1 for c in link.calls if c["part"] == f"{cell.id}/{part}" and c.get("status"))
+    deadline = ctx.clock() + CAPTURE_WAIT_S
+    while db.calls_captured(ctx.conn, cell.org_id, cell.id, part) < want and ctx.clock() < deadline:
+        ctx.sleep(1.0)
+
+
+def _candidate_document(ctx: Context, cell, out: Outcome) -> dict | None:
+    """The candidate's whole session, rebuilt from capture; None, recorded, when it can't be."""
     sessions = db.candidate_sessions(ctx.conn, cell.org_id, cell.id)
     out.detail["candidate_sessions"] = sessions
-    if sessions:
-        try:
-            doc = ctx.document_of(cell.org_id, sessions[0])
-        except Exception as e:  # the transcript is the grader's to want; its absence is recorded, not fatal
-            out.detail["transcript_error"] = f"{type(e).__name__}: {e}"[:300]
-            doc = None
-        if doc:
-            out.blobs["transcript"] = ctx.blobs.put(gzip.compress(json.dumps(doc).encode()))
+    if not sessions:
+        return None
+    try:
+        return ctx.document_of(cell.org_id, sessions[0])
+    except Exception as e:  # the grader and the result page read around its absence
+        out.detail["transcript_error"] = f"{type(e).__name__}: {e}"[:300]
+        return None
+
+
+def _outputs(ctx: Context, cell: db.Cell, out: Outcome, seen: dict) -> None:
+    """The candidate's whole session, rebuilt from capture, kept as its transcript."""
+    doc = seen["doc"] if "doc" in seen else _candidate_document(ctx, cell, out)
+    if doc:
+        out.blobs["transcript"] = ctx.blobs.put(gzip.compress(json.dumps(doc).encode()))
 
 
 def router_document_of(router: str, database_url: str):

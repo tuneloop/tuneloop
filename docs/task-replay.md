@@ -424,22 +424,47 @@ still kept as a blob, for debugging.
 
 ### 5.7 The grader
 
+Enterprise's grader, ported as it ran: one Claude Code run (`claude -p`) in
+the cell's own sandbox after the verifier phase, on the run's grader model,
+reading `/grader/GRADE.md` and returning the grade through `--json-schema`
+(decided 2026-11-04). By then the candidate's processes are gone
+(`timeout -k`), and the grader has its own config dir, so the candidate's
+hook doesn't apply and its commands run for real.
+
 Ported unchanged:
 
 - `grader.py`'s inputs in `/grader`: GRADE.md, history.txt,
   conversation.txt, outside.json, written.txt, `reference/`, the verifier
   phase's results, baseline.json and environment.txt;
 - `rubrics.py`: the rubrics, the schema, `grade_md` and `compose`;
-- the host's arithmetic, the v2 path of `verify.evaluate`: `GRADER_SPECS`,
-  `spec_for`, gates at weight 0, and ungraded cells.
+- the host's arithmetic, the v2 path of `verify.evaluate` (`score.py`):
+  `GRADER_SPECS`, `spec_for`, gates at weight 0, and ungraded cells; with
+  `tests_check`'s pass-to-pass and fail-on-base, and `files_check`.
 
-What changes is who drives the grading agent:
+What changes:
 
-- The run's grader model runs in a loop in the worker, as the verifier does.
-- Its tools are a shell run in the sandbox, plus a final `grade` tool whose
-  input schema is the rubric's. Enterprise used `--json-schema` instead.
-- By then the candidate's processes are gone (`timeout -k`).
-- A turn cap replaces `--max-budget-usd 5`.
+- conversation.txt, environment.txt and written.txt are read from the
+  candidate's session as the gateway rebuilt it (§5.6), not from Claude
+  Code's stream output, so they read the same for every harness. A
+  subagent's calls are listed under the call that spawned it. With no
+  session rebuilt, the conversation is each run's reply and the trace says
+  so.
+- Its model calls go through the relay, tagged as the cell's `grader` part;
+  its cost is the gateway's (`db.spend`), not Claude Code's estimate.
+- It is always Claude Code: the gateway serves any model there, so
+  enterprise's Codex grader for an OpenAI model isn't ported.
+- `--max-budget-usd 5` stays, though Claude Code prices only the ids it
+  knows; a 40-minute timeout bounds the rest. The cell renews its lease just
+  before grading, so the grader fits inside it.
+- environment.txt's note on the history says when it was cut to fit the
+  window, where enterprise's said it was compacted.
+- A cell checks before starting that the gateway serves the simulated
+  user's, the environment agent's and the grader's models, as it does the
+  candidate's.
+
+Checked with real Claude Code 2.1.318 on Docker: `--json-schema` sends a
+`StructuredOutput` tool and ends the run once the model calls it; every
+grader call carried the `grader` part and the grader's model.
 
 Regrading (`cell --regrade`) comes later: put the patch and the files written
 outside the checkouts on a fresh sandbox, then run the grader alone.
@@ -558,15 +583,15 @@ enterprise's `eval/taskreplay/`.
 | `env_agent.py` | `replay/env_agent.py` | One `Environment` per cell, in the worker; model through `llm.Model` |
 | `simulator.py` | the same | Renders our session documents, cut by request id; the re-run from the candidate's rebuilt session; `llm.Model` |
 | `history.py` | `replay/history.py` | Only `text_history` and `text_first_message` |
-| `grader.py`, `rubrics.py` | the same | A worker loop instead of `claude -p` or Codex; inputs rendered from the rebuilt session; `codex_mount` and `hide_codex` dropped |
-| `score.py` | the v2 path of `verify.py`, plus the parts of `judge.py` and `collect.py` it uses | |
+| `grader.py`, `rubrics.py` | the same | `claude -p` in the sandbox through the relay, never Codex; inputs rendered from the rebuilt session; `codex_mount` and `hide_codex` dropped |
+| `score.py` | the v2 path of `verify.py`, and `judge._verdict_from_score` | The judge checks of older replays dropped |
 | `tests_check.py`, `files_check.py` | the same | v1 halves dropped |
 | `verifier.sh` | `gen.VERIFIER_SH` | |
-| `pairwise.py` | the same | The judge as a worker loop; comparisons claimed; sides are model and harness |
+| `pairwise.py` | the same | Comparisons claimed; sides are model and harness |
 | `routing.py` | the same | Pools per organization |
 | `../toolchain.py` | `toolchain.py`'s test half | |
 | `../db.py` | `store.py`'s run lifecycle, comparisons, ratings, routing | Claims and leases; scoped by organization |
-| `../llm.py`, `../messages.py` | | Per-call headers and cache marks; the stream reader moved to a stdlib module; the grader and judge loops reuse `converse` |
+| `../llm.py`, `../messages.py` | | Per-call headers and cache marks; the stream reader moved to a stdlib module |
 | `../sandbox/` | | `stream` |
 | `crates/cli`: `router session-doc` | new | Rebuild one session on demand, written nowhere |
 
@@ -815,7 +840,10 @@ One PR each:
      open for an hour), against a real gateway and model, or by the
      `replay` Deployment, which comes with step 6.
 3. **The grader and the result page.**
-   - The grader loop, the rubrics and the scoring.
+   - The grader, the rubrics and the scoring. *Built:* Claude Code grades
+     each cell in its sandbox, and the row gets its score, verdict and
+     checks. Checked against fakes, a real Postgres, and real Claude Code on
+     Docker (`test_replay_cell_docker.py`).
    - The task page's Results section and the result page.
 4. **Judging, ratings and routing.**
    - Comparisons and their claims, `rate`, `routing.refresh`.
@@ -886,6 +914,14 @@ stub is used so the test spends no money.
   relay's environment port on loopback. The sandbox is one container with no
   network, the providers need only `stream`, and nothing depends on Modal's
   sidecar API.
+- **The grader is enterprise's:** Claude Code in the cell's sandbox (§5.7),
+  not a loop in the worker. The relay already reaches the gateway from the
+  sandbox with no key there, which was the only reason for a loop, and its
+  prompt and calibration carry over. Mining's verifier, a loop in the worker
+  for that same reason, moves to Claude Code too, as a change of its own
+  after this one.
+- **A history over the window is cut, not compacted, for now** (§12,
+  step 2).
 
 **Proposed, for confirmation.** Each has a recommendation, and the plan above
 assumes it:
@@ -895,8 +931,8 @@ assumes it:
    works for private gateways and keeps the key out of every sandbox. The
    cost is a hop through the worker and a stream that must stay up for the
    cell.
-2. **Grader and judge run as loops in the worker** (§5.7), as the verifier
-   was ported, rather than enterprise's `claude -p` in the sandbox.
+2. **The judge runs as the grader does** (§6): enterprise's `claude -p` in
+   a sandbox, through the relay, unless step 4 finds a reason it can't.
 3. **Harnesses come in a per-task layer** (§5.2), rather than in the base
    image (`sandbox:2`). The base image would remake every session snapshot,
    and remake them again at each harness upgrade.

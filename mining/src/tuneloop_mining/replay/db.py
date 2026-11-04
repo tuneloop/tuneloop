@@ -104,17 +104,18 @@ def renew(conn, cell: Cell) -> str:
 
 def finish_cell(conn, cell: Cell, *, status: str, seconds: float, stopped_reason: str | None = None,
                 error: str | None = None, detail: dict | None = None, blobs: dict | None = None,
-                costs: dict | None = None, score: float | None = None, verdict: str | None = None) -> bool:
+                costs: dict | None = None, score: float | None = None, verdict: str | None = None,
+                checks: list | None = None) -> bool:
     """What the cell came to; False when the claim is no longer this worker's."""
     costs = costs or {}
     row = conn.execute(
         "update replay_cells set status = %s, seconds = %s, stopped_reason = %s, error = %s, "
         "detail = coalesce(%s::jsonb, detail), blobs = coalesce(%s::jsonb, blobs), "
         "agent_cost_usd = %s, grade_cost_usd = %s, replay_cost_usd = %s, score = %s, verdict = %s, "
-        "finished_at = now(), claimed_at = null "
+        "checks = %s::jsonb, finished_at = now(), claimed_at = null "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
         (status, seconds, stopped_reason, error, _json(detail), _json(blobs), costs.get("agent"), costs.get("grade"),
-         costs.get("replay"), score, verdict, cell.org_id, cell.id, cell.attempts)).fetchone()
+         costs.get("replay"), score, verdict, json.dumps(checks or []), cell.org_id, cell.id, cell.attempts)).fetchone()
     return row is not None
 
 

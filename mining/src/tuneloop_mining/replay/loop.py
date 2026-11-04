@@ -34,8 +34,11 @@ def replay_one(ctx: cell_mod.Context, claimed: db.Cell, runner=cell_mod.run) -> 
         return f"{name}: lost its lease"
     written = db.finish_cell(ctx.conn, claimed, status=out.status, seconds=round(time.time() - t0, 1),
                              stopped_reason=out.stopped_reason, error=out.error, detail=out.detail, blobs=out.blobs,
-                             costs=db.spend(ctx.conn, claimed.org_id, claimed.id))
-    return f"{name}: {out.status}" + (f" ({out.stopped_reason or out.error})" if out.stopped_reason or out.error else "") \
+                             costs=db.spend(ctx.conn, claimed.org_id, claimed.id), score=out.score,
+                             verdict=out.verdict, checks=out.checks)
+    graded = f", {out.verdict}" + (f" {out.score:.2f}" if out.score is not None else "") if out.verdict else ""
+    return f"{name}: {out.status}{graded}" \
+        + (f" ({out.stopped_reason or out.error})" if out.stopped_reason or out.error else "") \
         + ("" if written else ", but its lease lapsed first")
 
 
