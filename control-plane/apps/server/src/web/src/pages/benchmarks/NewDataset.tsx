@@ -72,8 +72,12 @@ export function NewDataset({
   const [opened] = useState(() => Date.now())
   const [filters, setFilters] = useState<Record<string, string[]>>({})
   const [size, setSize] = useState(60)
-  const [pool, setPool] = useState<DatasetPool | null>(null)
+  // The last pool loaded, and the range it is for: shown while another range's loads, but only the
+  // current range's can be sent, since the server holds the dataset's tasks to its own range.
+  const [pool, setPool] = useState<{ range: string; data: DatasetPool } | null>(null)
   const [loading, setLoading] = useState(true)
+  const [poolError, setPoolError] = useState<Error | null>(null)
+  const [retries, setRetries] = useState(0)
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -91,28 +95,28 @@ export function NewDataset({
     if (badRange) return
     let live = true
     setLoading(true)
+    setPoolError(null)
     datasetsApi
       .pool(range)
-      .then((p) => {
-        if (!live) return
-        setPool(p)
-        setError(null)
-      })
-      .catch((e) => live && setError(e as Error))
+      .then((p) => live && setPool({ range: rangeKey, data: p }))
+      .catch((e) => live && setPoolError(e as Error))
       .finally(() => live && setLoading(false))
     return () => {
       live = false
     }
     // The range by value: a new object with the same ends is the same range.
-  }, [rangeKey, badRange])
+  }, [rangeKey, badRange, retries])
 
-  const signals = pool?.signals ?? []
+  /** The pool loaded for the range as it stands: the only one a dataset can be made from. */
+  const current = pool !== null && pool.range === rangeKey && !loading && !poolError
+  const data = pool?.data ?? null
+  const signals = data?.signals ?? []
   const llm = signals.filter((s) => s.method === 'llm')
   const strata = llm.map((s) => s.name)
   const active = Object.fromEntries(Object.entries(filters).filter(([, v]) => v.length > 0))
   const matching = useMemo(
-    () => (pool?.tasks ?? []).filter((t) => labelsMatch(t.labels, active)),
-    [pool, JSON.stringify(active)],
+    () => (data?.tasks ?? []).filter((t) => labelsMatch(t.labels, active)),
+    [data, JSON.stringify(active)],
   )
   const sample = useMemo(
     () => spread(matching, Math.min(size, matching.length), strata),
@@ -126,6 +130,7 @@ export function NewDataset({
       : null
 
   async function submit() {
+    if (!current) return
     setBusy(true)
     setError(null)
     try {
@@ -145,7 +150,15 @@ export function NewDataset({
 
   const setFilter = (signal: string, values: string[]) => setFilters((f) => ({ ...f, [signal]: values }))
   const fieldError = (path: string) => (error instanceof ApiError ? error.field(path) : undefined)
-  const why = !name.trim() ? 'Name the dataset.' : badRange ? 'The range ends before it starts.' : blocked
+  const why = !name.trim()
+    ? 'Name the dataset.'
+    : badRange
+      ? 'The range ends before it starts.'
+      : !current
+        ? poolError
+          ? 'The frozen tasks for this range could not be loaded.'
+          : 'Loading the frozen tasks for this range…'
+        : blocked
   return (
     <Dialog
       title="New dataset"
@@ -156,7 +169,7 @@ export function NewDataset({
           <Button size="sm" variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button size="sm" onClick={() => void submit()} disabled={busy || !pool || Boolean(why)}>
+          <Button size="sm" onClick={() => void submit()} disabled={busy || !current || Boolean(why)}>
             {busy ? 'Saving…' : need === 0 ? 'Create dataset' : `Create and mine ${need}`}
           </Button>
         </>
@@ -206,13 +219,20 @@ export function NewDataset({
         ) : null}
 
         <div className="rounded-control border border-border bg-muted px-4 py-2.5 text-[13px] text-muted-fg">
-          {loading && !pool ? (
+          {poolError && !loading ? (
+            <span className="text-danger">
+              Could not load the frozen tasks: {poolError.message}.{' '}
+              <button type="button" className="text-primary hover:underline" onClick={() => setRetries((n) => n + 1)}>
+                Try again
+              </button>
+            </span>
+          ) : !current ? (
             'Loading the frozen tasks…'
           ) : (
             <>
               <b className="font-mono text-fg">{matching.length}</b> frozen {matching.length === 1 ? 'task matches' : 'tasks match'}
               <span className="text-subtle"> · </span>
-              <b className="font-mono text-fg">{pool?.unmined ?? 0}</b> {pool?.unmined === 1 ? 'session' : 'sessions'} in
+              <b className="font-mono text-fg">{data?.unmined ?? 0}</b> {data?.unmined === 1 ? 'session' : 'sessions'} in
               the range not mined yet
             </>
           )}
@@ -247,28 +267,31 @@ export function NewDataset({
           />
         </div>
 
-        <TileGrid>
-          <Tile label="Tasks" value={size} sub={`${sample.length} reused · ${need} to mine`} />
-          <Tile label="Gap interval" value={`±${Math.round(halfWidth(size, DEFAULT_SD))} Elo`} sub="95%, whole dataset" />
-          <Tile
-            label={`Slices with ${SLICE_MIN}+ tasks`}
-            value={slices(sample, strata)}
-            sub={`of the reused: ${sliceWords(strata)}`}
-          />
-          {need > 0 ? (
+        {/* Another range's numbers while this one's load: dimmed, and nothing can be created from them. */}
+        <div className={cn('flex flex-col gap-5 transition-opacity', !current && 'opacity-50')}>
+          <TileGrid>
+            <Tile label="Tasks" value={size} sub={`${sample.length} reused · ${need} to mine`} />
+            <Tile label="Gap interval" value={`±${Math.round(halfWidth(size, DEFAULT_SD))} Elo`} sub="95%, whole dataset" />
             <Tile
-              label="To mine"
-              value={`~${Math.ceil(need * OVERSAMPLE)}`}
-              sub={
-                pool?.unmined === 0
-                  ? 'candidates; no session in the range is left to mine'
-                  : `candidates, for ${plural(need, 'task')}`
-              }
+              label={`Slices with ${SLICE_MIN}+ tasks`}
+              value={slices(sample, strata)}
+              sub={`of the reused: ${sliceWords(strata)}`}
             />
-          ) : null}
-        </TileGrid>
+            {need > 0 ? (
+              <Tile
+                label="To mine"
+                value={`~${Math.ceil(need * OVERSAMPLE)}`}
+                sub={
+                  data?.unmined === 0
+                    ? 'candidates; no session in the range is left to mine'
+                    : `candidates, for ${plural(need, 'task')}`
+                }
+              />
+            ) : null}
+          </TileGrid>
 
-        <Reused sample={sample} llm={llm} need={need} />
+          <Reused sample={sample} llm={llm} need={need} />
+        </div>
       </div>
     </Dialog>
   )
