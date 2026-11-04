@@ -42,7 +42,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gateway  # noqa: E402  -- the path has to be set first
@@ -252,11 +252,14 @@ def tool_result(model):
 
 
 def main():
-    mock = HTTPServer(("127.0.0.1", 0), SlowAnthropic)
+    # Threaded: the mocks speak HTTP/1.1 keep-alive, and a single-threaded server
+    # serves one connection until the client closes it. A request the gateway
+    # sends on a second pooled connection would wait behind an idle first one.
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), SlowAnthropic)
     upstream_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
-    classifier_mock = HTTPServer(("127.0.0.1", 0), SlowBedrockClassifier)
+    classifier_mock = ThreadingHTTPServer(("127.0.0.1", 0), SlowBedrockClassifier)
     classifier_port = classifier_mock.server_address[1]
     threading.Thread(target=classifier_mock.serve_forever, daemon=True).start()
 

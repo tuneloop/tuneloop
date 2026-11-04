@@ -80,7 +80,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gateway  # noqa: E402  -- the path has to be set first
@@ -262,9 +262,12 @@ class MockAnthropic(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         raw = self.rfile.read(length)
         try:
-            RECEIVED.append((self.path, json.loads(raw).get("model")))
+            model = json.loads(raw).get("model")
         except ValueError:
-            RECEIVED.append((self.path, None))
+            model = None
+        # Read back from `model`, never `RECEIVED[-1]`: requests can now arrive
+        # on two connections at once.
+        RECEIVED.append((self.path, model))
         # Ground truth for the beta strip, recorded separately so the `(path,
         # model)` pairing above keeps its arity. What the *client* sent is in
         # the capture record; this is what survived the forward, and only the
@@ -276,7 +279,7 @@ class MockAnthropic(BaseHTTPRequestHandler):
         # The §3.6 shape: the model is up, it simply will not take this request
         # right now, and a sibling would. Sent as a real Anthropic error body so
         # the gateway sees what an upstream rate limit actually looks like.
-        if RECEIVED[-1][1] in RATE_LIMITED:
+        if model in RATE_LIMITED:
             payload = json.dumps(
                 {
                     "type": "error",
@@ -290,7 +293,7 @@ class MockAnthropic(BaseHTTPRequestHandler):
             # The gateway reads that instead of the configured sixty seconds --
             # a five-hour window avoided a minute at a time is re-probed three
             # hundred times to relearn what this one header already said.
-            reset = RESET_STATED.get(RECEIVED[-1][1])
+            reset = RESET_STATED.get(model)
             if reset is not None:
                 self.send_header("anthropic-ratelimit-unified-5h-status", "rejected")
                 self.send_header("anthropic-ratelimit-unified-5h-reset", str(reset))
@@ -556,11 +559,14 @@ def run(steps):
 
 
 def main():
-    mock = HTTPServer(("127.0.0.1", 0), MockAnthropic)
+    # Threaded: the mocks speak HTTP/1.1 keep-alive, and a single-threaded server
+    # serves one connection until the client closes it. A request the gateway
+    # sends on a second pooled connection would wait behind an idle first one.
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), MockAnthropic)
     upstream_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
-    brain = HTTPServer(("127.0.0.1", 0), MockBedrockClassifier)
+    brain = ThreadingHTTPServer(("127.0.0.1", 0), MockBedrockClassifier)
     classifier_port = brain.server_address[1]
     threading.Thread(target=brain.serve_forever, daemon=True).start()
 

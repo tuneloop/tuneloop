@@ -52,7 +52,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gateway  # noqa: E402  -- the path has to be set first
@@ -311,11 +311,14 @@ def main():
     if not os.path.exists(os.path.join(BIN, "tuneloop-gateway")):
         raise SystemExit("build first: cargo build --release")
 
-    mock = HTTPServer(("127.0.0.1", 0), MockAnthropic)
+    # Threaded: the mocks speak HTTP/1.1 keep-alive, and a single-threaded server
+    # serves one connection until the client closes it. A request the gateway
+    # sends on a second pooled connection would wait behind an idle first one.
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), MockAnthropic)
     upstream_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
-    brain = HTTPServer(("127.0.0.1", 0), MockBedrockClassifier)
+    brain = ThreadingHTTPServer(("127.0.0.1", 0), MockBedrockClassifier)
     classifier_port = brain.server_address[1]
     threading.Thread(target=brain.serve_forever, daemon=True).start()
 
