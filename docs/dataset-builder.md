@@ -3,7 +3,8 @@
 Status: **planned** (2026-11-04). Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay). It is the
 builder's "plan of its own" that `task-replay.md` (branch
-`task-replay-plan`) leaves to a separate document.
+`task-replay-plan`) leaves to a separate document. It builds on the
+`synthetic-traffic` branch, which lands first.
 
 ## Goal
 
@@ -11,15 +12,16 @@ builder's "plan of its own" that `task-replay.md` (branch
 (`#/replay` → "+ New dataset"), with one difference: our builder can also
 mine.
 
-- **Filters on signals.** The person creating a dataset narrows it to some
-  values of the organization's signals, for example `task_type: coding:plan`
-  with `complexity: substantial, open-ended`. Header signals count too, so an
+- **Filters on signals and a time range.** The person creating a dataset
+  narrows it to some values of the organization's signals, for example
+  `task_type: coding:plan` with `complexity: substantial, open-ended`, and to
+  sessions started in a time range. Header signals count too, so an
   organization that defines `repo` as a header signal (`x-tuneloop-repo`) can
   filter by repo.
 - **Frozen tasks first.** Tasks already frozen that match go in first,
   sampled as enterprise samples them.
 - **Mining fills the rest.** Mining makes up the shortfall from sessions in
-  the dataset's window, and only from candidates that match. When a round
+  the dataset's range, and only from candidates that match. When a round
   falls short, it mines again until the dataset is full or there is nothing
   left to mine.
 
@@ -34,7 +36,7 @@ mine.
     (`packages/store/src/replay.ts` `pool()`), plus planning averages
     (`planning()`).
   - Filters are multi-selects for task type, complexity and repo. Each offers
-    only the values present in the pool.
+    only the values present in the pool. There is no time range.
   - Size chips are 30/60/120/240/all, plus a number field, and **can't go
     above the pool**. Each chip shows the Elo interval it would give.
   - Tiles: Tasks, Gap interval, Slices with 10+ tasks, and Cost to run, plus
@@ -54,6 +56,9 @@ mine.
 - The form (`pages/benchmarks/DatasetList.tsx` `NewDataset`) is inline. It
   takes a name, a size, a window and one owner, and `POST /api/datasets`
   queues a `datasets` row.
+  - The window is relative only: "Sessions from" 7d/30d/90d/All becomes
+    `since = now − days`, with `until` null. `datasets.until` exists but
+    nothing sets it.
 - `mine.py` picks random sessions in the window until they hold
   `OVERSAMPLE` (2.5) times the size in candidates. The dataset then turns
   `ready`.
@@ -68,6 +73,16 @@ mine.
   joins it.
 - **A dataset that ends short stays short.** `close_datasets` marks it `done`
   once every one of its tasks has ended.
+- **Mining resolves `not-enough-data` only where routing does.**
+  - `router labels` re-runs a turn's continuations through
+    `ClassifyWorker::recheck` (`crates/cli/src/classify.rs`).
+  - It asks again only while `Routing::lacks_data` holds, which is true only
+    for a signal some rule reads (`crates/core/src/routing.rs`).
+  - It re-runs nothing at all for an organization with no routing
+    configuration (`labels.rs`).
+  - So a turn short of data on a signal no rule reads stays unlabelled. For
+    `task_type` that means a missed split; for any other signal, a candidate
+    that misses a filter on it.
 
 ## Decisions
 
@@ -75,7 +90,7 @@ Settled 2026-11-04:
 
 1. **Top-up rounds.** When every task of a dataset has ended and it is still
    short, it goes back to mining for the shortfall, until it is full or its
-   window has no session left to pick (see "Top-up rounds").
+   range has no session left to pick (see "Top-up rounds").
 2. **Filters are signals only.** Every signal the published configuration
    defines can be filtered on, `llm` and `header` alike. A header signal such
    as `repo` (`x-tuneloop-repo`) therefore filters mining as well as reuse.
@@ -84,39 +99,64 @@ Settled 2026-11-04:
    mirror, too late to filter on.
 3. **No cap on tasks per session for mined tasks**, as today. Reused tasks are
    sampled by `spread`, which caps them at two per session as enterprise does.
+4. **A time range.** Today's presets stay, and a custom from–to range is
+   added. The range is on when the session started, as the session pick and
+   the Sessions tab already use it. It limits reuse and mining alike.
+5. **Mining resolves `not-enough-data` for every `llm` signal,** whatever the
+   rules read and whether or not the organization routes. Live routing keeps
+   its rule-read test: there, asking again only matters when it can change a
+   route. In mining it changes the labels a task is split and filtered on.
+6. **`synthetic-traffic` lands first.** This plan takes its migration 041
+   and its pick rule (`s.synthetic is null`, in place of the Mining-key
+   exclusion) as given. The branch is rebased onto it at the end.
 
 Defaults this plan takes (say if any is wrong):
 
-4. **The window and "Whose" limit reused tasks too.** One set of filters
+7. **The time range and "Whose" limit reused tasks too.** One set of filters
    applies to both halves: a reused task's session must have started in the
-   window, on an owner's key.
-5. **A frozen task matches on the labels it was frozen with.** `tr_tasks`
+   range, on an owner's key.
+8. **A frozen task matches on the labels it was frozen with.** `tr_tasks`
    doesn't record which question labelled it, and #114 changed every
    organization's question when it shipped, so requiring the current
    question would empty the pool after every republish. Values a republish
    renamed simply stop matching.
-6. **The sample is chosen in the browser and posted as ids**, as in
+9. **The sample is chosen in the browser and posted as ids**, as in
    enterprise, so the reused half is the sample the person saw. The server
    checks every id against the dataset's filters.
-7. **Cost estimates wait for replay.** "Cost for" and "Cost to run" average
-   replay results, and there are none yet. Gap interval is shown at
-   enterprise's default spread (`DEFAULT_SD`, 140 Elo), which is what
-   enterprise shows before it has evidence too.
-8. **"Add tasks" to an existing dataset is a follow-up**, not part of this
-   plan.
+10. **Cost estimates wait for replay.** "Cost for" and "Cost to run" average
+    replay results, and there are none yet. Gap interval is shown at
+    enterprise's default spread (`DEFAULT_SD`, 140 Elo), which is what
+    enterprise shows before it has evidence too.
+11. **"Add tasks" to an existing dataset is a follow-up**, not part of this
+    plan.
 
 ## Design
 
+### Labels: `not-enough-data` resolved for every signal (`router labels`)
+
+- `ClassifyWorker::recheck` takes the signals to resolve instead of a
+  `Routing`. `router labels` passes every `llm` signal of the published
+  configuration.
+- The schedule stays the organization's (`classifier.recheck`: every Nth
+  continuation, at most K). `labels.rs` runs the re-runs whenever there is a
+  classifier, routing or not.
+- Continuations a live re-run already answered still count as the attempts
+  they were. They only cover rule-read signals, so for any other signal the
+  re-run asks afresh.
+- This is a labelling change, not a segmenter change. A session is labelled
+  again each time a dataset picks it, so candidates already cut get the new
+  labels the next time their session is picked. Frozen tasks keep theirs.
+
 ### A dataset's filters
 
-Gateway migration 041 (gateway ledger, like `datasets`; added to
-`MIGRATIONS` in `store.rs`):
+Gateway migration 042 (gateway ledger, like `datasets`; 041 is
+`synthetic-traffic`'s; added to `MIGRATIONS` in `store.rs`):
 
 - `datasets.filters jsonb`: `{signal: [values]}`. Null means every task. A
   task matches when, for every signal named, its label for that signal is one
   of the values listed. A task with no label for a filtered signal does not
-  match. That includes a `not-enough-data` turn, which the segmenter treats
-  as no label, and a Claude Code session that never sent `x-tuneloop-repo`.
+  match: a turn still `not-enough-data` after its re-runs, or a Claude Code
+  session that never sent `x-tuneloop-repo`.
 - `tr_labels_match(labels jsonb, filters jsonb) returns boolean`, an
   immutable SQL function, is the one definition of "matches". The worker's
   claims, the views and the control plane all call it.
@@ -125,6 +165,7 @@ Gateway migration 041 (gateway ledger, like `datasets`; added to
   the round began), for top-ups.
 - `datasets.short_reason text`: why a `done` dataset holds fewer tasks than
   its size.
+- The range is the existing `since` and `until`. The API now sets both.
 
 ### Two views, so the filter is written once
 
@@ -136,25 +177,39 @@ Gateway migration 041 (gateway ledger, like `datasets`; added to
   ready dataset's filter is cut and kept (`tr_candidates` is per session, so a
   later dataset reuses it) but never snapshotted.
 - **`tr_dataset_pool`**: the frozen tasks a dataset may hold. That is the
-  latest freezing of each `task_key` in the organization, where
-  `tr_labels_match(t.labels, d.filters)`, the session started in
-  `[since, until)` and, when `owners` is set, it ran on an owner's key. A
-  dataset's own mined tasks are a special case: they match by construction.
+  latest freezing of each `task_key` in the organization, with all of these
+  true:
+  - `tr_labels_match(t.labels, d.filters)`;
+  - its session started in `[since, until)` and is not synthetic;
+  - when `owners` is set, the session ran on an owner's key.
+
+  A dataset's own mined tasks are a special case: they match by
+  construction.
 
 ### Creating a dataset (control plane)
 
-- **`GET /api/datasets/pool?days=N`** returns three things:
-  - **The frozen tasks in the window:** id, title, `task_type`, labels, repo,
+- **`GET /api/datasets/pool?since=&until=`** returns three things:
+  - **The frozen tasks in the range:** id, title, `task_type`, labels, repo,
     session, session start, and the owner's user id.
   - **The published signals,** read from `org_config_versions.compiled.signals`
     at the active version. Each comes with its values: an `llm` signal's
-    declared ones in order, and a header signal's distinct values on the
-    window's requests (`record -> 'request_headers' ->> 'x-tuneloop-<name>'`).
-  - **How many sessions in the window no dataset has mined yet,** so the
+    declared ones in order, and a header signal's values seen in the range
+    (see below).
+  - **How many sessions in the range no dataset has mined yet,** so the
     dialog can say whether mining has anything to find.
 
   The client filters by owner and signals itself, as enterprise's does.
-- **`POST /api/datasets`** gains two fields:
+- **A header signal's values.** A header signal has no declared values, so
+  the dialog can only offer values seen so far. For `repo`, that is every
+  distinct `x-tuneloop-repo` the range's requests carried (`requests.record
+  -> 'request_headers'`). That means reading every request in the range, and
+  the only index to narrow the read is `requests_received_at`, across every
+  organization. Step 3 times this query on prod-sized data. If it is too slow
+  for a dialog, the values come from a smaller source: the sessions' rebuilt
+  documents, or a column the rebuild fills.
+- **`POST /api/datasets`** takes `since` and `until` (each optional;
+  `until` absent means open-ended) in place of `days`. It also gains two
+  fields:
   - `filters`: only published signals, and for an `llm` signal only its
     declared values.
   - `tasks`: the ids of the reused sample, at most `size`.
@@ -186,11 +241,12 @@ Gateway migration 041 (gateway ledger, like `datasets`; added to
   2. sessions already cut under the dataset's question and segmenter that
      have a matching candidate not yet frozen or dropped. They need no
      labelling and are known to match;
-  3. random sessions in the window, as today.
+  3. random sessions in the range, as today.
 
+  All three keep `synthetic-traffic`'s rule: no synthetic session.
   Labelling a session that live routing already labelled under the same
-  question asks no model (`router labels` reuses `requests.signals`), so a
-  narrow filter costs mostly time, not classifier spend.
+  question asks no model (`router labels` reuses `requests.signals`). Only
+  the `not-enough-data` re-runs for signals no rule reads are new calls.
 
 ### Holding frozen tasks (`db.py`)
 
@@ -210,16 +266,17 @@ A ready dataset whose tasks have all ended:
 - **Full:** `done`, as today.
 - **Short, and this round added nothing** (`held = round_started_with`):
   `done`, with `short_reason` "round N added no tasks". This keeps a broken
-  setup (say, every snapshot failing) from going through the whole window.
-- **Short, and no session in the window is left to pick:** `done`, with
-  `short_reason` "no sessions left in its window". The pick's `where` clause
+  setup (say, every snapshot failing) from going through the whole range.
+- **Short, and no session in the range is left to pick:** `done`, with
+  `short_reason` "no sessions left in its range". The pick's `where` clause
   is shared with this check, so the two can't disagree.
 - **Otherwise:** back to `queued`, with `round + 1`,
   `round_started_with = held`, `attempts = 0` and the lease cleared. The
   dataset claim takes it as it takes a new dataset.
 
-`until` is null for windows like "last 30 days", so sessions that arrive
-later are available to later rounds.
+With `until` null ("last 30 days", or a custom range with no end), sessions
+that arrive later are available to later rounds. With `until` set, the range
+is fixed, and once it is used up the dataset is done.
 
 ### The dialog (control plane)
 
@@ -229,12 +286,13 @@ becomes a dialog; `components/ui` has no dialog yet, so a small one is added.
 From top to bottom:
 
 - Name.
-- **Sessions from** (7d/30d/90d/All) and **Whose** (Everyone or one person),
-  kept from today's form, since they now limit reuse as well as mining.
+- **Sessions started:** 7d/30d/90d/All presets, plus "Custom" with
+  from and to dates (to may be left open).
+- **Whose:** Everyone or one person, kept from today's form.
 - **One multi-select per published signal,** named after the signal,
   defaulting to all values. `llm` values appear in declared order (task types
-  in `typeOrder`), header values as seen in the window.
-- **The tally:** "N frozen tasks match", and "S sessions in the window not
+  in `typeOrder`), header values as seen in the range.
+- **The tally:** "N frozen tasks match", and "S sessions in the range not
   mined yet".
 - **Tasks:** 30/60/120/240 chips plus a number field. They are **not capped
   by the pool**: anything above it is mined. Each chip shows its Elo
@@ -257,27 +315,32 @@ From top to bottom:
   - disabled, with the reason, when mining needs GitHub or sandboxes that
     aren't set up.
 
-The datasets list and a dataset's page show its filters as chips. Their
-progress line reads "reused N", plus "round K" from the second round on. A
-dataset that ended short shows its `short_reason`.
+The datasets list and a dataset's page show its filters as chips, along with
+its range. Their progress line reads "reused N", plus "round K" from the
+second round on. A dataset that ended short shows its `short_reason`.
 
 ## Steps
 
-Each step is one PR, tested red→green.
+Each step is one PR, tested red→green, on top of `synthetic-traffic`.
 
-1. **Worker and schema** (migration 041, `db.py`, `mine.py`).
+1. **Labels** (`crates/cli`: `classify.rs`, `labels.rs`).
+   - **Tests:** a turn `not-enough-data` on a signal no rule reads, in an
+     organization with routing and in one without, is asked again on its
+     continuations and takes the later answer.
+   - Live routing's rule-read test is unchanged, and its tests show it.
+2. **Worker and schema** (migration 042, `db.py`, `mine.py`).
    - **Tests:**
      - `tr_labels_match`, including a missing label and a header signal;
      - no `tr_snapshots` row is made for a candidate the filter excludes;
      - attach takes a matching task frozen by another dataset, and refuses
-       one outside the window or filter;
+       one outside the range or filter;
      - the three ways a short dataset can end (another round, nothing
-       added, window empty);
+       added, range empty);
      - round 2's factor comes from round 1's yield.
    - **Behaviour changes for datasets without filters:** they too reuse
-     frozen tasks in their window, and they too top up when short.
-2. **Control plane API** (the pool endpoint, create with `filters` and
-   `tasks`, counts through the views).
+     frozen tasks in their range, and they too top up when short.
+3. **Control plane API** (the pool endpoint, create with `since`/`until`,
+   `filters` and `tasks`, counts through the views).
    - **Tests:**
      - a non-matching id, another organization's id, and an unpublished
        signal or undeclared value are each a 400;
@@ -285,7 +348,9 @@ Each step is one PR, tested red→green.
        sandboxes;
      - the pool never shows another organization's tasks (an isolation
        test).
-3. **The dialog, and filters on the list and page.** `spread` gets unit tests
+   - **Timing check:** the header-values query is run against prod-sized
+     data.
+4. **The dialog, and filters on the list and page.** `spread` gets unit tests
    ported from enterprise's `shared/replay.test.ts`.
 
 ## Exit
@@ -298,28 +363,24 @@ Each step is one PR, tested red→green.
   size, or with a `short_reason`.
 - **Header signal:** an organization with a header signal `repo` can create a
   dataset for one repo. Its mined tasks all carry that label.
+- **Time range:** a dataset with a closed range holds no task whose session
+  started outside it.
+- **Re-runs:** in an organization with no rule on `complexity`, a turn
+  `not-enough-data` on `complexity` is re-run during mining.
 
 ## Known effects and open points
 
-- **A complexity filter can under-match.** Mining re-runs a
-  `not-enough-data` turn only when a routing rule reads that signal
-  (classifier-not-enough-data.md, "Which signals count"; `labels.rs` re-runs
-  only with routing configured). An organization with no rule on
-  `complexity` keeps such turns unlabelled, and their tasks then miss a
-  `complexity` filter.
+- **More classifier calls in mining.** Turns short of data on signals no
+  rule reads are now asked again, up to K times each, at the organization's
+  classifier price. That spend shows on the dataset as labelling spend, as
+  today.
 - **Filters use the classifier's labels, not the verifier's.** The verifier
   records its own reading of type and complexity, and nothing applies it
   (E7, "Verify").
 - **Prod's frozen tasks are replays.** The 14 tasks `tds-3` froze come from
-  enterprise replay sessions of 2026-10-09 to 10-22. A window that covers
-  those dates offers them for reuse.
-- **The header-value query needs a timing check.** The pool endpoint's
-  distinct scan of header values over a window of `requests` should be timed
-  on prod's row counts before the dialog relies on it.
-- **Overlap with the synthetic-traffic branch.** The `synthetic-traffic`
-  branch (`x-tuneloop-synthetic`) changes the same pick query: mining stops
-  excluding sessions by the Mining key. Whichever lands second rebases onto
-  the other.
+  enterprise replay sessions of 2026-10-09 to 10-22. `synthetic-traffic`
+  doesn't mark past replays, so a range that covers those dates offers them
+  for reuse.
 - **Not planned:**
   - preferring uncut sessions whose live labels already match. This is only
     worth doing if a narrow dataset turns out to mine slowly;
