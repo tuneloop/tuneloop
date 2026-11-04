@@ -110,7 +110,10 @@ import { parseOr400 } from './validate'
  * validator refused, 200 is a preview that was never meant to stick.
  */
 class ImportRolledBack extends Error {
-  constructor(readonly status: 200, readonly payload: Record<string, unknown>) {
+  constructor(
+    readonly status: 200,
+    readonly payload: Record<string, unknown>,
+  ) {
     super('the import transaction was rolled back deliberately')
     this.name = 'ImportRolledBack'
   }
@@ -469,11 +472,13 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     // another organization's row does not open. That is the whole of what the
     // crypto contributes to isolation.
     const sealed = sealChecked(key, viewer.orgId, body)
-    if (!(await setCredential(deps.db, viewer.orgId, id, {
-      credential: sealed,
-      keyVersion: credentialKeyVersion(sealed),
-      setBy: viewer.id,
-    }))) {
+    if (
+      !(await setCredential(deps.db, viewer.orgId, id, {
+        credential: sealed,
+        keyVersion: credentialKeyVersion(sealed),
+        setBy: viewer.id,
+      }))
+    ) {
       return reply.code(404).send({ error: 'no such provider' })
     }
     return reply.send({ credentialSet: true, credentialKind: sealed.kind })
@@ -881,9 +886,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     // immediately outside.
     try {
       const outcome = await deps.db.tx(async (tx) => {
-        const providers = plan.providers
-          ? await replaceProviders(tx, viewer.orgId, plan.providers)
-          : null
+        const providers = plan.providers ? await replaceProviders(tx, viewer.orgId, plan.providers) : null
         if (plan.aliases) await replaceAliases(tx, viewer.orgId, plan.aliases)
         if (plan.bareAliasFallback) {
           await setBareAliasFallback(tx, viewer.orgId, plan.bareAliasFallback)
@@ -913,9 +916,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
         applied: {
           providers: plan.providers ? outcome.providers : null,
           aliases: plan.aliases ? plan.aliases.length : null,
-          routing: plan.routing
-            ? { tiers: plan.routing.tiers.length, rules: plan.routing.rules.length }
-            : null,
+          routing: plan.routing ? { tiers: plan.routing.tiers.length, rules: plan.routing.rules.length } : null,
         },
         // Reported, not enforced. See the note above: Publish is the gate, and
         // this is what makes "you still have to set a credential" visible now

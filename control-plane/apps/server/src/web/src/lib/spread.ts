@@ -13,7 +13,8 @@ export const DEFAULT_SD = 140
 export const SLICE_MIN = 10
 
 /** The half-width of a gap's interval after `tasks` tasks: z · sd / √tasks (halving it takes four times the tasks). */
-export const halfWidth = (tasks: number, sd: number): number => (tasks > 0 ? (PLAN_Z * sd) / Math.sqrt(tasks) : Infinity)
+export const halfWidth = (tasks: number, sd: number): number =>
+  tasks > 0 ? (PLAN_Z * sd) / Math.sqrt(tasks) : Infinity
 /** The tasks a half-width asks for. */
 export const tasksFor = (half: number, sd: number): number => Math.ceil(((PLAN_Z * sd) / half) ** 2)
 
@@ -64,7 +65,7 @@ export function spread<T extends Sampled>(pool: T[], n: number, signals: string[
   const taken: T[] = []
   const per = new Map<string, number>()
   for (let cap = perSession; taken.length < n && queues.some((q) => q.length); cap++) {
-    for (let moved = true; moved && taken.length < n; ) {
+    for (let moved = true; moved && taken.length < n;) {
       moved = false
       for (const q of queues) {
         const i = q.findIndex((t) => (per.get(t.sessionId) ?? 0) < cap)

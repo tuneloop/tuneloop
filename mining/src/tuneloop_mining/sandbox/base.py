@@ -70,8 +70,9 @@ class Sandbox(Protocol):
 class Provider(Protocol):
     name: str
 
-    def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
-              labels: dict[str, str] | None = None) -> Sandbox:
+    def start(
+        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+    ) -> Sandbox:
         """A sandbox from `image`: a registry reference, or one of this
         provider's own snapshots."""
         ...

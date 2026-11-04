@@ -47,7 +47,11 @@ export function registerTaskRoutes(app: FastifyInstance, deps: TaskDeps): void {
       const bytes = await deps.blobs.read(request.params.digest)
       if (!bytes) return reply.code(404).send({ error: 'the blob store no longer holds it' })
       const text = bytes.toString('utf8')
-      return reply.send({ text: text.slice(0, MAX_BLOB_CHARS), bytes: bytes.length, truncated: text.length > MAX_BLOB_CHARS })
+      return reply.send({
+        text: text.slice(0, MAX_BLOB_CHARS),
+        bytes: bytes.length,
+        truncated: text.length > MAX_BLOB_CHARS,
+      })
     } catch (err) {
       if (err instanceof BlobsUnavailable) {
         request.log.warn({ err }, 'reading a blob from the gateway failed')

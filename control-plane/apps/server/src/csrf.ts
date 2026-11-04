@@ -25,7 +25,6 @@
  * the relationship directly rather than by string comparison, so it catches
  * `cross-site` even in the case where `Origin` was somehow made to agree.
  */
-import type { FastifyRequest } from 'fastify'
 
 /** Methods that cannot change anything, and so need no check. */
 const SAFE = new Set(['GET', 'HEAD', 'OPTIONS'])

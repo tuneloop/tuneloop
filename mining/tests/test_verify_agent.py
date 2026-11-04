@@ -15,23 +15,62 @@ from tuneloop_mining.spec import CapturedCall, Reference, ReplayMessage
 from tuneloop_mining.verify import Check
 
 ROOT = "/Users/b/router"
-TURNS = [Turn(0, "r1", 1.0, "set up the repo", "Done."), Turn(1, "r2", 2.0, "how does auth work?", "Auth is ..."),
-         Turn(2, "r3", 3.0, "and the keys?", "Keys are ..."), Turn(3, "r4", 4.0, "thanks, commit it", "Committed.")]
-SNAP = Snapshot("snap1", "acme/router", ROOT, ROOT,
-                {"checkouts": {ROOT: {"files": {"src/api.ts": "b1"}, "deleted": [], "base": "abc1234def"}},
-                 "outside": {"/Users/b/notes/plan.md": "b2"}}, None, None)
-VERDICT = {"criteria": {c: {"verdict": "pass", "evidence": ["checked"], "fixes": []} for c in verify_agent.CRITERIA},
-           "complexity": {"level": "routine", "why": "a few files"}, "task_type": {"type": "coding:explore", "why": "w"},
-           "verdict": "pass", "summary": "Sound."}
+TURNS = [
+    Turn(0, "r1", 1.0, "set up the repo", "Done."),
+    Turn(1, "r2", 2.0, "how does auth work?", "Auth is ..."),
+    Turn(2, "r3", 3.0, "and the keys?", "Keys are ..."),
+    Turn(3, "r4", 4.0, "thanks, commit it", "Committed."),
+]
+SNAP = Snapshot(
+    "snap1",
+    "acme/router",
+    ROOT,
+    ROOT,
+    {
+        "checkouts": {ROOT: {"files": {"src/api.ts": "b1"}, "deleted": [], "base": "abc1234def"}},
+        "outside": {"/Users/b/notes/plan.md": "b2"},
+    },
+    None,
+    None,
+)
+VERDICT = {
+    "criteria": {c: {"verdict": "pass", "evidence": ["checked"], "fixes": []} for c in verify_agent.CRITERIA},
+    "complexity": {"level": "routine", "why": "a few files"},
+    "task_type": {"type": "coding:explore", "why": "w"},
+    "verdict": "pass",
+    "summary": "Sound.",
+}
 
 
 def task():
-    return spec(reference=Reference("claims", "curated", {
-        "document": "Auth checks the key.", "accepted": "turn 2 builds on it", "problems": [],
-        "claims": [{"claim": "auth checks the key", "citations": ["src/api.ts"], "central": True}]}),
-        captured_calls=[CapturedCall("c1", 1, True, "github", "gh", False, False, False, "gh pr view 3", 120, ""),
-                        CapturedCall("c2", 2, True, "db", "psql", False, True, False, "psql -c 'select 1'", 9,
-                                     "after the task's own write to db")])
+    return spec(
+        reference=Reference(
+            "claims",
+            "curated",
+            {
+                "document": "Auth checks the key.",
+                "accepted": "turn 2 builds on it",
+                "problems": [],
+                "claims": [{"claim": "auth checks the key", "citations": ["src/api.ts"], "central": True}],
+            },
+        ),
+        captured_calls=[
+            CapturedCall("c1", 1, True, "github", "gh", False, False, False, "gh pr view 3", 120, ""),
+            CapturedCall(
+                "c2",
+                2,
+                True,
+                "db",
+                "psql",
+                False,
+                True,
+                False,
+                "psql -c 'select 1'",
+                9,
+                "after the task's own write to db",
+            ),
+        ],
+    )
 
 
 def test_the_task_card_is_what_a_replay_gives_the_candidate():
@@ -48,12 +87,21 @@ def test_the_task_card_is_what_a_replay_gives_the_candidate():
 def test_the_session_card_marks_the_tasks_turns():
     card = verify_agent.session_card(task(), None, TURNS, "claude-code", "s1")
     starts, ends = card.index("THE TASK STARTS (turn 1)"), card.index("THE TASK ENDS (after turn 2)")
-    assert card.index("=== turn 0 ===") < starts < card.index("=== turn 1 ===") < card.index("=== turn 2 ===") < ends \
+    assert (
+        card.index("=== turn 0 ===")
+        < starts
+        < card.index("=== turn 1 ===")
+        < card.index("=== turn 2 ===")
+        < ends
         < card.index("=== turn 3 ===")
+    )
 
 
 def test_the_checks_card_puts_failures_first_and_says_what_was_fixed_already():
-    checks = [Check("input_issues", True, "warn", "none"), Check("no_leakage", False, "fix", "prior_agent 60%", {"x": 1})]
+    checks = [
+        Check("input_issues", True, "warn", "none"),
+        Check("no_leakage", False, "fix", "prior_agent 60%", {"x": 1}),
+    ]
     card = verify_agent.checks_card(checks, ["Round 1: changed input."])
     assert card.index("FAILED no_leakage [fix]") < card.index("ok input_issues")
     assert "Round 1: changed input." in card and "do not propose undoing them" in card
@@ -61,10 +109,13 @@ def test_the_checks_card_puts_failures_first_and_says_what_was_fixed_already():
 
 def test_the_cards_go_into_the_sandbox_with_the_code_reference_patch():
     box = Recorded()
-    code = spec(task_type="coding:implement", reference=Reference("code", "snapshot", {"files": ["a.py"], "evidence": {}}))
+    code = spec(
+        task_type="coding:implement", reference=Reference("code", "snapshot", {"files": ["a.py"], "evidence": {}})
+    )
     verify_agent.prepare(box, code, SNAP, TURNS, None, "claude-code", [], [], patch="+x = 2\n")
-    assert sorted(box.files) == [f"/tr/verify/{n}" for n in ("CHECKS.md", "REFERENCE.md", "SESSION.md", "TASK.md",
-                                                               "reference.patch")]
+    assert sorted(box.files) == [
+        f"/tr/verify/{n}" for n in ("CHECKS.md", "REFERENCE.md", "SESSION.md", "TASK.md", "reference.patch")
+    ]
     assert box.files["/tr/verify/reference.patch"] == b"+x = 2\n"
 
 
@@ -87,32 +138,47 @@ class Talking:
         self.replies, self.sent = list(replies), []
 
     def converse(self, system, messages, tools, **kw):
-        self.sent.append({"system": system, "messages": copy.deepcopy(messages), "tools": [t["name"] for t in tools], **kw})
+        self.sent.append(
+            {"system": system, "messages": copy.deepcopy(messages), "tools": [t["name"] for t in tools], **kw}
+        )
         return self.replies.pop(0)
 
 
 def test_the_verifier_runs_its_commands_in_the_sandbox_and_answers_with_its_verdict():
-    box = Recorded(answers=[("git -C", Exec(0, "abc one\n", "")), ("cat TASK.md", Exec(0, "# Task", "warn: x")),
-                            ("&& false", Exec(1, "", ""))])
-    model = Talking(reply(("thinking", {"thinking": "start", "signature": "s"}), ("bash", "cat TASK.md")),
-                    reply(("bash", "git -C /Users/b/router log -1"), ("bash", "false")),
-                    reply(("verdict", VERDICT)))
+    box = Recorded(
+        answers=[
+            ("git -C", Exec(0, "abc one\n", "")),
+            ("cat TASK.md", Exec(0, "# Task", "warn: x")),
+            ("&& false", Exec(1, "", "")),
+        ]
+    )
+    model = Talking(
+        reply(("thinking", {"thinking": "start", "signature": "s"}), ("bash", "cat TASK.md")),
+        reply(("bash", "git -C /Users/b/router log -1"), ("bash", "false")),
+        reply(("verdict", VERDICT)),
+    )
     got = verify_agent.judge(model, box, max_turns=10)
     assert got.result == VERDICT
-    assert box.commands == ["cd /tr/verify && cat TASK.md", "cd /tr/verify && git -C /Users/b/router log -1",
-                            "cd /tr/verify && false"]
+    assert box.commands == [
+        "cd /tr/verify && cat TASK.md",
+        "cd /tr/verify && git -C /Users/b/router log -1",
+        "cd /tr/verify && false",
+    ]
     assert (got.turns, got.tool_calls, got.usage.input, got.usage.output) == (3, 3, 300, 30)
     second = model.sent[1]["messages"]
     assert second[1]["role"] == "assistant"
-    assert second[1]["content"][0] == {"type": "thinking", "thinking": "start", "signature": "s"}, "sent back as it came"
+    assert second[1]["content"][0] == {"type": "thinking", "thinking": "start", "signature": "s"}, (
+        "sent back as it came"
+    )
     result = second[2]["content"][0]
     assert (result["type"], result["tool_use_id"]) == ("tool_result", "b1")
     assert "# Task" in result["content"] and "warn: x" in result["content"]
     third = model.sent[2]["messages"][-1]["content"]
     assert [r["tool_use_id"] for r in third] == ["b0", "b1"]
     assert "abc one" in third[0]["content"] and "exit code 1" in third[1]["content"]
-    assert "cache_control" in third[-1] and not any("cache_control" in b for b in model.sent[2]["messages"][2]["content"]), \
-        "one cache mark, on the newest turn"
+    assert "cache_control" in third[-1] and not any(
+        "cache_control" in b for b in model.sent[2]["messages"][2]["content"]
+    ), "one cache mark, on the newest turn"
     assert model.sent[0]["tools"] == ["bash", "verdict"]
 
 
@@ -136,16 +202,24 @@ def test_a_verifier_that_stops_talking_without_a_verdict_is_asked_once():
     model = Talking(reply(("text", {"text": "It looks fine."}), stop="end_turn"), reply(("verdict", VERDICT)))
     assert verify_agent.judge(model, Recorded(), max_turns=5).result == VERDICT
     assert "Call verdict" in model.sent[1]["messages"][-1]["content"][-1]["text"]
-    model = Talking(reply(("text", {"text": "fine"}), stop="end_turn"), reply(("text", {"text": "fine"}), stop="end_turn"))
+    model = Talking(
+        reply(("text", {"text": "fine"}), stop="end_turn"), reply(("text", {"text": "fine"}), stop="end_turn")
+    )
     with pytest.raises(ModelError, match="never called verdict"):
         verify_agent.judge(model, Recorded(), max_turns=5)
 
 
 # As prod saw it on 2026-11-02 (Opus 5.5 on Bedrock): the criteria written as
 # XML-style parameters inside a string, and their fields spilled to the top.
-GARBLED = {"criteria": '\n<parameter name="well_specified">\n<parameter name="verdict">pass</parameter>',
-           "verdict": "pass", "summary": "Sound.", "evidence": ["checked"], "fixes": [],
-           "complexity": {"level": "routine", "why": "w"}, "task_type": {"type": "coding:explore", "why": "w"}}
+GARBLED = {
+    "criteria": '\n<parameter name="well_specified">\n<parameter name="verdict">pass</parameter>',
+    "verdict": "pass",
+    "summary": "Sound.",
+    "evidence": ["checked"],
+    "fixes": [],
+    "complexity": {"level": "routine", "why": "w"},
+    "task_type": {"type": "coding:explore", "why": "w"},
+}
 
 
 def test_a_verdict_that_breaks_its_schema_is_sent_back_and_asked_for_again():
@@ -168,8 +242,14 @@ def test_a_verdicts_problems_are_read_from_its_schema():
     missing = {**VERDICT, "criteria": {**VERDICT["criteria"]}}
     del missing["criteria"]["no_leakage"]
     assert verify_agent.problem(missing, verify_agent.SCHEMA) == "criteria: no_leakage is missing"
-    wrong = {**VERDICT, "criteria": {**VERDICT["criteria"], "no_leakage": {"verdict": "maybe", "evidence": [], "fixes": []}}}
-    assert verify_agent.problem(wrong, verify_agent.SCHEMA) == "criteria.no_leakage.verdict: 'maybe' is not one of pass, fix, drop"
+    wrong = {
+        **VERDICT,
+        "criteria": {**VERDICT["criteria"], "no_leakage": {"verdict": "maybe", "evidence": [], "fixes": []}},
+    }
+    assert (
+        verify_agent.problem(wrong, verify_agent.SCHEMA)
+        == "criteria.no_leakage.verdict: 'maybe' is not one of pass, fix, drop"
+    )
     assert verify_agent.problem({**VERDICT, "why": "x"}, verify_agent.SCHEMA) == "why is not a field"
     # Half the verdicts prod accepted leave a passing criterion's fixes out, and
     # everything that reads a verdict takes an absent list for an empty one.
@@ -187,7 +267,10 @@ def test_long_or_secret_command_output_is_clipped_and_redacted():
 
 
 def test_the_verdict_is_the_worst_of_the_verifiers_and_its_criteria():
-    mixed = {**VERDICT, "criteria": {**VERDICT["criteria"], "no_leakage": {"verdict": "fix", "evidence": [], "fixes": []}}}
+    mixed = {
+        **VERDICT,
+        "criteria": {**VERDICT["criteria"], "no_leakage": {"verdict": "fix", "evidence": [], "fixes": []}},
+    }
     assert verify_agent.verdict_of(VERDICT) == "pass"
     assert verify_agent.verdict_of(mixed) == "fix", "a criterion it judged fix outranks a pass it wrote"
     assert verify_agent.verdict_of({**mixed, "verdict": "drop"}) == "drop"
@@ -201,8 +284,11 @@ def test_the_replay_card_numbers_later_messages_by_their_turn():
 
 def test_a_turn_cut_off_at_its_limit_is_asked_again_with_twice_the_room():
     """Its call stopped part way through its input: it can't be run or sent back."""
-    cut = Reply([{"type": "text", "text": "checking"}, {"type": "tool_use", "id": "b9", "name": "bash", "cut": True}],
-                "max_tokens", Usage(100, 10, 0, 0))
+    cut = Reply(
+        [{"type": "text", "text": "checking"}, {"type": "tool_use", "id": "b9", "name": "bash", "cut": True}],
+        "max_tokens",
+        Usage(100, 10, 0, 0),
+    )
     model = Talking(cut, reply(("verdict", VERDICT)))
     got = verify_agent.judge(model, Recorded(), max_turns=5, max_tokens=1000)
     assert got.result == VERDICT and got.usage.input == 200
@@ -216,10 +302,22 @@ def test_a_turn_cut_off_at_its_limit_is_asked_again_with_twice_the_room():
 def test_each_recorded_call_goes_in_with_what_it_returned():
     """The sandbox has no network: the recordings are the verifier's only view of what an outside call said."""
     from tuneloop_mining.session import Call
+
     secret = "sk-ant-api03-" + "s" * 40
-    calls = [Call("c1", "Bash", "shell", {"command": "gh pr view 3"}, "PR #3: 5 files", False, 1.0, None, 0),
-             Call("c2", "Bash", "shell", {"command": f"psql -c 'select 1' {secret}"}, f"count\n-----\n5\n{secret}",
-                  False, 2.0, None, 1)]
+    calls = [
+        Call("c1", "Bash", "shell", {"command": "gh pr view 3"}, "PR #3: 5 files", False, 1.0, None, 0),
+        Call(
+            "c2",
+            "Bash",
+            "shell",
+            {"command": f"psql -c 'select 1' {secret}"},
+            f"count\n-----\n5\n{secret}",
+            False,
+            2.0,
+            None,
+            1,
+        ),
+    ]
     recorded = verify_agent.recordings(task(), calls)
     assert sorted(recorded) == ["001-github.txt", "002-db.txt"]
     db_call = recorded["002-db.txt"]

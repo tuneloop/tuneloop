@@ -21,9 +21,11 @@ def test_the_verifier_reads_the_tasks_own_sandbox_and_nothing_beyond_it():
     try:
         box.put(f"{ROOT}/src/api.ts", b"export function readKey() {}\n")
         verify_agent.prepare(box, task(), SNAP, TURNS, None, "claude-code", [], [])
-        model = Talking(reply(("bash", "head -3 TASK.md")), reply(("bash", f"cat {ROOT}/src/api.ts"),
-                                                                    ("bash", "getent hosts example.com")),
-                        reply(("verdict", VERDICT)))
+        model = Talking(
+            reply(("bash", "head -3 TASK.md")),
+            reply(("bash", f"cat {ROOT}/src/api.ts"), ("bash", "getent hosts example.com")),
+            reply(("verdict", VERDICT)),
+        )
         got = verify_agent.judge(model, box, max_turns=5)
         assert got.result == VERDICT and got.tool_calls == 3
         first, second = model.sent[1]["messages"][-1]["content"], model.sent[2]["messages"][-1]["content"]

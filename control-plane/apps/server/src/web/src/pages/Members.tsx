@@ -62,8 +62,8 @@ export function Members() {
           <CardHeader>
             <CardTitle>Invite someone</CardTitle>
             <CardDescription>
-              They get a link, not an email — this deployment does not send mail. The link works once and
-              expires in seven days.
+              They get a link, not an email — this deployment does not send mail. The link works once and expires in
+              seven days.
             </CardDescription>
           </CardHeader>
           <CardBody>
@@ -162,9 +162,7 @@ export function Members() {
                   size="sm"
                   disabled={busy}
                   onClick={() =>
-                    void run(() =>
-                      m.status === 'pending' ? membersApi.revoke(m.id) : membersApi.remove(m.id),
-                    )
+                    void run(() => (m.status === 'pending' ? membersApi.revoke(m.id) : membersApi.remove(m.id)))
                   }
                 >
                   {m.status === 'pending' ? 'Withdraw' : 'Remove'}

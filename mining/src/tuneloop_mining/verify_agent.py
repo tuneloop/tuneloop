@@ -81,40 +81,85 @@ Rules:
 - The verdict is drop if any criterion is drop, else fix if any is fix, else pass.
 - Finish by calling verdict once."""
 
-PROMPT = ("Verify the task in /tr/verify. Start with TASK.md and CHECKS.md, then REFERENCE.md, then read the task's turns "
-          "in SESSION.md and what came after them, checking against the sandbox as you go. Finish by calling verdict.")
+PROMPT = (
+    "Verify the task in /tr/verify. Start with TASK.md and CHECKS.md, then REFERENCE.md, then read the task's turns "
+    "in SESSION.md and what came after them, checking against the sandbox as you go. Finish by calling verdict."
+)
 
-_FIX = {"type": "object", "additionalProperties": False, "required": ["action", "detail", "turns"], "properties": {
-    "action": {"type": "string", "enum": ACTIONS},
-    "detail": {"type": "string", "description": "Exactly what to change, specific enough to apply without the session."},
-    "turns": {"type": "array", "items": {"type": "integer"},
-              "description": "The turns it concerns; for a span change, the new first and last turn."},
-}}
-_CRITERION = {"type": "object", "additionalProperties": False, "required": ["verdict", "evidence", "fixes"], "properties": {
-    "verdict": {"type": "string", "enum": ["pass", "fix", "drop"]},
-    "evidence": {"type": "array", "items": {"type": "string"},
-                 "description": "What you checked and found, citing turns and sandbox paths."},
-    "fixes": {"type": "array", "items": _FIX},
-}}
-SCHEMA = {"type": "object", "additionalProperties": False,
-          "required": ["criteria", "complexity", "task_type", "verdict", "summary"], "properties": {
-              "criteria": {"type": "object", "additionalProperties": False, "required": CRITERIA,
-                           "properties": {c: _CRITERION for c in CRITERIA}},
-              "complexity": {"type": "object", "additionalProperties": False, "required": ["level", "why"], "properties": {
-                  "level": {"type": "string", "enum": LEVELS}, "why": {"type": "string"}}},
-              "task_type": {"type": "object", "additionalProperties": False, "required": ["type", "why"], "properties": {
-                  "type": {"type": "string"}, "why": {"type": "string"}}},
-              "verdict": {"type": "string", "enum": ["pass", "fix", "drop"]},
-              "summary": {"type": "string", "description": "Two or three sentences: the verdict and the main reason."},
-          }}
-BASH = {"name": "bash", "description": "Run a command in the task's sandbox, in a fresh shell in /tr/verify. It has no "
-                                       "network. Its output comes back clipped to the start and the end.",
-        "input_schema": {"type": "object", "additionalProperties": False, "required": ["command"],
-                         "properties": {"command": {"type": "string"}}}}
+_FIX = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["action", "detail", "turns"],
+    "properties": {
+        "action": {"type": "string", "enum": ACTIONS},
+        "detail": {
+            "type": "string",
+            "description": "Exactly what to change, specific enough to apply without the session.",
+        },
+        "turns": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": "The turns it concerns; for a span change, the new first and last turn.",
+        },
+    },
+}
+_CRITERION = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["verdict", "evidence", "fixes"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "fix", "drop"]},
+        "evidence": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "What you checked and found, citing turns and sandbox paths.",
+        },
+        "fixes": {"type": "array", "items": _FIX},
+    },
+}
+SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["criteria", "complexity", "task_type", "verdict", "summary"],
+    "properties": {
+        "criteria": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": CRITERIA,
+            "properties": {c: _CRITERION for c in CRITERIA},
+        },
+        "complexity": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["level", "why"],
+            "properties": {"level": {"type": "string", "enum": LEVELS}, "why": {"type": "string"}},
+        },
+        "task_type": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["type", "why"],
+            "properties": {"type": {"type": "string"}, "why": {"type": "string"}},
+        },
+        "verdict": {"type": "string", "enum": ["pass", "fix", "drop"]},
+        "summary": {"type": "string", "description": "Two or three sentences: the verdict and the main reason."},
+    },
+}
+BASH = {
+    "name": "bash",
+    "description": "Run a command in the task's sandbox, in a fresh shell in /tr/verify. It has no "
+    "network. Its output comes back clipped to the start and the end.",
+    "input_schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["command"],
+        "properties": {"command": {"type": "string"}},
+    },
+}
 VERDICT = {"name": "verdict", "description": "Your result. Call it once, at the end.", "input_schema": SCHEMA}
 
 
 # --- the cards -----------------------------------------------------------------------------
+
 
 def _span(spec: TaskSpec, turns: list[Turn]) -> tuple[int, int] | None:
     by_id = {t.request_id: t.idx for t in turns}
@@ -127,47 +172,85 @@ def _span(spec: TaskSpec, turns: list[Turn]) -> tuple[int, int] | None:
 def task_card(spec: TaskSpec, snap: Snapshot, turns: list[Turn], harness: str) -> str:
     s, span = spec.source, _span(spec, turns)
     turn_of = {t.request_id: t.idx for t in turns}
-    where = f"session {s.session_id}, turns {span[0]}-{span[1]}" if span else \
-        f"session {s.session_id}, the subagent run {s.agent_id}"
+    where = (
+        f"session {s.session_id}, turns {span[0]}-{span[1]}"
+        if span
+        else f"session {s.session_id}, the subagent run {s.agent_id}"
+    )
     labels = ", ".join(f"{k} {v}" for k, v in sorted(s.labels.items()) if k != "task_type")
-    out = [f"# Task", "", f"Type: {spec.task_type} (the router's label){f'; other labels: {labels}' if labels else ''}.",
-           f"Source: {where} ({harness} harness).", f"Works in: {snap.root} ({spec.repo}).", "",
-           "## First message (what the candidate receives)", "<<<", spec.input.text, ">>>"]
+    out = [
+        "# Task",
+        "",
+        f"Type: {spec.task_type} (the router's label){f'; other labels: {labels}' if labels else ''}.",
+        f"Source: {where} ({harness} harness).",
+        f"Works in: {snap.root} ({spec.repo}).",
+        "",
+        "## First message (what the candidate receives)",
+        "<<<",
+        spec.input.text,
+        ">>>",
+    ]
     if spec.input.issues:
-        out.append("What it names that the sandbox can't resolve: "
-                   + "; ".join(f"{i.kind}: {i.detail}" for i in spec.input.issues))
-    out += ["", "## History given before it",
-            (f"The session's turns 0-{span[0] - 1}, as SESSION.md shows them before the task marker." if span[0] > 0
-             else "None: the task starts the session.") if span else "None: a subagent starts from its brief.",
-            "", "## Later user messages (the simulated user replays these, rewritten or skipped to fit the candidate's work)"]
+        out.append(
+            "What it names that the sandbox can't resolve: "
+            + "; ".join(f"{i.kind}: {i.detail}" for i in spec.input.issues)
+        )
+    out += [
+        "",
+        "## History given before it",
+        (
+            f"The session's turns 0-{span[0] - 1}, as SESSION.md shows them before the task marker."
+            if span[0] > 0
+            else "None: the task starts the session."
+        )
+        if span
+        else "None: a subagent starts from its brief.",
+        "",
+        "## Later user messages (the simulated user replays these, rewritten or skipped to fit the candidate's work)",
+    ]
     for m in spec.replay:
-        out.append(f"- turn {turn_of.get(m.request_id, '?')}, answering \"{_clip(m.replying_to, 300)}\":\n"
-                   f"  \"{_clip(m.user, 1500)}\"")
+        out.append(
+            f'- turn {turn_of.get(m.request_id, "?")}, answering "{_clip(m.replying_to, 300)}":\n'
+            f'  "{_clip(m.user, 1500)}"'
+        )
         out += [f"  (asked: {a.get('question')} -> {a.get('answer')!r})" for a in m.answers]
     if not spec.replay:
         out.append("None.")
     out += ["", "## Sandbox"]
     for root, checkout in sorted(snap.checkouts.items(), key=lambda kv: (kv[0] != snap.root, kv[0])):
         base, files = checkout.get("base") or "", sorted(checkout.get("files") or {})
-        edits = (f", plus {len(files)} files as the session had changed them by the task's start: "
-                 f"{', '.join(files[:12])}{' ...' if len(files) > 12 else ''}") if files else ""
+        edits = (
+            (
+                f", plus {len(files)} files as the session had changed them by the task's start: "
+                f"{', '.join(files[:12])}{' ...' if len(files) > 12 else ''}"
+            )
+            if files
+            else ""
+        )
         gone = f"; {len(checkout['deleted'])} files it had deleted" if checkout.get("deleted") else ""
-        out.append(f"- {root}: {spec.repo} at {base[:9] or 'the session start'}, with its history up to the task's "
-                   f"start{edits}{gone}{' <- the task works here' if root == snap.root else ' (a worktree)'}")
+        out.append(
+            f"- {root}: {spec.repo} at {base[:9] or 'the session start'}, with its history up to the task's "
+            f"start{edits}{gone}{' <- the task works here' if root == snap.root else ' (a worktree)'}"
+        )
     for path in sorted(snap.state.get("outside") or {}):
         out.append(f"- {path}: a file the session wrote before the task")
     calls = spec.captured_calls
     number = {c.tool_id: n for n, c in enumerate(calls, 1)}
     before = [c for c in calls if not c.in_task]
-    shown = before[max(0, len(before) - max(0, 80 - (len(calls) - len(before)))):]
-    out += ["", f"## Recorded outside calls ({len(calls)}; answered from recordings, except writes, which are refused, "
-                "and reads marked withheld)"]
+    shown = before[max(0, len(before) - max(0, 80 - (len(calls) - len(before)))) :]
+    out += [
+        "",
+        f"## Recorded outside calls ({len(calls)}; answered from recordings, except writes, which are refused, "
+        "and reads marked withheld)",
+    ]
     if len(shown) < len(before):
         out.append(f"- ... {len(before) - len(shown)} earlier calls, before the task")
     for c in shown + [c for c in calls if c.in_task]:
-        out.append(f"- turn {c.turn}{' [in task]' if c.in_task else ''} {c.kind}{' WRITE' if c.write else ''}"
-                   f"{f' [withheld: {c.withheld}]' if c.withheld else ''}: {_clip(c.call, 200)}"
-                   f" -> recorded/{_recording(number[c.tool_id], c)}")
+        out.append(
+            f"- turn {c.turn}{' [in task]' if c.in_task else ''} {c.kind}{' WRITE' if c.write else ''}"
+            f"{f' [withheld: {c.withheld}]' if c.withheld else ''}: {_clip(c.call, 200)}"
+            f" -> recorded/{_recording(number[c.tool_id], c)}"
+        )
     if not calls:
         out.append("None.")
     return rules.redact("\n".join(out) + "\n")
@@ -178,22 +261,29 @@ def reference_card(spec: TaskSpec) -> str:
     out = [f"# Reference ({ref.kind}, {ref.status})", ""]
     if ref.kind == "code":
         ev = d.get("evidence") or {}
-        out += ["The change the task's own calls made in its checkout when the session was run again, as a diff from "
-                f"the starting tree, in reference.patch. Files: {', '.join(d.get('files') or [])}.",
-                f"Share of its changed lines that a commit the session landed also holds: {ev.get('kept')}."]
+        out += [
+            "The change the task's own calls made in its checkout when the session was run again, as a diff from "
+            f"the starting tree, in reference.patch. Files: {', '.join(d.get('files') or [])}.",
+            f"Share of its changed lines that a commit the session landed also holds: {ev.get('kept')}.",
+        ]
         if d.get("files_without_evidence"):
             out.append(f"No commit holds the changes to: {', '.join(d['files_without_evidence'])}.")
         return "\n".join(out) + "\n"
     if d.get("accepted"):
         out += [f"How the user accepted it: {d['accepted']}", ""]
     for c in d.get("claims") or []:
-        out.append(f"- {'[central] ' if c.get('central') else ''}{c['claim']}  "
-                   f"(cites: {', '.join(c.get('citations') or []) or 'nothing'})")
+        out.append(
+            f"- {'[central] ' if c.get('central') else ''}{c['claim']}  "
+            f"(cites: {', '.join(c.get('citations') or []) or 'nothing'})"
+        )
     for f in d.get("findings") or []:
-        out.append(f"- [{f.get('severity')}] {f.get('finding')} at {f.get('location') or '?'}; acted on: {f.get('acted_on')}")
+        out.append(
+            f"- [{f.get('severity')}] {f.get('finding')} at {f.get('location') or '?'}; acted on: {f.get('acted_on')}"
+        )
     if d.get("problems"):
-        out += ["", "Problems curation recorded:"] + [f"- {p['kind']} (turn {p.get('turn')}): {p['detail']}"
-                                                      for p in d["problems"]]
+        out += ["", "Problems curation recorded:"] + [
+            f"- {p['kind']} (turn {p.get('turn')}): {p['detail']}" for p in d["problems"]
+        ]
     out += ["", "## Document", "", d.get("document") or d.get("final_answer") or "(empty)"]
     return rules.redact("\n".join(out) + "\n")
 
@@ -220,9 +310,13 @@ def session_card(spec: TaskSpec, run: Run | None, turns: list[Turn], harness: st
         out.append(f"AGENT: {(t.agent if here else _clip(t.agent, 2500)) if t.agent.strip() else '(no message)'}")
         if run and spawn and any(c.id == spawn for c in t.calls):
             did = [x for x in (tool_line(c) for c in run.calls) if x]
-            out += [f"\n########## THE TASK: THE SUBAGENT RUN {run.agent_id} (spawned here) ##########",
-                    f"BRIEF: {run.brief}", "DID:\n  " + "\n  ".join(did), f"REPORT: {run.report}",
-                    "########## END OF THE SUBAGENT RUN ##########"]
+            out += [
+                f"\n########## THE TASK: THE SUBAGENT RUN {run.agent_id} (spawned here) ##########",
+                f"BRIEF: {run.brief}",
+                "DID:\n  " + "\n  ".join(did),
+                f"REPORT: {run.report}",
+                "########## END OF THE SUBAGENT RUN ##########",
+            ]
     if was_in:
         out.append("\n########## THE TASK ENDS (the session ends) ##########")
     return rules.redact("\n".join(out) + "\n")
@@ -232,10 +326,22 @@ def checks_card(checks: list[Check], fixed: list[str] = ()) -> str:
     failed = [c for c in checks if not c.ok]
     out = []
     if fixed:
-        out += ["# Fixes already applied", "", "An earlier verification asked for these, and they were applied. Judge the "
-                "task as it is now; do not propose undoing them.", "", *[f"- {f}" for f in fixed], ""]
-    out += ["# Mechanical checks", "", f"{len(failed)} of {len(checks)} failed. A failure marked warn or fix is for you "
-            "to judge: confirm it with evidence, or say why it does not hold.", ""]
+        out += [
+            "# Fixes already applied",
+            "",
+            "An earlier verification asked for these, and they were applied. Judge the "
+            "task as it is now; do not propose undoing them.",
+            "",
+            *[f"- {f}" for f in fixed],
+            "",
+        ]
+    out += [
+        "# Mechanical checks",
+        "",
+        f"{len(failed)} of {len(checks)} failed. A failure marked warn or fix is for you "
+        "to judge: confirm it with evidence, or say why it does not hold.",
+        "",
+    ]
     for c in failed + [c for c in checks if c.ok]:
         out.append(f"- {'FAILED' if not c.ok else 'ok'} {c.name}{f' [{c.severity}]' if not c.ok else ''}: {c.detail}")
         if not c.ok and c.data:
@@ -254,18 +360,32 @@ def recordings(spec: TaskSpec, calls: list[Call]) -> dict[str, str]:
     out = {}
     for n, c in enumerate(spec.captured_calls, 1):
         call = by_id.get(c.tool_id)
-        asked = (call.input if isinstance(call.input, str) else json.dumps(call.input, ensure_ascii=False)) if call \
+        asked = (
+            (call.input if isinstance(call.input, str) else json.dumps(call.input, ensure_ascii=False))
+            if call
             else c.call
+        )
         said = call.result if call else "(not in the session's document)"
         head = [f"turn {c.turn}{' [in task]' if c.in_task else ''} {c.kind}{' WRITE' if c.write else ''}: {c.detail}"]
         head += [f"withheld: {c.withheld}"] * bool(c.withheld) + ["it failed"] * c.error
-        out[_recording(n, c)] = rules.redact("\n".join(head) + f"\n\n--- input ---\n{asked}\n\n--- output ---\n"
-                                             f"{_clip(said, RECORDED_CLIP)}\n")
+        out[_recording(n, c)] = rules.redact(
+            "\n".join(head) + f"\n\n--- input ---\n{asked}\n\n--- output ---\n{_clip(said, RECORDED_CLIP)}\n"
+        )
     return out
 
 
-def prepare(box, spec: TaskSpec, snap: Snapshot, turns: list[Turn], run: Run | None, harness: str,
-            checks: list[Check], fixed: list[str], patch: str = "", recorded: dict[str, str] | None = None) -> None:
+def prepare(
+    box,
+    spec: TaskSpec,
+    snap: Snapshot,
+    turns: list[Turn],
+    run: Run | None,
+    harness: str,
+    checks: list[Check],
+    fixed: list[str],
+    patch: str = "",
+    recorded: dict[str, str] | None = None,
+) -> None:
     """The cards, and the recordings, into the sandbox."""
     box.put(f"{HOME}/TASK.md", task_card(spec, snap, turns, harness).encode())
     box.put(f"{HOME}/REFERENCE.md", reference_card(spec).encode())
@@ -278,6 +398,7 @@ def prepare(box, spec: TaskSpec, snap: Snapshot, turns: list[Turn], run: Run | N
 
 
 # --- the loop ------------------------------------------------------------------------------
+
 
 @dataclass
 class Judged:
@@ -336,8 +457,14 @@ def problem(value, schema: dict, at: str = "") -> str | None:
     if kind == "array":
         if not isinstance(value, list):
             return f"{where}not a list"
-        return next((found for i, item in enumerate(value)
-                     if (found := problem(item, schema.get("items") or {}, f"{at}[{i}]"))), None)
+        return next(
+            (
+                found
+                for i, item in enumerate(value)
+                if (found := problem(item, schema.get("items") or {}, f"{at}[{i}]"))
+            ),
+            None,
+        )
     if kind == "string" and not isinstance(value, str):
         return f"{where}not a string"
     if kind == "integer" and (not isinstance(value, int) or isinstance(value, bool)):
@@ -360,8 +487,9 @@ def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_t
     for turn in range(max_turns + 2):
         over = turn >= max_turns
         if turn == max_turns:
-            messages[-1]["content"].append({"type": "text", "text": "You have no more commands: call verdict now, "
-                                                                     "with what you found."})
+            messages[-1]["content"].append(
+                {"type": "text", "text": "You have no more commands: call verdict now, with what you found."}
+            )
         _mark(messages)
         while True:  # a call cut off at the token limit stops part way through its input: ask again, with room
             reply = model.converse(SYSTEM, messages, [BASH, VERDICT], effort=effort, max_tokens=max_tokens)
@@ -381,12 +509,23 @@ def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_t
             if resent:
                 raise ModelError(f"the verifier's verdict broke its schema twice ({broken})")
             resent = True
-            messages.append({"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": b["id"], "is_error": True,
-                 "content": f"This verdict doesn't match its schema: {broken}. Call verdict again, with every "
-                            "field where the schema puts it."}
-                if b is answer else {"type": "tool_result", "tool_use_id": b["id"], "content": "Not run: call verdict again."}
-                for b in uses]})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": b["id"],
+                            "is_error": True,
+                            "content": f"This verdict doesn't match its schema: {broken}. Call verdict again, with every "
+                            "field where the schema puts it.",
+                        }
+                        if b is answer
+                        else {"type": "tool_result", "tool_use_id": b["id"], "content": "Not run: call verdict again."}
+                        for b in uses
+                    ],
+                }
+            )
             continue
         if not uses:
             if asked:

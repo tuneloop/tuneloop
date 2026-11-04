@@ -70,7 +70,7 @@ const VOCABULARY: Vocabulary = {
   transport: ['http', 'bedrock'],
   billing: ['metered', 'subscription'],
   credential_kind: ['api_key', 'bedrock_bearer', 'aws'],
-  classifier_kind: ["llm", "decision"],
+  classifier_kind: ['llm', 'decision'],
   reasoning_effort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   provider_type: [
     {
@@ -221,8 +221,7 @@ export async function createHarness(
   const validator = options.validator === null ? null : (options.validator ?? fakeValidator())
   // Likewise: `null` is a deployment with no `TUNELOOP_CONFIG_KEY`, which can
   // do everything here except touch credential material.
-  const configKey =
-    options.configKey === null ? null : (options.configKey ?? MasterKey.fromHex(TEST_CONFIG_KEY))
+  const configKey = options.configKey === null ? null : (options.configKey ?? MasterKey.fromHex(TEST_CONFIG_KEY))
   const app = await buildApp({
     db: test.db,
     validator,

@@ -25,10 +25,7 @@ export function Tile({
     <div className={cn('rounded-panel border border-border bg-surface px-[18px] py-4', className)}>
       <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">{label}</div>
       <div
-        className={cn(
-          'mt-1.5 font-mono text-[26px] leading-tight',
-          tone === 'primary' ? 'text-primary' : 'text-fg',
-        )}
+        className={cn('mt-1.5 font-mono text-[26px] leading-tight', tone === 'primary' ? 'text-primary' : 'text-fg')}
       >
         {value}
       </div>

@@ -133,7 +133,11 @@ function Group({ group, last }: { group: StopGroup; last: boolean }) {
                     t.firstPrompt
                   ) : (
                     <span className="italic text-muted-fg">
-                      {t.origin === 'fix' ? 'a span a fix made' : t.agentId !== 'main' ? 'a subagent’s run' : '(no prompt)'}
+                      {t.origin === 'fix'
+                        ? 'a span a fix made'
+                        : t.agentId !== 'main'
+                          ? 'a subagent’s run'
+                          : '(no prompt)'}
                     </span>
                   )}
                 </span>

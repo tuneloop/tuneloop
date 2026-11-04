@@ -159,10 +159,7 @@ export async function acceptInvite(
 /** Outstanding invitations for an organization, keyed by the pending user id
  * so the member list can attach an expiry to the row it already has. */
 export async function listOutstandingInvites(db: DB, orgId: string): Promise<Invite[]> {
-  return db.all<Invite>(
-    `${SELECT_INVITE} WHERE org_id = $1 AND accepted_at IS NULL ORDER BY created_at DESC`,
-    [orgId],
-  )
+  return db.all<Invite>(`${SELECT_INVITE} WHERE org_id = $1 AND accepted_at IS NULL ORDER BY created_at DESC`, [orgId])
 }
 
 /**
@@ -174,7 +171,10 @@ export async function listOutstandingInvites(db: DB, orgId: string): Promise<Inv
  */
 export async function revokeInvite(db: DB, orgId: string, userId: string): Promise<boolean> {
   return db.tx(async (tx) => {
-    const removed = await tx.run(`DELETE FROM users WHERE id = $1 AND org_id = $2 AND status = 'pending'`, [userId, orgId])
+    const removed = await tx.run(`DELETE FROM users WHERE id = $1 AND org_id = $2 AND status = 'pending'`, [
+      userId,
+      orgId,
+    ])
     if (removed === 0) return false
     await revokeUserKeys(tx, orgId, userId)
     return true

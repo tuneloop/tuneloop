@@ -28,8 +28,10 @@ def repo_of_remote(remote: str | None) -> str | None:
     """`owner/name` from a GitHub remote in any of its forms."""
     if not remote:
         return None
-    m = re.match(r"^(?:git@github\.com:|ssh://git@github\.com/|https?://(?:[^@/]+@)?github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$",
-                 remote.strip())
+    m = re.match(
+        r"^(?:git@github\.com:|ssh://git@github\.com/|https?://(?:[^@/]+@)?github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$",
+        remote.strip(),
+    )
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
@@ -50,13 +52,17 @@ class Mirror:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         if self.token:
             basic = base64.b64encode(f"x-access-token:{self.token}".encode()).decode()
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader",
-                       GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}")
+            env.update(
+                GIT_CONFIG_COUNT="1",
+                GIT_CONFIG_KEY_0="http.extraHeader",
+                GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}",
+            )
         return env
 
     def run(self, *args: str, input: str | bytes | None = None, text: bool = True) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(self.path), *args], input=input, capture_output=True, text=text,
-                              env=self.env())
+        return subprocess.run(
+            ["git", "-C", str(self.path), *args], input=input, capture_output=True, text=text, env=self.env()
+        )
 
     def git(self, *args: str, cwd: Path | str | None = None) -> str:
         """Its standard output; empty when git says no."""
@@ -94,8 +100,11 @@ class Mirrors:
 
     def all(self) -> list[Mirror]:
         base = self.root / self.org
-        return [Mirror(p, f"{p.parent.name}/{p.name.removesuffix('.git')}", self.token)
-                for p in sorted(base.glob("*/*.git")) if p.is_dir()]
+        return [
+            Mirror(p, f"{p.parent.name}/{p.name.removesuffix('.git')}", self.token)
+            for p in sorted(base.glob("*/*.git"))
+            if p.is_dir()
+        ]
 
     def named(self, full_name: str | None) -> Mirror | None:
         return next((m for m in self.all() if full_name and m.name.lower() == full_name.lower()), None)
@@ -117,8 +126,16 @@ class Mirrors:
             mirror.must("fetch", "--prune", "--quiet", "origin", what="fetch the mirror")
         else:
             mirror.path.parent.mkdir(parents=True, exist_ok=True)
-            mirror.must("clone", "--mirror", "--filter=blob:none", "--quiet", url, str(mirror.path),
-                        what="clone the mirror", cwd=mirror.path.parent)
+            mirror.must(
+                "clone",
+                "--mirror",
+                "--filter=blob:none",
+                "--quiet",
+                url,
+                str(mirror.path),
+                what="clone the mirror",
+                cwd=mirror.path.parent,
+            )
         return mirror
 
     def sync(self, repos) -> list[tuple]:

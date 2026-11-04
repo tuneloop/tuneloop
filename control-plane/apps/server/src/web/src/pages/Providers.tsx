@@ -47,11 +47,7 @@ export function Providers() {
 
   return (
     <div className="flex flex-col gap-6">
-      {gatewayError && (
-        <Alert>
-          {gatewayError} — configuration can be read but not changed until it is back.
-        </Alert>
-      )}
+      {gatewayError && <Alert>{gatewayError} — configuration can be read but not changed until it is back.</Alert>}
       {error && <Alert>{error.message}</Alert>}
       {notice && <Alert>{notice}</Alert>}
 
@@ -65,9 +61,7 @@ export function Providers() {
               <h1 id="providers-heading" className="text-[22px] leading-tight">
                 Routing Model Providers
               </h1>
-              <p className="mt-1 text-[13px] text-muted-fg">
-                {providerSummary(draft.rows.providers, vocabulary)}
-              </p>
+              <p className="mt-1 text-[13px] text-muted-fg">{providerSummary(draft.rows.providers, vocabulary)}</p>
             </div>
             {canEdit && vocabulary && (
               <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
@@ -92,8 +86,7 @@ export function Providers() {
         {draft.rows.providers.length === 0 && (
           <Card>
             <CardBody className="text-sm text-muted-fg">
-              No providers yet. A gateway with none refuses every request, so this is the first thing
-              to configure.
+              No providers yet. A gateway with none refuses every request, so this is the first thing to configure.
             </CardBody>
           </Card>
         )}
@@ -182,10 +175,20 @@ function ModelPicker({
         })}
       </div>
       <div className="flex gap-2 text-xs">
-        <button type="button" className="text-muted-fg hover:text-primary" disabled={disabled} onClick={() => onChange([...type.models])}>
+        <button
+          type="button"
+          className="text-muted-fg hover:text-primary"
+          disabled={disabled}
+          onClick={() => onChange([...type.models])}
+        >
           All
         </button>
-        <button type="button" className="text-muted-fg hover:text-primary" disabled={disabled} onClick={() => onChange([])}>
+        <button
+          type="button"
+          className="text-muted-fg hover:text-primary"
+          disabled={disabled}
+          onClick={() => onChange([])}
+        >
           None
         </button>
       </div>
@@ -378,9 +381,9 @@ function NewProvider({
       <CardHeader>
         <CardTitle>New provider</CardTitle>
         <CardDescription>
-          The type fixes the endpoint, wire, billing and prices, and what each model can do. Its
-          models are served as <span className="font-mono">name/model</span>, and a bare model name
-          reaches the first provider, top to bottom, that enables it.
+          The type fixes the endpoint, wire, billing and prices, and what each model can do. Its models are served as{' '}
+          <span className="font-mono">name/model</span>, and a bare model name reaches the first provider, top to
+          bottom, that enables it.
         </CardDescription>
       </CardHeader>
       <CardBody>
@@ -419,7 +422,9 @@ function NewProvider({
 
           <Field
             label="Models"
-            hint={type.custom_upstream_ids ? 'The ones deployed on this resource.' : 'The ones this account has access to.'}
+            hint={
+              type.custom_upstream_ids ? 'The ones deployed on this resource.' : 'The ones this account has access to.'
+            }
           >
             <ModelPicker type={type} selected={models} onChange={setModels} />
           </Field>
@@ -609,7 +614,9 @@ function ModelFamilies({
   usage: RoutingUsage
 }) {
   if (provider.models.length === 0) {
-    return <p className="px-5 pb-4 text-sm text-muted-fg">No models enabled. A provider serving none is never chosen.</p>
+    return (
+      <p className="px-5 pb-4 text-sm text-muted-fg">No models enabled. A provider serving none is never chosen.</p>
+    )
   }
   const rank = (id: string) => {
     const i = type?.models.indexOf(id) ?? -1
@@ -716,7 +723,9 @@ function EditProvider({
       try {
         await config.setCredential(provider.id, credential)
       } catch (err) {
-        throw new Error(`The provider was saved, but the credential was not: ${(err as Error).message}`)
+        throw new Error(`The provider was saved, but the credential was not: ${(err as Error).message}`, {
+          cause: err,
+        })
       }
     })
     if (saved) onDone()
@@ -827,10 +836,9 @@ function BareNames({ draft, canEdit }: { draft: Draft; canEdit: boolean }) {
       <CardHeader>
         <CardTitle>Bare model names</CardTitle>
         <CardDescription>
-          A bare name such as <span className="font-mono">claude-opus-5</span> reaches the first provider
-          above that enables it. When that one is rate limited, overloaded or unreachable, it may fall
-          over to another that enables the same model. Same billing never moves a subscription's
-          traffic onto metered credit.
+          A bare name such as <span className="font-mono">claude-opus-5</span> reaches the first provider above that
+          enables it. When that one is rate limited, overloaded or unreachable, it may fall over to another that enables
+          the same model. Same billing never moves a subscription's traffic onto metered credit.
         </CardDescription>
       </CardHeader>
       <CardBody className="flex flex-col gap-4">

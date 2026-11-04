@@ -7,13 +7,18 @@ An entry leaves this file when the gap closes, not when it stops being interesti
 
 ## Open
 
-### The crypto vector is checked in, but nothing runs it on every commit
+### ~~The crypto vector is checked in, but nothing runs it on every commit~~
+*Closed by CI.* `.github/workflows/ci.yml` runs on every pull request and push to `main`: `cargo
+test` (both `sealed::tests` and `keys::tests`), the control plane's vitest suite (`sealed.test.ts`,
+`keys.test.ts`), the `#[ignore]`d Postgres- and Redis-backed tests against service containers, and
+every `scripts/*-check.py`. The pairs below are still in two languages, but the two commands are
+now run together.
+
 `docs/control-plane.md`'s verification section asks for the TypeScript-produced vector to decrypt in
 Rust **in CI, on every commit after R1**. The vector and its test exist
 (`crates/core/data/sealed-vectors.json`, `sealed::tests::the_typescript_vectors_open`), and the test
-was confirmed to fail against a tag-prepended blob. But this repo has no CI at all — no
-`.github/workflows`, and nothing runs `scripts/*-check.py` automatically either. Until that exists,
-"on every commit" is a person remembering to run `cargo test`.
+was confirmed to fail against a tag-prepended blob. Until CI existed, "on every commit" was a person
+remembering to run `cargo test`.
 
 C2 widened what that costs. The vector is now **generated** from the control plane's own sealer
 (`pnpm emit-vectors`), and two tests hold the pair together: `sealed.test.ts` fails if the checked-in
@@ -498,8 +503,8 @@ them have not landed.
 - ~~`019`'s `delete from api_keys` is verified by hand, not by test — store-level query coverage is
   zero across the repo.~~ *Closed in R2:* `store::postgres_backed` runs against a real Postgres in a
   schema per test, and `keys_that_predate_organizations_are_deleted_by_the_upgrade` reconstructs the
-  pre-017 database and asserts the deletion. It is `#[ignore]`d on the Redis tests' precedent, so
-  with no CI it still only runs when someone runs it — see the first entry above.
+  pre-017 database and asserts the deletion. It is `#[ignore]`d on the Redis tests' precedent; CI
+  runs it, with `--ignored`, against a service Postgres — see the first entry above.
 - ~~Whether any `scripts/*.py` harness depends on `router.config.yaml`'s *contents*~~ *Answered in
   R4, and moot since R5:* exactly one did. `compat.py` ran against the shipped configuration on
   purpose — it is the Claude Code compatibility matrix and the point was the configuration that

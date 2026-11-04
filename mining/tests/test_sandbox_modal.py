@@ -68,8 +68,13 @@ class FakeSandbox:
         if self.sdk.timeout_next:
             self.sdk.timeout_next = False
             return FakeProcess("partial", "", -1)
-        p = subprocess.run(list(args), capture_output=True, text=True, env={**os.environ, **(kw.get("env") or {})},
-                           cwd=kw.get("workdir"))
+        p = subprocess.run(
+            list(args),
+            capture_output=True,
+            text=True,
+            env={**os.environ, **(kw.get("env") or {})},
+            cwd=kw.get("workdir"),
+        )
         return FakeProcess(p.stdout, p.stderr, p.returncode)
 
     def _write(self, data, remote_path):
@@ -115,10 +120,12 @@ class FakeSDK:
         self.App = SimpleNamespace(lookup=lambda *a, **kw: self.record("App.lookup", a, kw) or self.app)
         self.Image = SimpleNamespace(
             from_id=lambda *a, **kw: self.record("Image.from_id", (None, *a), kw) or SimpleNamespace(id=a[0]),
-            from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or SimpleNamespace(tag=a[0]))
+            from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or SimpleNamespace(tag=a[0]),
+        )
         self.Sandbox = SimpleNamespace(create=self._create)
         self.Secret = SimpleNamespace(
-            from_name=lambda *a, **kw: self.record("Secret.from_name", a, kw) or FakeSecret(self, a[0]))
+            from_name=lambda *a, **kw: self.record("Secret.from_name", a, kw) or FakeSecret(self, a[0])
+        )
 
     def record(self, name, args, kw):
         self.calls.append((name, args, kw))
@@ -157,8 +164,16 @@ def test_start_creates_a_sandbox_in_the_app(provider, sdk):
     assert sdk.named("Secret.from_name") == []
     (args, kw), (_, kw_net) = sdk.named("Sandbox.create")
     assert args == ("sleep", "infinity")
-    assert kw == {"app": sdk.app, "image": SimpleNamespace(tag="debian:12"), "block_network": True,
-                  "cpu": 1.5, "memory": 2048, "timeout": 900, "tags": {"org": "o"}, "client": sdk.client}
+    assert kw == {
+        "app": sdk.app,
+        "image": SimpleNamespace(tag="debian:12"),
+        "block_network": True,
+        "cpu": 1.5,
+        "memory": 2048,
+        "timeout": 900,
+        "tags": {"org": "o"},
+        "client": sdk.client,
+    }
     assert kw_net["block_network"] is False and kw_net["image"] == SimpleNamespace(id="im-abc")
 
 
@@ -187,7 +202,7 @@ def test_check_finds_the_named_registry_secret(sdk, tmp_path):
 def test_exec_runs_bash(provider, sdk):
     sb = provider.start("debian:12")
     assert sb.exec('echo "$A"; echo e >&2; exit 4', timeout=30, env={"A": "a b"}) == Exec(4, "a b\n", "e\n")
-    (args, kw), = sdk.named("Sandbox.exec")
+    ((args, kw),) = sdk.named("Sandbox.exec")
     assert args[1:] == ("bash", "-c", 'echo "$A"; echo e >&2; exit 4')
     assert kw == {"timeout": 30, "env": {"A": "a b"}, "workdir": "/"}
 
@@ -216,7 +231,7 @@ def test_files_round_trip(provider, sdk, tmp_path):
 def test_snapshot_keeps_the_image_with_no_expiry(provider, sdk):
     sb = provider.start("debian:12")
     assert sb.snapshot() == "im-snap1"
-    (_, kw), = sdk.named("Sandbox.snapshot_filesystem")
+    ((_, kw),) = sdk.named("Sandbox.snapshot_filesystem")
     assert kw["ttl"] is None and kw["timeout"] >= 600
     assert sdk.sandboxes[0].terminated == 0
 
@@ -240,7 +255,9 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     import modal
     from modal.sandbox.sandbox import SandboxFilesystem
 
-    provider = ModalProvider("ak-id", "as-secret", registry_secret="ecr-pull", sdk=sdk, scratch=str(tmp_path / "scratch"))
+    provider = ModalProvider(
+        "ak-id", "as-secret", registry_secret="ecr-pull", sdk=sdk, scratch=str(tmp_path / "scratch")
+    )
     sb = provider.start("debian:12", labels={"a": "b"})
     provider.start("im-abc")
     sb.exec("true", timeout=5, env={"A": "1"})
@@ -252,14 +269,19 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     provider.check()
 
     real = {
-        "Client.from_credentials": modal.Client.from_credentials, "Client.hello": modal.Client.hello,
-        "App.lookup": modal.App.lookup, "Image.from_id": modal.Image.from_id,
-        "Image.from_registry": modal.Image.from_registry, "Sandbox.create": modal.Sandbox.create,
-        "Sandbox.exec": modal.Sandbox.exec, "Sandbox.snapshot_filesystem": modal.Sandbox.snapshot_filesystem,
+        "Client.from_credentials": modal.Client.from_credentials,
+        "Client.hello": modal.Client.hello,
+        "App.lookup": modal.App.lookup,
+        "Image.from_id": modal.Image.from_id,
+        "Image.from_registry": modal.Image.from_registry,
+        "Sandbox.create": modal.Sandbox.create,
+        "Sandbox.exec": modal.Sandbox.exec,
+        "Sandbox.snapshot_filesystem": modal.Sandbox.snapshot_filesystem,
         "Sandbox.terminate": modal.Sandbox.terminate,
         "SandboxFilesystem.write_bytes": SandboxFilesystem.write_bytes,
         "SandboxFilesystem.read_bytes": SandboxFilesystem.read_bytes,
-        "Secret.from_name": modal.Secret.from_name, "Secret.hydrate": modal.Secret.hydrate,
+        "Secret.from_name": modal.Secret.from_name,
+        "Secret.hydrate": modal.Secret.hydrate,
     }
     assert {name for name, _, _ in sdk.calls} == set(real)
     for name, args, kw in sdk.calls:

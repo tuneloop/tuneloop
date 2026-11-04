@@ -80,7 +80,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gateway  # noqa: E402  -- the path has to be set first
@@ -100,8 +100,7 @@ RESPONSES = "/v1/responses"
 # another model changes the scope, and the entry stops being findable.
 SYSTEM = [
     {"type": "text", "text": "billing"},
-    {"type": "text", "text": "You are Claude Code. " + "guidance. " * 400,
-     "cache_control": {"type": "ephemeral"}},
+    {"type": "text", "text": "You are Claude Code. " + "guidance. " * 400, "cache_control": {"type": "ephemeral"}},
 ]
 
 # Prior conversation, and the reason it is built this way rather than as one
@@ -115,15 +114,35 @@ SYSTEM = [
 # ~1,200 blocks over ~150KB, which is the shape of a mid-session body.
 HISTORY = []
 for _i in range(300):
-    HISTORY.append({"role": "user", "content": [
-        {"type": "text", "text": "step {} of the migration, please continue".format(_i)}]})
-    HISTORY.append({"role": "assistant", "content": [
-        {"type": "text", "text": "looking at the schema for step {}".format(_i)},
-        {"type": "tool_use", "id": "h{}".format(_i), "name": "bash",
-         "input": {"command": "rg -n 'migration' crates/core/src/store.rs"}}]})
-    HISTORY.append({"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": "h{}".format(_i),
-         "content": "crates/core/src/store.rs:236: migration applied"}]})
+    HISTORY.append(
+        {"role": "user", "content": [{"type": "text", "text": f"step {_i} of the migration, please continue"}]}
+    )
+    HISTORY.append(
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": f"looking at the schema for step {_i}"},
+                {
+                    "type": "tool_use",
+                    "id": f"h{_i}",
+                    "name": "bash",
+                    "input": {"command": "rg -n 'migration' crates/core/src/store.rs"},
+                },
+            ],
+        }
+    )
+    HISTORY.append(
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": f"h{_i}",
+                    "content": "crates/core/src/store.rs:236: migration applied",
+                }
+            ],
+        }
+    )
 
 RECEIVED = []
 
@@ -136,14 +155,16 @@ BETAS_SEEN = []
 # beta is not yet available for this subscription" on a trivial first turn.
 # `context-1m-2025-08-07` sits third, exactly where the client put it.
 LONG_CONTEXT_BETA = "context-1m-2025-08-07"
-SESSION_BETAS = ",".join([
-    "claude-code-20250219",
-    "oauth-2025-04-20",
-    LONG_CONTEXT_BETA,
-    "interleaved-thinking-2025-05-14",
-    "context-management-2025-06-27",
-    "effort-2025-11-24",
-])
+SESSION_BETAS = ",".join(
+    [
+        "claude-code-20250219",
+        "oauth-2025-04-20",
+        LONG_CONTEXT_BETA,
+        "interleaved-thinking-2025-05-14",
+        "context-management-2025-06-27",
+        "effort-2025-11-24",
+    ]
+)
 
 # Which upstream model names the mock refuses with a 429, and the status each
 # refused request came back to the client as.
@@ -208,18 +229,22 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
 
         last_turn = prompt.rsplit(TURN_TEXT, 1)[-1]
         label = "coding:plan" if PLAN_MARKER in last_turn else "coding:explore"
-        payload = json.dumps({
-            "content": [
-                {"type": "tool_use", "name": "classify_turn",
-                 # Both fields: the tool schema marks them required and sets
-                 # `additionalProperties: false`, so a mock answering with
-                 # `task_type` alone is a `parse` failure and every routed
-                 # assertion below falls through to the default tier.
-                 "input": {"task_type": label,
-                           "complexity": COMPLEXITY}},
-            ],
-            "usage": {"input_tokens": 1200, "output_tokens": 9},
-        }).encode()
+        payload = json.dumps(
+            {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "classify_turn",
+                        # Both fields: the tool schema marks them required and sets
+                        # `additionalProperties: false`, so a mock answering with
+                        # `task_type` alone is a `parse` failure and every routed
+                        # assertion below falls through to the default tier.
+                        "input": {"task_type": label, "complexity": COMPLEXITY},
+                    },
+                ],
+                "usage": {"input_tokens": 1200, "output_tokens": 9},
+            }
+        ).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(payload)))
@@ -237,26 +262,30 @@ class MockAnthropic(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         raw = self.rfile.read(length)
         try:
-            RECEIVED.append((self.path, json.loads(raw).get("model")))
+            model = json.loads(raw).get("model")
         except ValueError:
-            RECEIVED.append((self.path, None))
+            model = None
+        # Read back from `model`, never `RECEIVED[-1]`: requests can now arrive
+        # on two connections at once.
+        RECEIVED.append((self.path, model))
         # Ground truth for the beta strip, recorded separately so the `(path,
         # model)` pairing above keeps its arity. What the *client* sent is in
         # the capture record; this is what survived the forward, and only the
         # difference between the two shows the removal happened.
-        BETAS_SEEN.append([
-            beta.strip()
-            for beta in (self.headers.get("anthropic-beta") or "").split(",")
-            if beta.strip()
-        ])
+        BETAS_SEEN.append(
+            [beta.strip() for beta in (self.headers.get("anthropic-beta") or "").split(",") if beta.strip()]
+        )
 
         # The §3.6 shape: the model is up, it simply will not take this request
         # right now, and a sibling would. Sent as a real Anthropic error body so
         # the gateway sees what an upstream rate limit actually looks like.
-        if RECEIVED[-1][1] in RATE_LIMITED:
-            payload = json.dumps({"type": "error", "error": {
-                "type": "rate_limit_error",
-                "message": "mock upstream: this model is rate limited"}}).encode()
+        if model in RATE_LIMITED:
+            payload = json.dumps(
+                {
+                    "type": "error",
+                    "error": {"type": "rate_limit_error", "message": "mock upstream: this model is rate limited"},
+                }
+            ).encode()
             self.send_response(429)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(payload)))
@@ -264,12 +293,11 @@ class MockAnthropic(BaseHTTPRequestHandler):
             # The gateway reads that instead of the configured sixty seconds --
             # a five-hour window avoided a minute at a time is re-probed three
             # hundred times to relearn what this one header already said.
-            reset = RESET_STATED.get(RECEIVED[-1][1])
+            reset = RESET_STATED.get(model)
             if reset is not None:
                 self.send_header("anthropic-ratelimit-unified-5h-status", "rejected")
                 self.send_header("anthropic-ratelimit-unified-5h-reset", str(reset))
-                self.send_header(
-                    "anthropic-ratelimit-unified-representative-claim", "five_hour")
+                self.send_header("anthropic-ratelimit-unified-representative-claim", "five_hour")
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -287,18 +315,25 @@ class MockAnthropic(BaseHTTPRequestHandler):
         # every response reports *something*, so each (scope, prefix) pair the
         # gateway sees gets an entry it can later probe.
         events = [
-            {"type": "message_start", "message": {
-                "id": "msg_r3", "model": "mock", "role": "assistant", "content": [],
-                "usage": {"input_tokens": 10, "output_tokens": 0,
-                          "cache_creation_input_tokens": 41928,
-                          "cache_read_input_tokens": 0}}},
-            {"type": "content_block_start", "index": 0,
-             "content_block": {"type": "text", "text": ""}},
-            {"type": "content_block_delta", "index": 0,
-             "delta": {"type": "text_delta", "text": "ok"}},
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_r3",
+                    "model": "mock",
+                    "role": "assistant",
+                    "content": [],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 0,
+                        "cache_creation_input_tokens": 41928,
+                        "cache_read_input_tokens": 0,
+                    },
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
             {"type": "content_block_stop", "index": 0},
-            {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-             "usage": {"output_tokens": 2}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
             {"type": "message_stop"},
         ]
         self.send_response(200)
@@ -328,13 +363,15 @@ KEY = None
 
 
 def post(payload, path="/v1/messages", extra_headers=None):
-    headers = {"content-type": "application/json",
-               "x-api-key": KEY,
-               "anthropic-version": "2023-06-01",
-               "x-claude-code-session-id": SESSION}
+    headers = {
+        "content-type": "application/json",
+        "x-api-key": KEY,
+        "anthropic-version": "2023-06-01",
+        "x-claude-code-session-id": SESSION,
+    }
     headers.update(extra_headers or {})
     request = urllib.request.Request(
-        "http://127.0.0.1:{}{}".format(PORT, path),
+        f"http://127.0.0.1:{PORT}{path}",
         data=json.dumps(payload).encode(),
         headers=headers,
     )
@@ -343,8 +380,7 @@ def post(payload, path="/v1/messages", extra_headers=None):
 
 
 def turn(model, messages, stream=True):
-    body = {"model": model, "max_tokens": 16, "system": SYSTEM,
-            "messages": HISTORY + messages}
+    body = {"model": model, "max_tokens": 16, "system": SYSTEM, "messages": HISTORY + messages}
     if stream:
         body["stream"] = True
     return body
@@ -372,8 +408,7 @@ def _shed(messages):
     for message in messages:
         content = message.get("content")
         if isinstance(content, list):
-            content = [{k: v for k, v in b.items() if k != "cache_control"}
-                       for b in content]
+            content = [{k: v for k, v in b.items() if k != "cache_control"} for b in content]
         out.append(dict(message, content=content))
     return out
 
@@ -385,8 +420,7 @@ def _advance(new_messages):
 
 
 def ask(text):
-    return _advance(
-        [{"role": "user", "content": [marked({"type": "text", "text": text})]}])
+    return _advance([{"role": "user", "content": [marked({"type": "text", "text": text})]}])
 
 
 def monitor():
@@ -397,20 +431,23 @@ def monitor():
     phase below uses it. The fallback has to be observable on a request that
     takes a decision, and this is the cheapest one that does.
     """
-    return {"model": "tuneloop-auto", "max_tokens": 8192, "stream": True,
-            "system": [{"type": "text", "text":
-                        "You are a security monitor for autonomous AI coding agents.\n"}],
-            "messages": [{"role": "user", "content": "<transcript></transcript>"}]}
+    return {
+        "model": "tuneloop-auto",
+        "max_tokens": 8192,
+        "stream": True,
+        "system": [{"type": "text", "text": "You are a security monitor for autonomous AI coding agents.\n"}],
+        "messages": [{"role": "user", "content": "<transcript></transcript>"}],
+    }
 
 
 def tool_result():
     """The tool loop the ask before it set off, continuing the same session."""
-    return _advance([
-        {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
-        {"role": "user", "content": [
-            marked({"type": "tool_result", "tool_use_id": "t1", "content": "ok"})]},
-    ])
+    return _advance(
+        [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
+            {"role": "user", "content": [marked({"type": "tool_result", "tool_use_id": "t1", "content": "ok"})]},
+        ]
+    )
 
 
 # The horizon and the output figure are the shipped seeds, restated rather than
@@ -484,18 +521,22 @@ providers:
 
 def codex_turn(text, source):
     """A Codex `/v1/responses` turn, with the harness naming who started it."""
-    return {"model": "tuneloop-auto", "stream": True,
-            "input": [{"type": "message", "role": "user",
-                       "content": [{"type": "input_text", "text": text}]}]}
+    return {
+        "model": "tuneloop-auto",
+        "stream": True,
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
+    }
 
 
-CODEX_METADATA = json.dumps({
-    "session_id": "01a08251-cd15-7373-89ba-c0a50f002f6b",
-    "thread_id": "01a08251-cd15-7373-89ba-c0a50f002f6b",
-    "agent_name": "/root",
-    "thread_source": "system",
-    "turn_id": "01a0840e-7620-7c31-9d33-2f7e6a3b1c40",
-})
+CODEX_METADATA = json.dumps(
+    {
+        "session_id": "01a08251-cd15-7373-89ba-c0a50f002f6b",
+        "thread_id": "01a08251-cd15-7373-89ba-c0a50f002f6b",
+        "agent_name": "/root",
+        "thread_source": "system",
+        "turn_id": "01a0840e-7620-7c31-9d33-2f7e6a3b1c40",
+    }
+)
 
 
 def run(steps):
@@ -518,11 +559,14 @@ def run(steps):
 
 
 def main():
-    mock = HTTPServer(("127.0.0.1", 0), MockAnthropic)
+    # Threaded: the mocks speak HTTP/1.1 keep-alive, and a single-threaded server
+    # serves one connection until the client closes it. A request the gateway
+    # sends on a second pooled connection would wait behind an idle first one.
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), MockAnthropic)
     upstream_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
-    brain = HTTPServer(("127.0.0.1", 0), MockBedrockClassifier)
+    brain = ThreadingHTTPServer(("127.0.0.1", 0), MockBedrockClassifier)
     classifier_port = brain.server_address[1]
     threading.Thread(target=brain.serve_forever, daemon=True).start()
 
@@ -530,13 +574,15 @@ def main():
     config = CONFIG.format(upstream=upstream_port, classifier=classifier_port)
 
     env = dict(os.environ)
-    env.update({
-        "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
-        "ROUTER_SPOOL_DIR": spool,
-        "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
-        "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
-        "RUST_LOG": "warn",
-    })
+    env.update(
+        {
+            "ROUTER_BIND": f"127.0.0.1:{PORT}",
+            "ROUTER_SPOOL_DIR": spool,
+            "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
+            "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
+            "RUST_LOG": "warn",
+        }
+    )
     env.pop("REDIS_URL", None)
 
     org = gateway.org_id("routingcheck")
@@ -564,16 +610,18 @@ def main():
         steps = [
             ("named opening", turn("claude-sonnet-5", ask("plan the migration")), MESSAGES),
             ("continuation", turn("tuneloop-auto", tool_result()), MESSAGES),
-            ("suggestion", turn("tuneloop-auto", ask(
-                "[SUGGESTION MODE: Suggest what the user might naturally type next.]")), MESSAGES),
+            (
+                "suggestion",
+                turn("tuneloop-auto", ask("[SUGGESTION MODE: Suggest what the user might naturally type next.]")),
+                MESSAGES,
+            ),
             ("count_tokens", turn("tuneloop-auto", tool_result(), stream=False), COUNT),
             ("security monitor", monitor(), MESSAGES),
             # Codex's own turn. §7 leaves it without a rule on purpose: the
             # harness does not say what it is for, and a compaction turn is
             # exactly where guessing cheap is expensive, because it writes the
             # summary the rest of the session runs on.
-            ("harness thread", codex_turn("summarise the session so far", "system"),
-             RESPONSES),
+            ("harness thread", codex_turn("summarise the session so far", "system"), RESPONSES),
             # R5's arithmetic, both directions, on one pair of asks that differ
             # only in what the classifier called them. Order is load-bearing:
             # each pins what it served, so the second reads the first's answer
@@ -582,12 +630,13 @@ def main():
             #   held:  sonnet -> haiku   stay $0.0577 vs switch $0.0675   holds
             #   plan:  sonnet -> opus    an escalation, never cost-gated
             #   moved: opus   -> haiku   stay $0.0962 vs switch $0.0675   switches
-            ("explore ask held", turn("tuneloop-auto", ask(
-                "poke around the store module and tell me what is there")), MESSAGES),
-            ("plan ask", turn("tuneloop-auto", ask(
-                PLAN_MARKER + ": lay out how the migration should go")), MESSAGES),
-            ("explore ask moved", turn("tuneloop-auto", ask(
-                "have another look at what the writer does")), MESSAGES),
+            (
+                "explore ask held",
+                turn("tuneloop-auto", ask("poke around the store module and tell me what is there")),
+                MESSAGES,
+            ),
+            ("plan ask", turn("tuneloop-auto", ask(PLAN_MARKER + ": lay out how the migration should go")), MESSAGES),
+            ("explore ask moved", turn("tuneloop-auto", ask("have another look at what the writer does")), MESSAGES),
             ("fresh ask", turn("tuneloop-auto", ask("now ship it")), MESSAGES),
             # A second named request, and the only one the latency assertion
             # below uses. The opening is this process's first request and pays
@@ -610,8 +659,11 @@ def main():
             # target is warm. Held, the rebuild costs $0.0524 and the downgrade
             # does not pay back. Credited, it costs $0.0042 and the same turn
             # moves.
-            ("explore ask switched back", turn("tuneloop-auto", ask(
-                "one more look at the writer before we call it")), MESSAGES),
+            (
+                "explore ask switched back",
+                turn("tuneloop-auto", ask("one more look at the writer before we call it")),
+                MESSAGES,
+            ),
         ]
         run(steps)
 
@@ -635,8 +687,7 @@ def main():
         #                 not a walk down the tier.
         cold = len(RECEIVED)
         RATE_LIMITED.add("claude-haiku-4-5")
-        recovered = [("t1 fell over", monitor(), MESSAGES),
-                     ("t1 avoided", monitor(), MESSAGES)]
+        recovered = [("t1 fell over", monitor(), MESSAGES), ("t1 avoided", monitor(), MESSAGES)]
         run(recovered)
         # Now both options refuse, and the tier has nowhere left to go. The
         # sibling's refusal states its reset; haiku's above did not -- so one
@@ -649,8 +700,7 @@ def main():
         run(exhausted)
         # Read while the cooldowns are still live, since that is the only time
         # the memo has anything to say.
-        with urllib.request.urlopen(
-                "http://127.0.0.1:{}/healthz".format(PORT), timeout=2) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=2) as resp:
             memo = json.load(resp)
         # A count, not a list. `/healthz` takes no gateway key and the memo
         # holds every organization's cooldowns, so naming the models there
@@ -664,12 +714,15 @@ def main():
 
         out = subprocess.run(
             [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "40", "--json"],
-            capture_output=True, text=True, check=True)
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         rows = sorted(
-            (json.loads(line) for line in out.stdout.splitlines() if line.strip()),
-            key=lambda r: r["received_at_ms"])
+            (json.loads(line) for line in out.stdout.splitlines() if line.strip()), key=lambda r: r["received_at_ms"]
+        )
         if len(rows) != len(steps):
-            raise SystemExit("expected {} captured rows, got {}".format(len(steps), len(rows)))
+            raise SystemExit(f"expected {len(steps)} captured rows, got {len(rows)}")
 
         labels = [label for label, _, _ in steps]
         row = dict(zip(labels, rows))
@@ -685,45 +738,61 @@ def main():
 
         print("\n── the session, as the upstream saw it ────────────")
         for label in labels[:cold]:
-            print("     {:<20} -> {}".format(label, served[label]))
+            print(f"     {label:<20} -> {served[label]}")
         for label, hop in zip(["t1 fell over", "", "t1 avoided", "t1 exhausted", ""], hops):
-            print("     {:<20} -> {}".format(label, hop))
+            print(f"     {label:<20} -> {hop}")
 
         print("\n── what inherits ─────────────────────────────────")
-        failures += [not check(
-            "a continuation serves on the turn's own model",
-            served["continuation"] == "claude-sonnet-5"
-            and row["continuation"].get("route_reason") == "inherited",
-            "{} / {}".format(served["continuation"], row["continuation"].get("route_reason")))]
-        failures += [not check(
-            "and on the tier that model belongs to, not the default",
-            row["continuation"].get("route_tier") == "t2", str(row["continuation"].get("route_tier")))]
+        failures += [
+            not check(
+                "a continuation serves on the turn's own model",
+                served["continuation"] == "claude-sonnet-5" and row["continuation"].get("route_reason") == "inherited",
+                "{} / {}".format(served["continuation"], row["continuation"].get("route_reason")),
+            )
+        ]
+        failures += [
+            not check(
+                "and on the tier that model belongs to, not the default",
+                row["continuation"].get("route_tier") == "t2",
+                str(row["continuation"].get("route_tier")),
+            )
+        ]
 
         # R3's exit criterion. Both reference gateways send this to the cheapest
         # tier unconditionally, which on this traffic is a cost *increase*.
-        failures += [not check(
-            "a suggestion call rides the developer's model",
-            served["suggestion"] == "claude-sonnet-5"
-            and row["suggestion"].get("route_reason") == "inherited",
-            "{} / {}".format(served["suggestion"], row["suggestion"].get("route_reason")))]
-        failures += [not check(
-            "it was recognised as a suggestion, not guessed at",
-            row["suggestion"].get("harness_prompt_kind") == "next_prompt_suggestion",
-            str(row["suggestion"].get("harness_prompt_kind")))]
+        failures += [
+            not check(
+                "a suggestion call rides the developer's model",
+                served["suggestion"] == "claude-sonnet-5" and row["suggestion"].get("route_reason") == "inherited",
+                "{} / {}".format(served["suggestion"], row["suggestion"].get("route_reason")),
+            )
+        ]
+        failures += [
+            not check(
+                "it was recognised as a suggestion, not guessed at",
+                row["suggestion"].get("harness_prompt_kind") == "next_prompt_suggestion",
+                str(row["suggestion"].get("harness_prompt_kind")),
+            )
+        ]
         # The mechanism the cost claim rests on, rather than a token count the
         # mock invented: the prefix table is keyed by (tenant, provider,
         # upstream model), so a suggestion routed anywhere else could not find
         # this entry at all.
-        failures += [not check(
-            "and so it finds the main thread's prefix",
-            row["suggestion"].get("cache_warmth") == "warm",
-            str(row["suggestion"].get("cache_warmth")))]
+        failures += [
+            not check(
+                "and so it finds the main thread's prefix",
+                row["suggestion"].get("cache_warmth") == "warm",
+                str(row["suggestion"].get("cache_warmth")),
+            )
+        ]
 
-        failures += [not check(
-            "count_tokens inherits and never decides",
-            served["count_tokens"] == "claude-sonnet-5"
-            and row["count_tokens"].get("route_reason") == "inherited",
-            "{} / {}".format(served["count_tokens"], row["count_tokens"].get("route_reason")))]
+        failures += [
+            not check(
+                "count_tokens inherits and never decides",
+                served["count_tokens"] == "claude-sonnet-5" and row["count_tokens"].get("route_reason") == "inherited",
+                "{} / {}".format(served["count_tokens"], row["count_tokens"].get("route_reason")),
+            )
+        ]
 
         print("\n── what decides ──────────────────────────────────")
         # By this point the lineage is already on t1, and this ask classifies to
@@ -732,39 +801,55 @@ def main():
         # from an inherit. Getting this wrong in the other direction would be a
         # router that re-applies its own answer every turn and reports a fresh
         # decision each time.
-        failures += [not check(
-            "a developer's ask takes a decision of its own",
-            (row["fresh ask"].get("signals") or {}).get("task_type") == "coding:explore"
-            and row["fresh ask"].get("classifier_ms") is not None,
-            "{} / {}".format((row["fresh ask"].get("signals") or {}).get("task_type"),
-                             row["fresh ask"].get("classifier_ms")))]
+        failures += [
+            not check(
+                "a developer's ask takes a decision of its own",
+                (row["fresh ask"].get("signals") or {}).get("task_type") == "coding:explore"
+                and row["fresh ask"].get("classifier_ms") is not None,
+                "{} / {}".format(
+                    (row["fresh ask"].get("signals") or {}).get("task_type"), row["fresh ask"].get("classifier_ms")
+                ),
+            )
+        ]
         # One call answers both fields, so the column lands on exactly the rows
         # `task_type` lands on. Nothing routes on it yet -- this is the check
         # that the distribution the first complexity rule gets written from is
         # actually being recorded.
-        failures += [not check(
-            "and both halves of the label are persisted",
-            (row["fresh ask"].get("signals") or {}).get("complexity") == COMPLEXITY,
-            str((row["fresh ask"].get("signals") or {}).get("complexity")))]
-        failures += [not check(
-            "and a rule naming the tier it is already on holds",
-            served["fresh ask"] == "claude-haiku-4-5"
-            and row["fresh ask"].get("route_reason") == "inherited"
-            and row["fresh ask"].get("predicted_model") == "claude-haiku-4-5",
-            "{} / {} / {}".format(served["fresh ask"],
-                                  row["fresh ask"].get("route_reason"),
-                                  row["fresh ask"].get("predicted_model")))]
+        failures += [
+            not check(
+                "and both halves of the label are persisted",
+                (row["fresh ask"].get("signals") or {}).get("complexity") == COMPLEXITY,
+                str((row["fresh ask"].get("signals") or {}).get("complexity")),
+            )
+        ]
+        failures += [
+            not check(
+                "and a rule naming the tier it is already on holds",
+                served["fresh ask"] == "claude-haiku-4-5"
+                and row["fresh ask"].get("route_reason") == "inherited"
+                and row["fresh ask"].get("predicted_model") == "claude-haiku-4-5",
+                "{} / {} / {}".format(
+                    served["fresh ask"], row["fresh ask"].get("route_reason"), row["fresh ask"].get("predicted_model")
+                ),
+            )
+        ]
         # The other half of the harness split. It reads a 125KB system prompt of
         # its own, identical every time, so one cache build on a cheap tier pays
         # for hundreds of calls -- and it must not ride the developer's model.
-        failures += [not check(
-            "an own-lineage harness call does not ride the developer's",
-            served["security monitor"] != "claude-sonnet-5",
-            served["security monitor"])]
-        failures += [not check(
-            "it was recognised as the security monitor",
-            row["security monitor"].get("harness_prompt_kind") == "security_monitor",
-            str(row["security monitor"].get("harness_prompt_kind")))]
+        failures += [
+            not check(
+                "an own-lineage harness call does not ride the developer's",
+                served["security monitor"] != "claude-sonnet-5",
+                served["security monitor"],
+            )
+        ]
+        failures += [
+            not check(
+                "it was recognised as the security monitor",
+                row["security monitor"].get("harness_prompt_kind") == "security_monitor",
+                str(row["security monitor"].get("harness_prompt_kind")),
+            )
+        ]
 
         print("\n── R5: the rules, on tiers that differ ───────────")
         # §7's largest single thing R5 has to get right. An own-lineage harness
@@ -772,105 +857,150 @@ def main():
         # and nothing a task rule could read -- 34% of captured requests, which
         # without a rule of their own would land on `default_tier`, which is
         # Opus, for the class that belongs on the cheapest tier always.
-        failures += [not check(
-            "a security monitor reaches the upstream on t1",
-            served["security monitor"] == "claude-haiku-4-5"
-            and row["security monitor"].get("route_tier") == "t1"
-            and row["security monitor"].get("route_reason") == "rule_matched",
-            "{} / {} / {}".format(served["security monitor"],
-                                  row["security monitor"].get("route_tier"),
-                                  row["security monitor"].get("route_reason")))]
-        failures += [not check(
-            "and it paid for no classification to get there",
-            (row["security monitor"].get("signals") or {}).get("task_type") is None
-            and (row["security monitor"].get("signals") or {}).get("complexity") is None
-            and row["security monitor"].get("classifier_ms") is None,
-            "{} / {} / {}".format((row["security monitor"].get("signals") or {}).get("task_type"),
-                                  (row["security monitor"].get("signals") or {}).get("complexity"),
-                                  row["security monitor"].get("classifier_ms")))]
+        failures += [
+            not check(
+                "a security monitor reaches the upstream on t1",
+                served["security monitor"] == "claude-haiku-4-5"
+                and row["security monitor"].get("route_tier") == "t1"
+                and row["security monitor"].get("route_reason") == "rule_matched",
+                "{} / {} / {}".format(
+                    served["security monitor"],
+                    row["security monitor"].get("route_tier"),
+                    row["security monitor"].get("route_reason"),
+                ),
+            )
+        ]
+        failures += [
+            not check(
+                "and it paid for no classification to get there",
+                (row["security monitor"].get("signals") or {}).get("task_type") is None
+                and (row["security monitor"].get("signals") or {}).get("complexity") is None
+                and row["security monitor"].get("classifier_ms") is None,
+                "{} / {} / {}".format(
+                    (row["security monitor"].get("signals") or {}).get("task_type"),
+                    (row["security monitor"].get("signals") or {}).get("complexity"),
+                    row["security monitor"].get("classifier_ms"),
+                ),
+            )
+        ]
         # The kind §7 leaves without a rule on purpose. `default_tier` is the
         # *safe* tier, and a compaction turn is exactly where guessing cheap is
         # expensive.
-        failures += [not check(
-            "a harness thread falls through to default_tier",
-            served["harness thread"] == "claude-opus-5"
-            and row["harness thread"].get("route_tier") == "t3",
-            "{} / {}".format(served["harness thread"],
-                             row["harness thread"].get("route_tier")))]
-        failures += [not check(
-            "and says `no_rule`, not `default_tier`",
-            row["harness thread"].get("route_reason") == "no_rule",
-            str(row["harness thread"].get("route_reason")))]
-        failures += [not check(
-            "it was recognised as Codex's own turn",
-            row["harness thread"].get("harness_prompt_kind") == "harness_thread",
-            str(row["harness thread"].get("harness_prompt_kind")))]
+        failures += [
+            not check(
+                "a harness thread falls through to default_tier",
+                served["harness thread"] == "claude-opus-5" and row["harness thread"].get("route_tier") == "t3",
+                "{} / {}".format(served["harness thread"], row["harness thread"].get("route_tier")),
+            )
+        ]
+        failures += [
+            not check(
+                "and says `no_rule`, not `default_tier`",
+                row["harness thread"].get("route_reason") == "no_rule",
+                str(row["harness thread"].get("route_reason")),
+            )
+        ]
+        failures += [
+            not check(
+                "it was recognised as Codex's own turn",
+                row["harness thread"].get("harness_prompt_kind") == "harness_thread",
+                str(row["harness thread"].get("harness_prompt_kind")),
+            )
+        ]
 
         print("\n── R5: the classifier moves a turn ───────────────")
-        failures += [not check(
-            "a plan ask escalates to t3, and escalation is never cost-gated",
-            served["plan ask"] == "claude-opus-5"
-            and (row["plan ask"].get("signals") or {}).get("task_type") == "coding:plan"
-            and (row["plan ask"].get("signals") or {}).get("complexity") == COMPLEXITY
-            and row["plan ask"].get("route_reason") == "rule_matched",
-            "{} / {} / {} / {}".format(served["plan ask"], (row["plan ask"].get("signals") or {}).get("task_type"),
-                                       (row["plan ask"].get("signals") or {}).get("complexity"),
-                                       row["plan ask"].get("route_reason")))]
-        failures += [not check(
-            "the classifier ran on the request path and was charged for",
-            row["plan ask"].get("classifier_ms") is not None
-            and row["plan ask"].get("classifier_status") == "ok",
-            "{} / {}".format(row["plan ask"].get("classifier_ms"),
-                             row["plan ask"].get("classifier_status")))]
+        failures += [
+            not check(
+                "a plan ask escalates to t3, and escalation is never cost-gated",
+                served["plan ask"] == "claude-opus-5"
+                and (row["plan ask"].get("signals") or {}).get("task_type") == "coding:plan"
+                and (row["plan ask"].get("signals") or {}).get("complexity") == COMPLEXITY
+                and row["plan ask"].get("route_reason") == "rule_matched",
+                "{} / {} / {} / {}".format(
+                    served["plan ask"],
+                    (row["plan ask"].get("signals") or {}).get("task_type"),
+                    (row["plan ask"].get("signals") or {}).get("complexity"),
+                    row["plan ask"].get("route_reason"),
+                ),
+            )
+        ]
+        failures += [
+            not check(
+                "the classifier ran on the request path and was charged for",
+                row["plan ask"].get("classifier_ms") is not None and row["plan ask"].get("classifier_status") == "ok",
+                "{} / {}".format(row["plan ask"].get("classifier_ms"), row["plan ask"].get("classifier_status")),
+            )
+        ]
         # Neither mock can see the other, so a classification that went through
         # the gateway would be captured as an extra row and the count guard
         # above would already have failed. This says the calls happened at all,
         # and only on the turns that pin.
-        failures += [not check(
-            "classifications went straight to the provider, not through us",
-            len(CLASSIFIER_CALLS) == 5,
-            "{} calls".format(len(CLASSIFIER_CALLS)))]
+        failures += [
+            not check(
+                "classifications went straight to the provider, not through us",
+                len(CLASSIFIER_CALLS) == 5,
+                f"{len(CLASSIFIER_CALLS)} calls",
+            )
+        ]
 
         print("\n── R5: the arithmetic, both directions ───────────")
         # The whole reason `predicted_model` exists: a hold records `inherited`,
         # exactly as an ordinary continuation does, so without this column an EV
         # hold and a mid-turn call are the same row.
-        failures += [not check(
-            "a downgrade that does not pay back holds on the incumbent",
-            served["explore ask held"] == "claude-sonnet-5"
-            and row["explore ask held"].get("route_reason") == "inherited",
-            "{} / {}".format(served["explore ask held"],
-                             row["explore ask held"].get("route_reason")))]
-        failures += [not check(
-            "and records what it would have moved to",
-            row["explore ask held"].get("predicted_model") == "claude-haiku-4-5",
-            str(row["explore ask held"].get("predicted_model")))]
-        failures += [not check(
-            "it was classified -- the hold is the arithmetic, not a fall-through",
-            (row["explore ask held"].get("signals") or {}).get("task_type") == "coding:explore"
-            and (row["explore ask held"].get("signals") or {}).get("complexity") == COMPLEXITY,
-            "{} / {}".format((row["explore ask held"].get("signals") or {}).get("task_type"),
-                             (row["explore ask held"].get("signals") or {}).get("complexity")))]
+        failures += [
+            not check(
+                "a downgrade that does not pay back holds on the incumbent",
+                served["explore ask held"] == "claude-sonnet-5"
+                and row["explore ask held"].get("route_reason") == "inherited",
+                "{} / {}".format(served["explore ask held"], row["explore ask held"].get("route_reason")),
+            )
+        ]
+        failures += [
+            not check(
+                "and records what it would have moved to",
+                row["explore ask held"].get("predicted_model") == "claude-haiku-4-5",
+                str(row["explore ask held"].get("predicted_model")),
+            )
+        ]
+        failures += [
+            not check(
+                "it was classified -- the hold is the arithmetic, not a fall-through",
+                (row["explore ask held"].get("signals") or {}).get("task_type") == "coding:explore"
+                and (row["explore ask held"].get("signals") or {}).get("complexity") == COMPLEXITY,
+                "{} / {}".format(
+                    (row["explore ask held"].get("signals") or {}).get("task_type"),
+                    (row["explore ask held"].get("signals") or {}).get("complexity"),
+                ),
+            )
+        ]
         # Same rule, same target, same prefix -- a dearer incumbent is the only
         # thing that changed, and it is enough.
-        failures += [not check(
-            "a downgrade that does pay back is taken",
-            served["explore ask moved"] == "claude-haiku-4-5"
-            and row["explore ask moved"].get("route_reason") == "rule_matched",
-            "{} / {}".format(served["explore ask moved"],
-                             row["explore ask moved"].get("route_reason")))]
-        failures += [not check(
-            "the held turn really was warm, or it proved nothing",
-            row["explore ask held"].get("cache_warmth") == "warm",
-            str(row["explore ask held"].get("cache_warmth")))]
+        failures += [
+            not check(
+                "a downgrade that does pay back is taken",
+                served["explore ask moved"] == "claude-haiku-4-5"
+                and row["explore ask moved"].get("route_reason") == "rule_matched",
+                "{} / {}".format(served["explore ask moved"], row["explore ask moved"].get("route_reason")),
+            )
+        ]
+        failures += [
+            not check(
+                "the held turn really was warm, or it proved nothing",
+                row["explore ask held"].get("cache_warmth") == "warm",
+                str(row["explore ask held"].get("cache_warmth")),
+            )
+        ]
         # And the hold above was priced against a target holding nothing, which
         # is what makes it comparable to the switch-back below. `0` rather than
         # null: the arithmetic ran and found no credit, which is a different
         # fact from never having asked.
-        failures += [not check(
-            "and it was priced against a target that held nothing",
-            row["explore ask held"].get("target_prefix_tokens") == 0,
-            str(row["explore ask held"].get("target_prefix_tokens")))]
+        failures += [
+            not check(
+                "and it was priced against a target that held nothing",
+                row["explore ask held"].get("target_prefix_tokens") == 0,
+                str(row["explore ask held"].get("target_prefix_tokens")),
+            )
+        ]
 
         print("\n── R5: the target's own cache, on the way back ───")
         # §3's consequence worth exploiting, and for a while the one nothing
@@ -879,92 +1009,128 @@ def main():
         # `explore ask held` -- the only difference is that haiku is still
         # holding what it built earlier in this session, so there is no rebuild
         # to pay back and the identical turn comes out the other way.
-        failures += [not check(
-            "a downgrade back onto a warm target is taken, where the cold one held",
-            served["explore ask switched back"] == "claude-haiku-4-5"
-            and row["explore ask switched back"].get("route_reason") == "rule_matched",
-            "{} / {}".format(served["explore ask switched back"],
-                             row["explore ask switched back"].get("route_reason")))]
-        failures += [not check(
-            "the incumbent it left really was warm, or it proved nothing",
-            row["explore ask switched back"].get("cache_warmth") == "warm",
-            str(row["explore ask switched back"].get("cache_warmth")))]
+        failures += [
+            not check(
+                "a downgrade back onto a warm target is taken, where the cold one held",
+                served["explore ask switched back"] == "claude-haiku-4-5"
+                and row["explore ask switched back"].get("route_reason") == "rule_matched",
+                "{} / {}".format(
+                    served["explore ask switched back"], row["explore ask switched back"].get("route_reason")
+                ),
+            )
+        ]
+        failures += [
+            not check(
+                "the incumbent it left really was warm, or it proved nothing",
+                row["explore ask switched back"].get("cache_warmth") == "warm",
+                str(row["explore ask switched back"].get("cache_warmth")),
+            )
+        ]
         # The credit itself, which is the only trace the target's probe leaves.
         # Without it a switch-back and an ordinary downgrade are the same row,
         # exactly as a hold and a continuation were before `predicted_model`.
-        failures += [not check(
-            "and the credit that moved it is recorded, not just its effect",
-            row["explore ask switched back"].get("target_prefix_tokens") == 41928,
-            str(row["explore ask switched back"].get("target_prefix_tokens")))]
+        failures += [
+            not check(
+                "and the credit that moved it is recorded, not just its effect",
+                row["explore ask switched back"].get("target_prefix_tokens") == 41928,
+                str(row["explore ask switched back"].get("target_prefix_tokens")),
+            )
+        ]
 
         print("\n── R9: an option that refuses is retried, then avoided ──")
         # The whole sequence in one assertion, because the *shape* is the claim
         # and any of the three steps taking a different number of calls would be
         # a different feature. Read down: two calls (refused, retried), one call
         # (avoided at decision time), two calls (retried once more and out).
-        failures += [not check(
-            "one hop on the way out, one call once the memo knows, never a walk",
-            hops == ["claude-haiku-4-5", "claude-haiku-4-5-20251001",
-                     "claude-haiku-4-5-20251001",
-                     "claude-haiku-4-5-20251001", "claude-haiku-4-5"],
-            " ".join(hops))]
+        failures += [
+            not check(
+                "one hop on the way out, one call once the memo knows, never a walk",
+                hops
+                == [
+                    "claude-haiku-4-5",
+                    "claude-haiku-4-5-20251001",
+                    "claude-haiku-4-5-20251001",
+                    "claude-haiku-4-5-20251001",
+                    "claude-haiku-4-5",
+                ],
+                " ".join(hops),
+            )
+        ]
         # R9's point, stated from the only side that matters: the developer's
         # turn did not fail. Under R8 this was a 429 and the client's own backoff
         # was the second attempt -- which on Claude Code means a visible stall
         # and, because the retry lands on a fresh decision, no guarantee it goes
         # anywhere better.
-        failures += [not check(
-            "the client never sees the refusal it was retried out of",
-            "t1 fell over" not in REFUSED and row["t1 fell over"].get("status") == 200,
-            "{} / {}".format(REFUSED.get("t1 fell over"),
-                             row["t1 fell over"].get("status")))]
+        failures += [
+            not check(
+                "the client never sees the refusal it was retried out of",
+                "t1 fell over" not in REFUSED and row["t1 fell over"].get("status") == 200,
+                "{} / {}".format(REFUSED.get("t1 fell over"), row["t1 fell over"].get("status")),
+            )
+        ]
         # One client request, one row (§4.4) -- and this is the row, naming the
         # model that answered. `len(rows) == len(steps)` above is the other half
         # of that claim: three steps left three rows, not five.
-        failures += [not check(
-            "the row names the sibling that served, in the same tier",
-            row["t1 fell over"].get("route_tier") == "t1"
-            and row["t1 fell over"].get("route_model") == "claude-haiku-4-5-backup",
-            "{} / {}".format(row["t1 fell over"].get("route_tier"),
-                             row["t1 fell over"].get("route_model")))]
+        failures += [
+            not check(
+                "the row names the sibling that served, in the same tier",
+                row["t1 fell over"].get("route_tier") == "t1"
+                and row["t1 fell over"].get("route_model") == "claude-haiku-4-5-backup",
+                "{} / {}".format(row["t1 fell over"].get("route_tier"), row["t1 fell over"].get("route_model")),
+            )
+        ]
         # §8: a routing decision that fails silently is worse than one that fails
         # loudly. Without these columns a successful failover is indistinguishable
         # from a config where the backup was simply the cheaper option -- the
         # feature would hide exactly the outage it exists to survive.
-        failures += [not check(
-            "and says what it stepped over, what that answered, and what it cost",
-            row["t1 fell over"].get("route_reason") == "fell_back_in_tier"
-            and row["t1 fell over"].get("predicted_model") == "claude-haiku-4-5"
-            and row["t1 fell over"].get("failover_status") == 429
-            and row["t1 fell over"].get("failover_ms") is not None,
-            "{} / {} / {} / {}ms".format(row["t1 fell over"].get("route_reason"),
-                                         row["t1 fell over"].get("predicted_model"),
-                                         row["t1 fell over"].get("failover_status"),
-                                         row["t1 fell over"].get("failover_ms")))]
+        failures += [
+            not check(
+                "and says what it stepped over, what that answered, and what it cost",
+                row["t1 fell over"].get("route_reason") == "fell_back_in_tier"
+                and row["t1 fell over"].get("predicted_model") == "claude-haiku-4-5"
+                and row["t1 fell over"].get("failover_status") == 429
+                and row["t1 fell over"].get("failover_ms") is not None,
+                "{} / {} / {} / {}ms".format(
+                    row["t1 fell over"].get("route_reason"),
+                    row["t1 fell over"].get("predicted_model"),
+                    row["t1 fell over"].get("failover_status"),
+                    row["t1 fell over"].get("failover_ms"),
+                ),
+            )
+        ]
         # The retry is charged to the gateway, where the classifier's wait
         # already goes, so `dispatch_ms + upstream_ttft_ms = ttft_ms` survives a
         # failover. Charging it to the upstream instead would keep the identity
         # and report the model that *answered* as slow.
-        failures += [not check(
-            "the refused round trip is inside dispatch, not the upstream's time",
-            row["t1 fell over"].get("failover_ms") is not None
-            and row["t1 fell over"].get("dispatch_ms") is not None
-            and row["t1 fell over"]["dispatch_ms"] >= row["t1 fell over"]["failover_ms"],
-            "dispatch {}ms >= failover {}ms".format(row["t1 fell over"].get("dispatch_ms"),
-                                                    row["t1 fell over"].get("failover_ms")))]
+        failures += [
+            not check(
+                "the refused round trip is inside dispatch, not the upstream's time",
+                row["t1 fell over"].get("failover_ms") is not None
+                and row["t1 fell over"].get("dispatch_ms") is not None
+                and row["t1 fell over"]["dispatch_ms"] >= row["t1 fell over"]["failover_ms"],
+                "dispatch {}ms >= failover {}ms".format(
+                    row["t1 fell over"].get("dispatch_ms"), row["t1 fell over"].get("failover_ms")
+                ),
+            )
+        ]
         # The reason the memo exists rather than the retry alone (§3.2). One
         # request pays for the discovery; every request after it avoids the
         # option at decision time, for free -- and leaves a clean row, with no
         # failover columns on it, because nothing was refused.
-        failures += [not check(
-            "the next one is avoided at decision time, with no round trip spent",
-            row["t1 avoided"].get("route_model") == "claude-haiku-4-5-backup"
-            and row["t1 avoided"].get("route_reason") == "fell_back_in_tier"
-            and row["t1 avoided"].get("failover_ms") is None
-            and row["t1 avoided"].get("failover_status") is None,
-            "{} / {} / {}".format(row["t1 avoided"].get("route_reason"),
-                                  row["t1 avoided"].get("failover_ms"),
-                                  row["t1 avoided"].get("failover_status")))]
+        failures += [
+            not check(
+                "the next one is avoided at decision time, with no round trip spent",
+                row["t1 avoided"].get("route_model") == "claude-haiku-4-5-backup"
+                and row["t1 avoided"].get("route_reason") == "fell_back_in_tier"
+                and row["t1 avoided"].get("failover_ms") is None
+                and row["t1 avoided"].get("failover_status") is None,
+                "{} / {} / {}".format(
+                    row["t1 avoided"].get("route_reason"),
+                    row["t1 avoided"].get("failover_ms"),
+                    row["t1 avoided"].get("failover_status"),
+                ),
+            )
+        ]
 
         # R10. Both models refused seconds apart and both are in the memo --
         # which is now all this script can see of it.
@@ -983,52 +1149,64 @@ def main():
         # header for the gateway to have anything to honour -- the refusal it
         # shapes is the input here, not the expectation.
         print("\n── R10: two refusals, marked seconds apart, are both live ──")
-        print("     models_down {}   orgs_degraded {}".format(
-            models_down, memo.get("orgs_degraded")))
-        failures += [not check(
-            "both refusals are being routed around at once",
-            models_down == 2,
-            "{} down".format(models_down))]
+        print("     models_down {}   orgs_degraded {}".format(models_down, memo.get("orgs_degraded")))
+        failures += [
+            not check("both refusals are being routed around at once", models_down == 2, f"{models_down} down")
+        ]
         # And the count is the *only* thing it said. An unauthenticated
         # endpoint that names a model names a tenant's trouble; this catches a
         # field added back later by someone who wanted the detail here again.
-        leaked = [name for name in
-                  ("claude-haiku-4-5", "claude-haiku-4-5-backup", "self-hosted")
-                  if name in json.dumps(memo)]
-        failures += [not check(
-            "and healthz named nothing while doing it",
-            not leaked, ", ".join(leaked))]
+        leaked = [
+            name for name in ("claude-haiku-4-5", "claude-haiku-4-5-backup", "self-hosted") if name in json.dumps(memo)
+        ]
+        failures += [not check("and healthz named nothing while doing it", not leaked, ", ".join(leaked))]
         # R7's half, and the prerequisite for everything above it: a refused
         # routed request used to return early and leave nothing behind, so the
         # one failure class this feature targets was the one class with no rows.
         # It is reached here only once the tier has genuinely run out.
-        failures += [not check(
-            "a refusal with nowhere left to go reaches the client",
-            REFUSED.get("t1 exhausted") == 429, str(REFUSED.get("t1 exhausted")))]
-        failures += [not check(
-            "and leaves a row naming the option that refused",
-            row["t1 exhausted"].get("status") == 429
-            and row["t1 exhausted"].get("route_model") == "claude-haiku-4-5",
-            "{} / {}".format(row["t1 exhausted"].get("status"),
-                             row["t1 exhausted"].get("route_model")))]
+        failures += [
+            not check(
+                "a refusal with nowhere left to go reaches the client",
+                REFUSED.get("t1 exhausted") == 429,
+                str(REFUSED.get("t1 exhausted")),
+            )
+        ]
+        failures += [
+            not check(
+                "and leaves a row naming the option that refused",
+                row["t1 exhausted"].get("status") == 429
+                and row["t1 exhausted"].get("route_model") == "claude-haiku-4-5",
+                "{} / {}".format(row["t1 exhausted"].get("status"), row["t1 exhausted"].get("route_model")),
+            )
+        ]
 
         print("\n── the pin says what the request path found ──────")
         # Not what the capture task finds later, asking about the same instant
         # from the other side of a queue -- that read can see a write the
         # request missed, and would report a decision as found that nothing was
         # served on.
-        failures += [not check(
-            "an inheriting row records the decision it used",
-            row["continuation"].get("pin_hit") is True and row["continuation"].get("pin_model") == "claude-sonnet-5",
-            "{} / {}".format(row["continuation"].get("pin_hit"), row["continuation"].get("pin_model")))]
-        failures += [not check(
-            "the named opening records no routing decision",
-            row["named opening"].get("route_reason") is None and row["named opening"].get("route_model") is None,
-            str(row["named opening"].get("route_reason")))]
-        failures += [not check(
-            "model_requested still says what the client sent",
-            row["continuation"].get("model_requested") == "tuneloop-auto",
-            str(row["continuation"].get("model_requested")))]
+        failures += [
+            not check(
+                "an inheriting row records the decision it used",
+                row["continuation"].get("pin_hit") is True
+                and row["continuation"].get("pin_model") == "claude-sonnet-5",
+                "{} / {}".format(row["continuation"].get("pin_hit"), row["continuation"].get("pin_model")),
+            )
+        ]
+        failures += [
+            not check(
+                "the named opening records no routing decision",
+                row["named opening"].get("route_reason") is None and row["named opening"].get("route_model") is None,
+                str(row["named opening"].get("route_reason")),
+            )
+        ]
+        failures += [
+            not check(
+                "model_requested still says what the client sent",
+                row["continuation"].get("model_requested") == "tuneloop-auto",
+                str(row["continuation"].get("model_requested")),
+            )
+        ]
 
         print("\n── what the parse costs, on a 143KB body ─────────")
         # §4 accepts that telling a seam from a continuation puts a parse on
@@ -1047,14 +1225,19 @@ def main():
         # round trip, so add it before quoting these numbers as the cost of
         # routing.
         named_ms = row["named again"].get("dispatch_ms")
-        auto_ms = [row[label].get("dispatch_ms")
-                   for label in ("continuation", "suggestion")]
-        print("     cold start {}ms   named {}ms   auto {}".format(
-            row["named opening"].get("dispatch_ms"), named_ms,
-            ", ".join("{}ms".format(ms) for ms in auto_ms)))
-        failures += [not check(
-            "the verbatim relay is still under a millisecond",
-            named_ms is not None and named_ms < 1, "{}ms".format(named_ms))]
+        auto_ms = [row[label].get("dispatch_ms") for label in ("continuation", "suggestion")]
+        print(
+            "     cold start {}ms   named {}ms   auto {}".format(
+                row["named opening"].get("dispatch_ms"), named_ms, ", ".join(f"{ms}ms" for ms in auto_ms)
+            )
+        )
+        failures += [
+            not check(
+                "the verbatim relay is still under a millisecond",
+                named_ms is not None and named_ms < 1,
+                f"{named_ms}ms",
+            )
+        ]
         # Deliberately an order-of-magnitude bound rather than a tight one. What
         # it is there to catch is a *blocking call* appearing on the routed
         # path -- the failure mode that would not crash and would not look
@@ -1062,10 +1245,13 @@ def main():
         # are watching for a first token. The parse itself is reported above
         # and is single-digit milliseconds; §4's tail scanner is the answer if
         # that ever stops being true, and this is the number that would say so.
-        failures += [not check(
-            "the routed path added no blocking call",
-            all(ms is not None and ms < 50 for ms in auto_ms),
-            "{}".format(auto_ms))]
+        failures += [
+            not check(
+                "the routed path added no blocking call",
+                all(ms is not None and ms < 50 for ms in auto_ms),
+                f"{auto_ms}",
+            )
+        ]
 
         # ── the 1M beta, on a ladder where one rung cannot hold it ──
         #
@@ -1084,43 +1270,55 @@ def main():
         beta_start = len(RECEIVED)
         # `coding:explore` routes to t1, `coding:plan` to t3 -- the two rules at
         # the top of this config. Same session, same beta list, different rung.
-        post(turn("tuneloop-auto", ask("what does this repo do")),
-             path=MESSAGES, extra_headers={"anthropic-beta": SESSION_BETAS})
-        post(turn("tuneloop-auto", ask(
-                 PLAN_MARKER + ": now lay out the whole migration")),
-             path=MESSAGES, extra_headers={"anthropic-beta": SESSION_BETAS})
+        post(
+            turn("tuneloop-auto", ask("what does this repo do")),
+            path=MESSAGES,
+            extra_headers={"anthropic-beta": SESSION_BETAS},
+        )
+        post(
+            turn("tuneloop-auto", ask(PLAN_MARKER + ": now lay out the whole migration")),
+            path=MESSAGES,
+            extra_headers={"anthropic-beta": SESSION_BETAS},
+        )
         time.sleep(0.3)
 
-        landed = list(zip((model for _, model in RECEIVED[beta_start:]),
-                          BETAS_SEEN[beta_start:]))
+        landed = list(zip((model for _, model in RECEIVED[beta_start:]), BETAS_SEEN[beta_start:]))
         for model, betas in landed:
-            print("     {:<24} {}".format(
-                model, LONG_CONTEXT_BETA if LONG_CONTEXT_BETA in betas else "(beta removed)"))
+            print("     {:<24} {}".format(model, LONG_CONTEXT_BETA if LONG_CONTEXT_BETA in betas else "(beta removed)"))
 
         small = [betas for model, betas in landed if model == "claude-haiku-4-5"]
         large = [betas for model, betas in landed if model == "claude-opus-5"]
 
-        failures += [not check(
-            "the beta never reaches the model that cannot hold it",
-            bool(small) and all(LONG_CONTEXT_BETA not in betas for betas in small),
-            "t1 saw {}".format(small))]
+        failures += [
+            not check(
+                "the beta never reaches the model that cannot hold it",
+                bool(small) and all(LONG_CONTEXT_BETA not in betas for betas in small),
+                f"t1 saw {small}",
+            )
+        ]
         # The removal has to be surgical. A session carrying this beta carries
         # a dozen the model *does* support, and dropping the header wholesale
         # would trade one 400 for a set of quietly missing features.
-        failures += [not check(
-            "and every other beta in the list still does",
-            bool(small) and all(
-                {"claude-code-20250219", "oauth-2025-04-20",
-                 "effort-2025-11-24"} <= set(betas) for betas in small),
-            "{} kept".format(len(small[0]) if small else 0))]
+        failures += [
+            not check(
+                "and every other beta in the list still does",
+                bool(small)
+                and all(
+                    {"claude-code-20250219", "oauth-2025-04-20", "effort-2025-11-24"} <= set(betas) for betas in small
+                ),
+                f"{len(small[0]) if small else 0} kept",
+            )
+        ]
         # The other half, and the one that would make this a cost regression if
         # it failed: a model with no declared window keeps the beta, so `[1m]`
         # still means something once the router escalates.
-        failures += [not check(
-            "the model that can hold it still gets it",
-            bool(large) and all(LONG_CONTEXT_BETA in betas for betas in large),
-            "t3 saw {}".format(
-                LONG_CONTEXT_BETA if large and LONG_CONTEXT_BETA in large[0] else "nothing"))]
+        failures += [
+            not check(
+                "the model that can hold it still gets it",
+                bool(large) and all(LONG_CONTEXT_BETA in betas for betas in large),
+                "t3 saw {}".format(LONG_CONTEXT_BETA if large and LONG_CONTEXT_BETA in large[0] else "nothing"),
+            )
+        ]
     finally:
         proc.terminate()
         proc.wait(timeout=5)
@@ -1129,7 +1327,7 @@ def main():
 
     total = len(failures)
     bad = sum(failures)
-    print("\n{}/{} checks passed".format(total - bad, total))
+    print(f"\n{total - bad}/{total} checks passed")
     return 1 if bad else 0
 
 

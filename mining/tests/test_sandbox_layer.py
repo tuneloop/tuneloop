@@ -13,12 +13,14 @@ def capture_tar() -> bytes:
     """What GNU tar writes in the pod: changed paths, no recursion."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as t:
+
         def add(name, data=None, kind=tarfile.REGTYPE, link=""):
             info = tarfile.TarInfo(name)
             info.type, info.linkname, info.mtime = kind, link, 1_600_000_000
             if data is not None:
                 info.size = len(data)
             t.addfile(info, io.BytesIO(data) if data is not None else None)
+
         add("etc/new.conf", b"new\n")
         add("srv/repo", kind=tarfile.DIRTYPE)
         add("srv/repo/a.py", b"print(1)\n")
@@ -70,8 +72,15 @@ def test_layer_keeps_the_capture_and_appends_whiteouts(tmp_path):
     with tarfile.open(fileobj=io.BytesIO(tar)) as t:
         members = {m.name: m for m in t}
     assert list(members) == [
-        "etc/new.conf", "srv/repo", "srv/repo/a.py", "srv/repo/" + "deep/" * 30 + "long.txt", "opt/tool",
-        ".wh.old.txt", "srv/repo/.wh.deleted.py", "var/.wh.cache", "var/.wh.cache c",
+        "etc/new.conf",
+        "srv/repo",
+        "srv/repo/a.py",
+        "srv/repo/" + "deep/" * 30 + "long.txt",
+        "opt/tool",
+        ".wh.old.txt",
+        "srv/repo/.wh.deleted.py",
+        "var/.wh.cache",
+        "var/.wh.cache c",
     ]
     assert members["opt/tool"].issym() and members["opt/tool"].linkname == "/usr/local/tool"
     wh = members["var/.wh.cache"]

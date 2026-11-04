@@ -17,9 +17,11 @@ LEASE = 300
 
 
 def dataset_row(c, org, id, since_days=None, owners=None):
-    c.execute("insert into datasets (org_id, id, name, created_by, size, since, owners) "
-              "values (%s, %s, %s, 'u_owner', 10, now() - make_interval(days => %s), %s)",
-              (org, id, id, since_days, owners))
+    c.execute(
+        "insert into datasets (org_id, id, name, created_by, size, since, owners) "
+        "values (%s, %s, %s, 'u_owner', 10, now() - make_interval(days => %s), %s)",
+        (org, id, id, since_days, owners),
+    )
 
 
 def org(c, id):
@@ -27,31 +29,39 @@ def org(c, id):
 
 
 def key_of(c, org, id, user):
-    c.execute("insert into api_keys (id, org_id, user_id, name, prefix, hash) values (%s, %s, %s, %s, %s, %s)",
-              (id, org, user, id, id, id))
+    c.execute(
+        "insert into api_keys (id, org_id, user_id, name, prefix, hash) values (%s, %s, %s, %s, %s, %s)",
+        (id, org, user, id, id, id),
+    )
 
 
 def rebuilt_session(c, org, id, key, days, doc=True, synthetic=None):
     """A session as the rebuild leaves it, `days` old, opened on `key`; one
     without a document is still waiting. `synthetic` is the reason a client
     gave for it not being developer work."""
-    c.execute("insert into sessions (org_id, session_id, source, key_id, first_request_at, last_request_at, started_at, "
-              "synthetic) values (%s, %s, 'claude-code', %s, now() - make_interval(days => %s), "
-              "now() - make_interval(days => %s), now() - make_interval(days => %s), %s)",
-              (org, id, key, days, days, days, synthetic))
+    c.execute(
+        "insert into sessions (org_id, session_id, source, key_id, first_request_at, last_request_at, started_at, "
+        "synthetic) values (%s, %s, 'claude-code', %s, now() - make_interval(days => %s), "
+        "now() - make_interval(days => %s), now() - make_interval(days => %s), %s)",
+        (org, id, key, days, days, days, synthetic),
+    )
     if doc:
-        c.execute("insert into session_blobs (org_id, session_id, gz) values (%s, %s, %s)",
-                  (org, id, gzip.compress(json.dumps({"sessionId": id, "events": []}).encode())))
+        c.execute(
+            "insert into session_blobs (org_id, session_id, gz) values (%s, %s, %s)",
+            (org, id, gzip.compress(json.dumps({"sessionId": id, "events": []}).encode())),
+        )
 
 
 def status(c, id):
-    return c.execute("select status, error, spent_usd, finished_at is not null from datasets where id = %s",
-                     (id,)).fetchone()
+    return c.execute(
+        "select status, error, spent_usd, finished_at is not null from datasets where id = %s", (id,)
+    ).fetchone()
 
 
 def candidate(first, turns, last=None):
-    return Candidate(MAIN, first, last or first, turns, "coding:implement", {"task_type": "coding:implement"},
-                     "add the endpoint")
+    return Candidate(
+        MAIN, first, last or first, turns, "coding:implement", {"task_type": "coding:implement"}, "add the endpoint"
+    )
 
 
 def test_a_dataset_is_claimed_once_and_a_lapsed_claim_is_taken_over_and_cannot_write(conn):  # noqa: F811
@@ -140,8 +150,10 @@ def test_a_dataset_never_picks_a_synthetic_session_whatever_its_key(conn):  # no
     org(conn, "org_alpha")
     key_of(conn, "org_alpha", "k_alice", "u_alice")
     key_of(conn, "org_alpha", "k_mining", "u_alice")
-    conn.execute("insert into org_sandbox (org_id, provider, mining_model, mining_key_id, updated_by) "
-                 "values ('org_alpha', 'docker', 'bedrock/claude-opus-5-5', 'k_mining', 'u_alice')")
+    conn.execute(
+        "insert into org_sandbox (org_id, provider, mining_model, mining_key_id, updated_by) "
+        "values ('org_alpha', 'docker', 'bedrock/claude-opus-5-5', 'k_mining', 'u_alice')"
+    )
     rebuilt_session(conn, "org_alpha", "s_dev", "k_alice", 1)
     rebuilt_session(conn, "org_alpha", "s_replay", "k_alice", 1, synthetic="replay")
     rebuilt_session(conn, "org_alpha", "s_verifier", "k_mining", 1, synthetic="mining")
@@ -162,14 +174,17 @@ def test_a_fix_span_is_not_a_candidate_oversampling_counts(conn):  # noqa: F811
     db.pick_dataset_sessions(conn, claimed, 10)
     assert db.dataset_question(conn, claimed, "fp", 1)
     db.replace_candidates(conn, "org_alpha", "s1", "fp", 1, [candidate("r1", 3, last="r3")])
-    conn.execute("insert into tr_fix_spans (org_id, task_key, session_id, agent_id, first_request_id, last_request_id, "
-                 "turns, task_type, labels, fingerprint, segmenter_version, derived_from, fix_version, fix_root, "
-                 "supersedes) values ('org_alpha', 'span', 's1', 'main', 'r1', 'r2', 2, 'coding:implement', '{}', "
-                 "'fp', 1, 'root', 1, 'root', '{}'), ('org_alpha', 'split', 's1', 'main', 'r3', 'r3', 1, "
-                 "'coding:implement', '{}', 'fp', 1, 'root', 1, 'root', '{}')")
+    conn.execute(
+        "insert into tr_fix_spans (org_id, task_key, session_id, agent_id, first_request_id, last_request_id, "
+        "turns, task_type, labels, fingerprint, segmenter_version, derived_from, fix_version, fix_root, "
+        "supersedes) values ('org_alpha', 'span', 's1', 'main', 'r1', 'r2', 2, 'coding:implement', '{}', "
+        "'fp', 1, 'root', 1, 'root', '{}'), ('org_alpha', 'split', 's1', 'main', 'r3', 'r3', 1, "
+        "'coding:implement', '{}', 'fp', 1, 'root', 1, 'root', '{}')"
+    )
     assert db.open_candidates(conn, claimed) == 1
-    assert conn.execute("select count(*) from tr_mining_candidates").fetchone()[0] == 3, \
+    assert conn.execute("select count(*) from tr_mining_candidates").fetchone()[0] == 3, (
         "the claims see the candidate and both spans"
+    )
 
 
 def test_a_dataset_mined_under_a_new_question_or_segmenter_does_its_sessions_again(conn):  # noqa: F811
@@ -210,8 +225,9 @@ def test_a_sessions_candidates_are_replaced_whole_and_counted_under_the_datasets
     # Segmented again after the session grew: r3 is gone and r1 longer.
     db.replace_candidates(conn, "org_alpha", "s1", "fp", 1, [candidate("r1", 3)])
     assert db.open_candidates(conn, claimed) == 1
-    row = conn.execute("select turns, labels, first_prompt from tr_candidates where session_id = 's1' "
-                       "and fingerprint = 'fp'").fetchone()
+    row = conn.execute(
+        "select turns, labels, first_prompt from tr_candidates where session_id = 's1' and fingerprint = 'fp'"
+    ).fetchone()
     assert row == (3, {"task_type": "coding:implement"}, "add the endpoint")
 
 

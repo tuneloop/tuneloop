@@ -48,7 +48,13 @@ function versionLabel(rest: string): string {
 }
 
 function familyLabel(key: string): string {
-  return LABELS[key] ?? key.split('-').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+  return (
+    LABELS[key] ??
+    key
+      .split('-')
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(' ')
+  )
 }
 
 /**

@@ -7,11 +7,18 @@ ROOT = "/Users/b/router"
 
 
 def facts(**over):
-    base = dict(turns=[Turn(0, "r1", 1.0, "set up the repo", "Done: the repo is set up."),
-                       Turn(1, "r2", 2.0, "how does auth work?", "Auth is ..."),
-                       Turn(2, "r3", 3.0, "and the keys?", "Keys are ...")],
-                summary={"start": {"dirty": [], "guessed": False}, "uncertain_files": []},
-                checkouts=[ROOT], outside=[], starting_files={}, patch="")
+    base = dict(
+        turns=[
+            Turn(0, "r1", 1.0, "set up the repo", "Done: the repo is set up."),
+            Turn(1, "r2", 2.0, "how does auth work?", "Auth is ..."),
+            Turn(2, "r3", 3.0, "and the keys?", "Keys are ..."),
+        ],
+        summary={"start": {"dirty": [], "guessed": False}, "uncertain_files": []},
+        checkouts=[ROOT],
+        outside=[],
+        starting_files={},
+        patch="",
+    )
     return verify.Facts(**{**base, **over})
 
 
@@ -20,8 +27,12 @@ def failed(checks):
 
 
 def curated(kind="claims", **data):
-    base = {"document": "Auth checks the key.", "accepted": "turn 2 builds on it", "problems": [],
-            "claims": [{"claim": "auth checks the key", "citations": ["src/api.ts"], "central": True}]}
+    base = {
+        "document": "Auth checks the key.",
+        "accepted": "turn 2 builds on it",
+        "problems": [],
+        "claims": [{"claim": "auth checks the key", "citations": ["src/api.ts"], "central": True}],
+    }
     return Reference(kind, "curated", {**base, **data})
 
 
@@ -37,17 +48,27 @@ def test_a_code_task_whose_own_calls_changed_nothing_is_dropped():
     cs = verify.checks(spec(task_type="coding:implement", reference=raw), facts())
     assert failed(cs)["reference_has_patch"] == "drop"
     assert verify.verdict(cs) == "drop"
-    code = Reference("code", "snapshot", {"patch_blob": "b", "files": ["a.py"], "evidence": {"kept": 1.0},
-                                           "files_without_evidence": []})
+    code = Reference(
+        "code",
+        "snapshot",
+        {"patch_blob": "b", "files": ["a.py"], "evidence": {"kept": 1.0}, "files_without_evidence": []},
+    )
     cs = verify.checks(spec(task_type="coding:implement", reference=code), facts(patch="+x = 2\n"))
     assert "reference_has_patch" not in failed(cs)
 
 
 def test_a_code_reference_with_lines_no_commit_holds_is_for_the_verifier():
-    code = Reference("code", "snapshot", {"patch_blob": "b", "files": ["a.py", "b.py"], "evidence": {"kept": 0.8},
-                                           "files_without_evidence": ["b.py"]})
-    assert failed(verify.checks(spec(task_type="coding:implement", reference=code), facts(patch="+x\n")))[
-        "reference_landed"] == "warn"
+    code = Reference(
+        "code",
+        "snapshot",
+        {"patch_blob": "b", "files": ["a.py", "b.py"], "evidence": {"kept": 0.8}, "files_without_evidence": ["b.py"]},
+    )
+    assert (
+        failed(verify.checks(spec(task_type="coding:implement", reference=code), facts(patch="+x\n")))[
+            "reference_landed"
+        ]
+        == "warn"
+    )
 
 
 def test_a_start_from_a_dirty_tree_or_a_guessed_commit_is_for_the_verifier():
@@ -74,7 +95,9 @@ def test_curations_problems_decide_by_their_kind():
     vague = curated(problems=[{"kind": "underspecified", "detail": "which keys?", "turn": 1}])
     assert failed(verify.checks(spec(reference=vague), facts()))["curation_found_no_problems"] == "fix"
     empty = curated(kind="text", document="  ", claims=[])
-    assert failed(verify.checks(spec(task_type="coding:plan", reference=empty), facts()))["reference_nonempty"] == "drop"
+    assert (
+        failed(verify.checks(spec(task_type="coding:plan", reference=empty), facts()))["reference_nonempty"] == "drop"
+    )
 
 
 def test_claims_with_none_central_are_for_the_fixer():
@@ -115,11 +138,16 @@ class Files:
         return self.files.get(path)
 
     def listing(self, root):
-        return sorted(p[len(root) + 1:] for p in self.files if p.startswith(root + "/"))
+        return sorted(p[len(root) + 1 :] for p in self.files if p.startswith(root + "/"))
 
 
-TREE = Files({f"{ROOT}/src/api.ts": "export function readKey() {}\n" * 3, f"{ROOT}/src/deep/util.ts": "x\n",
-              "/Users/b/notes/plan.md": "plan"})
+TREE = Files(
+    {
+        f"{ROOT}/src/api.ts": "export function readKey() {}\n" * 3,
+        f"{ROOT}/src/deep/util.ts": "x\n",
+        "/Users/b/notes/plan.md": "plan",
+    }
+)
 
 
 def cites(*citations, central=True):
@@ -127,15 +155,29 @@ def cites(*citations, central=True):
 
 
 def test_citations_resolve_against_the_starting_tree():
-    ok = cites("src/api.ts", "src/api.ts:2-3", "src/api.ts:readKey", "util.ts", "src/*.ts", "src/deep/", "turn 2",
-               f"{ROOT}/src/api.ts", "src/api.ts — readKey and the hint")
+    ok = cites(
+        "src/api.ts",
+        "src/api.ts:2-3",
+        "src/api.ts:readKey",
+        "util.ts",
+        "src/*.ts",
+        "src/deep/",
+        "turn 2",
+        f"{ROOT}/src/api.ts",
+        "src/api.ts — readKey and the hint",
+    )
     c = verify.citations(ok, TREE, [ROOT], outside=[], n_turns=3)
     assert c.ok, c.data
 
 
 def test_citations_that_dont_resolve_say_why():
-    c = verify.citations(cites("src/api.ts:9", "src/api.ts:writeKey", "src/gone.ts", "turn 7", "/opt/elsewhere/x.py",
-                               central=True), TREE, [ROOT], outside=[], n_turns=3)
+    c = verify.citations(
+        cites("src/api.ts:9", "src/api.ts:writeKey", "src/gone.ts", "turn 7", "/opt/elsewhere/x.py", central=True),
+        TREE,
+        [ROOT],
+        outside=[],
+        n_turns=3,
+    )
     why = [u["why"] for u in c.data["unresolved"]]
     assert "line 9 is past the end of src/api.ts (4 lines)" in why
     assert any("writeKey" in w for w in why) and any("turn 7" in w for w in why)

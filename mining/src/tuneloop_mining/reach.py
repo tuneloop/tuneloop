@@ -27,12 +27,30 @@ class External:
 
 # binary -> kind
 NETWORK_BINARIES = {
-    "psql": "db", "pg_dump": "db", "pg_restore": "db", "mysql": "db", "redis-cli": "db", "clickhouse-client": "db",
+    "psql": "db",
+    "pg_dump": "db",
+    "pg_restore": "db",
+    "mysql": "db",
+    "redis-cli": "db",
+    "clickhouse-client": "db",
     "mongosh": "db",
-    "kubectl": "infra", "helm": "infra", "aws": "infra", "gcloud": "infra", "az": "infra", "modal": "infra",
-    "ssh": "infra", "scp": "infra", "terraform": "infra", "flyctl": "infra",
-    "curl": "http", "wget": "http", "http": "http", "httpie": "http",
-    "gh": "github", "acli": "jira", "jira": "jira",
+    "kubectl": "infra",
+    "helm": "infra",
+    "aws": "infra",
+    "gcloud": "infra",
+    "az": "infra",
+    "modal": "infra",
+    "ssh": "infra",
+    "scp": "infra",
+    "terraform": "infra",
+    "flyctl": "infra",
+    "curl": "http",
+    "wget": "http",
+    "http": "http",
+    "httpie": "http",
+    "gh": "github",
+    "acli": "jira",
+    "jira": "jira",
 }
 GIT_REMOTE = {"push", "pull", "fetch", "clone", "ls-remote"}
 WRITE_HINT = re.compile(
@@ -48,21 +66,43 @@ _ENV_ASSIGN = re.compile(r"^\w+=")
 _DB_CLIENT = re.compile(r"\b(psql|sqlite3|mysql|redis-cli|clickhouse-client|mongosh)\b")
 _SQL_WRITE = re.compile(
     r"\b(INSERT\s+INTO|UPDATE\s+[\w.\"]+\s+SET|DELETE\s+FROM|CREATE\s+(TABLE|INDEX|SCHEMA|DATABASE|EXTENSION|VIEW)|"
-    r"ALTER\s+TABLE|DROP\s+(TABLE|INDEX|SCHEMA|DATABASE|VIEW)|TRUNCATE|COPY\s+[\w.]+\s+FROM)\b", re.I)
+    r"ALTER\s+TABLE|DROP\s+(TABLE|INDEX|SCHEMA|DATABASE|VIEW)|TRUNCATE|COPY\s+[\w.]+\s+FROM)\b",
+    re.I,
+)
 MIGRATION = re.compile(
     r"\b(pnpm|npm|yarn)\s+(run\s+)?migrate\b|\balembic\s+upgrade\b|\bprisma\s+migrate\b|\bknex\s+migrate\b|"
-    r"\bdb:migrate\b|\bpg_restore\b|\bpsql\b[^|;&]*\s-f\s|\bcompose\s+(run|up)\b[^|;&]*\bmigrate\b")
+    r"\bdb:migrate\b|\bpg_restore\b|\bpsql\b[^|;&]*\s-f\s|\bcompose\s+(run|up)\b[^|;&]*\bmigrate\b"
+)
 # package managers' registry lookups (installs change the sandbox, so they are not calls to answer)
-REGISTRY = {"npm": {"view", "info", "show", "v", "search", "outdated", "dist-tag"}, "pnpm": {"view", "info", "outdated", "search"},
-            "yarn": {"info", "npm", "outdated"}, "bun": {"pm"}, "pip": {"index", "download"}, "pip3": {"index", "download"},
-            "cargo": {"search", "info"}, "gem": {"search", "info"}}
+REGISTRY = {
+    "npm": {"view", "info", "show", "v", "search", "outdated", "dist-tag"},
+    "pnpm": {"view", "info", "outdated", "search"},
+    "yarn": {"info", "npm", "outdated"},
+    "bun": {"pm"},
+    "pip": {"index", "download"},
+    "pip3": {"index", "download"},
+    "cargo": {"search", "info"},
+    "gem": {"search", "info"},
+}
 
 # code runs: an interpreter or a project runner; runs of the project's own tooling answer from the code
 INTERPRETERS = {"python", "python3", "node", "tsx", "ts-node", "deno", "bun", "ruby", "perl", "php", "Rscript"}
-RUNNERS = {("uv", "run"), ("poetry", "run"), ("pnpm", "exec"), ("pnpm", "tsx"), ("pnpm", "dlx"), ("npm", "exec"),
-           ("yarn", "tsx"), ("go", "run"), ("cargo", "run"), ("bundle", "exec")}
-TOOLING = re.compile(r"\b(pytest|vitest|jest|mocha|unittest|tsc|eslint|prettier|ruff|mypy|black|biome|playwright|"
-                     r"(pip|uv) (install|sync|add)|(npm|pnpm|yarn) (ci|i|install|add|build|test|run (build|test|lint|typecheck)))\b")
+RUNNERS = {
+    ("uv", "run"),
+    ("poetry", "run"),
+    ("pnpm", "exec"),
+    ("pnpm", "tsx"),
+    ("pnpm", "dlx"),
+    ("npm", "exec"),
+    ("yarn", "tsx"),
+    ("go", "run"),
+    ("cargo", "run"),
+    ("bundle", "exec"),
+}
+TOOLING = re.compile(
+    r"\b(pytest|vitest|jest|mocha|unittest|tsc|eslint|prettier|ruff|mypy|black|biome|playwright|"
+    r"(pip|uv) (install|sync|add)|(npm|pnpm|yarn) (ci|i|install|add|build|test|run (build|test|lint|typecheck)))\b"
+)
 CODE_FILE = re.compile(r"[\w./~$-]+\.(?:py|mjs|cjs|js|ts|tsx|rb|sh|pl)\b")
 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
@@ -77,7 +117,7 @@ def segments(cmd: str) -> list[str]:
         ch = cmd[i]
         if quote:
             if ch == "\\" and quote == '"' and i + 1 < n:
-                cur.append(cmd[i: i + 2])
+                cur.append(cmd[i : i + 2])
                 i += 2
                 continue
             if ch == quote:
@@ -88,7 +128,7 @@ def segments(cmd: str) -> list[str]:
         if ch in "'\"":
             quote = ch
         elif ch == "\\" and i + 1 < n:
-            cur.append(cmd[i: i + 2])
+            cur.append(cmd[i : i + 2])
             i += 2
             continue
         elif ch == "<" and (m := _HEREDOC.match(cmd, i)):
@@ -101,10 +141,10 @@ def segments(cmd: str) -> list[str]:
                 i = end.end() if end else n
             pending = []
             continue
-        if ch == "\n" or ch == ";" or ch == "|" or (ch == "&" and cmd[i + 1: i + 2] == "&"):
+        if ch == "\n" or ch == ";" or ch == "|" or (ch == "&" and cmd[i + 1 : i + 2] == "&"):
             out.append("".join(cur))
             cur = []
-            i += 2 if cmd[i: i + 2] in ("&&", "||") else 1
+            i += 2 if cmd[i : i + 2] in ("&&", "||") else 1
             continue
         cur.append(ch)
         i += 1
@@ -128,20 +168,20 @@ def substitutions(cmd: str) -> list[str]:
         elif ch == "\\":
             i += 2
             continue
-        elif ch == "$" and text[i + 1: i + 2] == "(" and text[i + 2: i + 3] != "(":
+        elif ch == "$" and text[i + 1 : i + 2] == "(" and text[i + 2 : i + 3] != "(":
             depth, j = 1, i + 2
             while j < n and depth:
                 depth += {"(": 1, ")": -1}.get(text[j], 0)
                 j += 1
-            out.append(text[i + 2: j - 1])
-            out += substitutions(text[i + 2: j - 1])
+            out.append(text[i + 2 : j - 1])
+            out += substitutions(text[i + 2 : j - 1])
             i = j
             continue
         elif ch == "`":
             j = text.find("`", i + 1)
             if j < 0:
                 break
-            out.append(text[i + 1: j])
+            out.append(text[i + 1 : j])
             i = j + 1
             continue
         i += 1
@@ -208,14 +248,24 @@ def each(cmd: str) -> Iterator[tuple[External, str]]:
             continue
         kind = NETWORK_BINARIES.get(binary)
         if kind in ("http", "db"):
-            hosts = (URL_HOST.findall(seg) or _BARE_LOCAL.findall(seg)) if kind == "http" \
+            hosts = (
+                (URL_HOST.findall(seg) or _BARE_LOCAL.findall(seg))
+                if kind == "http"
                 else [a or b for a, b in _DB_HOST.findall(seg)]
+            )
             if not hosts and kind == "db" or hosts and all(LOCAL_HOST.match(h) for h in hosts):
                 yield (_local_db(seg) if kind == "db" else None) or External("local", binary, False), seg
                 continue
         if kind:
             # a gh read (pr view, api GET) vs a gh write (pr create, pr merge, api -X POST)
-            yield External(kind, binary, bool(WRITE_HINT.search(seg)) and not re.search(r"\b(view|list|diff|status|checks|get)\b", seg)), seg
+            yield (
+                External(
+                    kind,
+                    binary,
+                    bool(WRITE_HINT.search(seg)) and not re.search(r"\b(view|list|diff|status|checks|get)\b", seg),
+                ),
+                seg,
+            )
 
 
 def shell(cmd: str) -> External | None:

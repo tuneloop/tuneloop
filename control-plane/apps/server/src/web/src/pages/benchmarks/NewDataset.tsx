@@ -93,35 +93,31 @@ export function NewDataset({
   const rangeKey = JSON.stringify(range)
   useEffect(() => {
     if (badRange) return
+    // The range by value: a new object with the same ends is the same range, so this keys on the
+    // JSON and reads the range back from it.
+    const asked = JSON.parse(rangeKey) as typeof range
     let live = true
     setLoading(true)
     setPoolError(null)
     datasetsApi
-      .pool(range)
+      .pool(asked)
       .then((p) => live && setPool({ range: rangeKey, data: p }))
       .catch((e) => live && setPoolError(e as Error))
       .finally(() => live && setLoading(false))
     return () => {
       live = false
     }
-    // The range by value: a new object with the same ends is the same range.
   }, [rangeKey, badRange, retries])
 
   /** The pool loaded for the range as it stands: the only one a dataset can be made from. */
   const current = pool !== null && pool.range === rangeKey && !loading && !poolError
   const data = pool?.data ?? null
   const signals = data?.signals ?? []
-  const llm = signals.filter((s) => s.method === 'llm')
-  const strata = llm.map((s) => s.name)
-  const active = Object.fromEntries(Object.entries(filters).filter(([, v]) => v.length > 0))
-  const matching = useMemo(
-    () => (data?.tasks ?? []).filter((t) => labelsMatch(t.labels, active)),
-    [data, JSON.stringify(active)],
-  )
-  const sample = useMemo(
-    () => spread(matching, Math.min(size, matching.length), strata),
-    [matching, size, strata.join('\n')],
-  )
+  const llm = useMemo(() => (data?.signals ?? []).filter((s) => s.method === 'llm'), [data])
+  const strata = useMemo(() => llm.map((s) => s.name), [llm])
+  const active = useMemo(() => Object.fromEntries(Object.entries(filters).filter(([, v]) => v.length > 0)), [filters])
+  const matching = useMemo(() => (data?.tasks ?? []).filter((t) => labelsMatch(t.labels, active)), [data, active])
+  const sample = useMemo(() => spread(matching, Math.min(size, matching.length), strata), [matching, size, strata])
   const need = Math.max(0, size - sample.length)
   // Short of mining's setup, a size the frozen tasks fill still makes a dataset.
   const blocked =
@@ -178,7 +174,12 @@ export function NewDataset({
       <div className="flex flex-col gap-5">
         {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}
         <Field label="Name" error={fieldError('name')}>
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Plans, last month" autoFocus />
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. Plans, last month"
+            autoFocus
+          />
         </Field>
 
         <Field label="Sessions started">
@@ -230,10 +231,11 @@ export function NewDataset({
             'Loading the frozen tasks…'
           ) : (
             <>
-              <b className="font-mono text-fg">{matching.length}</b> frozen {matching.length === 1 ? 'task matches' : 'tasks match'}
+              <b className="font-mono text-fg">{matching.length}</b> frozen{' '}
+              {matching.length === 1 ? 'task matches' : 'tasks match'}
               <span className="text-subtle"> · </span>
-              <b className="font-mono text-fg">{data?.unmined ?? 0}</b> {data?.unmined === 1 ? 'session' : 'sessions'} in
-              the range not mined yet
+              <b className="font-mono text-fg">{data?.unmined ?? 0}</b> {data?.unmined === 1 ? 'session' : 'sessions'}{' '}
+              in the range not mined yet
             </>
           )}
         </div>
@@ -247,7 +249,9 @@ export function NewDataset({
               onClick={() => setSize(n)}
               className={cn(
                 'flex flex-col items-center rounded-control border px-3 py-1 leading-tight',
-                n === size ? 'border-primary bg-tint-success text-primary' : 'border-border bg-surface hover:border-primary',
+                n === size
+                  ? 'border-primary bg-tint-success text-primary'
+                  : 'border-border bg-surface hover:border-primary',
               )}
             >
               <b className="font-mono text-[13px]">{n}</b>
@@ -271,7 +275,11 @@ export function NewDataset({
         <div className={cn('flex flex-col gap-5 transition-opacity', !current && 'opacity-50')}>
           <TileGrid>
             <Tile label="Tasks" value={size} sub={`${sample.length} reused · ${need} to mine`} />
-            <Tile label="Gap interval" value={`±${Math.round(halfWidth(size, DEFAULT_SD))} Elo`} sub="95%, whole dataset" />
+            <Tile
+              label="Gap interval"
+              value={`±${Math.round(halfWidth(size, DEFAULT_SD))} Elo`}
+              sub="95%, whole dataset"
+            />
             <Tile
               label={`Slices with ${SLICE_MIN}+ tasks`}
               value={slices(sample, strata)}
@@ -336,7 +344,12 @@ function TypedValues({
           className="inline-flex items-center gap-1 rounded-full border border-primary bg-tint-success px-2 py-px text-[12px] text-primary"
         >
           {v}
-          <button type="button" aria-label={`Remove ${v}`} className="hover:text-fg" onClick={() => onChange(values.filter((x) => x !== v))}>
+          <button
+            type="button"
+            aria-label={`Remove ${v}`}
+            className="hover:text-fg"
+            onClick={() => onChange(values.filter((x) => x !== v))}
+          >
             ×
           </button>
         </span>
@@ -363,7 +376,15 @@ function TypedValues({
 }
 
 /** The reused sample's make-up: task type by its second signal (complexity), with its repos and sessions. */
-function Reused({ sample, llm, need }: { sample: { labels: Record<string, string>; repo: string; sessionId: string }[]; llm: PoolSignal[]; need: number }) {
+function Reused({
+  sample,
+  llm,
+  need,
+}: {
+  sample: { labels: Record<string, string>; repo: string; sessionId: string }[]
+  llm: PoolSignal[]
+  need: number
+}) {
   if (!sample.length) {
     return (
       <p className="text-[13px] italic text-muted-fg">
@@ -373,11 +394,13 @@ function Reused({ sample, llm, need }: { sample: { labels: Record<string, string
   }
   const first = llm.find((s) => s.name === 'task_type') ?? llm[0]
   const second = llm.find((s) => s.name === 'complexity' && s !== first) ?? llm.find((s) => s !== first)
-  const rows = [...new Set(sample.map((t) => (first ? t.labels[first.name] ?? '' : '')))].sort(typeOrder)
+  const rows = [...new Set(sample.map((t) => (first ? (t.labels[first.name] ?? '') : '')))].sort(typeOrder)
   const cols = second ? second.values.filter((v) => sample.some((t) => t.labels[second.name] === v)) : []
   const count = (row: string, col?: string) =>
     sample.filter(
-      (t) => (first ? (t.labels[first.name] ?? '') === row : true) && (col === undefined || (second && t.labels[second.name] === col)),
+      (t) =>
+        (first ? (t.labels[first.name] ?? '') === row : true) &&
+        (col === undefined || (second && t.labels[second.name] === col)),
     ).length
   const repos = new Set(sample.map((t) => t.repo)).size
   const sessions = new Set(sample.map((t) => t.sessionId)).size

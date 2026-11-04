@@ -14,11 +14,25 @@ pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is n
 def merged(c, first="s1-r1", last="s1-r2", supersedes=("s1-r1", "s1-r2")):
     """The verifier merged candidates 1 and 2 of s1 into one span."""
     root = db.task_key("s1", "main", "s1-r1", "s1-r1", "coding:implement")
-    return db.save_fix_span(c, db.FixSpan(
-        org_id="o1", session_id="s1", agent_id="main", first_request_id=first, last_request_id=last, turns=2,
-        task_type="coding:implement", labels={"task_type": "coding:implement"}, fingerprint="fp", segmenter_version=1,
-        derived_from=root, fix_version=1, fix_root=root,
-        supersedes=[db.task_key("s1", "main", r, r, "coding:implement") for r in supersedes]))
+    return db.save_fix_span(
+        c,
+        db.FixSpan(
+            org_id="o1",
+            session_id="s1",
+            agent_id="main",
+            first_request_id=first,
+            last_request_id=last,
+            turns=2,
+            task_type="coding:implement",
+            labels={"task_type": "coding:implement"},
+            fingerprint="fp",
+            segmenter_version=1,
+            derived_from=root,
+            fix_version=1,
+            fix_root=root,
+            supersedes=[db.task_key("s1", "main", r, r, "coding:implement") for r in supersedes],
+        ),
+    )
 
 
 def test_the_task_key_in_python_is_the_claims(conn):  # noqa: F811
@@ -52,9 +66,12 @@ def test_a_fix_span_is_drafted_with_its_own_type_and_labels(conn):  # noqa: F811
     with_model(conn)
     merged(conn)
     key = db.snapshot_key("s1", "main", "s1-r1", "s1-r2", "coding:implement", "docker", None, SNAPSHOT_VERSION)
-    conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, "
-                 "task_type, provider, status, version) values ('o1', %s, 's1', 'main', 's1-r1', 's1-r2', "
-                 "'coding:implement', 'docker', 'ok', %s)", (key, SNAPSHOT_VERSION))
+    conn.execute(
+        "insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, "
+        "task_type, provider, status, version) values ('o1', %s, 's1', 'main', 's1-r1', 's1-r2', "
+        "'coding:implement', 'docker', 'ok', %s)",
+        (key, SNAPSHOT_VERSION),
+    )
     snapshotted(conn, n=1)  # the replaced candidate's own snapshot, from before the fix
     job = db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION)
     assert (job.last_request_id, job.turns, job.labels) == ("s1-r2", 2, {"task_type": "coding:implement"})

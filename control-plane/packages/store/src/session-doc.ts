@@ -54,16 +54,7 @@ export type SessionEvent =
   | (BaseEvent & { kind: 'system'; subtype?: string; text?: string })
 
 export type CanonicalAction =
-  | 'file_read'
-  | 'file_write'
-  | 'shell'
-  | 'search'
-  | 'web'
-  | 'task_spawn'
-  | 'skill'
-  | 'todo'
-  | 'mcp_call'
-  | 'other'
+  'file_read' | 'file_write' | 'shell' | 'search' | 'web' | 'task_spawn' | 'skill' | 'todo' | 'mcp_call' | 'other'
 
 export interface ToolCall {
   id: string
@@ -345,17 +336,39 @@ function buildTranscriptCore(session: SessionDoc): {
       if (!text && tools.length === 0) return
       const idx = turns.length
       for (const id of ids) toolTurn.set(id, { turn: idx, userTurn: lastUserIdx })
-      emit({ role: 'assistant', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools })
+      emit({
+        role: 'assistant',
+        ts: ev.ts,
+        sidechain: ev.isSidechain,
+        agentId: ev.agentId,
+        text: clip(text, 20000),
+        tools,
+      })
     } else if (ev.kind === 'user') {
       const text = ev.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim()
       if (!text) return
       // Only a real prompt is the intent an edit links back to.
       if (!isSyntheticUser(text)) lastUserIdx = turns.length
-      const turn: TranscriptTurn = { role: 'user', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools: [] }
+      const turn: TranscriptTurn = {
+        role: 'user',
+        ts: ev.ts,
+        sidechain: ev.isSidechain,
+        agentId: ev.agentId,
+        text: clip(text, 20000),
+        tools: [],
+      }
       if (ev.requestId) turn.requestId = ev.requestId
       emit(turn)
     } else if (ev.subtype && MARKS.has(ev.subtype)) {
-      const turn: TranscriptTurn = { role: 'system', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: '', tools: [], mark: ev.subtype }
+      const turn: TranscriptTurn = {
+        role: 'system',
+        ts: ev.ts,
+        sidechain: ev.isSidechain,
+        agentId: ev.agentId,
+        text: '',
+        tools: [],
+        mark: ev.subtype,
+      }
       turns.push(turn)
       if (ev.subtype === 'history_branch') waiting.set(ev.agentId ?? 'main', turn)
     }
@@ -471,7 +484,13 @@ export function resultText(raw: unknown): string {
   if (typeof raw === 'string') return raw
   if (Array.isArray(raw)) {
     return raw
-      .map((b) => (typeof b === 'string' ? b : b && typeof b === 'object' && 'text' in b ? String((b as { text: unknown }).text) : ''))
+      .map((b) =>
+        typeof b === 'string'
+          ? b
+          : b && typeof b === 'object' && 'text' in b
+            ? String((b as { text: unknown }).text)
+            : '',
+      )
       .filter(Boolean)
       .join('\n')
   }
@@ -508,7 +527,12 @@ export function parseApplyPatch(patch: string): Array<Pick<FileEdit, 'path' | 'o
   const WRITE_CAP = 16000
   const EDIT_CAP = 4000
   const out: Array<Pick<FileEdit, 'path' | 'op' | 'hunks'>> = []
-  type Cur = { path: string; mode: 'add' | 'update' | 'delete'; addLines: string[]; hunks: Array<{ del: string[]; ins: string[] }> }
+  type Cur = {
+    path: string
+    mode: 'add' | 'update' | 'delete'
+    addLines: string[]
+    hunks: Array<{ del: string[]; ins: string[] }>
+  }
   let cur: Cur | null = null
 
   const flush = (): void => {

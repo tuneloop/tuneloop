@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gateway  # noqa: E402  -- the path has to be set first
@@ -65,21 +65,18 @@ def positions(body):
         flat.append((sysv, "text", False, SYSTEM_TOKENS))
     elif isinstance(sysv, list):
         for block in sysv:
-            flat.append((block.get("text", ""), block.get("type", "?"),
-                         "cache_control" in block, SYSTEM_TOKENS))
+            flat.append((block.get("text", ""), block.get("type", "?"), "cache_control" in block, SYSTEM_TOKENS))
     for message in body.get("messages") or []:
         content = message.get("content")
         role = message.get("role", "")
         if isinstance(content, str):
-            flat.append((role + ":" + content, "text",
-                         "cache_control" in message, BLOCK_TOKENS))
+            flat.append((role + ":" + content, "text", "cache_control" in message, BLOCK_TOKENS))
         elif isinstance(content, list):
             for i, block in enumerate(content):
                 key = (role + ":" if i == 0 else "") + json.dumps(
-                    {k: v for k, v in block.items() if k != "cache_control"},
-                    sort_keys=True)
-                flat.append((key, block.get("type", "?"),
-                             "cache_control" in block, BLOCK_TOKENS))
+                    {k: v for k, v in block.items() if k != "cache_control"}, sort_keys=True
+                )
+                flat.append((key, block.get("type", "?"), "cache_control" in block, BLOCK_TOKENS))
 
     out, previous = [], None
     for key, kind, marked, tokens in flat:
@@ -150,8 +147,7 @@ class CachingAnthropic(BaseHTTPRequestHandler):
         pos = positions(body)
         marks = [i for i, p in enumerate(pos) if p[1]]
 
-        usage = {"input_tokens": 12, "output_tokens": 5,
-                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        usage = {"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
         if marks:
             tip = pos[marks[-1]]
             found = lookup(model, pos, CachingAnthropic.built)
@@ -165,10 +161,17 @@ class CachingAnthropic(BaseHTTPRequestHandler):
             for i in marks:
                 CachingAnthropic.built.add((model, pos[i][0]))
 
-        self.reply({"id": "msg_shadow", "type": "message", "role": "assistant",
-                    "model": body.get("model", "claude-haiku-4-5"),
-                    "content": [{"type": "text", "text": "ok"}],
-                    "stop_reason": "end_turn", "usage": usage})
+        self.reply(
+            {
+                "id": "msg_shadow",
+                "type": "message",
+                "role": "assistant",
+                "model": body.get("model", "claude-haiku-4-5"),
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": usage,
+            }
+        )
 
     def reply(self, payload):
         raw = json.dumps(payload).encode()
@@ -202,27 +205,32 @@ KEY = None
 
 def post(payload, path="/v1/messages"):
     request = urllib.request.Request(
-        "http://127.0.0.1:{}{}".format(PORT, path),
+        f"http://127.0.0.1:{PORT}{path}",
         data=json.dumps(payload).encode(),
-        headers={"content-type": "application/json",
-                 "x-api-key": KEY,
-                 "anthropic-version": "2023-06-01",
-                 "user-agent": "claude-cli/2.1.263 (external, cli)"},
+        headers={
+            "content-type": "application/json",
+            "x-api-key": KEY,
+            "anthropic-version": "2023-06-01",
+            "user-agent": "claude-cli/2.1.263 (external, cli)",
+        },
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         return json.loads(response.read())
 
 
 def main():
-    mock = HTTPServer(("127.0.0.1", 0), CachingAnthropic)
+    # Threaded: the mocks speak HTTP/1.1 keep-alive, and a single-threaded server
+    # serves one connection until the client closes it. A request the gateway
+    # sends on a second pooled connection would wait behind an idle first one.
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), CachingAnthropic)
     upstream_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-shadow-")
-    config = """providers:
+    config = f"""providers:
   - id: anthropic
     wire: anthropic_messages
-    base_url: http://127.0.0.1:{}
+    base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_ANTHROPIC_KEY
     models:
       - claude-haiku-4-5
@@ -233,15 +241,17 @@ def main():
       - id: shadow-haiku
         upstream_id: claude-haiku-4-5
       - "claude-*"
-""".format(upstream_port)
+"""
 
     env = dict(os.environ)
-    env.update({
-        "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
-        "ROUTER_SPOOL_DIR": spool,
-        "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
-        "RUST_LOG": "warn",
-    })
+    env.update(
+        {
+            "ROUTER_BIND": f"127.0.0.1:{PORT}",
+            "ROUTER_SPOOL_DIR": spool,
+            "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
+            "RUST_LOG": "warn",
+        }
+    )
 
     org = gateway.org_id("shadowcheck")
     key, env = gateway.provision(config, org, env)
@@ -258,8 +268,7 @@ def main():
         # sheds its marker, so each turn's tip is a position no request has
         # asked about before. A turn reads warm only by walking back.
         def marked(text, kind="text", **extra):
-            return dict({"type": kind, "text": text,
-                         "cache_control": {"type": "ephemeral"}}, **extra)
+            return dict({"type": kind, "text": text, "cache_control": {"type": "ephemeral"}}, **extra)
 
         turn_1 = [{"role": "user", "content": [marked("add a retry")]}]
         # 1. A developer's ask on a prefix nobody has built.
@@ -267,26 +276,39 @@ def main():
 
         turn_2 = [
             {"role": "user", "content": [{"type": "text", "text": "add a retry"}]},
-            {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": "ok",
-                 "cache_control": {"type": "ephemeral"}}]}]
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": "ok",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+        ]
         # 2. The tool loop the ask set off.
         post(dict(base, messages=turn_2))
 
         turn_3 = turn_2[:-1] + [
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
             {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
-            {"role": "user", "content": [marked("now ship it")]}]
+            {"role": "user", "content": [marked("now ship it")]},
+        ]
         # 3. A second ask on the conversation so far -- now warm.
         post(dict(base, messages=turn_3))
 
         # 4. The security monitor, on a lineage of its own.
-        post({"model": "claude-haiku-4-5", "max_tokens": 64,
-              "system": system(text=MONITOR_PROMPT),
-              "messages": [{"role": "user", "content": "<transcript></transcript>"}]})
+        post(
+            {
+                "model": "claude-haiku-4-5",
+                "max_tokens": 64,
+                "system": system(text=MONITOR_PROMPT),
+                "messages": [{"role": "user", "content": "<transcript></transcript>"}],
+            }
+        )
         # 5. count_tokens, which carries the whole conversation and is not a turn.
         post(dict(base, messages=turn_1), path="/v1/messages/count_tokens")
 
@@ -295,7 +317,8 @@ def main():
         turn_6 = turn_3[:-1] + [
             {"role": "user", "content": [{"type": "text", "text": "now ship it"}]},
             {"role": "assistant", "content": [{"type": "text", "text": "shipped"}]},
-            {"role": "user", "content": [marked("and again")]}]
+            {"role": "user", "content": [marked("and again")]},
+        ]
         post(dict(base, model="shadow-haiku", messages=turn_6))
 
         # 7. A DIFFERENT session on the same machine: same system prompt, a
@@ -308,67 +331,94 @@ def main():
         #    holding the *other* session's conversation length; this request
         #    matches it and gets priced against a conversation it has no part
         #    in. Every other check here passes under that bug.
-        post(dict(base, messages=[
-            {"role": "user", "content": [marked("unrelated: fix the flaky test")]}]))
+        post(dict(base, messages=[{"role": "user", "content": [marked("unrelated: fix the flaky test")]}]))
 
         time.sleep(0.6)  # the record is emitted on body drop
 
         out = subprocess.run(
             [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "20", "--json"],
-            capture_output=True, text=True, check=True)
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         records = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
         if len(records) < 7:
-            raise SystemExit("expected 7 records, captured {}".format(len(records)))
+            raise SystemExit(f"expected 7 records, captured {len(records)}")
         ask, loop, second, monitor, counted, aliased, stranger = records[-7:]
 
         print("\n── which requests carry a decision ────────────────")
-        failures += [not check("a typed ask is the developer's turn",
-                               ask.get("turn_kind") == "user", str(ask.get("turn_kind")))]
-        failures += [not check("the tool loop it set off is not",
-                               loop.get("turn_kind") == "continuation",
-                               str(loop.get("turn_kind")))]
-        failures += [not check("the monitor is the harness talking to itself",
-                               monitor.get("harness_prompt_kind") == "security_monitor",
-                               str(monitor.get("harness_prompt_kind")))]
-        failures += [not check("count_tokens is not a turn at all",
-                               counted.get("turn_kind") is None,
-                               str(counted.get("turn_kind")))]
+        failures += [
+            not check("a typed ask is the developer's turn", ask.get("turn_kind") == "user", str(ask.get("turn_kind")))
+        ]
+        failures += [
+            not check(
+                "the tool loop it set off is not", loop.get("turn_kind") == "continuation", str(loop.get("turn_kind"))
+            )
+        ]
+        failures += [
+            not check(
+                "the monitor is the harness talking to itself",
+                monitor.get("harness_prompt_kind") == "security_monitor",
+                str(monitor.get("harness_prompt_kind")),
+            )
+        ]
+        failures += [
+            not check(
+                "count_tokens is not a turn at all", counted.get("turn_kind") is None, str(counted.get("turn_kind"))
+            )
+        ]
 
         print("\n── what the table predicted, against what happened ─")
         # The first ask builds the prefix, so nothing could have been warm --
         # and this is the assertion that fails if probe ran after observe.
-        failures += [not check("a prefix nobody built reads cold",
-                               ask.get("cache_warmth") == "cold",
-                               "{} (provider built {})".format(
-                                   ask.get("cache_warmth"),
-                                   ask.get("usage", {}).get("cache_creation_tokens")))]
-        failures += [not check("the next ask on it reads warm",
-                               second.get("cache_warmth") == "warm",
-                               str(second.get("cache_warmth")))]
+        failures += [
+            not check(
+                "a prefix nobody built reads cold",
+                ask.get("cache_warmth") == "cold",
+                "{} (provider built {})".format(
+                    ask.get("cache_warmth"), ask.get("usage", {}).get("cache_creation_tokens")
+                ),
+            )
+        ]
+        failures += [
+            not check(
+                "the next ask on it reads warm", second.get("cache_warmth") == "warm", str(second.get("cache_warmth"))
+            )
+        ]
         # Not "warm" but *how much* -- and to the token. The count is a property
         # of the key now, so the figure the table hands back has to be the size
         # of the prefix the provider actually found, not of the request that
         # last wrote there. Writing one request's total to every anchor passes
         # the warm/cold check above and fails this one. See migration 015.
-        failures += [not check("and predicts the prefix the provider reported",
-                               second.get("cache_prefix_tokens")
-                               == second.get("usage", {}).get("cache_read_tokens"),
-                               "{} predicted, {} read".format(
-                                   second.get("cache_prefix_tokens"),
-                                   second.get("usage", {}).get("cache_read_tokens")))]
+        failures += [
+            not check(
+                "and predicts the prefix the provider reported",
+                second.get("cache_prefix_tokens") == second.get("usage", {}).get("cache_read_tokens"),
+                "{} predicted, {} read".format(
+                    second.get("cache_prefix_tokens"), second.get("usage", {}).get("cache_read_tokens")
+                ),
+            )
+        ]
         # The monitor has its own system prompt, so it shares no lineage with
         # the developer's thread -- which is what makes it cheap to move.
-        failures += [not check("the monitor's own lineage starts cold",
-                               monitor.get("cache_warmth") == "cold",
-                               str(monitor.get("cache_warmth")))]
+        failures += [
+            not check(
+                "the monitor's own lineage starts cold",
+                monitor.get("cache_warmth") == "cold",
+                str(monitor.get("cache_warmth")),
+            )
+        ]
 
         print("\n── the key is the upstream's identity, not ours ───")
-        failures += [not check("an alias of the same model shares its cache",
-                               aliased.get("cache_warmth") == "warm",
-                               "{} asked, {} served, {}".format(
-                                   aliased.get("model_requested"),
-                                   aliased.get("model_upstream"),
-                                   aliased.get("cache_warmth")))]
+        failures += [
+            not check(
+                "an alias of the same model shares its cache",
+                aliased.get("cache_warmth") == "warm",
+                "{} asked, {} served, {}".format(
+                    aliased.get("model_requested"), aliased.get("model_upstream"), aliased.get("cache_warmth")
+                ),
+            )
+        ]
 
         print("\n── a shared preamble is not a shared conversation ──")
         # The discriminating case, and the only one here that fails under the
@@ -381,39 +431,51 @@ def main():
         # length, this request matches it, and a downgrade gets priced against
         # a conversation it has no part in. Under tip-only writing the system
         # anchor is never written at all, so the answer is cold.
-        failures += [not check("a fresh session is not priced against another's",
-                               stranger.get("cache_warmth") == "cold"
-                               and stranger.get("cache_prefix_tokens") is None,
-                               "{} / {} predicted, provider read {}".format(
-                                   stranger.get("cache_warmth"),
-                                   stranger.get("cache_prefix_tokens"),
-                                   stranger.get("usage", {}).get("cache_read_tokens")))]
+        failures += [
+            not check(
+                "a fresh session is not priced against another's",
+                stranger.get("cache_warmth") == "cold" and stranger.get("cache_prefix_tokens") is None,
+                "{} / {} predicted, provider read {}".format(
+                    stranger.get("cache_warmth"),
+                    stranger.get("cache_prefix_tokens"),
+                    stranger.get("usage", {}).get("cache_read_tokens"),
+                ),
+            )
+        ]
         # And the cost of that: §4.4's deliberate under-report. The provider is
         # holding the system prefix and we say cold. A false cold buys one
         # rebuild; a false warm holds a conversation against a prefix that is
         # not there. This asserts the loss is in the safe direction, so that a
         # future change moving it to the other one fails here.
-        failures += [not check("  and the miss is an under-report, not an over-",
-                               (stranger.get("cache_prefix_tokens") or 0)
-                               <= stranger.get("usage", {}).get("cache_read_tokens", 0),
-                               "§4.4's accepted coverage loss")]
+        failures += [
+            not check(
+                "  and the miss is an under-report, not an over-",
+                (stranger.get("cache_prefix_tokens") or 0) <= stranger.get("usage", {}).get("cache_read_tokens", 0),
+                "§4.4's accepted coverage loss",
+            )
+        ]
 
         print("\n── the prediction is scoreable on its own row ─────")
         for name, r in (("first ask", ask), ("second ask", second), ("alias", aliased)):
             observed = r.get("usage", {}).get("cache_read_tokens", 0) > 0
             predicted = r.get("cache_warmth") == "warm"
-            failures += [not check("{} agrees with the provider".format(name),
-                                   predicted == observed,
-                                   "predicted {}, observed {}".format(
-                                       r.get("cache_warmth"),
-                                       "warm" if observed else "cold"))]
+            failures += [
+                not check(
+                    f"{name} agrees with the provider",
+                    predicted == observed,
+                    "predicted {}, observed {}".format(r.get("cache_warmth"), "warm" if observed else "cold"),
+                )
+            ]
 
         print("\n── nothing was routed differently ─────────────────")
-        failures += [not check("every request served the model asked for",
-                               all(r.get("model_upstream") == "claude-haiku-4-5"
-                                   for r in records[-7:]), "shadow means shadow")]
-        failures += [not check("no classifier ran",
-                               all(r.get("classifier_ms") is None for r in records[-7:]))]
+        failures += [
+            not check(
+                "every request served the model asked for",
+                all(r.get("model_upstream") == "claude-haiku-4-5" for r in records[-7:]),
+                "shadow means shadow",
+            )
+        ]
+        failures += [not check("no classifier ran", all(r.get("classifier_ms") is None for r in records[-7:]))]
     finally:
         proc.terminate()
         try:
@@ -423,7 +485,7 @@ def main():
         mock.shutdown()
 
     bad = sum(1 for f in failures if f)
-    print("\n{} checks, {} failed".format(len(failures), bad))
+    print(f"\n{len(failures)} checks, {bad} failed")
     return 1 if bad else 0
 
 

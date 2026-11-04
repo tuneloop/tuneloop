@@ -66,9 +66,7 @@ export function providerSchema(vocabulary: Vocabulary) {
       models: z.array(z.string().trim().min(1).max(200)).default([]),
       // Catalog id -> this account's name for it. Only on a type that lets the
       // customer name its models; an empty name is no override.
-      upstreamIds: z
-        .record(z.string(), z.string().trim().max(200).regex(/^\S*$/, 'a name with no spaces'))
-        .default({}),
+      upstreamIds: z.record(z.string(), z.string().trim().max(200).regex(/^\S*$/, 'a name with no spaces')).default({}),
     })
     .superRefine((p, ctx) => {
       const type = providerTypeOf(vocabulary, p.providerType)!
@@ -187,9 +185,7 @@ export function ruleSchema(vocabulary: Vocabulary) {
     .object({
       tierId: identifier,
       matchHarnessPrompt: z.array(label(vocabulary.harness_prompt)).default([]),
-      matches: z
-        .array(z.object({ signalName, patterns: z.array(pattern).min(1) }))
-        .default([]),
+      matches: z.array(z.object({ signalName, patterns: z.array(pattern).min(1) })).default([]),
     })
     .refine((r) => r.matchHarnessPrompt.length + r.matches.length > 0, {
       message: 'a rule that matches on nothing would shadow every rule after it',
@@ -235,7 +231,7 @@ export const signalSchema = z
       .default([]),
   })
   .refine((s) => s.method !== 'llm' || s.values.length > 0, {
-    message: 'an llm signal needs its values: they are the classifier schema\'s enum',
+    message: "an llm signal needs its values: they are the classifier schema's enum",
     path: ['values'],
   })
   .refine((s) => s.method !== 'header' || s.values.length === 0, {
@@ -259,9 +255,7 @@ export const classifierPromptSchema = z.object({
 
 export const tierSchema = z.object({
   tierId: identifier,
-  options: z
-    .array(z.object({ model: modelName }))
-    .min(1, 'a tier with no model cannot serve anything'),
+  options: z.array(z.object({ model: modelName })).min(1, 'a tier with no model cannot serve anything'),
 })
 
 export const routingSchema = z.object({
@@ -270,7 +264,12 @@ export const routingSchema = z.object({
   horizonCalls: z.number().int().positive().max(1_000).default(3),
   outputTokensPerCall: z.number().int().positive().max(1_000_000).default(350),
   switchThresholdUsd: z.number().min(0).default(0),
-  healthCooldownMs: z.number().int().min(1_000).max(24 * 60 * 60 * 1000).default(60_000),
+  healthCooldownMs: z
+    .number()
+    .int()
+    .min(1_000)
+    .max(24 * 60 * 60 * 1000)
+    .default(60_000),
   classifierKind: z.enum(['llm', 'decision']).default('llm'),
   classifierModel: z.string().trim().max(200).nullable().default(null),
   classifierTimeoutMs: z.number().int().min(100).max(60_000).default(1_200),
@@ -291,7 +290,10 @@ export const routingSchema = z.object({
  * end of a round trip.
  */
 export const importSchema = z.object({
-  source: z.string().min(1, 'paste a configuration document').max(1024 * 1024),
+  source: z
+    .string()
+    .min(1, 'paste a configuration document')
+    .max(1024 * 1024),
   /** Parse, plan, write, validate and roll back -- answering with what it
    * would have produced. The preview the screen shows before applying. */
   dryRun: z.boolean().default(false),
@@ -366,35 +368,33 @@ export function expectedKindFor(transport: string): string {
 export function credentialSchema(vocabulary: Vocabulary, transport: string) {
   const known = new Set(vocabulary.credential_kind)
   const allowed = KINDS_BY_TRANSPORT[transport]
-  return z
-    .discriminatedUnion('kind', [
-      z.object({ kind: z.literal('api_key'), key: material }),
-      z.object({ kind: z.literal('bedrock_bearer'), token: material }),
-      z.object({
-        kind: z.literal('aws'),
-        accessKey: material,
-        secretKey: material,
-        // Absent and empty are the same thing here, and both mean "sign
-        // without one". Only a temporary credential has a session token.
-        sessionToken: z.string().trim().max(8_192).nullable().default(null),
-      }),
-    ])
-    // The vocabulary is the gateway's list of kinds; the union above is this
-    // file's. They agree today, and a kind the gateway has dropped must not
-    // stay reachable here just because a `z.literal` still names it.
-    .refine((c) => known.has(c.kind), {
-      message: 'not a credential kind this gateway knows',
-      path: ['kind'],
-    })
-    .refine((c) => !allowed || allowed.kinds.includes(c.kind), {
-      message: allowed
-        ? `a ${transport} provider expects ${allowed.expected}`
-        : 'this transport takes no credential',
-      path: ['kind'],
-    })
-    .transform((c) =>
-      c.kind === 'aws' ? { ...c, sessionToken: c.sessionToken || null } : c,
-    )
+  return (
+    z
+      .discriminatedUnion('kind', [
+        z.object({ kind: z.literal('api_key'), key: material }),
+        z.object({ kind: z.literal('bedrock_bearer'), token: material }),
+        z.object({
+          kind: z.literal('aws'),
+          accessKey: material,
+          secretKey: material,
+          // Absent and empty are the same thing here, and both mean "sign
+          // without one". Only a temporary credential has a session token.
+          sessionToken: z.string().trim().max(8_192).nullable().default(null),
+        }),
+      ])
+      // The vocabulary is the gateway's list of kinds; the union above is this
+      // file's. They agree today, and a kind the gateway has dropped must not
+      // stay reachable here just because a `z.literal` still names it.
+      .refine((c) => known.has(c.kind), {
+        message: 'not a credential kind this gateway knows',
+        path: ['kind'],
+      })
+      .refine((c) => !allowed || allowed.kinds.includes(c.kind), {
+        message: allowed ? `a ${transport} provider expects ${allowed.expected}` : 'this transport takes no credential',
+        path: ['kind'],
+      })
+      .transform((c) => (c.kind === 'aws' ? { ...c, sessionToken: c.sessionToken || null } : c))
+  )
 }
 
 export type CredentialBody = z.infer<ReturnType<typeof credentialSchema>>

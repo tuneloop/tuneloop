@@ -147,9 +147,7 @@ export async function readAliases(db: DB, orgId: string): Promise<AliasRow[]> {
   )
   return aliases.map((alias) => ({
     ...alias,
-    options: options
-      .filter((o) => o.aliasRowId === alias.id)
-      .map(({ model, position }) => ({ model, position })),
+    options: options.filter((o) => o.aliasRowId === alias.id).map(({ model, position }) => ({ model, position })),
   }))
 }
 
@@ -162,11 +160,7 @@ export async function readBareAliasFallback(db: DB, orgId: string): Promise<Bare
   return row?.fallback ?? 'none'
 }
 
-export async function setBareAliasFallback(
-  db: DB,
-  orgId: string,
-  fallback: BareAliasFallback,
-): Promise<void> {
+export async function setBareAliasFallback(db: DB, orgId: string, fallback: BareAliasFallback): Promise<void> {
   await db.run(
     `INSERT INTO org_alias_settings (org_id, bare_alias_fallback) VALUES ($1, $2)
      ON CONFLICT (org_id) DO UPDATE SET bare_alias_fallback = EXCLUDED.bare_alias_fallback`,

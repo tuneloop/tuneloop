@@ -8,7 +8,16 @@
  */
 import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { as, createHarness, fakeBlobs, inviteAndAccept, signup, type FakeBlobs, type Harness, type Session } from './harness'
+import {
+  as,
+  createHarness,
+  fakeBlobs,
+  inviteAndAccept,
+  signup,
+  type FakeBlobs,
+  type Harness,
+  type Session,
+} from './harness'
 
 let h: Harness
 let blobs: FakeBlobs
@@ -76,7 +85,11 @@ const HOST = {
       found: true,
     },
   ],
-  reference: { kind: 'code', status: 'snapshot', data: { patch_blob: 'e'.repeat(64), files: ['src/users.ts'], evidence: {} } },
+  reference: {
+    kind: 'code',
+    status: 'snapshot',
+    data: { patch_blob: 'e'.repeat(64), files: ['src/users.ts'], evidence: {} },
+  },
   input_issues: [{ kind: 'url', detail: 'https://example.com/spec' }],
   verification: {
     verdict: 'pass',
@@ -94,10 +107,11 @@ const HOST = {
 async function seedTask(orgId: string) {
   const run = (sql: string, params: unknown[]) => h.db.run(sql, params)
   const dataset = (id: string, name: string) =>
-    run(
-      `INSERT INTO datasets (org_id, id, name, created_by, size, status) VALUES ($1, $2, $3, 'u', 5, 'done')`,
-      [orgId, id, name],
-    )
+    run(`INSERT INTO datasets (org_id, id, name, created_by, size, status) VALUES ($1, $2, $3, 'u', 5, 'done')`, [
+      orgId,
+      id,
+      name,
+    ])
   await dataset('ds_one', 'October')
   await dataset('ds_two', 'Everyone')
   await dataset('ds_three', 'Not holding it')
@@ -125,7 +139,10 @@ async function seedTask(orgId: string) {
       orgId,
       root,
       span,
-      JSON.stringify({ verdict: 'fix', criteria: { type_and_span: { verdict: 'fix', evidence: ['turn 3 is a new ask'], fixes: [] } } }),
+      JSON.stringify({
+        verdict: 'fix',
+        criteria: { type_and_span: { verdict: 'fix', evidence: ['turn 3 is a new ask'], fixes: [] } },
+      }),
       JSON.stringify({
         verdict: 'pass',
         summary: 'Sound after the trim.',
@@ -162,7 +179,11 @@ async function seedTask(orgId: string) {
       orgId,
       JSON.stringify({
         checkouts: {
-          '/Users/dev/api': { files: { 'src/a.ts': 'f'.repeat(64), 'src/b.ts': 'f'.repeat(64) }, deleted: ['old.ts'], base: 'c0ffee1234' },
+          '/Users/dev/api': {
+            files: { 'src/a.ts': 'f'.repeat(64), 'src/b.ts': 'f'.repeat(64) },
+            deleted: ['old.ts'],
+            base: 'c0ffee1234',
+          },
         },
         outside: { '/Users/dev/.config/tool.json': 'f'.repeat(64) },
         cwd: '/Users/dev/api',
@@ -257,7 +278,9 @@ describe('reading a frozen task', () => {
 
   it('gives its provenance: each step of the line it came from, in order', async () => {
     const { provenance } = (await read(owner)).json()
-    expect(provenance.map((s: { kind: string; taskKey: string }) => [s.kind, s.taskKey === root ? 'root' : 'span'])).toEqual([
+    expect(
+      provenance.map((s: { kind: string; taskKey: string }) => [s.kind, s.taskKey === root ? 'root' : 'span']),
+    ).toEqual([
       ['draft', 'root'],
       ['verify', 'root'],
       ['fix', 'root'],
@@ -274,7 +297,12 @@ describe('reading a frozen task', () => {
       seconds: 12.5,
       stages: ['draft', 'curated'],
     })
-    expect(provenance[1]).toMatchObject({ version: 2, verdict: 'fix', model: 'bedrock/claude-opus-5-5', inputTokens: 5000 })
+    expect(provenance[1]).toMatchObject({
+      version: 2,
+      verdict: 'fix',
+      model: 'bedrock/claude-opus-5-5',
+      inputTokens: 5000,
+    })
     expect(provenance[2]).toMatchObject({
       version: 2,
       round: 1,

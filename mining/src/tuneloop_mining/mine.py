@@ -37,8 +37,8 @@ import json
 import math
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from . import db
 from .segment import SEGMENTER_VERSION, TASK_TYPE, segment
@@ -55,6 +55,7 @@ class Refused(Exception):
 @dataclass
 class Answer:
     """What `router labels` says about an organization's sessions."""
+
     fingerprint: str  # the question the labels were answered under
     signals: dict[str, list[str]]  # each signal's declared values, in order; none for a header's
     spent_usd: float  # what labelling them cost
@@ -65,7 +66,9 @@ class Answer:
         data = json.loads(out)
         if "refused" in data:
             raise Refused(data["refused"])
-        return cls(data["fingerprint"], data["signals"], float(data.get("spent_usd") or 0.0), data.get("sessions") or {})
+        return cls(
+            data["fingerprint"], data["signals"], float(data.get("spent_usd") or 0.0), data.get("sessions") or {}
+        )
 
 
 Label = Callable[[str, list[str]], Answer]
@@ -74,13 +77,16 @@ Label = Callable[[str, list[str]], Answer]
 def router_labels(router: str, database_url: str) -> Label:
     """`router labels`, as a function: an organization's sessions labelled,
     or with none, only its question."""
+
     def label(org_id: str, sessions: list[str]) -> Answer:
         args = [router, "labels", "--org", org_id] + (["--sessions", ",".join(sessions)] if sessions else [])
-        r = subprocess.run(args, capture_output=True, text=True, env={**os.environ, "DATABASE_URL": database_url},
-                           timeout=3600)
+        r = subprocess.run(
+            args, capture_output=True, text=True, env={**os.environ, "DATABASE_URL": database_url}, timeout=3600
+        )
         if r.returncode:
             raise RuntimeError(f"router labels failed: {r.stderr.strip()[-300:]}")
         return Answer.parse(r.stdout)
+
     return label
 
 

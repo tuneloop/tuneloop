@@ -97,8 +97,7 @@ export function registerOrgRoutes(app: FastifyInstance, deps: OrgDeps): void {
     if (!body) return
 
     const auth = await findUserAuthByEmail(deps.db, viewer.email)
-    const ok =
-      !tooLongToHash(body.currentPassword) && (await verifyPassword(auth?.passwordHash, body.currentPassword))
+    const ok = !tooLongToHash(body.currentPassword) && (await verifyPassword(auth?.passwordHash, body.currentPassword))
     if (!ok) return reply.code(401).send({ error: 'current password is incorrect' })
 
     await setPassword(deps.db, viewer.id, await hashPassword(body.newPassword))

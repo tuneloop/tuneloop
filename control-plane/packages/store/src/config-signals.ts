@@ -143,9 +143,7 @@ async function rulesReading(db: DB, orgId: string, name: string, exactValues?: s
       WHERE m.org_id = $1 AND m.signal_name = $2 ORDER BY r.position`,
     [orgId, name],
   )
-  return rows
-    .filter((r) => !exactValues || r.patterns.some((p) => exactValues.includes(p)))
-    .map((r) => r.position + 1)
+  return rows.filter((r) => !exactValues || r.patterns.some((p) => exactValues.includes(p))).map((r) => r.position + 1)
 }
 
 function ruleList(positions: number[]): string {
@@ -193,9 +191,7 @@ export async function updateSignal(
     if (!current) return false
     const kept = new Set(input.values.map((v) => v.value))
     const dropped = (
-      await tx.all<{ value: string }>(`SELECT value FROM org_signal_values WHERE signal_id = $1`, [
-        signalRowId,
-      ])
+      await tx.all<{ value: string }>(`SELECT value FROM org_signal_values WHERE signal_id = $1`, [signalRowId])
     )
       .map((v) => v.value)
       .filter((v) => !kept.has(v))
@@ -231,16 +227,14 @@ export async function updateSignal(
 /** Delete a signal no rule reads. One that is read is refused, naming the rules. */
 export async function deleteSignal(db: PgHandle, orgId: string, signalRowId: string): Promise<boolean> {
   return db.tx(async (tx) => {
-    const current = await tx.get<{ name: string }>(
-      `SELECT name FROM org_signals WHERE id = $1 AND org_id = $2`,
-      [signalRowId, orgId],
-    )
+    const current = await tx.get<{ name: string }>(`SELECT name FROM org_signals WHERE id = $1 AND org_id = $2`, [
+      signalRowId,
+      orgId,
+    ])
     if (!current) return false
     const readers = await rulesReading(tx, orgId, current.name)
     if (readers.length > 0) {
-      throw new SignalInUse(
-        `${ruleList(readers)} match on \`${current.name}\`; change or remove them first`,
-      )
+      throw new SignalInUse(`${ruleList(readers)} match on \`${current.name}\`; change or remove them first`)
     }
     await tx.run(`DELETE FROM org_signals WHERE id = $1`, [signalRowId])
     await markForked(tx, orgId)

@@ -6,7 +6,14 @@
  * `router migrate`. A server that migrates on boot races every other replica
  * of itself, and the first thing it would race on is a table it does not own.
  */
-import { deriveValidatorToken, httpBlobReader, httpValidator, MasterKey, type BlobReader, type Validator } from '@tuneloop/cp-config'
+import {
+  deriveValidatorToken,
+  httpBlobReader,
+  httpValidator,
+  MasterKey,
+  type BlobReader,
+  type Validator,
+} from '@tuneloop/cp-config'
 import { openDb } from '@tuneloop/cp-store'
 import { buildApp } from './app'
 import { loadServerConfig } from './config'
@@ -41,9 +48,7 @@ if (config.gatewayUrl && config.configKeyHex) {
     token: deriveValidatorToken(config.configKeyHex),
   })
 } else {
-  console.warn(
-    'configuration editing is disabled: set TUNELOOP_GATEWAY_URL and TUNELOOP_CONFIG_KEY',
-  )
+  console.warn('configuration editing is disabled: set TUNELOOP_GATEWAY_URL and TUNELOOP_CONFIG_KEY')
 }
 
 const app = await buildApp({

@@ -56,10 +56,7 @@ describe('migration 011', () => {
     await upTo('008')
     for (const org of [UNTOUCHED, EDITED]) {
       await db.run(`INSERT INTO organizations (id, name, slug) VALUES ($1, $1, $1)`, [org])
-      await db.run(
-        `INSERT INTO org_routing (org_id, default_tier, classifier_model) VALUES ($1, 't3', 'h')`,
-        [org],
-      )
+      await db.run(`INSERT INTO org_routing (org_id, default_tier, classifier_model) VALUES ($1, 't3', 'h')`, [org])
     }
     await upTo('011')
 

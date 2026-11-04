@@ -80,9 +80,7 @@ export function registerInviteRoutes(app: FastifyInstance, deps: InviteDeps): vo
     const sid = await createAuthSession(deps.db, result.userId)
     setSessionCookie(reply, sid, deps.cookieSecure)
     return reply.code(201).send({
-      user: user
-        ? { id: user.id, email: user.email, name: user.name, role: user.role }
-        : { id: result.userId },
+      user: user ? { id: user.id, email: user.email, name: user.name, role: user.role } : { id: result.userId },
     })
   })
 }

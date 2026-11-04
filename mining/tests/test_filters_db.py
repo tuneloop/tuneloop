@@ -20,8 +20,10 @@ SUBSTANTIAL = {"complexity": ["substantial"]}
 
 
 def matches(c, labels, filters):
-    return c.execute("select tr_labels_match(%s::jsonb, %s::jsonb)",
-                     (json.dumps(labels), None if filters is None else json.dumps(filters))).fetchone()[0]
+    return c.execute(
+        "select tr_labels_match(%s::jsonb, %s::jsonb)",
+        (json.dumps(labels), None if filters is None else json.dumps(filters)),
+    ).fetchone()[0]
 
 
 def filtered(c, filters, dataset="d1"):
@@ -30,33 +32,49 @@ def filtered(c, filters, dataset="d1"):
 
 def complexity(c, n, value, session="s1"):
     """Candidate `n` of `session` labelled `value`, as `router labels` would."""
-    c.execute("update tr_candidates set labels = %s where first_request_id = %s",
-              (json.dumps({"task_type": "coding:implement", "complexity": value}), f"{session}-r{n}"))
+    c.execute(
+        "update tr_candidates set labels = %s where first_request_id = %s",
+        (json.dumps({"task_type": "coding:implement", "complexity": value}), f"{session}-r{n}"),
+    )
 
 
 def ready_dataset(c, id, size=5, since_days=None, filters=None):
-    c.execute("insert into datasets (org_id, id, name, created_by, size, status, since, filters) "
-              "values ('o1', %s, %s, 'u1', %s, 'ready', now() - make_interval(days => %s), %s)",
-              (id, id, size, since_days, None if filters is None else json.dumps(filters)))
+    c.execute(
+        "insert into datasets (org_id, id, name, created_by, size, status, since, filters) "
+        "values ('o1', %s, %s, 'u1', %s, 'ready', now() - make_interval(days => %s), %s)",
+        (id, id, size, since_days, None if filters is None else json.dumps(filters)),
+    )
 
 
 def frozen_task(c, tid, session, value, n=1):
     """A task frozen from candidate `n` of `session`, labelled `value`."""
     first = f"{session}-r{n}"
     key = db.task_key(session, "main", first, first, "coding:implement")
-    db.save_task(c, db.Frozen(org_id="o1", id=tid, task_key=key, draft_version=1, spec_hash="h", session_id=session,
-                              task_type="coding:implement",
-                              labels={"task_type": "coding:implement", "complexity": value}, repo="acme/router",
-                              spec_version=1, sandbox={},
-                              host={"source": {"agent_id": "main", "first_request_id": first,
-                                               "last_request_id": first, "turns": 2}},
-                              frozen_by="freeze v1"))
+    db.save_task(
+        c,
+        db.Frozen(
+            org_id="o1",
+            id=tid,
+            task_key=key,
+            draft_version=1,
+            spec_hash="h",
+            session_id=session,
+            task_type="coding:implement",
+            labels={"task_type": "coding:implement", "complexity": value},
+            repo="acme/router",
+            spec_version=1,
+            sandbox={},
+            host={"source": {"agent_id": "main", "first_request_id": first, "last_request_id": first, "turns": 2}},
+            frozen_by="freeze v1",
+        ),
+    )
     return tid, key
 
 
 def held(c, dataset="d1"):
-    return [r[0] for r in c.execute("select task_id from dataset_tasks where dataset_id = %s order by task_id",
-                                    (dataset,))]
+    return [
+        r[0] for r in c.execute("select task_id from dataset_tasks where dataset_id = %s order by task_id", (dataset,))
+    ]
 
 
 def two_sessions(c):
@@ -69,19 +87,23 @@ def two_sessions(c):
 
 # -- What a filter takes ------------------------------------------------------
 
+
 def test_a_task_passes_when_every_signal_named_has_one_of_its_values(conn):  # noqa: F811
     labels = {"task_type": "coding:debug", "complexity": "routine", "repo": "acme/api"}
     assert matches(conn, labels, None), "no filters: every task"
     assert matches(conn, labels, {"task_type": ["coding:plan", "coding:debug"]})
     assert matches(conn, labels, {"task_type": ["coding:debug"], "repo": ["acme/api"]}), "a header signal like any"
     assert not matches(conn, labels, {"task_type": ["coding:plan"]})
-    assert not matches(conn, labels, {"task_type": ["coding:debug"], "complexity": ["substantial"]}), \
+    assert not matches(conn, labels, {"task_type": ["coding:debug"], "complexity": ["substantial"]}), (
         "every signal named"
-    assert not matches(conn, {"task_type": "coding:debug"}, {"complexity": ["routine"]}), \
+    )
+    assert not matches(conn, {"task_type": "coding:debug"}, {"complexity": ["routine"]}), (
         "no label for a filtered signal: a turn still short of data, or no header sent"
+    )
 
 
 # -- The claims take only what the filters take -------------------------------
+
 
 def test_a_candidate_the_filters_do_not_take_is_never_snapshotted(conn):  # noqa: F811
     seed(conn)
@@ -117,13 +139,17 @@ def test_nor_verified_or_fixed(conn):  # noqa: F811
 
 # -- Frozen tasks are reused ----------------------------------------------------
 
+
 def test_a_ready_dataset_takes_a_matching_task_frozen_for_another(conn):  # noqa: F811
     """It never picked the session: the task is reused, not mined again. Not
     one its filters refuse, nor one whose session started outside its range."""
     two_sessions(conn)
     ready_dataset(conn, "d1", since_days=30, filters=SUBSTANTIAL)
-    for tid, session, value, n in (("tr-match", "s_new", "substantial", 1), ("tr-routine", "s_new", "routine", 2),
-                                   ("tr-old", "s_old", "substantial", 1)):
+    for tid, session, value, n in (
+        ("tr-match", "s_new", "substantial", 1),
+        ("tr-routine", "s_new", "routine", 2),
+        ("tr-old", "s_old", "substantial", 1),
+    ):
         db.add_to_datasets(conn, "o1", *frozen_task(conn, tid, session, value, n))
     assert held(conn) == ["tr-match"]
 
@@ -142,12 +168,15 @@ def test_a_reused_task_stands_frozen_in_the_datasets_progress(conn):  # noqa: F8
     ready_dataset(conn, "d1", filters=SUBSTANTIAL)
     tid, key = frozen_task(conn, "tr-match", "s_new", "substantial")
     conn.execute("insert into dataset_tasks (org_id, dataset_id, task_id) values ('o1', 'd1', %s)", (tid,))
-    row = conn.execute("select task_key, session_id, agent_id, first_request_id, turns, stage, status, ended, "
-                       "reused, task_id from tr_task_progress where dataset_id = 'd1'").fetchall()
+    row = conn.execute(
+        "select task_key, session_id, agent_id, first_request_id, turns, stage, status, ended, "
+        "reused, task_id from tr_task_progress where dataset_id = 'd1'"
+    ).fetchall()
     assert row == [(key, "s_new", "main", "s_new-r1", 2, "frozen", "frozen", True, True, tid)]
 
 
 # -- Mined again when short ------------------------------------------------------
+
 
 def short_after_round_one(c):
     """d1 asked for 3 and holds 1: of s1's two candidates, one froze and one
@@ -166,8 +195,9 @@ def short_after_round_one(c):
 
 
 def dataset(c):
-    return c.execute("select status, round, round_started_with, attempts, short_reason from datasets "
-                     "where id = 'd1'").fetchone()
+    return c.execute(
+        "select status, round, round_started_with, attempts, short_reason from datasets where id = 'd1'"
+    ).fetchone()
 
 
 def test_a_short_dataset_with_sessions_left_to_pick_is_mined_again(conn):  # noqa: F811
@@ -195,6 +225,7 @@ def test_a_round_that_added_no_task_ends_the_dataset_short(conn):  # noqa: F811
 
 # -- Picking sessions -------------------------------------------------------------
 
+
 def test_a_session_already_cut_with_an_open_matching_candidate_is_picked_first(conn):  # noqa: F811
     """It needs no labelling and is known to match. Not one whose matching
     candidate has frozen or been dropped, nor one with no matching candidate."""
@@ -205,15 +236,23 @@ def test_a_session_already_cut_with_an_open_matching_candidate_is_picked_first(c
     cut = {"s_open": "substantial", "s_routine": "routine", "s_frozen": "substantial", "s_dropped": "substantial"}
     for session, value in cut.items():
         rebuilt_session(conn, "o1", session, "k1", 1)
-        conn.execute("insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, "
-                     "turns, task_type, labels, fingerprint, segmenter_version) values ('o1', %s, 'main', %s, %s, 1, "
-                     "'coding:implement', %s, 'fp', 1)",
-                     (session, f"{session}-r1", f"{session}-r1",
-                      json.dumps({"task_type": "coding:implement", "complexity": value})))
+        conn.execute(
+            "insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, "
+            "turns, task_type, labels, fingerprint, segmenter_version) values ('o1', %s, 'main', %s, %s, 1, "
+            "'coding:implement', %s, 'fp', 1)",
+            (
+                session,
+                f"{session}-r1",
+                f"{session}-r1",
+                json.dumps({"task_type": "coding:implement", "complexity": value}),
+            ),
+        )
     frozen_task(conn, "tr-frozen", "s_frozen", "substantial")
     snapshotted(conn, session="s_dropped", n=1, status="dropped")
-    conn.execute("insert into datasets (org_id, id, name, created_by, size, filters) "
-                 "values ('o1', 'd1', 'd1', 'u1', 5, %s)", (json.dumps(SUBSTANTIAL),))
+    conn.execute(
+        "insert into datasets (org_id, id, name, created_by, size, filters) values ('o1', 'd1', 'd1', 'u1', 5, %s)",
+        (json.dumps(SUBSTANTIAL),),
+    )
     ds = db.claim_dataset(conn, LEASE, 3)
     assert db.dataset_question(conn, ds, "fp", 1)
     assert db.pick_dataset_sessions(conn, ds, 1) == ["s_open"]

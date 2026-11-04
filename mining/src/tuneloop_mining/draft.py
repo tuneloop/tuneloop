@@ -27,16 +27,26 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from . import rules
 from .outside import Files, handles_credentials, reached, write_guess, write_settled, written
 from .reach import External
 from .session import Call, Document, Turn, command_of
 from .snapshot import CODE_TYPES
-from .spec import (SPEC_VERSION, CapturedCall, Input, Issue, Prefix, Provenance, Reference, ReplayMessage, Source,
-                   TaskSpec)
+from .spec import (
+    SPEC_VERSION,
+    CapturedCall,
+    Input,
+    Issue,
+    Prefix,
+    Provenance,
+    Reference,
+    ReplayMessage,
+    Source,
+    TaskSpec,
+)
 
 DRAFT_VERSION = 1
 REPLY_CLIP = 2000
@@ -57,6 +67,7 @@ _HOME = re.compile(r"^/(?:Users|home)/[^/]+(?=/|$)")
 @dataclass
 class Candidate:
     """The task: a `tr_candidates` row."""
+
     session_id: str
     agent_id: str
     first_request_id: str
@@ -69,6 +80,7 @@ class Candidate:
 @dataclass
 class Snapshot:
     """The `tr_snapshots` row it is drafted on, and where its checkout is."""
+
     key: str
     repo: str
     root: str  # where the session started: its checkout, at the developer's path
@@ -116,12 +128,14 @@ def input_issues(text: str, snap: Snapshot, present: Callable[[str, str], bool])
             if path not in staged:
                 issues.append(Issue("missing_mention", m))
             continue
-        checkout, rel = snap.checkouts[root], path[len(root.rstrip("/")) + 1:]
-        if rel and (rel in (checkout.get("files") or {})
-                    or (rel not in (checkout.get("deleted") or []) and checkout.get("base") and present(checkout["base"], rel))):
+        checkout, rel = snap.checkouts[root], path[len(root.rstrip("/")) + 1 :]
+        if rel and (
+            rel in (checkout.get("files") or {})
+            or (rel not in (checkout.get("deleted") or []) and checkout.get("base") and present(checkout["base"], rel))
+        ):
             continue
         start = snap.root.rstrip("/")
-        issues.append(Issue("missing_mention", path[len(start) + 1:] if path.startswith(start + "/") else path))
+        issues.append(Issue("missing_mention", path[len(start) + 1 :] if path.startswith(start + "/") else path))
     return issues
 
 
@@ -139,8 +153,11 @@ def answers(calls: list[Call]) -> list[dict]:
         except (ValueError, AttributeError):
             got = {}
         got = got if isinstance(got, dict) else {}
-        got = got or {q.replace('\\"', '"'): a.replace('\\"', '"') for q, a in _ANSWERED.findall(text)} \
+        got = (
+            got
+            or {q.replace('\\"', '"'): a.replace('\\"', '"') for q, a in _ANSWERED.findall(text)}
             or dict(_LISTED.findall(text))
+        )
         for q in (c.input.get("questions") if isinstance(c.input, dict) else None) or []:
             question = q.get("question") if isinstance(q, dict) else None
             if question:
@@ -152,8 +169,14 @@ def replay_script(turns: list[Turn], span: list[Turn]) -> list[ReplayMessage]:
     out = []
     for t in span[1:]:
         before = turns[t.idx - 1]
-        out.append(ReplayMessage(t.request_id, rules.redact(t.user), rules.redact(before.agent[:REPLY_CLIP]),
-                                 rules.redact(answers(before.calls))))
+        out.append(
+            ReplayMessage(
+                t.request_id,
+                rules.redact(t.user),
+                rules.redact(before.agent[:REPLY_CLIP]),
+                rules.redact(answers(before.calls)),
+            )
+        )
     return out
 
 
@@ -163,10 +186,11 @@ def messages(doc: Document, agent_id: str, turns: list[Turn], lo: int, hi: int) 
     none later). What a fix's edit to them is held against."""
     if agent_id != "main":
         return rules.redact(doc.run(agent_id).brief), []
-    return rules.redact(turns[lo].user), replay_script(turns, turns[lo: hi + 1])
+    return rules.redact(turns[lo].user), replay_script(turns, turns[lo : hi + 1])
 
 
 # --- captured calls ---------------------------------------------------------------------
+
 
 def _system(kind: str) -> str:
     """The outside system a call reached, for its read/write window: a local
@@ -205,8 +229,9 @@ def _label(scope: tuple[str, frozenset[str]]) -> str:
     return scope[0] + (f" ({', '.join(sorted(scope[1])[:3])})" if scope[1] else "")
 
 
-def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict],
-             writes: dict[str, bool]) -> list[CapturedCall]:
+def captured(
+    calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict], writes: dict[str, bool]
+) -> list[CapturedCall]:
     """Calls to systems the sandbox lacks, from (turn, in_task, call) in order;
     `classes` and `writes` are what classify-calls found.
 
@@ -241,23 +266,35 @@ def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict
     for i, (turn, in_task, call, ext, write, scopes) in enumerate(rows):
         withheld = ""
         if not write:
-            mine = sorted((w for scope in scopes for w in changed.get(scope[0], ()) if _overlap(w[2], scope)),
-                          key=lambda w: w[0])
+            mine = sorted(
+                (w for scope in scopes for w in changed.get(scope[0], ()) if _overlap(w[2], scope)), key=lambda w: w[0]
+            )
             after = next((w for w in mine if w[1] and w[0] < i), None)
             before = next((w for w in mine if not w[1] and w[0] > i), None)
             if after:
                 withheld = f"after the task's own write to {_label(after[2])}"
             elif before:
                 withheld = f"before a later write to {_label(before[2])} earlier in the session"
-        out.append(CapturedCall(
-            tool_id=call.id, turn=turn, in_task=in_task, kind=ext.kind, detail=ext.detail, write=write,
-            state_dependent=withheld.startswith("after"), error=call.is_error,
-            call=rules.redact((cmd or rules.as_json(call.input))[:300]), result_chars=len(call.result or ""),
-            withheld=withheld))
+        out.append(
+            CapturedCall(
+                tool_id=call.id,
+                turn=turn,
+                in_task=in_task,
+                kind=ext.kind,
+                detail=ext.detail,
+                write=write,
+                state_dependent=withheld.startswith("after"),
+                error=call.is_error,
+                call=rules.redact((cmd or rules.as_json(call.input))[:300]),
+                result_chars=len(call.result or ""),
+                withheld=withheld,
+            )
+        )
     return out
 
 
 # --- the spec ---------------------------------------------------------------------------
+
 
 def outside_files(snap: Snapshot, calls: list[Call], blobs=None) -> dict[str, str | None]:
     """The files the task wrote outside every checkout (a plan in a temp
@@ -271,12 +308,22 @@ def outside_files(snap: Snapshot, calls: list[Call], blobs=None) -> dict[str, st
             files.content[path] = blobs.get(blob).decode("utf-8", "replace")
     for c in calls:
         files.see(c, snap.cwd)
-    return {p: files.content.get(p) for p in sorted(files.touched)
-            if p.startswith("/") and not snap.holding(p) and not rules.SECRET_NAME.search(p)}
+    return {
+        p: files.content.get(p)
+        for p in sorted(files.touched)
+        if p.startswith("/") and not snap.holding(p) and not rules.SECRET_NAME.search(p)
+    }
 
 
-def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], present: Callable[[str, str], bool],
-          classes: dict[str, dict], writes: dict[str, bool]) -> TaskSpec:
+def draft(
+    doc: Document,
+    cand: Candidate,
+    snap: Snapshot,
+    openings: set[str],
+    present: Callable[[str, str], bool],
+    classes: dict[str, dict],
+    writes: dict[str, bool],
+) -> TaskSpec:
     """The task's spec, from its session and its snapshot. `present` says
     whether a commit has a path; `classes` and `writes` are what
     classify-calls found about the session's calls."""
@@ -285,12 +332,19 @@ def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], pr
     if cand.agent_id == "main":
         by_id = {t.request_id: t for t in turns}
         first, last = by_id[cand.first_request_id], by_id[cand.last_request_id]
-        mine = turns[first.idx: last.idx + 1]
+        mine = turns[first.idx : last.idx + 1]
         text = first.user
-        prefix = Prefix(cand.session_id, "main", cand.first_request_id, first.idx,
-                        sum(len(t.user) + len(t.agent) for t in turns[: first.idx]))
+        prefix = Prefix(
+            cand.session_id,
+            "main",
+            cand.first_request_id,
+            first.idx,
+            sum(len(t.user) + len(t.agent) for t in turns[: first.idx]),
+        )
         message, script = messages(doc, "main", turns, first.idx, last.idx)
-        turn_of = lambda c: max((t.idx for t in turns if t.ts is not None and c.ts is not None and t.ts <= c.ts), default=None)
+        turn_of = lambda c: max(
+            (t.idx for t in turns if t.ts is not None and c.ts is not None and t.ts <= c.ts), default=None
+        )
         calls = [(turn_of(c), False, c) for c in span.before] + [(turn_of(c), True, c) for c in span.task]
         final = next((t.agent for t in reversed(mine) if t.agent.strip()), "")
     else:
@@ -305,12 +359,26 @@ def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], pr
         reference = Reference("code", "snapshot", snap.reference)
     else:
         files = sorted({*(snap.ended or {}), *outside_files(snap, task_calls)})
-        reference = Reference("text", "raw", {"final_answer": rules.redact(final), "final_answer_chars": len(final),
-                                              "files": files})
+        reference = Reference(
+            "text", "raw", {"final_answer": rules.redact(final), "final_answer_chars": len(final), "files": files}
+        )
     return TaskSpec(
-        spec_version=SPEC_VERSION, task_type=cand.task_type, repo=snap.repo,
-        source=Source(cand.session_id, cand.agent_id, cand.first_request_id, cand.last_request_id, cand.turns,
-                      cand.labels, snap.key),
+        spec_version=SPEC_VERSION,
+        task_type=cand.task_type,
+        repo=snap.repo,
+        source=Source(
+            cand.session_id,
+            cand.agent_id,
+            cand.first_request_id,
+            cand.last_request_id,
+            cand.turns,
+            cand.labels,
+            snap.key,
+        ),
         input=Input(message, [Issue(i.kind, rules.redact(i.detail)) for i in input_issues(text, snap, present)]),
-        prefix=prefix, replay=script, captured_calls=captured(calls, classes, writes), reference=reference,
-        provenance=Provenance("draft", f"draft v{DRAFT_VERSION}"))
+        prefix=prefix,
+        replay=script,
+        captured_calls=captured(calls, classes, writes),
+        reference=reference,
+        provenance=Provenance("draft", f"draft v{DRAFT_VERSION}"),
+    )

@@ -48,7 +48,12 @@ async function chooseSandbox(who: Session) {
   const res = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
-    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test', miningModel: 'bedrock/claude-opus-5-5' },
+    payload: {
+      provider: 'modal',
+      modalTokenId: 'ak-test',
+      modalTokenSecret: 'as-test',
+      miningModel: 'bedrock/claude-opus-5-5',
+    },
   })
   if (res.statusCode !== 200) throw new Error(`choosing a sandbox failed: ${res.statusCode} ${res.body}`)
 }
@@ -179,8 +184,15 @@ function frozenTask(orgId: string, id: string, sessionId: string, labels: Record
     `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
                            spec_version, sandbox, host, frozen_by)
      VALUES ($1, $2, $3, 1, 'h', $4, $5, $6, 'acme/api', 1, $7, '{}', 'freeze v1')`,
-    [orgId, id, `key-${id}`, sessionId, labels.task_type, JSON.stringify(labels),
-     JSON.stringify({ input: `${id}: make the plan\nand more` })],
+    [
+      orgId,
+      id,
+      `key-${id}`,
+      sessionId,
+      labels.task_type,
+      JSON.stringify(labels),
+      JSON.stringify({ input: `${id}: make the plan\nand more` }),
+    ],
   )
 }
 
@@ -243,11 +255,12 @@ describe('reusing frozen tasks', () => {
       repo: 'acme/api',
       sessionId: 's_new',
     })
-    expect((await pool(owner)).json().tasks.map((t: { id: string }) => t.id).sort()).toEqual([
-      'tr-impl',
-      'tr-old',
-      'tr-plan',
-    ])
+    expect(
+      (await pool(owner))
+        .json()
+        .tasks.map((t: { id: string }) => t.id)
+        .sort(),
+    ).toEqual(['tr-impl', 'tr-old', 'tr-plan'])
   })
 
   it('lists the published signals, each llm one with its declared values', async () => {
@@ -394,7 +407,9 @@ describe('what a dataset needs first', () => {
 describe('reading a dataset', () => {
   it('shows how far mining got, and each candidate under the question it was labelled with', async () => {
     const id = (await create(owner, { name: 'Mined', size: 10 })).json().dataset.id
-    await h.db.run(`UPDATE datasets SET status = 'running', fingerprint = 'fp', segmenter_version = 1 WHERE id = $1`, [id])
+    await h.db.run(`UPDATE datasets SET status = 'running', fingerprint = 'fp', segmenter_version = 1 WHERE id = $1`, [
+      id,
+    ])
     await h.db.run(
       `INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at)
        VALUES ($1, $2, 's_done', now()), ($1, $2, 's_in_hand', NULL)`,
@@ -405,7 +420,14 @@ describe('reading a dataset', () => {
         `INSERT INTO tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns,
                                     task_type, labels, first_prompt, fingerprint, segmenter_version)
          VALUES ($1, $2, 'main', $3, $3, 2, $4, $5, 'add the endpoint', $6, 1)`,
-        [owner.orgId, session, first, taskType, JSON.stringify({ task_type: taskType, complexity: 'routine' }), fingerprint],
+        [
+          owner.orgId,
+          session,
+          first,
+          taskType,
+          JSON.stringify({ task_type: taskType, complexity: 'routine' }),
+          fingerprint,
+        ],
       )
     await candidate('s_done', 'r1', 'fp', 'coding:implement')
     await candidate('s_done', 'r2', 'fp', 'coding:explore')
@@ -417,7 +439,9 @@ describe('reading a dataset', () => {
     expect(res.statusCode).toBe(200)
     const body = res.json()
     expect(body.dataset).toMatchObject({ status: 'running', sessions: 2, segmented: 1, candidates: 2 })
-    expect(body.progress.map((c: { firstRequestId: string; taskType: string }) => [c.firstRequestId, c.taskType])).toEqual([
+    expect(
+      body.progress.map((c: { firstRequestId: string; taskType: string }) => [c.firstRequestId, c.taskType]),
+    ).toEqual([
       ['r1', 'coding:implement'],
       ['r2', 'coding:explore'],
     ])
@@ -536,7 +560,10 @@ describe('what mining made after candidates', () => {
 describe("a dataset's tasks", () => {
   it('lists the tasks frozen into it, with their titles, and counts them by type', async () => {
     const id = (await create(owner, { name: 'Held', size: 5 })).json().dataset.id
-    await h.db.run(`UPDATE datasets SET status = 'ready', fingerprint = 'fp_held', segmenter_version = 1 WHERE id = $1`, [id])
+    await h.db.run(
+      `UPDATE datasets SET status = 'ready', fingerprint = 'fp_held', segmenter_version = 1 WHERE id = $1`,
+      [id],
+    )
     const freeze = (task: string, first: string, type: string, input: string, verdict: string) =>
       h.db.run(
         `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
@@ -550,7 +577,13 @@ describe("a dataset's tasks", () => {
           JSON.stringify({ task_type: type, complexity: 'routine' }),
           JSON.stringify({ input, labels: { task_type: type, complexity: 'routine' }, harness: 'claude-code' }),
           JSON.stringify({
-            source: { session_id: 's_held', agent_id: 'main', first_request_id: first, last_request_id: first, turns: 3 },
+            source: {
+              session_id: 's_held',
+              agent_id: 'main',
+              first_request_id: first,
+              last_request_id: first,
+              turns: 3,
+            },
             verification: { verdict },
           }),
           task === 'tr-held-a' ? '2026-10-01T00:00:00Z' : '2026-10-02T00:00:00Z',
@@ -558,11 +591,16 @@ describe("a dataset's tasks", () => {
       )
     await freeze('tr-held-a', 'h1', 'coding:implement', '\n  Add the users endpoint\nwith paging', 'pass')
     await freeze('tr-held-b', 'h2', 'coding:explore', 'Where is auth checked?', 'pass')
-    await h.db.run(`INSERT INTO tr_task_titles (org_id, task_id, title, produced_by) VALUES ($1, 'tr-held-b', 'Find the auth check', 'titles v1')`, [
-      owner.orgId,
-    ])
+    await h.db.run(
+      `INSERT INTO tr_task_titles (org_id, task_id, title, produced_by) VALUES ($1, 'tr-held-b', 'Find the auth check', 'titles v1')`,
+      [owner.orgId],
+    )
     for (const task of ['tr-held-a', 'tr-held-b']) {
-      await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, $3)`, [owner.orgId, id, task])
+      await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, $3)`, [
+        owner.orgId,
+        id,
+        task,
+      ])
     }
 
     const body = (await as(h.app, owner, { method: 'GET', url: `/api/datasets/${id}` })).json()
@@ -589,11 +627,14 @@ describe("a dataset's tasks", () => {
 
   it('says where each candidate stands in mining, and why one stopped', async () => {
     const id = (await create(owner, { name: 'Standing', size: 5 })).json().dataset.id
-    await h.db.run(`UPDATE datasets SET status = 'ready', fingerprint = 'fp_stand', segmenter_version = 1 WHERE id = $1`, [id])
-    await h.db.run(`INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at) VALUES ($1, $2, 's_stand', now())`, [
-      owner.orgId,
-      id,
-    ])
+    await h.db.run(
+      `UPDATE datasets SET status = 'ready', fingerprint = 'fp_stand', segmenter_version = 1 WHERE id = $1`,
+      [id],
+    )
+    await h.db.run(
+      `INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at) VALUES ($1, $2, 's_stand', now())`,
+      [owner.orgId, id],
+    )
     for (const [first, type] of [
       ['p1', 'coding:implement'],
       ['p2', 'coding:explore'],
@@ -614,14 +655,19 @@ describe("a dataset's tasks", () => {
         [owner.orgId, snapshotKey('s_stand', first, first, type), first, type, status, JSON.stringify(reasons)],
       )
     await snapshot('p1', 'coding:implement', 'ok', [])
-    await snapshot('p2', 'coding:explore', 'dropped', ['the session recorded no start (rebuilt before parse version 4?)'])
+    await snapshot('p2', 'coding:explore', 'dropped', [
+      'the session recorded no start (rebuilt before parse version 4?)',
+    ])
     await h.db.run(
       `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
                              spec_version, sandbox, host, frozen_by)
        VALUES ($1, 'tr-stand', $2, 1, 'h', 's_stand', 'coding:implement', '{}', 'acme/api', 1, '{}', '{}', 'freeze v1')`,
       [owner.orgId, taskKeyOf('s_stand', 'p1', 'p1', 'coding:implement')],
     )
-    await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, 'tr-stand')`, [owner.orgId, id])
+    await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, 'tr-stand')`, [
+      owner.orgId,
+      id,
+    ])
 
     const body = (await as(h.app, admin, { method: 'GET', url: `/api/datasets/${id}` })).json()
     const stood = (first: string) => body.progress.find((p: { firstRequestId: string }) => p.firstRequestId === first)
@@ -665,7 +711,13 @@ describe('what mining spent', () => {
                                response_bytes, record, cost_usd)
          VALUES ($1, $2, $3, 'user', now(), 'tl_sk_', 'bedrock', 'u', 'm', '/v1/messages', true, 200, 1, 'provider',
                  1, 1, $4, $5)`,
-        [`spent-${++n}`, owner.orgId, keyId, JSON.stringify({ request_headers: { 'x-tuneloop-dataset': dataset } }), cost],
+        [
+          `spent-${++n}`,
+          owner.orgId,
+          keyId,
+          JSON.stringify({ request_headers: { 'x-tuneloop-dataset': dataset } }),
+          cost,
+        ],
       )
     await called(mining, id, 0.25)
     await called(mining, id, 0.5)

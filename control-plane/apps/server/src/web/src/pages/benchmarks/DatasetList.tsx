@@ -51,7 +51,9 @@ export const busy = (d: DatasetListItem) => mining(d.status) || d.status === 're
 /** Where its tasks came from and how far mining got: reused, sessions and candidates, the round, then what was made of them. */
 export function progress(d: DatasetListItem): string {
   const mined =
-    d.sessions || mining(d.status) ? `${d.segmented}/${d.sessions} sessions · ${plural(d.candidates, 'candidate')}` : null
+    d.sessions || mining(d.status)
+      ? `${d.segmented}/${d.sessions} sessions · ${plural(d.candidates, 'candidate')}`
+      : null
   return [
     d.reused ? `${d.reused} reused` : null,
     mined,
@@ -199,7 +201,9 @@ export function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
         </Alert>
       ) : null}
       {!rows ? (
-        error ? null : <div className="text-sm text-muted-fg">Loading…</div>
+        error ? null : (
+          <div className="text-sm text-muted-fg">Loading…</div>
+        )
       ) : !rows.length ? (
         <p className="py-6 text-center text-sm italic text-muted-fg">No datasets yet.</p>
       ) : (

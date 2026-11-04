@@ -26,7 +26,12 @@ describe('sizing a dataset', () => {
       task('p2', 'coding:plan', 'substantial', 'b/b', 's3'),
     ]
     const four = spread(pool, 4, SIGNALS)
-    expect(four.map((t) => t.id).filter((id) => id.startsWith('p')).sort()).toEqual(['p1', 'p2'])
+    expect(
+      four
+        .map((t) => t.id)
+        .filter((id) => id.startsWith('p'))
+        .sort(),
+    ).toEqual(['p1', 'p2'])
     expect(four.filter((t) => t.sessionId === 's1')).toHaveLength(2)
     expect(spread(pool, 8, SIGNALS)).toHaveLength(8) // the cap is raised once the other strata are used up
     expect(spread(pool, 4, SIGNALS).map((t) => t.id)).toEqual(four.map((t) => t.id)) // the same filters, the same sample
@@ -34,7 +39,11 @@ describe('sizing a dataset', () => {
 
   it('takes the whole pool when asked for more than it holds', () => {
     const pool = [task('a', 'coding:plan', 'routine', 'a/a', 's1'), task('b', 'coding:plan', 'routine', 'a/a', 's1')]
-    expect(spread(pool, 60, SIGNALS).map((t) => t.id).sort()).toEqual(['a', 'b'])
+    expect(
+      spread(pool, 60, SIGNALS)
+        .map((t) => t.id)
+        .sort(),
+    ).toEqual(['a', 'b'])
   })
 
   it('counts the slices a rule could be read on: each value, repo, and type by each other signal', () => {

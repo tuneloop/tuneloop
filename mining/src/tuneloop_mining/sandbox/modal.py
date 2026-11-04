@@ -45,8 +45,15 @@ TRANSFER_TIMEOUT = 600
 class ModalProvider:
     name = "modal"
 
-    def __init__(self, token_id: str, token_secret: str, *, registry_secret: str | None = None, sdk: Any = None,
-                 scratch: str = "/tmp"):
+    def __init__(
+        self,
+        token_id: str,
+        token_secret: str,
+        *,
+        registry_secret: str | None = None,
+        sdk: Any = None,
+        scratch: str = "/tmp",
+    ):
         if not token_id or not token_secret:
             raise SandboxError("Modal needs the organization's token id and secret")
         self._token = (token_id, token_secret)
@@ -66,8 +73,9 @@ class ModalProvider:
             self._client = self.sdk.Client.from_credentials(*self._token)
         return self._client
 
-    def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
-              labels: dict[str, str] | None = None) -> ModalSandbox:
+    def start(
+        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+    ) -> ModalSandbox:
         sdk = self.sdk
         try:
             client = self.client()
@@ -79,9 +87,17 @@ class ModalProvider:
                 secret = sdk.Secret.from_name(self.registry_secret, client=client) if self.registry_secret else None
                 source = sdk.Image.from_registry(image, secret=secret)
             sandbox = sdk.Sandbox.create(
-                "sleep", "infinity", app=self._app, image=source, block_network=not network,
-                cpu=limits.cpu, memory=limits.memory_mb, timeout=limits.timeout_s, tags=labels or None,
-                client=client)
+                "sleep",
+                "infinity",
+                app=self._app,
+                image=source,
+                block_network=not network,
+                cpu=limits.cpu,
+                memory=limits.memory_mb,
+                timeout=limits.timeout_s,
+                tags=labels or None,
+                client=client,
+            )
         except sdk.exception.Error as e:
             raise SandboxError(f"Modal could not start a sandbox from {image}: {e}") from e
         return ModalSandbox(self, sandbox)
@@ -95,8 +111,10 @@ class ModalProvider:
             try:
                 self.sdk.Secret.from_name(self.registry_secret, client=self.client()).hydrate(client=self.client())
             except self.sdk.exception.NotFoundError as e:
-                raise SandboxError(f"Modal has no Secret named {self.registry_secret!r} in the token's workspace, "
-                                   f"to pull the base image with: {e}") from e
+                raise SandboxError(
+                    f"Modal has no Secret named {self.registry_secret!r} in the token's workspace, "
+                    f"to pull the base image with: {e}"
+                ) from e
 
 
 class ModalSandbox:

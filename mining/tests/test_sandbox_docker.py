@@ -93,8 +93,13 @@ def test_start_runs_an_idle_container(provider, fake):
     assert image == "debian:12"
     assert kw == {
         # Its whole life is the limit's: when sleep ends, the container is removed.
-        "entrypoint": ["sleep"], "command": ["600"], "detach": True, "auto_remove": True,
-        "network_mode": "none", "nano_cpus": 1_500_000_000, "mem_limit": "1024m",
+        "entrypoint": ["sleep"],
+        "command": ["600"],
+        "detach": True,
+        "auto_remove": True,
+        "network_mode": "none",
+        "nano_cpus": 1_500_000_000,
+        "mem_limit": "1024m",
         "labels": {"tuneloop.dev/org": "o"},
     }
     assert "network_mode" not in kw_net  # the default bridge

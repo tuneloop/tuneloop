@@ -123,7 +123,9 @@ export function DatasetPage({
     complexityOrder,
   )
   const inCx = cx ? tasks.filter((t) => t.complexity === cx) : tasks
-  const shown = inCx.filter((t) => (!filter.type || t.taskType === filter.type) && (!filter.cx || t.complexity === filter.cx))
+  const shown = inCx.filter(
+    (t) => (!filter.type || t.taskType === filter.type) && (!filter.cx || t.complexity === filter.cx),
+  )
   const by = d.createdBy?.name || d.createdBy?.email
   return (
     <div className="flex flex-col gap-6">
@@ -164,7 +166,10 @@ export function DatasetPage({
                 <Seg
                   options={[
                     { value: '', label: `all ${tasks.length}` },
-                    ...levels.map((c) => ({ value: c, label: `${c} ${tasks.filter((t) => t.complexity === c).length}` })),
+                    ...levels.map((c) => ({
+                      value: c,
+                      label: `${c} ${tasks.filter((t) => t.complexity === c).length}`,
+                    })),
                   ]}
                   value={cx}
                   onChange={(c) => {
@@ -185,7 +190,11 @@ export function DatasetPage({
         </Alert>
       ) : null}
 
-      <Section id="bmComposition" title="Composition" sub={tasks.length ? 'frozen tasks, by type and complexity' : undefined}>
+      <Section
+        id="bmComposition"
+        title="Composition"
+        sub={tasks.length ? 'frozen tasks, by type and complexity' : undefined}
+      >
         {inCx.length ? (
           <Composition tasks={inCx} filter={filter} onFilter={setFilter} />
         ) : (
@@ -231,8 +240,7 @@ function Composition({
 }) {
   const types = [...new Set(tasks.map((t) => t.taskType))].sort(typeOrder)
   const levels = [...new Set(tasks.map((t) => t.complexity ?? '').filter(Boolean))].sort(complexityOrder)
-  const pick = (type: string, cx: string) =>
-    onFilter(filter.type === type && filter.cx === cx ? NONE : { type, cx })
+  const pick = (type: string, cx: string) => onFilter(filter.type === type && filter.cx === cx ? NONE : { type, cx })
   return (
     <div className="flex flex-col gap-1.5">
       {types.map((type) => {
@@ -300,7 +308,9 @@ function TaskTable({ tasks, onOpen }: { tasks: DatasetTask[]; onOpen: (t: Datase
               <td className={td}>
                 <TypeChip type={t.taskType} />
               </td>
-              <td className={td}>{t.complexity ? <Tag>{t.complexity}</Tag> : <span className="text-subtle">—</span>}</td>
+              <td className={td}>
+                {t.complexity ? <Tag>{t.complexity}</Tag> : <span className="text-subtle">—</span>}
+              </td>
               <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{t.repo}</td>
               <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>
                 {t.agentId !== 'main' ? 'a subagent’s run' : t.turns !== null ? plural(t.turns, 'turn') : '—'}

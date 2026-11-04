@@ -45,9 +45,7 @@ export interface RoutingTemplate {
 }
 
 export async function readTemplate(db: DB): Promise<RoutingTemplate | null> {
-  const row = await db.get<RoutingTemplate>(
-    `SELECT version, document FROM system_routing_template WHERE id = 1`,
-  )
+  const row = await db.get<RoutingTemplate>(`SELECT version, document FROM system_routing_template WHERE id = 1`)
   return row ?? null
 }
 
@@ -140,10 +138,12 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
         index,
       ])
       for (const [optionIndex, option] of tier.options.entries()) {
-        await tx.run(
-          `INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`,
-          [newConfigId('opt'), tierRowId, owners.get(option.model) ?? option.model, optionIndex],
-        )
+        await tx.run(`INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`, [
+          newConfigId('opt'),
+          tierRowId,
+          owners.get(option.model) ?? option.model,
+          optionIndex,
+        ])
       }
     }
     // Signals before rules, and rules after tiers: both are foreign keys, so a
@@ -294,10 +294,11 @@ export async function updateTier(
     if (!current) return false
     if (current.tierId !== input.tierId) {
       await tx.run(`UPDATE org_tiers SET tier_id = $1 WHERE id = $2`, [input.tierId, tierRowId])
-      await tx.run(
-        `UPDATE org_routing SET default_tier = $1 WHERE org_id = $2 AND default_tier = $3`,
-        [input.tierId, orgId, current.tierId],
-      )
+      await tx.run(`UPDATE org_routing SET default_tier = $1 WHERE org_id = $2 AND default_tier = $3`, [
+        input.tierId,
+        orgId,
+        current.tierId,
+      ])
     }
     await writeOptions(tx, tierRowId, input.options)
     await markForked(tx, orgId)
@@ -349,12 +350,7 @@ export async function createRule(db: PgHandle, orgId: string, input: RuleInputRo
   })
 }
 
-export async function updateRule(
-  db: PgHandle,
-  orgId: string,
-  ruleId: string,
-  input: RuleInputRow,
-): Promise<boolean> {
+export async function updateRule(db: PgHandle, orgId: string, ruleId: string, input: RuleInputRow): Promise<boolean> {
   return db.tx(async (tx) => {
     const n = await tx.run(
       `UPDATE org_routing_rules SET tier_id = $3, match_harness_prompt = $4

@@ -63,9 +63,7 @@ describe('providers', () => {
     } satisfies SealedCredential
     const compiled = compile(
       rows({
-        providers: [
-          provider({ providerKey: 'bedrock', providerType: 'bedrock', region: 'us-east-1', credential }),
-        ],
+        providers: [provider({ providerKey: 'bedrock', providerType: 'bedrock', region: 'us-east-1', credential })],
       }),
     ) as any
     expect(compiled.providers[0]).toEqual({
@@ -323,9 +321,7 @@ describe('routing', () => {
     const seeded = compile(rows({ routing: named })) as any
     expect(seeded.classifier).not.toHaveProperty('recheck')
 
-    const both = compile(
-      rows({ routing: { ...named, classifierRecheckEvery: 2, classifierRecheckMax: 3 } }),
-    ) as any
+    const both = compile(rows({ routing: { ...named, classifierRecheckEvery: 2, classifierRecheckMax: 3 } })) as any
     expect(both.classifier.recheck).toEqual({ every: 2, max: 3 })
 
     const one = compile(rows({ routing: { ...named, classifierRecheckMax: 5 } })) as any

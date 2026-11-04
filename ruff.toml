@@ -1,0 +1,26 @@
+# Lint and format for every Python file in the repo: scripts/, deploy/ and mining/.
+line-length = 120
+target-version = "py312"
+src = ["mining/src", "mining/tests", "scripts"]
+
+[per-file-target-version]
+# Runs inside the sandbox on the image's own python3, not the mining service's:
+# 3.11 on the default image (node:22-bookworm).
+"mining/src/tuneloop_mining/driver.py" = "py311"
+
+[lint]
+select = ["E", "W", "F", "I", "B", "UP"]
+ignore = [
+    "E501", # the formatter owns line length; what it leaves long is strings and comments
+    "E731", # a named lambda is a deliberate idiom here
+    "B905", # zip() without strict=: bugbear's opinionated set, and most zips here pair lists built together
+]
+
+[lint.per-file-ignores]
+# Fixtures are shared by importing them from another test module, so a test's
+# `conn` parameter "redefines" the imported `conn` fixture.
+"mining/tests/**" = ["F811"]
+
+[lint.flake8-bugbear]
+# A frozen dataclass: safe as a default argument.
+extend-immutable-calls = ["tuneloop_mining.sandbox.base.Limits"]

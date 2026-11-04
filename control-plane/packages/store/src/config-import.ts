@@ -103,7 +103,11 @@ export interface ProviderImportOutcome {
  * exactly that.
  */
 export class CredentialKindConflict extends Error {
-  constructor(readonly providerKey: string, readonly kind: string, readonly transport: string) {
+  constructor(
+    readonly providerKey: string,
+    readonly kind: string,
+    readonly transport: string,
+  ) {
     super(
       `\`${providerKey}\` holds a ${kind} credential and this document gives it a type on the ` +
         `${transport} transport. Clear the credential first, or leave the type as it was.`,
@@ -133,9 +137,7 @@ async function existingProviders(db: DB, orgId: string): Promise<ExistingProvide
  * `kindFitsTransport` states on the route side, needed here because this write
  * can change a transport without going through that route. */
 function kindFits(kind: string, transport: string): boolean {
-  return transport === 'bedrock'
-    ? kind === 'bedrock_bearer' || kind === 'aws'
-    : kind === 'api_key'
+  return transport === 'bedrock' ? kind === 'bedrock_bearer' || kind === 'aws' : kind === 'api_key'
 }
 
 async function insertModels(
@@ -174,11 +176,7 @@ export async function replaceProviders(
   for (const provider of providers) {
     const held = byKey.get(provider.providerKey)
     if (held?.credentialKind && !kindFits(held.credentialKind, provider.transport)) {
-      throw new CredentialKindConflict(
-        provider.providerKey,
-        held.credentialKind,
-        provider.transport,
-      )
+      throw new CredentialKindConflict(provider.providerKey, held.credentialKind, provider.transport)
     }
   }
 
@@ -240,23 +238,24 @@ export async function replaceProviders(
  * Deleted and rewritten: nothing points at an alias row, and a document's
  * `aliases:` section is the whole of what a person wrote.
  */
-export async function replaceAliases(
-  db: DB,
-  orgId: string,
-  aliases: ImportedAliasRows[],
-): Promise<number> {
+export async function replaceAliases(db: DB, orgId: string, aliases: ImportedAliasRows[]): Promise<number> {
   await db.run(`DELETE FROM org_aliases WHERE org_id = $1`, [orgId])
   for (const [position, alias] of aliases.entries()) {
     const rowId = newConfigId('als')
-    await db.run(
-      `INSERT INTO org_aliases (id, org_id, alias_id, context_1m, position) VALUES ($1,$2,$3,$4,$5)`,
-      [rowId, orgId, alias.aliasId, alias.context1m, position],
-    )
+    await db.run(`INSERT INTO org_aliases (id, org_id, alias_id, context_1m, position) VALUES ($1,$2,$3,$4,$5)`, [
+      rowId,
+      orgId,
+      alias.aliasId,
+      alias.context1m,
+      position,
+    ])
     for (const [optionPosition, option] of alias.options.entries()) {
-      await db.run(
-        `INSERT INTO org_alias_options (id, alias_id, model, position) VALUES ($1,$2,$3,$4)`,
-        [newConfigId('alo'), rowId, option.model, optionPosition],
-      )
+      await db.run(`INSERT INTO org_alias_options (id, alias_id, model, position) VALUES ($1,$2,$3,$4)`, [
+        newConfigId('alo'),
+        rowId,
+        option.model,
+        optionPosition,
+      ])
     }
   }
   return aliases.length
@@ -334,15 +333,19 @@ export async function replaceRouting(
 
   for (const [position, tier] of routing.tiers.entries()) {
     const tierRowId = newConfigId('tier')
-    await db.run(
-      `INSERT INTO org_tiers (id, org_id, tier_id, position) VALUES ($1,$2,$3,$4)`,
-      [tierRowId, orgId, tier.tierId, position],
-    )
+    await db.run(`INSERT INTO org_tiers (id, org_id, tier_id, position) VALUES ($1,$2,$3,$4)`, [
+      tierRowId,
+      orgId,
+      tier.tierId,
+      position,
+    ])
     for (const [optionPosition, option] of tier.options.entries()) {
-      await db.run(
-        `INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`,
-        [newConfigId('opt'), tierRowId, option.model, optionPosition],
-      )
+      await db.run(`INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`, [
+        newConfigId('opt'),
+        tierRowId,
+        option.model,
+        optionPosition,
+      ])
     }
   }
 

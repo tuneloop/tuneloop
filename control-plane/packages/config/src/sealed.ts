@@ -117,7 +117,10 @@ export class MasterKeyError extends Error {
 export type SealFailure = 'not_hex' | 'nonce_size' | 'too_short' | 'key_version' | 'aead' | 'not_utf8'
 
 export class SealError extends Error {
-  constructor(readonly reason: SealFailure, message: string) {
+  constructor(
+    readonly reason: SealFailure,
+    message: string,
+  ) {
     super(message)
     this.name = 'SealError'
   }
@@ -165,11 +168,7 @@ export class MasterKey {
         `$${CONFIG_KEY_ENV} decodes to ${bytes.length} bytes; expected ${KEY_BYTES} (64 hex characters)`,
       )
     }
-    return new MasterKey(
-      bytes,
-      options.version ?? 1,
-      options.nonceSource ?? (() => randomBytes(NONCE_BYTES)),
-    )
+    return new MasterKey(bytes, options.version ?? 1, options.nonceSource ?? (() => randomBytes(NONCE_BYTES)))
   }
 
   /**
@@ -235,15 +234,9 @@ export class MasterKey {
     decipher.setAuthTag(tag)
     let plaintext: Buffer
     try {
-      plaintext = Buffer.concat([
-        decipher.update(body.subarray(0, body.length - TAG_BYTES)),
-        decipher.final(),
-      ])
+      plaintext = Buffer.concat([decipher.update(body.subarray(0, body.length - TAG_BYTES)), decipher.final()])
     } catch {
-      throw new SealError(
-        'aead',
-        'authentication failed: wrong key, wrong organization, or altered ciphertext',
-      )
+      throw new SealError('aead', 'authentication failed: wrong key, wrong organization, or altered ciphertext')
     }
     const text = plaintext.toString('utf8')
     // `toString('utf8')` substitutes U+FFFD rather than failing, so the
@@ -310,11 +303,7 @@ export function credentialKeyVersion(credential: SealedCredential): number {
 }
 
 /** Seal a credential for one organization. */
-export function sealCredential(
-  key: MasterKey,
-  orgId: string,
-  input: CredentialInput,
-): SealedCredential {
+export function sealCredential(key: MasterKey, orgId: string, input: CredentialInput): SealedCredential {
   const seal = (material: string) => key.seal(material, orgId)
   switch (input.kind) {
     case 'api_key':
@@ -342,11 +331,7 @@ export function sealCredential(
  * control plane sends a credential anywhere** -- the gateway is what opens one
  * to make a request.
  */
-export function openCredential(
-  key: MasterKey,
-  orgId: string,
-  credential: SealedCredential,
-): CredentialInput {
+export function openCredential(key: MasterKey, orgId: string, credential: SealedCredential): CredentialInput {
   const open = (sealed: Sealed, leg: string) => {
     try {
       return key.open(sealed, orgId)
@@ -365,9 +350,7 @@ export function openCredential(
         kind: 'aws',
         accessKey: open(credential.access_key, 'access key'),
         secretKey: open(credential.secret_key, 'secret key'),
-        sessionToken: credential.session_token
-          ? open(credential.session_token, 'session token')
-          : null,
+        sessionToken: credential.session_token ? open(credential.session_token, 'session token') : null,
       }
   }
 }
@@ -387,11 +370,7 @@ export function openCredential(
  * are material this process already holds -- because the alternative is a
  * `===` on a credential that somebody later copies somewhere it matters.
  */
-export function sealChecked(
-  key: MasterKey,
-  orgId: string,
-  input: CredentialInput,
-): SealedCredential {
+export function sealChecked(key: MasterKey, orgId: string, input: CredentialInput): SealedCredential {
   const sealed = sealCredential(key, orgId, input)
   const reopened = openCredential(key, orgId, sealed)
   if (!sameCredential(input, reopened)) {

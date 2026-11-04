@@ -19,7 +19,7 @@ const vocabulary: Vocabulary = {
   transport: ['http', 'bedrock'],
   billing: ['metered', 'subscription'],
   credential_kind: ['api_key', 'bedrock_bearer', 'aws'],
-  classifier_kind: ["llm", "decision"],
+  classifier_kind: ['llm', 'decision'],
   reasoning_effort: ['none', 'low', 'medium', 'high'],
   provider_type: [
     {
@@ -182,9 +182,7 @@ describe('sections', () => {
     const { aliases } = plan({
       aliases: [{ id: 'glm', context_1m: true, options: [{ model: 'opencode-go/glm-5.3' }] }],
     })
-    expect(aliases).toEqual([
-      { aliasId: 'glm', context1m: true, options: [{ model: 'opencode-go/glm-5.3' }] },
-    ])
+    expect(aliases).toEqual([{ aliasId: 'glm', context1m: true, options: [{ model: 'opencode-go/glm-5.3' }] }])
     expect(plan({ providers: [] }).aliases).toBeNull()
   })
 
