@@ -21,10 +21,13 @@ export ANTHROPIC_MODEL=tuneloop-auto
 
 Optional, and only useful if you want per-repo numbers. Claude Code sends no
 header naming your working directory, so the gateway cannot know it unless you
-say so. Add `x-tuneloop-repo` alongside the key — separate headers with a comma:
+say so. Add `x-tuneloop-repo` alongside the key, on a line of its own. Claude
+Code reads one header per line, so a comma-separated list arrives as one
+`x-tuneloop-key` holding the rest of the string, and the gateway refuses the key:
 
 ```bash
-export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>, x-tuneloop-repo: $(basename "$PWD")"
+export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>
+x-tuneloop-repo: $(basename "$PWD")"
 ```
 
 Codex needs nothing here: it already sends the repo path, its latest commit and
@@ -71,7 +74,7 @@ Then in `~/.claude/settings.json`:
 
 **No new environment variable.** The script reuses the `ANTHROPIC_BASE_URL` and
 `ANTHROPIC_CUSTOM_HEADERS` you already exported above, replaying the header
-string verbatim — so the two-header `x-tuneloop-repo` form works unchanged, and
+string verbatim — so an `x-tuneloop-repo` line works unchanged, and
 the key is never parsed out into a variable that could leak into a trace or a
 `set -x`. It needs `jq` or `python3` on your `PATH`; most machines have one.
 
@@ -391,11 +394,13 @@ it too.
 
 Send it on every request, as a static header:
 
-- **Claude Code:** add it to the custom headers, comma-separated. These reach
-  subagents and Claude Code's side calls too:
+- **Claude Code:** add it to the custom headers, one header per line (not
+  comma-separated: see [above](#telling-the-gateway-which-repo-you-are-in)).
+  These reach subagents and Claude Code's side calls too:
 
   ```bash
-  export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>, x-tuneloop-synthetic: replay"
+  export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>
+  x-tuneloop-synthetic: replay"
   ```
 
 - **Codex:** `http_headers` in the provider block, beside what's already there:

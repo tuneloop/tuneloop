@@ -111,8 +111,12 @@ and candidates come only from picked sessions.
 
 Add a section, "Marking traffic that isn't developer work", with:
 
-- **Claude Code:** add it to the custom headers, comma-separated:
-  `ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: …, x-tuneloop-synthetic: replay"`.
+- **Claude Code:** add it to the custom headers, one per line:
+  `ANTHROPIC_CUSTOM_HEADERS=$'x-tuneloop-key: …\nx-tuneloop-synthetic: replay'`.
+  - Not comma-separated: Claude Code splits the variable on newlines only, so
+    `x-tuneloop-key: …, x-tuneloop-synthetic: replay` is one key header with
+    the rest in its value. The gateway refuses that key (401), and no
+    synthetic header is sent.
 - **Codex:** a static header in the provider block:
   `http_headers = { "x-tuneloop-synthetic" = "replay" }` under
   `[model_providers.tuneloop]`.
