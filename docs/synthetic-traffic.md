@@ -137,24 +137,10 @@ Add a section, "Marking traffic that isn't developer work", with:
   sessions become pickable. List the migration in `MIGRATIONS` in
   `crates/core/src/store.rs`, or prod never runs it.
 
-- **The Oct 9–22 replays: a one-off backfill after the deploy, not part of
-  the migration.** Their requests carry no header, so they can only be
-  inferred.
-  - **The rule:** the start commit (`git.start.commit` in the session
-    document) is 7 or more days older than `started_at`.
-    - In `tds-3`, this caught 38 of 40 sessions. The commits were 18–110 days
-      old, against a same-day commit for real work.
-    - `/root/` paths in the calls support it: replays run as root at the
-      original `/Users/...` path.
-  - **Sessions whose start commit no mirror holds** (13 of the 40) can't be
-    judged that way. Most are other people's repos from Oct 9–10. Whether to
-    mark those by date is the user's call.
-  - **Before writing anything:** list the sessions (id, start, commit age)
-    and get the user's OK.
-  - It's a one-off script, so it needs no red→green test.
-
-- **`tds-3` (`ds_h0yk92zm2gcz54j5`):** whether to discard it is the user's
-  call. It wasn't decided on 2026-11-04.
+- **Past replays are left unmarked (decided 2026-11-04).** The Oct 9–22
+  enterprise replays aren't backfilled, and `tds-3` is kept. Steering dataset
+  creation away from them is a dataset-creation UX change, which the user is
+  doing separately.
 
 ## Tests (red→green)
 
@@ -175,6 +161,9 @@ Add a section, "Marking traffic that isn't developer work", with:
 
 - **A flag on API keys:** rejected 2026-11-04. The header covers every client,
   and one mechanism is simpler.
+- **Inferring and marking past replays,** or deleting datasets mined from
+  them.
+- **The dataset-creation UX,** done separately.
 - **Stripping `x-tuneloop-*` headers from upstream requests.**
 - **Two miner gaps seen only on replay traffic so far:**
   - Claude Code skills that run as a forked subagent: the rebuild links
