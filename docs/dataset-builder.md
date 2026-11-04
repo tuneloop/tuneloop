@@ -97,6 +97,10 @@ Settled 2026-11-04:
    There is no separate repo facet: for a session with no such header, the
    repo is known only once a snapshot has resolved its start against the
    mirror, too late to filter on.
+   - **A header signal's values are typed, not picked.** It has no declared
+     values and can take any number of them, so the dialog offers a text
+     field rather than a list. Values are typed in full and matched exactly:
+     no globs and no suggestions.
 3. **No cap on tasks per session for mined tasks**, as today. Reused tasks are
    sampled by `spread`, which caps them at two per session as enterprise does.
 4. **A time range.** Today's presets stay, and a custom from–to range is
@@ -192,26 +196,20 @@ Gateway migration 042 (gateway ledger, like `datasets`; 041 is
   - **The frozen tasks in the range:** id, title, `task_type`, labels, repo,
     session, session start, and the owner's user id.
   - **The published signals,** read from `org_config_versions.compiled.signals`
-    at the active version. Each comes with its values: an `llm` signal's
-    declared ones in order, and a header signal's values seen in the range
-    (see below).
+    at the active version. Each has its name and method, and an `llm` signal
+    also has its declared values, in order.
   - **How many sessions in the range no dataset has mined yet,** so the
     dialog can say whether mining has anything to find.
 
   The client filters by owner and signals itself, as enterprise's does.
-- **A header signal's values.** A header signal has no declared values, so
-  the dialog can only offer values seen so far. For `repo`, that is every
-  distinct `x-tuneloop-repo` the range's requests carried (`requests.record
-  -> 'request_headers'`). That means reading every request in the range, and
-  the only index to narrow the read is `requests_received_at`, across every
-  organization. Step 3 times this query on prod-sized data. If it is too slow
-  for a dialog, the values come from a smaller source: the sessions' rebuilt
-  documents, or a column the rebuild fills.
 - **`POST /api/datasets`** takes `since` and `until` (each optional;
   `until` absent means open-ended) in place of `days`. It also gains two
   fields:
-  - `filters`: only published signals, and for an `llm` signal only its
-    declared values.
+  - `filters`: only published signals. An `llm` signal takes only its
+    declared values. A header signal takes any typed values, under the rule
+    the gateway applies to the header itself (signals.md §7): trimmed, at
+    most 200 characters, printable ASCII. A value the gateway would never
+    record can never match.
   - `tasks`: the ids of the reused sample, at most `size`.
 
   In one transaction it inserts the `datasets` row, then `dataset_tasks` from
@@ -289,9 +287,11 @@ From top to bottom:
 - **Sessions started:** 7d/30d/90d/All presets, plus "Custom" with
   from and to dates (to may be left open).
 - **Whose:** Everyone or one person, kept from today's form.
-- **One multi-select per published signal,** named after the signal,
-  defaulting to all values. `llm` values appear in declared order (task types
-  in `typeOrder`), header values as seen in the range.
+- **One multi-select per published `llm` signal,** named after the signal,
+  defaulting to all values, in declared order (task types in `typeOrder`).
+- **One text field per header signal,** named after it and empty by default,
+  which means any value. Each value is typed in full, and Enter adds it as a
+  chip.
 - **The tally:** "N frozen tasks match", and "S sessions in the range not
   mined yet".
 - **Tasks:** 30/60/120/240 chips plus a number field. They are **not capped
@@ -348,8 +348,6 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
        sandboxes;
      - the pool never shows another organization's tasks (an isolation
        test).
-   - **Timing check:** the header-values query is run against prod-sized
-     data.
 4. **The dialog, and filters on the list and page.** `spread` gets unit tests
    ported from enterprise's `shared/replay.test.ts`.
 
@@ -362,7 +360,8 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
 - **Top-ups:** a dataset short after round 1 mines a round 2. It ends at its
   size, or with a `short_reason`.
 - **Header signal:** an organization with a header signal `repo` can create a
-  dataset for one repo. Its mined tasks all carry that label.
+  dataset for one repo by typing its name. Its mined tasks all carry that
+  label.
 - **Time range:** a dataset with a closed range holds no task whose session
   started outside it.
 - **Re-runs:** in an organization with no rule on `complexity`, a turn
