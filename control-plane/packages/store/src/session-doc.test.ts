@@ -30,7 +30,14 @@ function doc(events: SessionEvent[], toolCalls: ToolCall[] = [], extra: Partial<
 const usage = { input: 1, output: 1, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 }
 
 function user(text: string, s: number, extra: Partial<SessionEvent> = {}): SessionEvent {
-  return { kind: 'user', ts: at(s), isSidechain: false, text, blocks: [{ type: 'text', text }], ...extra } as SessionEvent
+  return {
+    kind: 'user',
+    ts: at(s),
+    isSidechain: false,
+    text,
+    blocks: [{ type: 'text', text }],
+    ...extra,
+  } as SessionEvent
 }
 
 function results(ids: string[], s: number): SessionEvent {
@@ -43,23 +50,62 @@ function results(ids: string[], s: number): SessionEvent {
   }
 }
 
-function assistant(blocks: Extract<SessionEvent, { kind: 'assistant' }>['blocks'], s: number, extra = {}): SessionEvent {
-  return { kind: 'assistant', ts: at(s), isSidechain: false, model: 'claude-opus-5', blocks, usage, costUsd: 0.01, ...extra }
+function assistant(
+  blocks: Extract<SessionEvent, { kind: 'assistant' }>['blocks'],
+  s: number,
+  extra = {},
+): SessionEvent {
+  return {
+    kind: 'assistant',
+    ts: at(s),
+    isSidechain: false,
+    model: 'claude-opus-5',
+    blocks,
+    usage,
+    costUsd: 0.01,
+    ...extra,
+  }
 }
 
-function call(id: string, name: string, action: ToolCall['action'], input: unknown, result: ToolCall['result'], target: ToolCall['target'] = {}): ToolCall {
+function call(
+  id: string,
+  name: string,
+  action: ToolCall['action'],
+  input: unknown,
+  result: ToolCall['result'],
+  target: ToolCall['target'] = {},
+): ToolCall {
   return { id, name, action, input, target, result, isSidechain: false }
 }
 
 describe('turns', () => {
   it('a prompt is shown without its reminders, and a message of only tool results is not a turn', () => {
     const t = buildTranscript(
-      doc([
-        user('<system-reminder>CLAUDE.md says…</system-reminder>\nfix the flaky test', 0),
-        assistant([{ type: 'thinking', text: 'look first' }, { type: 'text', text: 'Reading.' }, { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'a.rs' } }], 1),
-        results(['tu_1'], 2),
-        assistant([{ type: 'text', text: 'Fixed.' }], 3),
-      ], [call('tu_1', 'Read', 'file_read', { file_path: 'a.rs' }, { ok: true, isError: false, raw: 'fn a() {}' }, { paths: ['a.rs'] })]),
+      doc(
+        [
+          user('<system-reminder>CLAUDE.md says…</system-reminder>\nfix the flaky test', 0),
+          assistant(
+            [
+              { type: 'thinking', text: 'look first' },
+              { type: 'text', text: 'Reading.' },
+              { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'a.rs' } },
+            ],
+            1,
+          ),
+          results(['tu_1'], 2),
+          assistant([{ type: 'text', text: 'Fixed.' }], 3),
+        ],
+        [
+          call(
+            'tu_1',
+            'Read',
+            'file_read',
+            { file_path: 'a.rs' },
+            { ok: true, isError: false, raw: 'fn a() {}' },
+            { paths: ['a.rs'] },
+          ),
+        ],
+      ),
     )
     expect(t.turns.map((x) => [x.role, x.text])).toEqual([
       ['user', 'fix the flaky test'],
@@ -88,14 +134,31 @@ describe('turns', () => {
       doc(
         [
           user('run it', 0),
-          assistant([
-            { type: 'tool_use', id: 'tu_ok', name: 'Bash', input: { command: 'ls' } },
-            { type: 'tool_use', id: 'tu_bad', name: 'Bash', input: { command: 'make' } },
-          ], 1),
+          assistant(
+            [
+              { type: 'tool_use', id: 'tu_ok', name: 'Bash', input: { command: 'ls' } },
+              { type: 'tool_use', id: 'tu_bad', name: 'Bash', input: { command: 'make' } },
+            ],
+            1,
+          ),
         ],
         [
-          call('tu_ok', 'Bash', 'shell', { command: 'ls' }, { ok: true, isError: false, raw: { stdout: 'a.rs', stderr: '' } }, { command: 'ls' }),
-          call('tu_bad', 'Bash', 'shell', { command: 'make' }, { ok: false, isError: true, raw: 'Exit code 2\nmake: *** No rule' }, { command: 'make' }),
+          call(
+            'tu_ok',
+            'Bash',
+            'shell',
+            { command: 'ls' },
+            { ok: true, isError: false, raw: { stdout: 'a.rs', stderr: '' } },
+            { command: 'ls' },
+          ),
+          call(
+            'tu_bad',
+            'Bash',
+            'shell',
+            { command: 'make' },
+            { ok: false, isError: true, raw: 'Exit code 2\nmake: *** No rule' },
+            { command: 'make' },
+          ),
         ],
       ),
     )
@@ -110,11 +173,39 @@ describe('turns', () => {
       doc(
         [
           user('audit the spool', 0),
-          assistant([{ type: 'tool_use', id: 'SPAWN1', name: 'Agent', input: { prompt: 'audit the spool', description: 'spool audit' } }], 1),
-          { kind: 'user', ts: at(2), isSidechain: true, agentId: 'agent-1', text: 'audit the spool', blocks: [{ type: 'text', text: 'audit the spool' }] },
-          assistant([{ type: 'text', text: 'Same race at spool.rs:88.' }], 3, { isSidechain: true, agentId: 'agent-1' }),
+          assistant(
+            [
+              {
+                type: 'tool_use',
+                id: 'SPAWN1',
+                name: 'Agent',
+                input: { prompt: 'audit the spool', description: 'spool audit' },
+              },
+            ],
+            1,
+          ),
+          {
+            kind: 'user',
+            ts: at(2),
+            isSidechain: true,
+            agentId: 'agent-1',
+            text: 'audit the spool',
+            blocks: [{ type: 'text', text: 'audit the spool' }],
+          },
+          assistant([{ type: 'text', text: 'Same race at spool.rs:88.' }], 3, {
+            isSidechain: true,
+            agentId: 'agent-1',
+          }),
         ],
-        [call('SPAWN1', 'Agent', 'task_spawn', { prompt: 'audit the spool' }, { ok: true, isError: false, raw: 'done' })],
+        [
+          call(
+            'SPAWN1',
+            'Agent',
+            'task_spawn',
+            { prompt: 'audit the spool' },
+            { ok: true, isError: false, raw: 'done' },
+          ),
+        ],
         { subagents: [{ agentId: 'agent-1', agentType: 'Explore', description: 'spool audit', toolUseId: 'SPAWN1' }] },
       ),
     )
@@ -123,7 +214,9 @@ describe('turns', () => {
       ['user', true, 'agent-1'],
       ['assistant', true, 'agent-1'],
     ])
-    expect(t.subagents).toEqual([{ agentId: 'agent-1', agentType: 'Explore', description: 'spool audit', toolUseId: 'SPAWN1' }])
+    expect(t.subagents).toEqual([
+      { agentId: 'agent-1', agentType: 'Explore', description: 'spool audit', toolUseId: 'SPAWN1' },
+    ])
   })
 
   it('a rewind, a compaction or a break is a mark in its thread; a context note is not shown', () => {
@@ -149,7 +242,8 @@ describe('turns', () => {
 
 describe('rewinds', () => {
   it('a branch mark says which turn the new branch continues from, by the next message’s parent', () => {
-    const ids = (e: SessionEvent, uuid: string, parentUuid?: string) => ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
+    const ids = (e: SessionEvent, uuid: string, parentUuid?: string) =>
+      ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
     const t = buildTranscript(
       doc([
         ids(user('fix the writer', 0), 'main.0'),
@@ -186,7 +280,14 @@ describe('rewinds', () => {
         assistant([{ type: 'text', text: 'a' }], 2, gone),
         { kind: 'system', ts: at(3), isSidechain: false, subtype: 'history_branch', abandoned: true },
         // A note no turn shows adds nothing, abandoned or not.
-        { kind: 'system', ts: at(3), isSidechain: false, subtype: 'context', text: 'AGENTS.md: be terse', abandoned: true },
+        {
+          kind: 'system',
+          ts: at(3),
+          isSidechain: false,
+          subtype: 'context',
+          text: 'AGENTS.md: be terse',
+          abandoned: true,
+        },
         user('B', 4),
       ]),
     )
@@ -194,7 +295,8 @@ describe('rewinds', () => {
   })
 
   it('a hidden message at the start of the new branch leads back to its parent’s turn, not the latest one', () => {
-    const ids = (e: SessionEvent, uuid: string, parentUuid?: string) => ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
+    const ids = (e: SessionEvent, uuid: string, parentUuid?: string) =>
+      ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
     const t = buildTranscript(
       doc([
         ids(user('fix the writer', 0), 'main.0'),
@@ -203,7 +305,11 @@ describe('rewinds', () => {
         ids(assistant([{ type: 'text', text: 'Tests pass.' }], 3), 'main.3', 'main.2'),
         { kind: 'system', ts: at(4), isSidechain: false, subtype: 'history_branch' },
         // A note the new branch's request carried first, which no turn shows.
-        ids({ kind: 'system', ts: at(4), isSidechain: false, subtype: 'context', text: 'AGENTS.md: be terse' }, 'main.5', 'main.1'),
+        ids(
+          { kind: 'system', ts: at(4), isSidechain: false, subtype: 'context', text: 'AGENTS.md: be terse' },
+          'main.5',
+          'main.1',
+        ),
         ids(user('now the docs', 4), 'main.6', 'main.5'),
       ]),
     )
@@ -230,7 +336,14 @@ describe('edits', () => {
     '+new',
     '*** End Patch',
   ].join('\n')
-  const codexPatch = call('c_p', 'exec_command', 'file_write', patch, { ok: true, isError: false, raw: 'Done!' }, { paths: ['src/new.rs', 'src/b.rs'] })
+  const codexPatch = call(
+    'c_p',
+    'exec_command',
+    'file_write',
+    patch,
+    { ok: true, isError: false, raw: 'Done!' },
+    { paths: ['src/new.rs', 'src/b.rs'] },
+  )
 
   it('an edit is shown as a diff, and a Codex patch as one diff per file', () => {
     const t = buildTranscript(
@@ -238,12 +351,18 @@ describe('edits', () => {
         [
           user('bump x', 0),
           assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 1),
-          assistant([{ type: 'tool_use', id: 'c_p', name: 'exec_command', input: { cmd: "apply_patch <<'PATCH'\n…" } }], 2),
+          assistant(
+            [{ type: 'tool_use', id: 'c_p', name: 'exec_command', input: { cmd: "apply_patch <<'PATCH'\n…" } }],
+            2,
+          ),
         ],
         [edit, codexPatch],
       ),
     )
-    expect(t.turns[1]!.tools[0]).toMatchObject({ command: 'src/a.rs', hunks: [{ del: 'let x = 1;', ins: 'let x = 2;' }] })
+    expect(t.turns[1]!.tools[0]).toMatchObject({
+      command: 'src/a.rs',
+      hunks: [{ del: 'let x = 1;', ins: 'let x = 2;' }],
+    })
     expect(t.turns[2]!.tools[0]).toMatchObject({
       command: '2 files changed',
       fileDiffs: [
@@ -261,7 +380,13 @@ describe('edits', () => {
           user('bump x', 0),
           assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 1),
           user('<command-name>/clear</command-name>', 2),
-          assistant([{ type: 'tool_use', id: 'tu_f', name: 'Edit', input: edit.input }, { type: 'tool_use', id: 'c_p', name: 'exec_command', input: {} }], 3),
+          assistant(
+            [
+              { type: 'tool_use', id: 'tu_f', name: 'Edit', input: edit.input },
+              { type: 'tool_use', id: 'c_p', name: 'exec_command', input: {} },
+            ],
+            3,
+          ),
         ],
         [edit, failed, codexPatch],
       ),

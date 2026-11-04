@@ -18,10 +18,9 @@ import { snapshotCases } from './snapshots'
 describe('the compiled-snapshot fixture', () => {
   it('matches what the compiler would write now', () => {
     const onDisk = readFileSync(FIXTURE_PATH, 'utf8')
-    expect(
-      onDisk,
-      'the fixture is stale -- run `pnpm emit-snapshots` in control-plane/ and commit the result',
-    ).toBe(fixtureContents())
+    expect(onDisk, 'the fixture is stale -- run `pnpm emit-snapshots` in control-plane/ and commit the result').toBe(
+      fixtureContents(),
+    )
   })
 
   it('carries the facts the Rust side checks, not only a verdict', () => {
@@ -37,7 +36,9 @@ describe('the compiled-snapshot fixture', () => {
   })
 
   it('covers at least fifteen distinct refusals', () => {
-    const refusals = snapshotCases().map((c) => c.expect).filter((k) => k !== 'ok')
+    const refusals = snapshotCases()
+      .map((c) => c.expect)
+      .filter((k) => k !== 'ok')
     expect(new Set(refusals).size).toBe(refusals.length)
     expect(refusals.length).toBeGreaterThanOrEqual(15)
   })

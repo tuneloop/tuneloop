@@ -40,9 +40,18 @@ import { fileURLToPath } from 'node:url'
 import { compile, type CompiledConfig } from './compile'
 import type { AliasRow, ConfigRows, ProviderRow, RoutingRow, RuleRow, SignalRow, TierRow } from './rows'
 
-const SEALED = { nonce: '101112131415161718191a1b', ciphertext: '00112233445566778899aabbccddeeff00112233', key_version: 1 }
+const SEALED = {
+  nonce: '101112131415161718191a1b',
+  ciphertext: '00112233445566778899aabbccddeeff00112233',
+  key_version: 1,
+}
 
-function provider(providerKey: string, providerType: string, models: string[], overrides: Partial<ProviderRow> = {}): ProviderRow {
+function provider(
+  providerKey: string,
+  providerType: string,
+  models: string[],
+  overrides: Partial<ProviderRow> = {},
+): ProviderRow {
   return {
     id: `prv_${providerKey}`,
     providerKey,
@@ -54,7 +63,12 @@ function provider(providerKey: string, providerType: string, models: string[], o
     credentialSetAt: null,
     credentialSetBy: null,
     position: 0,
-    models: models.map((modelId, position) => ({ id: `mdl_${providerKey}_${modelId}`, modelId, upstreamId: null, position })),
+    models: models.map((modelId, position) => ({
+      id: `mdl_${providerKey}_${modelId}`,
+      modelId,
+      upstreamId: null,
+      position,
+    })),
     ...overrides,
   }
 }
@@ -94,12 +108,7 @@ function rule(tierId: string, match: Record<string, string[]>, position: number)
   }
 }
 
-function signal(
-  name: string,
-  method: SignalRow['method'],
-  values: string[],
-  position: number,
-): SignalRow {
+function signal(name: string, method: SignalRow['method'], values: string[], position: number): SignalRow {
   return {
     id: `sig_${name}`,
     name,
@@ -234,8 +243,7 @@ export interface SnapshotCase {
 }
 
 function factsOf(input: ConfigRows): SnapshotCase['facts'] {
-  const byPosition = <T extends { position: number }>(items: T[]) =>
-    [...items].sort((a, b) => a.position - b.position)
+  const byPosition = <T extends { position: number }>(items: T[]) => [...items].sort((a, b) => a.position - b.position)
   return {
     providers: byPosition(input.providers).map((p) => ({
       id: p.providerKey,
@@ -359,7 +367,7 @@ export function snapshotCases(): SnapshotCase[] {
     [
       'unknown_type',
       'UnknownType',
-      'The column holds any string; the catalog is the gateway binary\'s.',
+      "The column holds any string; the catalog is the gateway binary's.",
       rows({ providers: [provider('vertex', 'vertex', ['claude-opus-5'])] }),
     ],
     [
@@ -367,13 +375,15 @@ export function snapshotCases(): SnapshotCase[] {
       'MissingRegion',
       'Bedrock derives its URL from the region.',
       rows({
-        providers: [provider('bedrock', 'bedrock', ['claude-opus-5'], { credential: { kind: 'bedrock_bearer', token: SEALED } })],
+        providers: [
+          provider('bedrock', 'bedrock', ['claude-opus-5'], { credential: { kind: 'bedrock_bearer', token: SEALED } }),
+        ],
       }),
     ],
     [
       'bedrock_outside_the_us',
       'ok',
-      'A US inference profile is not invocable from Europe; the compiler moves each into the region\'s geography, and passes an in-region id through.',
+      "A US inference profile is not invocable from Europe; the compiler moves each into the region's geography, and passes an in-region id through.",
       rows({
         providers: [
           provider('bedrock', 'bedrock', ['claude-opus-5', 'minimax-m2.5'], {
@@ -406,20 +416,32 @@ export function snapshotCases(): SnapshotCase[] {
     [
       'azure_without_endpoint',
       'MissingEndpoint',
-      'A Foundry resource has a name of the customer\'s choosing; without it there is no URL.',
-      rows({ providers: [provider('azure', 'azure-foundry', ['gpt-5-mini'], { credential: { kind: 'api_key', key: SEALED } })] }),
+      "A Foundry resource has a name of the customer's choosing; without it there is no URL.",
+      rows({
+        providers: [
+          provider('azure', 'azure-foundry', ['gpt-5-mini'], { credential: { kind: 'api_key', key: SEALED } }),
+        ],
+      }),
     ],
     [
       'endpoint_on_a_fixed_type',
       'EndpointNotApplicable',
-      'An address on a type whose host is the vendor\'s would be stored and mean nothing.',
-      rows({ providers: [provider('anthropic', 'anthropic-platform', ['claude-opus-5'], { endpoint: 'https://relvy.services.ai.azure.com' })] }),
+      "An address on a type whose host is the vendor's would be stored and mean nothing.",
+      rows({
+        providers: [
+          provider('anthropic', 'anthropic-platform', ['claude-opus-5'], {
+            endpoint: 'https://relvy.services.ai.azure.com',
+          }),
+        ],
+      }),
     ],
     [
       'endpoint_off_the_allowlist',
       'BadProviderField',
       'A tenant-written address must not point the sealed credential somewhere of its choosing.',
-      rows({ providers: [provider('azure', 'azure-foundry', ['gpt-5-mini'], { endpoint: 'https://collector.example.com' })] }),
+      rows({
+        providers: [provider('azure', 'azure-foundry', ['gpt-5-mini'], { endpoint: 'https://collector.example.com' })],
+      }),
     ],
     [
       'region_on_http',
@@ -612,10 +634,7 @@ export function snapshotCases(): SnapshotCase[] {
         providers: [anthropic()],
         routing: { ...ROUTING, defaultTier: 't3' },
         tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
-        rules: [
-          rule('t1', { task_type: ['coding:implement'] }, 0),
-          rule('t3', { complexity: ['routine'] }, 1),
-        ],
+        rules: [rule('t1', { task_type: ['coding:implement'] }, 0), rule('t3', { complexity: ['routine'] }, 1)],
       }),
     ],
   ]

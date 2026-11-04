@@ -9,7 +9,10 @@ import { describe, expect, it } from 'vitest'
 import { loadServerConfig } from './config'
 
 const withProviders = (value: string | undefined) =>
-  loadServerConfig({ DATABASE_URL: 'postgres://cp.test/db', ...(value === undefined ? {} : { SANDBOX_PROVIDERS: value }) })
+  loadServerConfig({
+    DATABASE_URL: 'postgres://cp.test/db',
+    ...(value === undefined ? {} : { SANDBOX_PROVIDERS: value }),
+  })
 
 describe('SANDBOX_PROVIDERS', () => {
   it('offers none when unset or empty', () => {
@@ -32,7 +35,10 @@ describe('SANDBOX_PROVIDERS', () => {
 
 describe('SANDBOX_BASE_IMAGE', () => {
   const withImage = (value: string | undefined) =>
-    loadServerConfig({ DATABASE_URL: 'postgres://cp.test/db', ...(value === undefined ? {} : { SANDBOX_BASE_IMAGE: value }) })
+    loadServerConfig({
+      DATABASE_URL: 'postgres://cp.test/db',
+      ...(value === undefined ? {} : { SANDBOX_BASE_IMAGE: value }),
+    })
 
   it('is our published image when unset or empty', () => {
     expect(withImage(undefined).defaultBaseImage).toBe('ghcr.io/tuneloop/sandbox:1')

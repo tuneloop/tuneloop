@@ -8,7 +8,8 @@ import { AuthShell } from '@/components/AuthShell'
 import { queryParam } from '@/router'
 
 /** Registered on GitHub and then refused here: the App made there is unused. */
-const ORPHANED = 'The App just created on GitHub is not used; delete it under your GitHub organization’s Developer settings.'
+const ORPHANED =
+  'The App just created on GitHub is not used; delete it under your GitHub organization’s Developer settings.'
 
 const OUTCOMES: Record<string, { title: string; description: string; body: string }> = {
   installed: {

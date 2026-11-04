@@ -140,7 +140,10 @@ export interface SourceLocation {
  * other kind: a document that parsed and says something unacceptable.
  */
 export class SourceParseError extends Error {
-  constructor(message: string, readonly location: SourceLocation | null) {
+  constructor(
+    message: string,
+    readonly location: SourceLocation | null,
+  ) {
     super(message)
     this.name = 'SourceParseError'
   }
@@ -172,7 +175,10 @@ export interface Validator {
 
 /** A provider in a pasted document that no provider type matches. */
 export class ConversionRefused extends Error {
-  constructor(message: string, readonly path: string) {
+  constructor(
+    message: string,
+    readonly path: string,
+  ) {
     super(message)
     this.name = 'ConversionRefused'
   }
@@ -189,7 +195,10 @@ export class ConversionRefused extends Error {
  * every gateway.
  */
 export class ValidatorUnavailable extends Error {
-  constructor(message: string, readonly cause?: unknown) {
+  constructor(
+    message: string,
+    readonly cause?: unknown,
+  ) {
     super(message)
     this.name = 'ValidatorUnavailable'
   }
@@ -279,11 +288,7 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
       return answer.document
     },
     async convert(document) {
-      const answer = await call<{ document: unknown; notes?: string[] }>(
-        '/internal/config/convert',
-        { document },
-        true,
-      )
+      const answer = await call<{ document: unknown; notes?: string[] }>('/internal/config/convert', { document }, true)
       return { document: answer.document, notes: answer.notes ?? [] }
     },
   }

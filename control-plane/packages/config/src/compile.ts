@@ -83,9 +83,7 @@ export function compile(rows: ConfigRows): CompiledConfig {
         .sort((a, b) => a.position - b.position)
         .map((tier) => ({
           id: tier.tierId,
-          options: [...tier.options]
-            .sort((a, b) => a.position - b.position)
-            .map((option) => ({ model: option.model })),
+          options: [...tier.options].sort((a, b) => a.position - b.position).map((option) => ({ model: option.model })),
         })),
       rules: [...rows.rules]
         .sort((a, b) => a.position - b.position)
@@ -162,10 +160,7 @@ export function compile(rows: ConfigRows): CompiledConfig {
  * three empty arrays should be refused for matching nothing rather than look
  * like it stated three dimensions.
  */
-function compileMatch(rule: {
-  matchHarnessPrompt: string[]
-  matches: RuleMatchRow[]
-}): Record<string, string[]> {
+function compileMatch(rule: { matchHarnessPrompt: string[]; matches: RuleMatchRow[] }): Record<string, string[]> {
   const match: Record<string, string[]> = {}
   for (const row of byPosition(rule.matches)) {
     if (row.patterns.length > 0) match[row.signalName] = row.patterns

@@ -146,10 +146,7 @@ describe('a whole document', () => {
     const { rows } = await draft()
     expect(rows.providers.map((p) => p.providerKey)).toEqual(['anthropic', 'bedrock', 'metered'])
     expect(rows.tiers.map((t) => t.tierId)).toEqual(['t1', 't3'])
-    expect(rows.tiers[1]!.options.map((o) => o.model)).toEqual([
-      'anthropic/claude-opus-5',
-      'bedrock/claude-opus-5',
-    ])
+    expect(rows.tiers[1]!.options.map((o) => o.model)).toEqual(['anthropic/claude-opus-5', 'bedrock/claude-opus-5'])
 
     // Reversed, and the rows follow rather than keeping the first order.
     const reversed = {
@@ -181,9 +178,7 @@ describe('credentials', () => {
     // A second import of the same document, with an edit somewhere else.
     const edited = {
       ...FULL,
-      providers: FULL.providers.map((p) =>
-        p.id === 'anthropic' ? { ...p, models: ['claude-opus-5'] } : p,
-      ),
+      providers: FULL.providers.map((p) => (p.id === 'anthropic' ? { ...p, models: ['claude-opus-5'] } : p)),
     }
     expect((await importDoc(owner, edited)).statusCode).toBe(200)
 
@@ -195,7 +190,7 @@ describe('credentials', () => {
     expect(same.models.map((m) => m.modelId)).toEqual(['claude-opus-5'])
   })
 
-  it('are reported as missing, except where the type forwards the caller\'s own', async () => {
+  it("are reported as missing, except where the type forwards the caller's own", async () => {
     const res = await importDoc(owner, {
       providers: [
         { id: 'fresh', type: 'anthropic-platform', models: ['claude-opus-5'] },
@@ -223,9 +218,7 @@ describe('credentials', () => {
     })
 
     const res = await importDoc(owner, {
-      providers: [
-        { id: 'flip', type: 'bedrock', region: 'us-east-1', models: ['claude-opus-5'] },
-      ],
+      providers: [{ id: 'flip', type: 'bedrock', region: 'us-east-1', models: ['claude-opus-5'] }],
     })
     expect(res.statusCode).toBe(409)
     expect((res.json() as { error: string }).error).toContain('flip')
@@ -278,9 +271,7 @@ describe('nothing is written unless everything is', () => {
     expect((res.json() as { error: string }).error).toContain('unique')
 
     const after = await draft()
-    expect(after.rows.providers.map((p) => p.providerKey)).toEqual(
-      before.rows.providers.map((p) => p.providerKey),
-    )
+    expect(after.rows.providers.map((p) => p.providerKey)).toEqual(before.rows.providers.map((p) => p.providerKey))
   })
 
   it('writes nothing on a dry run, and says what it would have produced', async () => {
@@ -325,9 +316,7 @@ describe('sections', () => {
     expect(res.statusCode).toBe(200)
 
     const after = await draft()
-    expect(after.rows.providers.map((p) => p.providerKey)).toEqual(
-      before.rows.providers.map((p) => p.providerKey),
-    )
+    expect(after.rows.providers.map((p) => p.providerKey)).toEqual(before.rows.providers.map((p) => p.providerKey))
     expect(after.rows.tiers.map((t) => t.tierId)).toEqual(['t1'])
     expect(after.rows.rules).toHaveLength(0)
     // The classifier was on the old routing row and the new document does not
@@ -338,9 +327,7 @@ describe('sections', () => {
   it('leaves routing alone when only providers are pasted', async () => {
     await importDoc(owner, FULL)
     const res = await importDoc(owner, {
-      providers: [
-        { id: 'anthropic', type: 'anthropic-subscription', models: ['claude-opus-5'] },
-      ],
+      providers: [{ id: 'anthropic', type: 'anthropic-subscription', models: ['claude-opus-5'] }],
     })
     expect(res.statusCode).toBe(200)
     const after = await draft()
@@ -367,7 +354,9 @@ describe('refusals a person can act on', () => {
 
   it('names the unknown key rather than refusing the document in general', async () => {
     const res = await importDoc(owner, {
-      providers: [{ id: 'anthropic', type: 'anthropic-platform', models: ['claude-opus-5'], base_url: 'https://x.test' }],
+      providers: [
+        { id: 'anthropic', type: 'anthropic-platform', models: ['claude-opus-5'], base_url: 'https://x.test' },
+      ],
     })
     expect(res.statusCode).toBe(422)
     const body = res.json() as { error: string; stage: string }

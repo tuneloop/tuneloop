@@ -399,8 +399,7 @@ export const config = {
   vocabulary: () => api.get<Vocabulary>('/api/config/vocabulary'),
   /** `dryRun` writes, validates and rolls back, so the preview is produced by
    * the same path that would apply it rather than by a second one. */
-  import: (source: string, dryRun: boolean) =>
-    api.post<ImportResult>('/api/config/import', { source, dryRun }),
+  import: (source: string, dryRun: boolean) => api.post<ImportResult>('/api/config/import', { source, dryRun }),
   draft: () => api.get<Draft>('/api/config/draft'),
   validate: () => api.post<ValidateResult>('/api/config/validate'),
   publish: (label: string | null) =>
@@ -416,12 +415,8 @@ export const config = {
   deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
 
   setCredential: (id: string, body: CredentialBody) =>
-    api.post<{ credentialSet: true; credentialKind: CredentialKind }>(
-      `/api/providers/${id}/credential`,
-      body,
-    ),
-  clearCredential: (id: string) =>
-    api.post<{ credentialSet: false }>(`/api/providers/${id}/credential/delete`),
+    api.post<{ credentialSet: true; credentialKind: CredentialKind }>(`/api/providers/${id}/credential`, body),
+  clearCredential: (id: string) => api.post<{ credentialSet: false }>(`/api/providers/${id}/credential/delete`),
 
   enableRouting: () => api.post<{ created: boolean }>('/api/routing/enable'),
   disableRouting: () => api.post<{ ok: true }>('/api/routing/disable'),
@@ -594,9 +589,7 @@ export interface RequestCursor {
 
 export const usage = {
   report: (window: { from: string; to: string }) =>
-    api.get<UsageReport>(
-      `/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`,
-    ),
+    api.get<UsageReport>(`/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`),
   requests: (window: { from: string; to: string }, cursor?: RequestCursor | null) =>
     api.get<{ requests: UsageRequest[]; nextCursor: RequestCursor | null }>(
       `/api/usage/requests?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}` +
@@ -764,14 +757,7 @@ export interface DatasetTask {
 export type TaskStage = 'snapshot' | 'draft' | 'verify' | 'fix' | 'freeze' | 'frozen'
 /** What came of it there. */
 export type TaskStatus =
-  | 'waiting'
-  | 'running'
-  | 'retrying'
-  | 'gave_up'
-  | 'dropped'
-  | 'out_of_rounds'
-  | 'unchanged'
-  | 'frozen'
+  'waiting' | 'running' | 'retrying' | 'gave_up' | 'dropped' | 'out_of_rounds' | 'unchanged' | 'frozen'
 
 /** One of a dataset's tasks in mining: a candidate, or a span a fix made of one, and where it stands. */
 export interface TaskProgress {
@@ -1011,7 +997,9 @@ export const github = {
   revokeLink: () => api.post<{ revoked: boolean }>('/api/github/links/revoke'),
   /** Public: what a setup link says. */
   previewLink: (link: string) =>
-    api.get<{ org: string; by: string; expiresAt: string }>(`/api/github/links/preview?link=${encodeURIComponent(link)}`),
+    api.get<{ org: string; by: string; expiresAt: string }>(
+      `/api/github/links/preview?link=${encodeURIComponent(link)}`,
+    ),
   /** Public: begin the manifest flow from a setup link. */
   setupFromLink: (link: string, githubOrg: string | null) =>
     api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/links/setup', { link, githubOrg }),

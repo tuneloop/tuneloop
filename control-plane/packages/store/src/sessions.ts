@@ -13,7 +13,14 @@
  */
 import { gunzipSync } from 'node:zlib'
 import type { DB } from './db'
-import { buildTranscript, fileChanges, type FileEdit, type SessionDoc, type TokenUsage, type Transcript } from './session-doc'
+import {
+  buildTranscript,
+  fileChanges,
+  type FileEdit,
+  type SessionDoc,
+  type TokenUsage,
+  type Transcript,
+} from './session-doc'
 
 export interface SessionOwner {
   id: string
@@ -100,7 +107,11 @@ function literal(q: string): string {
  * An organization's rebuilt sessions, newest first. Keyset paginated on
  * `(started_at, session_id)`, the `sessions_org_started` index's order.
  */
-export async function listSessions(db: DB, orgId: string, options: SessionListOptions = {}): Promise<SessionListItem[]> {
+export async function listSessions(
+  db: DB,
+  orgId: string,
+  options: SessionListOptions = {},
+): Promise<SessionListItem[]> {
   const limit = Math.min(Math.max(options.limit ?? 50, 1), 200)
   const params: unknown[] = [orgId]
   const where = ['s.org_id = $1', REBUILT]

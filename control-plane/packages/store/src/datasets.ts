@@ -81,14 +81,7 @@ export interface DatasetTask {
 export type TaskStage = 'snapshot' | 'draft' | 'verify' | 'fix' | 'freeze' | 'frozen'
 /** What came of it there (`tr_task_progress.status`). */
 export type TaskStatus =
-  | 'waiting'
-  | 'running'
-  | 'retrying'
-  | 'gave_up'
-  | 'dropped'
-  | 'out_of_rounds'
-  | 'unchanged'
-  | 'frozen'
+  'waiting' | 'running' | 'retrying' | 'gave_up' | 'dropped' | 'out_of_rounds' | 'unchanged' | 'frozen'
 
 /**
  * One of a dataset's tasks in mining: a candidate the segmenter cut, or a
@@ -248,10 +241,10 @@ export async function listDatasets(db: DB, orgId: string): Promise<DatasetListIt
  * spans fixes made of them. Null when there is none.
  */
 export async function loadDataset(db: DB, orgId: string, id: string): Promise<DatasetDetail | null> {
-  const row = await db.get<Row>(
-    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 AND d.id = $2`,
-    [orgId, id],
-  )
+  const row = await db.get<Row>(`SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 AND d.id = $2`, [
+    orgId,
+    id,
+  ])
   if (!row) return null
   const tasks = await db.all<DatasetTask & { frozenAt: Date }>(
     `SELECT t.id, ${TASK_TITLE} AS title, t.task_type AS "taskType", t.labels ->> 'complexity' AS complexity, t.repo,
@@ -291,9 +284,6 @@ export async function loadDataset(db: DB, orgId: string, id: string): Promise<Da
 
 /** The ids among `userIds` that are people in the organization. */
 export async function peopleIn(db: DB, orgId: string, userIds: string[]): Promise<string[]> {
-  const rows = await db.all<{ id: string }>(`SELECT id FROM users WHERE org_id = $1 AND id = ANY($2)`, [
-    orgId,
-    userIds,
-  ])
+  const rows = await db.all<{ id: string }>(`SELECT id FROM users WHERE org_id = $1 AND id = ANY($2)`, [orgId, userIds])
   return rows.map((r) => r.id)
 }

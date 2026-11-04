@@ -9,7 +9,15 @@
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { canReadAllSessions, fileChanges, listSessions, loadSession, viewOf, type DB, type Viewer } from '@tuneloop/cp-store'
+import {
+  canReadAllSessions,
+  fileChanges,
+  listSessions,
+  loadSession,
+  viewOf,
+  type DB,
+  type Viewer,
+} from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 
@@ -90,7 +98,8 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
     return reply.send({
       sessions: rows,
       // Null on a short page, which is how a caller knows to stop.
-      nextCursor: rows.length === query.limit && last?.startedAt ? { beforeAt: last.startedAt, beforeId: last.id } : null,
+      nextCursor:
+        rows.length === query.limit && last?.startedAt ? { beforeAt: last.startedAt, beforeId: last.id } : null,
     })
   })
 

@@ -24,11 +24,16 @@ const span = (over: Partial<TaskSpan> = {}): TaskSpan => ({
 
 describe('placeTask', () => {
   const thread = items([
-    prompt('q1'), reply(), // 0, 1: before the task
-    prompt('q2'), reply(), // 2: its first message
-    prompt('q3'), reply(), // 4: its last request
-    prompt(), reply(), // 6: a message no request carried first (an interrupt's): still the last request's
-    prompt('q4'), reply(), // 8: the next prompt, after the task
+    prompt('q1'),
+    reply(), // 0, 1: before the task
+    prompt('q2'),
+    reply(), // 2: its first message
+    prompt('q3'),
+    reply(), // 4: its last request
+    prompt(),
+    reply(), // 6: a message no request carried first (an interrupt's): still the last request's
+    prompt('q4'),
+    reply(), // 8: the next prompt, after the task
   ])
 
   it('runs from its first request to the next prompt after its last', () => {

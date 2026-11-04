@@ -117,7 +117,8 @@ export function renderTaskSession(box: HTMLElement, bar: HTMLElement, detail: Se
     const fromBottom = box.scrollHeight - box.scrollTop
     const shown = items.slice(from, to)
     const turnMarks: TurnMarks = {
-      before: (gi) => (gi === startGi ? sep('bmSessStart', 'Task starts') : gi === endGi ? sep('bmSessEnd', 'Task ends', true) : ''),
+      before: (gi) =>
+        gi === startGi ? sep('bmSessStart', 'Task starts') : gi === endGi ? sep('bmSessEnd', 'Task ends', true) : '',
       tag: (gi) => (gi === startGi ? 'first message' : follow.has(gi) ? 'follow-up ' + follow.get(gi) : ''),
       cls: (gi) => (inTask(gi) ? 'tx-in-task' : 'tx-out-task'),
       after: (gi) => {
@@ -198,7 +199,15 @@ export function renderTaskSession(box: HTMLElement, bar: HTMLElement, detail: Se
     chips.push([`Follow-up ${f.n} · prompt #${n}`, () => jump(f.k)])
   }
   if (marks.end < items.length) chips.push(['Task ends', () => jump(marks.end, 'bmSessEnd')])
-  bar.innerHTML = chips.length > 1 ? chips.map(([label], i) => '<button type="button" class="tx-jump-chip" data-jump="' + i + '">' + esc(label) + '</button>').join('') : ''
+  bar.innerHTML =
+    chips.length > 1
+      ? chips
+          .map(
+            ([label], i) =>
+              '<button type="button" class="tx-jump-chip" data-jump="' + i + '">' + esc(label) + '</button>',
+          )
+          .join('')
+      : ''
   for (const b of Array.from(bar.querySelectorAll<HTMLElement>('[data-jump]'))) {
     b.onclick = () => chips[Number(b.getAttribute('data-jump'))]![1]()
   }

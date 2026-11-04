@@ -40,11 +40,7 @@ export interface ProviderIdentity {
  * type's transport decides which kinds are acceptable -- an HTTP provider takes
  * an API key and a Bedrock one does not.
  */
-export async function findProvider(
-  db: DB,
-  orgId: string,
-  providerId: string,
-): Promise<ProviderIdentity | null> {
+export async function findProvider(db: DB, orgId: string, providerId: string): Promise<ProviderIdentity | null> {
   const row = await db.get<ProviderIdentity>(
     `SELECT id, provider_key AS "providerKey", provider_type AS "providerType",
             credential->>'kind' AS "credentialKind"

@@ -89,12 +89,7 @@ function providerEntry(vocabulary: Vocabulary) {
       // A catalog id, or `{id, upstream_id}` on a type whose models the
       // customer names -- the same two spellings `compile.rs` takes.
       models: z
-        .array(
-          z.union([
-            modelName,
-            z.object({ id: modelName, upstream_id: modelName.optional() }).strict(),
-          ]),
-        )
+        .array(z.union([modelName, z.object({ id: modelName, upstream_id: modelName.optional() }).strict()]))
         .optional(),
     })
     .strict()
@@ -111,9 +106,7 @@ const aliasEntry = z
 const tierEntry = z
   .object({
     id: identifier,
-    options: z
-      .array(z.object({ model: modelName }).strict())
-      .min(1, 'a tier with no model cannot serve anything'),
+    options: z.array(z.object({ model: modelName }).strict()).min(1, 'a tier with no model cannot serve anything'),
   })
   .strict()
 
@@ -125,10 +118,7 @@ function ruleEntry(vocabulary: Vocabulary) {
     .min(1)
     .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
     .refine(
-      (v) =>
-        v.endsWith('*')
-          ? vocabulary.harness_prompt.some((n) => n.startsWith(v.slice(0, -1)))
-          : known.has(v),
+      (v) => (v.endsWith('*') ? vocabulary.harness_prompt.some((n) => n.startsWith(v.slice(0, -1))) : known.has(v)),
       'not a harness prompt this gateway knows',
     )
   // Any other key is a signal name. Whether the document defines it, and
@@ -143,9 +133,7 @@ function ruleEntry(vocabulary: Vocabulary) {
     .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
   return z
     .object({
-      match: z
-        .object({ harness_prompt: z.array(harnessPrompt).optional() })
-        .catchall(z.array(signalPattern)),
+      match: z.object({ harness_prompt: z.array(harnessPrompt).optional() }).catchall(z.array(signalPattern)),
       tier: identifier,
     })
     .strict()
@@ -153,7 +141,11 @@ function ruleEntry(vocabulary: Vocabulary) {
 
 const signalEntry = z
   .object({
-    name: z.string().trim().regex(/^[a-z][a-z0-9_]*$/).max(64),
+    name: z
+      .string()
+      .trim()
+      .regex(/^[a-z][a-z0-9_]*$/)
+      .max(64),
     method: z.enum(['llm', 'header']),
     description: z.string().max(2_000).optional(),
     values: z
@@ -322,7 +314,10 @@ export interface ImportPlan {
 
 /** A refusal with the path to the thing that caused it. */
 export class ImportRefused extends Error {
-  constructor(message: string, readonly path: string) {
+  constructor(
+    message: string,
+    readonly path: string,
+  ) {
     super(message)
     this.name = 'ImportRefused'
   }
@@ -497,10 +492,8 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         modelId: ladder!.model_id!,
         defaultTier: ladder!.default_tier!,
         horizonCalls: ladder!.horizon_calls ?? ROUTING_DEFAULTS.horizonCalls,
-        outputTokensPerCall:
-          ladder!.output_tokens_per_call ?? ROUTING_DEFAULTS.outputTokensPerCall,
-        switchThresholdUsd:
-          ladder!.switch_threshold_usd ?? ROUTING_DEFAULTS.switchThresholdUsd,
+        outputTokensPerCall: ladder!.output_tokens_per_call ?? ROUTING_DEFAULTS.outputTokensPerCall,
+        switchThresholdUsd: ladder!.switch_threshold_usd ?? ROUTING_DEFAULTS.switchThresholdUsd,
         healthCooldownMs: ladder!.health_cooldown_ms ?? ROUTING_DEFAULTS.healthCooldownMs,
         classifierKind: doc.classifier?.kind ?? 'llm',
         classifierModel: doc.classifier?.model ?? null,

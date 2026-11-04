@@ -99,7 +99,9 @@ function queryFor(f: Filters): SessionQuery {
 }
 
 function clipLine(s: string | null | undefined, n: number): string {
-  const t = String(s || '').replace(/\s+/g, ' ').trim()
+  const t = String(s || '')
+    .replace(/\s+/g, ' ')
+    .trim()
   return t.length > n ? t.slice(0, n) + '…' : t
 }
 
@@ -203,8 +205,19 @@ export function Sessions() {
         <Seg options={WINDOWS} value={filters.win} onChange={(win) => update({ win })} />
         {filters.win === 'custom' ? (
           <span className="flex items-center gap-1.5 text-[13px] text-muted-fg">
-            <Input type="date" className="w-[150px]" value={filters.from} onChange={(e) => update({ from: e.target.value })} />→
-            <Input type="date" className="w-[150px]" value={filters.to} onChange={(e) => update({ to: e.target.value })} />
+            <Input
+              type="date"
+              className="w-[150px]"
+              value={filters.from}
+              onChange={(e) => update({ from: e.target.value })}
+            />
+            →
+            <Input
+              type="date"
+              className="w-[150px]"
+              value={filters.to}
+              onChange={(e) => update({ to: e.target.value })}
+            />
           </span>
         ) : null}
         <Input
@@ -230,7 +243,9 @@ export function Sessions() {
 
       {error ? <Alert>{error.message}</Alert> : null}
       {!rows ? (
-        error ? null : <div className="text-sm text-muted-fg">Loading…</div>
+        error ? null : (
+          <div className="text-sm text-muted-fg">Loading…</div>
+        )
       ) : (
         <SessionTable rows={rows} me={me?.user.email ?? null} onOpen={openSession} />
       )}
@@ -247,7 +262,15 @@ export function Sessions() {
   )
 }
 
-function SessionTable({ rows, me, onOpen }: { rows: SessionListItem[]; me: string | null; onOpen: (id: string) => void }) {
+function SessionTable({
+  rows,
+  me,
+  onOpen,
+}: {
+  rows: SessionListItem[]
+  me: string | null
+  onOpen: (id: string) => void
+}) {
   if (!rows.length) return <p className="py-6 text-center text-sm italic text-muted-fg">No sessions match.</p>
   const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'
   const td = 'border-b border-border px-2.5 py-2.5 align-middle'

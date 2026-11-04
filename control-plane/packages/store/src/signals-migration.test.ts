@@ -86,10 +86,7 @@ describe('migration 008', () => {
     await migrate(db, before)
 
     await db.run(`INSERT INTO organizations (id, name, slug) VALUES ($1, $1, $1)`, [ORG])
-    await db.run(
-      `INSERT INTO org_routing (org_id, default_tier, classifier_model) VALUES ($1, 't3', 'h')`,
-      [ORG],
-    )
+    await db.run(`INSERT INTO org_routing (org_id, default_tier, classifier_model) VALUES ($1, 't3', 'h')`, [ORG])
     for (const [position, tier] of ['t1', 't3'].entries()) {
       await db.run(`INSERT INTO org_tiers (id, org_id, tier_id, position) VALUES ($1,$2,$3,$4)`, [
         `tier_${tier}`,
@@ -122,9 +119,7 @@ describe('migration 008', () => {
 
   it('compiles every rule to the match the old columns described', async () => {
     const compiled = compile(await readConfigRows(db, ORG)) as any
-    expect(compiled.routing.rules).toEqual(
-      RULES.map((rule) => ({ match: rule.compiled, tier: rule.tier })),
-    )
+    expect(compiled.routing.rules).toEqual(RULES.map((rule) => ({ match: rule.compiled, tier: rule.tier })))
   })
 
   it('seeds the organization with exactly the template signals', async () => {
@@ -141,8 +136,8 @@ describe('migration 008', () => {
   })
 
   it('makes a signal that rules read undeletable', async () => {
-    await expect(
-      db.run(`DELETE FROM org_signals WHERE org_id = $1 AND name = 'complexity'`, [ORG]),
-    ).rejects.toThrow(/org_rule_matches/)
+    await expect(db.run(`DELETE FROM org_signals WHERE org_id = $1 AND name = 'complexity'`, [ORG])).rejects.toThrow(
+      /org_rule_matches/,
+    )
   })
 })

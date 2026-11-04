@@ -23,7 +23,13 @@ export function reasonKey(reason: string): string {
 /** Why a task stopped, in words, word for word. */
 function why(t: TaskProgress): string {
   if (t.droppedBy?.length) {
-    return 'did not pass: ' + [...t.droppedBy].sort().map((c) => c.replace(/_/g, ' ')).join(', ')
+    return (
+      'did not pass: ' +
+      [...t.droppedBy]
+        .sort()
+        .map((c) => c.replace(/_/g, ' '))
+        .join(', ')
+    )
   }
   if (t.reasons.length) return t.reasons[0]!
   if (t.status === 'out_of_rounds') return 'judged fix again after every fix round'

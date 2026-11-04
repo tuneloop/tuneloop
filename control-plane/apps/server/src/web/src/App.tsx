@@ -126,9 +126,7 @@ export function App() {
               className={cn(
                 // Weights match enterprise's `.tab` (500) and `.tab.on` (600).
                 '-mb-px border-b-2 px-[18px] py-3.5 font-heading text-[15px] font-medium transition-colors',
-                tab === to
-                  ? 'border-primary font-semibold text-fg'
-                  : 'border-transparent text-muted-fg hover:text-fg',
+                tab === to ? 'border-primary font-semibold text-fg' : 'border-transparent text-muted-fg hover:text-fg',
               )}
             >
               {label}

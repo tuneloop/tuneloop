@@ -17,7 +17,10 @@ export interface BlobReader {
 
 /** The gateway could not be asked, or failed: worth saying, and not "no such blob". */
 export class BlobsUnavailable extends Error {
-  constructor(message: string, readonly cause?: unknown) {
+  constructor(
+    message: string,
+    readonly cause?: unknown,
+  ) {
     super(message)
     this.name = 'BlobsUnavailable'
   }

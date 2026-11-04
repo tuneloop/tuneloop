@@ -32,7 +32,7 @@ describe('reasonKey', () => {
     expect(reasonKey("subagent /root/explorer's task was sent encrypted, so nothing says what it was asked")).toBe(
       "subagent …'s task was sent encrypted, so nothing says what it was asked",
     )
-    expect(reasonKey('3 of the task\'s own steps diverged in its checkout')).toBe(
+    expect(reasonKey("3 of the task's own steps diverged in its checkout")).toBe(
       "… of the task's own steps diverged in its checkout",
     )
     expect(reasonKey("the task's first or last request is not in the session (r_ab12, r_cd34)")).toBe(
@@ -107,7 +107,14 @@ describe('stages', () => {
       task({ stage: 'frozen', status: 'frozen', ended: true }),
     ])
     expect(counted.map((s) => [s.stage, s.total, s.statuses])).toEqual([
-      ['snapshot', 3, [['dropped', 2], ['waiting', 1]]],
+      [
+        'snapshot',
+        3,
+        [
+          ['dropped', 2],
+          ['waiting', 1],
+        ],
+      ],
       ['draft', 0, []],
       ['verify', 1, [['running', 1]]],
       ['fix', 0, []],

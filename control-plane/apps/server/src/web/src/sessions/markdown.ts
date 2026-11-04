@@ -8,7 +8,10 @@
  * rules is applied. Links are limited to http(s), relative and anchor hrefs.
  */
 export function esc(s: unknown): string {
-  return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+  return String(s == null ? '' : s).replace(
+    /[&<>"]/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!,
+  )
 }
 
 export function renderMd(src: string): string {
@@ -78,13 +81,15 @@ export function renderMd(src: string): string {
     }
     if (/^\s*[-*+]\s+/.test(line)) {
       const ul: string[] = []
-      while (i < lines.length && /^\s*[-*+]\s+/.test(at(i))) ul.push('<li>' + inline(at(i++).replace(/^\s*[-*+]\s+/, '')) + '</li>')
+      while (i < lines.length && /^\s*[-*+]\s+/.test(at(i)))
+        ul.push('<li>' + inline(at(i++).replace(/^\s*[-*+]\s+/, '')) + '</li>')
       out.push('<ul>' + ul.join('') + '</ul>')
       continue
     }
     if (/^\s*\d+\.\s+/.test(line)) {
       const ol: string[] = []
-      while (i < lines.length && /^\s*\d+\.\s+/.test(at(i))) ol.push('<li>' + inline(at(i++).replace(/^\s*\d+\.\s+/, '')) + '</li>')
+      while (i < lines.length && /^\s*\d+\.\s+/.test(at(i)))
+        ol.push('<li>' + inline(at(i++).replace(/^\s*\d+\.\s+/, '')) + '</li>')
       out.push('<ol>' + ol.join('') + '</ol>')
       continue
     }

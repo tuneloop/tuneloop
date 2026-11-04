@@ -129,7 +129,12 @@ export function PageHead({
         <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1.5 text-[13px] text-muted-fg">
           {trail.map((c, i) => (
             <span key={i} className="flex items-center gap-1.5">
-              <button type="button" className="max-w-[320px] truncate hover:text-primary" title={c.label} onClick={c.go}>
+              <button
+                type="button"
+                className="max-w-[320px] truncate hover:text-primary"
+                title={c.label}
+                onClick={c.go}
+              >
                 {c.label}
               </button>
               <span className="text-subtle">/</span>
@@ -159,7 +164,13 @@ export const jumpTo = (id: string) =>
   document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 
 /** Links to the page's sections, under its header; `right`, at the row's end (the page's filter). */
-export function OnThisPage({ sections, right }: { sections: Array<[id: string, label: string]>; right?: React.ReactNode }) {
+export function OnThisPage({
+  sections,
+  right,
+}: {
+  sections: Array<[id: string, label: string]>
+  right?: React.ReactNode
+}) {
   return (
     <nav
       aria-label="On this page"
@@ -228,7 +239,9 @@ export function Pill({ tone, children }: { tone: 'good' | 'mid' | 'bad' | 'none'
     none: 'bg-tint-neutral text-muted-fg',
   }
   return (
-    <span className={cn('inline-block whitespace-nowrap rounded-full px-2 py-px text-[11px] font-semibold', tones[tone])}>
+    <span
+      className={cn('inline-block whitespace-nowrap rounded-full px-2 py-px text-[11px] font-semibold', tones[tone])}
+    >
       {children}
     </span>
   )

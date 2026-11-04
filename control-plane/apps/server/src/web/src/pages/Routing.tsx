@@ -55,9 +55,8 @@ export function Routing() {
           <CardHeader>
             <CardTitle>Routing is off</CardTitle>
             <CardDescription>
-              With no routing there is no id meaning "choose for me", and every request is served the
-              model it names. Turning it on copies the platform's ladder into this organization; you
-              can change it afterwards.
+              With no routing there is no id meaning "choose for me", and every request is served the model it names.
+              Turning it on copies the platform's ladder into this organization; you can change it afterwards.
             </CardDescription>
           </CardHeader>
           <CardBody>
@@ -73,8 +72,7 @@ export function Routing() {
   const tierNames = draft.rows.tiers.map((t) => t.tierId)
   const reach = modelReach(draft.rows.providers, vocabulary)
   const toggle = (key: SectionKey) => setEditing((open) => (open === key ? null : key))
-  const editButton = (key: SectionKey) =>
-    canEdit && <EditToggle open={editing === key} onClick={() => toggle(key)} />
+  const editButton = (key: SectionKey) => canEdit && <EditToggle open={editing === key} onClick={() => toggle(key)} />
 
   return (
     <div className="flex flex-col gap-6">
@@ -93,9 +91,9 @@ export function Routing() {
 
       {draft.routingSource === 'template' && (
         <Alert tone="info">
-          This ladder is the platform's default (template v{draft.templateVersion ?? '?'}), copied in
-          unchanged. <strong>The first change you make forks it</strong> — after that this
-          organization keeps its own ladder and no longer picks up platform updates.
+          This ladder is the platform's default (template v{draft.templateVersion ?? '?'}), copied in unchanged.{' '}
+          <strong>The first change you make forks it</strong> — after that this organization keeps its own ladder and no
+          longer picks up platform updates.
         </Alert>
       )}
 
@@ -108,8 +106,8 @@ export function Routing() {
         description={
           <>
             What rules can match on. An <strong>llm</strong> signal is answered by the classifier; a{' '}
-            <strong>header</strong> signal is read from{' '}
-            <span className="font-mono">x-tuneloop-&lt;name&gt;</span> on the request.
+            <strong>header</strong> signal is read from <span className="font-mono">x-tuneloop-&lt;name&gt;</span> on
+            the request.
           </>
         }
         editing={editing === 'signals'}
@@ -209,8 +207,7 @@ export function Routing() {
           // and into the new-tier form, whatever each row's buttons measure.
           <div className="grid gap-3 px-5 pb-5 sm:grid-cols-[8rem_minmax(0,1fr)_auto]">
             <p className="col-span-full text-[13px] text-muted-fg">
-              Models are <span className="font-mono">provider/model</span> ids, comma separated, in fallback
-              order.
+              Models are <span className="font-mono">provider/model</span> ids, comma separated, in fallback order.
             </p>
             {draft.rows.tiers.map((tier) => (
               <TierEditor
@@ -409,8 +406,7 @@ function RoutingHeader({
       label: 'A client asks',
       body: (
         <>
-          for the model <Value plain>{routing.modelId}</Value>. Naming any other
-          model skips routing.
+          for the model <Value plain>{routing.modelId}</Value>. Naming any other model skips routing.
         </>
       ),
     },
@@ -450,9 +446,8 @@ function RoutingHeader({
         <div className="min-w-0">
           <h1 className="text-[22px] leading-tight">Routing</h1>
           <p className="mt-1 text-[13px] text-muted-fg">
-            Clients asking for <Value>{routing.modelId}</Value> are routed ·{' '}
-            {rules === 1 ? '1 rule' : `${rules} rules`} · {tiers === 1 ? '1 tier' : `${tiers} tiers`} ·
-            default {routing.defaultTier}
+            Clients asking for <Value>{routing.modelId}</Value> are routed · {rules === 1 ? '1 rule' : `${rules} rules`}{' '}
+            · {tiers === 1 ? '1 tier' : `${tiers} tiers`} · default {routing.defaultTier}
           </p>
         </div>
         <div className="ml-auto flex items-center gap-1.5">
@@ -460,9 +455,7 @@ function RoutingHeader({
             <span aria-hidden className="size-[7px] rounded-full bg-current" />
             On
           </span>
-          {canEdit && (
-            <ConfirmButton idle="Turn off" armed="Turn routing off?" disabled={busy} onConfirm={onDisable} />
-          )}
+          {canEdit && <ConfirmButton idle="Turn off" armed="Turn routing off?" disabled={busy} onConfirm={onDisable} />}
         </div>
       </div>
       <ol className="grid gap-2.5 px-5 pb-5 sm:grid-cols-2 lg:grid-cols-4">
@@ -531,7 +524,10 @@ function RulesView({ rules, defaultTier }: { rules: RuleRow[]; defaultTier: stri
               ) : (
                 conditions.map((c, j) => (
                   <span key={c.name}>
-                    <span className="text-muted-fg">{j === 0 ? 'If ' : ' and '}{c.name} is </span>
+                    <span className="text-muted-fg">
+                      {j === 0 ? 'If ' : ' and '}
+                      {c.name} is{' '}
+                    </span>
                     {either(c.values)}
                   </span>
                 ))
@@ -638,7 +634,13 @@ function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTie
         const blocked = reach ? [...new Set(options.filter((o) => !reach(o.provider)).map((o) => o.provider))] : []
         const stranded = reach !== null && options.length > 0 && options.every((o) => !reach(o.provider))
         const note =
-          tier.tierId === defaultTier ? 'default' : i === 0 ? 'least capable' : i === tiers.length - 1 ? 'most capable' : null
+          tier.tierId === defaultTier
+            ? 'default'
+            : i === 0
+              ? 'least capable'
+              : i === tiers.length - 1
+                ? 'most capable'
+                : null
         return (
           <div
             key={tier.id}
@@ -681,7 +683,10 @@ function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTie
                         <span className="flex min-w-0 flex-col leading-tight">
                           <span className="text-[13.5px] font-medium">{modelName(o.model)}</span>
                           <span className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-muted-fg">
-                            <span aria-hidden className={cn('size-[6px] rounded-full', ok ? 'bg-primary' : 'bg-warn')} />
+                            <span
+                              aria-hidden
+                              className={cn('size-[6px] rounded-full', ok ? 'bg-primary' : 'bg-warn')}
+                            />
                             {o.provider}
                           </span>
                         </span>
@@ -842,15 +847,9 @@ function SettingsView({ routing, actions }: { routing: RoutingRow; actions: Reac
         rows={[
           ['Routed model id', <Value>{routing.modelId}</Value>],
           ['Default tier', <TierTag tier={routing.defaultTier} />],
-          [
-            'Subscriptions first',
-            SUBSCRIPTION_CHOICES[subscriptionChoice(routing.useSubscriptionModelsFirst)],
-          ],
+          ['Subscriptions first', SUBSCRIPTION_CHOICES[subscriptionChoice(routing.useSubscriptionModelsFirst)]],
           ['Health cooldown', seconds(routing.healthCooldownMs)],
-          [
-            'Horizon · threshold',
-            `${routing.horizonCalls} calls · $${routing.switchThresholdUsd}`,
-          ],
+          ['Horizon · threshold', `${routing.horizonCalls} calls · $${routing.switchThresholdUsd}`],
           ['Output tokens / call', String(routing.outputTokensPerCall)],
         ]}
       />
@@ -897,7 +896,8 @@ function recheckSummary(routing: RoutingRow): string {
 /** 2nd, 3rd, 4th, 11th... for "every 2nd continuation". */
 function ordinal(n: number): string {
   const tens = n % 100
-  const suffix = tens >= 11 && tens <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' } as Record<number, string>)[n % 10] ?? 'th'
+  const suffix =
+    tens >= 11 && tens <= 13 ? 'th' : (({ 1: 'st', 2: 'nd', 3: 'rd' } as Record<number, string>)[n % 10] ?? 'th')
   return `${n}${suffix}`
 }
 
@@ -939,8 +939,7 @@ function RoutingSettings({
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <CardTitle>Settings</CardTitle>
           <CardDescription>
-            <span className="font-mono">{routing.modelId}</span> is the id a client asks for to get a
-            routed model.
+            <span className="font-mono">{routing.modelId}</span> is the id a client asks for to get a routed model.
           </CardDescription>
         </div>
         <EditToggle open onClick={onDone} />
@@ -964,9 +963,9 @@ function RoutingSettings({
                 outputTokensPerCall: num('outputTokensPerCall', 350),
                 switchThresholdUsd: num('switchThresholdUsd', 0),
                 healthCooldownMs: num('healthCooldownMs', 60000),
-                useSubscriptionModelsFirst: (
-                  { default: null, on: true, off: false } as const
-                )[String(f.get('useSubscriptionModelsFirst')) as SubscriptionChoice],
+                useSubscriptionModelsFirst: ({ default: null, on: true, off: false } as const)[
+                  String(f.get('useSubscriptionModelsFirst')) as SubscriptionChoice
+                ],
               }),
             )
           }}
@@ -1057,8 +1056,7 @@ function RoutingSettings({
  * A tier's row spans the list's grid and takes its columns from it. Below `sm`
  * that grid is one column, so the fields stack.
  */
-const TIER_ROW =
-  'col-span-full grid grid-cols-subgrid items-end gap-y-3 rounded-control border border-border px-3 py-3'
+const TIER_ROW = 'col-span-full grid grid-cols-subgrid items-end gap-y-3 rounded-control border border-border px-3 py-3'
 
 /** Buttons are shorter than inputs; this centres them on the input, not the label. */
 const TIER_ACTIONS = 'flex h-9 items-center gap-1'
@@ -1189,13 +1187,7 @@ function NewTier({
         <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="t4" />
       </Field>
       <Field label="Models">
-        <ModelInput
-          list
-          value={models}
-          onChange={setModels}
-          choices={choices}
-          placeholder="anthropic/claude-opus-5"
-        />
+        <ModelInput list value={models} onChange={setModels} choices={choices} placeholder="anthropic/claude-opus-5" />
       </Field>
       <div className={TIER_ACTIONS}>
         <Button
@@ -1261,12 +1253,7 @@ function MatchPicker({
         {selected
           .filter((name) => !optionsFor(names).includes(name))
           .map((name) => (
-            <Chip
-              key={name}
-              selected
-              disabled={disabled}
-              onClick={() => onChange(selected.filter((s) => s !== name))}
-            >
+            <Chip key={name} selected disabled={disabled} onClick={() => onChange(selected.filter((s) => s !== name))}>
               {name}
             </Chip>
           ))}
@@ -1356,8 +1343,7 @@ function RuleFields({
   disabled: boolean
 }) {
   if (!vocabulary) return <p className="text-sm text-muted-fg">Labels come from the gateway.</p>
-  const set = (name: string, next: string[]) =>
-    onChange({ ...value, matches: { ...value.matches, [name]: next } })
+  const set = (name: string, next: string[]) => onChange({ ...value, matches: { ...value.matches, [name]: next } })
   return (
     <div className="flex flex-col gap-3">
       <div className="w-40">
@@ -1404,8 +1390,8 @@ function RuleFields({
       />
       {value.matchHarnessPrompt.length > 0 && statesSignal(value) && (
         <Alert>
-          A harness turn is never classified and carries no signals, so a rule naming a harness
-          prompt beside a signal matches nothing. Split it into two rules.
+          A harness turn is never classified and carries no signals, so a rule naming a harness prompt beside a signal
+          matches nothing. Split it into two rules.
         </Alert>
       )}
     </div>
@@ -1514,9 +1500,7 @@ function NewRule({
  * colon (`coding:plan`) and never a pipe in practice, which is why the pipe.
  */
 function valuesText(signal: Pick<SignalRow, 'values'>): string {
-  return signal.values
-    .map((v) => (v.description ? `${v.value} | ${v.description}` : v.value))
-    .join('\n')
+  return signal.values.map((v) => (v.description ? `${v.value} | ${v.description}` : v.value)).join('\n')
 }
 
 function parseValues(text: string): Array<{ value: string; description: string }> {
@@ -1783,8 +1767,7 @@ function Classifier({
     systemPrompt: orNull(system, defaults.system_prompt),
     userTemplate: orNull(user, defaults.user_template),
   }
-  const promptDirty =
-    prompt !== null && (prompt.systemPrompt !== systemPrompt || prompt.userTemplate !== userTemplate)
+  const promptDirty = prompt !== null && (prompt.systemPrompt !== systemPrompt || prompt.userTemplate !== userTemplate)
 
   return (
     <Card className="border-primary/40 ring-3 ring-primary/10">
@@ -1828,12 +1811,7 @@ function Classifier({
             <ModelInput value={model} onChange={setModel} choices={offered} disabled={!canEdit} placeholder="None" />
           </Field>
           <Field label="Timeout (ms)">
-            <Input
-              type="number"
-              value={timeoutMs}
-              onChange={(e) => setTimeoutMs(e.target.value)}
-              disabled={!canEdit}
-            />
+            <Input type="number" value={timeoutMs} onChange={(e) => setTimeoutMs(e.target.value)} disabled={!canEdit} />
           </Field>
         </div>
         <div className="grid gap-4 sm:grid-cols-3">
@@ -1866,19 +1844,18 @@ function Classifier({
             <p className="text-[13px] text-muted-fg">
               {kind === 'decision' ? (
                 <>
-                  A decision model is asked once per llm signal, and this prompt is that question's
-                  instructions: <span className="font-mono">{'{{signals}}'}</span> renders only that
-                  signal's description, and its values and their descriptions become the choices.
+                  A decision model is asked once per llm signal, and this prompt is that question's instructions:{' '}
+                  <span className="font-mono">{'{{signals}}'}</span> renders only that signal's description, and its
+                  values and their descriptions become the choices.
                 </>
               ) : (
                 <>
-                  <span className="font-mono">{'{{signals}}'}</span> renders every llm signal: its
-                  description, its values and their descriptions.
+                  <span className="font-mono">{'{{signals}}'}</span> renders every llm signal: its description, its
+                  values and their descriptions.
                 </>
               )}{' '}
-              <span className="font-mono">{'{{conversation}}'}</span> is the turns, exactly once.
-              Write here only what holds for every signal; a signal's own instructions belong to it,
-              under Signals.
+              <span className="font-mono">{'{{conversation}}'}</span> is the turns, exactly once. Write here only what
+              holds for every signal; a signal's own instructions belong to it, under Signals.
             </p>
             {[
               {
@@ -1898,11 +1875,7 @@ function Classifier({
                 rows: 4,
               },
             ].map((field) => (
-              <Field
-                key={field.label}
-                label={field.label}
-                hint={field.modified ? 'Modified from default.' : undefined}
-              >
+              <Field key={field.label} label={field.label} hint={field.modified ? 'Modified from default.' : undefined}>
                 <Textarea
                   rows={field.rows}
                   value={field.text}

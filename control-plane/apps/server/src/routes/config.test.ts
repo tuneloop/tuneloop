@@ -9,15 +9,7 @@
  * refusal, and no route reaches another organization's rows.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import {
-  as,
-  createHarness,
-  EXPANDED_MARKER,
-  inviteAndAccept,
-  signup,
-  type Harness,
-  type Session,
-} from './harness'
+import { as, createHarness, EXPANDED_MARKER, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 let h: Harness
 let owner: Session
@@ -163,10 +155,7 @@ describe('providers', () => {
   })
 
   it('refuses a type the gateway does not serve, and a name that would break a namespaced id', async () => {
-    for (const payload of [
-      { providerType: 'vertex' },
-      { providerType: 'anthropic-platform', providerKey: 'a/b' },
-    ]) {
+    for (const payload of [{ providerType: 'vertex' }, { providerType: 'anthropic-platform', providerKey: 'a/b' }]) {
       const res = await as(h.app, owner, { method: 'POST', url: '/api/providers', payload })
       expect(res.statusCode, JSON.stringify(payload)).toBe(400)
     }
@@ -211,17 +200,23 @@ describe('routing and the platform template', () => {
     expect(state.compiled.routing.default_tier).toBe('t3')
     expect(state.compiled.routing.rules).toHaveLength(4)
     // The order is the rank, so it has to survive the round trip.
-    expect(state.compiled.routing.rules[0].match.harness_prompt).toEqual([
-      'security_monitor',
-      'conversation_title',
-    ])
+    expect(state.compiled.routing.rules[0].match.harness_prompt).toEqual(['security_monitor', 'conversation_title'])
   })
 
   it('names each template model by the first provider serving it, and leaves the rest bare', async () => {
     const org = await signup(h.app, { email: 'owner@resolved.test', orgName: 'Resolved Co' })
     for (const payload of [
-      { providerKey: 'anthropic', providerType: 'anthropic-subscription', models: ['claude-sonnet-5', 'claude-opus-5'] },
-      { providerKey: 'bedrock', providerType: 'bedrock', region: 'us-east-1', models: ['claude-opus-5', 'claude-haiku-4-5'] },
+      {
+        providerKey: 'anthropic',
+        providerType: 'anthropic-subscription',
+        models: ['claude-sonnet-5', 'claude-opus-5'],
+      },
+      {
+        providerKey: 'bedrock',
+        providerType: 'bedrock',
+        region: 'us-east-1',
+        models: ['claude-opus-5', 'claude-haiku-4-5'],
+      },
     ]) {
       const res = await as(h.app, org, { method: 'POST', url: '/api/providers', payload })
       expect(res.statusCode).toBe(201)
@@ -385,9 +380,7 @@ describe('routing and the platform template', () => {
     expect(rule.statusCode).toBe(201)
     const state = await draft(ladderOrg)
     expect(state.compiled.signals.map((s: any) => s.name)).toContain('repo')
-    expect(state.compiled.routing.rules.some((r: any) => r.match.repo?.[0] === 'acme/infra')).toBe(
-      true,
-    )
+    expect(state.compiled.routing.rules.some((r: any) => r.match.repo?.[0] === 'acme/infra')).toBe(true)
   })
 
   it('refuses `not-enough-data` as a value, which every llm signal already answers', async () => {
@@ -408,9 +401,7 @@ describe('routing and the platform template', () => {
     })
     expect(rule.statusCode).toBe(201)
     const state = await draft(ladderOrg)
-    expect(
-      state.compiled.routing.rules.some((r: any) => r.match.complexity?.[0] === 'not-enough-data'),
-    ).toBe(true)
+    expect(state.compiled.routing.rules.some((r: any) => r.match.complexity?.[0] === 'not-enough-data')).toBe(true)
   })
 
   it('refuses an llm signal with no values, at the form', async () => {
@@ -542,7 +533,13 @@ describe('publishing', () => {
     h.validator.verdict = {
       ok: false,
       errors: [
-        { kind: 'ModelInTwoTiers', message: 'routing: model `x` is in both tier `t1` and tier `t3`', model: 'x', first: 't1', second: 't3' },
+        {
+          kind: 'ModelInTwoTiers',
+          message: 'routing: model `x` is in both tier `t1` and tier `t3`',
+          model: 'x',
+          first: 't1',
+          second: 't3',
+        },
       ],
     }
     const res = await as(h.app, pub, { method: 'POST', url: '/api/config/publish', payload: {} })
@@ -578,7 +575,15 @@ describe('publishing', () => {
       ok: true,
       errors: [],
       compiled: { providers: [], aliases: [] },
-      aliases: [{ id: 'claude-opus-5', source: 'generated', options: ['anthropic/claude-opus-5'], owner_position: 0, fallback: 'none' }],
+      aliases: [
+        {
+          id: 'claude-opus-5',
+          source: 'generated',
+          options: ['anthropic/claude-opus-5'],
+          owner_position: 0,
+          fallback: 'none',
+        },
+      ],
       warnings: ['a warning'],
     }
     const res = await as(h.app, pub, { method: 'POST', url: '/api/config/validate', payload: {} })

@@ -199,7 +199,9 @@ export function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
         </Alert>
       ) : null}
       {!rows ? (
-        error ? null : <div className="text-sm text-muted-fg">Loading…</div>
+        error ? null : (
+          <div className="text-sm text-muted-fg">Loading…</div>
+        )
       ) : !rows.length ? (
         <p className="py-6 text-center text-sm italic text-muted-fg">No datasets yet.</p>
       ) : (

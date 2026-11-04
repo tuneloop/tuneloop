@@ -13,7 +13,14 @@
  * if the facts are actually reachable from the same screen.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { usage, type UsageAuto, type UsageLatency, type UsageReport, type UsageRequest, type RequestCursor } from '@/lib/api'
+import {
+  usage,
+  type UsageAuto,
+  type UsageLatency,
+  type UsageReport,
+  type UsageRequest,
+  type RequestCursor,
+} from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, Badge } from '@/components/ui/misc'
@@ -101,11 +108,7 @@ export function Usage() {
   return (
     <div className={`flex flex-col gap-6 ${loading ? 'opacity-60' : ''}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <Seg
-          options={RANGES.map((r) => ({ value: r.days, label: r.label }))}
-          value={days}
-          onChange={setDays}
-        />
+        <Seg options={RANGES.map((r) => ({ value: r.days, label: r.label }))} value={days} onChange={setDays} />
         <span className="ml-auto text-xs text-muted-fg">
           to {new Date(report.window.to).toLocaleString()}
           {SHOW_VOLUME ? ' · days are UTC' : ''}
@@ -115,22 +118,9 @@ export function Usage() {
       {SHOW_VOLUME ? (
         <TileGrid>
           <Tile label="Requests" value={compact(s.requests)} sub={`${s.errors} failed`} />
-          <Tile
-            label="Billed"
-            value={money(s.billedUsd)}
-            sub="metered credit — money owed"
-            tone="primary"
-          />
-          <Tile
-            label="Notional"
-            value={money(s.notionalUsd)}
-            sub="subscription plan consumed — nothing invoiced"
-          />
-          <Tile
-            label="Tokens"
-            value={compact(tokens)}
-            sub={`${compact(s.tokens.cacheRead)} read from cache`}
-          />
+          <Tile label="Billed" value={money(s.billedUsd)} sub="metered credit — money owed" tone="primary" />
+          <Tile label="Notional" value={money(s.notionalUsd)} sub="subscription plan consumed — nothing invoiced" />
+          <Tile label="Tokens" value={compact(tokens)} sub={`${compact(s.tokens.cacheRead)} read from cache`} />
         </TileGrid>
       ) : null}
 
@@ -147,8 +137,8 @@ export function Usage() {
         <CardHeader>
           <CardTitle>By model</CardTitle>
           <CardDescription>
-            The model that answered. <span className="font-medium">routed</span> is how much of it
-            the router chose rather than a client naming it.
+            The model that answered. <span className="font-medium">routed</span> is how much of it the router chose
+            rather than a client naming it.
           </CardDescription>
         </CardHeader>
         <CardBody className="overflow-x-auto">
@@ -179,8 +169,8 @@ export function Usage() {
         <CardHeader>
           <CardTitle>By key</CardTitle>
           <CardDescription>
-            A key that has been deleted still shows its traffic — the history is not deleted with
-            it — under its prefix and no name.
+            A key that has been deleted still shows its traffic — the history is not deleted with it — under its prefix
+            and no name.
           </CardDescription>
         </CardHeader>
         <CardBody className="overflow-x-auto">
@@ -294,10 +284,7 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
           ]}
           rows={auto.byModel.map((m) => [
             <span className="flex items-center gap-1.5 font-mono text-xs">
-              <span
-                className="inline-block size-2.5 rounded-[2px]"
-                style={{ background: colorOf.get(m.tier) }}
-              />
+              <span className="inline-block size-2.5 rounded-[2px]" style={{ background: colorOf.get(m.tier) }} />
               {m.tier}
             </span>,
             <span className="font-mono text-xs">{m.model}</span>,
@@ -457,8 +444,7 @@ function ClassifierTile({ summary: s }: { summary: UsageReport['summary'] }) {
       sub={
         s.classifierCalls === 0
           ? 'no calls'
-          : `${compact(s.classifierCalls)} calls` +
-            (priced > 0 ? ` · ${money(s.classifierUsd / priced)} each` : '')
+          : `${compact(s.classifierCalls)} calls` + (priced > 0 ? ` · ${money(s.classifierUsd / priced)} each` : '')
       }
     />
   )
@@ -579,9 +565,7 @@ function RequestList({ days }: { days: number }) {
     <Card>
       <CardHeader>
         <CardTitle>Requests</CardTitle>
-        <CardDescription>
-          The rows the figures above are computed from. Newest first.
-        </CardDescription>
+        <CardDescription>The rows the figures above are computed from. Newest first.</CardDescription>
       </CardHeader>
       <CardBody className="overflow-x-auto">
         <Table
@@ -594,9 +578,7 @@ function RequestList({ days }: { days: number }) {
             { label: 'Duration', numeric: true },
           ]}
           rows={rows.map((r) => [
-            <span className="whitespace-nowrap text-xs text-muted-fg">
-              {new Date(r.receivedAt).toLocaleString()}
-            </span>,
+            <span className="whitespace-nowrap text-xs text-muted-fg">{new Date(r.receivedAt).toLocaleString()}</span>,
             <span className="flex flex-wrap items-center gap-1">
               <span className="font-mono text-xs">{r.model ?? '—'}</span>
               {r.routeTier && <Badge tone="primary">{r.routeTier}</Badge>}

@@ -229,7 +229,13 @@ describe('what is refused', () => {
   })
 
   it('an image that is not an image reference', async () => {
-    for (const baseImage of ['ubuntu latest', 'ghcr.io/acme/base\t:1.2', 'acme/base;rm', 'acme/$(id)', 'a'.repeat(513)]) {
+    for (const baseImage of [
+      'ubuntu latest',
+      'ghcr.io/acme/base\t:1.2',
+      'acme/base;rm',
+      'acme/$(id)',
+      'a'.repeat(513),
+    ]) {
       const res = await save(owner, { provider: 'docker', baseImage })
       expect(res.statusCode, JSON.stringify(baseImage)).toBe(400)
       expect(res.json().fields[0].path).toBe('baseImage')
@@ -259,7 +265,10 @@ describe('changing it later', () => {
     expect(stored!.modal_token_secret).toEqual(sealed)
     expect(h.configKey.open(stored!.modal_token_secret, owner.orgId)).toBe(TOKEN_SECRET)
     // Left out entirely, the token id is kept too.
-    expect((await save(owner, { provider: 'modal' })).json().setup).toMatchObject({ modalTokenId: TOKEN_ID, hasModalSecret: true })
+    expect((await save(owner, { provider: 'modal' })).json().setup).toMatchObject({
+      modalTokenId: TOKEN_ID,
+      hasModalSecret: true,
+    })
   })
 
   it('a new secret replaces the stored one', async () => {
@@ -331,7 +340,10 @@ describe('changing it later', () => {
 describe('the mining model', () => {
   const minted = async (orgId: string) => {
     const stored = await row(orgId)
-    return { stored, key: await h.db.get<Record<string, any>>(`SELECT * FROM api_keys WHERE id = $1`, [stored!.mining_key_id]) }
+    return {
+      stored,
+      key: await h.db.get<Record<string, any>>(`SELECT * FROM api_keys WHERE id = $1`, [stored!.mining_key_id]),
+    }
   }
 
   it('is kept, with a Mining key minted for the admin who saved it, sealed and never shown', async () => {
@@ -340,7 +352,13 @@ describe('the mining model', () => {
     expect(res.json().setup).toMatchObject({ miningModel: MODEL, hasMiningKey: true })
     const { stored, key } = await minted(owner.orgId)
     expect(stored!.mining_model).toBe(MODEL)
-    expect(key).toMatchObject({ org_id: owner.orgId, user_id: admin.userId, name: 'Mining', revoked_at: null, expires_at: null })
+    expect(key).toMatchObject({
+      org_id: owner.orgId,
+      user_id: admin.userId,
+      name: 'Mining',
+      revoked_at: null,
+      expires_at: null,
+    })
     const raw = h.configKey.open(stored!.mining_key, owner.orgId)
     expect(hashKey(raw)).toBe(key!.hash)
     // Sealed for this organization: lifted into another's row, it does not open.
@@ -382,8 +400,9 @@ describe('the mining model', () => {
     await save(owner, { provider: 'docker' })
     const { key } = await minted(owner.orgId)
     await remove(owner)
-    expect((await h.db.get<Record<string, any>>(`SELECT revoked_at FROM api_keys WHERE id = $1`, [key!.id]))!.revoked_at)
-      .not.toBeNull()
+    expect(
+      (await h.db.get<Record<string, any>>(`SELECT revoked_at FROM api_keys WHERE id = $1`, [key!.id]))!.revoked_at,
+    ).not.toBeNull()
   })
 })
 
@@ -391,7 +410,9 @@ describe('who may', () => {
   it('nobody without a session', async () => {
     await save(owner, { provider: 'docker' })
     expect((await h.app.inject({ method: 'GET', url: '/api/sandbox' })).statusCode).toBe(401)
-    expect((await h.app.inject({ method: 'PUT', url: '/api/sandbox', payload: { provider: 'kubernetes' } })).statusCode).toBe(401)
+    expect(
+      (await h.app.inject({ method: 'PUT', url: '/api/sandbox', payload: { provider: 'kubernetes' } })).statusCode,
+    ).toBe(401)
     expect((await h.app.inject({ method: 'DELETE', url: '/api/sandbox' })).statusCode).toBe(401)
     expect(await row(owner.orgId)).toMatchObject({ provider: 'docker' })
   })
