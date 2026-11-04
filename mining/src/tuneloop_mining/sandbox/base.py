@@ -111,6 +111,7 @@ class Recorded:
     answers: list[tuple[str, Exec]] = field(default_factory=list)
     files: dict[str, bytes] = field(default_factory=dict)
     commands: list[str] = field(default_factory=list)
+    envs: list[dict[str, str] | None] = field(default_factory=list)
     streams: list = field(default_factory=list)
     opened: list[list[str]] = field(default_factory=list)
     snapshots: int = 0
@@ -118,6 +119,7 @@ class Recorded:
 
     def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
         self.commands.append(command)
+        self.envs.append(env)
         return next((e for key, e in self.answers if key in command), Exec(0, "", ""))
 
     def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
