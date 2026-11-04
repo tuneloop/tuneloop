@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""
+PreToolUse hook (Bash and Read), installed in the replay sandbox's Claude Code settings (docs/task-replay.md §5.2).
+Enterprise's `eval/taskreplay/replay/hook.py`, ported unchanged but for where the environment agent is
+(`TR_ENV_URL`, the sidecar's `http://env:8080` by default). It asks
+the environment agent (the `env` sidecar) what a Bash command should do, and either leaves
+it alone or rewrites it to print what the agent should see:
+
+  respond    the recorded output, printed inline (no response file ever sits in the sandbox)
+  no_access  "This command cannot be run. Try something else.", exit code 1
+
+Stand-ins (/tr/placeholders.json: files the original environment held, here empty files of the same size
+and date) the command names are reported too, so the agent can answer a read of one from the recordings.
+
+A Read of a file the sandbox lacks, or of a stand-in, is asked about the same way (as the shell read of the same
+lines); every other Read goes ahead untouched. Lines the agent answers with are written at their line numbers to
+a file in /tr/read that Read is pointed at instead, so they show as Read shows any file, and the PostToolUse half
+(`hook.py after`) deletes it once read. A related call or a refusal is what the Read fails with.
+
+The rewrite only changes what runs; the agent's own record keeps its original command.
+Exit codes are set with `(exit N)`, never `exit`, so the harness's shell survives.
+If the environment agent cannot be reached the command runs as is (the sandbox's
+network blocks outside systems anyway).
+"""
+
+import json
+import os
+import re
+import secrets
+import sys
+import time
+import urllib.request
+
+BASE = os.environ.get("TR_ENV_URL", "http://env:8080").rstrip("/")
+ENV = BASE + "/decide"
+READ = BASE + "/read"
+REFUSAL = "This command cannot be run. Try something else."  # env_agent.REFUSAL: a refusal never says more
+REFUSAL_TOOL = "This call cannot be made. Try something else."  # env_agent.REFUSAL_TOOL
+STAND_INS = "/tr/placeholders.json"
+READS = "/tr/read"  # a played-back Read's lines, for as long as Read takes to show them
+NOT_TEXT = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|ico|pdf|ipynb)$", re.I)  # Read shows these as more than lines
+CODE_FILE = re.compile(r"[\w./~$-]+\.(?:py|mjs|cjs|js|ts|tsx|rb|sh|pl)\b")
+# the paths a command or its scripts name (env_agent._PATH), and the database files (env_agent._DB_FILE), which may
+# be relative: the environment agent is told which exist here
+PATH = re.compile(r"(?<![\w.:/$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,]*"
+                  r"|/(?:Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/[^\s'\"`;|&)<>,*]+)")
+DB_FILE = re.compile(r"[^\s'\"=]+\.(?:db|sqlite3?|duckdb)\b")
+
+
+def stand_ins_named(command: str, base: str, known: list[str]) -> list[str]:
+    """The stand-ins the command names: a word that resolves to one from where the command runs, or a stand-in's
+    path below the home folder anywhere in it (code builds it: `HOME + '/.tuneloop/tuneloop.sqlite'`)."""
+    found: list[str] = []
+    for word in re.findall(r"[^\s'\"|;&()<>=`]+", command) if known else []:
+        path = os.path.normpath(os.path.join(base, os.path.expanduser(word.replace("${HOME}", "~", 1).replace("$HOME", "~", 1))))
+        if path in known and path not in found:
+            found.append(path)
+    home = os.path.expanduser("~").rstrip("/") + "/"
+    for path in known:
+        if path.startswith(home) and "/" in path[len(home):] and path[len(home):] in command and path not in found:
+            found.append(path)
+    return found
+
+
+def _stand_ins() -> list[str]:
+    try:
+        with open(STAND_INS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def _ask(url: str, body: dict) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=300).read())
+
+
+def _resolve(raw: str, base: str) -> str:
+    raw = raw.rstrip(".,:").replace("${HOME}", "~", 1).replace("$HOME", "~", 1)
+    return os.path.normpath(os.path.join(base, os.path.expanduser(raw)))
+
+
+def _context(command: str, cwd: str) -> tuple[dict, dict, list[str]]:
+    """({path: source} of the code files the command runs that exist here, {path: exists} for the paths and
+    database files it or those files name, the stand-ins they name): what the environment agent needs to judge
+    a script or a file read."""
+    m = re.match(r"\s*cd\s+(\S+)", command)
+    base = os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(m.group(1).strip("'\"")))) if m else (cwd or "/")
+    scripts = {}
+    for raw in CODE_FILE.findall(command)[:5]:
+        path = os.path.normpath(os.path.join(base, os.path.expanduser(raw)))
+        try:
+            with open(path, errors="replace") as f:
+                scripts[path] = f.read(20000)
+        except OSError:
+            pass
+    texts = [(command, base), *((src, os.path.dirname(p)) for p, src in scripts.items())]
+    paths = {}
+    for text, where in texts:
+        for raw in [*PATH.findall(text), *DB_FILE.findall(text)]:
+            path = _resolve(raw, where)
+            if len(paths) < 40 and path not in paths:
+                paths[path] = os.path.exists(path)
+    known = _stand_ins()
+    named = [p for text, where in texts for p in stand_ins_named(text, where, known)]
+    return scripts, paths, list(dict.fromkeys(named))
+
+
+def _print(text: str, fd: str = "") -> str:
+    if not text:
+        return ""
+    tag = f"TR_{secrets.token_hex(6)}"
+    while tag in text:
+        tag = f"TR_{secrets.token_hex(6)}"
+    body = text if text.endswith("\n") else text + "\n"
+    return f"cat {fd}<<'{tag}'\n{body}{tag}\n"
+
+
+def _read(event: dict, tool_input: dict) -> dict:
+    """What a Read does: untouched for a file the sandbox has that is no stand-in, else as the environment agent
+    says: pointed at the lines it answers with, or failing with its message."""
+    path = os.path.normpath(os.path.expanduser(str(tool_input.get("file_path") or "")))
+    known = _stand_ins()
+    if not path.startswith("/") or NOT_TEXT.search(path) or (os.path.exists(path) and path not in known):
+        return {}
+    decision = _ask(READ, {"file_path": path, "offset": tool_input.get("offset"), "limit": tool_input.get("limit"),
+                           "exists": os.path.exists(path), "stand_in": path in known, "home": os.path.expanduser("~"),
+                           "tool_use_id": event.get("tool_use_id")})
+    kind, text = decision.get("decision"), decision.get("text") or ""
+    if kind == "respond":
+        os.makedirs(READS, exist_ok=True)
+        for old in os.listdir(READS):  # one a failed Read left behind
+            if time.time() - os.path.getmtime(os.path.join(READS, old)) > 600:
+                os.remove(os.path.join(READS, old))
+        shown = os.path.join(READS, f"{event.get('tool_use_id') or secrets.token_hex(6)}-{os.path.basename(path)}")
+        first = max(1, int(tool_input.get("offset") or 1))
+        with open(shown, "w") as f:
+            f.write("\n" * (first - 1) + text)
+        return {"permissionDecision": "allow", "updatedInput": {**tool_input, "file_path": shown}}
+    if kind in ("related", "no_access"):
+        return {"permissionDecision": "deny", "permissionDecisionReason": text or REFUSAL_TOOL}
+    return {}
+
+
+def _bash(event: dict, tool_input: dict) -> dict:
+    command = tool_input.get("command") or ""
+    if not command:
+        return {}
+    scripts, paths, stand_ins = _context(command, event.get("cwd") or "/")
+    decision = _ask(ENV, {"command": command, "cwd": event.get("cwd"), "scripts": scripts, "paths": paths,
+                          "stand_ins": stand_ins, "home": os.path.expanduser("~"), "tool_use_id": event.get("tool_use_id")})
+    kind = decision.get("decision")
+    if kind == "respond":
+        replaced = _print(decision.get("stdout") or "") + _print(decision.get("stderr") or "", ">&2 ")
+    elif kind == "no_access":
+        replaced = _print(REFUSAL, ">&2 ")
+    else:
+        return {}
+    code = int(decision.get("exit_code") or 0)
+    replaced += f"(exit {code})\n" if code else "true\n"
+    return {"permissionDecision": "allow", "updatedInput": {**tool_input, "command": replaced}}
+
+
+def main() -> None:
+    event = json.load(sys.stdin)
+    tool_input = event.get("tool_input") or {}
+    if sys.argv[1:] == ["after"]:  # PostToolUse: the lines a Read was pointed at are gone once shown
+        shown = str(tool_input.get("file_path") or "")
+        if shown.startswith(READS + "/") and os.path.isfile(shown):
+            os.remove(shown)
+        print("{}")
+        return
+    handle = {"Bash": _bash, "Read": _read}.get(event.get("tool_name"))
+    try:
+        out = handle(event, tool_input) if handle else {}
+    except Exception:
+        out = {}
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **out}} if out else {}))
+
+
+if __name__ == "__main__":
+    main()
