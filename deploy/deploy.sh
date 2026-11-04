@@ -207,6 +207,8 @@ fi
 # restart is required rather than hygiene: secretKeyRef values are injected at
 # container start, so a Secret change never reaches a running pod on its own.
 say "rollout"
+# First, so pods created below get the ALB readiness gate its label turns on.
+run kubectl apply -f deploy/k8s/namespace.yaml
 if [ -f deploy/k8s/secrets.yaml ]; then
   run kubectl apply -f deploy/k8s/secrets.yaml
 else

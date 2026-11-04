@@ -170,6 +170,11 @@ metadata:
     # terminationGracePeriodSeconds. A target with nothing open deregisters at
     # once, so this costs nothing when there are no long streams.
     alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=720
+    # The default path, `/`, gets no 200 from the gateway, so the ALB reported
+    # every gateway target unhealthy and routed to them only because all were
+    # unhealthy. With the namespace's readiness gate, a pod is Ready only once
+    # this check passes. `/healthz` answers 200 without a key.
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
 spec:
   ingressClassName: alb
   rules:
