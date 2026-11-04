@@ -2,7 +2,11 @@
 
 Status (2026-11-04): **step 1 of §12 built** on branch `replay-runs`
 (migration 041, starting, cancelling and resuming runs, the Run models dialog
-and the Runs section); the rest planned. Part of
+and the Runs section). **Step 2 under way** there: the relay, streams in the
+providers, the environment agent, its hook and the MCP stub, text history, the
+simulated user and `router session-doc` are built; prep, the verifier phase,
+the Claude Code adapter and harness layers, and the cell loop are not. The
+sidecar was dropped on 2026-11-04 (§14). Part of
 [session-analytics.md](session-analytics.md) E7 (its next step 4). It follows
 [benchmarks-ui.md](benchmarks-ui.md), which built the Benchmarks pages with
 "No replays yet" where results go.
@@ -64,7 +68,8 @@ One run, end to end:
    its results row.
 3. **The cell** (`eval/taskreplay/replay/cell.py`) runs on Modal, in order:
    - a sandbox from the task's snapshot image, with the environment agent in
-     a sidecar container;
+     a sidecar container, which kept the recordings and the agent's key out of
+     the candidate's own container;
    - up to 8 `claude -p` runs, with the simulated user deciding between them;
    - the verifier phase: the patch, the tests, fail-on-base;
    - the grader: `claude -p`, or Codex, in the same sandbox.
@@ -103,11 +108,11 @@ that sits in two datasets runs once.
 |---|---|---|---|
 | Harness | Claude Code only. A v2 task on any other harness is an error cell. | The run's choice: Claude Code, Codex, opencode or pi, each through an adapter (§5.2). A cell is (task, model, harness). | The organization picks the harness its developers use. |
 | Jobs | A pg-boss job per run. A Node worker spawns `run.py`, which spawns a process per cell. | A run's cells are rows, inserted when the run is created. The mining service claims them with a lease (§4). | There is no job queue in this repo. Rows inserted up front are the queue, and they are claimed the way every mining stage claims its work. |
-| Sandbox | Modal directly (`Sandbox.create`, `_experimental_sidecars`, `outbound_domain_allowlist`). | The provider interface (`mining/src/tuneloop_mining/sandbox/base.py`), extended with a sidecar and a held-open exec stream (§5.1). | An organization's sandboxes run on Modal, Docker or Kubernetes. Each has a sidecar: Modal's, a second container on an internal Docker network, or a second container in the pod. |
-| Network | The candidate's container reaches Bedrock and the gateway directly, holding the gateway key. | No sandbox container reaches anything. The sidecar relays model calls to the worker over an exec stream the worker holds open, and the worker calls the gateway (§5.1). | A gateway may be private, for example behind a client's VPN, where Modal can't reach it. The worker can always reach it: it already calls the gateway for mining. The key stays in the worker. |
+| Sandbox | Modal directly (`Sandbox.create`, `_experimental_sidecars`, `outbound_domain_allowlist`). | The provider interface (`mining/src/tuneloop_mining/sandbox/base.py`), extended with a held-open exec stream (§5.1). One container, no sidecar. | An organization's sandboxes run on Modal, Docker or Kubernetes. A stream rides each provider's own exec channel, so it needs no network and no second container. |
+| Network | The candidate's container reaches Bedrock and the gateway directly, holding the gateway key. | None. A relay server in the candidate's container, on loopback, carries what it asks of the world to the worker over an exec stream the worker holds open (§5.1). | A gateway may be private, for example behind a client's VPN, where Modal can't reach it. The worker can always reach it: it already calls the gateway for mining. The key stays in the worker. |
 | Image | The task's Modal snapshot (`sandbox.image_id`). Claude Code and Codex are baked into every image (`replay/image.py`). | The task snapshot plus a harness layer, made once per task and cached (§5.2). | Our base image has no harness. Adding one changes the base image reference, and that reference is part of every session snapshot's key, so every snapshot would be made again, and again at each harness upgrade. |
 | History | Native Claude Code resume from the raw transcript, compacted per model; text as a fallback. | Text history for every task and harness (`history.text_history`). | We have no raw transcripts. `sandbox.history` is a slice of the session document, which is what text history reads. Text also works the same way for all four harnesses. Enterprise measured the same scores at lower cost with text on the two tasks it compared. |
-| Environment agent | A FastAPI app in the sidecar. Claude Code's hook and the MCP stub POST to `env:8080`. | The same app in the sidecar, reached by each harness's own interceptor (§5.3). Its model calls go through the relay. | Kept as it is. |
+| Environment agent | A FastAPI app in a sidecar container. Claude Code's hook and the MCP stub POST to `env:8080`. | The same rules, one object per cell in the worker. Each harness's interceptor and the MCP stub reach it through the relay's environment port on loopback (§5.3). | Enterprise's sidecar kept the recordings and the agent's key out of the candidate's container, and gave the hook something live to call. The relay already gives both: the agent, its recordings and its model stay in the worker, and the sandbox needs no network or second container. |
 | Grader, judge | `claude -p` (or Codex) inside a sandbox, holding a key. | The model in a loop the worker runs; its commands run in the sandbox (§5.7, §6). | No key enters a sandbox, and any gateway model can grade. The verifier was ported the same way (`verify_agent.py`). Prompts, rubrics, schemas and scoring are unchanged. |
 | Transcript | Parsed from Claude Code's stream-json (`cell.py`, `compact.ts`); Codex's session file for the grader (`mine/codex.py`). | The candidate's own session, rebuilt from capture by the gateway's session reader (§5.6). | One reader for all four harnesses: the same reader, and the same document, the Sessions tab uses. |
 | Model calls, key | Bedrock and OpenAI clients; the candidate on `TUNELOOP_API_KEY` through the gateway. | Everything through the gateway on the organization's Mining key, added by the worker (§7). | The key never enters a sandbox, so a key of its own buys nothing. Mining-key sessions are already kept out of dataset picks. |
@@ -193,7 +198,7 @@ A port of `cell.run` (`replay/cell.py:353-538`), run in the worker:
 | Load | `task.load`: `tr_tasks.sandbox` and `host` | The same, plus the task snapshot's state, for the task's own checkout (§9). |
 | Per-task prep | Baseline in `tr_start_baselines`; `test_cmd` frozen into the task | `replay_task_prep`, made by the first cell of a task: the test command, the test baseline, the simulator's renderings, the stand-ins and the MCP tools (§9). |
 | Image | The task's snapshot, with the harness in it | The task's harness layer (§5.2) |
-| Sandbox | `Sandbox.create(image_id, allowlist = Bedrock + gateway)`, plus the `env` sidecar | `provider.start(layer, sidecar = env)`: no egress for either container; the relay stream held open into the sidecar |
+| Sandbox | `Sandbox.create(image_id, allowlist = Bedrock + gateway)`, plus the `env` sidecar | `provider.start(layer)` with no network; the relay server held open in it on a stream |
 | Files | `hook.py` and `mcp_stub.py` written over the image's; `mcp.json` and `placeholders.json` from the image; `settings.json` | All written by the cell: the harness's interceptor and config, the MCP stub, stand-ins |
 | History | Native JSONL, compacted if long; text as a fallback | Text, placed above the first message, cut to the model's budget |
 | Agent runs | Up to 8 × `claude -p`, 30 minutes each, under `timeout -k 10` | Up to 8 runs of the harness, 30 minutes each, under `timeout -k 10`, continuing one session |
@@ -203,40 +208,39 @@ A port of `cell.run` (`replay/cell.py:353-538`), run in the worker:
 | Grader | `claude -p` in the sandbox | A worker loop |
 | Outputs | `result.json` and the folder | Blobs and the cell row |
 
-### 5.1 Sandbox, sidecar and relay
+### 5.1 Sandbox and relay
 
 ```
-worker (mining service)                      sandbox: the task's harness layer
-                                             ┌ main ──────────────────────┐  ┌ sidecar "env" ─────────────────────┐
-  gateway ◄─ relay ◄──── exec stream ────────┼────────────────────────────┼─►│ relay endpoint, :8080/v1/…         │
-  (internal URL,                             │ harness → env:8080/v1      │  │ environment agent: /decide, /read, │
-   Mining key and cell                       │ interceptor → env:8080     │  │   /call, /log                      │
-   headers added here)                       │ MCP stub → env:8080/call   │  │ the recordings                     │
-                                             │ no egress, no key          │  │ no egress, no key                  │
-                                             └────────────────────────────┘  └────────────────────────────────────┘
+worker (mining service)                                  sandbox: the task's harness layer, no network
+                                                         ┌──────────────────────────────────────────────┐
+  gateway ◄── model calls ──┐                            │ relay_server                                 │
+  (its own URL; Mining key, │                            │   127.0.0.1:8081 ◄── harness (model calls)   │
+   cell tag added here)     ├◄── frames, one exec ───────┤   127.0.0.1:8080 ◄── hook, MCP stub          │
+  environment agent ◄───────┘    stream, held open       │                     (/decide, /read, /call)  │
+  (recordings, cache, model)                             │ no key, no recordings                        │
+                                                         └──────────────────────────────────────────────┘
 ```
 
-- **Neither container reaches anything outside the sandbox.** The harness's
-  model base URL is the sidecar's relay endpoint. Its interceptor and the MCP
-  stub call the environment agent, also in the sidecar, as in enterprise.
-- **The relay.** When the cell starts, the worker starts `relay_server` in
-  the sidecar through the provider's exec, and holds it open for the life of
-  the cell.
-  - On Modal that is `sidecar.exec(..., text=False)`, whose stdin the worker
-    writes (`write`, `drain`) and whose stdout it reads as a stream. On
-    Docker it is an attached `docker exec -i`; on Kubernetes, the exec
-    websocket.
+- **The sandbox has no network.** It is one container, started with none
+  (`network_mode=none` on Docker, `block_network` on Modal). What it asks of
+  the world goes to the relay server on loopback instead:
+  - the harness's model base URL is `http://127.0.0.1:8081`;
+  - the hook and the MCP stub call `http://127.0.0.1:8080` (`TR_ENV_URL`).
+- **The relay.** When the cell starts, the worker puts `relay_server` into the
+  sandbox (two stdlib files under `/tr/relay`, nothing else of the worker's),
+  starts it through the provider's exec, and holds it open for the life of the
+  cell. It says `ready` once both ports listen.
+  - On Modal that is `Sandbox.exec(..., text=False)`, whose stdin the worker
+    writes (`write`, `drain`) and whose stdout it reads as a stream. On Docker
+    it is an attached exec on a socket of its own; on Kubernetes it would be
+    the exec websocket the provider already uses (not built while that path
+    is shelved).
   - The connection is the worker's own, outward, to the provider's API.
-    Nothing connects into the network the gateway is in.
-- **`relay_server` has two listeners:**
-  - TCP `:8081`, for the harness. Main reaches it as `env:8081`.
-  - A Unix socket in the sidecar's own filesystem, for the environment
-    agent. Main can't open it on any provider. On Kubernetes a second TCP
-    port wouldn't do: containers in a pod share loopback, but not their
-    filesystems.
+    Nothing connects into the network the gateway is in, and the sandbox needs
+    no network for it.
 - **Frames.** Each request becomes a frame on stdout: an id, its `source`
-  (the listener it came in on), the method, the path, the headers and the
-  whole body. The worker answers on stdin:
+  (the port it came in on), the method, the path, the headers and the whole
+  body. The worker answers on stdin:
   - `head` (status and headers), then `data` chunks as they arrive, so SSE
     stays streaming, then `end` or `error`;
   - `cancel` goes the other way, when the caller hangs up;
@@ -244,23 +248,24 @@ worker (mining service)                      sandbox: the task's harness layer
     websocket's known risk.
 
   Frames are multiplexed by id, since subagents and parallel calls overlap.
-- **The worker forwards each request** to the gateway at
-  `TUNELOOP_GATEWAY_URL`, its own in-cluster URL.
-  - It drops the sandbox's credentials and any `x-tuneloop-*` header the
-    sandbox sent.
-  - It adds the Mining key, plus a cell header tagged by source (§7):
-    `agent-<n>` for the harness, where n is the agent run in progress, and
-    `environment` for the environment agent.
-  - Session headers pass through untouched, so the gateway sees the
-    candidate's session as it sees any session.
-  - Gateway errors pass back as they are, so a harness retries a 429 as it
-    would against the gateway itself.
+- **The worker routes by source.**
+  - A harness call goes to the gateway at `TUNELOOP_GATEWAY_URL`, its own
+    in-cluster URL. The worker drops the sandbox's credentials and any
+    `x-tuneloop-*` header the sandbox sent, and adds the Mining key, the
+    synthetic mark and the cell's tag, `agent-<n>` for the agent run in
+    progress (§7). Session headers pass through untouched, so the gateway
+    sees the candidate's session as it sees any session. Gateway errors pass
+    back as they are, so a harness retries a 429 as it would against the
+    gateway itself.
+  - An environment call goes to the cell's environment agent (§5.3). A model
+    call on the environment's port is refused, so the candidate's spend is
+    always tagged as its own.
 - **Calls to another model.** The Mining key can call any of the
   organization's models. Calls a harness makes to a model other than the
   candidate are recorded and shown on the result (enterprise's
   `other_models`), not refused, since a harness's housekeeping calls could
   break.
-- **Cost of the hop:** one more hop per call, sidecar → provider API →
+- **Cost of the hop:** one more hop per call, sandbox → provider API →
   worker → gateway. Each request carries its whole history (often hundreds
   of KB, about 1 MB late in a long session), so a cell moves hundreds of MB
   through one exec. Measure both on the first real run.
@@ -269,34 +274,16 @@ worker (mining service)                      sandbox: the task's harness layer
   doesn't help. The worker always can: it already calls the gateway for
   mining, and it reaches Modal's API from the same network. The key never
   leaves the worker.
+- **What the candidate can do to it.** It sees the relay server's process and
+  could kill it. That only breaks its own run: the cell ends in an error, not a
+  score. It can call the environment port itself, as enterprise's candidates
+  could call the sidecar; that only ever answers with what a real command
+  would have printed.
 - **If the stream drops,** the candidate loses its model. The cell fails and
   is claimed again once its lease lapses.
 
-**The provider interface grows:**
-
-- `start(image, *, sidecar=Sidecar(image, command, env, port))`. The sandbox
-  then knows the address main reaches the sidecar at.
-- `exec(..., container="sidecar")`.
-- `stream(command, *, container) -> Stream`: a long-lived exec with stdin and
-  stdout.
-
-**Per provider:**
-
-- **Modal:**
-  - `_experimental_sidecars.create` with `outbound_cidr_allowlist=[]`, which
-    blocks external egress but keeps the sidecar reachable from main.
-  - Main is created with an empty allowlist too. `block_network` would leave
-    it with no IP, so it couldn't reach the sidecar (Modal's docstring says
-    this of sidecars). Check that main then still reaches the sidecar.
-  - The sidecar image is built once per deploy from the service's own code,
-    as enterprise builds it.
-- **Docker:** both containers on a network made with `--internal`, which has
-  no external route. The sidecar is reachable from main by its alias `env`,
-  and it runs from the mining service's own image. This replaces the plain
-  `network_mode=none`, which would also cut main off from the sidecar.
-- **Kubernetes:** a second container in the sandbox pod. Main reaches it at
-  `127.0.0.1:8080`, and the namespace's deny-all egress stays. Not built
-  while the Kubernetes path is shelved.
+**The provider interface grows** by one call: `stream(argv) -> Stream`, a
+long-lived exec with stdin and stdout, on the sandbox's own container.
 
 ### 5.2 Harnesses
 
@@ -343,7 +330,9 @@ offered.
 
 ### 5.3 The environment agent
 
-`env_agent.py` is ported as it is, and runs in the sidecar as in enterprise:
+`env_agent.py` is ported with its rules, prompts and cache as they are. It runs
+in the worker, one `Environment` per cell, and the relay hands it each request
+from the hook and the MCP stub (`Environment.dispatch`):
 
 - rules first (`reach.py`, already ported);
 - a call the recordings hold word for word gets the recorded output;
@@ -352,17 +341,20 @@ offered.
 - decisions are cached per task (`replay_env_cache`), so every model and
   harness gets the same answer.
 
-The worker writes the task's recordings and cached decisions into the
-sidecar when the cell starts. It fetches the sidecar's log when the cell
-ends, saves the new decisions, and keeps the log as a blob.
+The cell gives it the task's recordings (`task.recordings`) and the decisions
+cached for the task. When the cell ends, it saves the new decisions and keeps
+the log as a blob. Nothing of it enters the sandbox.
 
-Two things change:
+Three things change:
 
-- Its model is reached through the relay rather than a Bedrock or OpenAI
-  client.
-- When a decision needs the source of a script that a command runs, the
-  sidecar asks the worker, which reads it from main. Enterprise's freeze
-  stored those scripts with the recorded call (`scripts`); ours doesn't.
+- It runs in the worker rather than in a sidecar, so several cells' agents
+  share one process; each keeps its own state.
+- Its model is asked through the gateway (`llm.Model`, tagged as the cell's
+  `environment` part) rather than a Bedrock or OpenAI client.
+- When a decision needs the source of a script a recorded call ran, the worker
+  reads it from the sandbox. Enterprise's freeze stored those scripts with the
+  recorded call (`scripts`); ours doesn't. A script the candidate's own command
+  runs, the hook sends with the request, as in enterprise.
 
 ### 5.4 The simulated user
 
@@ -394,8 +386,10 @@ Mining key, tagged with the cell. When the agent runs are done:
 
 - The worker has the gateway rebuild the candidate's session on demand, with
   the same reader and the same document the Sessions tab uses: a new
-  `router sessions --session <id>`, which the service runs as it runs
-  `router labels`.
+  `router session-doc --org <org> --session <id>`, which the service runs as
+  it runs `router labels`. It writes the document out gzipped and stores
+  nothing, so it takes no claim from the workers that rebuild sessions for
+  good.
 - The worker first checks that capture holds every agent run's requests,
   counted by header. If any are missing, the cell is left ungraded.
 - From that document come the conversation the grader reads
@@ -491,11 +485,12 @@ organization's Mining key, with a header naming what it is for:
   `simulator`, `environment` or `grader`;
 - `x-tuneloop-replay-comparison: <id>` for the judge.
 
-The relay adds these to the candidate's and the environment agent's calls.
-It tags each by the listener the call came in on, never by anything the
-sandbox sends, so a candidate can't make its calls look like the environment
-agent's. `llm.py` adds them to the worker's own calls. They carry no
-`x-tuneloop-dataset`, so a dataset's mining spend stays mining's alone.
+The relay adds these to the candidate's calls, never trusting anything the
+sandbox sends: a model call only ever comes in on the harness's port, and is
+always tagged as the candidate's. `llm.py` adds them to the worker's own
+calls: the simulated user's, the environment agent's (which runs in the
+worker), the grader's and the judge's. They carry no `x-tuneloop-dataset`, so
+a dataset's mining spend stays mining's alone.
 
 Capture keeps request headers (credentials redacted), so the costs are sums
 over `requests` on the Mining key, by header:
@@ -530,7 +525,7 @@ enterprise's `eval/taskreplay/`.
 | Here | From | Change |
 |---|---|---|
 | `cell.py` | `replay/cell.py` | Provider instead of Modal; the relay; the harness adapters; the transcript from capture; cost from `requests`; outputs to blobs; row writes |
-| `relay.py` (worker side), `relay_server.py` (sidecar side) | new | Framed HTTP over an exec stream |
+| `relay.py` (worker side), `relay_server.py` (sandbox side), `frames.py` | new | Framed HTTP over an exec stream; the worker routes model calls to the gateway and the hook's to the environment agent |
 | `harness/` | `cell.agent_flags`, `cell.agent_env` | One adapter per harness: command, config, model pinning, interceptor, MCP |
 | `harness/hook.py` | `replay/hook.py` | Shared by Claude Code and Codex |
 | `harness/opencode-plugin.ts`, `harness/pi-extension.ts` | new | The same client as `hook.py`; pi's also registers the recorded tools |
@@ -538,9 +533,9 @@ enterprise's `eval/taskreplay/`.
 | `layer.py` | `replay/image.py`'s harness install | Harness layers, claimed and cached |
 | `task.py` | `replay/task.py` | Reads our halves (§9); `from_draft` dropped |
 | `prep.py` | `cell._baseline`, `image.placeholders`, `image.frozen_test_command`, `task.mcp_tools` | Cached per task |
-| `env_agent.py` | `replay/env_agent.py` | Model through the relay; scripts read from main |
-| `simulator.py` | the same | `llm.structured` |
-| `history.py` | `replay/history.py` | Only `text_history` and `message_of` |
+| `env_agent.py` | `replay/env_agent.py` | One `Environment` per cell, in the worker; model through `llm.Model`; scripts read from the sandbox |
+| `simulator.py` | the same | Renders our session documents, cut by request id; the re-run from the candidate's rebuilt session; `llm.Model` |
+| `history.py` | `replay/history.py` | Only `text_history` and `text_first_message` |
 | `grader.py`, `rubrics.py` | the same | A worker loop instead of `claude -p` or Codex; inputs rendered from the rebuilt session; `codex_mount` and `hide_codex` dropped |
 | `score.py` | the v2 path of `verify.py`, plus the parts of `judge.py` and `collect.py` it uses | |
 | `tests_check.py`, `files_check.py` | the same | v1 halves dropped |
@@ -549,9 +544,9 @@ enterprise's `eval/taskreplay/`.
 | `routing.py` | the same | Pools per organization |
 | `../toolchain.py` | `toolchain.py`'s test half | |
 | `../db.py` | `store.py`'s run lifecycle, comparisons, ratings, routing | Claims and leases; scoped by organization |
-| `../llm.py` | | Per-call headers; the grader and judge loops reuse `converse` |
-| `../sandbox/` | | Sidecars, `stream`, internal Docker networks |
-| `crates/cli`: `router sessions --session` | new | Rebuild one session on demand |
+| `../llm.py`, `../messages.py` | | Per-call headers and cache marks; the stream reader moved to a stdlib module; the grader and judge loops reuse `converse` |
+| `../sandbox/` | | `stream` |
+| `crates/cli`: `router session-doc` | new | Rebuild one session on demand, written nowhere |
 
 **Control plane:**
 
@@ -760,11 +755,12 @@ One PR each:
    - The Run models dialog and the Runs section.
    - Cells stay queued.
 2. **The cell, on Claude Code.**
-   - Sidecars and `stream` in the providers (Modal, Docker), and the relay.
-   - Harness layers.
-   - The environment agent in the sidecar, `hook.py` and the MCP stub.
-   - The simulated user, text history, prep and the verifier phase.
-   - `router sessions --session` and the transcript from capture.
+   - `stream` in the providers (Modal, Docker), and the relay. *Built.*
+   - The environment agent in the worker, `hook.py` and the MCP stub.
+     *Built.*
+   - The simulated user and text history. *Built.*
+   - `router session-doc`. *Built.* The transcript from capture.
+   - Harness layers, prep and the verifier phase.
    - Cost from `requests`, outputs to blobs.
    - The `replay` loop and its claims.
    - Cells finish ungraded.
@@ -778,8 +774,7 @@ One PR each:
 5. **Codex, opencode and pi.** Their adapters, the opencode plugin and the
    pi extension, and the harness picker.
 6. **Deploy.**
-   - The `replay` Deployment, the sidecar image, and notes in
-     `deploy/k8s/MINING.md`.
+   - The `replay` Deployment, and notes in `deploy/k8s/MINING.md`.
    - Then a first real run, which is the user's call since it spends money:
      a small slice of a prod dataset with two or three models. It doubles as
      the grader's calibration pass (enterprise's REPLAY_V2, "Calibration
@@ -789,8 +784,8 @@ One PR each:
 
 **Tests** come first, red then green, for what's new:
 
-- the relay (framing, streaming, concurrent requests, header rewriting),
-  sidecars, harness layers, cost sums, claims and leases;
+- the relay (framing, streaming, concurrent requests, header rewriting,
+  routing by source), streams, harness layers, cost sums, claims and leases;
 - each harness adapter's command and config;
 - the run-creation rules (missing tasks, grouping, `force`);
 - an isolation test for every route.
@@ -809,12 +804,13 @@ stub is used so the test spends no money.
 - **Every harness:** each of the four replays at least one task through the
   relay. A recorded call is played back through its interceptor, and an
   outside call is refused.
-- **No network:** neither container of a cell reaches anything; a request to
-  any outside host fails in both. The relay still works with a gateway the
-  provider can't reach, which local Docker against a gateway on the host's
-  loopback shows.
-- **No key in a sandbox:** no container of a cell, grader or judge holds the
-  Mining key, in its files or its environment.
+- **No network:** a cell's sandbox reaches nothing; a request to any outside
+  host fails in it. The relay still works with a gateway the provider can't
+  reach, which local Docker against a gateway on the host's loopback shows
+  (`test_replay_relay_docker.py`, passing since 2026-11-04).
+- **No key or recording in a sandbox:** no cell's, grader's or judge's
+  sandbox holds the Mining key or the task's recordings, in its files or its
+  environment.
 - **Cost:** a cell's agent cost equals the sum of its requests.
 - **No reruns:** a run where nothing is missing creates no cells.
 - **Same math as enterprise:** the ratings and rules computed from a fixed
@@ -833,26 +829,30 @@ stub is used so the test spends no money.
 - **The judge panel** is an organization setting.
 - **The dataset builder** follows enterprise's model, in a plan of its own.
 - **The key:** the Mining key is reused, which the relay makes safe.
+- **No sidecar.** Enterprise's sidecar held the environment agent, so the
+  recordings and the agent's key stayed out of the candidate's container and
+  the hook had something live to call. The relay gives both: the environment
+  agent runs in the worker, one per cell, and the hook reaches it through the
+  relay's environment port on loopback. The sandbox is one container with no
+  network, the providers need only `stream`, and nothing depends on Modal's
+  sidecar API.
 
 **Proposed, for confirmation.** Each has a recommendation, and the plan above
 assumes it:
 
-1. **The environment agent stays in a sidecar,** as in enterprise, on every
-   provider (§5.1). Docker and Kubernetes have their own sidecars, so this
-   isn't Modal-only.
-2. **Model calls go through the worker always,** rather than straight from
-   the sidecar to the gateway when the gateway is public. One path, which
+1. **Model calls go through the worker always,** rather than straight from
+   the sandbox to the gateway when the gateway is public. One path, which
    works for private gateways and keeps the key out of every sandbox. The
    cost is a hop through the worker and a stream that must stay up for the
    cell.
-3. **Grader and judge run as loops in the worker** (§5.7), as the verifier
+2. **Grader and judge run as loops in the worker** (§5.7), as the verifier
    was ported, rather than enterprise's `claude -p` in the sandbox.
-4. **Harnesses come in a per-task layer** (§5.2), rather than in the base
+3. **Harnesses come in a per-task layer** (§5.2), rather than in the base
    image (`sandbox:2`). The base image would remake every session snapshot,
    and remake them again at each harness upgrade.
-5. **The transcript is rebuilt from capture** (§5.6), rather than parsed
+4. **The transcript is rebuilt from capture** (§5.6), rather than parsed
    from four harnesses' stdout formats.
-6. **Deploys during long cells.** The busy guard (#100) keeps a busy pod on
+5. **Deploys during long cells.** The busy guard (#100) keeps a busy pod on
    its old image, and a cell can run for hours. Recommended: the `replay`
    Deployment rolls anyway. On SIGTERM it stops claiming and waits out the
    grace period; a cell cut off is claimed again after its lease, and the
@@ -860,8 +860,9 @@ assumes it:
 
 **To check first,** before relying on them:
 
-- Modal: that main, created with an empty allowlist, still reaches its
-  sidecar.
+- Modal: that a sandbox under `block_network` still has loopback, so the
+  harness reaches the relay server; and that a binary exec held open for an
+  hour or more stays up.
 - Codex: that its `PreToolUse` `updatedInput` rewrites its shell command,
   and whether hooks need a feature flag.
 - That the pinned harness packages install and run in the layer.
