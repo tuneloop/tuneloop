@@ -1188,6 +1188,8 @@ export interface SandboxSetup {
   miningModel: string | null
   /** Whether a Mining key is stored. The key itself is never sent back. */
   hasMiningKey: boolean
+  /** Task replay's judge panel; empty: the mining model alone. */
+  judges: string[]
   /** The mining service's last check that the provider and the model answer, and what failed. */
   checkedAt: string | null
   checkError: string | null
@@ -1216,6 +1218,8 @@ export interface SandboxInput {
   maxSandboxes?: number
   /** One of `miningModels`. */
   miningModel: string
+  /** Task replay's judge panel, each one of `miningModels`; empty for the mining model alone. */
+  judges?: string[]
 }
 
 export const sandbox = {

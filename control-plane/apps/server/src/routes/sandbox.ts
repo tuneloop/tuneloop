@@ -91,6 +91,7 @@ function saveSchema(offered: readonly string[]) {
       .min(1, 'choose the model mining asks')
       .max(256, MODEL_HINT)
       .regex(/^\S+$/, MODEL_HINT),
+    judges: z.array(z.string().trim().min(1).max(256, MODEL_HINT).regex(/^\S+$/, MODEL_HINT)).max(10).default([]),
   })
 }
 
@@ -134,6 +135,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
         baseImage: body.baseImage ?? null,
         maxSandboxes: body.maxSandboxes,
         miningModel: body.miningModel,
+        judges: body.judges,
         updatedBy: v.userId,
       })
       return reply.send({

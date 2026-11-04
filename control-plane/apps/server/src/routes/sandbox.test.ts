@@ -122,6 +122,7 @@ describe('choosing a provider', () => {
       maxSandboxes: 4,
       miningModel: MODEL,
       hasMiningKey: true,
+      judges: [],
       checkedAt: null,
       checkError: null,
       updatedAt: expect.any(String),
@@ -384,6 +385,25 @@ describe('the mining model', () => {
     await remove(owner)
     expect((await h.db.get<Record<string, any>>(`SELECT revoked_at FROM api_keys WHERE id = $1`, [key!.id]))!.revoked_at)
       .not.toBeNull()
+  })
+})
+
+describe('the judge panel', () => {
+  it('is kept, each judge once, and is none until chosen: replays then judge with the mining model', async () => {
+    expect((await save(owner, { provider: 'docker' })).json().setup.judges).toEqual([])
+    expect((await row(owner.orgId))!.judges).toBeNull()
+    const res = await save(owner, { provider: 'docker', judges: [MODEL, 'bedrock/claude-haiku-4-5', MODEL] })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().setup.judges).toEqual([MODEL, 'bedrock/claude-haiku-4-5'])
+    expect((await row(owner.orgId))!.judges).toEqual([MODEL, 'bedrock/claude-haiku-4-5'])
+    expect((await save(owner, { provider: 'docker' })).json().setup.judges, 'a save that names none clears it').toEqual([])
+  })
+
+  it('names only models the published configuration serves on a credential of its own', async () => {
+    const res = await save(owner, { provider: 'docker', judges: [MODEL, 'anthropic/claude-opus-5'] })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().fields.map((f: { path: string }) => f.path)).toEqual(['judges'])
+    expect(res.json().error).toContain('anthropic/claude-opus-5')
   })
 })
 

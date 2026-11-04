@@ -147,6 +147,13 @@ function SandboxSummary({
     ) : (
       'no mining model chosen'
     ),
+    ...(setup.judges.length
+      ? [
+          <span title="Task replay's judge panel">
+            judged by <span className="font-mono text-[12px] text-fg">{setup.judges.join(', ')}</span>
+          </span>,
+        ]
+      : []),
   ]
 
   return (
@@ -221,6 +228,7 @@ function SandboxForm({
   const [registrySecret, setRegistrySecret] = useState(setup?.modalRegistrySecret ?? '')
   const [max, setMax] = useState(String(setup?.maxSandboxes ?? 4))
   const [miningModel, setMiningModel] = useState(setup?.miningModel ?? miningModels[0] ?? '')
+  const [judges, setJudges] = useState<string[]>(setup?.judges ?? [])
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -244,6 +252,7 @@ function SandboxForm({
         ...(own && baseImage.trim() ? { baseImage: baseImage.trim() } : {}),
         maxSandboxes: Number(max),
         miningModel,
+        judges,
       })
       onSaved(next)
     } catch (e) {
@@ -375,6 +384,25 @@ function SandboxForm({
             </option>
           ))}
         </Select>
+      </Field>
+      <Field
+        label="Judges"
+        error={fieldError('judges')}
+        hint="Task replay compares two models' work on a task with one judge, drawn per pair from these. A judge favours its own model's work, so a panel of different families is fairer. None picked: the mining model judges."
+      >
+        <div className="flex flex-col gap-1">
+          {[...new Set([...judges, ...miningModels])].map((m) => (
+            <label key={m} className="flex items-center gap-2 text-[13px]">
+              <input
+                type="checkbox"
+                checked={judges.includes(m)}
+                onChange={(e) => setJudges((js) => (e.target.checked ? [...js, m] : js.filter((x) => x !== m)))}
+              />
+              <span className="font-mono text-[12.5px]">{m}</span>
+              {!miningModels.includes(m) ? <span className="text-[12px] text-danger">no longer served</span> : null}
+            </label>
+          ))}
+        </div>
       </Field>
       {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}
       <div className="flex gap-2">

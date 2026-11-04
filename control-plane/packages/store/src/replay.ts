@@ -17,6 +17,7 @@
 import type { DB } from './db'
 import type { DatasetPerson } from './datasets'
 import { newCellId, newRunId } from './ids'
+import { headline, type Headline, type RoutingEvidence } from './replay-rules'
 import { miningModels, sandboxSetup } from './sandbox'
 import { TASK_TITLE } from './tasks'
 
@@ -329,11 +330,15 @@ interface RunRow {
   creatorEmail: string | null
 }
 
+/** What a run (`r`) has spent: its cells (the candidates, grading, the replay agents) and its judging. */
+const RUN_SPENT = `((SELECT coalesce(sum(coalesce(c.agent_cost_usd, 0) + coalesce(c.grade_cost_usd, 0) + coalesce(c.replay_cost_usd, 0)), 0)
+     FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id)
+  + (SELECT coalesce(sum(j.cost_usd), 0) FROM replay_comparisons j WHERE j.org_id = r.org_id AND j.run_id = r.id))`
+
 const RUN_COLUMNS = `r.id, r.label, r.status, r.harness, r.models, r.settings, r.force, r.cells,
   (SELECT count(*) FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.status = 'ok')::int AS done,
   (SELECT count(*) FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.status = 'error')::int AS failed,
-  (SELECT coalesce(sum(coalesce(c.agent_cost_usd, 0) + coalesce(c.grade_cost_usd, 0) + coalesce(c.replay_cost_usd, 0)), 0)
-     FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id) AS "spentUsd",
+  ${RUN_SPENT} AS "spentUsd",
   r.error, r.created_at AS "createdAt", r.started_at AS "startedAt", r.finished_at AS "finishedAt",
   u.id AS "creatorId", u.name AS "creatorName", u.email AS "creatorEmail"`
 const RUN_CREATOR = `LEFT JOIN users u ON u.id = r.created_by AND u.org_id = r.org_id`
@@ -470,6 +475,8 @@ export interface CellResult extends TaskResult {
   /** What the cell kept (`cell.py`): runs, simulator, environment, verifier, grade, settings, history. */
   detail: Record<string, unknown>
   blobs: string[]
+  /** The judge's verdicts on it against other sides. */
+  comparisons: CellComparison[]
 }
 
 interface CellRow {
@@ -572,6 +579,7 @@ export async function loadCell(db: DB, orgId: string, cellId: string): Promise<C
     checks: row.checks ?? [],
     detail: row.detail ?? {},
     blobs: Object.keys(row.blobs ?? {}),
+    comparisons: await comparisonsOf(db, orgId, cellId),
   }
 }
 
@@ -582,4 +590,218 @@ export async function cellBlobDigest(db: DB, orgId: string, cellId: string, name
     [orgId, cellId, name],
   )
   return row?.digest ?? null
+}
+
+// -- judging, ratings and routing ---------------------------------------------------------
+
+/** A side's rating in one metric and scope (mining's `pairwise.rated`): Elo with its 90% interval, its judged record,
+ *  and (per-cell and combined) the mean of its cells' own scores. */
+export interface SideRating {
+  elo: number
+  low: number | null
+  high: number | null
+  wins: number
+  ties: number
+  losses: number
+  score?: number | null
+}
+
+/** {metric: {scope: {side: rating}}}: the latest of each, for one pool. */
+export type Ratings = Record<string, Record<string, Record<string, SideRating>>>
+
+/** A side's own numbers over its latest graded cell per task. */
+export interface SideStat {
+  side: string
+  model: string
+  harness: Harness
+  tasks: number
+  meanScore: number | null
+  costPerTask: number | null
+  secondsPerTask: number | null
+}
+
+/** What a dataset's replays add to its page. */
+export interface DatasetReplay {
+  ratings: Ratings
+  routing: RoutingEvidence[]
+  stats: { overall: SideStat[]; byComplexity: Record<string, SideStat[]> }
+  /** Each task's latest graded cell per side: the heatmap's. */
+  scores: Record<string, Record<string, { score: number; cellId: string }>>
+}
+
+/** A pool's latest ratings. */
+export async function ratingsOf(db: DB, orgId: string, pool: string): Promise<Ratings> {
+  const rows = await db.all<{ metric: string; scope: string; ratings: Record<string, SideRating> }>(
+    `SELECT DISTINCT ON (metric, scope) metric, scope, ratings FROM replay_ratings
+      WHERE org_id = $1 AND pool = $2 ORDER BY metric, scope, computed_at DESC`,
+    [orgId, pool],
+  )
+  const out: Ratings = {}
+  for (const r of rows) (out[r.metric] ??= {})[r.scope] = r.ratings
+  return out
+}
+
+/** A pool's routing evidence. */
+export async function routingOf(db: DB, orgId: string, pool: string): Promise<RoutingEvidence[]> {
+  return db.all<RoutingEvidence>(
+    `SELECT slice, baseline, candidate, tasks, gap, quantiles, parts, cost FROM replay_routing
+      WHERE org_id = $1 AND pool = $2 ORDER BY candidate, baseline, tasks DESC`,
+    [orgId, pool],
+  )
+}
+
+/** Each (task, side)'s latest graded cell on a dataset's tasks, whichever run made it: what every page reads. */
+const LATEST_GRADED = `SELECT DISTINCT ON (c.task_id, c.model, c.harness) c.id, c.task_id, c.model, c.harness, c.score,
+         c.agent_cost_usd, c.seconds, t.labels ->> 'complexity' AS complexity
+    FROM replay_cells c
+    JOIN tr_tasks t ON t.org_id = c.org_id AND t.id = c.task_id
+   WHERE c.org_id = $1 AND c.status = 'ok' AND c.score IS NOT NULL
+     AND c.task_id IN (SELECT task_id FROM dataset_tasks WHERE org_id = $1 AND dataset_id = $2)
+   ORDER BY c.task_id, c.model, c.harness, c.finished_at DESC NULLS LAST, c.created_at DESC, c.id`
+
+/** What a dataset's replays add to its page: the latest ratings and routing evidence of its pool, each side's stats
+ *  (overall and per complexity), and each task's latest score per side. */
+export async function replayOf(db: DB, orgId: string, datasetId: string): Promise<DatasetReplay> {
+  const pool = `dataset:${datasetId}`
+  const [ratings, routing, cells] = await Promise.all([
+    ratingsOf(db, orgId, pool),
+    routingOf(db, orgId, pool),
+    db.all<{
+      id: string
+      task_id: string
+      model: string
+      harness: Harness
+      score: number
+      agent_cost_usd: string | number | null
+      seconds: number | null
+      complexity: string | null
+    }>(LATEST_GRADED, [orgId, datasetId]),
+  ])
+  const scores: DatasetReplay['scores'] = {}
+  const groups = new Map<string, typeof cells>()
+  for (const c of cells) {
+    const key = `${c.harness}/${c.model}`
+    ;(scores[c.task_id] ??= {})[key] = { score: Number(c.score), cellId: c.id }
+    for (const g of ['', c.complexity ? `cx:${c.complexity}` : null]) {
+      if (g === null) continue
+      groups.set(`${g}\n${key}`, [...(groups.get(`${g}\n${key}`) ?? []), c])
+    }
+  }
+  const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null)
+  const round = (x: number | null, n = 4) => (x === null ? null : Math.round(x * 10 ** n) / 10 ** n)
+  const stats: DatasetReplay['stats'] = { overall: [], byComplexity: {} }
+  for (const [k, cs] of groups) {
+    const [g, key] = k.split('\n') as [string, string]
+    const harness = key.slice(0, key.indexOf('/')) as Harness
+    const costs = cs.filter((c) => c.agent_cost_usd !== null).map((c) => Number(c.agent_cost_usd))
+    const secs = cs.filter((c) => c.seconds !== null).map((c) => Number(c.seconds))
+    const stat: SideStat = {
+      side: key,
+      model: key.slice(harness.length + 1),
+      harness,
+      tasks: cs.length,
+      meanScore: round(mean(cs.map((c) => Number(c.score)))),
+      costPerTask: round(mean(costs)),
+      secondsPerTask: round(mean(secs), 1),
+    }
+    if (!g) stats.overall.push(stat)
+    else (stats.byComplexity[g.slice(3)] ??= []).push(stat)
+  }
+  const byScore = (a: SideStat, b: SideStat) => (b.meanScore ?? -1) - (a.meanScore ?? -1) || a.side.localeCompare(b.side)
+  stats.overall.sort(byScore)
+  for (const list of Object.values(stats.byComplexity)) list.sort(byScore)
+  return { ratings, routing, stats, scores }
+}
+
+/** What the datasets list says of each dataset's replays: the sides with a graded cell on its tasks, what its runs
+ *  spent (cells and judging), and the routing headline at the default settings. */
+export async function replaySummaries(
+  db: DB,
+  orgId: string,
+): Promise<Map<string, { sides: string[]; spentUsd: number; headline: Headline | null }>> {
+  const [sides, spent, routing] = await Promise.all([
+    db.all<{ datasetId: string; side: string }>(
+      `SELECT DISTINCT x.dataset_id AS "datasetId", c.harness || '/' || c.model AS side
+         FROM dataset_tasks x JOIN replay_cells c ON c.org_id = x.org_id AND c.task_id = x.task_id
+        WHERE x.org_id = $1 AND c.status = 'ok' AND c.score IS NOT NULL ORDER BY 1, 2`,
+      [orgId],
+    ),
+    db.all<{ datasetId: string; spent: string | number }>(
+      `SELECT r.dataset_id AS "datasetId", ${RUN_SPENT} AS spent FROM replay_runs r WHERE r.org_id = $1`,
+      [orgId],
+    ),
+    db.all<RoutingEvidence & { pool: string }>(
+      `SELECT pool, slice, baseline, candidate, tasks, gap, quantiles, parts, cost FROM replay_routing
+        WHERE org_id = $1 AND pool LIKE 'dataset:%'`,
+      [orgId],
+    ),
+  ])
+  const out = new Map<string, { sides: string[]; spentUsd: number; headline: Headline | null }>()
+  const of = (id: string) => {
+    const got = out.get(id) ?? { sides: [], spentUsd: 0, headline: null }
+    out.set(id, got)
+    return got
+  }
+  for (const s of sides) of(s.datasetId).sides.push(s.side)
+  for (const s of spent) of(s.datasetId).spentUsd += Number(s.spent)
+  const rowsBy = new Map<string, RoutingEvidence[]>()
+  for (const { pool, ...row } of routing) {
+    const id = pool.slice('dataset:'.length)
+    rowsBy.set(id, [...(rowsBy.get(id) ?? []), row])
+  }
+  for (const [id, rows] of rowsBy) of(id).headline = headline(rows)
+  return out
+}
+
+/** One judge's verdict on a cell, from its side: this cell was A or B, and the judge preferred it clearly, slightly,
+ *  not at all (`tie`), or the other (`slightly_other`, `clearly_other`). */
+export interface CellComparison {
+  id: string
+  other: string
+  otherCellId: string
+  side: 'A' | 'B'
+  preference: string | null
+  criteria: Record<string, { preference: string | null; evidence: string | null }> | null
+  analysis: string | null
+  judgeModel: string
+}
+
+const FROM_SIDE: Record<string, [string, string]> = {
+  A_clearly: ['clearly', 'clearly_other'],
+  A_slightly: ['slightly', 'slightly_other'],
+  tie: ['tie', 'tie'],
+  B_slightly: ['slightly_other', 'slightly'],
+  B_clearly: ['clearly_other', 'clearly'],
+}
+
+/** The judged comparisons a cell is in, oldest first. */
+export async function comparisonsOf(db: DB, orgId: string, cellId: string): Promise<CellComparison[]> {
+  const rows = await db.all<{
+    id: string
+    cell_a: string
+    cell_b: string
+    side_a: string
+    side_b: string
+    preference: string | null
+    criteria: CellComparison['criteria']
+    analysis: string | null
+    judge_model: string
+  }>(
+    `SELECT id, cell_a, cell_b, side_a, side_b, preference, criteria, analysis, judge_model FROM replay_comparisons
+      WHERE org_id = $1 AND (cell_a = $2 OR cell_b = $2) AND status = 'ok' ORDER BY finished_at, id`,
+    [orgId, cellId],
+  )
+  return rows.map((c) => {
+    const mine = c.cell_a === cellId ? 0 : 1
+    return {
+      id: c.id,
+      other: mine === 0 ? c.side_b : c.side_a,
+      otherCellId: mine === 0 ? c.cell_b : c.cell_a,
+      side: mine === 0 ? 'A' : 'B',
+      preference: c.preference ? (FROM_SIDE[c.preference]?.[mine] ?? null) : null,
+      criteria: c.criteria,
+      analysis: c.analysis,
+      judgeModel: c.judge_model,
+    }
+  })
 }

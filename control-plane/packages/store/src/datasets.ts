@@ -13,7 +13,8 @@
  */
 import type { DB } from './db'
 import { newDatasetId } from './ids'
-import { runsOf, takenOf, type ReplayRun, type Taken } from './replay'
+import { replayOf, replaySummaries, runsOf, takenOf, type DatasetReplay, type ReplayRun, type Taken } from './replay'
+import type { Headline } from './replay-rules'
 import { TASK_TITLE } from './tasks'
 
 /** `ready`: its candidates are cut and its tasks being made; `done`: it holds them, or all it could. */
@@ -59,6 +60,8 @@ export interface DatasetListItem {
   tasks: number
   /** Those frozen tasks by type. */
   byType: Record<string, number>
+  /** Its task replays: the sides with a graded cell on its tasks, what its runs spent, and its routing headline. */
+  replay: { sides: string[]; spentUsd: number; headline: Headline | null }
 }
 
 /** A frozen task a dataset holds, as its Tasks table lists it. */
@@ -130,6 +133,8 @@ export interface DatasetDetail {
   progress: TaskProgress[]
   /** The task replay runs started on it, newest first. */
   runs: ReplayRun[]
+  /** Its ratings, routing evidence, each side's stats and each task's latest scores. */
+  replay: DatasetReplay
 }
 
 export interface NewDataset {
@@ -200,7 +205,7 @@ interface Row {
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
 
-function item(row: Row): DatasetListItem {
+function item(row: Row): Omit<DatasetListItem, 'replay'> {
   return {
     id: row.id,
     name: row.name,
@@ -243,7 +248,17 @@ export async function listDatasets(db: DB, orgId: string): Promise<DatasetListIt
     `SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 ORDER BY d.created_at DESC, d.id`,
     [orgId],
   )
-  return rows.map(item)
+  const replays = await replaySummaries(db, orgId)
+  return rows.map((r) => withReplay(item(r), replays))
+}
+
+const NO_REPLAY = { sides: [], spentUsd: 0, headline: null }
+
+function withReplay(
+  d: Omit<DatasetListItem, 'replay'>,
+  replays: Map<string, DatasetListItem['replay']>,
+): DatasetListItem {
+  return { ...d, replay: replays.get(d.id) ?? NO_REPLAY }
 }
 
 /**
@@ -287,9 +302,15 @@ export async function loadDataset(db: DB, orgId: string, id: string): Promise<Da
       ORDER BY s.started_at DESC NULLS LAST, p.session_id, p.agent_id <> 'main', p.first_request_id, p.task_key`,
     [orgId, id],
   )
-  const [runs, taken] = await Promise.all([runsOf(db, orgId, id), takenOf(db, orgId, id)])
+  const [runs, taken, replay, replays] = await Promise.all([
+    runsOf(db, orgId, id),
+    takenOf(db, orgId, id),
+    replayOf(db, orgId, id),
+    replaySummaries(db, orgId),
+  ])
   return {
-    dataset: item(row),
+    dataset: withReplay(item(row), replays),
+    replay,
     tasks: tasks.map((t) => ({ ...t, frozenAt: new Date(t.frozenAt).toISOString(), taken: taken.get(t.id) ?? [] })),
     progress,
     runs,
