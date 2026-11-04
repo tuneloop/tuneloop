@@ -93,35 +93,31 @@ export function NewDataset({
   const rangeKey = JSON.stringify(range)
   useEffect(() => {
     if (badRange) return
+    // The range by value: a new object with the same ends is the same range, so this keys on the
+    // JSON and reads the range back from it.
+    const asked = JSON.parse(rangeKey) as typeof range
     let live = true
     setLoading(true)
     setPoolError(null)
     datasetsApi
-      .pool(range)
+      .pool(asked)
       .then((p) => live && setPool({ range: rangeKey, data: p }))
       .catch((e) => live && setPoolError(e as Error))
       .finally(() => live && setLoading(false))
     return () => {
       live = false
     }
-    // The range by value: a new object with the same ends is the same range.
   }, [rangeKey, badRange, retries])
 
   /** The pool loaded for the range as it stands: the only one a dataset can be made from. */
   const current = pool !== null && pool.range === rangeKey && !loading && !poolError
   const data = pool?.data ?? null
   const signals = data?.signals ?? []
-  const llm = signals.filter((s) => s.method === 'llm')
-  const strata = llm.map((s) => s.name)
-  const active = Object.fromEntries(Object.entries(filters).filter(([, v]) => v.length > 0))
-  const matching = useMemo(
-    () => (data?.tasks ?? []).filter((t) => labelsMatch(t.labels, active)),
-    [data, JSON.stringify(active)],
-  )
-  const sample = useMemo(
-    () => spread(matching, Math.min(size, matching.length), strata),
-    [matching, size, strata.join('\n')],
-  )
+  const llm = useMemo(() => (data?.signals ?? []).filter((s) => s.method === 'llm'), [data])
+  const strata = useMemo(() => llm.map((s) => s.name), [llm])
+  const active = useMemo(() => Object.fromEntries(Object.entries(filters).filter(([, v]) => v.length > 0)), [filters])
+  const matching = useMemo(() => (data?.tasks ?? []).filter((t) => labelsMatch(t.labels, active)), [data, active])
+  const sample = useMemo(() => spread(matching, Math.min(size, matching.length), strata), [matching, size, strata])
   const need = Math.max(0, size - sample.length)
   // Short of mining's setup, a size the frozen tasks fill still makes a dataset.
   const blocked =
