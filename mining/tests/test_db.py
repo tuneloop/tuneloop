@@ -131,3 +131,14 @@ def test_the_claim_carries_the_claimed_candidates_own_type(conn):
     assert (t.first_request_id, t.task_type) == ("s1-r1", "coding:implement")
     stored = conn.execute("select task_type from tr_snapshots where key = %s", (t.key,)).fetchone()[0]
     assert stored == "coding:implement"
+
+
+def test_replay_cells_and_harness_layers_count_against_the_cap_too(conn):
+    seed(conn, cap=2)
+    conn.execute("insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, status, "
+                 "created_by) values ('o1', 'run_1', 'd1', 'l', 'claude-code', '{m}', '{}', 1, 'running', 'u')")
+    conn.execute("insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, claimed_at) "
+                 "values ('o1', 'c1', 'run_1', 'tr-1', 'm', 'claude-code', 'running', now())")
+    conn.execute("insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at) "
+                 "values ('o1', 'sk', 'b', 'docker', 'running', now())")
+    assert db.claim_task(conn, version=1) is None

@@ -85,3 +85,47 @@ create table if not exists replay_cells (
 );
 create index if not exists replay_cells_latest on replay_cells (org_id, task_id, model, harness, created_at desc);
 create index if not exists replay_cells_live on replay_cells (org_id, run_id) where status in ('queued', 'running');
+
+-- A task's harness layer (docs/task-replay.md §5.2): its snapshot with the
+-- pinned harnesses installed, made once per bundle of harness versions and
+-- started by every cell of the task. The row is its own claim, as a snapshot's
+-- is: a cell that finds another making it waits its turn.
+create table if not exists replay_images (
+    org_id       text        not null,
+    -- The task snapshot's key (`tr_tasks.sandbox -> snapshot -> key`), which
+    -- names its provider, and the harness versions installed on it.
+    snapshot_key text        not null,
+    bundle       text        not null,
+    provider     text        not null,
+    status       text        not null check (status in ('running', 'ok', 'failed')),
+    ref          text,
+    error        text,
+    attempts     integer     not null default 0,
+    claimed_at   timestamptz,
+    created_at   timestamptz not null default now(),
+    primary key (org_id, snapshot_key, bundle)
+);
+
+-- What a task's cells share, made by its first (docs/task-replay.md §5, §9):
+-- its test command and the test baseline at `start`. `version` is the prep
+-- code's: a new one makes it again.
+create table if not exists replay_task_prep (
+    org_id     text        not null,
+    task_id    text        not null,
+    version    integer     not null,
+    test_cmd   text,
+    baseline   jsonb,
+    created_at timestamptz not null default now(),
+    primary key (org_id, task_id, version)
+);
+
+-- The environment agent's decisions for a task (`env_agent`), by its own key,
+-- which names its version: every model and harness gets the same answer.
+create table if not exists replay_env_cache (
+    org_id     text        not null,
+    task_id    text        not null,
+    key        text        not null,
+    decision   jsonb       not null,
+    created_at timestamptz not null default now(),
+    primary key (org_id, task_id, key)
+);
