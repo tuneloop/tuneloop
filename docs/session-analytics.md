@@ -747,6 +747,10 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        sandbox, so egress to the gateway on a key of its own. Then a
        seeded-defect run of the verifier (enterprise's "Evaluating the
        pipeline").
+    5. **The dataset builder** ([dataset-builder.md](dataset-builder.md),
+       planned 2026-11-04): datasets filtered by signals, filled first from
+       frozen tasks that match and then by mining only matching candidates,
+       in top-up rounds until full.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.
