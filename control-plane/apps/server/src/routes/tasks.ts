@@ -1,6 +1,7 @@
 /**
  * The Benchmarks tab's frozen tasks (docs/benchmarks-ui.md): one task, for its
- * page. A task can be in several datasets, so it is read by its own id.
+ * page, with its replay results. A task can be in several datasets, so it is
+ * read by its own id.
  *
  * Owners and admins only (`canMineDatasets`), as datasets are: a task is mined
  * from someone's session. A member's read is a 404, as another
@@ -8,7 +9,7 @@
  */
 import type { FastifyInstance } from 'fastify'
 import { BlobsUnavailable, type BlobReader } from '@tuneloop/cp-config'
-import { canMineDatasets, loadTask, taskBlobDigests, type DB } from '@tuneloop/cp-store'
+import { canMineDatasets, loadTask, resultsOf, taskBlobDigests, type DB } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
 
 export interface TaskDeps {
@@ -27,7 +28,8 @@ export function registerTaskRoutes(app: FastifyInstance, deps: TaskDeps): void {
       ? await loadTask(deps.db, v.orgId, request.params.id)
       : null
     if (!loaded) return reply.code(404).send({ error: 'no such task' })
-    return reply.send(loaded)
+    // Its results: every cell that started on it, in any run.
+    return reply.send({ ...loaded, results: await resultsOf(deps.db, v.orgId, request.params.id) })
   })
 
   /**

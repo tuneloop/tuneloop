@@ -102,7 +102,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerDatasetRoutes(app, { db: deps.db })
-  registerReplayRoutes(app, { db: deps.db })
+  registerReplayRoutes(app, { db: deps.db, blobs: deps.blobs ?? null })
   registerTaskRoutes(app, { db: deps.db, blobs: deps.blobs ?? null })
   registerSandboxRoutes(app, {
     db: deps.db,

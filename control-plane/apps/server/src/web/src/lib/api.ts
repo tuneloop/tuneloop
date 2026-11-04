@@ -894,6 +894,73 @@ export const runs = {
   resume: (run: string) => api.post<{ run: ReplayRun }>(`/api/replay-runs/${encodeURIComponent(run)}/resume`),
 }
 
+// ---- Replay results -----------------------------------------------------------
+// The server's `packages/store/src/replay.ts`. What a cell kept (`detail`) is the
+// mining service's own, in its snake_case (`mining/src/tuneloop_mining/replay/cell.py`).
+
+export type CellStatus = 'queued' | 'running' | 'ok' | 'error' | 'cancelled'
+
+/** What a cell cost, as the gateway priced its calls. */
+export interface CellCosts {
+  agent: number
+  grade: number
+  replay: number
+}
+
+/** One cell on a task's page: a model's replay of it, in a harness, in a run. */
+export interface TaskResult {
+  cellId: string
+  runId: string
+  runLabel: string
+  model: string
+  harness: Harness
+  status: CellStatus
+  /** Null on a cell that is not `ok`, or one left ungraded. */
+  score: number | null
+  verdict: string | null
+  seconds: number | null
+  costs: CellCosts
+  reason: string | null
+  startedAt: string | null
+  finishedAt: string | null
+}
+
+/** A grade's gate, score or criterion row (`score.evaluate`). */
+export interface CellCheck {
+  name: string
+  kind: 'deterministic' | 'judge' | 'criterion'
+  score: number
+  weight: number
+  passed: boolean
+  detail: string
+  informational: boolean
+}
+
+/** One cell, for its result page; its blobs by name. */
+export interface CellResult extends TaskResult {
+  taskId: string
+  title: string
+  taskType: string
+  complexity: string | null
+  repo: string
+  datasetId: string
+  datasetName: string
+  settings: RunSettings
+  stoppedReason: string | null
+  error: string | null
+  checks: CellCheck[]
+  detail: Record<string, unknown>
+  blobs: string[]
+}
+
+export const cells = {
+  get: (id: string) => api.get<CellResult>(`/api/replay-cells/${encodeURIComponent(id)}`),
+  blob: (id: string, name: string) =>
+    api.get<TaskBlob>(`/api/replay-cells/${encodeURIComponent(id)}/blob?name=${encodeURIComponent(name)}`),
+  transcript: (id: string) =>
+    api.get<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>(`/api/replay-cells/${encodeURIComponent(id)}/transcript`),
+}
+
 // ---- Frozen tasks -------------------------------------------------------------
 // The server's `packages/store/src/tasks.ts`. The parts mining defines are its
 // own, in its snake_case (`mining/src/tuneloop_mining/spec.py`, `freeze.py`).
@@ -1030,6 +1097,8 @@ export interface TaskDetail {
   startingState: StartingState | null
   findings: { summary?: string; criteria?: Record<string, Criterion> } | null
   provenance: ProvenanceStep[]
+  /** Every cell that started on it, in any run, newest first. */
+  results: TaskResult[]
 }
 
 /** One of a task's blobs, as text: at most a million characters of it. */

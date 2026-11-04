@@ -6,9 +6,11 @@ and the Runs section). **Step 2 built** there too, on Claude Code: the
 relay, streams in the providers, the environment agent, its hook and the MCP
 stub, text history, the simulated user, `router session-doc`, task prep, the
 verifier phase, harness layers, the cell and `python -m tuneloop_mining
-replay`; cells finish ungraded. A cell ran end to end with real Claude Code
-on Docker against a stub gateway; not yet on Modal, nor against a real
-gateway. Gaps left in step 2 are listed under it in §12. The sidecar was
+replay`. **Step 3 built** there too: Claude Code grades each cell in its
+sandbox, and the task page's Results and the result page show it. A cell ran
+end to end, graded, with real Claude Code on Docker against a stub gateway;
+not yet on Modal, nor against a real gateway. Gaps left in step 2 are listed
+under it in §12. The sidecar was
 dropped on 2026-11-04 (§14). Part of
 [session-analytics.md](session-analytics.md) E7 (its next step 4). It follows
 [benchmarks-ui.md](benchmarks-ui.md), which built the Benchmarks pages with
@@ -844,7 +846,19 @@ One PR each:
      each cell in its sandbox, and the row gets its score, verdict and
      checks. Checked against fakes, a real Postgres, and real Claude Code on
      Docker (`test_replay_cell_docker.py`).
-   - The task page's Results section and the result page.
+   - The task page's Results section and the result page. *Built:* the
+     task's cells in any run, newest first, each opening its result; a run's
+     failures open theirs too. The result page has the tiles, why it stopped,
+     the grade (gates, a gate with nothing to measure shown as n/a, criteria
+     in the rubric's order, counted items, environment, analysis), the replay
+     as one timeline (each prompt as the user said it, the environment's
+     answers marked, the simulated user's decisions between runs), the
+     history on request, the changes, and each run with the settings. Blobs
+     are read by name through `GET /api/replay-cells/:id/blob`, only those
+     the cell's row names; the candidate's session through
+     `/api/replay-cells/:id/transcript`, built as the Sessions viewer builds
+     one. Checked in a browser on a seeded clone, through the real gateway's
+     blob store. The Judge section comes with step 4.
 4. **Judging, ratings and routing.**
    - Comparisons and their claims, `rate`, `routing.refresh`.
    - The dataset page's Routing, Quality vs. cost, Leaderboard and heatmap,

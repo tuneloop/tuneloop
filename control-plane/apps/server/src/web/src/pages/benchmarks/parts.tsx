@@ -234,5 +234,32 @@ export function Pill({ tone, children }: { tone: 'good' | 'mid' | 'bad' | 'none'
   )
 }
 
+/** A score's tone, by the verdict's thresholds (resolved from 0.8, partial from 0.4). */
+export const scoreTone = (score: number): 'good' | 'mid' | 'bad' => (score >= 0.8 ? 'good' : score >= 0.4 ? 'mid' : 'bad')
+
+const BAR = { good: 'bg-primary', mid: 'bg-warn', bad: 'bg-danger' }
+
+/** A score from 0 to 1, as a bar and its value out of 100; a dash when ungraded. */
+export function ScoreBar({ score }: { score: number | null }) {
+  if (score === null) return <span className="text-[12.5px] italic text-muted-fg">ungraded</span>
+  return (
+    <span className="inline-flex items-center gap-2">
+      <span className="relative inline-block h-1.5 w-16 overflow-hidden rounded-full bg-muted">
+        <span className={cn('absolute inset-y-0 left-0', BAR[scoreTone(score)])} style={{ width: `${Math.round(score * 100)}%` }} />
+      </span>
+      <span className="font-mono text-[12.5px]">{Math.round(score * 100)}</span>
+    </span>
+  )
+}
+
+/** Seconds as minutes and seconds, or hours and minutes. */
+export function duration(s: number | null | undefined): string {
+  if (s === null || s === undefined || !isFinite(s)) return '—'
+  const t = Math.round(s)
+  if (t < 60) return `${t}s`
+  if (t < 3600) return `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, '0')}s`
+  return `${Math.floor(t / 3600)}h ${String(Math.floor((t % 3600) / 60)).padStart(2, '0')}m`
+}
+
 /** Open a session in the Sessions view, in a new tab. */
 export const sessionHref = (id: string) => `/sessions?session=${encodeURIComponent(id)}`

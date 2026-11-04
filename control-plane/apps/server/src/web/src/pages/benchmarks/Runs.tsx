@@ -3,7 +3,7 @@
  * docs/task-replay.md §11): each run's label, status, harness and models, how
  * many of its cells came out ok and how many failed, what it has spent so far,
  * and when it started. A live run can be cancelled; one that ended with cells
- * left, resumed. Its failures open beneath it.
+ * left, resumed. Its failures open beneath it, each opening its result.
  */
 import { useState } from 'react'
 import { runs as runsApi, type ReplayRun, type RunStatus } from '@/lib/api'
@@ -26,7 +26,15 @@ export const liveRun = (r: ReplayRun) => r.status === 'queued' || r.status === '
 /** Whether resuming would run anything: it isn't live, and not every cell came out ok. */
 const resumable = (r: ReplayRun) => !liveRun(r) && r.done < r.cells
 
-export function RunsTable({ runs, onChanged }: { runs: ReplayRun[]; onChanged: () => void }) {
+export function RunsTable({
+  runs,
+  onChanged,
+  onOpenResult,
+}: {
+  runs: ReplayRun[]
+  onChanged: () => void
+  onOpenResult: (cell: string, task: string) => void
+}) {
   const [acting, setActing] = useState<string | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
 
@@ -74,7 +82,13 @@ export function RunsTable({ runs, onChanged }: { runs: ReplayRun[]; onChanged: (
                       <ul className="mt-1 flex flex-col gap-1">
                         {r.failures.map((f) => (
                           <li key={f.cellId} className="text-muted-fg">
-                            <span className="font-mono">{f.model}</span> · {f.title}
+                            <button
+                              type="button"
+                              className="text-left hover:text-primary"
+                              onClick={() => onOpenResult(f.cellId, f.taskId)}
+                            >
+                              <span className="font-mono">{f.model}</span> · {f.title}
+                            </button>
                             <div className="text-subtle">{f.reason.slice(0, 200)}</div>
                           </li>
                         ))}

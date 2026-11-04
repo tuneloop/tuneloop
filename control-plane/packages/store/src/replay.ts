@@ -414,3 +414,172 @@ export async function takenOf(db: DB, orgId: string, datasetId: string): Promise
   for (const { taskId, ...taken } of rows) out.set(taskId, [...(out.get(taskId) ?? []), taken])
   return out
 }
+
+export type CellStatus = 'queued' | 'running' | 'ok' | 'error' | 'cancelled'
+
+/** What a cell cost, as the gateway priced its calls: the candidate's, the grader's, and the replay agents'. */
+export interface CellCosts {
+  agent: number
+  grade: number
+  replay: number
+}
+
+/** One cell on a task's page: a model's replay of it, in a harness, in a run. */
+export interface TaskResult {
+  cellId: string
+  runId: string
+  runLabel: string
+  model: string
+  harness: Harness
+  status: CellStatus
+  /** Null on a cell that is not `ok`, or one left ungraded. */
+  score: number | null
+  verdict: string | null
+  seconds: number | null
+  costs: CellCosts
+  /** Why it stopped, or the error it ended in. */
+  reason: string | null
+  startedAt: string | null
+  finishedAt: string | null
+}
+
+/** A grade's gate, score or criterion row (`score.evaluate` in mining/…/replay/score.py). */
+export interface CellCheck {
+  name: string
+  kind: 'deterministic' | 'judge' | 'criterion'
+  score: number
+  weight: number
+  passed: boolean
+  detail: string
+  informational: boolean
+}
+
+/** One cell, for its result page. Its blobs by name only: their digests stay on the server. */
+export interface CellResult extends TaskResult {
+  taskId: string
+  title: string
+  taskType: string
+  complexity: string | null
+  repo: string
+  datasetId: string
+  datasetName: string
+  settings: RunSettings
+  stoppedReason: string | null
+  error: string | null
+  checks: CellCheck[]
+  /** What the cell kept (`cell.py`): runs, simulator, environment, verifier, grade, settings, history. */
+  detail: Record<string, unknown>
+  blobs: string[]
+}
+
+interface CellRow {
+  cellId: string
+  runId: string
+  runLabel: string
+  model: string
+  harness: Harness
+  status: CellStatus
+  score: number | null
+  verdict: string | null
+  seconds: number | null
+  agent: string | number | null
+  grade: string | number | null
+  replay: string | number | null
+  stoppedReason: string | null
+  error: string | null
+  startedAt: Date | null
+  finishedAt: Date | null
+}
+
+const CELL_COLUMNS = `c.id AS "cellId", c.run_id AS "runId", r.label AS "runLabel", c.model, c.harness, c.status,
+  c.score, c.verdict, c.seconds, c.agent_cost_usd AS agent, c.grade_cost_usd AS grade, c.replay_cost_usd AS replay,
+  c.stopped_reason AS "stoppedReason", c.error, c.started_at AS "startedAt", c.finished_at AS "finishedAt"`
+
+function shownResult(row: CellRow): TaskResult {
+  return {
+    cellId: row.cellId,
+    runId: row.runId,
+    runLabel: row.runLabel,
+    model: row.model,
+    harness: row.harness,
+    status: row.status,
+    score: row.status === 'ok' && row.score != null ? Number(row.score) : null,
+    verdict: row.status === 'ok' ? row.verdict : null,
+    seconds: row.seconds == null ? null : Number(row.seconds),
+    costs: { agent: Number(row.agent ?? 0), grade: Number(row.grade ?? 0), replay: Number(row.replay ?? 0) },
+    reason: row.status === 'error' ? (row.error ?? row.stoppedReason) : row.stoppedReason,
+    startedAt: iso(row.startedAt),
+    finishedAt: iso(row.finishedAt),
+  }
+}
+
+/** Every cell that started on a task, in any run, newest first. */
+export async function resultsOf(db: DB, orgId: string, taskId: string): Promise<TaskResult[]> {
+  const rows = await db.all<CellRow>(
+    `SELECT ${CELL_COLUMNS}
+       FROM replay_cells c JOIN replay_runs r ON r.org_id = c.org_id AND r.id = c.run_id
+      WHERE c.org_id = $1 AND c.task_id = $2 AND c.status <> 'queued' AND c.started_at IS NOT NULL
+      ORDER BY coalesce(c.finished_at, c.started_at) DESC, c.id`,
+    [orgId, taskId],
+  )
+  return rows.map(shownResult)
+}
+
+interface CellDetailRow extends CellRow {
+  taskId: string
+  title: string
+  taskType: string
+  labels: Record<string, string>
+  repo: string
+  datasetId: string
+  datasetName: string
+  settings: RunSettings
+  checks: CellCheck[]
+  detail: Record<string, unknown>
+  blobs: Record<string, string>
+}
+
+async function cellRow(db: DB, orgId: string, cellId: string): Promise<CellDetailRow | undefined> {
+  return db.get<CellDetailRow>(
+    `SELECT ${CELL_COLUMNS}, c.task_id AS "taskId", ${TASK_TITLE} AS title, t.task_type AS "taskType", t.labels, t.repo,
+            r.dataset_id AS "datasetId", d.name AS "datasetName", r.settings, c.checks, c.detail, c.blobs
+       FROM replay_cells c
+       JOIN replay_runs r ON r.org_id = c.org_id AND r.id = c.run_id
+       JOIN datasets d ON d.org_id = r.org_id AND d.id = r.dataset_id
+       JOIN tr_tasks t ON t.org_id = c.org_id AND t.id = c.task_id
+       LEFT JOIN tr_task_titles tt ON tt.org_id = c.org_id AND tt.task_id = c.task_id
+      WHERE c.org_id = $1 AND c.id = $2`,
+    [orgId, cellId],
+  )
+}
+
+/** One cell, for its result page; null when the organization has none by that id. */
+export async function loadCell(db: DB, orgId: string, cellId: string): Promise<CellResult | null> {
+  const row = await cellRow(db, orgId, cellId)
+  if (!row) return null
+  return {
+    ...shownResult(row),
+    taskId: row.taskId,
+    title: row.title,
+    taskType: row.taskType,
+    complexity: row.labels?.complexity ?? null,
+    repo: row.repo,
+    datasetId: row.datasetId,
+    datasetName: row.datasetName,
+    settings: row.settings,
+    stoppedReason: row.stoppedReason,
+    error: row.error,
+    checks: row.checks ?? [],
+    detail: row.detail ?? {},
+    blobs: Object.keys(row.blobs ?? {}),
+  }
+}
+
+/** The digest of a blob a cell's row names; null when it names none by that name, or there is no such cell. */
+export async function cellBlobDigest(db: DB, orgId: string, cellId: string, name: string): Promise<string | null> {
+  const row = await db.get<{ digest: string | null }>(
+    `SELECT blobs ->> $3 AS digest FROM replay_cells WHERE org_id = $1 AND id = $2`,
+    [orgId, cellId, name],
+  )
+  return row?.digest ?? null
+}

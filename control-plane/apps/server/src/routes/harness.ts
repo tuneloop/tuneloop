@@ -331,13 +331,13 @@ export function as(app: FastifyInstance, session: Session, opts: InjectOptions) 
 
 /** A stand-in for the gateway's blob store: the blobs it holds, by digest, and a switch for it being down. */
 export interface FakeBlobs extends BlobReader {
-  held: Map<string, string>
+  held: Map<string, string | Buffer>
   unavailable: boolean
   /** Every digest it was asked for, newest last. */
   asked: string[]
 }
 
-export function fakeBlobs(held: Record<string, string> = {}): FakeBlobs {
+export function fakeBlobs(held: Record<string, string | Buffer> = {}): FakeBlobs {
   const fake: FakeBlobs = {
     held: new Map(Object.entries(held)),
     unavailable: false,
@@ -345,8 +345,8 @@ export function fakeBlobs(held: Record<string, string> = {}): FakeBlobs {
     async read(digest) {
       fake.asked.push(digest)
       if (fake.unavailable) throw new BlobsUnavailable('the fake blob store is down')
-      const text = fake.held.get(digest)
-      return text === undefined ? null : Buffer.from(text)
+      const held = fake.held.get(digest)
+      return held === undefined ? null : Buffer.isBuffer(held) ? held : Buffer.from(held)
     },
   }
   return fake

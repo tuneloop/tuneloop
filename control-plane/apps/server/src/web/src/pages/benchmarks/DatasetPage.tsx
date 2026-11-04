@@ -56,12 +56,15 @@ export function DatasetPage({
   at,
   onBack,
   onOpenTask,
+  onOpenResult,
 }: {
   id: string
   /** A section to open the page at (`bmTasks`, from a task page's breadcrumb). */
   at?: string | null
   onBack: () => void
   onOpenTask: (task: DatasetTask) => void
+  /** Open a cell's result: a run's failure. */
+  onOpenResult: (cell: string, task: string) => void
 }) {
   const [detail, setDetail] = useState<DatasetDetail | null>(null)
   const [missing, setMissing] = useState(false)
@@ -224,7 +227,7 @@ export function DatasetPage({
       </Section>
 
       <Section id="bmRuns" title="Runs" sub={runs.length ? 'newest first' : undefined}>
-        <RunsTable runs={runs} onChanged={() => setReads((n) => n + 1)} />
+        <RunsTable runs={runs} onChanged={() => setReads((n) => n + 1)} onOpenResult={onOpenResult} />
       </Section>
 
       <MiningSection progress={standing} />
