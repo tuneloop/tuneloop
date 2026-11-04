@@ -64,13 +64,20 @@ class Model:
         self.session = requests.Session()
 
     def structured(self, system: str, context: list[str], prompt: str, tool: dict, *, effort: str = "medium",
-                   max_tokens: int = 32000) -> Answer:
+                   max_tokens: int = 32000, marks: list[int] | None = None,
+                   hour: frozenset[int] = frozenset()) -> Answer:
         """`tool` is {name, description, input_schema}; the answer is its call's
         input. The last three non-empty `context` blocks end cache entries:
-        put what changes least first."""
-        blocks = [{"type": "text", "text": c} for c in context if c]
-        for b in blocks[-3:]:
-            b["cache_control"] = {"type": "ephemeral"}
+        put what changes least first. `marks` names the blocks instead, by
+        their place in `context`, and those in `hour` live an hour: what every
+        cell of a task reads again (the simulated user's session)."""
+        kept = [(i, c) for i, c in enumerate(context) if c]
+        blocks = [{"type": "text", "text": c} for _, c in kept]
+        ends = [n for n, (i, _) in enumerate(kept) if i in set(marks)] if marks is not None else \
+            list(range(len(blocks)))[-3:]
+        for n in ends:
+            blocks[n]["cache_control"] = {"type": "ephemeral", "ttl": "1h"} if kept[n][0] in hour \
+                else {"type": "ephemeral"}
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
