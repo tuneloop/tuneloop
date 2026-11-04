@@ -1,6 +1,6 @@
 # Task replay: running frozen tasks against models
 
-Status (2026-11-02): **planned**, nothing built. Part of
+Status (2026-11-04): **planned**, nothing built. Part of
 [session-analytics.md](session-analytics.md) E7 (its next step 4). It follows
 [benchmarks-ui.md](benchmarks-ui.md), which built the Benchmarks pages with
 "No replays yet" where results go.
@@ -10,11 +10,12 @@ Status (2026-11-02): **planned**, nothing built. Part of
 Run a dataset's frozen tasks against a few models, grade and compare the
 results, and show them on the Benchmarks tab:
 
-- **Run models** on a dataset: pick models, settings and the support agents'
-  models. Each picked model gets a cell for every task it has no result for.
+- **Run models** on a dataset: pick a harness (Claude Code, Codex, opencode
+  or pi), models, settings and the support agents' models. Each picked model
+  gets a cell for every task it has no result for in that harness.
 - **The mining service runs each cell:**
-  - the candidate model, in Claude Code, in a sandbox started from the task's
-    snapshot;
+  - the candidate model, in the chosen harness, in a sandbox started from the
+    task's snapshot;
   - a simulated user replaying the developer's later messages;
   - the session's outside calls, played back from their recordings;
   - then the grader.
@@ -60,8 +61,8 @@ One run, end to end:
    cell processes, polls them every 10 s, and collects each one's folder into
    its results row.
 3. **The cell** (`eval/taskreplay/replay/cell.py`) runs on Modal, in order:
-   - a sandbox from the task's snapshot image, beside a sidecar running the
-     environment agent;
+   - a sandbox from the task's snapshot image, with the environment agent in
+     a sidecar container;
    - up to 8 `claude -p` runs, with the simulated user deciding between them;
    - the verifier phase: the patch, the tests, fail-on-base;
    - the grader: `claude -p`, or Codex, in the same sandbox.
@@ -78,11 +79,14 @@ A cell's identity is (task, model). Every page reads the latest graded cell
 for a (task, model) across all datasets' runs (commit `29b2efd`), so a task
 that sits in two datasets runs once.
 
-**Not ported:**
+**Not in this plan:**
 
 - **The dataset builder:** "+ New dataset" and "Add tasks"
-  (`client/replay/builder.ts`, `GET /api/replay/pool`). Our datasets are
-  mined from sessions on demand.
+  (`client/replay/builder.ts`, `GET /api/replay/pool`). These build a
+  dataset by sampling the pool of frozen tasks (mined from sessions) by type,
+  complexity and repo, sized by the interval it buys. Today ours mines a
+  dataset's own tasks on demand. Moving to enterprise's model is its own
+  plan.
 - **`replay/active.py`:** an offline study that nothing imports.
 - **Old code:** the v1 Task Replay tab, Harbor, `frozen.py`, `pricing.py`,
   `briefs.py`, `rescore.py`.
@@ -95,39 +99,45 @@ that sits in two datasets runs once.
 
 | | Enterprise | Here | Why |
 |---|---|---|---|
+| Harness | Claude Code only. A v2 task on any other harness is an error cell. | The run's choice: Claude Code, Codex, opencode or pi, each through an adapter (§5.2). A cell is (task, model, harness). | The organization picks the harness its developers use. |
 | Jobs | A pg-boss job per run. A Node worker spawns `run.py`, which spawns a process per cell. | A run's cells are rows, inserted when the run is created. The mining service claims them with a lease (§4). | There is no job queue in this repo. Rows inserted up front are the queue, and they are claimed the way every mining stage claims its work. |
-| Sandbox | Modal directly (`Sandbox.create`, `outbound_domain_allowlist`). | The provider interface (`mining/src/tuneloop_mining/sandbox/base.py`), extended with an egress allowlist (§5.1). | An organization's sandboxes run on Modal, Docker or Kubernetes. |
-| Image | The task's Modal snapshot (`sandbox.image_id`). Claude Code and Codex are baked into every image (`replay/image.py`). | The task snapshot (`sandbox.snapshot.ref`), with the harness put into each cell (§5.2). | Our base image has no harness. Adding one changes the base image reference, and that reference is part of every session snapshot's key, so every snapshot would be made again. |
-| History | Native Claude Code resume from the raw transcript, compacted per model; text as a fallback. | Text history for every task (`history.text_history`). | We have no raw transcripts. `sandbox.history` is a slice of the session document, which is what text history reads. Enterprise measured the same scores at lower cost with text on the two tasks it compared. |
-| Environment agent | A FastAPI sidecar (`_experimental_sidecars`). The hook and the MCP stub POST to `env:8080`. | Runs in the worker. The hook and the MCP stub reach it through a mailbox of files that the worker reads over exec (§5.3). | Sidecars exist only on Modal and are experimental, and a Modal sandbox can't reach our worker. The mailbox keeps the recordings and the model's key out of the sandbox, as the sidecar did. |
-| Grader, judge | `claude -p` (or Codex) inside a sandbox, holding a key. | The model in a loop the worker runs; its commands run in the sandbox (§5.6, §6). | No key enters a sandbox after the candidate is done, and any gateway model can grade. The verifier was ported the same way (`verify_agent.py`). Prompts, rubrics, schemas and scoring are unchanged. |
-| Model calls | Bedrock and OpenAI clients; the candidate optionally through the gateway. | Everything through the gateway, on a key minted for the run (§4). | One price list and one record of spend. |
-| Cost | Priced in Python from `models.json` (`llm.claude_code_cost`, `cell.settle_usage`). | Summed from `requests.cost_usd` by a header each call carries (§7). | The gateway prices every call already. A dataset's mining spend is summed the same way. |
+| Sandbox | Modal directly (`Sandbox.create`, `_experimental_sidecars`, `outbound_domain_allowlist`). | The provider interface (`mining/src/tuneloop_mining/sandbox/base.py`), extended with a sidecar and a held-open exec stream (§5.1). | An organization's sandboxes run on Modal, Docker or Kubernetes. Each has a sidecar: Modal's, a second container on an internal Docker network, or a second container in the pod. |
+| Network | The candidate's container reaches Bedrock and the gateway directly, holding the gateway key. | No sandbox container reaches anything. The sidecar relays model calls to the worker over an exec stream the worker holds open, and the worker calls the gateway (§5.1). | A gateway may be private, for example behind a client's VPN, where Modal can't reach it. The worker can always reach it: it already calls the gateway for mining. The key stays in the worker. |
+| Image | The task's Modal snapshot (`sandbox.image_id`). Claude Code and Codex are baked into every image (`replay/image.py`). | The task snapshot plus a harness layer, made once per task and cached (§5.2). | Our base image has no harness. Adding one changes the base image reference, and that reference is part of every session snapshot's key, so every snapshot would be made again, and again at each harness upgrade. |
+| History | Native Claude Code resume from the raw transcript, compacted per model; text as a fallback. | Text history for every task and harness (`history.text_history`). | We have no raw transcripts. `sandbox.history` is a slice of the session document, which is what text history reads. Text also works the same way for all four harnesses. Enterprise measured the same scores at lower cost with text on the two tasks it compared. |
+| Environment agent | A FastAPI app in the sidecar. Claude Code's hook and the MCP stub POST to `env:8080`. | The same app in the sidecar, reached by each harness's own interceptor (§5.3). Its model calls go through the relay. | Kept as it is. |
+| Grader, judge | `claude -p` (or Codex) inside a sandbox, holding a key. | The model in a loop the worker runs; its commands run in the sandbox (§5.7, §6). | No key enters a sandbox, and any gateway model can grade. The verifier was ported the same way (`verify_agent.py`). Prompts, rubrics, schemas and scoring are unchanged. |
+| Transcript | Parsed from Claude Code's stream-json (`cell.py`, `compact.ts`); Codex's session file for the grader (`mine/codex.py`). | The candidate's own session, rebuilt from capture by the gateway's session reader (§5.6). | One reader for all four harnesses: the same reader, and the same document, the Sessions tab uses. |
+| Model calls, key | Bedrock and OpenAI clients; the candidate on `TUNELOOP_API_KEY` through the gateway. | Everything through the gateway on the organization's Mining key, added by the worker (§7). | The key never enters a sandbox, so a key of its own buys nothing. Mining-key sessions are already kept out of dataset picks. |
+| Cost | Priced in Python from `models.json` (`llm.claude_code_cost`, `cell.settle_usage`). | Summed from `requests.cost_usd` by a header the worker adds to each call (§7). | The gateway prices every call already. A dataset's mining spend is summed the same way. |
 | Tables | `taskreplay_*`, single-tenant; `tr_env_cache`, `tr_start_baselines`, `tr_compactions`, `tr_artifacts`. | `replay_*`, each with `org_id`, in the gateway ledger (§10). | Tenancy. The mining service writes them, as it writes the other `tr_*` tables. |
 | Cell outputs | A folder on disk, then copied into `tr_artifacts`. | The blob store; references on the cell row. | |
 | Task fields | Read from the `taskreplay_tasks` mirror and from enterprise's `turns` table. | Read from `tr_tasks` and the session document. | There is no mirror here (§9). |
 | Models offered | Hard-coded (`RUN_MODELS`, `config.GATEWAY_MODELS`). | The organization's published models that hold a credential, as the mining model picker lists them (`miningModels`). | |
+| Judge panel | An environment variable (`TR_JUDGE_PANEL`). | An organization setting beside the mining model. | Verdicts are reused across runs and datasets, so the panel belongs to the organization, not to a run. |
 
 ## 4. A run
 
 ### Creating one
 
-The Run models dialog posts the models, effort, parallel cells, the support
-models and `force`. The control plane then does all of this in one transaction
-(a port of `store.missing` and `createRun`):
+The Run models dialog posts the harness, the models, effort, parallel cells,
+the support models and `force`. The control plane then does all of this in
+one transaction (a port of `store.missing` and `createRun`):
 
-- **Missing tasks.** For each model: the dataset's frozen tasks with no ok,
-  queued or running cell for it in any run. With `force`, all of them.
+- **Missing tasks.** For each model, in that harness: the dataset's frozen
+  tasks with no ok, queued or running cell for that model and harness in any
+  run. With `force`, all of them.
 - **Grouping.** Models with the same missing tasks share a run. A run of more
   than 1,000 cells is refused.
-- **The key.** A key named "Replay" is minted for the user who started the
-  run and sealed into the run, as the Mining key is sealed into
-  `org_sandbox`. Every model call the run makes uses it (§7).
 - **The rows.** The run (`queued`), and one `queued` cell per task × model.
 
-Running needs the sandbox setup and at least one frozen task in the dataset.
-A dataset that is still mining can be run; tasks that freeze later show up as
-"N to run" for every model.
+Running needs the sandbox setup, the mining model with its Mining key, and at
+least one frozen task in the dataset. A dataset that is still mining can be
+run; tasks that freeze later show up as "N to run" for every model.
+
+A cell's identity is (task, model, harness): the leaderboard has a row per
+model and harness. Effort and the support models are not part of the
+identity, as in enterprise.
 
 ### Running
 
@@ -139,7 +149,7 @@ mining. It ships in the same image, in a Deployment of its own. Each pass:
    a run that isn't cancelled. It takes it with `for update skip locked`, as
    long as:
    - the organization's running sandboxes stay under `max_sandboxes` (counted
-     over snapshots, verifications, cells and judgings);
+     over snapshots, verifications, harness layers, cells and judgings);
    - the run's running cells stay under its parallel setting.
 
    The lease is 45 minutes, renewed after every agent run and grader turn.
@@ -154,8 +164,8 @@ mining. It ships in the same image, in a Deployment of its own. Each pass:
 **Statuses:**
 
 - **Run:** queued → running → judging → done. It can also end `cancelled`,
-  or `failed` when it can't start (no sandbox setup, the gateway refuses the
-  key, a model isn't served).
+  or `failed` when it can't start (no sandbox setup, no Mining key, a model
+  the gateway doesn't serve).
 - **Cell:** queued → running → ok, error or cancelled.
   - An `ok` cell with no grade is *ungraded*. It opens in the UI but is left
     out of counts and means, and Resume runs it again.
@@ -167,13 +177,10 @@ mining. It ships in the same image, in a Deployment of its own. Each pass:
 - The run becomes `cancelled`, and its queued cells too.
 - A running cell finishes its current agent run, sees the cancel at its next
   lease renewal, and stops.
-- The run's key is revoked whenever a run ends, cancelled or not.
 
 **Resume** applies to a run that isn't live and has cells that aren't ok:
-
-- Those cells go back to queued.
-- The run gets a new key and goes back to `queued`.
-- This is enterprise's `resumeRun`.
+those cells go back to queued, and the run goes back to `queued`. This is
+enterprise's `resumeRun`.
 
 ## 5. The cell
 
@@ -183,109 +190,149 @@ A port of `cell.run` (`replay/cell.py:353-538`), run in the worker:
 |---|---|---|
 | Load | `task.load`: `tr_tasks.sandbox` and `host` | The same, plus the task snapshot's state, for the task's own checkout (§9). |
 | Per-task prep | Baseline in `tr_start_baselines`; `test_cmd` frozen into the task | `replay_task_prep`, made by the first cell of a task: the test command, the test baseline, the simulator's renderings, the stand-ins and the MCP tools (§9). |
-| Sandbox | `Sandbox.create(image_id, allowlist = Bedrock + gateway)` | `provider.start(snapshot.ref, egress = [gateway host])` |
-| Harness | In the image | Pinned Claude Code, put into the sandbox |
-| Files | `hook.py` and `mcp_stub.py` written over the image's; `mcp.json` and `placeholders.json` from the image; `settings.json` | All written by the cell |
-| Environment agent | The sidecar | A worker thread serving the mailbox |
+| Image | The task's snapshot, with the harness in it | The task's harness layer (§5.2) |
+| Sandbox | `Sandbox.create(image_id, allowlist = Bedrock + gateway)`, plus the `env` sidecar | `provider.start(layer, sidecar = env)`: no egress for either container; the relay stream held open into the sidecar |
+| Files | `hook.py` and `mcp_stub.py` written over the image's; `mcp.json` and `placeholders.json` from the image; `settings.json` | All written by the cell: the harness's interceptor and config, the MCP stub, stand-ins |
 | History | Native JSONL, compacted if long; text as a fallback | Text, placed above the first message, cut to the model's budget |
-| Agent runs | Up to 8 × `claude -p`, 30 minutes each, under `timeout -k 10` | The same |
+| Agent runs | Up to 8 × `claude -p`, 30 minutes each, under `timeout -k 10` | Up to 8 runs of the harness, 30 minutes each, under `timeout -k 10`, continuing one session |
 | Simulated user | Between runs, on the host | The same, through the gateway |
 | Verifier phase | `gen.VERIFIER_SH` | The same script |
+| Transcript | Claude Code's stream-json | The candidate's session, rebuilt from capture |
 | Grader | `claude -p` in the sandbox | A worker loop |
 | Outputs | `result.json` and the folder | Blobs and the cell row |
 
-### 5.1 Sandbox and egress
+### 5.1 Sandbox, sidecar and relay
 
-`Provider.start` gains `egress: list[str]`, a list of hostnames. The
-candidate's sandbox may reach the gateway and nothing else.
+```
+worker (mining service)                      sandbox: the task's harness layer
+                                             ┌ main ──────────────────────┐  ┌ sidecar "env" ─────────────────────┐
+  gateway ◄─ relay ◄──── exec stream ────────┼────────────────────────────┼─►│ relay endpoint, :8080/v1/…         │
+  (internal URL,                             │ harness → env:8080/v1      │  │ environment agent: /decide, /read, │
+   Mining key and cell                       │ interceptor → env:8080     │  │   /call, /log                      │
+   headers added here)                       │ MCP stub → env:8080/call   │  │ the recordings                     │
+                                             │ no egress, no key          │  │ no egress, no key                  │
+                                             └────────────────────────────┘  └────────────────────────────────────┘
+```
 
-- **Modal:** `outbound_domain_allowlist`. SDK 1.6.3 has it, and enterprise
-  uses it.
-- **Docker:** there is no allowlist. A sandbox with egress gets the host's
-  network. Docker is for development.
-- **Kubernetes:** a NetworkPolicy allowing egress to the gateway. Not built
+- **Neither container reaches anything outside the sandbox.** The harness's
+  model base URL is the sidecar's relay endpoint. Its interceptor and the MCP
+  stub call the environment agent, also in the sidecar, as in enterprise.
+- **The relay.** For the life of the cell, the worker holds an exec open into
+  the sidecar: a small relay program whose stdin and stdout carry framed
+  HTTP.
+  - A request to the relay endpoint goes out as a frame: an id, the method,
+    the path, the headers and the body.
+  - The worker sends it to the gateway at `TUNELOOP_GATEWAY_URL`, its own
+    in-cluster URL. It adds the Mining key and the cell's headers (§7), and
+    drops any `x-tuneloop-*` header the sandbox sent.
+  - The response streams back in frames, so SSE stays streaming.
+  - Requests are multiplexed by id, since subagents and parallel calls
+    overlap.
+  - The environment agent's own model calls use the same relay.
+- **Why through the worker.** A gateway may be private, for example behind a
+  client's VPN. A Modal sandbox can't reach it, and a domain allowlist
+  doesn't help. The worker always can: it already calls the gateway for
+  mining, and it reaches Modal's API from the same network. The key never
+  leaves the worker.
+- **If the stream drops,** the candidate loses its model. The cell fails and
+  is claimed again once its lease lapses.
+
+**The provider interface grows:**
+
+- `start(image, *, sidecar=Sidecar(image, command, env, port))`. The sandbox
+  then knows the address main reaches the sidecar at.
+- `exec(..., container="sidecar")`.
+- `stream(command, *, container) -> Stream`: a long-lived exec with stdin and
+  stdout.
+
+**Per provider:**
+
+- **Modal:**
+  - `_experimental_sidecars.create` with `outbound_cidr_allowlist=[]`, which
+    blocks external egress but keeps the sidecar reachable from main.
+  - Main is created with an empty allowlist too. `block_network` would leave
+    it with no IP, so it couldn't reach the sidecar (Modal's docstring says
+    this of sidecars). Check that main then still reaches the sidecar.
+  - The sidecar image is built once per deploy from the service's own code,
+    as enterprise builds it.
+- **Docker:** both containers on a network made with `--internal`, which has
+  no external route. The sidecar is reachable from main by its alias `env`,
+  and it runs from the mining service's own image. This replaces the plain
+  `network_mode=none`, which would also cut main off from the sidecar.
+- **Kubernetes:** a second container in the sandbox pod. Main reaches it at
+  `127.0.0.1:8080`, and the namespace's deny-all egress stays. Not built
   while the Kubernetes path is shelved.
 
-Sandboxes reach the gateway at a URL of their own, `REPLAY_GATEWAY_URL`:
+### 5.2 Harnesses
 
-- on Modal, the gateway's public URL;
-- locally, `http://host.docker.internal:<port>`.
+Each harness has an adapter: how it runs headless, how it reaches the relay,
+how its tool calls are intercepted, and how the recorded MCP tools are
+offered.
 
-It is not the in-cluster `TUNELOOP_GATEWAY_URL` the worker itself uses.
+| | Claude Code | Codex | opencode | pi |
+|---|---|---|---|---|
+| Headless | `claude -p --output-format stream-json`, `--resume` between runs | `codex exec --json`, `exec resume` between runs | `opencode run --format json`, continuing the session | `pi --mode json`, `--session` between runs |
+| Wire to the gateway | Messages | Responses | Messages | Messages (`anthropic-messages`) |
+| Pointed at the relay by | `ANTHROPIC_BASE_URL`; a placeholder `ANTHROPIC_API_KEY` | `model_providers` in `config.toml` | a provider in `opencode.json` | a provider in `~/.pi/agent/models.json` (pi reads no base-URL env var) |
+| Every model it picks is the candidate | `ANTHROPIC_MODEL`, the subagent model with `_FORCE`, the small fast model, each default tier | `-m`; the review model | `model` and `small_model` | `--model`; pi has no subagents |
+| Shell and file interception | `PreToolUse` hook with `updatedInput` (enterprise's `hook.py`) | The same hook protocol: Codex 0.166 ships `PreToolUse` with `updatedInput`. Check that it rewrites its shell tool's command, and whether hooks need a feature flag. | A plugin's `tool.execute.before`, which may change `output.args` | An extension's `tool_call`, whose `event.input` may be changed in place, or blocked |
+| Recorded MCP tools | MCP stub | MCP stub (`mcp_servers`) | MCP stub (`mcp`) | pi has no MCP: the extension registers the recorded tools itself, forwarding to `/call` |
+| Turned off | AskUserQuestion, the native web tools, plan mode | Its question tool and native web search | Its question tool and `webfetch` | Nothing built in to turn off |
 
-### 5.2 The candidate
+- **Interceptors share one client** for the environment agent's protocol
+  (`/decide`, `/read`, `/call`). `hook.py` serves Claude Code and Codex. The
+  opencode plugin and the pi extension are small TypeScript files calling the
+  same endpoints. The decisions, the refusal wording and the stand-ins are
+  the environment agent's, so they are the same for every harness.
+- **The harness layer.** Each task gets a layer, made once per harness bundle
+  version:
+  - start a sandbox from the task snapshot, with network for this step only;
+  - install all four harnesses at their pinned versions (one npm install);
+  - snapshot it.
 
-**Harness.** Claude Code only, as in enterprise, where a v2 task on any other
-harness was an error cell.
-
-- The version is pinned in the service; enterprise pins 2.1.289.
-- The worker fetches the package once, caches it, and puts it into each cell
-  with `put_tar`. Node is already in the base image.
-- Before relying on this, check what the pinned package needs offline
-  (ripgrep, any native parts).
-- If a per-cell copy proves too slow, the fallback is a per-task harness
-  layer: start a sandbox from the task snapshot with network, install the
-  harness, snapshot it, and keep that reference.
-
-**Environment** (a port of `agent_env`):
-
-- `ANTHROPIC_BASE_URL` is the gateway.
-- `ANTHROPIC_CUSTOM_HEADERS` is `x-tuneloop-key: <run key>,
-  x-tuneloop-replay-cell: <cell id>/agent-<n>`, where n numbers the agent
-  run.
-- `ANTHROPIC_API_KEY` is a placeholder, since Claude Code won't start without
-  one.
-- Every model Claude Code picks for itself is the candidate:
-  `ANTHROPIC_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL` with `_FORCE`, the small
-  fast model, and each default tier.
-- The key travels in the exec's environment and is never written to disk.
-  The candidate can still read it, from its own environment. It is the run's
-  key, it reaches only the gateway, and it is revoked when the run ends.
-
-**Flags,** as `agent_flags` sets them:
-
-- stream-json output;
-- permissions skipped;
-- the MCP config;
-- the run's effort;
-- AskUserQuestion and the native web tools disallowed (the MCP stub offers
-  the web tools instead);
-- EnterPlanMode and ExitPlanMode disallowed.
-
-**Time stamp.** Each message starts with the session's own time at that
-point (`stamped`). Enterprise took that time from its `turns` table. Here it
-comes from the timestamp of the session document's event for that request.
+  The reference is kept in `replay_images`, a job row claimed like the
+  others, and every model, harness and run on that task reuses it. Raising a
+  harness version means a new bundle version, so a new layer per task; no
+  session or task snapshot is made again. This is enterprise's per-task image
+  cache, made with the providers' own snapshots.
+- **History** is text for every harness, placed above the first message
+  (`history.text_history`), cut to the model's window from the published
+  configuration.
+- **Time stamp.** Each message starts with the session's own time at that
+  point (`stamped`). Enterprise took that time from its `turns` table; here
+  it comes from the timestamp of the session document's event for that
+  request.
+- **Effort** goes to each harness its own way: `--effort` for Claude Code,
+  `model_reasoning_effort` for Codex, the model's variant for opencode, and
+  `:<thinking>` for pi.
 
 ### 5.3 The environment agent
 
-`env_agent.py` is ported as it is:
+`env_agent.py` is ported as it is, and runs in the sidecar as in enterprise:
 
 - rules first (`reach.py`, already ported);
 - a call the recordings hold word for word gets the recorded output;
 - related calls, and refusals in the fixed wording;
 - the model is asked only where a recording could answer;
-- decisions are cached per task (`replay_env_cache`), so every model gets the
-  same answer.
+- decisions are cached per task (`replay_env_cache`), so every model and
+  harness gets the same answer.
 
-What changes is how the sandbox reaches it:
+The worker writes the task's recordings and cached decisions into the
+sidecar when the cell starts. It fetches the sidecar's log when the cell
+ends, saves the new decisions, and keeps the log as a blob.
 
-- The hook (`hook.py`) and the MCP stub (`mcp_stub.py`) write each request to
-  `/tr/env/in/<id>.json` and wait for `/tr/env/out/<id>.json`.
-- While the candidate runs, a worker thread lists `/tr/env/in` over exec
-  about every half second. It decides each request with the ported code and
-  writes the answer back with `put`.
+Two things change:
+
+- Its model is reached through the relay rather than a Bedrock or OpenAI
+  client.
 - When a decision needs the source of a script that a command runs, the
-  worker reads it from the sandbox. Enterprise's freeze stored those scripts
-  with the recorded call (`scripts`); ours doesn't.
-
-The candidate could write requests itself. It would learn only what the
-command would have printed, which is all the sidecar gave too. Each poll costs
-one exec; measure that on the first real run.
+  sidecar asks the worker, which reads it from main. Enterprise's freeze
+  stored those scripts with the recorded call (`scripts`); ours doesn't.
 
 ### 5.4 The simulated user
 
-`simulator.py` is ported as it is, asked through our `llm.structured`, with
-the run's simulator model.
+`simulator.py` is ported as it is, asked from the worker through our
+`llm.structured`, with the run's simulator model.
 
 It reads renderings of the original session (`render_original`). Enterprise
 froze those in `host.simulator`. Here they are rendered from `host.session` at
@@ -305,7 +352,26 @@ with it. The test command and the baseline come from prep. Our `toolchain.py`
 ported only the install half of enterprise's, so its test and JUnit half is
 ported now.
 
-### 5.6 The grader
+### 5.6 The transcript
+
+The candidate's model calls are captured like any other traffic, on the
+Mining key, tagged with the cell. When the agent runs are done:
+
+- The worker has the gateway rebuild the candidate's session on demand, with
+  the same reader and the same document the Sessions tab uses: a new
+  `router sessions --session <id>`, which the service runs as it runs
+  `router labels`.
+- The worker first checks that capture holds every agent run's requests,
+  counted by header. If any are missing, the cell is left ungraded.
+- From that document come the conversation the grader reads
+  (`conversation.txt`), the tool trace with the environment's answers
+  (`environment.txt`), and the result page's Replay timeline.
+
+That gives one reader for all four harnesses, where enterprise parsed Claude
+Code's stream-json and Codex's session file. The harness's own stdout is
+still kept as a blob, for debugging.
+
+### 5.7 The grader
 
 Ported unchanged:
 
@@ -321,23 +387,22 @@ What changes is who drives the grading agent:
 - The run's grader model runs in a loop in the worker, as the verifier does.
 - Its tools are a shell run in the sandbox, plus a final `grade` tool whose
   input schema is the rubric's. Enterprise used `--json-schema` instead.
-- By then the candidate's processes are gone (`timeout -k`), and nothing in
-  the sandbox holds a key.
+- By then the candidate's processes are gone (`timeout -k`).
 - A turn cap replaces `--max-budget-usd 5`.
 
 Regrading (`cell --regrade`) comes later: put the patch and the files written
 outside the checkouts on a fresh sandbox, then run the grader alone.
 
-### 5.7 What a cell keeps
+### 5.8 What a cell keeps
 
 **On the row:** status, score, verdict, stopped reason, seconds, costs (§7),
 `checks`, and `detail`. `detail` has enterprise's shape: the grade, the
 simulator's decisions, the environment log (clipped), each agent run, and the
 settings.
 
-**In the blob store,** referenced from the row: the transcript, the patch
-and diffstat, the environment log, the grader's conversation, each agent
-run's stream, and the history text. The UI reads them through a route that
+**In the blob store,** referenced from the row: the rebuilt transcript, the
+patch and diffstat, the environment log, the grader's conversation, each agent
+run's stdout, and the history text. The UI reads them through a route that
 serves only the cell's own blobs, as the task page's blob route does.
 
 ## 6. Judging, ratings and routing
@@ -347,11 +412,12 @@ A port of `pairwise.py` and `routing.py`.
 **Queuing.** When a run's cells are all final, its comparisons are queued:
 
 - on the tasks of the dataset the run was started from;
-- between the latest graded cells from any run (`run_pairs`);
+- between the latest graded cells from any run (`run_pairs`), where a side is
+  a model and harness;
 - skipping pairs already judged under this judge version, and pairs outside
   the sampling share (`in_share`);
-- with one judge per pair, drawn from the panel by a hash of the task and the
-  two models (`judge_of`).
+- with one judge per pair, drawn from the organization's panel by a hash of
+  the task and the two sides (`judge_of`).
 
 **Judging.** A comparison is a row, claimed the way a cell is.
 
@@ -383,16 +449,19 @@ and on the server for the datasets list's headline:
 
 ## 7. Cost
 
-Every call a run makes goes through the gateway on the run's key, with a
-header naming what it is for:
+Every model call a run makes goes to the gateway from the worker, on the
+organization's Mining key, with a header naming what it is for:
 
 - `x-tuneloop-replay-cell: <cell id>/<part>`, where part is `agent-<n>`,
   `simulator`, `environment` or `grader`;
 - `x-tuneloop-replay-comparison: <id>` for the judge.
 
+The relay adds these to the candidate's and the environment agent's calls,
+and `llm.py` adds them to the worker's own calls. They carry no
+`x-tuneloop-dataset`, so a dataset's mining spend stays mining's alone.
+
 Capture keeps request headers (credentials redacted), so the costs are sums
-over `requests`, restricted to keys named "Replay", as the mining spend is
-restricted to "Mining":
+over `requests` on the Mining key, by header:
 
 - **Agent cost:** the sum of `requests.cost_usd` over the cell's `agent-*`
   parts. This is the $/task the pages show: what a user of the model would
@@ -408,11 +477,9 @@ settles, since the capture writer is asynchronous. Capture drops records when
 its queue fills (session-analytics open decision 7), so a cost can come out
 low. Sandbox compute isn't counted, as in enterprise.
 
-**Replay traffic isn't a developer's sessions:**
-
-- Dataset session picks skip keys named "Replay", as they skip "Mining".
-- Check whether shadow classification asks the classifier about named-model
-  requests. If it does, skip Replay keys there too.
+**Replay traffic isn't a developer's sessions.** Dataset picks already skip
+the Mining key's sessions. Also check whether shadow classification asks the
+classifier about named-model requests; if it does, skip the Mining key there.
 
 ## 8. Module map
 
@@ -421,22 +488,29 @@ enterprise's `eval/taskreplay/`.
 
 | Here | From | Change |
 |---|---|---|
-| `cell.py` | `replay/cell.py` | Provider instead of Modal; the mailbox thread; the harness put; cost from `requests`; outputs to blobs; row writes |
+| `cell.py` | `replay/cell.py` | Provider instead of Modal; the relay; the harness adapters; the transcript from capture; cost from `requests`; outputs to blobs; row writes |
+| `relay.py` (worker side), `relay_server.py` (sidecar side) | new | Framed HTTP over an exec stream |
+| `harness/` | `cell.agent_flags`, `cell.agent_env` | One adapter per harness: command, config, model pinning, interceptor, MCP |
+| `harness/hook.py` | `replay/hook.py` | Shared by Claude Code and Codex |
+| `harness/opencode-plugin.ts`, `harness/pi-extension.ts` | new | The same client as `hook.py`; pi's also registers the recorded tools |
+| `mcp_stub.py` | the same | |
+| `layer.py` | `replay/image.py`'s harness install | Harness layers, claimed and cached |
 | `task.py` | `replay/task.py` | Reads our halves (§9); `from_draft` dropped |
 | `prep.py` | `cell._baseline`, `image.placeholders`, `image.frozen_test_command`, `task.mcp_tools` | Cached per task |
-| `env_agent.py` | `replay/env_agent.py` | A FastAPI app becomes plain functions; model through `llm.py` |
-| `hook.py`, `mcp_stub.py` | the same | HTTP becomes the mailbox |
+| `env_agent.py` | `replay/env_agent.py` | Model through the relay; scripts read from main |
 | `simulator.py` | the same | `llm.structured` |
 | `history.py` | `replay/history.py` | Only `text_history` and `message_of` |
-| `grader.py`, `rubrics.py` | the same | A worker loop instead of `claude -p` or Codex; `codex_mount` and `hide_codex` dropped |
+| `grader.py`, `rubrics.py` | the same | A worker loop instead of `claude -p` or Codex; inputs rendered from the rebuilt session; `codex_mount` and `hide_codex` dropped |
 | `score.py` | the v2 path of `verify.py`, plus the parts of `judge.py` and `collect.py` it uses | |
 | `tests_check.py`, `files_check.py` | the same | v1 halves dropped |
 | `verifier.sh` | `gen.VERIFIER_SH` | |
-| `pairwise.py` | the same | The judge as a worker loop; comparisons claimed |
+| `pairwise.py` | the same | The judge as a worker loop; comparisons claimed; sides are model and harness |
 | `routing.py` | the same | Pools per organization |
 | `../toolchain.py` | `toolchain.py`'s test half | |
 | `../db.py` | `store.py`'s run lifecycle, comparisons, ratings, routing | Claims and leases; scoped by organization |
 | `../llm.py` | | Per-call headers; the grader and judge loops reuse `converse` |
+| `../sandbox/` | | Sidecars, `stream`, internal Docker networks |
+| `crates/cli`: `router sessions --session` | new | Rebuild one session on demand |
 
 **Control plane:**
 
@@ -466,7 +540,7 @@ needs `tr_tasks` to change, so tasks frozen today stay valid.
 | `sandbox.test_cmd` | Nothing | Prep: toolchain's test half, run against the checkout in the sandbox. |
 | `sandbox.checkouts[]` with `task_checkout`, `commit`, `kind`, `created_by_task` | `{path, repo, base}` | The task's own checkout comes from the task snapshot's state (the driver's `task_checkout`). |
 | `host.simulator` (rendered blobs) | `host.session.blob` | Rendered at prep and cached. |
-| `host.captured_calls[].scripts` | Nothing | Read from the sandbox when a decision needs it. |
+| `host.captured_calls[].scripts` | Nothing | Read from main when a decision needs it. |
 | `/tr/mcp.json`, `/tr/placeholders.json` (in the image) | Nothing | Written by the cell from the recorded calls. |
 | The `taskreplay_tasks` mirror: `ground_truth`, `instruction`, `spec.gt_git` | `host.reference`, `sandbox.input`, `task_type` | Read directly. |
 | `turns` (turn times) | The session document's events | Read from the document. |
@@ -481,24 +555,24 @@ The migration must also be listed in `store.rs`'s `MIGRATIONS`.
   - `org_id`, `id`;
   - `dataset_id`: the dataset it was started from. Its cells serve every
     dataset that holds their tasks.
-  - `label`, `status`, `models text[]`;
-  - `settings jsonb`: effort, parallel, grader, simulator, environment,
-    harness and its version;
+  - `label`, `status`, `harness`, `models text[]`;
+  - `settings jsonb`: effort, parallel, grader, simulator, environment, and
+    the harness bundle version;
   - `force`, `cells`;
-  - `key_id` and the sealed `replay_key`;
   - `error`, `created_by`, `created_at`, `started_at`, `finished_at`.
 - **`replay_cells`**:
-  - `org_id`, `id`, `run_id`, `task_id`, `model`, `status`;
+  - `org_id`, `id`, `run_id`, `task_id`, `model`, `harness`, `status`;
   - `score`, `verdict`, `stopped_reason`, `seconds`;
   - `agent_cost_usd`, `grade_cost_usd`, `replay_cost_usd`;
   - `checks`, `detail`, `blobs`, `error`;
   - `attempts`, `claimed_at`, `created_at`, `started_at`, `finished_at`.
 
-  Unique on (`org_id`, `run_id`, `task_id`, `model`), with an index on
-  (`org_id`, `task_id`, `model`, `created_at desc`) to find the latest cell.
+  Unique on (`org_id`, `run_id`, `task_id`, `model`, `harness`), with an
+  index on (`org_id`, `task_id`, `model`, `harness`, `created_at desc`) to
+  find the latest cell.
 - **`replay_comparisons`**:
   - `org_id`, `id`, `run_id`, `task_id`;
-  - `cell_a`, `cell_b`, `model_a`, `model_b`;
+  - `cell_a`, `cell_b`, `side_a`, `side_b` (each a model and harness);
   - `judge_model`, `judge_version`, `rubric`;
   - `preference`, `criteria`, `analysis`;
   - `status`, `error`, `cost_usd`, `session` (a blob);
@@ -515,14 +589,21 @@ The migration must also be listed in `store.rs`'s `MIGRATIONS`.
 - **`replay_routing`**, replaced per pool:
   - `org_id`, `pool`, `slice`, `baseline`, `candidate`, `tasks`;
   - `gap`, `quantiles`, `parts`, `cost`, `method`, `computed_at`.
+- **`replay_images`**: a task's harness layer.
+  - `org_id`;
+  - `snapshot_key`: the task snapshot's, which includes the provider;
+  - `bundle_version`, `ref`, `status`, `attempts`, `claimed_at`, `error`,
+    `created_at`.
 - **`replay_env_cache`:** `org_id`, `task_id`, `key`, `decision`.
 - **`replay_task_prep`:**
   - `org_id`, `task_id`, `version`;
   - `test_cmd`, `baseline`, `simulator`, `placeholders`, `mcp`,
     `created_at`.
-- **`org_sandbox.judges text[]`:** the judge panel (open decision 5).
+- **`org_sandbox.judges text[]`:** the judge panel. Absent means the mining
+  model alone.
 
-There is no `tr_compactions`, since history is always text.
+There is no `tr_compactions`, since history is always text. There is no key
+of the run's own either.
 
 ## 11. Control plane
 
@@ -536,14 +617,14 @@ scoped by organization.
   - the models run;
   - replay spend.
 - **`GET /api/datasets/:id`** adds:
-  - per task: its score, its latest cell per model, and the models that have
-    a cell (enterprise's `taken`);
+  - per task: its score, its latest cell per model and harness, and which
+    models and harnesses have a cell (enterprise's `taken`);
   - `runs[]`, with each run's failures;
   - the latest ratings;
   - model stats overall and per complexity;
   - the routing evidence.
 - **`GET /api/datasets/:id/run-options`:**
-  - the models offered;
+  - the harnesses and models offered;
   - averages for the cost estimate (a port of `planning()`).
 - **`POST /api/datasets/:id/runs`** returns `{runs: [{id, tasks, models}]}`.
 - **`POST /api/replay-runs/:id/cancel`** and **`/resume`**.
@@ -551,6 +632,7 @@ scoped by organization.
   shape, including its comparisons.
 - **`GET /api/cells/:id/blobs/:digest`:** serves only that cell's blobs.
 - **`GET /api/tasks/:id`** adds `results[]`.
+- The Benchmarks setup adds the judge panel.
 
 ### Pages
 
@@ -580,21 +662,23 @@ poll, but our Benchmarks tab already does while a dataset mines.
    - Rating against cost per task, on a log scale, with 90% interval bars.
    - The Pareto frontier.
    - "Show labels" and "Show Pareto" toggles.
-5. **Leaderboard.** #, Model, Rating [low, high], Own score, $/task, Time,
-   Tasks. Sortable.
+5. **Leaderboard.** #, Model (with its harness beneath, as enterprise shows
+   the agent), Rating [low, high], Own score, $/task, Time, Tasks. Sortable.
 6. **Composition.** Already built.
-7. **Tasks.** The existing table gains a score column per model, which makes
-   it enterprise's heatmap: "best in row" boxed, and a click opens the
-   result.
+7. **Tasks.** The existing table gains a score column per model and harness,
+   which makes it enterprise's heatmap: "best in row" boxed, and a click opens
+   the result.
 8. **Runs.**
    - Columns: Label, Status (running shows as "judging" while it judges),
-     Models, Cells done/total, Failed, Spent, Started.
+     Harness, Models, Cells done/total, Failed, Spent, Started.
    - Cancel and Resume.
    - Failures, each linking to its result.
 9. **Mining.** Ours alone; already built.
 
 **Run models dialog.**
 
+- A harness picker: Claude Code, Codex, opencode or pi. The models list
+  below is for that harness (enterprise's "Models · Claude Code").
 - Models, each showing "N to run" or "nothing to run". Only published
   models are offered; enterprise's free-text model id isn't ported.
 - Effort.
@@ -605,8 +689,8 @@ poll, but our Benchmarks tab already does while a dataset mines.
 - Tiles: Cells, Agents, Grading, Judging, Total.
 - The button: "Run N cells".
 
-**Task page.** Results replaces "No replays yet": Model, Score, Verdict,
-Agent cost, Time, Run and When, newest first.
+**Task page.** Results replaces "No replays yet": Model (with harness), Score,
+Verdict, Agent cost, Time, Run and When, newest first.
 
 **Result page** (`/benchmarks?dataset=…&task=…&cell=…`):
 
@@ -621,8 +705,8 @@ Agent cost, Time, Run and When, newest first.
   with the environment's answers marked and the simulated user's decisions
   between runs. "Show history" above it.
 - **Changes:** the existing `DiffView`.
-- **Runs and settings:** a row per agent run, plus effort, history, test
-  baseline and the support models.
+- **Runs and settings:** a row per agent run, plus harness, effort, history,
+  test baseline and the support models.
 
 ## 12. Order of work
 
@@ -630,13 +714,16 @@ One PR each:
 
 1. **Runs and cells, with no runtime yet.**
    - Migration 041.
-   - The control plane's run creation, cancel and resume, and the Replay key.
+   - The control plane's run creation, cancel and resume.
+   - The judge panel setting.
    - The Run models dialog and the Runs section.
    - Cells stay queued.
-2. **The cell.**
-   - Egress in the providers (Modal, Docker) and the harness put.
-   - The environment agent with the mailbox, the hook and the MCP stub.
+2. **The cell, on Claude Code.**
+   - Sidecars and `stream` in the providers (Modal, Docker), and the relay.
+   - Harness layers.
+   - The environment agent in the sidecar, `hook.py` and the MCP stub.
    - The simulated user, text history, prep and the verifier phase.
+   - `router sessions --session` and the transcript from capture.
    - Cost from `requests`, outputs to blobs.
    - The `replay` loop and its claims.
    - Cells finish ungraded.
@@ -647,8 +734,10 @@ One PR each:
    - Comparisons and their claims, `rate`, `routing.refresh`.
    - The dataset page's Routing, Quality vs. cost, Leaderboard and heatmap,
      and the list's headline.
-5. **Deploy.**
-   - The `replay` Deployment, `REPLAY_GATEWAY_URL`, and notes in
+5. **Codex, opencode and pi.** Their adapters, the opencode plugin and the
+   pi extension, and the harness picker.
+6. **Deploy.**
+   - The `replay` Deployment, the sidecar image, and notes in
      `deploy/k8s/MINING.md`.
    - Then a first real run, which is the user's call since it spends money:
      a small slice of a prod dataset with two or three models. It doubles as
@@ -659,14 +748,16 @@ One PR each:
 
 **Tests** come first, red then green, for what's new:
 
-- the mailbox, egress, harness delivery, cost sums, claims and leases;
+- the relay (framing, streaming, concurrent requests, header rewriting),
+  sidecars, harness layers, cost sums, claims and leases;
+- each harness adapter's command and config;
 - the run-creation rules (missing tasks, grouping, `force`);
 - an isolation test for every route.
 
 Enterprise's tests for ported code come along with it. The cell gets a Docker
-end-to-end test (`@pytest.mark.docker`) in which Claude Code runs against a
-stub Messages endpoint on the host. A stub is used so the test spends no
-money.
+end-to-end test (`@pytest.mark.docker`) per harness, in which the harness
+runs against a stub Messages or Responses endpoint the worker relays to. A
+stub is used so the test spends no money.
 
 **Exit criteria:**
 
@@ -674,10 +765,15 @@ money.
   Docker and on Modal. Every cell is graded, or is an error with a reason.
   Comparisons are judged, ratings and routing are written, and the dataset
   page shows them.
-- **Egress:** on Modal, the candidate's sandbox reaches the gateway and
-  nothing else. A request to any other host fails inside it.
-- **No key in grading:** no grader or judge sandbox holds a key, in its
-  files or in the environment of the commands it runs.
+- **Every harness:** each of the four replays at least one task through the
+  relay. A recorded call is played back through its interceptor, and an
+  outside call is refused.
+- **No network:** neither container of a cell reaches anything; a request to
+  any outside host fails in both. The relay still works with a gateway the
+  provider can't reach, which local Docker against a gateway on the host's
+  loopback shows.
+- **No key in a sandbox:** no container of a cell, grader or judge holds the
+  Mining key, in its files or its environment.
 - **Cost:** a cell's agent cost equals the sum of its requests.
 - **No reruns:** a run where nothing is missing creates no cells.
 - **Same math as enterprise:** the ratings and rules computed from a fixed
@@ -688,38 +784,45 @@ money.
 - **Calibration:** about 10 cells graded twice, with the spread between the
   two grades recorded.
 
-## 14. Open decisions
+## 14. Decisions
 
-Each has a recommendation. The plan above assumes the recommendation.
+**Settled (2026-11-04):**
 
-1. **How the environment agent is reached.** Recommended: the mailbox over
-   exec (§5.3), which works on every provider. The alternative is
-   enterprise's sidecar: Modal only, an experimental API, and a second
-   transport for Docker.
-2. **Who drives the grader and the judge.** Recommended: loops in the worker
-   (§5.6), as the verifier was ported. The alternative is enterprise's
-   `claude -p` in the sandbox, which needs a key in the sandbox and Codex for
-   OpenAI models.
-3. **How the harness gets into the sandbox.** Recommended: a pinned package
-   put into each cell. The alternatives:
-   - bake it into the base image (`sandbox:2`), which remakes every session
-     snapshot, and does so again at each harness upgrade;
-   - a per-task harness layer, snapshotted once per task and harness
-     version.
-4. **The candidate's key.** Recommended: one per run, revoked when the run
-   ends. The alternative is one per organization, minted with the setup like
-   the Mining key: simpler, but long-lived and copied into every sandbox.
-5. **The judge panel.** Recommended: an organization setting beside the
-   mining model, defaulting to the mining model alone, since verdicts are
-   reused across runs and datasets. Enterprise found that a judge favours its
-   own model's work, so a panel of two model families is better where an
-   organization has both. The alternative is a per-run setting, as the other
-   support models are.
+- **Harnesses:** Claude Code, Codex, opencode and pi, chosen per run.
+- **The judge panel** is an organization setting.
+- **The dataset builder** follows enterprise's model, in a plan of its own.
+- **The key:** the Mining key is reused, which the relay makes safe.
+
+**Proposed, for confirmation.** Each has a recommendation, and the plan above
+assumes it:
+
+1. **The environment agent stays in a sidecar,** as in enterprise, on every
+   provider (§5.1). Docker and Kubernetes have their own sidecars, so this
+   isn't Modal-only.
+2. **Model calls go through the worker always,** rather than straight from
+   the sidecar to the gateway when the gateway is public. One path, which
+   works for private gateways and keeps the key out of every sandbox. The
+   cost is a hop through the worker and a stream that must stay up for the
+   cell.
+3. **Grader and judge run as loops in the worker** (§5.7), as the verifier
+   was ported, rather than enterprise's `claude -p` in the sandbox.
+4. **Harnesses come in a per-task layer** (§5.2), rather than in the base
+   image (`sandbox:2`). The base image would remake every session snapshot,
+   and remake them again at each harness upgrade.
+5. **The transcript is rebuilt from capture** (§5.6), rather than parsed
+   from four harnesses' stdout formats.
 6. **Deploys during long cells.** The busy guard (#100) keeps a busy pod on
    its old image, and a cell can run for hours. Recommended: the `replay`
    Deployment rolls anyway. On SIGTERM it stops claiming and waits out the
    grace period; a cell cut off is claimed again after its lease, and the
    spend so far is lost.
-7. **Docker egress.** Recommended: full network for a Docker sandbox with
-   egress, documented as development-only. The alternative is a Docker
-   network that only the gateway is on.
+
+**To check first,** before relying on them:
+
+- Modal: that main, created with an empty allowlist, still reaches its
+  sidecar.
+- Codex: that its `PreToolUse` `updatedInput` rewrites its shell command,
+  and whether hooks need a feature flag.
+- That the pinned harness packages install and run in the layer.
+- Whether shadow classification asks the classifier about named-model
+  requests.
