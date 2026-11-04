@@ -750,10 +750,10 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        seeded-defect run of the verifier (enterprise's "Evaluating the
        pipeline").
     5. **The dataset builder** ([dataset-builder.md](dataset-builder.md),
-       planned 2026-11-04): datasets filtered by signals, filled first from
-       frozen tasks that match and then by mining only matching candidates,
-       in top-up rounds until full. Steps 1–3 (labels, worker and schema,
-       control plane API) are built.
+       built 2026-11-04 on branch `dataset-builder`): datasets filtered by
+       signals and a range, filled first from frozen tasks that match and
+       then by mining only matching candidates, in top-up rounds until
+       full.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.

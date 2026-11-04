@@ -1,16 +1,17 @@
 /**
  * The Benchmarks tab's first page: the sandbox setup, and the datasets, each
- * with how far mining got and the tasks it holds (enterprise's datasets list,
- * `replay/datasets.ts` `paintList`; routing and models come with replay).
+ * with its filters, how far mining got and the tasks it holds (enterprise's
+ * datasets list, `replay/datasets.ts` `paintList`; routing and models come
+ * with replay). "New dataset" opens the builder (`NewDataset`).
  *
- * A dataset needs the organization's GitHub App installed and its sandboxes
- * set up (E5 "Setup"), as the server also insists. Until a sandbox setup is
- * chosen the list leads with the panel for it; after, it is a line above the
- * list, to edit. GitHub is connected in Settings.
+ * Mining needs the organization's GitHub App installed and its sandboxes set
+ * up (E5 "Setup"), as the server also insists; a dataset the frozen tasks
+ * already fill needs neither. Until a sandbox setup is chosen the list leads
+ * with the panel for it; after, it is a line above the list, to edit. GitHub
+ * is connected in Settings.
  */
 import { useEffect, useState } from 'react'
 import {
-  ApiError,
   datasets as datasetsApi,
   github as githubApi,
   sandbox as sandboxApi,
@@ -21,18 +22,20 @@ import {
 } from '@/lib/api'
 import { SandboxPanel } from '@/components/SandboxPanel'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Alert, Field } from '@/components/ui/misc'
-import { Seg } from '@/components/ui/seg'
+import { Alert } from '@/components/ui/misc'
 import { navigate } from '@/router'
 import { cn } from '@/lib/utils'
+import { NewDataset } from './NewDataset'
 import {
+  FilterChips,
   POLL_MS,
   Reconnecting,
   StatusBadge,
   TableCard,
   day,
   money,
+  plural,
+  rangeText,
   td,
   th,
   transient,
@@ -41,32 +44,22 @@ import {
   typeOrder,
 } from './parts'
 
-const SIZES = [
-  { value: 30, label: '30' },
-  { value: 60, label: '60' },
-  { value: 120, label: '120' },
-  { value: 240, label: '240' },
-] as const
-type Win = '7' | '30' | '90' | 'all'
-const WINDOWS: ReadonlyArray<{ value: Win; label: string }> = [
-  { value: '7', label: '7d' },
-  { value: '30', label: '30d' },
-  { value: '90', label: '90d' },
-  { value: 'all', label: 'All' },
-]
-/** Candidates mined per task asked for (mining/src/tuneloop_mining/mine.py). */
-export const OVERSAMPLE = 2.5
-
 export const mining = (status: DatasetStatus) => status === 'queued' || status === 'running'
 /** Anything still being made: mining, or a ready dataset's tasks (snapshots, drafts, verdicts), and with them its model spend. */
 export const busy = (d: DatasetListItem) => mining(d.status) || d.status === 'ready'
 
-/** How far mining got: sessions and candidates, then what was made of them. */
+/** Where its tasks came from and how far mining got: reused, sessions and candidates, the round, then what was made of them. */
 export function progress(d: DatasetListItem): string {
-  const asked = Math.ceil(d.size * OVERSAMPLE)
-  const mined = `${d.segmented}/${d.sessions} sessions · ${d.candidates} of ${asked} candidates`
-  if (mining(d.status)) return mined
-  return d.status === 'ready' ? `${mined} · ${d.snapshotted} snapshotted · ${d.drafted} drafted` : mined
+  const mined =
+    d.sessions || mining(d.status) ? `${d.segmented}/${d.sessions} sessions · ${plural(d.candidates, 'candidate')}` : null
+  return [
+    d.reused ? `${d.reused} reused` : null,
+    mined,
+    d.round > 1 ? `round ${d.round}` : null,
+    d.status === 'ready' ? `${d.snapshotted} snapshotted · ${d.drafted} drafted` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 }
 
 /** The total spent, with its two parts on hover. */
@@ -106,7 +99,16 @@ function stillNeeded(github: GithubConnection | null | undefined, sandbox: Sandb
   return { github: !github?.installed, githubRegistered: Boolean(github), sandbox: !sandbox.setup }
 }
 
-/** Why a dataset cannot be created yet, with the way to each fix. */
+/** What mining the rest of a dataset needs first, for the builder to say; null when nothing. */
+function blockedText(need: NonNullable<ReturnType<typeof stillNeeded>>): string | null {
+  const missing = [
+    need.github ? (need.githubRegistered ? 'your GitHub App installed' : 'GitHub connected') : null,
+    need.sandbox ? 'sandboxes chosen' : null,
+  ].filter(Boolean)
+  return missing.length ? `Mining needs ${missing.join(' and ')}` : null
+}
+
+/** Why a dataset cannot be mined yet, with the way to each fix. */
 function NotReady({ need }: { need: NonNullable<ReturnType<typeof stillNeeded>> }) {
   const settings = (
     <button type="button" className="text-primary hover:underline" onClick={() => navigate('/settings')}>
@@ -115,7 +117,7 @@ function NotReady({ need }: { need: NonNullable<ReturnType<typeof stillNeeded>> 
   )
   return (
     <span className="text-right text-[12.5px] text-muted-fg">
-      To create a dataset, {need.github ? <>{settings} in Settings</> : null}
+      To mine a dataset, {need.github ? <>{settings} in Settings</> : null}
       {need.github && need.sandbox ? ' and ' : null}
       {need.sandbox ? 'choose how sandboxes run below' : null}.
     </span>
@@ -178,18 +180,18 @@ export function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
             <Reconnecting />
           </span>
         ) : null}
-        {!(creating && ready) ? (
-          <div className="ml-auto flex items-center gap-3">
-            {need && !ready ? <NotReady need={need} /> : null}
-            <Button size="sm" onClick={() => setCreating(true)} disabled={!ready}>
-              New dataset
-            </Button>
-          </div>
-        ) : null}
+        <div className="ml-auto flex items-center gap-3">
+          {need && !ready ? <NotReady need={need} /> : null}
+          <Button size="sm" onClick={() => setCreating(true)} disabled={need === null}>
+            + New dataset
+          </Button>
+        </div>
       </div>
       {setupError ? <Alert>{setupError.message}</Alert> : null}
       {sandbox ? <SandboxPanel shown={sandbox} onChange={setSandbox} /> : null}
-      {creating && ready ? <NewDataset onCancel={() => setCreating(false)} onCreated={onOpen} /> : null}
+      {creating && need ? (
+        <NewDataset mineBlocked={blockedText(need)} onClose={() => setCreating(false)} onCreated={onOpen} />
+      ) : null}
       {error && !(rows && transient(error)) ? (
         <Alert>
           {error.message}
@@ -223,12 +225,21 @@ export function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
                     if (e.key === 'Enter') onOpen(d.id)
                   }}
                 >
-                  <td className={cn(td, 'font-medium')}>
-                    {d.name} <span className="text-muted-fg">→</span>
+                  <td className={td}>
+                    <span className="font-medium">
+                      {d.name} <span className="text-muted-fg">→</span>
+                    </span>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <FilterChips filters={d.filters} />
+                      <span className="text-[12px] text-muted-fg">{rangeText(d.since, d.until)}</span>
+                    </div>
                   </td>
                   <td className={td}>
                     <StatusBadge status={d.status} />
                     <div className="mt-0.5 text-[12px] text-muted-fg">{progress(d)}</div>
+                    {d.shortReason ? (
+                      <div className="mt-0.5 text-[12px] text-muted-fg">short: {d.shortReason}</div>
+                    ) : null}
                   </td>
                   <td className={td}>
                     <span className="font-mono text-[12.5px]">{d.tasks}</span>
@@ -248,56 +259,6 @@ export function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
           </table>
         </TableCard>
       )}
-    </div>
-  )
-}
-
-function NewDataset({ onCancel, onCreated }: { onCancel: () => void; onCreated: (id: string) => void }) {
-  const [name, setName] = useState('')
-  const [size, setSize] = useState<number>(60)
-  const [win, setWin] = useState<Win>('30')
-  const [error, setError] = useState<ApiError | Error | null>(null)
-  const [busy, setBusy] = useState(false)
-
-  async function submit() {
-    setBusy(true)
-    setError(null)
-    try {
-      const { dataset } = await datasetsApi.create({
-        name: name.trim(),
-        size,
-        ...(win === 'all' ? {} : { since: new Date(Date.now() - Number(win) * 86_400_000).toISOString() }),
-      })
-      onCreated(dataset.id)
-    } catch (e) {
-      setError(e as Error)
-      setBusy(false)
-    }
-  }
-
-  const fieldError = (path: string) => (error instanceof ApiError ? error.field(path) : undefined)
-  return (
-    <div className="flex flex-col gap-4 rounded-control border border-border bg-surface p-4">
-      <Field label="Name" error={fieldError('name')}>
-        <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. October, everyone" />
-      </Field>
-      <div className="flex flex-wrap gap-6">
-        <Field label="Tasks" hint={`Mines about ${Math.ceil(size * OVERSAMPLE)} candidates to draft them from.`}>
-          <Seg options={SIZES} value={size} onChange={setSize} />
-        </Field>
-        <Field label="Sessions from">
-          <Seg options={WINDOWS} value={win} onChange={setWin} />
-        </Field>
-      </div>
-      {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}
-      <div className="flex gap-2">
-        <Button size="sm" onClick={() => void submit()} disabled={busy || !name.trim()}>
-          Create and mine
-        </Button>
-        <Button size="sm" variant="ghost" onClick={onCancel}>
-          Cancel
-        </Button>
-      </div>
     </div>
   )
 }

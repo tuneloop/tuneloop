@@ -1,7 +1,7 @@
 # The dataset builder: datasets filtered by signals
 
-Status: **planned** (2026-11-04). Steps 1 (labels), 2 (worker and schema)
-and 3 (control plane API) are built; step 4 (the dialog) is not. Part of
+Status: **built** (2026-11-04), all four steps, on branch `dataset-builder`.
+It will be rebased onto `synthetic-traffic` once that lands. Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay). It is the
 builder's "plan of its own" that `task-replay.md` (branch
 `task-replay-plan`) leaves to a separate document. It builds on the
@@ -399,6 +399,26 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
        no owner picker. Step 4 replaces it.
 4. **The dialog, and filters on the list and page.** `spread` gets unit tests
    ported from enterprise's `shared/replay.test.ts`.
+   - **As built** (2026-11-04):
+     - **New files:** `pages/benchmarks/NewDataset.tsx` (the dialog),
+       `components/ui/dialog.tsx`, `components/ui/multi-select.tsx`
+       (enterprise's `msSelect`), and `lib/spread.ts`. The last holds
+       `spread`, `halfWidth`, `slices`, and `labelsMatch`, the dialog's
+       preview of `tr_labels_match`. Its tests are ported from enterprise.
+     - **"+ New dataset" no longer waits on mining's setup.** A dataset the
+       frozen tasks fill needs none of it. When the size asks for mining,
+       the dialog's footer names what mining needs and the largest size
+       that only reuses.
+     - **Range presets** count back from when the dialog opened, so the
+       range holds still while it is open. A custom "to" date is
+       inclusive: `until` is the next day's midnight.
+     - **Looked at in a browser** against a seeded throwaway database: the
+       filters, a typed repo, a custom range refetching the pool, a dataset
+       the pool filled created and opened, and the list and page showing
+       filters, range, reused, round and short reason.
+     - **Not looked at:** creating a dataset that mines (the throwaway
+       organization had no GitHub or sandboxes), and an organization whose
+       published configuration names no signals.
 
 ## Exit
 
