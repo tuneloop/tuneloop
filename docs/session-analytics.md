@@ -616,7 +616,9 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     data is classified again over its continuations at the organization's
     `classifier.recheck` schedule, as live routing does, and a continuation a
     live re-run already answered is not asked again
-    (docs/classifier-not-enough-data.md §5).
+    (docs/classifier-not-enough-data.md §5). Unlike live routing, it asks
+    again for every `llm` signal, whether or not a rule reads it and whether
+    or not the organization routes (dataset-builder.md, decision 5).
   - **The segmenter** (`mining/src/tuneloop_mining/segment.py`, a port of
     the Rust one that cut the same candidates from the local documents): a
     task is a run of a

@@ -1,6 +1,7 @@
 # The dataset builder: datasets filtered by signals
 
-Status: **planned** (2026-11-04). Part of
+Status: **planned** (2026-11-04). Step 1 (labels) is built; steps 2–4 are
+not. Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay). It is the
 builder's "plan of its own" that `task-replay.md` (branch
 `task-replay-plan`) leaves to a separate document. It builds on the
@@ -147,9 +148,11 @@ Defaults this plan takes (say if any is wrong):
 - The schedule stays the organization's (`classifier.recheck`: every Nth
   continuation, at most K). `labels.rs` runs the re-runs whenever there is a
   classifier, routing or not.
-- Continuations a live re-run already answered still count as the attempts
-  they were. They only cover rule-read signals, so for any other signal the
-  re-run asks afresh.
+- A continuation a live re-run already answered still counts as the
+  attempt it was, with every label it gave: one classifier call answers
+  every `llm` signal. Live routing stops asking again once its rule-read
+  signals resolve, and mining carries on from the later continuations for
+  the rest.
 - This is a labelling change, not a segmenter change. A session is labelled
   again each time a dataset picks it, so candidates already cut get the new
   labels the next time their session is picked. Frozen tasks keep theirs.
