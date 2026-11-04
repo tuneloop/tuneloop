@@ -716,7 +716,9 @@ function EditProvider({
       try {
         await config.setCredential(provider.id, credential)
       } catch (err) {
-        throw new Error(`The provider was saved, but the credential was not: ${(err as Error).message}`)
+        throw new Error(`The provider was saved, but the credential was not: ${(err as Error).message}`, {
+          cause: err,
+        })
       }
     })
     if (saved) onDone()

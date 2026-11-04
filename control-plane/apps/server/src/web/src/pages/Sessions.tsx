@@ -157,11 +157,14 @@ export function Sessions() {
       .catch(() => setPeople([]))
   }, [canSeeEveryone])
 
-  // Search is debounced, as enterprise's is.
+  // Search is debounced, as enterprise's is. Keyed on the typed text alone:
+  // `update` is a new function every render, so listing it would restart the
+  // timer on every render rather than on every keystroke.
   useEffect(() => {
     if (qInput === filters.q) return
     const timer = window.setTimeout(() => update({ q: qInput }), 250)
     return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [qInput])
 
   // Back and Forward move the open session and the filters with the URL.
