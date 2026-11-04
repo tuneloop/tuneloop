@@ -228,7 +228,7 @@ def routed_turn(text):
 
 def post(payload):
     request = urllib.request.Request(
-        "http://127.0.0.1:{}/v1/messages".format(PORT),
+        f"http://127.0.0.1:{PORT}/v1/messages",
         data=json.dumps(payload).encode(),
         headers={"content-type": "application/json",
                  "x-tuneloop-key": KEY,
@@ -253,7 +253,7 @@ def get_route(session_id, headers=None):
     """
     sent = {"x-tuneloop-key": KEY} if headers is None else dict(headers)
     request = urllib.request.Request(
-        "http://127.0.0.1:{}/v1/route?session_id={}".format(PORT, session_id),
+        f"http://127.0.0.1:{PORT}/v1/route?session_id={session_id}",
         headers=sent,
     )
     try:
@@ -270,8 +270,8 @@ def run_script(stdin, env_extra, cache_dir):
            "TUNELOOP_STATUSLINE_CACHE_DIR": cache_dir}
     env.update(env_extra)
     done = subprocess.run([SCRIPT], input=json.dumps(stdin).encode(),
-                          env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=30)
+                          env=env, capture_output=True,
+                          timeout=30)
     return done.returncode, done.stdout.decode().strip()
 
 
@@ -311,7 +311,7 @@ def main():
 
     env = dict(os.environ)
     env.update({
-        "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
+        "ROUTER_BIND": f"127.0.0.1:{PORT}",
         "ROUTER_SPOOL_DIR": spool,
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
@@ -319,7 +319,7 @@ def main():
     })
     env.pop("REDIS_URL", None)
 
-    base_url = "http://127.0.0.1:{}".format(PORT)
+    base_url = f"http://127.0.0.1:{PORT}"
     org = gateway.org_id("statuslinecheck")
     key, env = gateway.provision(config, org, env)
     global KEY
@@ -335,12 +335,12 @@ def main():
         failures += [not check(
             "an unrouted session holds no decision",
             status == 200 and body.get("state") == "no_decision",
-            "{} {}".format(status, body))]
+            f"{status} {body}")]
         failures += [not check(
             "a miss names no model rather than a stale one",
             body is not None and body.get("model") is None
             and body.get("tier") is None,
-            "{}".format(body))]
+            f"{body}")]
 
         # --- the round trip --------------------------------------------------
         post(routed_turn(PLAN_MARKER + ": plan the migration"))
@@ -352,11 +352,11 @@ def main():
         status, pinned = get_route(SESSION)
         failures += [not check(
             "the routed request reached an upstream",
-            served is not None, "{}".format(served))]
+            served is not None, f"{served}")]
         failures += [not check(
             "a routed session is pinned",
             status == 200 and pinned is not None and pinned.get("state") == "pinned",
-            "{} {}".format(status, pinned))]
+            f"{status} {pinned}")]
 
         endpoint_model = (pinned or {}).get("model")
         # THE assertion. Compared against what the mock received, never against
@@ -365,7 +365,7 @@ def main():
         failures += [not check(
             "the endpoint names the model that actually served",
             endpoint_model is not None and endpoint_model == served,
-            "endpoint {} vs upstream {}".format(endpoint_model, served))]
+            f"endpoint {endpoint_model} vs upstream {served}")]
         failures += [not check(
             "the endpoint carries the task type, which is on no wire",
             (pinned or {}).get("task_type") == "coding:plan",
@@ -383,7 +383,7 @@ def main():
         failures += [not check(
             "the tier is derived at read time, with rank and ladder size",
             tier.get("id") == "t3" and tier.get("rank") == 2 and tier.get("of") == 3,
-            "{}".format(tier))]
+            f"{tier}")]
 
         # --- S3, and the agreement between the two halves --------------------
         headers = PROXY_HEADERS[-1] if PROXY_HEADERS else {}
@@ -402,17 +402,17 @@ def main():
         status, _ = get_route(SESSION, headers={})
         failures += [not check(
             "the endpoint refuses a caller with no credential", status == 401,
-            "{}".format(status))]
+            f"{status}")]
         status, _ = get_route(SESSION, headers={"x-tuneloop-key": "tl_sk_wrong"})
         failures += [not check(
             "the endpoint refuses a key it does not know", status == 401,
-            "{}".format(status))]
+            f"{status}")]
         for name, value in [("x-tuneloop-key", KEY), ("x-api-key", KEY),
                             ("authorization", "Bearer " + KEY)]:
             status, _ = get_route(SESSION, headers={name: value})
             failures += [not check(
                 "the endpoint accepts the key in " + name, status == 200,
-                "{}".format(status))]
+                f"{status}")]
 
         # --- the script, with the environment CONNECT.md produces ------------
         documented = {"ANTHROPIC_BASE_URL": base_url,
@@ -422,14 +422,14 @@ def main():
         failures += [not check(
             "the script renders the pinned line", code == 0
             and served in line and "t3" in line and "coding:plan" in line,
-            "exit {} -> {!r}".format(code, line))]
+            f"exit {code} -> {line!r}")]
         failures += [not check(
             "and the complexity rides alongside the task type, not apart from it",
             "coding:plan/" + COMPLEXITY in line,
-            "{!r}".format(line))]
+            f"{line!r}")]
         failures += [not check(
             "and quotes no dollar figure, though stdin offered one",
-            "12.34" not in line and "$" not in line, "{!r}".format(line))]
+            "12.34" not in line and "$" not in line, f"{line!r}")]
 
         # CONNECT.md's two-header form, one header per line as Claude Code
         # reads the variable, which a key-parsing script gets wrong. The script
@@ -445,7 +445,7 @@ def main():
             two_header["ANTHROPIC_CUSTOM_HEADERS"] = headers
             code, line = statusline(two_header, tempfile.mkdtemp(prefix="tlr-sl-two-"))
             failures += [not check(name, code == 0 and served in line,
-                                   "exit {} -> {!r}".format(code, line))]
+                                   f"exit {code} -> {line!r}")]
 
         # The `Authorization: Bearer` fallback, which is what
         # `.claude.env.example` sets.
@@ -453,7 +453,7 @@ def main():
         code, line = statusline(token_only, tempfile.mkdtemp(prefix="tlr-sl-tok-"))
         failures += [not check(
             "the auth-token fallback works", code == 0 and served in line,
-            "exit {} -> {!r}".format(code, line))]
+            f"exit {code} -> {line!r}")]
 
         # --- the ladder, forced ----------------------------------------------
         # Each rung is a shorter true statement, and none of them may blank the
@@ -481,7 +481,7 @@ def main():
             failures += [not check(
                 "rung: " + label,
                 code == 0 and line != "" and expected in line,
-                "exit {} -> {!r}".format(code, line))]
+                f"exit {code} -> {line!r}")]
 
         # A named model short-circuits before the network, so this must hold
         # with no credential and no base URL at all.
@@ -490,7 +490,7 @@ def main():
         failures += [not check(
             "a named model is displayed without asking the gateway",
             code == 0 and line == "bedrock-claude-opus-5",
-            "exit {} -> {!r}".format(code, line))]
+            f"exit {code} -> {line!r}")]
 
     finally:
         proc.terminate()
@@ -502,7 +502,7 @@ def main():
 
     total = len(failures)
     bad = sum(failures)
-    print("\n{}/{} checks passed".format(total - bad, total))
+    print(f"\n{total - bad}/{total} checks passed")
     return 1 if bad else 0
 
 

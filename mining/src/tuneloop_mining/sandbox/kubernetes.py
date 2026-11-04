@@ -47,8 +47,9 @@ import secrets
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from importlib import resources
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO
 
 from . import deadline
 from .base import Exec, Limits, SandboxError

@@ -28,8 +28,8 @@ import posixpath
 import shlex
 import tarfile
 import time
+from collections.abc import Callable
 from contextlib import closing
-from typing import Callable
 
 import docker
 import docker.errors

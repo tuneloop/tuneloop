@@ -202,7 +202,7 @@ KEY = None
 
 def post(payload, path="/v1/messages"):
     request = urllib.request.Request(
-        "http://127.0.0.1:{}{}".format(PORT, path),
+        f"http://127.0.0.1:{PORT}{path}",
         data=json.dumps(payload).encode(),
         headers={"content-type": "application/json",
                  "x-api-key": KEY,
@@ -219,10 +219,10 @@ def main():
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-shadow-")
-    config = """providers:
+    config = f"""providers:
   - id: anthropic
     wire: anthropic_messages
-    base_url: http://127.0.0.1:{}
+    base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_ANTHROPIC_KEY
     models:
       - claude-haiku-4-5
@@ -233,11 +233,11 @@ def main():
       - id: shadow-haiku
         upstream_id: claude-haiku-4-5
       - "claude-*"
-""".format(upstream_port)
+"""
 
     env = dict(os.environ)
     env.update({
-        "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
+        "ROUTER_BIND": f"127.0.0.1:{PORT}",
         "ROUTER_SPOOL_DIR": spool,
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "RUST_LOG": "warn",
@@ -318,7 +318,7 @@ def main():
             capture_output=True, text=True, check=True)
         records = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
         if len(records) < 7:
-            raise SystemExit("expected 7 records, captured {}".format(len(records)))
+            raise SystemExit(f"expected 7 records, captured {len(records)}")
         ask, loop, second, monitor, counted, aliased, stranger = records[-7:]
 
         print("\n── which requests carry a decision ────────────────")
@@ -402,7 +402,7 @@ def main():
         for name, r in (("first ask", ask), ("second ask", second), ("alias", aliased)):
             observed = r.get("usage", {}).get("cache_read_tokens", 0) > 0
             predicted = r.get("cache_warmth") == "warm"
-            failures += [not check("{} agrees with the provider".format(name),
+            failures += [not check(f"{name} agrees with the provider",
                                    predicted == observed,
                                    "predicted {}, observed {}".format(
                                        r.get("cache_warmth"),
@@ -423,7 +423,7 @@ def main():
         mock.shutdown()
 
     bad = sum(1 for f in failures if f)
-    print("\n{} checks, {} failed".format(len(failures), bad))
+    print(f"\n{len(failures)} checks, {bad} failed")
     return 1 if bad else 0
 
 

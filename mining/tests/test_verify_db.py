@@ -19,7 +19,7 @@ def drafted(c, n=1, status="ok"):
     c.execute("insert into tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id, "
               "last_request_id, snapshot_key, dataset_id, status) values ('o1', %s, %s, 's1', 'main', %s, %s, 'k', 'd1', %s)",
               (key, DRAFT, f"s1-r{n}", f"s1-r{n}", status))
-    db.save_draft(c, "o1", key, spec(task_type=f"coding:implement"))
+    db.save_draft(c, "o1", key, spec(task_type="coding:implement"))
     return key
 
 

@@ -208,7 +208,7 @@ KEY = None
 
 def post(payload):
     request = urllib.request.Request(
-        "http://127.0.0.1:{}/v1/messages".format(PORT),
+        f"http://127.0.0.1:{PORT}/v1/messages",
         data=json.dumps(payload).encode(),
         headers={"content-type": "application/json",
                  "x-api-key": KEY,
@@ -248,9 +248,9 @@ def main():
     threading.Thread(target=classifier_mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-latency-")
-    config = """classifier:
+    config = f"""classifier:
   model: bedrock-claude-haiku-4-5
-  timeout_ms: {deadline}
+  timeout_ms: {CLASSIFIER_DEADLINE_MS}
 
 routing:
   model_id: tuneloop-auto
@@ -267,7 +267,7 @@ routing:
 providers:
   - id: anthropic
     wire: anthropic_messages
-    base_url: http://127.0.0.1:{upstream}
+    base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_ANTHROPIC_KEY
     models:
       - claude-haiku-4-5
@@ -279,17 +279,16 @@ providers:
   - id: bedrock
     wire: anthropic_messages
     transport: bedrock
-    base_url: http://127.0.0.1:{classifier}
+    base_url: http://127.0.0.1:{classifier_port}
     bearer_token_env: MOCK_BEDROCK_KEY
     models:
       - id: bedrock-claude-haiku-4-5
         upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
-""".format(deadline=CLASSIFIER_DEADLINE_MS, upstream=upstream_port,
-           classifier=classifier_port)
+"""
 
     env = dict(os.environ)
     env.update({
-        "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
+        "ROUTER_BIND": f"127.0.0.1:{PORT}",
         "ROUTER_SPOOL_DIR": spool,
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "bedrock-mock-key",
@@ -360,9 +359,8 @@ providers:
         # like any other request, so the count is the recursion check.
         if len(records) != len(steps):
             raise SystemExit(
-                "expected {} captured rows, got {} -- a classifier call that "
-                "recursed through the gateway would show up here".format(
-                    len(steps), len(records)))
+                f"expected {len(steps)} captured rows, got {len(records)} -- a classifier call that "
+                "recursed through the gateway would show up here")
 
         labels = [label for label, _ in steps]
         row = dict(zip(labels, records))
@@ -383,7 +381,7 @@ providers:
 
         failures += [not check(
             "the two halves sum to ttft", dispatch + upstream == ttft,
-            "{} + {} == {}".format(dispatch, upstream, ttft))]
+            f"{dispatch} + {upstream} == {ttft}")]
 
         print("\n── which bucket the stall landed in ───────────────")
         # The point of the whole suite: the upstream's stall must be charged to
@@ -392,20 +390,20 @@ providers:
         failures += [not check(
             "upstream absorbed the stall",
             upstream >= UPSTREAM_STALL_MS - 50,
-            "{}ms >= {}ms".format(upstream, UPSTREAM_STALL_MS - 50))]
+            f"{upstream}ms >= {UPSTREAM_STALL_MS - 50}ms")]
         # Generous: this is a debug binary's first request on a cold pool, and
         # the assertion that matters is the order of magnitude, not the value.
         failures += [not check(
             "dispatch stayed ours", dispatch < UPSTREAM_STALL_MS / 2,
-            "{}ms, well under the {}ms stall".format(dispatch, UPSTREAM_STALL_MS))]
+            f"{dispatch}ms, well under the {UPSTREAM_STALL_MS}ms stall")]
         failures += [not check(
             "gateway overhead is the subtraction", ttft - upstream == dispatch,
-            "{}ms".format(ttft - upstream))]
+            f"{ttft - upstream}ms")]
 
         print("\n── what the client saw, unchanged ─────────────────")
         failures += [not check(
             "ttft still includes the upstream", ttft >= UPSTREAM_STALL_MS - 50,
-            "{}ms".format(ttft))]
+            f"{ttft}ms")]
         failures += [not check(
             "classifier absent on a named model", r.get("classifier_ms") is None,
             str(r.get("classifier_ms")))]
@@ -423,7 +421,7 @@ providers:
         failures += [not check(
             "the upstream was asked for the tier's model, not the routed id",
             served["routed"] == "claude-sonnet-5",
-            "upstream saw {}".format(RECEIVED_MODELS))]
+            f"upstream saw {RECEIVED_MODELS}")]
         # `default_tier` is t2 and t1 is listed first, on purpose: a router that
         # took "the first tier" instead of "the configured default" would send
         # claude-haiku-4-5 here and pass a laxer check.
@@ -461,14 +459,14 @@ providers:
         # The number that matters is measured on the cluster over a real
         # session; what a single localhost request can prove is that routing
         # added no blocking call, which the bound below is.
-        print("     named {}ms   routed {}ms".format(dispatch, auto_dispatch))
+        print(f"     named {dispatch}ms   routed {auto_dispatch}ms")
         # R4 puts a blocking call on this path deliberately, so the old bound
         # ("routing added no blocking call") is gone -- replaced below by the
         # far stronger claim that the blocking call is *accounted for*.
         failures += [not check(
             "dispatch on the routed request is still the gateway's own work",
             auto_dispatch is not None and auto_dispatch < UPSTREAM_STALL_MS,
-            "{}ms, under the {}ms upstream stall".format(auto_dispatch, UPSTREAM_STALL_MS))]
+            f"{auto_dispatch}ms, under the {UPSTREAM_STALL_MS}ms upstream stall")]
 
         print("\n── the classifier, blocking, measured ─────────────")
         # `classifier_ms` is the gap between the two latency figures the launch
@@ -490,7 +488,7 @@ providers:
         failures += [not check(
             "it absorbed the classifier's stall",
             classifier_ms >= CLASSIFIER_STALL_MS - 50,
-            "{}ms >= {}ms".format(classifier_ms, CLASSIFIER_STALL_MS - 50))]
+            f"{classifier_ms}ms >= {CLASSIFIER_STALL_MS - 50}ms")]
         # The nesting, which is what makes one row answer "what did routing
         # cost": the classifier runs before the upstream call, so its wait is
         # inside the window dispatch_ms measures. Reported as a sibling instead,
@@ -498,7 +496,7 @@ providers:
         failures += [not check(
             "and dispatch_ms contains it rather than sitting beside it",
             auto_dispatch >= classifier_ms,
-            "dispatch {}ms >= classifier {}ms".format(auto_dispatch, classifier_ms))]
+            f"dispatch {auto_dispatch}ms >= classifier {classifier_ms}ms")]
         failures += [not check(
             "the identity still holds with a classifier in the way",
             routed.get("dispatch_ms") + routed.get("upstream_ttft_ms") == routed.get("ttft_ms"),
@@ -580,8 +578,7 @@ providers:
             "the wait is the deadline and no more",
             slow_ms is not None
             and CLASSIFIER_DEADLINE_MS - 50 <= slow_ms < CLASSIFIER_SLOW_MS,
-            "{}ms against a {}ms deadline and a {}ms upstream".format(
-                slow_ms, CLASSIFIER_DEADLINE_MS, CLASSIFIER_SLOW_MS))]
+            f"{slow_ms}ms against a {CLASSIFIER_DEADLINE_MS}ms deadline and a {CLASSIFIER_SLOW_MS}ms upstream")]
 
         print("\n── the classifier did not go through the gateway ──")
         # Constraint one of three, from §6: a classification arriving as a
@@ -595,7 +592,7 @@ providers:
         # and classifying continuations too would read 4.
         failures += [not check(
             "it called its provider directly, once per *pinning* turn and no more",
-            len(CLASSIFIER_CALLS) == 2, "{} calls".format(len(CLASSIFIER_CALLS)))]
+            len(CLASSIFIER_CALLS) == 2, f"{len(CLASSIFIER_CALLS)} calls")]
         failures += [not check(
             "a continuation paid for no classification",
             row["continuation"].get("classifier_ms") is None
@@ -633,7 +630,7 @@ providers:
 
     total = len(failures)
     bad = sum(failures)
-    print("\n{}/{} checks passed".format(total - bad, total))
+    print(f"\n{total - bad}/{total} checks passed")
     return 1 if bad else 0
 
 

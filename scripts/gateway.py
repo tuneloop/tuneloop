@@ -200,7 +200,7 @@ def wait_healthy(port, proc, timeout_s=20):
         except Exception:
             if proc.poll() is not None:
                 stderr = proc.stderr.read().decode() if proc.stderr else ""
-                raise SystemExit("gateway exited:\n" + stderr)
+                raise SystemExit("gateway exited:\n" + stderr) from None
             time.sleep(0.1)
     raise SystemExit("gateway did not become healthy")
 

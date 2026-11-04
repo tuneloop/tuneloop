@@ -198,18 +198,18 @@ def post(payload, agent_id=None):
     if agent_id is not None:
         headers["x-claude-code-agent-id"] = agent_id
     request = urllib.request.Request(
-        "http://127.0.0.1:{}/v1/messages".format(PORT),
+        f"http://127.0.0.1:{PORT}/v1/messages",
         data=json.dumps(payload).encode(), headers=headers)
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.read()
 
 
 def get_route(session_id, agent_id=None):
-    query = "session_id={}".format(session_id)
+    query = f"session_id={session_id}"
     if agent_id is not None:
-        query += "&agent_id={}".format(agent_id)
+        query += f"&agent_id={agent_id}"
     request = urllib.request.Request(
-        "http://127.0.0.1:{}/v1/route?{}".format(PORT, query),
+        f"http://127.0.0.1:{PORT}/v1/route?{query}",
         headers={"x-tuneloop-key": KEY})
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
@@ -227,8 +227,8 @@ def run_script(stdin_obj, env_extra, cache_dir):
            "TUNELOOP_STATUSLINE_CACHE_DIR": cache_dir}
     env.update(env_extra)
     done = subprocess.run([SCRIPT], input=json.dumps(stdin_obj).encode(),
-                          env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=30)
+                          env=env, capture_output=True,
+                          timeout=30)
     lines = [line for line in done.stdout.decode().splitlines() if line.strip()]
     parsed = []
     for line in lines:
@@ -276,7 +276,7 @@ def main():
 
     env = dict(os.environ)
     env.update({
-        "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
+        "ROUTER_BIND": f"127.0.0.1:{PORT}",
         "ROUTER_SPOOL_DIR": spool,
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
@@ -284,7 +284,7 @@ def main():
     })
     env.pop("REDIS_URL", None)
 
-    base_url = "http://127.0.0.1:{}".format(PORT)
+    base_url = f"http://127.0.0.1:{PORT}"
     org = gateway.org_id("subagentstatuslinecheck")
     key, env = gateway.provision(config, org, env)
     global KEY
@@ -304,26 +304,26 @@ def main():
 
         served = list(RECEIVED)
         failures += [not check(
-            "both turns reached an upstream", len(served) == 2, "{}".format(served))]
+            "both turns reached an upstream", len(served) == 2, f"{served}")]
 
         main_served, sub_served = served[0], served[1]
         failures += [not check(
             "the main thread and the subagent served different models",
             main_served != sub_served,
-            "main {} vs subagent {}".format(main_served, sub_served))]
+            f"main {main_served} vs subagent {sub_served}")]
 
         status, main_pin = get_route(SESSION)
         failures += [not check(
             "no agent_id reads the main thread's own pin",
             status == 200 and (main_pin or {}).get("model") == main_served,
-            "{} {}".format(status, main_pin))]
+            f"{status} {main_pin}")]
 
         status, sub_pin = get_route(SESSION, agent_id=AGENT_ID)
         failures += [not check(
             "agent_id reads the subagent's own pin, not the main thread's",
             status == 200 and (sub_pin or {}).get("model") == sub_served
             and (sub_pin or {}).get("model") != main_served,
-            "{} {}".format(status, sub_pin))]
+            f"{status} {sub_pin}")]
         failures += [not check(
             "the subagent's tier reflects its own escalation",
             (sub_pin or {}).get("tier", {}).get("id") == "t3",
@@ -337,7 +337,7 @@ def main():
         failures += [not check(
             "an unrouted agent_id under a pinned session is still a miss",
             status == 200 and unrouted.get("state") == "no_decision",
-            "{} {}".format(status, unrouted))]
+            f"{status} {unrouted}")]
 
         # --- the script, against this live gateway ----------------------------
         documented = {"ANTHROPIC_BASE_URL": base_url,
@@ -348,18 +348,18 @@ def main():
         content = (row or {}).get("content", "")
         failures += [not check(
             "the script overrides the subagent's own row",
-            code == 0 and row is not None, "exit {} -> {}".format(code, rows))]
+            code == 0 and row is not None, f"exit {code} -> {rows}")]
         failures += [not check(
             "and names the model that actually served it",
-            sub_served in content, "{!r}".format(content))]
+            sub_served in content, f"{content!r}")]
         failures += [not check(
             "and carries the tier and task type, same as the main line",
             "t3" in content and "coding:plan/" + COMPLEXITY in content,
-            "{!r}".format(content))]
+            f"{content!r}")]
         failures += [not check(
             "and leads with the task's own label",
             content.startswith("Explore the widget module ·"),
-            "{!r}".format(content))]
+            f"{content!r}")]
 
         # A task on a named model has nothing to disambiguate -- no override
         # line at all, so Claude Code's own rendering of that row stands.
@@ -369,7 +369,7 @@ def main():
             model="bedrock-claude-opus-5")
         failures += [not check(
             "a named-model task gets no override, ever",
-            code == 0 and rows == [], "exit {} -> {}".format(code, rows))]
+            code == 0 and rows == [], f"exit {code} -> {rows}")]
 
         # A task on `tuneloop-auto` for a lineage this gateway has never seen
         # still renders the mark rather than nothing, on the very first tick.
@@ -380,7 +380,7 @@ def main():
         failures += [not check(
             "an unresolved task still gets a placeholder, not silence",
             code == 0 and row is not None and row.get("content", "").endswith("auto"),
-            "exit {} -> {}".format(code, rows))]
+            f"exit {code} -> {rows}")]
 
     finally:
         proc.terminate()
@@ -392,7 +392,7 @@ def main():
 
     total = len(failures)
     bad = sum(failures)
-    print("\n{}/{} checks passed".format(total - bad, total))
+    print(f"\n{total - bad}/{total} checks passed")
     return 1 if bad else 0
 
 

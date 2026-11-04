@@ -159,7 +159,7 @@ def main():
                                key not in json.dumps(received["headers"]))]
 
         print("── what the client received ───────────────────────")
-        kinds = [l[len("event: "):] for l in sse.splitlines() if l.startswith("event: ")]
+        kinds = [line[len("event: "):] for line in sse.splitlines() if line.startswith("event: ")]
         failures += [not check("SSE relayed intact across a split write",
                                len(kinds) == len(RESPONSES_EVENTS), f"{len(kinds)} events")]
         failures += [not check("terminal event present", kinds[-1] == "response.completed",

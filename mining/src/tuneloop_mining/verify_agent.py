@@ -130,7 +130,7 @@ def task_card(spec: TaskSpec, snap: Snapshot, turns: list[Turn], harness: str) -
     where = f"session {s.session_id}, turns {span[0]}-{span[1]}" if span else \
         f"session {s.session_id}, the subagent run {s.agent_id}"
     labels = ", ".join(f"{k} {v}" for k, v in sorted(s.labels.items()) if k != "task_type")
-    out = [f"# Task", "", f"Type: {spec.task_type} (the router's label){f'; other labels: {labels}' if labels else ''}.",
+    out = ["# Task", "", f"Type: {spec.task_type} (the router's label){f'; other labels: {labels}' if labels else ''}.",
            f"Source: {where} ({harness} harness).", f"Works in: {snap.root} ({spec.repo}).", "",
            "## First message (what the candidate receives)", "<<<", spec.input.text, ">>>"]
     if spec.input.issues:

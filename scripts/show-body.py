@@ -66,18 +66,17 @@ def list_records(session, limit):
     where = "status = 200 and request_blob is not null"
     if session:
         where += " and session_id like '{}%'".format(session.replace("'", ""))
-    rows = query("""
+    rows = query(f"""
         select id, to_char(received_at, 'MM-DD HH24:MI:SS'), coalesce(model_requested, '-'),
                message_count, request_bytes, cache_read_tokens, cache_creation_tokens,
                coalesce(left(session_id, 8), '-'), coalesce(left(agent_id, 8), 'main')
-        from requests where {}
-        order by received_at desc limit {}
-    """.format(where, int(limit)))
+        from requests where {where}
+        order by received_at desc limit {int(limit)}
+    """)
     print("{:<22} {:<15} {:<26} {:>4} {:>9} {:>9} {:>8}  {}".format(
         "ID", "TIME", "MODEL", "MSGS", "BYTES", "CACHE-R", "CACHE-W", "SESSION/AGENT"))
     for r in reversed(rows):
-        print("{:<22} {:<15} {:<26} {:>4} {:>9} {:>9} {:>8}  {}/{}".format(
-            r[0], r[1], r[2][:26], r[3], r[4], r[5], r[6], r[7], r[8]))
+        print(f"{r[0]:<22} {r[1]:<15} {r[2][:26]:<26} {r[3]:>4} {r[4]:>9} {r[5]:>9} {r[6]:>8}  {r[7]}/{r[8]}")
 
 
 # Calibrated over 843 captured Anthropic requests: request bytes / prompt tokens
@@ -104,14 +103,14 @@ def cache_segments(b):
     system = b.get("system")
     if isinstance(system, list):
         for i, s in enumerate(system):
-            yield "system[{}]".format(i), size(s), ttl_of(s)
+            yield f"system[{i}]", size(s), ttl_of(s)
     elif system:
         yield "system", size(system), None
 
     for i, m in enumerate(b.get("messages") or []):
         content = m.get("content")
         if not isinstance(content, list):
-            yield "messages[{}]".format(i), size(m), ttl_of(m)
+            yield f"messages[{i}]", size(m), ttl_of(m)
             continue
         for j, blk in enumerate(content):
             yield ("messages[{}].{} {}".format(i, j, blk.get("type", "")
@@ -134,18 +133,17 @@ def cache_summary(b, usage=None):
         print("\ncache breakpoints: none -- this request cannot hit or write cache")
         return
 
-    print("\ncache breakpoints ({}):".format(len(points)))
+    print(f"\ncache breakpoints ({len(points)}):")
     for n, (label, nbytes, ttl) in enumerate(points, 1):
-        print("  #{}  {:<26} ttl {:<3}  prefix {:>8,}B  ~{:>7,} tok".format(
-            n, label, ttl, nbytes, int(nbytes / BYTES_PER_TOKEN)))
+        print(f"  #{n}  {label:<26} ttl {ttl:<3}  prefix {nbytes:>8,}B  ~{int(nbytes / BYTES_PER_TOKEN):>7,} tok")
 
     if usage:
         read, write, five, hour = usage
-        print("  response reported:  cache_read {:,}   cache_write {:,}"
-              "   (5m {:,} / 1h {:,})".format(read, write, five, hour))
+        print(f"  response reported:  cache_read {read:,}   cache_write {write:,}"
+              f"   (5m {five:,} / 1h {hour:,})")
         if read:
-            print("  -> the live prefix was {:,} tokens; a switch to another model "
-                  "rebuilds all of it".format(read + write))
+            print(f"  -> the live prefix was {read + write:,} tokens; a switch to another model "
+                  "rebuilds all of it")
 
 
 def outline(b, usage=None):
@@ -161,7 +159,7 @@ def outline(b, usage=None):
     tools = b.get("tools") or []
     if tools:
         total = sum(len(json.dumps(t)) for t in tools)
-        print("\ntools ({}, {}KB total): ".format(len(tools), total // 1024) + ", ".join(
+        print(f"\ntools ({len(tools)}, {total // 1024}KB total): " + ", ".join(
             "{}({}KB)".format(t.get("name"), len(json.dumps(t)) // 1024) for t in tools))
 
     system = b.get("system")
@@ -171,18 +169,17 @@ def outline(b, usage=None):
         for i, s in enumerate(blocks):
             text = s.get("text", "") if isinstance(s, dict) else str(s)
             cc = s.get("cache_control") if isinstance(s, dict) else None
-            print("  [{}] {:>7}ch  cc={}  :: {!r}".format(i, len(text), cc, text[:70]))
+            print(f"  [{i}] {len(text):>7}ch  cc={cc}  :: {text[:70]!r}")
 
     msgs = b.get("messages") or b.get("input") or []
-    print("\nmessages ({}):".format(len(msgs)))
+    print(f"\nmessages ({len(msgs)}):")
     for i, m in enumerate(msgs):
         if not isinstance(m, dict):
             continue
         role = m.get("role") or m.get("type") or "?"
         content = m.get("content")
         if not isinstance(content, list):
-            print("  [{:>2}] {:<9} {:>7}ch {!r}".format(
-                i, role, len(str(content)), str(content)[:60]))
+            print(f"  [{i:>2}] {role:<9} {len(str(content)):>7}ch {str(content)[:60]!r}")
             continue
         for j, blk in enumerate(content):
             if not isinstance(blk, dict):
@@ -202,7 +199,7 @@ def outline(b, usage=None):
                     str(blk.get("tool_use_id", ""))[-8:], len(json.dumps(blk.get("content", ""))))
             else:
                 desc = json.dumps(blk)[:60]
-            print("  [{:>2}.{}] {:<9} {:<12} {}{}".format(i, j, role, kind, desc, mark))
+            print(f"  [{i:>2}.{j}] {role:<9} {kind:<12} {desc}{mark}")
 
 
 def main():
@@ -224,7 +221,7 @@ def main():
                  "where id like '%{}' and request_blob is not null limit 2"
                  .format(args.id.replace("'", "")))
     if not rows:
-        sys.exit("no record matching {}".format(args.id))
+        sys.exit(f"no record matching {args.id}")
     if len(rows) > 1:
         sys.exit("{} is ambiguous: {}".format(args.id, ", ".join(r[0] for r in rows)))
 

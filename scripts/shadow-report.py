@@ -90,7 +90,7 @@ def table(headers, rows, aligns=None):
             widths[i] = max(widths[i], len(str(cell)))
     aligns = aligns or ["<"] * len(headers)
     line = "  " + "  ".join(
-        "{:%s%d}" % (a, w) for a, w in zip(aligns, widths))
+        f"{{:{a}{w}}}" for a, w in zip(aligns, widths))
     print(line.format(*headers))
     print("  " + "  ".join("-" * w for w in widths))
     for r in rows:

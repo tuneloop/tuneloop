@@ -280,13 +280,13 @@ def main():
                                == "string")]
 
         print("── what the Claude Code client received ───────────")
-        kinds = [l[len("event: "):] for l in sse.splitlines() if l.startswith("event: ")]
+        kinds = [line[len("event: "):] for line in sse.splitlines() if line.startswith("event: ")]
         failures += [not check("stream opens with message_start",
                                kinds[0] == "message_start", kinds[0] if kinds else "none")]
         failures += [not check("ends with message_delta then message_stop",
                                kinds[-2:] == ["message_delta", "message_stop"], str(kinds[-2:]))]
-        payloads = [json.loads(l[len("data: "):]) for l in sse.splitlines()
-                    if l.startswith("data: ") and l[len("data: "):].strip() != "[DONE]"]
+        payloads = [json.loads(line[len("data: "):]) for line in sse.splitlines()
+                    if line.startswith("data: ") and line[len("data: "):].strip() != "[DONE]"]
         starts = [p for p in payloads if p["type"] == "content_block_start"]
         failures += [not check("block indices are contiguous",
                                [s["index"] for s in starts] == [0, 1, 2],

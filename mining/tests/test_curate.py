@@ -1,6 +1,6 @@
 """Curate: text references written by the mining model, from the whole session."""
 
-from test_draft import MAIN, OPENINGS, SNAP, document
+from test_draft import OPENINGS, SNAP, document
 from test_outside import Scripted
 from tuneloop_mining.blobs import LocalBlobs
 from tuneloop_mining.curate import TOOLS, curate, reference_kind, render_session, tool_line, written_files

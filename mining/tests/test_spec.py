@@ -1,7 +1,18 @@
 import pytest
 
-from tuneloop_mining.spec import (SPEC_VERSION, CapturedCall, Input, Issue, Prefix, Provenance, Reference,
-                                  ReplayMessage, Source, TaskSpec, load_spec)
+from tuneloop_mining.spec import (
+    SPEC_VERSION,
+    CapturedCall,
+    Input,
+    Issue,
+    Prefix,
+    Provenance,
+    Reference,
+    ReplayMessage,
+    Source,
+    TaskSpec,
+    load_spec,
+)
 
 
 def spec(**over) -> TaskSpec:

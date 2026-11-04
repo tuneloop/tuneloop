@@ -27,16 +27,26 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from . import rules
 from .outside import Files, handles_credentials, reached, write_guess, write_settled, written
 from .reach import External
 from .session import Call, Document, Turn, command_of
 from .snapshot import CODE_TYPES
-from .spec import (SPEC_VERSION, CapturedCall, Input, Issue, Prefix, Provenance, Reference, ReplayMessage, Source,
-                   TaskSpec)
+from .spec import (
+    SPEC_VERSION,
+    CapturedCall,
+    Input,
+    Issue,
+    Prefix,
+    Provenance,
+    Reference,
+    ReplayMessage,
+    Source,
+    TaskSpec,
+)
 
 DRAFT_VERSION = 1
 REPLY_CLIP = 2000

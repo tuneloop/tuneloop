@@ -238,7 +238,7 @@ def main():
                                json.dumps(body.get("tool_choice")))]
 
         print("── what the Codex client received ─────────────────")
-        kinds = [l[len("event: "):] for l in sse.splitlines() if l.startswith("event: ")]
+        kinds = [line[len("event: "):] for line in sse.splitlines() if line.startswith("event: ")]
         failures += [not check("stream opens with response.created",
                                kinds[:2] == ["response.created", "response.in_progress"],
                                str(kinds[:2]))]
@@ -250,8 +250,8 @@ def main():
                                kinds[-1] == "response.completed" and sse.rstrip().endswith("[DONE]"),
                                kinds[-1] if kinds else "none")]
 
-        payloads = [json.loads(l[len("data: "):]) for l in sse.splitlines()
-                    if l.startswith("data: ") and l[len("data: "):].strip() != "[DONE]"]
+        payloads = [json.loads(line[len("data: "):]) for line in sse.splitlines()
+                    if line.startswith("data: ") and line[len("data: "):].strip() != "[DONE]"]
         done = next(p for p in payloads if p["type"] == "response.custom_tool_call_input.done")
         failures += [not check("tool input unwrapped back out of {code}",
                                done["input"] == 'await tools.exec_command({"cmd":"ls"})',

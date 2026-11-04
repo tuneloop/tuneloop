@@ -191,7 +191,7 @@ def sample(lines, turns, per_session, seed, min_run):
     continues in the sample too."""
     found = {row["id"]: row for row in example("turns", lines.values())}
     sessions = collections.defaultdict(list)
-    for id, row in found.items():
+    for id in found:
         line = lines[id]
         # No session id: a lineage of one, labelled but never paired.
         sessions[(line["session"] or f"none-{id}", line["agent"])].append(id)
@@ -393,7 +393,7 @@ def main():
         say("| ask | before | after |\n|---|---|---|")
         for id in moved:
             ask = found[id]["ask"].strip().replace("\n", " ").replace("|", "/")[:100]
-            fmt = lambda l: f"{l['task_type']} / {l['complexity']}"  # noqa: E731
+            fmt = lambda label: f"{label['task_type']} / {label['complexity']}"  # noqa: E731
             say(f"| {ask} | {fmt(a[id])} | {fmt(b[id])} |")
 
     text = "\n".join(report) + "\n"

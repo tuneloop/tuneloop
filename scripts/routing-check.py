@@ -116,13 +116,13 @@ SYSTEM = [
 HISTORY = []
 for _i in range(300):
     HISTORY.append({"role": "user", "content": [
-        {"type": "text", "text": "step {} of the migration, please continue".format(_i)}]})
+        {"type": "text", "text": f"step {_i} of the migration, please continue"}]})
     HISTORY.append({"role": "assistant", "content": [
-        {"type": "text", "text": "looking at the schema for step {}".format(_i)},
-        {"type": "tool_use", "id": "h{}".format(_i), "name": "bash",
+        {"type": "text", "text": f"looking at the schema for step {_i}"},
+        {"type": "tool_use", "id": f"h{_i}", "name": "bash",
          "input": {"command": "rg -n 'migration' crates/core/src/store.rs"}}]})
     HISTORY.append({"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": "h{}".format(_i),
+        {"type": "tool_result", "tool_use_id": f"h{_i}",
          "content": "crates/core/src/store.rs:236: migration applied"}]})
 
 RECEIVED = []
@@ -334,7 +334,7 @@ def post(payload, path="/v1/messages", extra_headers=None):
                "x-claude-code-session-id": SESSION}
     headers.update(extra_headers or {})
     request = urllib.request.Request(
-        "http://127.0.0.1:{}{}".format(PORT, path),
+        f"http://127.0.0.1:{PORT}{path}",
         data=json.dumps(payload).encode(),
         headers=headers,
     )
@@ -531,7 +531,7 @@ def main():
 
     env = dict(os.environ)
     env.update({
-        "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
+        "ROUTER_BIND": f"127.0.0.1:{PORT}",
         "ROUTER_SPOOL_DIR": spool,
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
@@ -650,7 +650,7 @@ def main():
         # Read while the cooldowns are still live, since that is the only time
         # the memo has anything to say.
         with urllib.request.urlopen(
-                "http://127.0.0.1:{}/healthz".format(PORT), timeout=2) as resp:
+                f"http://127.0.0.1:{PORT}/healthz", timeout=2) as resp:
             memo = json.load(resp)
         # A count, not a list. `/healthz` takes no gateway key and the memo
         # holds every organization's cooldowns, so naming the models there
@@ -669,7 +669,7 @@ def main():
             (json.loads(line) for line in out.stdout.splitlines() if line.strip()),
             key=lambda r: r["received_at_ms"])
         if len(rows) != len(steps):
-            raise SystemExit("expected {} captured rows, got {}".format(len(steps), len(rows)))
+            raise SystemExit(f"expected {len(steps)} captured rows, got {len(rows)}")
 
         labels = [label for label, _, _ in steps]
         row = dict(zip(labels, rows))
@@ -685,9 +685,9 @@ def main():
 
         print("\n── the session, as the upstream saw it ────────────")
         for label in labels[:cold]:
-            print("     {:<20} -> {}".format(label, served[label]))
+            print(f"     {label:<20} -> {served[label]}")
         for label, hop in zip(["t1 fell over", "", "t1 avoided", "t1 exhausted", ""], hops):
-            print("     {:<20} -> {}".format(label, hop))
+            print(f"     {label:<20} -> {hop}")
 
         print("\n── what inherits ─────────────────────────────────")
         failures += [not check(
@@ -829,7 +829,7 @@ def main():
         failures += [not check(
             "classifications went straight to the provider, not through us",
             len(CLASSIFIER_CALLS) == 5,
-            "{} calls".format(len(CLASSIFIER_CALLS)))]
+            f"{len(CLASSIFIER_CALLS)} calls")]
 
         print("\n── R5: the arithmetic, both directions ───────────")
         # The whole reason `predicted_model` exists: a hold records `inherited`,
@@ -988,7 +988,7 @@ def main():
         failures += [not check(
             "both refusals are being routed around at once",
             models_down == 2,
-            "{} down".format(models_down))]
+            f"{models_down} down")]
         # And the count is the *only* thing it said. An unauthenticated
         # endpoint that names a model names a tenant's trouble; this catches a
         # field added back later by someone who wanted the detail here again.
@@ -1051,10 +1051,10 @@ def main():
                    for label in ("continuation", "suggestion")]
         print("     cold start {}ms   named {}ms   auto {}".format(
             row["named opening"].get("dispatch_ms"), named_ms,
-            ", ".join("{}ms".format(ms) for ms in auto_ms)))
+            ", ".join(f"{ms}ms" for ms in auto_ms)))
         failures += [not check(
             "the verbatim relay is still under a millisecond",
-            named_ms is not None and named_ms < 1, "{}ms".format(named_ms))]
+            named_ms is not None and named_ms < 1, f"{named_ms}ms")]
         # Deliberately an order-of-magnitude bound rather than a tight one. What
         # it is there to catch is a *blocking call* appearing on the routed
         # path -- the failure mode that would not crash and would not look
@@ -1065,7 +1065,7 @@ def main():
         failures += [not check(
             "the routed path added no blocking call",
             all(ms is not None and ms < 50 for ms in auto_ms),
-            "{}".format(auto_ms))]
+            f"{auto_ms}")]
 
         # ── the 1M beta, on a ladder where one rung cannot hold it ──
         #
@@ -1103,7 +1103,7 @@ def main():
         failures += [not check(
             "the beta never reaches the model that cannot hold it",
             bool(small) and all(LONG_CONTEXT_BETA not in betas for betas in small),
-            "t1 saw {}".format(small))]
+            f"t1 saw {small}")]
         # The removal has to be surgical. A session carrying this beta carries
         # a dozen the model *does* support, and dropping the header wholesale
         # would trade one 400 for a set of quietly missing features.
@@ -1112,7 +1112,7 @@ def main():
             bool(small) and all(
                 {"claude-code-20250219", "oauth-2025-04-20",
                  "effort-2025-11-24"} <= set(betas) for betas in small),
-            "{} kept".format(len(small[0]) if small else 0))]
+            f"{len(small[0]) if small else 0} kept")]
         # The other half, and the one that would make this a cost regression if
         # it failed: a model with no declared window keeps the beta, so `[1m]`
         # still means something once the router escalates.
@@ -1129,7 +1129,7 @@ def main():
 
     total = len(failures)
     bad = sum(failures)
-    print("\n{}/{} checks passed".format(total - bad, total))
+    print(f"\n{total - bad}/{total} checks passed")
     return 1 if bad else 0
 
 

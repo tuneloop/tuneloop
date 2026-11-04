@@ -10,8 +10,15 @@ import json
 import pytest
 
 from test_sandbox_fakes import (
-    DOCKER_LAYER, DOCKER_MANIFEST, OCI_LAYER, OCI_MANIFEST, FakeRegistry, layer_files, push_image,
-    push_index, tar_of,
+    DOCKER_LAYER,
+    DOCKER_MANIFEST,
+    OCI_LAYER,
+    OCI_MANIFEST,
+    FakeRegistry,
+    layer_files,
+    push_image,
+    push_index,
+    tar_of,
 )
 from tuneloop_mining.sandbox.base import SandboxError
 from tuneloop_mining.sandbox.layer import build_layer
@@ -181,7 +188,7 @@ class FakeECR:
 
     def get_authorization_token(self, **kw):
         token = base64.b64encode(f"AWS:{self.password}".encode()).decode()
-        expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)
+        expires = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=12)
         return {"authorizationData": [{"authorizationToken": token, "expiresAt": expires}]}
 
 

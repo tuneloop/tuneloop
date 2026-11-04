@@ -3,7 +3,7 @@
 import json
 import os
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from tuneloop_mining import plan
 from tuneloop_mining.mirror import Mirror
@@ -176,7 +176,7 @@ def tiny_repo(tmp_path):
 
 
 def read(rel, content, day):
-    when = datetime.fromtimestamp(DAY(day), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    when = datetime.fromtimestamp(DAY(day), UTC).strftime("%Y-%m-%d %H:%M:%S")
     return {"kind": "read", "path": f"/r/{rel}", "content": content, "start": 1, "lines": 1, "time": when}
 
 
@@ -269,7 +269,7 @@ def test_a_read_that_fits_a_later_commit_is_where_the_tree_moved(tmp_path):
     """The developer pulled in their own terminal: the session's reads show
     it, and the replay moves the checkout there before that read."""
     repo, commits = tiny_repo(tmp_path)
-    when = lambda day: datetime.fromtimestamp(DAY(day), timezone.utc).isoformat().replace("+00:00", "Z")
+    when = lambda day: datetime.fromtimestamp(DAY(day), UTC).isoformat().replace("+00:00", "Z")
     doc = Document({"source": "claude-code", "sessionId": "s", "startedAt": when(4), "git": {}, "project": {},
                     "events": [user("r1", 0), user("r2", 59)],
                     "toolCalls": [{"id": "c1", "name": "Read", "action": "file_read", "input": {"file_path": "/r/a.py"},
