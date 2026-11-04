@@ -10,20 +10,29 @@
  * everyone's sessions. A member's list is a 403 and every dataset a 404, as
  * another organization's is.
  *
- * Creating one needs the organization's GitHub App installed, since mining
+ * A dataset is filtered by signals and by when its sessions started
+ * (docs/dataset-builder.md). The builder lists the frozen tasks it could
+ * reuse (`GET /api/datasets/pool`) and sends the ones it picked; the rest are
+ * mined.
+ *
+ * Mining one needs the organization's GitHub App installed, since mining
  * reads repo history through it, and its sandboxes set up, since tasks are
- * replayed in them (E5 "Setup"). Without either it is a 409 saying what to do.
+ * replayed in them (E5 "Setup"). Without either, a dataset its reused tasks do
+ * not fill is a 409 saying what to do.
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import {
   canMineDatasets,
+  checkFilters,
   createDataset,
+  datasetPool,
   githubConnection,
   listDatasets,
   loadDataset,
-  peopleIn,
+  publishedSignals,
   sandboxSetup,
+  TasksRefused,
   type DB,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
@@ -33,15 +42,22 @@ export interface DatasetDeps {
   db: DB
 }
 
+const instant = z.string().datetime({ offset: true })
+
 const createSchema = z.object({
   name: z.string().trim().min(1).max(120),
   /** Tasks asked for. */
   size: z.number().int().min(1).max(1000),
-  /** Sessions started in the last this many days; all of them when absent. */
-  days: z.number().int().min(1).max(365).optional(),
-  /** Only sessions run on these people's keys; everyone's when absent. */
-  owners: z.array(z.string().min(1).max(128)).min(1).max(500).optional(),
+  /** Sessions started in [since, until); open at an end left out. */
+  since: instant.optional(),
+  until: instant.optional(),
+  /** Each signal filtered on, and the values a task's label must be one of. */
+  filters: z.record(z.string().min(1).max(64), z.array(z.string().max(1000)).max(100)).optional(),
+  /** Frozen tasks to hold from the start, from its pool. */
+  tasks: z.array(z.string().min(1).max(128)).max(1000).optional(),
 })
+
+const poolSchema = z.object({ since: instant.optional(), until: instant.optional() })
 
 /**
  * What the organization must set up before a dataset can be mined, and the
@@ -86,25 +102,56 @@ export function registerDatasetRoutes(app: FastifyInstance, deps: DatasetDeps): 
     return reply.send({ datasets: await listDatasets(deps.db, v.orgId) })
   })
 
+  app.get('/api/datasets/pool', async (request, reply) => {
+    const v = viewer(request)
+    if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+    const query = parseOr400(poolSchema, request.query, reply)
+    if (!query) return
+    const since = query.since ? new Date(query.since) : null
+    const until = query.until ? new Date(query.until) : null
+    return reply.send(await datasetPool(deps.db, v.orgId, since, until))
+  })
+
   app.post('/api/datasets', async (request, reply) => {
     const v = viewer(request)
     if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
-    const unready = await missingForMining(deps.db, v.orgId)
-    if (unready) return reply.code(409).send(unready)
     const body = parseOr400(createSchema, request.body, reply)
     if (!body) return
-    const owners = body.owners ? [...new Set(body.owners)] : null
-    if (owners && (await peopleIn(deps.db, v.orgId, owners)).length !== owners.length) {
-      return reply.code(400).send({ error: 'every owner must be a person in this organization' })
+    const since = body.since ? new Date(body.since) : null
+    const until = body.until ? new Date(body.until) : null
+    if (since && until && until <= since) {
+      return reply.code(400).send({ error: 'the range must end after it starts' })
     }
-    const id = await createDataset(deps.db, v.orgId, {
-      name: body.name,
-      size: body.size,
-      since: body.days ? new Date(Date.now() - body.days * 86_400_000) : null,
-      until: null,
-      owners,
-      createdBy: v.userId,
-    })
+    const tasks = [...new Set(body.tasks ?? [])]
+    if (tasks.length > body.size) {
+      return reply.code(400).send({ error: `${tasks.length} tasks sent for a dataset of ${body.size}` })
+    }
+    let filters = null
+    if (body.filters) {
+      const checked = checkFilters(body.filters, await publishedSignals(deps.db, v.orgId))
+      if ('error' in checked) return reply.code(400).send({ error: checked.error })
+      filters = checked.filters
+    }
+    // Only a dataset its reused tasks leave short is mined.
+    if (tasks.length < body.size) {
+      const unready = await missingForMining(deps.db, v.orgId)
+      if (unready) return reply.code(409).send(unready)
+    }
+    let id: string
+    try {
+      id = await createDataset(deps.db, v.orgId, {
+        name: body.name,
+        size: body.size,
+        since,
+        until,
+        filters,
+        tasks,
+        createdBy: v.userId,
+      })
+    } catch (e) {
+      if (e instanceof TasksRefused) return reply.code(400).send({ error: e.message })
+      throw e
+    }
     const loaded = await loadDataset(deps.db, v.orgId, id)
     return reply.code(201).send({ dataset: loaded!.dataset })
   })

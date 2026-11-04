@@ -212,3 +212,42 @@ def test_the_worker_mines_a_queued_dataset(conn, tmp_path):  # noqa: F811
     assert status(conn, "d1")[0] in ("ready", "done")
     assert status(conn, "d1")[2] == 0.5, "its session's labels paid for"
     assert [c[:2] for c in candidates(conn)] == [("s1", "r1")]
+
+
+def one_each(c, sessions, value):
+    """Each session's document one ask, labelled `value` for complexity."""
+    for s in sessions:
+        with_document(c, s, (f"{s}-a", "a"))
+    return Classifier({s: {f"{s}-a": {"task_type": "coding:implement", "complexity": value}} for s in sessions})
+
+
+def test_a_dataset_holding_reused_tasks_mines_only_for_the_rest(conn):  # noqa: F811
+    """It asked for 4 and holds 3 frozen for another: 2.5 candidates for the
+    one left, which the first batch holds."""
+    sessions = [f"s{n}" for n in range(12)]
+    ds = setup(conn, sessions, size=4)
+    for n in range(3):
+        conn.execute(
+            "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, "
+            "labels, repo, spec_version, sandbox, host, frozen_by) values ('o1', %s, %s, 1, 'h', 'elsewhere', "
+            "'coding:implement', '{}', 'r', 1, '{}', '{}', 'f')",
+            (f"tr-{n}", f"k{n}"),
+        )
+        conn.execute("insert into dataset_tasks (org_id, dataset_id, task_id) values ('o1', 'd1', %s)", (f"tr-{n}",))
+    label = one_each(conn, sessions, "routine")
+
+    assert mine.mine_one(conn, ds, label) == "dataset o1 d1: ready"
+    assert len(label.calls) == 1 + mine.BATCH, "one batch held enough"
+
+
+def test_a_candidate_the_filters_do_not_take_does_not_count_toward_enough(conn):  # noqa: F811
+    """Every session's one candidate is routine, and the dataset wants
+    substantial ones: it labels the whole range looking for them."""
+    sessions = [f"s{n}" for n in range(12)]
+    ds = setup(conn, sessions, size=1)
+    conn.execute('update datasets set filters = \'{"complexity": ["substantial"]}\'')
+    label = one_each(conn, sessions, "routine")
+
+    assert mine.mine_one(conn, ds, label) == "dataset o1 d1: ready"
+    assert len(label.calls) == 1 + len(sessions)
+    assert len(candidates(conn)) == len(sessions), "cut and kept all the same"

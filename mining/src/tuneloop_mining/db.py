@@ -100,10 +100,9 @@ with next as (
            """
     + _SNAPSHOT_KEY.format(version="version")
     + """ as key
-    from datasets d
-    join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
-                        and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+    -- The dataset's candidates that its filters take (`tr_dataset_candidates`).
+    from tr_dataset_candidates c
+    join datasets d on d.org_id = c.org_id and d.id = c.dataset_id
     join org_sandbox o on o.org_id = d.org_id
     where d.status = 'ready'
       and """
@@ -233,6 +232,7 @@ class Dataset:
     owners: list[str] | None
     attempts: int
     claimed_at: datetime
+    round: int = 1  # mined again while short (`close_datasets`), one round at a time
 
 
 _CLAIM_DATASET = """
@@ -247,7 +247,7 @@ from (
     for update skip locked
 ) due
 where d.org_id = due.org_id and d.id = due.id
-returning d.org_id, d.id, d.size, d.since, d.until, d.owners, d.attempts, d.claimed_at
+returning d.org_id, d.id, d.size, d.since, d.until, d.owners, d.attempts, d.claimed_at, d.round
 """
 
 
@@ -333,35 +333,62 @@ def dataset_question(conn: psycopg.Connection, ds: Dataset, fingerprint: str, se
     return row[0] > 0
 
 
-_PICK_SESSIONS = """
+# The sessions dataset `d` may pick, as `s`: the mineable ones in its range
+# (`tr_mineable_sessions`, which the control plane counts by too), on its
+# owners' keys when it names any, that it has not picked before. Owner is the
+# person whose key opened the session, as the Sessions tab has it. Shared by
+# the picks and by `close_datasets`, which mines a short dataset again only
+# while one is left, so the two cannot disagree.
+_PICKABLE = """
+  from datasets d
+  cross join lateral tr_mineable_sessions(d.org_id, d.since, d.until) s
+ where (d.owners is null
+        or exists (select 1 from api_keys k where k.id = s.key_id and k.org_id = d.org_id
+                    and k.user_id = any(d.owners)))
+   and not exists (select 1 from dataset_sessions x
+                    where x.org_id = d.org_id and x.dataset_id = d.id and x.session_id = s.session_id)"""
+
+# Sessions already cut under the dataset's question and segmenter with a
+# candidate its filters take that has not frozen or been dropped at any stage:
+# no labelling to pay for, and known to match.
+_OPEN_MATCH = """
+    exists (select 1 from tr_mining_candidates c
+             where c.org_id = d.org_id and c.session_id = s.session_id
+               and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+               and tr_labels_match(c.labels, d.filters)
+               and not exists (select 1 from tr_tasks t where t.org_id = c.org_id and t.task_key = c.task_key)
+               and not exists (select 1 from tr_snapshots r
+                                where r.org_id = c.org_id and r.session_id = c.session_id
+                                  and r.agent_id = c.agent_id and r.first_request_id = c.first_request_id
+                                  and r.last_request_id = c.last_request_id and r.task_type = c.task_type
+                                  and r.status = 'dropped')
+               and not exists (select 1 from tr_draft_jobs j
+                                where j.org_id = c.org_id and j.task_key = c.task_key and j.status = 'dropped')
+               and not exists (select 1 from tr_verifications v
+                                where v.org_id = c.org_id and v.task_key = c.task_key and v.verdict = 'drop'))"""
+
+_PICK_SESSIONS = (
+    """
 insert into dataset_sessions (org_id, dataset_id, session_id)
-select s.org_id, %(id)s, s.session_id
-  from sessions s
- where s.org_id = %(org)s
-   and exists (select 1 from session_blobs b where b.org_id = s.org_id and b.session_id = s.session_id)
-   and (%(since)s::timestamptz is null or s.started_at >= %(since)s)
-   and (%(until)s::timestamptz is null or s.started_at < %(until)s)
-   and (%(owners)s::text[] is null
-        or exists (select 1 from api_keys k where k.id = s.key_id and k.org_id = s.org_id and k.user_id = any(%(owners)s)))
-   -- Not developer work, as its client said (docs/synthetic-traffic.md): a replay, or the
-   -- mining model's own calls, which say so themselves (`llm.Model`).
-   and s.synthetic is null
-   and not exists (select 1 from dataset_sessions d
-                    where d.org_id = s.org_id and d.dataset_id = %(id)s and d.session_id = s.session_id)
+select d.org_id, d.id, s.session_id"""
+    + _PICKABLE
+    + """
+   and d.org_id = %(org)s and d.id = %(id)s
+   and {which}
  order by random()
  limit %(limit)s
 returning session_id
 """
+)
 
 
 def pick_dataset_sessions(conn: psycopg.Connection, ds: Dataset, limit: int) -> list[str]:
     """Up to `limit` sessions for the dataset to label and segment next.
 
-    Sessions an earlier attempt picked and did not finish come first.
-    Otherwise new ones, at random: rebuilt, started in the dataset's window,
-    on its owners' keys when it names any, not marked synthetic, and not picked
-    before. Owner is the person whose key opened the session, as the Sessions
-    tab has it."""
+    Sessions an earlier attempt picked and did not finish come first. Then new
+    ones it may pick (`_PICKABLE`): first those already cut under its question
+    with an open candidate its filters take (`_OPEN_MATCH`), then any, at
+    random."""
     in_hand = conn.execute(
         "select session_id from dataset_sessions where org_id = %s and dataset_id = %s "
         "and segmented_at is null order by picked_at, session_id limit %s",
@@ -369,11 +396,14 @@ def pick_dataset_sessions(conn: psycopg.Connection, ds: Dataset, limit: int) -> 
     ).fetchall()
     if in_hand:
         return [r[0] for r in in_hand]
-    rows = conn.execute(
-        _PICK_SESSIONS,
-        {"org": ds.org_id, "id": ds.id, "since": ds.since, "until": ds.until, "owners": ds.owners, "limit": limit},
-    ).fetchall()
-    return [r[0] for r in rows]
+    picked: list[str] = []
+    for which in (_OPEN_MATCH, "true"):
+        if len(picked) < limit:
+            rows = conn.execute(
+                _PICK_SESSIONS.format(which=which), {"org": ds.org_id, "id": ds.id, "limit": limit - len(picked)}
+            ).fetchall()
+            picked += [r[0] for r in rows]
+    return picked
 
 
 _REPLACE_CANDIDATES = """
@@ -442,19 +472,34 @@ def session_segmented(conn: psycopg.Connection, ds: Dataset, session_id: str) ->
     return n > 0
 
 
-def dataset_candidates(conn: psycopg.Connection, ds: Dataset) -> int:
-    """How many candidates the dataset's sessions hold, under its question
-    and segmenter."""
+def open_candidates(conn: psycopg.Connection, ds: Dataset) -> int:
+    """How many candidates the dataset's sessions hold, under its question and
+    segmenter, that its filters take and that have not come to an end: what
+    this round of mining can still make tasks of. Only candidates the
+    segmenter cut count, not the spans fixes made of them."""
     return conn.execute(
-        """
-        select count(*)
-          from datasets d
-          join dataset_sessions s on s.org_id = d.org_id and s.dataset_id = d.id
-          join tr_candidates c on c.org_id = s.org_id and c.session_id = s.session_id
-                              and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
-         where d.org_id = %s and d.id = %s""",
+        "select count(*) from tr_task_progress where org_id = %s and dataset_id = %s "
+        "and not reused and origin = 'labels' and not ended",
         (ds.org_id, ds.id),
     ).fetchone()[0]
+
+
+def held(conn: psycopg.Connection, ds: Dataset) -> int:
+    """How many tasks the dataset holds, reused or mined."""
+    return conn.execute(
+        "select count(*) from dataset_tasks where org_id = %s and dataset_id = %s", (ds.org_id, ds.id)
+    ).fetchone()[0]
+
+
+def mined_yield(conn: psycopg.Connection, ds: Dataset) -> tuple[int, int]:
+    """What the dataset's own mining came to so far: (tasks frozen into it,
+    tasks that came to an end), over its candidates rather than what it
+    reused."""
+    return conn.execute(
+        "select count(*) filter (where status = 'frozen'), count(*) filter (where ended) "
+        "from tr_task_progress where org_id = %s and dataset_id = %s and not reused",
+        (ds.org_id, ds.id),
+    ).fetchone()
 
 
 def finish_dataset(
@@ -591,10 +636,9 @@ _CLAIM_DRAFT = (
 with next as (
     select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, s.key as snapshot_key,
            d.id as dataset_id, c.task_key
-    from datasets d
-    join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
-                        and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+    -- The dataset's candidates that its filters take (`tr_dataset_candidates`).
+    from tr_dataset_candidates c
+    join datasets d on d.org_id = c.org_id and d.id = c.dataset_id
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
                       and o.updated_at <= now() - make_interval(secs => %(settle)s)
     -- The snapshot the snapshot claim makes for it now: with this provider, at this version.
@@ -905,10 +949,9 @@ _CLAIM_VERIFY = (
     """
 with next as (
     select c.org_id, c.task_key, ld.version, ld.spec_hash, s.key as snapshot_key, d.id as dataset_id
-    from datasets d
-    join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
-                               and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+    -- The dataset's candidates that its filters take (`tr_dataset_candidates`).
+    from tr_dataset_candidates c
+    join datasets d on d.org_id = c.org_id and d.id = c.dataset_id
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
     join tr_snapshots s on s.org_id = c.org_id and s.key = """
     + _SNAPSHOT_KEY.format(version="snapshots")
@@ -1072,19 +1115,18 @@ def save_task(conn: psycopg.Connection, t: Frozen) -> bool:
 
 
 def add_to_datasets(conn: psycopg.Connection, org_id: str, task_id: str, key: str) -> list[str]:
-    """Put a frozen task in each ready dataset whose tasks include it, while it
-    has room and holds no other freezing of the same task; the datasets that
-    became done."""
-    held = conn.execute(
-        "select distinct d.id from datasets d "
-        "join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id "
-        "join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id "
-        "  and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version "
-        "where d.org_id = %s and d.status = 'ready' and c.task_key = %s",
-        (org_id, key),
+    """Put a frozen task in each ready dataset that may hold it
+    (`tr_dataset_pool`: one of its own candidates, or a task its filters and
+    range take, reused), while it has room and holds no other freezing of the
+    same task; the datasets that became done."""
+    takers = conn.execute(
+        "select distinct p.dataset_id from tr_dataset_pool p "
+        "join datasets d on d.org_id = p.org_id and d.id = p.dataset_id "
+        "where p.org_id = %s and p.task_id = %s and d.status = 'ready' order by p.dataset_id",
+        (org_id, task_id),
     ).fetchall()
     done = []
-    for (dataset,) in held:
+    for (dataset,) in takers:
         with conn.transaction():
             size = conn.execute(
                 "select size from datasets where org_id = %s and id = %s and status = 'ready' for update",
@@ -1230,10 +1272,9 @@ with next as (
            """
     + _ROUNDS
     + """ + 1 as round, d.id as dataset_id
-    from datasets d
-    join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
-                               and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+    -- The dataset's candidates that its filters take (`tr_dataset_candidates`).
+    from tr_dataset_candidates c
+    join datasets d on d.org_id = c.org_id and d.id = c.dataset_id
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
     join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
     join tr_verifications v on v.org_id = c.org_id and v.task_key = c.task_key and v.version = ld.version
@@ -1403,48 +1444,86 @@ def record_versions(
     )
 
 
+_LEFT_TO_PICK = (
+    """
+select exists (select 1"""
+    + _PICKABLE
+    + """
+                 and d.org_id = %s and d.id = %s)
+"""
+)
+
+
 def close_datasets(conn: psycopg.Connection) -> list[str]:
-    """Attach to the ready datasets the tasks frozen for another that they
-    lack (`attach_frozen`), which may fill some; then mark done each ready
-    dataset every one of whose tasks has come to an end (`tr_task_progress`),
-    short of its size. A frozen task is an end only for a dataset that holds
-    it, so one that turned ready after the attaching is left for the next
-    pass. The datasets that became done."""
+    """Attach to the ready datasets the frozen tasks they may hold but lack
+    (`attach_frozen`), which may fill some. Then settle each ready dataset
+    every one of whose tasks has come to an end (`tr_task_progress`):
+
+    - full: done;
+    - short, with no session left in its range to pick: done short;
+    - short, and this round added no task: done short. Whatever stopped it,
+      every snapshot failing say, would stop the rest of the range the same
+      way;
+    - otherwise short: mined again for the rest, as its next round.
+
+    A frozen task is an end only for a dataset that holds it, so one that
+    turned ready after the attaching is left for the next pass. The datasets
+    that became done."""
     done = attach_frozen(conn)
-    for org, dataset in conn.execute("select org_id, id from datasets where status = 'ready'").fetchall():
+    ready = conn.execute(
+        "select org_id, id, size, round, round_started_with from datasets where status = 'ready'"
+    ).fetchall()
+    for org, dataset, size, round_, started_with in ready:
         (every,) = conn.execute(
             "select coalesce(bool_and(ended), true) from tr_task_progress where org_id = %s and dataset_id = %s",
             (org, dataset),
         ).fetchone()
-        if every:
+        if not every:
+            continue
+        (holds,) = conn.execute(
+            "select count(*) from dataset_tasks where org_id = %s and dataset_id = %s", (org, dataset)
+        ).fetchone()
+        (left,) = conn.execute(_LEFT_TO_PICK, (org, dataset)).fetchone()
+        if holds >= size:
+            short = None
+        elif not left:
+            short = "no sessions left in its range"
+        elif holds <= started_with:
+            short = f"round {round_} added no tasks"
+        else:
             conn.execute(
-                "update datasets set status = 'done', done_at = now() where org_id = %s and id = %s "
-                "and status = 'ready'",
-                (org, dataset),
+                "update datasets set status = 'queued', round = round + 1, round_started_with = %s, "
+                "attempts = 0, claimed_at = null, error = null, finished_at = null "
+                "where org_id = %s and id = %s and status = 'ready'",
+                (holds, org, dataset),
             )
-            done.append(dataset)
+            continue
+        conn.execute(
+            "update datasets set status = 'done', done_at = now(), short_reason = %s "
+            "where org_id = %s and id = %s and status = 'ready'",
+            (short, org, dataset),
+        )
+        done.append(dataset)
     return done
 
 
 _FROZEN_UNHELD = """
-select distinct on (t.org_id, t.task_key) t.org_id, t.id, t.task_key, t.frozen_at
-from datasets d
-join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
-                           and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
-join tr_tasks t on t.org_id = c.org_id and t.task_key = c.task_key
+select distinct p.org_id, p.task_id, p.task_key, p.frozen_at
+from tr_dataset_pool p
+join datasets d on d.org_id = p.org_id and d.id = p.dataset_id
 where d.status = 'ready'
   and not exists (select 1 from dataset_tasks x join tr_tasks u on u.org_id = x.org_id and u.id = x.task_id
-                  where x.org_id = d.org_id and x.dataset_id = d.id and u.task_key = c.task_key)
-order by t.org_id, t.task_key, t.frozen_at desc
+                  where x.org_id = d.org_id and x.dataset_id = d.id and u.task_key = p.task_key)
 """
 
 
 def attach_frozen(conn: psycopg.Connection) -> list[str]:
-    """Put tasks already frozen into the ready datasets that hold them but
-    lack them: a dataset that picked a session after another froze its tasks,
-    whose claims then find nothing left to judge. Each task's latest freezing,
-    oldest first; the datasets that became done."""
+    """Put tasks already frozen into the ready datasets that may hold them
+    (`tr_dataset_pool`) but lack them: one that picked a session after another
+    froze its tasks, whose claims then find nothing left to judge, and one
+    whose filters and range take a task frozen for another, or before it was
+    made. Each task's latest freezing, oldest first; the datasets that became
+    done."""
     rows = sorted(conn.execute(_FROZEN_UNHELD).fetchall(), key=lambda r: r[3])
     return [d for org, task_id, key, _ in rows for d in add_to_datasets(conn, org, task_id, key)]
 
