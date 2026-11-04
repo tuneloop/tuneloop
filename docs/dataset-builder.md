@@ -1,7 +1,7 @@
 # The dataset builder: datasets filtered by signals
 
-Status: **planned** (2026-11-04). Step 1 (labels) is built; steps 2–4 are
-not. Part of
+Status: **planned** (2026-11-04). Steps 1 (labels) and 2 (worker and
+schema) are built; steps 3 and 4 are not. Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay). It is the
 builder's "plan of its own" that `task-replay.md` (branch
 `task-replay-plan`) leaves to a separate document. It builds on the
@@ -186,16 +186,21 @@ Gateway migration 042 (gateway ledger, like `datasets`; 041 is
   counts read it instead of repeating the join. A candidate that matches no
   ready dataset's filter is cut and kept (`tr_candidates` is per session, so a
   later dataset reuses it) but never snapshotted.
-- **`tr_dataset_pool`**: the frozen tasks a dataset may hold. That is the
-  latest freezing of each `task_key` in the organization, with all of these
-  true:
-  - `tr_labels_match(t.labels, d.filters)`;
-  - its session started in `[since, until)` and is not synthetic;
-  - when `owners` is set (only datasets created before this plan), the
-    session ran on an owner's key.
+- **`tr_dataset_pool`**: the frozen tasks a dataset may hold, each
+  `task_key`'s latest freezing. That is the union of:
+  - **its own candidates' tasks**, as before;
+  - **any other frozen task in the organization** with all of these true:
+    - `tr_labels_match(t.labels, d.filters)`;
+    - its session started in `[since, until)` and is not synthetic;
+    - when `owners` is set (only datasets created before this plan), the
+      session ran on an owner's key.
 
-  A dataset's own mined tasks are a special case: they match by
-  construction.
+  The first is not a case of the second (found while building step 2). A
+  candidate is labelled under its dataset's question, while a task frozen
+  under another question keeps that question's labels. So a dataset's own
+  candidate can pass its filters even when the task frozen from it, for
+  another dataset, would not. Without the first branch that task would wait
+  at `freeze` forever and the dataset would never close.
 
 ### Creating a dataset (control plane)
 
@@ -345,6 +350,20 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
      - round 2's factor comes from round 1's yield.
    - **Behaviour changes for datasets without filters:** they too reuse
      frozen tasks in their range, and they too top up when short.
+   - **As built** (2026-11-04):
+     - All four claims (snapshot, draft, verify, fix) read
+       `tr_dataset_candidates`. So do `tr_task_progress`, which gains a
+       `reused` column, and the counts mining stops on.
+     - "Enough" counts only open candidates the segmenter cut, not the spans
+       fixes made of them, as before.
+     - The preferred sessions are those with a matching candidate that has no
+       `tr_tasks` row and was not dropped at any snapshot, draft or verify
+       version.
+     - Built on main, before `synthetic-traffic` landed. **At the rebase:**
+       - `_PICKABLE` (`db.py`) takes that branch's `s.synthetic is null` in
+         place of the Mining-key exclusion;
+       - `tr_dataset_pool`'s second branch gains `s.synthetic is null`;
+       - migration 042 follows its 041.
 3. **Control plane API** (the pool endpoint, create with `since`/`until`,
    `filters` and `tasks`, counts through the views).
    - **Tests:**

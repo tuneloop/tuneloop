@@ -512,10 +512,10 @@ def record_versions(conn) -> None:
 
 class Tidy:
     """What no claim does, now and then, busy or not: each ready dataset, in
-    turn, takes the tasks already frozen for another that it holds, and is
-    done short of its size once its tasks have all come to an end
-    (`db.close_datasets`). Every `every` seconds, and whenever the worker
-    finds nothing to claim."""
+    turn, takes the frozen tasks it may hold but lacks, its own or reused, and
+    once its tasks have all come to an end short of its size is mined again
+    or done short (`db.close_datasets`). Every `every` seconds, and whenever
+    the worker finds nothing to claim."""
 
     def __init__(self, every: float = 60.0, clock=time.time):
         self.every, self.clock, self.last = every, clock, None

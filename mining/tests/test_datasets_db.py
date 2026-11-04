@@ -167,7 +167,7 @@ def test_a_fix_span_is_not_a_candidate_oversampling_counts(conn):  # noqa: F811
                  "supersedes) values ('org_alpha', 'span', 's1', 'main', 'r1', 'r2', 2, 'coding:implement', '{}', "
                  "'fp', 1, 'root', 1, 'root', '{}'), ('org_alpha', 'split', 's1', 'main', 'r3', 'r3', 1, "
                  "'coding:implement', '{}', 'fp', 1, 'root', 1, 'root', '{}')")
-    assert db.dataset_candidates(conn, claimed) == 1
+    assert db.open_candidates(conn, claimed) == 1
     assert conn.execute("select count(*) from tr_mining_candidates").fetchone()[0] == 3, \
         "the claims see the candidate and both spans"
 
@@ -205,11 +205,11 @@ def test_a_sessions_candidates_are_replaced_whole_and_counted_under_the_datasets
     db.replace_candidates(conn, "org_alpha", "s1", "fp", 1, [candidate("r1", 2), candidate("r3", 1)])
     db.replace_candidates(conn, "org_alpha", "s1", "fp_other", 1, [candidate("r1", 1)])
     assert db.dataset_question(conn, claimed, "fp", 1)
-    assert db.dataset_candidates(conn, claimed) == 2, "another question's candidates are not this dataset's"
+    assert db.open_candidates(conn, claimed) == 2, "another question's candidates are not this dataset's"
 
     # Segmented again after the session grew: r3 is gone and r1 longer.
     db.replace_candidates(conn, "org_alpha", "s1", "fp", 1, [candidate("r1", 3)])
-    assert db.dataset_candidates(conn, claimed) == 1
+    assert db.open_candidates(conn, claimed) == 1
     row = conn.execute("select turns, labels, first_prompt from tr_candidates where session_id = 's1' "
                        "and fingerprint = 'fp'").fetchone()
     assert row == (3, {"task_type": "coding:implement"}, "add the endpoint")
