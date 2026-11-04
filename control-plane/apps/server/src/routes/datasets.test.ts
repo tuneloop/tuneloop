@@ -259,6 +259,19 @@ describe('reusing frozen tasks', () => {
     ])
   })
 
+  it('leaves out a synthetic session and the tasks frozen from it', async () => {
+    await session(owner.orgId, 's_replay', 1)
+    await h.db.run(`UPDATE sessions SET synthetic = 'replay' WHERE org_id = $1 AND session_id = 's_replay'`, [
+      owner.orgId,
+    ])
+    await frozenTask(owner.orgId, 'tr-replay', 's_replay', { task_type: 'coding:plan', complexity: 'routine' })
+    const body = (await pool(owner, `?since=${encodeURIComponent(daysAgo(30))}`)).json()
+    expect(body.tasks.map((t: { id: string }) => t.id)).not.toContain('tr-replay')
+    expect(body.unmined).toBe(1)
+    const res = await create(owner, { name: 'Replayed', size: 5, tasks: ['tr-replay'] })
+    expect(res.statusCode).toBe(400)
+  })
+
   it('says how many sessions in the range no dataset has picked yet', async () => {
     expect((await pool(owner, `?since=${encodeURIComponent(daysAgo(30))}`)).json().unmined).toBe(1)
     expect((await pool(owner)).json().unmined).toBe(2)

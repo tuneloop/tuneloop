@@ -217,3 +217,15 @@ def test_a_session_already_cut_with_an_open_matching_candidate_is_picked_first(c
     ds = db.claim_dataset(conn, LEASE, 3)
     assert db.dataset_question(conn, ds, "fp", 1)
     assert db.pick_dataset_sessions(conn, ds, 1) == ["s_open"]
+
+
+def test_a_task_frozen_from_a_synthetic_session_is_never_reused(conn):  # noqa: F811
+    """A replay or other synthetic traffic (migration 041) is not developer
+    work, so its frozen tasks fill no dataset its session is not one of."""
+    two_sessions(conn)
+    rebuilt_session(conn, "o1", "s_replay", "k1", 1, synthetic="replay")
+    ready_dataset(conn, "d1", filters=SUBSTANTIAL)
+    frozen_task(conn, "tr-replay", "s_replay", "substantial")
+    frozen_task(conn, "tr-dev", "s_new", "substantial")
+    db.attach_frozen(conn)
+    assert held(conn) == ["tr-dev"]

@@ -1,11 +1,10 @@
 # The dataset builder: datasets filtered by signals
 
-Status: **built** (2026-11-04), all four steps, on branch `dataset-builder`.
-It will be rebased onto `synthetic-traffic` once that lands. Part of
+Status: **built** (2026-11-04), all four steps, on branch `dataset-builder`,
+rebased onto main after `synthetic-traffic` (#115) merged. Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay). It is the
 builder's "plan of its own" that `task-replay.md` (branch
-`task-replay-plan`) leaves to a separate document. It builds on the
-`synthetic-traffic` branch, which lands first.
+`task-replay-plan`) leaves to a separate document.
 
 ## Goal
 
@@ -111,9 +110,10 @@ Settled 2026-11-04:
    rules read and whether or not the organization routes. Live routing keeps
    its rule-read test: there, asking again only matters when it can change a
    route. In mining it changes the labels a task is split and filtered on.
-6. **`synthetic-traffic` lands first.** This plan takes its migration 041
-   and its pick rule (`s.synthetic is null`, in place of the Mining-key
-   exclusion) as given. The branch is rebased onto it at the end.
+6. **`synthetic-traffic` lands first** (it did, as #115). This plan takes
+   its migration 041 and its rule, `s.synthetic is null` in place of the
+   Mining-key exclusion, for the sessions it picks and the frozen tasks it
+   reuses.
 7. **No owner picker.** Today's "Whose" goes, and `POST /api/datasets` no
    longer takes `owners`. The `datasets.owners` column stays for the
    datasets that set it, and the session pick and the pool still honour it
@@ -332,7 +332,7 @@ second round on. A dataset that ended short shows its `short_reason`.
 
 ## Steps
 
-Each step is one PR, tested red→green, on top of `synthetic-traffic`.
+Each step is a commit, tested red→green, on top of `synthetic-traffic`.
 
 1. **Labels** (`crates/cli`: `classify.rs`, `labels.rs`).
    - **Tests:** a turn `not-enough-data` on a signal no rule reads, in an
@@ -359,11 +359,9 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
      - The preferred sessions are those with a matching candidate that has no
        `tr_tasks` row and was not dropped at any snapshot, draft or verify
        version.
-     - Built on main, before `synthetic-traffic` landed. **At the rebase:**
-       - `tr_mineable_sessions` (step 3) takes that branch's
-         `s.synthetic is null` in place of the Mining-key exclusion;
-       - `tr_frozen_in_range` (step 3) gains `s.synthetic is null`;
-       - migration 042 follows its 041.
+     - Built before `synthetic-traffic` landed, and rebased onto it. At the
+       rebase, the picks and the pool took its `s.synthetic is null` in
+       place of the Mining-key exclusion. Migration 042 follows its 041.
 3. **Control plane API** (the pool endpoint, create with `since`/`until`,
    `filters` and `tasks`, counts through the views).
    - **Tests:**
@@ -382,8 +380,9 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
          whose session started in the range. `tr_dataset_pool` and the pool's
          task list both use it.
 
-       The synthetic-session rule therefore goes in one place each at the
-       rebase.
+       Each also leaves out sessions marked synthetic (041), so a task
+       frozen from a replay is never reused. That rule lives only in these
+       two functions.
      - **Published signals** come from the active version's
        `compiled.signals`. A version without them published the gateway's
        seed (`drop_defaults` leaves a seed-equal list out), so the
