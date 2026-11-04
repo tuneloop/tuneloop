@@ -1,0 +1,7 @@
+# Whole-tree reformatting, skipped by GitHub's blame view and by
+# `git config blame.ignoreRevsFile .git-blame-ignore-revs` locally.
+
+# Format Python with ruff format
+c467a90993a068c004325c9662c99724673401fc
+# Format the control plane with Prettier
+a9b0da05540b3151a6695a90959b68d70d7aba3c

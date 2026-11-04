@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The `postgres` service each job that needs one declares. Every suite that
+  # reads this makes its own schema or organization, so jobs never collide.
+  TUNELOOP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/tuneloop_test
+  RUFF_VERSION: 0.17.3
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tuneloop_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TUNELOOP_TEST_REDIS_URL: redis://localhost:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the toolchain in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Postgres- and Redis-backed tests
+        # `write_the_frozen_prompt` is ignored because it writes a file, not
+        # because it needs a server; it is run by hand.
+        run: cargo test --workspace --locked -- --ignored --test-threads=1 --skip write_the_frozen_prompt
+
+  check-scripts:
+    name: Check scripts
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tuneloop_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the toolchain in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # The scripts exec target/debug or target/release, depending on the script.
+      - name: Build debug and release binaries
+        id: build
+        run: |
+          cargo build --workspace --locked
+          cargo build --release --workspace --locked
+      # One step per script, each run even when an earlier one failed, so a
+      # red run names every failing check rather than the first.
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/bedrock-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/bedrock-count-tokens-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/claude-openai-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/codex-anthropic-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/codex-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/latency-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/routing-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/shadow-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/statusline-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/subagent-statusline-check.py
+
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tuneloop_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: 0.8.4
+          enable-cache: true
+          cache-dependency-glob: mining/uv.lock
+      - name: ruff check
+        run: uvx "ruff@$RUFF_VERSION" check .
+      - name: ruff format
+        run: uvx "ruff@$RUFF_VERSION" format --check .
+      - name: mining tests
+        working-directory: mining
+        run: uv run --frozen pytest -q -rs
+
+  control-plane:
+    name: Control plane
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tuneloop_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: control-plane
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: control-plane/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: control-plane/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm build
