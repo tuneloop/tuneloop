@@ -120,6 +120,10 @@ jobs:
         run: uvx "ruff@$RUFF_VERSION" check .
       - name: ruff format
         run: uvx "ruff@$RUFF_VERSION" format --check .
+      # The driver tests run once per shell present; the sandbox image has zsh
+      # (a session's shell, when it had one) and the runner does not.
+      - name: Install zsh
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends zsh
       - name: mining tests
         working-directory: mining
         run: uv run --frozen pytest -q -rs
