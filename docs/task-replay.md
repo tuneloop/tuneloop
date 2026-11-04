@@ -217,18 +217,51 @@ worker (mining service)                      sandbox: the task's harness layer
 - **Neither container reaches anything outside the sandbox.** The harness's
   model base URL is the sidecar's relay endpoint. Its interceptor and the MCP
   stub call the environment agent, also in the sidecar, as in enterprise.
-- **The relay.** For the life of the cell, the worker holds an exec open into
-  the sidecar: a small relay program whose stdin and stdout carry framed
-  HTTP.
-  - A request to the relay endpoint goes out as a frame: an id, the method,
-    the path, the headers and the body.
-  - The worker sends it to the gateway at `TUNELOOP_GATEWAY_URL`, its own
-    in-cluster URL. It adds the Mining key and the cell's headers (§7), and
-    drops any `x-tuneloop-*` header the sandbox sent.
-  - The response streams back in frames, so SSE stays streaming.
-  - Requests are multiplexed by id, since subagents and parallel calls
-    overlap.
-  - The environment agent's own model calls use the same relay.
+- **The relay.** When the cell starts, the worker starts `relay_server` in
+  the sidecar through the provider's exec, and holds it open for the life of
+  the cell.
+  - On Modal that is `sidecar.exec(..., text=False)`, whose stdin the worker
+    writes (`write`, `drain`) and whose stdout it reads as a stream. On
+    Docker it is an attached `docker exec -i`; on Kubernetes, the exec
+    websocket.
+  - The connection is the worker's own, outward, to the provider's API.
+    Nothing connects into the network the gateway is in.
+- **`relay_server` has two listeners:**
+  - TCP `:8081`, for the harness. Main reaches it as `env:8081`.
+  - A Unix socket in the sidecar's own filesystem, for the environment
+    agent. Main can't open it on any provider. On Kubernetes a second TCP
+    port wouldn't do: containers in a pod share loopback, but not their
+    filesystems.
+- **Frames.** Each request becomes a frame on stdout: an id, its `source`
+  (the listener it came in on), the method, the path, the headers and the
+  whole body. The worker answers on stdin:
+  - `head` (status and headers), then `data` chunks as they arrive, so SSE
+    stays streaming, then `end` or `error`;
+  - `cancel` goes the other way, when the caller hangs up;
+  - heartbeats keep a quiet stream from being cut, the Kubernetes exec
+    websocket's known risk.
+
+  Frames are multiplexed by id, since subagents and parallel calls overlap.
+- **The worker forwards each request** to the gateway at
+  `TUNELOOP_GATEWAY_URL`, its own in-cluster URL.
+  - It drops the sandbox's credentials and any `x-tuneloop-*` header the
+    sandbox sent.
+  - It adds the Mining key, plus a cell header tagged by source (§7):
+    `agent-<n>` for the harness, where n is the agent run in progress, and
+    `environment` for the environment agent.
+  - Session headers pass through untouched, so the gateway sees the
+    candidate's session as it sees any session.
+  - Gateway errors pass back as they are, so a harness retries a 429 as it
+    would against the gateway itself.
+- **Calls to another model.** The Mining key can call any of the
+  organization's models. Calls a harness makes to a model other than the
+  candidate are recorded and shown on the result (enterprise's
+  `other_models`), not refused, since a harness's housekeeping calls could
+  break.
+- **Cost of the hop:** one more hop per call, sidecar → provider API →
+  worker → gateway. Each request carries its whole history (often hundreds
+  of KB, about 1 MB late in a long session), so a cell moves hundreds of MB
+  through one exec. Measure both on the first real run.
 - **Why through the worker.** A gateway may be private, for example behind a
   client's VPN. A Modal sandbox can't reach it, and a domain allowlist
   doesn't help. The worker always can: it already calls the gateway for
@@ -456,8 +489,10 @@ organization's Mining key, with a header naming what it is for:
   `simulator`, `environment` or `grader`;
 - `x-tuneloop-replay-comparison: <id>` for the judge.
 
-The relay adds these to the candidate's and the environment agent's calls,
-and `llm.py` adds them to the worker's own calls. They carry no
+The relay adds these to the candidate's and the environment agent's calls.
+It tags each by the listener the call came in on, never by anything the
+sandbox sends, so a candidate can't make its calls look like the environment
+agent's. `llm.py` adds them to the worker's own calls. They carry no
 `x-tuneloop-dataset`, so a dataset's mining spend stays mining's alone.
 
 Capture keeps request headers (credentials redacted), so the costs are sums
