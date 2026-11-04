@@ -802,6 +802,12 @@ One PR each:
      files the recordings read that the sandbox lacks. Enterprise derived them
      from `host.missing`, which our freeze doesn't write; the hook gets an
      empty list until it does.
+   - **A history over the window is cut, not compacted** (deferred,
+     2026-11-04). Enterprise's native resume compacted it first with the
+     candidate's own `/compact`, cached per task and model (`tr_compactions`);
+     its text path, the one ported here, cuts oldest first. Proposed: the
+     candidate model compacts the older part of the text, cached per task and
+     model, its cost counted as agent cost.
    - **Deploy order:** the gateway before the `replay` worker. Against an
      older gateway the listing carries no declared window, so a model that
      declares one would get 200,000 or a million instead.
