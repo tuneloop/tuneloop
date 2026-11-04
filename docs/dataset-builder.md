@@ -113,25 +113,28 @@ Settled 2026-11-04:
 6. **`synthetic-traffic` lands first.** This plan takes its migration 041
    and its pick rule (`s.synthetic is null`, in place of the Mining-key
    exclusion) as given. The branch is rebased onto it at the end.
+7. **No owner picker.** Today's "Whose" goes, and `POST /api/datasets` no
+   longer takes `owners`. The `datasets.owners` column stays for the
+   datasets that set it, and the session pick and the pool still honour it
+   there. Nothing new sets it.
 
 Defaults this plan takes (say if any is wrong):
 
-7. **The time range and "Whose" limit reused tasks too.** One set of filters
-   applies to both halves: a reused task's session must have started in the
-   range, on an owner's key.
-8. **A frozen task matches on the labels it was frozen with.** `tr_tasks`
+8. **The time range limits reused tasks too.** One set of filters applies to
+   both halves: a reused task's session must have started in the range.
+9. **A frozen task matches on the labels it was frozen with.** `tr_tasks`
    doesn't record which question labelled it, and #114 changed every
    organization's question when it shipped, so requiring the current
    question would empty the pool after every republish. Values a republish
    renamed simply stop matching.
-9. **The sample is chosen in the browser and posted as ids**, as in
+10. **The sample is chosen in the browser and posted as ids**, as in
    enterprise, so the reused half is the sample the person saw. The server
    checks every id against the dataset's filters.
-10. **Cost estimates wait for replay.** "Cost for" and "Cost to run" average
+11. **Cost estimates wait for replay.** "Cost for" and "Cost to run" average
     replay results, and there are none yet. Gap interval is shown at
     enterprise's default spread (`DEFAULT_SD`, 140 Elo), which is what
     enterprise shows before it has evidence too.
-11. **"Add tasks" to an existing dataset is a follow-up**, not part of this
+12. **"Add tasks" to an existing dataset is a follow-up**, not part of this
     plan.
 
 ## Design
@@ -185,7 +188,8 @@ Gateway migration 042 (gateway ledger, like `datasets`; 041 is
   true:
   - `tr_labels_match(t.labels, d.filters)`;
   - its session started in `[since, until)` and is not synthetic;
-  - when `owners` is set, the session ran on an owner's key.
+  - when `owners` is set (only datasets created before this plan), the
+    session ran on an owner's key.
 
   A dataset's own mined tasks are a special case: they match by
   construction.
@@ -194,17 +198,17 @@ Gateway migration 042 (gateway ledger, like `datasets`; 041 is
 
 - **`GET /api/datasets/pool?since=&until=`** returns three things:
   - **The frozen tasks in the range:** id, title, `task_type`, labels, repo,
-    session, session start, and the owner's user id.
+    session, and session start.
   - **The published signals,** read from `org_config_versions.compiled.signals`
     at the active version. Each has its name and method, and an `llm` signal
     also has its declared values, in order.
   - **How many sessions in the range no dataset has mined yet,** so the
     dialog can say whether mining has anything to find.
 
-  The client filters by owner and signals itself, as enterprise's does.
+  The client filters by signals itself, as enterprise's does.
 - **`POST /api/datasets`** takes `since` and `until` (each optional;
-  `until` absent means open-ended) in place of `days`. It also gains two
-  fields:
+  `until` absent means open-ended) in place of `days`, and no longer takes
+  `owners`. It also gains two fields:
   - `filters`: only published signals. An `llm` signal takes only its
     declared values. A header signal takes any typed values, under the rule
     the gateway applies to the header itself (signals.md §7): trimmed, at
@@ -286,7 +290,6 @@ From top to bottom:
 - Name.
 - **Sessions started:** 7d/30d/90d/All presets, plus "Custom" with
   from and to dates (to may be left open).
-- **Whose:** Everyone or one person, kept from today's form.
 - **One multi-select per published `llm` signal,** named after the signal,
   defaulting to all values, in declared order (task types in `typeOrder`).
 - **One text field per header signal,** named after it and empty by default,
