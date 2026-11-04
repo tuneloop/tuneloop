@@ -1,7 +1,7 @@
 # The dataset builder: datasets filtered by signals
 
-Status: **planned** (2026-11-04). Steps 1 (labels) and 2 (worker and
-schema) are built; steps 3 and 4 are not. Part of
+Status: **planned** (2026-11-04). Steps 1 (labels), 2 (worker and schema)
+and 3 (control plane API) are built; step 4 (the dialog) is not. Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay). It is the
 builder's "plan of its own" that `task-replay.md` (branch
 `task-replay-plan`) leaves to a separate document. It builds on the
@@ -360,9 +360,9 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
        `tr_tasks` row and was not dropped at any snapshot, draft or verify
        version.
      - Built on main, before `synthetic-traffic` landed. **At the rebase:**
-       - `_PICKABLE` (`db.py`) takes that branch's `s.synthetic is null` in
-         place of the Mining-key exclusion;
-       - `tr_dataset_pool`'s second branch gains `s.synthetic is null`;
+       - `tr_mineable_sessions` (step 3) takes that branch's
+         `s.synthetic is null` in place of the Mining-key exclusion;
+       - `tr_frozen_in_range` (step 3) gains `s.synthetic is null`;
        - migration 042 follows its 041.
 3. **Control plane API** (the pool endpoint, create with `since`/`until`,
    `filters` and `tasks`, counts through the views).
@@ -373,6 +373,30 @@ Each step is one PR, tested red→green, on top of `synthetic-traffic`.
        sandboxes;
      - the pool never shows another organization's tasks (an isolation
        test).
+   - **As built** (2026-11-04):
+     - **Two SQL functions in 042, shared so there is one definition each:**
+       - `tr_mineable_sessions(org, since, until)`: the sessions mining could
+         pick. The worker's picks (`db._PICKABLE`) and the pool's "not mined
+         yet" count both use it.
+       - `tr_frozen_in_range(org, since, until)`: each task's latest freezing
+         whose session started in the range. `tr_dataset_pool` and the pool's
+         task list both use it.
+
+       The synthetic-session rule therefore goes in one place each at the
+       rebase.
+     - **Published signals** come from the active version's
+       `compiled.signals`. A version without them published the gateway's
+       seed (`drop_defaults` leaves a seed-equal list out), so the
+       organization's own signal rows are read instead. Those are the
+       control plane's record of signals (signals.md §11). They can be ahead
+       of what was published if someone edited them since.
+     - **The order of checks in `POST /api/datasets`:** body, then range,
+       then tasks against size, then filters. GitHub and sandboxes are
+       checked only when the reused tasks leave the dataset short. The
+       tasks are held in the same transaction as the insert, so a refused id
+       creates nothing.
+     - **The current inline form** sends `since` in place of `days` and has
+       no owner picker. Step 4 replaces it.
 4. **The dialog, and filters on the list and page.** `spread` gets unit tests
    ported from enterprise's `shared/replay.test.ts`.
 

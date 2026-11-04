@@ -27,6 +27,40 @@ language sql immutable as $$
          where not coalesce(f.value ? (labels ->> f.key), false))
 $$;
 
+-- The sessions mining could pick in [p_since, p_until): rebuilt, and not
+-- marked synthetic (041: a replay, or the mining model's own calls, which say
+-- so themselves). A dataset picks from these
+-- (`db._PICKABLE`), and the control plane counts those no dataset has picked
+-- yet, so the two agree on what is mineable.
+create or replace function tr_mineable_sessions(p_org text, p_since timestamptz, p_until timestamptz)
+returns table (session_id text, key_id text, started_at timestamptz)
+language sql stable as $$
+    select s.session_id, s.key_id, s.started_at
+    from sessions s
+    where s.org_id = p_org
+      and exists (select 1 from session_blobs b where b.org_id = s.org_id and b.session_id = s.session_id)
+      and (p_since is null or s.started_at >= p_since)
+      and (p_until is null or s.started_at < p_until)
+      and s.synthetic is null
+$$;
+
+-- The frozen tasks whose sessions started in [p_since, p_until) and are not
+-- marked synthetic, each task's latest freezing: what a dataset reuses from
+-- (`tr_dataset_pool`), and what the control plane's builder lists for one
+-- being made. A task frozen from a replay is never developer work to reuse.
+create or replace function tr_frozen_in_range(p_org text, p_since timestamptz, p_until timestamptz)
+returns table (task_id text, task_key text, session_id text, labels jsonb, frozen_at timestamptz, key_id text)
+language sql stable as $$
+    select t.id, t.task_key, t.session_id, t.labels, t.frozen_at, s.key_id
+    from (select distinct on (u.task_key) u.id, u.task_key, u.session_id, u.labels, u.frozen_at
+            from tr_tasks u where u.org_id = p_org
+           order by u.task_key, u.frozen_at desc, u.id) t
+    join sessions s on s.org_id = p_org and s.session_id = t.session_id
+    where (p_since is null or s.started_at >= p_since)
+      and (p_until is null or s.started_at < p_until)
+      and s.synthetic is null
+$$;
+
 -- A dataset's mined candidates: its sessions' candidates under its question
 -- and segmenter (`tr_mining_candidates`: fix spans included, less those a span
 -- replaced) that its filters take. Every claim reads this rather than the
@@ -43,10 +77,10 @@ where tr_labels_match(c.labels, d.filters);
 -- The frozen tasks a dataset may hold, each task's latest freezing:
 --
 -- - those of its own candidates, as before;
--- - any other whose labels, as frozen, its filters take, whose session started
---   in its range and is not synthetic, on its owners' keys when it names any. A task frozen for
---   another dataset, or before this one was made, is reused rather than mined
---   again.
+-- - any other from its range (`tr_frozen_in_range`) whose labels, as frozen,
+--   its filters take, on its owners' keys when it names any. A task frozen
+--   for another dataset, or before this one was made, is reused rather than
+--   mined again.
 --
 -- The first is not a case of the second: a candidate's labels are its
 -- dataset's question's, and a task frozen under another question keeps that
@@ -61,17 +95,12 @@ select c.org_id, c.dataset_id, t.id as task_id, t.task_key, t.frozen_at
 from tr_dataset_candidates c
 join latest t on t.org_id = c.org_id and t.task_key = c.task_key
 union
-select d.org_id, d.id, t.id, t.task_key, t.frozen_at
+select d.org_id, d.id, t.task_id, t.task_key, t.frozen_at
 from datasets d
-join latest t on t.org_id = d.org_id
-join sessions s on s.org_id = t.org_id and s.session_id = t.session_id
+cross join lateral tr_frozen_in_range(d.org_id, d.since, d.until) t
 where tr_labels_match(t.labels, d.filters)
-  and (d.since is null or s.started_at >= d.since)
-  and (d.until is null or s.started_at < d.until)
-  -- Not a replay or other synthetic traffic (041): never developer work to reuse.
-  and s.synthetic is null
   and (d.owners is null
-       or exists (select 1 from api_keys k where k.id = s.key_id and k.org_id = s.org_id
+       or exists (select 1 from api_keys k where k.id = t.key_id and k.org_id = d.org_id
                    and k.user_id = any(d.owners)));
 
 -- Where each of a dataset's tasks stands (039), now over its mined candidates

@@ -13,17 +13,15 @@ import {
   ApiError,
   datasets as datasetsApi,
   github as githubApi,
-  members as membersApi,
   sandbox as sandboxApi,
   type DatasetListItem,
   type DatasetStatus,
   type GithubConnection,
-  type Member,
   type SandboxShown,
 } from '@/lib/api'
 import { SandboxPanel } from '@/components/SandboxPanel'
 import { Button } from '@/components/ui/button'
-import { Input, Select } from '@/components/ui/input'
+import { Input } from '@/components/ui/input'
 import { Alert, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { navigate } from '@/router'
@@ -258,17 +256,8 @@ function NewDataset({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
   const [name, setName] = useState('')
   const [size, setSize] = useState<number>(60)
   const [win, setWin] = useState<Win>('30')
-  const [owner, setOwner] = useState('')
-  const [people, setPeople] = useState<Member[]>([])
   const [error, setError] = useState<ApiError | Error | null>(null)
   const [busy, setBusy] = useState(false)
-
-  useEffect(() => {
-    membersApi
-      .list()
-      .then((res) => setPeople(res.members.filter((m) => m.status === 'active')))
-      .catch(() => setPeople([]))
-  }, [])
 
   async function submit() {
     setBusy(true)
@@ -277,8 +266,7 @@ function NewDataset({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
       const { dataset } = await datasetsApi.create({
         name: name.trim(),
         size,
-        ...(win === 'all' ? {} : { days: Number(win) }),
-        ...(owner ? { owners: [owner] } : {}),
+        ...(win === 'all' ? {} : { since: new Date(Date.now() - Number(win) * 86_400_000).toISOString() }),
       })
       onCreated(dataset.id)
     } catch (e) {
@@ -299,16 +287,6 @@ function NewDataset({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
         </Field>
         <Field label="Sessions from">
           <Seg options={WINDOWS} value={win} onChange={setWin} />
-        </Field>
-        <Field label="Whose">
-          <Select className="w-[220px]" value={owner} onChange={(e) => setOwner(e.target.value)}>
-            <option value="">Everyone</option>
-            {people.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name || p.email}
-              </option>
-            ))}
-          </Select>
         </Field>
       </div>
       {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}

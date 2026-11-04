@@ -260,31 +260,27 @@ def dataset_question(conn: psycopg.Connection, ds: Dataset, fingerprint: str, se
     return row[0] > 0
 
 
-# A session `s` dataset `d` may pick: rebuilt, started in its range, on its
-# owners' keys when it names any, not marked synthetic, and not picked by it
-# before. Owner is the person whose key opened the session, as the Sessions tab
-# has it. Shared by the picks and by `close_datasets`, which mines a short
-# dataset again only while one is left, so the two cannot disagree.
+# The sessions dataset `d` may pick, as `s`: the mineable ones in its range
+# (`tr_mineable_sessions`, which the control plane counts by too), on its
+# owners' keys when it names any, that it has not picked before. Owner is the
+# person whose key opened the session, as the Sessions tab has it. Shared by
+# the picks and by `close_datasets`, which mines a short dataset again only
+# while one is left, so the two cannot disagree.
 _PICKABLE = """
-    s.org_id = d.org_id
-    and exists (select 1 from session_blobs b where b.org_id = s.org_id and b.session_id = s.session_id)
-    and (d.since is null or s.started_at >= d.since)
-    and (d.until is null or s.started_at < d.until)
-    and (d.owners is null
-         or exists (select 1 from api_keys k where k.id = s.key_id and k.org_id = s.org_id
-                     and k.user_id = any(d.owners)))
-    -- Not developer work, as its client said (docs/synthetic-traffic.md): a replay, or the
-    -- mining model's own calls, which say so themselves (`llm.Model`).
-    and s.synthetic is null
-    and not exists (select 1 from dataset_sessions x
-                     where x.org_id = s.org_id and x.dataset_id = d.id and x.session_id = s.session_id)"""
+  from datasets d
+  cross join lateral tr_mineable_sessions(d.org_id, d.since, d.until) s
+ where (d.owners is null
+        or exists (select 1 from api_keys k where k.id = s.key_id and k.org_id = d.org_id
+                    and k.user_id = any(d.owners)))
+   and not exists (select 1 from dataset_sessions x
+                    where x.org_id = d.org_id and x.dataset_id = d.id and x.session_id = s.session_id)"""
 
 # Sessions already cut under the dataset's question and segmenter with a
 # candidate its filters take that has not frozen or been dropped at any stage:
 # no labelling to pay for, and known to match.
 _OPEN_MATCH = """
     exists (select 1 from tr_mining_candidates c
-             where c.org_id = s.org_id and c.session_id = s.session_id
+             where c.org_id = d.org_id and c.session_id = s.session_id
                and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
                and tr_labels_match(c.labels, d.filters)
                and not exists (select 1 from tr_tasks t where t.org_id = c.org_id and t.task_key = c.task_key)
@@ -300,10 +296,8 @@ _OPEN_MATCH = """
 
 _PICK_SESSIONS = """
 insert into dataset_sessions (org_id, dataset_id, session_id)
-select s.org_id, d.id, s.session_id
-  from datasets d
-  join sessions s on """ + _PICKABLE + """
- where d.org_id = %(org)s and d.id = %(id)s
+select d.org_id, d.id, s.session_id""" + _PICKABLE + """
+   and d.org_id = %(org)s and d.id = %(id)s
    and {which}
  order by random()
  limit %(limit)s
@@ -1042,8 +1036,8 @@ def record_versions(conn: psycopg.Connection, snapshot_version: int, draft_versi
 
 
 _LEFT_TO_PICK = """
-select exists (select 1 from datasets d join sessions s on """ + _PICKABLE + """
-                where d.org_id = %s and d.id = %s)
+select exists (select 1""" + _PICKABLE + """
+                 and d.org_id = %s and d.id = %s)
 """
 
 
