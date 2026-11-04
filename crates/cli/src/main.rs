@@ -210,6 +210,22 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         sessions: Vec<String>,
     },
+    /// Rebuild one session now and write its document to stdout, gzipped as
+    /// `session_blobs` keeps it. Written nowhere else, and no claim taken: a
+    /// replay reads its candidate's session this way (docs/task-replay.md).
+    SessionDoc {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// Where compressed bodies live, when not using S3.
+        #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
+        blobs: PathBuf,
+        /// The organization the session is in.
+        #[arg(long)]
+        org: String,
+        /// The session's id.
+        #[arg(long)]
+        session: String,
+    },
     /// Delete spool day-files already written durably to Postgres and blobs.
     ///
     /// Not retention: a drained spool file is a redundant copy, and the spool
@@ -349,6 +365,21 @@ async fn main() -> Result<()> {
         return labels::run(store, blobs, config_key, org, sessions).await;
     }
 
+    if let Command::SessionDoc {
+        database_url,
+        blobs,
+        org,
+        session,
+    } = &cli.command
+    {
+        let store = Store::connect(database_url).await?;
+        let blobs = open_blobs(blobs).await?;
+        let gz = sessions::document(&store, &blobs, org, session).await?;
+        use std::io::Write;
+        std::io::stdout().write_all(&gz)?;
+        return Ok(());
+    }
+
     if let Command::Prune { keep, apply } = &cli.command {
         let today = format!("{}.tlr", tuneloop_core::time::date_of(now_ms()));
         let report = tuneloop_core::writer::reclaimable(&cli.spool, &today, *keep)?;
@@ -422,6 +453,7 @@ async fn main() -> Result<()> {
         | Command::Prune { .. }
         | Command::Classify { .. }
         | Command::Sessions { .. }
+        | Command::SessionDoc { .. }
         | Command::Labels { .. } => {
             unreachable!("handled above")
         }

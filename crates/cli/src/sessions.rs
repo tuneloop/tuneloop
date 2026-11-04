@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use tuneloop_core::blob::{AnyBlobStore, BlobRef, BlobStore};
 use tuneloop_core::session::{Rebuilder, PARSE_VERSION};
@@ -87,6 +87,37 @@ pub async fn run(store: &Store, blobs: &AnyBlobStore, options: &Options) -> Resu
             })
             .await;
         }
+    }
+}
+
+/// One session's document, rebuilt now from what capture holds, gzipped as
+/// `session_blobs` keeps it, and written nowhere: `router session-doc`. A
+/// replay reads its candidate's session this way after each agent run
+/// (docs/task-replay.md §5.6), without waiting for the session to go quiet or
+/// taking a claim from the workers that rebuild it for good.
+pub async fn document(
+    store: &Store,
+    blobs: &AnyBlobStore,
+    org_id: &str,
+    session_id: &str,
+) -> Result<Vec<u8>> {
+    let source = store
+        .session_source(org_id, session_id)
+        .await?
+        .ok_or_else(|| anyhow!("no session {session_id} in {org_id}"))?;
+    let now = std::time::SystemTime::now();
+    let claimed = ClaimedSession {
+        org_id: org_id.to_string(),
+        session_id: session_id.to_string(),
+        source,
+        through: now,
+        captures: 0,
+        claimed_at: now,
+    };
+    match rebuild(store, blobs, &claimed).await {
+        SessionOutcome::Rebuilt(rebuilt) => Ok(rebuilt.gz),
+        SessionOutcome::Refused(why) => bail!("{session_id} is not rebuilt by this version: {why}"),
+        SessionOutcome::Failed(why) => bail!("{session_id} could not be rebuilt: {why}"),
     }
 }
 
