@@ -11,11 +11,15 @@ new reference. References are the provider's own and opaque to everyone else:
                a snapshot is `snapshot_filesystem`, kept with no expiry
 
 A sandbox runs as root, from the image's filesystem, with no network unless
-`network` is asked for. Commands run through `bash -c`.
+`network` is asked for. Commands run through `bash -c`. `stream` holds a
+command open, its stdin and stdout piped to the caller, over the provider's
+own exec channel, so it works in a sandbox with no network: that is how a
+replay cell's model calls reach the worker (docs/task-replay.md §5.1).
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -33,6 +37,17 @@ class Exec:
     code: int | None  # None: it timed out
     stdout: str
     stderr: str
+
+
+class Stream(Protocol):
+    """A command held open: what is sent is its stdin, `chunks` its stdout,
+    ending when it does. `close` ends its stdin."""
+
+    def send(self, data: bytes) -> None: ...
+
+    def chunks(self) -> Iterator[bytes]: ...
+
+    def close(self) -> None: ...
 
 
 class SandboxError(Exception):
@@ -55,6 +70,11 @@ class Sandbox(Protocol):
 
     def get_tar(self, directory: str) -> bytes:
         """A tar of `directory`'s contents, paths relative to it."""
+        ...
+
+    def stream(self, argv: list[str]) -> Stream:
+        """`argv` held open, its stdin and stdout piped to the caller, its
+        stderr dropped. It lives until it exits or the stream is closed."""
         ...
 
     def snapshot(self) -> str:
@@ -86,16 +106,21 @@ class Provider(Protocol):
 @dataclass
 class Recorded:
     """A fake sandbox for tests of the code above providers: commands answer
-    from `answers` (first match by substring), files land in `files`."""
+    from `answers` (first match by substring), files land in `files`. A
+    stream is `streams`'s next, as given."""
 
     answers: list[tuple[str, Exec]] = field(default_factory=list)
     files: dict[str, bytes] = field(default_factory=dict)
     commands: list[str] = field(default_factory=list)
+    envs: list[dict[str, str] | None] = field(default_factory=list)
+    streams: list = field(default_factory=list)
+    opened: list[list[str]] = field(default_factory=list)
     snapshots: int = 0
     closed: bool = False
 
     def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
         self.commands.append(command)
+        self.envs.append(env)
         return next((e for key, e in self.answers if key in command), Exec(0, "", ""))
 
     def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
@@ -106,6 +131,10 @@ class Recorded:
 
     def get_tar(self, directory: str) -> bytes:
         return self.files.get(directory.rstrip("/") + "/<tar>", b"")
+
+    def stream(self, argv: list[str]) -> Stream:
+        self.opened.append(list(argv))
+        return self.streams.pop(0)
 
     def snapshot(self) -> str:
         self.snapshots += 1

@@ -183,6 +183,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "042_dataset_filters",
         include_str!("../../../migrations/042_dataset_filters.sql"),
     ),
+    (
+        "043_replay_runs",
+        include_str!("../../../migrations/043_replay_runs.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -1305,6 +1309,24 @@ impl Store {
     /// Only the session owner's requests, by the rule `touch_session` keeps: a
     /// request on another person's key that names this session is not part of
     /// it (`part_of_its_session`).
+    /// The harness a session was opened by (`sessions.source`): what its
+    /// rebuild reads it as. None when the organization has no such session.
+    pub async fn session_source(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let row = self
+            .client
+            .query_opt(
+                "select source from sessions where org_id = $1 and session_id = $2",
+                &[&org_id, &session_id],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
     pub async fn session_turns(
         &self,
         org_id: &str,
@@ -2674,6 +2696,23 @@ mod postgres_backed {
             .unwrap();
         let ids: Vec<&str> = turns.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["r1", "r2"]);
+    }
+
+    /// A replay rebuilds its candidate's session on demand
+    /// (docs/task-replay.md §5.6), from the harness the session was opened
+    /// by; another organization's session of the same id is none of its.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_sessions_source_is_read_within_its_organization() {
+        let (store, _schema) = migrated().await;
+        alice_rotates_and_bob_names_her_session(&store).await;
+        let source = store.session_source("org_test", "s1").await.unwrap();
+        assert!(source.as_deref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(store.session_source("org_other", "s1").await.unwrap(), None);
+        assert_eq!(
+            store.session_source("org_test", "nope").await.unwrap(),
+            None
+        );
     }
 
     /// Labelling a session reads the session `session_turns` reads. Bob's

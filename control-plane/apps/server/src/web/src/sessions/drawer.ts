@@ -355,9 +355,10 @@ export interface TurnMarks {
  * The transcript's blocks, as the drawer draws them: tool calls (their output,
  * diffs and errors), messages, a subagent's spawning call, and a thread's
  * turns (`scope`). Every error panel gets an anchor; `scope` collects a
- * thread's in `errSink`.
+ * thread's in `errSink`. `badge`, when given, adds HTML beside a call's name:
+ * a replay's result marks the calls its environment answered.
  */
-export function transcriptBlocks(subagents: SubagentInfo[]) {
+export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: TranscriptTool) => string) {
   const subMeta: Record<string, SubagentInfo> = {}
   for (const sa of subagents) subMeta[sa.agentId] = sa
   const TOOLCAP = 4
@@ -378,7 +379,7 @@ export function transcriptBlocks(subagents: SubagentInfo[]) {
     const agent = tl.agentId && subMeta[tl.agentId]
     const go = agent ? '<span class="tool-chip-go">view →</span>' : ''
     const attr = agent ? ' data-agent="' + esc(tl.agentId) + '"' : ''
-    const errBadge = tl.ok ? '' : '<span class="tool-badge err">error</span>'
+    const errBadge = (tl.ok ? '' : '<span class="tool-badge err">error</span>') + (badge ? badge(tl) : '')
     let cmd = ''
     if (tl.command) {
       const lines = tl.command.split('\n')

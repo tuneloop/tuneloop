@@ -30,4 +30,5 @@ dev = [
 testpaths = ["tests"]
 markers = [
     "docker: needs a Docker daemon that answers; skipped when none does",
+    "harness: runs a real coding-agent harness on the host from TR_HARNESS_PATH; skipped for one not found",
 ]

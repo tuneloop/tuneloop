@@ -1,0 +1,85 @@
+# Task replay's worker (`python -m tuneloop_mining replay`, docs/task-replay.md):
+# the cells of the runs the control plane starts from a dataset's "Run models",
+# each a frozen task replayed by a candidate model in a harness, in a sandbox
+# with no network; then their grading, the pairwise judging and the ratings.
+# The mining service's image, in a Deployment of its own, so a cell that holds
+# a thread for hours never stalls mining.
+#
+# A cell's sandbox reaches nothing: the harness's model calls and its tool
+# calls come back through a relay over the provider's own exec stream to this
+# pod, which sends them to the gateway on the organization's Mining key and to
+# the cell's environment agent. So this pod needs the gateway's Service and
+# the sandbox provider's API, and the sandbox needs neither. Modal or Docker
+# sandboxes: Kubernetes ones have no stream yet.
+#
+# Built with mining and rolled by deploy.sh after the gateway, whose
+# migration 043 makes its tables and whose model listing carries each model's
+# window, and only while it holds no cell, comparison or layer
+# (`busy --replay`). Its one-time setup is mining's (MINING.md): the same
+# image and the `mining` ServiceAccount.
+#
+# Any number of replicas can run: a cell, a comparison and a harness layer
+# are each claimed with a lease, within each organization's sandbox cap and
+# each run's own `parallel`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: replay
+  namespace: tuneloop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: replay
+  template:
+    metadata:
+      labels:
+        app: replay
+    spec:
+      # Through its IAM role, reads the tasks' recordings and writes each
+      # cell's outputs in the blob store.
+      serviceAccountName: mining
+      containers:
+        - name: replay
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
+          # Cells or comparisons at once in this pod: each holds a thread, and
+          # a relay into its sandbox, for as long as it runs (hours, for a cell).
+          args: ["replay", "--parallel", "4"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            # Opens an organization's sealed Modal token and Mining key.
+            - name: TUNELOOP_CONFIG_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: TUNELOOP_CONFIG_KEY
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
+            # `router session-doc`: the candidate's session, rebuilt from the
+            # gateway's capture, for the grader and the result page.
+            - name: ROUTER_BIN
+              value: /usr/local/bin/router
+            # Every call a cell makes, the candidate's, its grader's, its
+            # simulated user's and environment agent's, and the judge's: the
+            # gateway's own Service, as mining reaches it.
+            - name: TUNELOOP_GATEWAY_URL
+              value: http://gateway.tuneloop.svc.cluster.local:4318
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            # Per cell in flight: its session's document, its history and
+            # recordings, and the outputs it keeps (a diff, test logs, the
+            # transcript) on their way to the blob store.
+            limits:
+              memory: 2Gi

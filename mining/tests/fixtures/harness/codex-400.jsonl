@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a1a906-9955-7401-a5c3-c118a66839e7"}
+{"type":"turn.started"}
+{"type":"error","message":"{\"error\": {\"message\": \"model bedrock/claude-opus-5-5 rejects this\", \"type\": \"invalid_request_error\", \"code\": \"bad_thing\"}}"}
+{"type":"turn.failed","error":{"message":"{\"error\": {\"message\": \"model bedrock/claude-opus-5-5 rejects this\", \"type\": \"invalid_request_error\", \"code\": \"bad_thing\"}}"}}

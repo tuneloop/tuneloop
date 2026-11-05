@@ -11,6 +11,9 @@
  * story here and a future move to a different origin should fail loudly at
  * this line rather than quietly at the server.
  */
+
+import type { Headline, Planning, RoutingEvidence } from './replay-rules'
+export type { Headline, RoutingEvidence, Slice } from './replay-rules'
 export interface FieldProblem {
   path: string
   message: string
@@ -749,6 +752,8 @@ export interface DatasetListItem {
   reused: number
   /** Those frozen tasks by type. */
   byType: Record<string, number>
+  /** Its task replays: the sides with a graded cell on its tasks, what its runs spent, and its routing headline. */
+  replay: { sides: string[]; spentUsd: number; headline: Headline | null }
 }
 
 /** A frozen task a dataset holds. */
@@ -764,6 +769,8 @@ export interface DatasetTask {
   turns: number | null
   verdict: string | null
   frozenAt: string
+  /** Models and harnesses with a cell for it done or on its way, from any run. */
+  taken: Taken[]
 }
 
 /** The first stage a task has not done (`tr_task_progress`, migration 039). */
@@ -802,6 +809,10 @@ export interface DatasetDetail {
   dataset: DatasetListItem
   tasks: DatasetTask[]
   progress: TaskProgress[]
+  /** Task replay runs started on it, newest first. */
+  runs: ReplayRun[]
+  /** Its ratings, routing evidence, each side's stats and each task's latest scores. */
+  replay: DatasetReplay
 }
 
 export interface NewDataset {
@@ -850,6 +861,201 @@ export const datasets = {
     const query = new URLSearchParams(Object.entries(range).filter((e): e is [string, string] => !!e[1]))
     return api.get<DatasetPool>(`/api/datasets/pool${query.size ? `?${query}` : ''}`)
   },
+}
+
+// ---- Task replay runs -----------------------------------------------------------
+// The server's `packages/store/src/replay.ts` (docs/task-replay.md §4).
+
+export type Harness = 'claude-code' | 'codex' | 'opencode' | 'pi'
+export type Effort = 'low' | 'medium' | 'high'
+export type RunStatus = 'queued' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
+
+export interface Taken {
+  model: string
+  harness: Harness
+}
+
+export interface RunSettings {
+  effort: Effort | null
+  parallel: number
+  grader: string
+  simulator: string
+  environment: string
+}
+
+export interface ReplayRun {
+  id: string
+  label: string
+  status: RunStatus
+  harness: Harness
+  models: string[]
+  settings: RunSettings
+  force: boolean
+  cells: number
+  done: number
+  failed: number
+  /** Its comparisons that failed or were cancelled: judged again if it is resumed. */
+  unjudged: number
+  spentUsd: number
+  error: string | null
+  createdAt: string
+  startedAt: string | null
+  finishedAt: string | null
+  createdBy: { id: string; name: string | null; email: string } | null
+  failures: Array<{ cellId: string; taskId: string; title: string; model: string; reason: string }>
+}
+
+export interface RunOptions {
+  harnesses: Harness[]
+  models: string[]
+  defaults: {
+    harness: Harness
+    parallel: number
+    support: Pick<RunSettings, 'grader' | 'simulator' | 'environment'> | null
+  }
+  unready: string | null
+  /** What a run's cost is estimated from: the averages of what the organization's cells cost so far. */
+  planning: Planning
+}
+
+export interface NewRuns {
+  harness: Harness
+  models: string[]
+  effort?: Effort | null
+  parallel?: number
+  support?: Partial<Pick<RunSettings, 'grader' | 'simulator' | 'environment'>>
+  force?: boolean
+  label?: string
+}
+
+export const runs = {
+  options: (dataset: string) => api.get<RunOptions>(`/api/datasets/${encodeURIComponent(dataset)}/run-options`),
+  start: (dataset: string, input: NewRuns) =>
+    api.post<{ runs: Array<{ id: string; tasks: number; models: string[] }> }>(
+      `/api/datasets/${encodeURIComponent(dataset)}/runs`,
+      input,
+    ),
+  cancel: (run: string) => api.post<{ run: ReplayRun }>(`/api/replay-runs/${encodeURIComponent(run)}/cancel`),
+  resume: (run: string) => api.post<{ run: ReplayRun }>(`/api/replay-runs/${encodeURIComponent(run)}/resume`),
+}
+
+// ---- Replay results -----------------------------------------------------------
+// The server's `packages/store/src/replay.ts`. What a cell kept (`detail`) is the
+// mining service's own, in its snake_case (`mining/src/tuneloop_mining/replay/cell.py`).
+
+export type CellStatus = 'queued' | 'running' | 'ok' | 'error' | 'cancelled'
+
+/** What a cell cost, as the gateway priced its calls. */
+export interface CellCosts {
+  agent: number
+  grade: number
+  replay: number
+}
+
+/** One cell on a task's page: a model's replay of it, in a harness, in a run. */
+export interface TaskResult {
+  cellId: string
+  runId: string
+  runLabel: string
+  model: string
+  harness: Harness
+  status: CellStatus
+  /** Null on a cell that is not `ok`, or one left ungraded. */
+  score: number | null
+  verdict: string | null
+  seconds: number | null
+  costs: CellCosts
+  reason: string | null
+  startedAt: string | null
+  finishedAt: string | null
+}
+
+/** A grade's gate, score or criterion row (`score.evaluate`). */
+export interface CellCheck {
+  name: string
+  kind: 'deterministic' | 'judge' | 'criterion'
+  score: number
+  weight: number
+  passed: boolean
+  detail: string
+  informational: boolean
+}
+
+/** One cell, for its result page; its blobs by name. */
+export interface CellResult extends TaskResult {
+  taskId: string
+  title: string
+  taskType: string
+  complexity: string | null
+  repo: string
+  datasetId: string
+  datasetName: string
+  settings: RunSettings
+  stoppedReason: string | null
+  error: string | null
+  checks: CellCheck[]
+  detail: Record<string, unknown>
+  blobs: string[]
+  /** The judge's verdicts on it against other sides. */
+  comparisons: CellComparison[]
+}
+
+/** One judge's verdict on a cell, from its side: this cell was A or B, and the judge preferred it clearly, slightly,
+ *  not at all (`tie`), or the other (`slightly_other`, `clearly_other`). */
+export interface CellComparison {
+  id: string
+  other: string
+  otherCellId: string
+  side: 'A' | 'B'
+  preference: string | null
+  criteria: Record<string, { preference: string | null; evidence: string | null }> | null
+  analysis: string | null
+  judgeModel: string
+}
+
+// A side is a model in a harness, keyed `<harness>/<model>`.
+
+/** A side's rating in one metric and scope: Elo with its 90% interval, its judged record, and its cells' mean score. */
+export interface SideRating {
+  elo: number
+  low: number | null
+  high: number | null
+  wins: number
+  ties: number
+  losses: number
+  score?: number | null
+}
+
+/** {metric: {scope: {side: rating}}}: metrics pairwise, per-cell, combined; scopes overall, a type, `complexity:<c>`. */
+export type Ratings = Record<string, Record<string, Record<string, SideRating>>>
+
+/** A side's own numbers over its latest graded cell per task. */
+export interface SideStat {
+  side: string
+  model: string
+  harness: Harness
+  tasks: number
+  meanScore: number | null
+  costPerTask: number | null
+  secondsPerTask: number | null
+}
+
+export interface DatasetReplay {
+  ratings: Ratings
+  routing: RoutingEvidence[]
+  stats: { overall: SideStat[]; byComplexity: Record<string, SideStat[]> }
+  /** Each task's latest graded cell per side. */
+  scores: Record<string, Record<string, { score: number; cellId: string }>>
+}
+
+export const cells = {
+  get: (id: string) => api.get<CellResult>(`/api/replay-cells/${encodeURIComponent(id)}`),
+  blob: (id: string, name: string) =>
+    api.get<TaskBlob>(`/api/replay-cells/${encodeURIComponent(id)}/blob?name=${encodeURIComponent(name)}`),
+  transcript: (id: string) =>
+    api.get<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>(
+      `/api/replay-cells/${encodeURIComponent(id)}/transcript`,
+    ),
 }
 
 // ---- Frozen tasks -------------------------------------------------------------
@@ -988,6 +1194,8 @@ export interface TaskDetail {
   startingState: StartingState | null
   findings: { summary?: string; criteria?: Record<string, Criterion> } | null
   provenance: ProvenanceStep[]
+  /** Every cell that started on it, in any run, newest first. */
+  results: TaskResult[]
 }
 
 /** One of a task's blobs, as text: at most a million characters of it. */
@@ -1079,6 +1287,8 @@ export interface SandboxSetup {
   miningModel: string | null
   /** Whether a Mining key is stored. The key itself is never sent back. */
   hasMiningKey: boolean
+  /** Task replay's judge panel; empty: the mining model alone. */
+  judges: string[]
   /** The mining service's last check that the provider and the model answer, and what failed. */
   checkedAt: string | null
   checkError: string | null
@@ -1107,6 +1317,8 @@ export interface SandboxInput {
   maxSandboxes?: number
   /** One of `miningModels`. */
   miningModel: string
+  /** Task replay's judge panel, each one of `miningModels`; empty for the mining model alone. */
+  judges?: string[]
 }
 
 export const sandbox = {

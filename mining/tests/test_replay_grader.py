@@ -1,0 +1,179 @@
+"""What the grader is given (docs/task-replay.md §5.7): enterprise's tests for `grader.py`'s inputs
+(`eval/taskreplay/replay/test_replay.py`: GraderInputs, EnvironmentJudgment), with the candidate's session
+as the gateway rebuilt it (§5.6) in place of Claude Code's stream output, so every harness's reads the same."""
+
+from __future__ import annotations
+
+import unittest
+
+from tuneloop_mining.replay import grader
+
+
+def user(text: str, rid: str) -> dict:
+    return {"kind": "user", "text": text, "requestId": rid, "blocks": [{"type": "text", "text": text}]}
+
+
+def said(*blocks) -> dict:
+    return {"kind": "assistant", "blocks": list(blocks)}
+
+
+def text(t: str) -> dict:
+    return {"type": "text", "text": t}
+
+
+def use(i: str, name: str) -> dict:
+    return {"type": "tool_use", "id": i, "name": name}
+
+
+def result(i: str, content, error: bool = False, agent: str | None = None) -> dict:
+    e = {"kind": "user", "blocks": [{"type": "tool_result", "toolUseId": i, "content": content, "isError": error}]}
+    return {**e, "agentId": agent} if agent else e
+
+
+def call(i: str, name: str, action: str, inp: dict, raw="") -> dict:
+    return {"id": i, "name": name, "action": action, "input": inp, "result": {"raw": raw}}
+
+
+REVIEW = {
+    "sessionId": "cand",
+    "events": [
+        user("review PR 3", "q1"),
+        said(text("Looking at the PR."), use("a", "Bash")),
+        result("a", "diff --git a/x b/x"),
+        said(use("w", "Write"), use("e", "Edit")),
+        result("w", "File created"),
+        result("e", "The file /r/src/a.ts has been updated."),
+        said(text("One major issue: the save races.")),
+    ],
+    "toolCalls": [
+        call("a", "Bash", "shell", {"command": "gh pr diff 3"}),
+        call("w", "Write", "file_write", {"file_path": "/Users/me/notes/review.md", "content": "x"}),
+        call("e", "Edit", "file_write", {"file_path": "/r/src/a.ts", "old_string": "a", "new_string": "b"}),
+    ],
+}
+
+
+class GraderInputs(unittest.TestCase):
+    def test_the_conversation_is_messages_and_replies_without_tool_calls(self):
+        self.assertEqual(
+            grader.conversation(REVIEW, ["review PR 3"]),
+            "[user]\nreview PR 3\n\n[candidate]\nLooking at the PR.\n\n[candidate]\nOne major issue: the save races.\n",
+        )
+
+    def test_each_agent_run_starts_at_the_message_sent(self):
+        doc = {
+            "events": [
+                user("[Current time: Mon]\n\nfix it", "q1"),
+                said(text("Which file?")),
+                user("[Current time: Mon]\n\nthe parser", "q2"),
+                said(text("Fixed.")),
+            ],
+            "toolCalls": [],
+        }
+        self.assertEqual(
+            grader.conversation(doc, ["fix it", "the parser"]),
+            "[user]\nfix it\n\n[candidate]\nWhich file?\n\n[user]\nthe parser\n\n[candidate]\nFixed.\n",
+        )
+
+    def test_findings_reported_to_the_user_are_part_of_the_conversation_once_the_call_went_through(self):
+        finding = {
+            "file": "a.rs",
+            "line": 7,
+            "short_summary": "races",
+            "summary": "two saves interleave",
+            "failure_scenario": "two tabs save at once",
+            "verdict": "CONFIRMED",
+        }
+        doc = {
+            "events": [
+                user("review", "q1"),
+                said(use("t1", "ReportFindings")),
+                result("t1", "<tool_use_error>InputValidationError</tool_use_error>", error=True),
+                said(use("t2", "ReportFindings")),
+                result("t2", "1 findings reported."),
+                said(text("Review done.")),
+            ],
+            "toolCalls": [
+                call("t1", "ReportFindings", "other", {"findings": [{"bad": 1}]}),
+                call("t2", "ReportFindings", "other", {"findings": [finding]}),
+            ],
+        }
+        self.assertEqual(
+            grader.conversation(doc, ["review"]),
+            "[user]\nreview\n\n[candidate, shown to the user by ReportFindings]\n- a.rs:7 — races\n"
+            "  two saves interleave\n  Fails when: two tabs save at once\n  (CONFIRMED)\n\n[candidate]\nReview done.\n",
+        )
+
+    def test_files_written_outside_the_checkouts_are_listed(self):
+        self.assertEqual(grader.written(REVIEW, ["/r"]), ["/Users/me/notes/review.md"])
+
+    def test_only_what_the_environment_answered_goes_to_the_grader(self):
+        entries = [
+            {"command": "ls", "decision": "run"},
+            {"command": "psql -c 'select count(*) from t'", "decision": "respond", "stdout": "42"},
+            {
+                "command": "github.create_review {}",
+                "tool": True,
+                "decision": "no_access",
+                "stderr": "refused",
+                "why": "a write",
+            },
+            {
+                "command": "gh pr diff 3",
+                "decision": "related",
+                "stdout": "This command cannot be run here. Ran instead: gh pr view 3\ntitle",
+            },
+        ]
+        self.assertEqual(
+            [(o["call"][:4], o["answered"], o["answer"][:4]) for o in grader.outside(entries)],
+            [
+                ("psql", "played back", "42"),
+                ("gith", "no access", "refu"),
+                ("gh p", "related call shown instead", "This"),
+            ],
+        )
+
+    def test_with_no_session_rebuilt_the_conversation_is_the_harness_replies(self):
+        self.assertEqual(grader.conversation(None, ["fix it"], ["Fixed."]), "[user]\nfix it\n\n[candidate]\nFixed.\n")
+        self.assertIn("could not be rebuilt", grader.trace(None, ["fix it"], []))
+
+
+class EnvironmentJudgment(unittest.TestCase):
+    def test_the_trace_marks_what_the_environment_answered_and_what_failed(self):
+        doc = {
+            "events": [
+                user("summarize the data", "q1"),
+                said(use("a", "Bash")),
+                result("a", "This command cannot be run. Try something else.", error=True),
+                said(use("b", "Read")),
+                result("b", [{"type": "text", "text": "1 x = 1"}]),
+            ],
+            "toolCalls": [
+                call("a", "Bash", "shell", {"command": "sqlite3 db .tables"}),
+                call("b", "Read", "file_read", {"file_path": "/r/a.py"}),
+            ],
+        }
+        entries = [{"command": "sqlite3 db .tables", "decision": "no_access"}]
+        got = grader.trace(doc, ["summarize the data"], entries, ["The history was compacted."])
+        self.assertTrue(got.startswith("The history was compacted."))
+        self.assertIn("=== agent run 1, after the user said: summarize the data", got)
+        self.assertIn("[Bash] [environment: refused] [error]\n$ sqlite3 db .tables\nThis command cannot be run.", got)
+        self.assertIn("[Read]\n$ /r/a.py\n1 x = 1", got)
+
+    def test_a_subagents_calls_are_in_the_trace_under_the_call_that_spawned_it(self):
+        doc = {
+            "events": [
+                user("look around", "q1"),
+                said(use("s", "Task")),
+                {"kind": "assistant", "agentId": "ag1", "blocks": [use("c", "Bash")]},
+                result("c", "a.py", agent="ag1"),
+                result("s", "found a.py"),
+            ],
+            "toolCalls": [
+                call("s", "Task", "task_spawn", {"prompt": "list files"}),
+                call("c", "Bash", "shell", {"command": "ls"}, raw="a.py"),
+            ],
+            "subagents": [{"agentId": "ag1", "toolUseId": "s"}],
+        }
+        got = grader.trace(doc, ["look around"], [{"command": "ls", "decision": "run", "tool_use_id": "c"}])
+        self.assertLess(got.index("[Task]"), got.index("[Bash]\n$ ls\na.py"))

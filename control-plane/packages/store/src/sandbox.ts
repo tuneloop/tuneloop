@@ -66,6 +66,8 @@ export interface SandboxSetup {
   miningModel: string | null
   /** Whether a Mining key is stored; never the key. */
   hasMiningKey: boolean
+  /** Task replay's judge panel: each comparison draws its judge from these. Empty: the mining model alone. */
+  judges: string[]
   /** The mining service's last check: when, and what failed (null when it worked). */
   checkedAt: string | null
   checkError: string | null
@@ -85,13 +87,15 @@ export interface SandboxInput {
   maxSandboxes: number
   /** One of `miningModels`: checked here, against the published configuration. */
   miningModel: string
+  /** Each one of `miningModels`; empty for the mining model alone. */
+  judges: string[]
   updatedBy: string
 }
 
 /** Why a setup could not be kept, for the field to blame. */
 export class SandboxRefused extends Error {
   constructor(
-    readonly field: 'modalTokenId' | 'modalTokenSecret' | 'miningModel',
+    readonly field: 'modalTokenId' | 'modalTokenSecret' | 'miningModel' | 'judges',
     message: string,
   ) {
     super(message)
@@ -108,6 +112,7 @@ interface Row {
   maxSandboxes: number
   miningModel: string | null
   hasMiningKey: boolean
+  judges: string[] | null
   checkedAt: Date | null
   checkError: string | null
   updatedAt: Date
@@ -115,7 +120,7 @@ interface Row {
 
 const COLUMNS = `provider, modal_token_id AS "modalTokenId", modal_token_secret IS NOT NULL AS "hasModalSecret",
                  modal_registry_secret AS "modalRegistrySecret", base_image AS "baseImage", max_sandboxes AS "maxSandboxes", mining_model AS "miningModel",
-                 mining_key IS NOT NULL AS "hasMiningKey",
+                 mining_key IS NOT NULL AS "hasMiningKey", judges,
                  checked_at AS "checkedAt", check_error AS "checkError", updated_at AS "updatedAt"`
 
 function shown(row: Row): SandboxSetup {
@@ -128,6 +133,7 @@ function shown(row: Row): SandboxSetup {
     maxSandboxes: row.maxSandboxes,
     miningModel: row.miningModel,
     hasMiningKey: row.hasMiningKey,
+    judges: row.judges ?? [],
     checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
     checkError: row.checkError,
     updatedAt: new Date(row.updatedAt).toISOString(),
@@ -186,10 +192,19 @@ export async function saveSandboxSetup(
 ): Promise<SandboxSetup> {
   const modal = input.provider === 'modal'
   return db.tx(async (tx) => {
-    if (!(await miningModels(tx, orgId)).includes(input.miningModel)) {
+    const served = await miningModels(tx, orgId)
+    if (!served.includes(input.miningModel)) {
       throw new SandboxRefused(
         'miningModel',
         'not a model this organization’s published configuration serves on a credential of its own',
+      )
+    }
+    const judges = [...new Set(input.judges)]
+    const unserved = judges.filter((m) => !served.includes(m))
+    if (unserved.length) {
+      throw new SandboxRefused(
+        'judges',
+        `not a model this organization’s published configuration serves on a credential of its own: ${unserved.join(', ')}`,
       )
     }
     // Locked, so a concurrent save cannot leave this one keeping a secret it
@@ -242,14 +257,15 @@ export async function saveSandboxSetup(
     const row = await tx.get<Row>(
       `INSERT INTO org_sandbox (org_id, provider, modal_token_id, modal_token_secret, base_image,
                                 max_sandboxes, mining_model, mining_key_id, mining_key, updated_by, updated_at,
-                                checked_at, check_error, modal_registry_secret)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), NULL, NULL, $11)
+                                checked_at, check_error, modal_registry_secret, judges)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), NULL, NULL, $11, $12)
        ON CONFLICT (org_id) DO UPDATE SET
          provider = excluded.provider, modal_token_id = excluded.modal_token_id,
          modal_token_secret = excluded.modal_token_secret, modal_registry_secret = excluded.modal_registry_secret,
          base_image = excluded.base_image,
          max_sandboxes = excluded.max_sandboxes, mining_model = excluded.mining_model,
          mining_key_id = excluded.mining_key_id, mining_key = excluded.mining_key,
+         judges = excluded.judges,
          updated_by = excluded.updated_by, updated_at = now(), checked_at = NULL, check_error = NULL
        RETURNING ${COLUMNS}`,
       [
@@ -264,6 +280,7 @@ export async function saveSandboxSetup(
         JSON.stringify(miningKey),
         input.updatedBy,
         modal && input.baseImage ? input.modalRegistrySecret : null,
+        judges.length ? judges : null,
       ],
     )
     return shown(row!)

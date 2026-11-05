@@ -256,3 +256,35 @@ def test_a_conversation_turn_refused_or_without_effort_is_handled_as_a_structure
     replies.append(stream(("text", "no"), stop="refusal"))
     with pytest.raises(ModelError, match="declined"):
         model(url).converse("sys", [{"role": "user", "content": "x"}], [BASH])
+
+
+def test_a_replay_call_carries_its_own_headers_and_they_never_replace_the_key(gateway):
+    url, replies, sent = gateway
+    replies.append(stream(("tool", "answer", {"x": 1})))
+    m = Model(
+        url,
+        "tl_sk_mining",
+        "bedrock/claude-opus-5-5",
+        backoff=0,
+        headers={"x-tuneloop-synthetic": "replay", "x-tuneloop-replay-cell": "cell_1/grader", "x-api-key": "sneaky"},
+    )
+    m.structured("sys", [], "p", TOOL)
+    headers = sent[0]["headers"]
+    assert headers["x-tuneloop-synthetic"] == "replay"
+    assert headers["x-tuneloop-replay-cell"] == "cell_1/grader"
+    assert headers["x-api-key"] == "tl_sk_mining"
+    assert "x-tuneloop-dataset" not in headers
+
+
+def test_a_call_can_say_which_context_blocks_end_cache_entries_and_which_live_an_hour(gateway):
+    url, replies, sent = gateway
+    replies.append(stream(("tool", "answer", {"x": 1})))
+    model(url).structured("sys", ["a", "b", "c", "d"], "p", TOOL, marks=[0, 2], hour=frozenset({0}))
+    content = sent[0]["body"]["messages"][0]["content"]
+    assert [b.get("cache_control") for b in content] == [
+        {"type": "ephemeral", "ttl": "1h"},
+        None,
+        {"type": "ephemeral"},
+        None,
+        None,
+    ]

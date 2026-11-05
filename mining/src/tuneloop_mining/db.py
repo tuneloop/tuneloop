@@ -85,13 +85,20 @@ LEASE_VERIFY_S = 2 * 3600  # a verifier's turns; its sandbox lives longer (3h)
 LEASE_DRAFT_S = 3600  # a draft's calls to the mining model, no sandbox
 LEASE_FIX_S = 3600  # likewise a fix's
 
-# The sandboxes an organization has running: snapshots being made and tasks
-# being verified, while their leases hold.
+# The sandboxes an organization has running: snapshots being made, tasks
+# being verified, and replay's harness layers and cells, while their leases
+# hold (replay's leases are `replay.db`'s, written here to keep one cap).
 _SANDBOXES = """(
     (select count(*) from tr_snapshots r where r.org_id = d.org_id and r.status = 'running'
        and r.claimed_at > now() - make_interval(secs => %(lease)s))
   + (select count(*) from tr_verifications v where v.org_id = d.org_id and v.status = 'running'
-       and v.claimed_at > now() - make_interval(secs => %(verify_lease)s)))"""
+       and v.claimed_at > now() - make_interval(secs => %(verify_lease)s))
+  + (select count(*) from replay_images i where i.org_id = d.org_id and i.status = 'running'
+       and i.claimed_at > now() - interval '1 hour')
+  + (select count(*) from replay_cells x where x.org_id = d.org_id and x.status = 'running'
+       and x.claimed_at > now() - interval '45 minutes')
+  + (select count(*) from replay_comparisons j where j.org_id = d.org_id and j.status = 'running'
+       and j.claimed_at > now() - interval '1 hour'))"""
 
 _CLAIM = (
     """
@@ -539,11 +546,12 @@ class Setup:
     mining_model: str | None = None  # a gateway model id
     mining_key: dict | None = None  # the gateway key it is asked on, sealed
     modal_registry_secret: str | None = None  # a Secret's name in the organization's Modal workspace
+    judges: list[str] | None = None  # task replay's judge panel (gateway model ids); none: the mining model alone
 
 
 _SETUP = (
     "select org_id, provider, modal_token_id, modal_token_secret, base_image, max_sandboxes, mining_model, "
-    "mining_key, modal_registry_secret from org_sandbox"
+    "mining_key, modal_registry_secret, judges from org_sandbox"
 )
 
 

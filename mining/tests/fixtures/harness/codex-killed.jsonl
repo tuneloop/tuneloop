@@ -1,0 +1,5 @@
+Reading prompt from stdin...
+{"type":"thread.started","thread_id":"01a1a914-273d-7133-8ae7-76112cf813fe"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'echo before-kill'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'echo before-kill'","aggregated_output":"before-kill\n","exit_code":0,"status":"completed"}}

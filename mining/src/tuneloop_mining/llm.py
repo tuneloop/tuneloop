@@ -31,51 +31,20 @@ one call mining makes needs no SDK.
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass
 
 import requests
 
+from .messages import Declined, ModelError, Reply, Usage
+from .messages import read_stream as _read
+
 RETRIED = {408, 409, 429, 500, 502, 503, 504, 529}  # worth asking again: busy, or a hiccup on the way
-
-
-class ModelError(Exception):
-    """The model gave no answer: it declined, the gateway refused, or it never called the tool."""
-
-
-class Declined(ModelError):
-    """The model refused the request. Asking again about less of it may not be."""
-
-
-@dataclass
-class Usage:
-    input: int = 0
-    output: int = 0
-    cache_read: int = 0
-    cache_write: int = 0
-
-    def add(self, other: Usage) -> Usage:
-        return Usage(
-            self.input + other.input,
-            self.output + other.output,
-            self.cache_read + other.cache_read,
-            self.cache_write + other.cache_write,
-        )
 
 
 @dataclass
 class Answer:
     data: dict
-    usage: Usage
-
-
-@dataclass
-class Reply:
-    """One streamed reply, put back together."""
-
-    blocks: list[dict]
-    stop_reason: str | None
     usage: Usage
 
 
@@ -95,14 +64,19 @@ class Model:
         timeout: float = 900,
         retries: int = 2,
         backoff: float = 2.0,
+        headers: dict[str, str] | None = None,
     ):
+        """`headers` go on every call besides the key's: a replay's
+        `x-tuneloop-synthetic` (in place of mining's) and the part of a cell
+        it is for (docs/task-replay.md §7). They never replace the key."""
         self.url = gateway_url.rstrip("/") + "/v1/messages"
         self.model, self.timeout, self.retries, self.backoff = model, timeout, retries, backoff
         self.headers = {
+            "x-tuneloop-synthetic": "mining",
+            **(headers or {}),
             "x-api-key": key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
-            "x-tuneloop-synthetic": "mining",
             **({"x-tuneloop-dataset": dataset} if dataset else {}),
         }
         self.session = requests.Session()
@@ -116,13 +90,25 @@ class Model:
         *,
         effort: str = "medium",
         max_tokens: int = 32000,
+        marks: list[int] | None = None,
+        hour: frozenset[int] = frozenset(),
     ) -> Answer:
         """`tool` is {name, description, input_schema}; the answer is its call's
         input. The last three non-empty `context` blocks end cache entries:
-        put what changes least first."""
-        blocks = [{"type": "text", "text": c} for c in context if c]
-        for b in blocks[-3:]:
-            b["cache_control"] = {"type": "ephemeral"}
+        put what changes least first. `marks` names the blocks instead, by
+        their place in `context`, and those in `hour` live an hour: what every
+        cell of a task reads again (the simulated user's session)."""
+        kept = [(i, c) for i, c in enumerate(context) if c]
+        blocks = [{"type": "text", "text": c} for _, c in kept]
+        ends = (
+            [n for n, (i, _) in enumerate(kept) if i in set(marks)]
+            if marks is not None
+            else list(range(len(blocks)))[-3:]
+        )
+        for n in ends:
+            blocks[n]["cache_control"] = (
+                {"type": "ephemeral", "ttl": "1h"} if kept[n][0] in hour else {"type": "ephemeral"}
+            )
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
@@ -223,64 +209,3 @@ def _message(r: requests.Response) -> str:
         return r.json()["error"]["message"]
     except (ValueError, KeyError, TypeError):
         return r.text[:500]
-
-
-def _read(lines) -> Reply:
-    """A Messages stream (`event:`/`data:` lines) into the reply it carries."""
-    blocks: dict[int, dict] = {}
-    partial: dict[int, list[str]] = {}
-    usage, stop = Usage(), None
-    for line in lines:
-        if not line or not line.startswith("data:"):
-            continue
-        event = json.loads(line[5:])
-        kind = event.get("type")
-        if kind == "message_start":
-            u = event["message"].get("usage") or {}
-            usage = Usage(
-                u.get("input_tokens") or 0,
-                u.get("output_tokens") or 0,
-                u.get("cache_read_input_tokens") or 0,
-                u.get("cache_creation_input_tokens") or 0,
-            )
-        elif kind == "content_block_start":
-            blocks[event["index"]] = dict(event["content_block"])
-        elif kind == "content_block_delta":
-            b, d = blocks[event["index"]], event["delta"]
-            if d["type"] == "input_json_delta":
-                partial.setdefault(event["index"], []).append(d["partial_json"])
-            elif d["type"] == "text_delta":
-                b["text"] = b.get("text", "") + d["text"]
-            elif d["type"] == "thinking_delta":
-                b["thinking"] = b.get("thinking", "") + d["thinking"]
-            elif d["type"] == "signature_delta":
-                b["signature"] = d["signature"]
-        elif kind == "content_block_stop":
-            if event["index"] in partial:
-                blocks[event["index"]]["partial_json"] = "".join(partial.pop(event["index"]))
-        elif kind == "message_delta":
-            stop = event["delta"].get("stop_reason") or stop
-            # The final count, as Anthropic reports it; a translated stream may restate the input too.
-            u = event.get("usage") or {}
-            usage = Usage(
-                u.get("input_tokens") or usage.input,
-                u.get("output_tokens") or usage.output,
-                u.get("cache_read_input_tokens") or usage.cache_read,
-                u.get("cache_creation_input_tokens") or usage.cache_write,
-            )
-        elif kind == "error":
-            raise ModelError(f"the stream ended in an error: {event['error'].get('message')}")
-    # A tool call's input is read once the reply says why it stopped: one cut
-    # off at the token limit stops part way through its JSON.
-    for b in blocks.values():
-        raw = b.pop("partial_json", None)
-        if raw is None:
-            continue
-        if stop == "max_tokens":
-            b["cut"] = True
-            continue
-        try:
-            b["input"] = json.loads(raw) if raw else {}
-        except ValueError:
-            raise ModelError(f"a tool call's input is not JSON: {raw[:200]}") from None
-    return Reply([blocks[i] for i in sorted(blocks)], stop, usage)

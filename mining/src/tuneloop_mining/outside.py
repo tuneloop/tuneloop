@@ -198,6 +198,19 @@ class Files:
         return path in self.content
 
 
+def script_sources(calls: list[Call], cwd: str) -> dict[str, dict[str, str]]:
+    """{call id: {path: source}} for the shell calls that run code files the
+    session wrote, as it had written them then: a recording of a script carries
+    its code, so the environment agent can tell a candidate's script is the same
+    one, and see the hosts and paths it reaches. `calls` in the order they ran."""
+    files, out = Files(), {}
+    for call in calls:
+        if call.action == "shell" and call.id and (found := files.scripts(call, cwd)):
+            out[call.id] = found
+        files.see(call, cwd)
+    return out
+
+
 def handles_credentials(call: Call) -> bool:
     """A call that reads credentials, asks for a token, or whose command or
     output shows one: never recorded, and never sent to a model."""

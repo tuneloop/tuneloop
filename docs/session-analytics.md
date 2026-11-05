@@ -748,7 +748,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        environment agent and the grader. The candidate needs a model inside its
        sandbox, so egress to the gateway on a key of its own. Then a
        seeded-defect run of the verifier (enterprise's "Evaluating the
-       pipeline").
+       pipeline"). Planned in [task-replay.md](task-replay.md).
     5. **The dataset builder** ([dataset-builder.md](dataset-builder.md),
        built 2026-11-04 on branch `dataset-builder`): datasets filtered by
        signals and a range, filled first from frozen tasks that match and

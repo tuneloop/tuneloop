@@ -29,6 +29,7 @@ import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
+import { registerReplayRoutes } from './routes/replay'
 import { registerSandboxRoutes } from './routes/sandbox'
 import { registerSessionRoutes } from './routes/sessions'
 import { registerUsageRoutes } from './routes/usage'
@@ -101,6 +102,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerDatasetRoutes(app, { db: deps.db })
+  registerReplayRoutes(app, { db: deps.db, blobs: deps.blobs ?? null })
   registerTaskRoutes(app, { db: deps.db, blobs: deps.blobs ?? null })
   registerSandboxRoutes(app, {
     db: deps.db,

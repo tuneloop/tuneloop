@@ -88,6 +88,48 @@ def test_a_recorded_call_carries_its_whole_input_and_output_redacted(tmp_path):
     assert got["found"] and got["output_chars"] == len(f"1 row {SECRET}")
 
 
+def test_a_recorded_call_keeps_the_source_of_the_script_it_ran_as_the_session_had_written_it(tmp_path):
+    blobs = LocalBlobs(tmp_path)
+    doc = document()
+    doc["toolCalls"] += [
+        {
+            "id": "w1",
+            "name": "Write",
+            "action": "file_write",
+            "input": {
+                "file_path": "/tmp/probe.py",
+                "content": f"import requests\nrequests.get('https://api.github.com/repos/x', auth='{SECRET}')\n",
+            },
+            "result": {"raw": "ok"},
+        },
+        {
+            "id": "p1",
+            "name": "Bash",
+            "action": "shell",
+            "input": {"command": "cd /tmp && python3 probe.py"},
+            "result": {"raw": "200"},
+        },
+        {
+            "id": "w2",
+            "name": "Edit",
+            "action": "file_write",
+            "input": {"file_path": "/tmp/probe.py", "old_string": "api.github.com", "new_string": "example.com"},
+            "result": {"raw": "ok"},
+        },
+    ]
+    call = CapturedCall("p1", 1, True, "http", "python3", False, False, False, "cd /tmp && python3 probe.py", 3, "")
+    [got] = freeze.recorded_calls([call], Document(doc), blobs)
+    assert list(got["scripts"]) == ["/tmp/probe.py"]
+    source = blobs.get(got["scripts"]["/tmp/probe.py"]).decode()
+    assert "api.github.com" in source, "as it stood when the call ran"
+    assert "example.com" not in source, "a later edit is not what ran"
+    assert SECRET not in source
+    [plain] = freeze.recorded_calls(
+        [CapturedCall("c3", 1, True, "db", "psql", False, False, False, "psql", 20, "")], Document(doc), blobs
+    )
+    assert plain["scripts"] == {}, "a call that runs no script the session wrote has none"
+
+
 def test_a_task_id_is_its_task_its_spec_and_its_snapshot():
     a = freeze.task_id("t1", "h1", "img1")
     assert a.startswith("tr-") and a == freeze.task_id("t1", "h1", "img1")

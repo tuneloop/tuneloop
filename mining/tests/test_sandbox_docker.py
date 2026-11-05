@@ -10,7 +10,7 @@ import pytest
 
 from test_sandbox_fakes import docker_answers, tar_of
 from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError
-from tuneloop_mining.sandbox.docker import DockerProvider
+from tuneloop_mining.sandbox.docker import DockerProvider, demux
 
 
 class FakeContainer:
@@ -222,3 +222,29 @@ def test_round_trip_on_a_real_daemon(real):
         if again:
             again.close()
             docker.from_env().images.remove(image, force=True)
+
+
+def test_dockers_multiplexed_output_comes_back_as_stdout_alone():
+    def frame(kind, data):
+        return bytes([kind, 0, 0, 0]) + len(data).to_bytes(4, "big") + data
+
+    wire = frame(1, b"hello ") + frame(2, b"noise") + frame(1, b"world")
+    for size in (1, 5, len(wire)):
+        parts = [wire[i : i + size] for i in range(0, len(wire), size)]
+        assert b"".join(demux(iter(parts))) == b"hello world"
+
+
+@pytest.mark.docker
+def test_a_stream_round_trips_in_a_sandbox_with_no_network(real):
+    sb = real.start("debian:bookworm-slim", limits=Limits(cpu=1, memory_mb=512, timeout_s=300))
+    try:
+        s = sb.stream(["cat"])
+        s.send(b"ping\n")
+        got = b""
+        chunks = s.chunks()
+        while got != b"ping\n":
+            got += next(chunks)
+        s.close()
+        assert b"".join(chunks) == b"", "closing its stdin ends it"
+    finally:
+        sb.close()

@@ -1,0 +1,1 @@
+{"type":"error","timestamp":1793837208415,"sessionID":"ses_e56f96fb6ffel9tf64P1JzZfoN","error":{"name":"APIError","data":{"message":"Cannot connect to API: ECONNREFUSED: Unable to connect. Is the computer able to access the url?","isRetryable":true,"metadata":{"url":"http://127.0.0.1:52112/v1/messages"}}}}

@@ -24,7 +24,9 @@ import { SandboxPanel } from '@/components/SandboxPanel'
 import { Button } from '@/components/ui/button'
 import { Alert } from '@/components/ui/misc'
 import { navigate } from '@/router'
+import { sliceLabel } from '@/lib/replay-rules'
 import { cn } from '@/lib/utils'
+import { shortNames } from './sides'
 import { NewDataset } from './NewDataset'
 import {
   FilterChips,
@@ -64,13 +66,33 @@ export function progress(d: DatasetListItem): string {
     .join(' · ')
 }
 
-/** The total spent, with its two parts on hover. */
+/** The total spent, mining and replays, with its parts on hover. */
 export function Spent({ d }: { d: DatasetListItem }) {
   return (
-    <span title={`${money(d.spentUsd)} labelling · ${money(d.modelSpentUsd)} on the mining model`}>
-      {money(d.spentUsd + d.modelSpentUsd)}
+    <span
+      title={`${money(d.spentUsd)} labelling · ${money(d.modelSpentUsd)} on the mining model · ${money(d.replay.spentUsd)} on replays`}
+    >
+      {money(d.spentUsd + d.modelSpentUsd + d.replay.spentUsd)}
     </span>
   )
+}
+
+/** The routing headline at the default settings (enterprise's Routing column): a rule, the closest call, or none. */
+function Headline({ d }: { d: DatasetListItem }) {
+  const h = d.replay.headline
+  if (!h) return <span className="text-subtle">—</span>
+  const names = shortNames([h.baseline, ...(h.kind === 'none' ? [] : [h.candidate])])
+  if (h.kind === 'route') {
+    return (
+      <span title={`${sliceLabel(h.slice)} → ${h.candidate}, from ${h.baseline}`}>
+        {sliceLabel(h.slice)} → <span className="font-medium">{names.get(h.candidate)}</span>{' '}
+        <span className="font-mono text-primary">−{Math.round((h.savings ?? 0) * 100)}%</span>
+        {h.rules > 1 ? <span className="text-muted-fg"> · {h.rules - 1} more</span> : null}
+      </span>
+    )
+  }
+  if (h.kind === 'close') return <span className="text-muted-fg">no rule · {plural(h.closeCalls, 'close call')}</span>
+  return <span className="text-muted-fg">no rule</span>
 }
 
 /** A thin bar of the frozen tasks' types (enterprise's `mixBar`). */
@@ -214,6 +236,8 @@ export function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
                 <th className={th}>Dataset</th>
                 <th className={th}>Status</th>
                 <th className={th}>Tasks</th>
+                <th className={th}>Routing</th>
+                <th className={th}>Models</th>
                 <th className={cn(th, 'text-right')}>Spent</th>
                 <th className={th}>Created</th>
               </tr>
@@ -249,6 +273,21 @@ export function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
                     <span className="font-mono text-[12.5px]">{d.tasks}</span>
                     <span className="text-[12.5px] text-muted-fg"> of {d.size} tasks</span>
                     <MixBar byType={d.byType} />
+                  </td>
+                  <td className={cn(td, 'text-[12.5px]')}>
+                    <Headline d={d} />
+                  </td>
+                  <td className={cn(td, 'max-w-[240px] text-[12.5px]')}>
+                    {d.replay.sides.length ? (
+                      <span
+                        className="block truncate font-mono text-[12px] text-muted-fg"
+                        title={d.replay.sides.join('\n')}
+                      >
+                        {[...shortNames(d.replay.sides).values()].join(', ')}
+                      </span>
+                    ) : (
+                      <span className="text-subtle">—</span>
+                    )}
                   </td>
                   <td className={cn(td, 'text-right font-mono text-[12.5px]')}>
                     <Spent d={d} />

@@ -238,6 +238,11 @@ class KubernetesSandbox:
     def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
         return self._run(deadline.argv(command, timeout, env), timeout)
 
+    def stream(self, argv: list[str]):
+        # The exec websocket `_run` already uses, held open with stdin: not built while the Kubernetes path is
+        # shelved (docs/task-replay.md §5.1).
+        raise SandboxError("task replay's streams are not built for Kubernetes sandboxes yet: use Modal or Docker")
+
     def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
         directory, name = posixpath.split(path)
         buf = io.BytesIO()

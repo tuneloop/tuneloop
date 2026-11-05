@@ -57,6 +57,29 @@ class FakeProcess:
         return self._code
 
 
+class FakeStreamProcess:
+    """A held-open exec: a local subprocess on pipes, as Modal's binary ContainerProcess reads."""
+
+    def __init__(self, sdk, argv):
+        self.sdk = sdk
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.stdin = SimpleNamespace(write=self._write, drain=self._drain, write_eof=self._eof)
+        self.stdout = iter(lambda: self.proc.stdout.read1(65536), b"")
+
+    def _write(self, data):
+        self.sdk.record("StreamWriter.write", (None, data), {})
+        self.proc.stdin.write(data)
+
+    def _drain(self):
+        self.sdk.record("StreamWriter.drain", (None,), {})
+        if not self.proc.stdin.closed:  # Modal drains after write_eof, to send it
+            self.proc.stdin.flush()
+
+    def _eof(self):
+        self.sdk.record("StreamWriter.write_eof", (None,), {})
+        self.proc.stdin.close()
+
+
 class FakeSandbox:
     def __init__(self, sdk):
         self.sdk = sdk
@@ -65,6 +88,8 @@ class FakeSandbox:
 
     def exec(self, *args, **kw):
         self.sdk.record("Sandbox.exec", (self, *args), kw)
+        if kw.get("text") is False:
+            return FakeStreamProcess(self.sdk, list(args))
         if self.sdk.timeout_next:
             self.sdk.timeout_next = False
             return FakeProcess("partial", "", -1)
@@ -123,6 +148,7 @@ class FakeSDK:
             from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or SimpleNamespace(tag=a[0]),
         )
         self.Sandbox = SimpleNamespace(create=self._create)
+        self.stream_type = SimpleNamespace(StreamType=SimpleNamespace(DEVNULL="devnull", PIPE="pipe"))
         self.Secret = SimpleNamespace(
             from_name=lambda *a, **kw: self.record("Secret.from_name", a, kw) or FakeSecret(self, a[0])
         )
@@ -264,9 +290,15 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     sb.put(f"{tmp_path}/r/f", b"x")
     sb.put_tar(f"{tmp_path}/r", tar_of({"g": b"y"}))
     sb.get_tar(f"{tmp_path}/r")
+    stream = sb.stream(["cat"])
+    stream.send(b"x")
+    stream.close()
+    list(stream.chunks())
     sb.snapshot()
     sb.close()
     provider.check()
+
+    from modal.io_streams import StreamWriter
 
     real = {
         "Client.from_credentials": modal.Client.from_credentials,
@@ -282,7 +314,21 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
         "SandboxFilesystem.read_bytes": SandboxFilesystem.read_bytes,
         "Secret.from_name": modal.Secret.from_name,
         "Secret.hydrate": modal.Secret.hydrate,
+        "StreamWriter.write": StreamWriter.write,
+        "StreamWriter.drain": StreamWriter.drain,
+        "StreamWriter.write_eof": StreamWriter.write_eof,
     }
     assert {name for name, _, _ in sdk.calls} == set(real)
     for name, args, kw in sdk.calls:
         inspect.signature(real[name]).bind(*args, **kw)  # TypeError on a name the SDK doesn't take
+
+
+def test_a_stream_is_a_binary_exec_held_open_whose_stdin_closes_it(provider, sdk):
+    sb = provider.start("im-task")
+    s = sb.stream(["cat"])
+    ((_, kw),) = sdk.named("Sandbox.exec")
+    assert kw["text"] is False and kw["stderr"] == "devnull"
+    s.send(b"hello ")
+    s.send(b"world")
+    s.close()
+    assert b"".join(s.chunks()) == b"hello world"

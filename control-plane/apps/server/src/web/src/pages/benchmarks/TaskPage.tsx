@@ -1,6 +1,7 @@
 /**
  * One frozen task (enterprise's `replay/taskpage.ts`, in the control plane's
- * look), in enterprise's order: its header, Results (replays come later), the
+ * look), in enterprise's order: its header, Results (each model's replay of it,
+ * opening its result), the
  * session it came from opened at the task, the reference it is graded
  * against, its sandbox, the verifier's verdict, and, ours alone, the line of
  * drafts, verdicts and fixes that made it.
@@ -20,9 +21,11 @@ import {
   type StartingState,
   type TaskDetail,
   type TaskReference,
+  type TaskResult,
 } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { DiffView } from './DiffView'
+import { ResultsTable } from './Results'
 import { renderMd } from '@/sessions/markdown'
 import { renderTaskSession } from '@/sessions/task-session'
 import '@/sessions/sessions.css'
@@ -49,6 +52,7 @@ export function TaskPage({
   dataset,
   onBenchmarks,
   onDataset,
+  onResult,
 }: {
   id: string
   /** The dataset it was opened from, for the breadcrumb. */
@@ -56,6 +60,8 @@ export function TaskPage({
   onBenchmarks: () => void
   /** Open a dataset's page, at one of its sections. */
   onDataset: (id: string, at?: string) => void
+  /** Open one of its results. */
+  onResult: (r: TaskResult) => void
 }) {
   const [detail, setDetail] = useState<TaskDetail | null>(null)
   const [missing, setMissing] = useState(false)
@@ -145,8 +151,8 @@ export function TaskPage({
           ]}
         />
       </div>
-      <Section id="bmResults" title="Results">
-        <p className="text-[13px] italic text-muted-fg">No replays yet.</p>
+      <Section id="bmResults" title="Results" sub={detail.results.length ? String(detail.results.length) : undefined}>
+        <ResultsTable results={detail.results} onOpen={onResult} />
       </Section>
       <SessionSection task={t} />
       <Section id="bmReference" title="Reference" sub={t.reference.kind}>

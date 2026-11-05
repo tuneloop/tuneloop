@@ -19,6 +19,9 @@ which registry it is for (AWS keys, or a role, for ECR; a service account for
 GCP; a username and password otherwise). Its credentials never leave Modal.
 `check()` makes sure it exists.
 
+A stream is a binary exec held open, its stdin written and its stdout read,
+over Modal's own channel to the sandbox: it works under `block_network`.
+
 Every call here was checked against the installed SDK (1.6.3), and
 test_sandbox_modal binds each one against its signatures. Two behaviours of
 it that matter here:
@@ -145,6 +148,14 @@ class ModalSandbox:
         finally:
             self._sh('rm -f "$1"', part)
 
+    def stream(self, argv: list[str]) -> ModalStream:
+        sdk = self._provider.sdk
+        try:
+            process = self._sb.exec(*argv, text=False, stderr=sdk.stream_type.StreamType.DEVNULL)
+        except sdk.exception.Error as e:
+            raise SandboxError(f"Modal could not hold {argv[0]!r} open: {e}") from e
+        return ModalStream(process, sdk.exception.Error)
+
     def snapshot(self) -> str:
         try:
             image = self._sb.snapshot_filesystem(timeout=SNAPSHOT_TIMEOUT, ttl=None)
@@ -184,3 +195,36 @@ class ModalSandbox:
         result = self._exec(["bash", "-c", script, "tuneloop", *args], TRANSFER_TIMEOUT)
         if result.code != 0:
             raise SandboxError(f"{script!r} failed in the Modal sandbox: {result.code} {result.stderr.strip()[:500]}")
+
+
+class ModalStream:
+    """A binary exec held open: stdin written and drained, stdout read as it comes."""
+
+    def __init__(self, process, error: type[Exception]):
+        self._process, self._error = process, error
+        self._closed = False
+
+    def send(self, data: bytes) -> None:
+        try:
+            self._process.stdin.write(data)
+            self._process.stdin.drain()
+        except self._error as e:
+            raise OSError(f"Modal: the stream's stdin: {e}") from e
+
+    def chunks(self):
+        try:
+            for chunk in self._process.stdout:
+                if chunk:
+                    yield chunk
+        except self._error:
+            return
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._process.stdin.write_eof()
+            self._process.stdin.drain()
+        except self._error:
+            pass

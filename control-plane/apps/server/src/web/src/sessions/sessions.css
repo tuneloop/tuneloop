@@ -1265,3 +1265,46 @@
   border-color: var(--emerald);
   color: var(--emerald);
 }
+
+/* A replay's result (pages/benchmarks/ResultPage.tsx): the simulated user's decision between agent runs, and the calls
+   its environment answered. Enterprise's `rp-sim` and `rp-env`. */
+.tl-sx .rp-sim {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 14px 0 6px;
+  padding: 7px 10px;
+  border-left: 3px solid var(--emerald);
+  background: var(--paper);
+  border-radius: 0 7px 7px 0;
+  font-size: 12.5px;
+}
+.tl-sx .rp-sim-a {
+  font-weight: 600;
+  color: var(--emerald);
+}
+.tl-sx .rp-sim-w {
+  color: var(--muted);
+}
+.tl-sx .rp-sim-end .rp-sim-a {
+  color: var(--muted);
+}
+.tl-sx .rp-sim-end {
+  border-left-color: var(--line);
+}
+.tl-sx .tool-badge.rp-env {
+  flex: none;
+  font-size: 10px;
+  font-weight: 500;
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: var(--emerald);
+  background: var(--track);
+}
+.tl-sx .tool-badge.rp-env-no_access {
+  color: var(--red);
+}
+.tl-sx .tool-badge.rp-env-related {
+  color: var(--amber);
+}

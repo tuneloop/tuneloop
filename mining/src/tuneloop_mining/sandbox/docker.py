@@ -7,6 +7,10 @@ A sandbox is a container idling in `sleep`, with no network unless asked
 `auto_remove`, so when the sleep ends the container is gone even if nobody
 closed it. A snapshot is `docker commit`, and its reference is the image id.
 
+A stream is a low-level exec with stdin attached, on a socket of its own.
+Without a TTY Docker multiplexes the command's output: each part is an 8-byte
+header (which stream, and how long) and its bytes. `demux` keeps stdout.
+
 Two things the SDK doesn't do for us:
 
   - `exec_run` has no timeout, and reads its output under the client's
@@ -26,9 +30,10 @@ from __future__ import annotations
 import io
 import posixpath
 import shlex
+import socket
 import tarfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 
 import docker
@@ -142,6 +147,19 @@ class DockerSandbox:
             raise SandboxError(f"docker get_archive {directory}: {e}") from e
         return _rebase(raw)
 
+    def stream(self, argv: list[str]) -> DockerStream:
+        try:
+            client = self._provider._connect(CONTROL_TIMEOUT)
+            exec_id = client.api.exec_create(
+                self._container.id, argv, stdin=True, stdout=True, stderr=False, tty=False, workdir="/", user="0"
+            )["Id"]
+            sock = client.api.exec_start(exec_id, socket=True)
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker could not hold {argv[0]!r} open: {e}") from e
+        raw = getattr(sock, "_sock", sock)
+        raw.settimeout(None)  # quiet for as long as nobody calls a model
+        return DockerStream(client, raw)
+
     def snapshot(self) -> str:
         try:
             with closing(self._provider._connect(COMMIT_TIMEOUT)) as client:
@@ -166,6 +184,54 @@ class DockerSandbox:
         result = self.exec(script, timeout=CONTROL_TIMEOUT)
         if result.code != 0:
             raise SandboxError(f"{script!r} failed in the sandbox: {result.code} {result.stderr.strip()}")
+
+
+class DockerStream:
+    """A command held open on an exec's own socket."""
+
+    def __init__(self, client, sock):
+        self._client, self._sock = client, sock
+        self._closed = False
+
+    def send(self, data: bytes) -> None:
+        self._sock.sendall(data)
+
+    def chunks(self) -> Iterator[bytes]:
+        def raw() -> Iterator[bytes]:
+            while True:
+                try:
+                    data = self._sock.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                yield data
+
+        yield from demux(raw())
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_WR)  # the command's stdin ends; its output still drains
+        except OSError:
+            pass
+
+
+def demux(parts: Iterator[bytes]) -> Iterator[bytes]:
+    """Docker's multiplexed exec output, its stdout alone."""
+    buf = bytearray()
+    for part in parts:
+        buf += part
+        while len(buf) >= 8:
+            size = int.from_bytes(buf[4:8], "big")
+            if len(buf) < 8 + size:
+                break
+            kind, data = buf[0], bytes(buf[8 : 8 + size])
+            del buf[: 8 + size]
+            if kind == 1 and data:
+                yield data
 
 
 def _text(data: bytes | None) -> str:

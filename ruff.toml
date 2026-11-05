@@ -7,6 +7,12 @@ src = ["mining/src", "mining/tests", "scripts"]
 # Runs inside the sandbox on the image's own python3, not the mining service's:
 # 3.11 on the default image (node:22-bookworm).
 "mining/src/tuneloop_mining/driver.py" = "py311"
+# A replay's scripts in the candidate's sandbox (docs/task-replay.md §5).
+"mining/src/tuneloop_mining/replay/hook.py" = "py311"
+"mining/src/tuneloop_mining/replay/mcp_stub.py" = "py311"
+"mining/src/tuneloop_mining/replay/codex_catalog.py" = "py311"
+"mining/src/tuneloop_mining/replay/relay_server.py" = "py311"
+"mining/src/tuneloop_mining/replay/frames.py" = "py311"
 
 [lint]
 select = ["E", "W", "F", "I", "B", "UP"]
