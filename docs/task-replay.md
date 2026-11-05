@@ -983,7 +983,11 @@ One PR each:
      CHECKPOINT COMPACTION` message), so Codex's needs a kind of its own. The
      Docker tests reach a stub, not the gateway, so they never check it.
 6. **Deploy.**
-   - The `replay` Deployment, and notes in `deploy/k8s/MINING.md`.
+   - The `replay` Deployment (`deploy/k8s/replay.yaml`), and notes in
+     `deploy/k8s/MINING.md`. *Built.* `deploy.sh` builds it with mining and
+     rolls it after the gateway, only while `busy --replay` says it holds no
+     cell, comparison or harness layer (the user's call, as for mining); a busy
+     one keeps its image, and `--only replay --skip-build` rolls it later.
    - Then a first real run, which is the user's call since it spends money:
      a small slice of a prod dataset with two or three models. It doubles as
      the grader's calibration pass (enterprise's REPLAY_V2, "Calibration

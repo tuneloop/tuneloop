@@ -19,14 +19,16 @@
 # dirty tree, so "this commit" is one thing -- but the data plane and the
 # control plane can each be skipped when only the other changed, which is most
 # days. Mining belongs to the data plane: it reads the tables the gateway's
-# migrations make, and it runs this commit's `router`.
+# migrations make, and it runs this commit's `router`. Task replay's worker
+# (`replay`) runs the mining image, in a Deployment of its own.
 #
 # Usage:
 #   deploy/deploy.sh                    build, push, roll out, verify -- all
 #   deploy/deploy.sh --dry-run          print what it would do and stop
 #   deploy/deploy.sh --skip-build       roll out the images already in ECR
 #   deploy/deploy.sh --only gateway     the data plane: gateway, workers, mining
-#   deploy/deploy.sh --only mining      mining alone, on the router already in ECR
+#   deploy/deploy.sh --only mining      mining and replay, on the router already in ECR
+#   deploy/deploy.sh --only replay      the replay worker alone, on the router in ECR
 #   deploy/deploy.sh --only control-plane   leave the data plane alone
 
 set -euo pipefail
@@ -57,8 +59,8 @@ while [ $# -gt 0 ]; do
     --only)
       shift
       case "${1:-}" in
-        gateway|control-plane|mining) ONLY="$1" ;;
-        *) echo "--only takes 'gateway', 'mining' or 'control-plane'" >&2; exit 2 ;;
+        gateway|control-plane|mining|replay) ONLY="$1" ;;
+        *) echo "--only takes 'gateway', 'mining', 'replay' or 'control-plane'" >&2; exit 2 ;;
       esac
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -68,6 +70,8 @@ done
 
 do_gateway()       { [ -z "$ONLY" ] || [ "$ONLY" = gateway ]; }
 do_mining()        { [ -z "$ONLY" ] || [ "$ONLY" = gateway ] || [ "$ONLY" = mining ]; }
+# The replay worker runs the mining image: built whenever either rolls.
+do_replay()        { do_mining || [ "$ONLY" = replay ]; }
 do_control_plane() { [ -z "$ONLY" ] || [ "$ONLY" = control-plane ]; }
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -159,7 +163,7 @@ if ! $SKIP_BUILD; then
     run docker buildx build "${CP_BUILD_ARGS[@]}"
   fi
 
-  if do_mining; then
+  if do_replay; then
     # On the router this run just pushed, so the `router` mining runs is the
     # one whose migrations the gateway applies. `--only mining` builds on the
     # one already deployed instead: :latest, since there is no router image
@@ -191,7 +195,7 @@ if ! $SKIP_BUILD; then
         --repository-name "${CP_ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the control-plane build did not push"; }
-    do_mining && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
+    do_replay && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
         --repository-name "${MINING_ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the mining build did not push"; }
@@ -267,6 +271,36 @@ if do_mining; then
   fi
 fi
 
+REPLAY_LEFT=""
+if do_replay; then
+  # After the gateway: its migrations make the replay tables, and its model
+  # listing carries each model's window, which a cell sizes its candidate by.
+  #
+  # Not while it holds anything, as mining: a restart strands each cell it is
+  # in until its lease lapses (45 minutes), and what the cell spent so far is
+  # lost; its sandbox runs on to its own timeout. So it is asked first (`busy
+  # --replay` exits 3 while any cell, comparison or harness layer is held). A
+  # busy one keeps its image, and this says how to roll it later.
+  BUSY_RC=0
+  if ! $DRY_RUN && kubectl get deployment/replay -n "$NAMESPACE" >/dev/null 2>&1; then
+    BUSY_LINE=$(kubectl exec -n "$NAMESPACE" deployment/replay -- python -m tuneloop_mining busy --replay 2>&1) \
+      || BUSY_RC=$?
+    case "$BUSY_RC" in
+      0) ;;
+      3) REPLAY_LEFT="$BUSY_LINE" ;;
+      *) echo "   could not ask replay what it holds (exit $BUSY_RC), so rolling it:"
+         printf '%s\n' "$BUSY_LINE" | sed 's/^/     /' ;;
+    esac
+  fi
+  if [ -n "$REPLAY_LEFT" ]; then
+    echo "   replay left on its current image -- $REPLAY_LEFT"
+  else
+    run kubectl apply -f deploy/k8s/replay.yaml
+    run kubectl rollout restart deployment/replay -n "$NAMESPACE"
+    run kubectl rollout status deployment/replay -n "$NAMESPACE" --timeout=5m
+  fi
+fi
+
 if do_control_plane; then
   # **After the gateway, and the order is load-bearing on a fresh database.**
   # The control plane's migrate init container refuses a database where
@@ -339,6 +373,15 @@ if do_mining && [ -z "$MINING_LEFT" ]; then
   echo "   $MINING_SAYS"
 fi
 
+if do_replay && [ -z "$REPLAY_LEFT" ]; then
+  echo
+  # Reaching Postgres with this image's code: `busy --replay` reads the replay tables.
+  echo "-- replay, asked what it holds"
+  REPLAY_SAYS=$(kubectl exec -n "$NAMESPACE" deployment/replay -- python -m tuneloop_mining busy --replay 2>&1) \
+    || [ $? -eq 3 ] || die "the replay worker cannot read its tables: $REPLAY_SAYS"
+  echo "   $REPLAY_SAYS"
+fi
+
 if do_control_plane; then
   echo
   echo "-- control-plane migrations the init container applied"
@@ -372,6 +415,10 @@ say "deployed — $COMMIT"
 if [ -n "$MINING_LEFT" ]; then
   printf '\033[33mmining was busy and is still on its previous image.\033[0m Once it is idle:\n'
   echo "  deploy/deploy.sh --only mining --skip-build"
+fi
+if [ -n "$REPLAY_LEFT" ]; then
+  printf '\033[33mreplay was busy and is still on its previous image.\033[0m Once it is idle:\n'
+  echo "  deploy/deploy.sh --only replay --skip-build"
 fi
 cat <<'NEXT'
 Shadow-mode columns land on traffic served from now on. After a real session

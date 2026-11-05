@@ -36,7 +36,7 @@ one repository, and `deploy/deploy.sh` builds and rolls all three.
 | | Image | Built from | Runs |
 |---|---|---|---|
 | data plane | `tuneloop-router` | `Dockerfile` | `tuneloop-gateway`, `router migrate`, and `router classify` as a one-off Job |
-| data plane | `tuneloop-mining` | `mining/Dockerfile`, on the router image of the same commit | the mining service, with that `router` for labelling turns with each organization's classifier |
+| data plane | `tuneloop-mining` | `mining/Dockerfile`, on the router image of the same commit | the mining service, with that `router` for labelling turns with each organization's classifier; and task replay's worker, in a Deployment of its own |
 | control plane | `tuneloop-control-plane` | `control-plane/Dockerfile` | the Fastify API + the built SPA, and its own migrator |
 
 Separate because they are separate languages with independent release
@@ -152,9 +152,10 @@ The restart is required, not hygiene: `secretKeyRef` values are injected at
 container start, so a Secret change never reaches a running pod on its own.
 
 Either half alone: `deploy/deploy.sh --only gateway` (the data plane, mining
-included) or `--only control-plane`. `--only mining` rebuilds and rolls mining
-alone, on the router image already in ECR. Mining is rolled only while idle:
-a busy one keeps its image, and the script ends by saying how to roll it.
+and replay included) or `--only control-plane`. `--only mining` rebuilds and
+rolls mining and the replay worker, on the router image already in ECR, and
+`--only replay` the replay worker alone. Each is rolled only while idle: a
+busy one keeps its image, and the script ends by saying how to roll it.
 
 ### The control plane goes after the gateway
 

@@ -118,6 +118,47 @@ deploy/deploy.sh --only mining --skip-build
 `--only mining` alone rebuilds the mining image on the router image already in
 ECR (`:latest`), for a change to `mining/` only.
 
+## Task replay
+
+Task replay's worker ([`replay.yaml`](replay.yaml); design in
+`docs/task-replay.md`) runs the cells of the runs started from a dataset's
+"Run models": a frozen task replayed by a candidate model in Claude Code,
+Codex, opencode or pi, graded, then judged against the other models on the
+same tasks and rated. It is the mining image in a Deployment of its own, with
+the same ServiceAccount, so it needs nothing beyond sections 1, 2 and 5:
+
+- **Sandboxes on Modal** (or Docker). A cell's sandbox has no network: the
+  harness's calls come back over the provider's exec stream to the worker,
+  which sends them to the gateway on the organization's Mining key. Kubernetes
+  sandboxes have no such stream yet, so an organization on them can't run
+  models.
+- **The worker reaches the gateway's Service and Modal's API.** Nothing has to
+  reach the sandbox, and the sandbox reaches nothing.
+- **The models**, picked per run from those the organization's published
+  configuration serves. The grader, simulated user and environment agent
+  default to the mining model, and the judges to the Benchmarks tab's judge
+  panel (the mining model when none is chosen). All are asked on the Mining
+  key and show on Usage under it, marked `x-tuneloop-synthetic: replay` so
+  they are never mined.
+- **The sandbox cap** on the Benchmarks tab counts mining's sandboxes and
+  replay's together: snapshots, verifications, harness layers, cells and
+  judgments.
+
+The first cell of a task makes its harness layer: a sandbox from the task's
+snapshot, with network, that installs every harness at its pinned version and
+is snapshotted, once per task and harness bundle. Every later cell of that task
+starts from it.
+
+`deploy.sh` rolls the worker after the gateway, whose migrations make its
+tables and whose model listing carries each model's window, and only while it
+holds nothing: it asks `python -m tuneloop_mining busy --replay`, as it asks
+mining. A busy one keeps its image (a cell runs for up to three hours, and a
+restart loses what it spent); roll it once it's idle:
+
+```bash
+deploy/deploy.sh --only replay --skip-build
+```
+
 ## The first datasets
 
 Mining starts from rebuilt sessions. A release that bumps the session parser

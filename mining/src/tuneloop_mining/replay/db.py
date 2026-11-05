@@ -624,3 +624,24 @@ def calls_captured(conn, org_id: str, cell_id: str, part: str) -> int:
 
 def _json(value) -> str | None:
     return None if value is None else json.dumps(value)
+
+
+_IN_FLIGHT = [
+    ("cells", "replay_cells", LEASE_S),
+    ("comparisons", "replay_comparisons", JUDGE_LEASE_S),
+    ("harness layers", "replay_images", LAYER_LEASE_S),
+]
+
+
+def in_flight(conn) -> dict[str, int]:
+    """The replay worker's claims whose leases hold, by kind, leaving out kinds with none: what a restart would
+    strand until each lease lapses (`busy --replay`)."""
+    held = {}
+    for kind, table, lease_s in _IN_FLIGHT:
+        n = conn.execute(
+            f"select count(*) from {table} where status = 'running' and claimed_at > now() - make_interval(secs => %s)",
+            (lease_s,),
+        ).fetchone()[0]
+        if n:
+            held[kind] = n
+    return held
