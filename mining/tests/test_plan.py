@@ -127,7 +127,9 @@ def test_a_fetch_is_taken_offline_wherever_it_is_on_the_line():
     )
     assert chained["command"] == "cd /r && __tr_fetched && git worktree add .claude/worktrees/x -b x"
     assert chained["fetch"] is True
-    piped = step(call("Bash", "shell", {"command": "git -C /r fetch origin main 2>&1 | tail -3; git log -1 origin/main"}))
+    piped = step(
+        call("Bash", "shell", {"command": "git -C /r fetch origin main 2>&1 | tail -3; git log -1 origin/main"})
+    )
     assert piped["command"] == "__tr_fetched -C /r 2>&1 | tail -3; git log -1 origin/main"
     for other in ("git fetch-pack x", "echo 'git fetch origin'", "git log --grep fetch"):
         assert "fetch" not in step(call("Bash", "shell", {"command": other})), other
