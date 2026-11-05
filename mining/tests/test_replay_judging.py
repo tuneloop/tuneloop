@@ -130,8 +130,9 @@ def test_a_pair_judged_before_is_not_queued_again_and_a_cell_a_later_run_redid_r
     judging.close(conn)
     s = lambda m: pairwise.side_key(m, CC)  # noqa: E731
     new = [(frozenset((a, b)), run) for _, a, b, _, status, run in comparisons(conn) if status == "queued"]
-    assert sorted(new, key=str) == sorted(
-        [(frozenset((s(OPUS), s(HAIKU))), "run_2"), (frozenset((s(SONNET), s(HAIKU))), "run_2")], key=str
+    by_members = lambda pair: (sorted(pair[0]), pair[1])  # noqa: E731  (a frozenset's str follows the hash seed)
+    assert sorted(new, key=by_members) == sorted(
+        [(frozenset((s(OPUS), s(HAIKU))), "run_2"), (frozenset((s(SONNET), s(HAIKU))), "run_2")], key=by_members
     )
     run_with(conn, "run_3", [SONNET], ["tr-1"], kept, {})  # sonnet again: its newer cell is the side now
     conn.execute("update replay_comparisons set status = 'ok', preference = 'tie' where status = 'queued'")
