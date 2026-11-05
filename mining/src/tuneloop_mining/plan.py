@@ -32,17 +32,13 @@ from datetime import UTC, datetime
 from . import rules
 from .mirror import Mirror
 from .reach import segments
-from .session import Call, command_of, edit_pairs, unix
+from .session import Call, command_of, edit_pairs, numbered_lines, unix
 
 _COMMIT_LINE = re.compile(r"^\[([^\]\s]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\]", re.M)
 _PULL = re.compile(r"^\s*(?:cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*&&\s*)?git\s+pull\b[^;&|\n]*$")
 _UPDATING = re.compile(r"^Updating ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})$", re.M)
 _CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
 _CREATED = re.compile(r"Created worktree at (\S+?) on branch (\S+?)\.(?:\s|$)")
-_REMINDER = re.compile(r"\n*<system-reminder>.*?</system-reminder>\s*", re.S)
-_NUMBERED = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$")
-_OPENCODE_LINE = re.compile(r"^(\d+): ?(.*)$")
-_OPENCODE_END = re.compile(r"\(End of file - total (\d+) lines\)")
 # The harness does not call a line failed when it ends in one of these with exit 1 (no match, a difference, false).
 _NO_MATCH_IS_OK = {"grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "test", "["}
 _NO_FILES = {
@@ -201,7 +197,7 @@ def _read(call: Call, ctx: Context) -> dict:
     raw = _path(call)
     if call.is_error or raw is None:
         return {"kind": "skip", "why": "not a text read"}
-    lines, total = _numbered(call.result, ctx.source)
+    lines, total = numbered_lines(call.result, ctx.source)
     if not lines:
         return {"kind": "skip", "why": "not a text read"}
     step = {
@@ -214,33 +210,6 @@ def _read(call: Call, ctx: Context) -> dict:
     if total is not None:
         step["total"] = total
     return step
-
-
-def _numbered(text: str, source: str) -> tuple[list[tuple[int, str]], int | None]:
-    """The lines a read showed, with their numbers, and the file's length when
-    the agent said it reached the end. Numbers must run on, or it isn't one."""
-    total = None
-    if source == "opencode":
-        if "<type>file</type>" not in text or "<content>" not in text:
-            return [], None
-        body = text.split("<content>", 1)[1].split("</content>", 1)[0]
-        if m := _OPENCODE_END.search(body):
-            total = int(m.group(1))
-        pattern, rows = _OPENCODE_LINE, body.strip("\n").split("\n")
-    else:
-        pattern, rows = _NUMBERED, _REMINDER.sub("\n", text).rstrip("\n").split("\n")
-    out = []
-    for row in rows:
-        m = pattern.match(row)
-        if not m:
-            if out:
-                break  # what follows the lines: opencode's end marker, a note
-            continue
-        n = int(m.group(1))
-        if out and n != out[-1][0] + 1:
-            break
-        out.append((n, m.group(2)))
-    return out, total
 
 
 def _shell(call: Call, ctx: Context) -> dict:

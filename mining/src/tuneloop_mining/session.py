@@ -16,6 +16,11 @@ from datetime import datetime
 
 _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
 _TRAILING = re.compile(r"[ \t]+\n")
+# A Read result's lines: Claude Code's (`     1→x`, or a tab), opencode's (`1: x`, then its end marker).
+_READ_REMINDER = re.compile(r"\n*<system-reminder>.*?</system-reminder>\s*", re.S)
+_NUMBERED = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$")
+_OPENCODE_LINE = re.compile(r"^(\d+): ?(.*)$")
+_OPENCODE_END = re.compile(r"\(End of file - total (\d+) lines\)")
 # A Fernet token: version byte 0x80 and then a timestamp, in base64.
 _ENCRYPTED = "gAAAAA"
 
@@ -150,6 +155,33 @@ def applied(text: str | None, call: Call) -> str | None:
         if old:
             text = text.replace(old, new, -1 if every else 1)
     return text
+
+
+def numbered_lines(text: str, source: str) -> tuple[list[tuple[int, str]], int | None]:
+    """The lines a Read showed, with their numbers, and the file's length when
+    the agent said it reached the end. Numbers must run on, or it isn't one."""
+    total = None
+    if source == "opencode":
+        if "<type>file</type>" not in text or "<content>" not in text:
+            return [], None
+        body = text.split("<content>", 1)[1].split("</content>", 1)[0]
+        if m := _OPENCODE_END.search(body):
+            total = int(m.group(1))
+        pattern, rows = _OPENCODE_LINE, body.strip("\n").split("\n")
+    else:
+        pattern, rows = _NUMBERED, _READ_REMINDER.sub("\n", text).rstrip("\n").split("\n")
+    out = []
+    for row in rows:
+        m = pattern.match(row)
+        if not m:
+            if out:
+                break  # what follows the lines: opencode's end marker, a note
+            continue
+        n = int(m.group(1))
+        if out and n != out[-1][0] + 1:
+            break
+        out.append((n, m.group(2)))
+    return out, total
 
 
 def result_text(raw) -> str:

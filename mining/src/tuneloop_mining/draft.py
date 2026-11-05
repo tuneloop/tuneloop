@@ -31,9 +31,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import rules
-from .outside import Files, handles_credentials, reached, write_guess, write_settled, written
+from .outside import Files, handles_credentials, heredoc_writes, reached, write_guess, write_settled, written
 from .reach import External
-from .session import Call, Document, Turn, command_of
+from .session import Call, Document, Turn, command_of, path_of
 from .snapshot import CODE_TYPES
 from .spec import (
     SPEC_VERSION,
@@ -48,7 +48,7 @@ from .spec import (
     TaskSpec,
 )
 
-DRAFT_VERSION = 1
+DRAFT_VERSION = 2  # 2: reads and writes of files outside the checkouts are captured
 REPLY_CLIP = 2000
 
 _IMAGE = re.compile(r"\[Image #\d+\]|\.(png|jpe?g|gif|webp)\b", re.I)
@@ -62,6 +62,10 @@ _ANSWERED = re.compile(r'"((?:[^"\\]|\\.)+)"="((?:[^"\\]|\\.)*)"')
 _LISTED = re.compile(r'^- "(.+?)"\n\s+Answer: (.+)$', re.M)
 _PATH = re.compile(r"(?<![\w.~/-])(?:~|/)[^\s'\"`,;()<>|&]*")
 _HOME = re.compile(r"^/(?:Users|home)/[^/]+(?=/|$)")
+# The files a patch envelope (Codex's, opencode's apply_patch) adds, changes, deletes or moves to.
+_PATCH_FILE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$", re.M)
+# What Read shows as more than lines (`replay/hook.py`'s NOT_TEXT): nothing a replay plays back.
+_NOT_TEXT = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|ico|pdf|ipynb)$", re.I)
 
 
 @dataclass
@@ -229,11 +233,49 @@ def _label(scope: tuple[str, frozenset[str]]) -> str:
     return scope[0] + (f" ({', '.join(sorted(scope[1])[:3])})" if scope[1] else "")
 
 
+def _tilde(path: str) -> str:
+    """A path as a scope names it: below the home folder, from `~` (`_scope`)."""
+    return _HOME.sub("~", path)
+
+
+def _resolve(raw: str, snap: Snapshot) -> str:
+    """A path a call names, made absolute: `~` is the session's home, and a
+    relative one is from where the session ran."""
+    home = _HOME.match(snap.root)
+    if raw.startswith("~/") and home:
+        raw = home.group(0) + raw[1:]
+    return os.path.normpath(os.path.join(snap.cwd, raw))
+
+
+def file_access(call: Call, snap: Snapshot) -> tuple[bool, list[str]] | None:
+    """(whether it wrote, the files outside every checkout it reached) for a
+    call that reads or writes files by name: a file tool's own path (a Read, a
+    Write, an Edit), a patch's files, or the files a shell line writes from a
+    heredoc. None when it reaches none outside. These are as much the
+    developer's machine as what a shell read of them reaches."""
+    if call.action == "file_read":
+        raw = path_of(call)
+        write, paths = False, [raw] if raw and not _NOT_TEXT.search(raw) else []
+    elif call.action == "file_write":
+        # A patch: Codex's (its input, the shell's too: `crates/core/src/session/codex.rs` `input_of`), opencode's.
+        patch = call.input if isinstance(call.input, str) else call.input.get("patchText")
+        raw = path_of(call)
+        write, paths = True, [raw] if raw else _PATCH_FILE.findall(patch if isinstance(patch, str) else "")
+    elif call.action == "shell":
+        here = Files._here(call, snap.cwd)
+        write, paths = True, [p for p, _, _ in heredoc_writes(command_of(call), here)]
+    else:
+        return None
+    out = [p for p in dict.fromkeys(_resolve(raw, snap) for raw in paths) if snap.holding(p) is None]
+    return (write, out) if out else None
+
+
 def captured(
-    calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict], writes: dict[str, bool]
+    calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict], writes: dict[str, bool], snap: Snapshot
 ) -> list[CapturedCall]:
     """Calls to systems the sandbox lacks, from (turn, in_task, call) in order;
-    `classes` and `writes` are what classify-calls found.
+    `classes` and `writes` are what classify-calls found. A file outside every
+    checkout of `snap` is one such system per path (`file_access`).
 
     A replay refuses every write the candidate tries, so the world it meets is
     the one at the task's start. Per system, a read is played back only when it
@@ -249,8 +291,14 @@ def captured(
         ext = rules.outside(call.name, call.action, cmd)
         if ext is None and (f := classes.get(call.id)) and f.get("outside", True) and f.get("kind", "none") != "none":
             ext = External(f["kind"], f.get("what") or f["kind"], bool(f.get("write")))
+        files = file_access(call, snap) if ext is None else None
+        if files:
+            ext = External("outside-files", call.name, files[0])
         if ext is None or handles_credentials(call):
             continue  # not outside; or a recording that would carry credentials, which no task ships
+        if files:
+            rows.append((turn, in_task, call, ext, files[0], [("outside-files", frozenset(map(_tilde, files[1])))]))
+            continue
         # The model's judgment; else the rules', where they settle it (and so never
         # asked the model); else what the call's kind suggests.
         settled = write_settled(call, ext)
@@ -378,7 +426,7 @@ def draft(
         input=Input(message, [Issue(i.kind, rules.redact(i.detail)) for i in input_issues(text, snap, present)]),
         prefix=prefix,
         replay=script,
-        captured_calls=captured(calls, classes, writes),
+        captured_calls=captured(calls, classes, writes, snap),
         reference=reference,
         provenance=Provenance("draft", f"draft v{DRAFT_VERSION}"),
     )

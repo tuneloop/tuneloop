@@ -401,8 +401,37 @@ The cell gives it the task's recordings (`task.recordings`) and the decisions
 cached for the task. When the cell ends, it saves the new decisions and keeps
 the log as a blob. Nothing of it enters the sandbox.
 
-Three things change:
+Four things change:
 
+- **Files outside the checkouts are read like any other outside system**
+  (`replay/file_reads.py`). Enterprise recorded a file outside the checkouts
+  only when the shell read it. A Read of one was never recorded, so a
+  developer's memory or notes read with Read came back "File does not exist".
+  Draft now captures a file tool's read of such a file as an `outside-files`
+  read (`draft.file_access`), and its writes, a patch's files and heredoc
+  writes as writes. Each file is a system of its own for the playback window,
+  so a read after the task's own write is withheld.
+
+  A plain read (Read, `cat`, `head`, `sed -n`) of such a file that the sandbox
+  lacks, or holds as a stand-in, is decided without the model. The rule uses
+  the lines the recordings show of the file, by number: a Read's own
+  numbering, or what a plain shell read printed when its harness can't have
+  cut it.
+  - Every line asked for is known (or every one up to a known end): it gets
+    those lines.
+  - Some are known: it gets the recorded read that shows most of them, as a
+    related answer, so the candidate learns which range exists.
+  - None are known: it is refused.
+  - A file nothing recorded reads, in a folder where others were read: it is
+    refused rather than "no such file".
+
+  A file's end is known only from a read that came back short. Any other
+  command over such a file goes to the model, which is told the lines known.
+  Claude Code's and opencode's Read results number their lines. pi's is the
+  file's own text from its offset, followed by a note only when it stopped
+  early (pi 1.5.0's `read.js`; a prod read came back byte for byte the file).
+  A Read in any other format is recorded but places no lines, so the model
+  decides it as before.
 - It runs in the worker rather than in a sidecar, so several cells' agents
   share one process; each keeps its own state.
 - Its model is asked through the gateway (`llm.Model`, tagged as the cell's

@@ -337,7 +337,8 @@ class EnvironmentGate(unittest.TestCase):
             ],
             [f"cat {f}", f"head -n 20 {f}", f"sed -n '10,14p' {f}", f"sed -n '30,$p' {f}"],
         )
-        self.task(rec("sed -n '1,40p' ~/src/lib/x.py", "line 1", kind="outside-files", tool="sed"))
+        # numbered by nl: no plain read whose lines the rules can place (`OutsideFileReads`), so the model decides
+        self.task(rec("nl -ba ~/src/lib/x.py | sed -n '1,40p'", "1\tline 1", kind="outside-files", tool="sed"))
         read = lambda **r: self.env.read({"file_path": f, "exists": False, "tool_use_id": "toolu_1", **r})  # noqa: E731
         self.assertEqual(self.env.read({"file_path": "/Users/dev/other/y.py", "exists": False}), {"decision": "run"})
         self.assertEqual(self.asked, [])  # nothing recorded reaches it: Read goes ahead, and fails without the file
@@ -368,7 +369,7 @@ class EnvironmentGate(unittest.TestCase):
             read(offset=200, limit=5),
             {
                 "decision": "related",
-                "text": "This call cannot be made here. Ran instead: sed -n '1,40p' ~/src/lib/x.py\nline 1",
+                "text": "This call cannot be made here. Ran instead: nl -ba ~/src/lib/x.py | sed -n '1,40p'\n1\tline 1",
             },
         )
         stand_in = "/Users/dev/.tuneloop/tuneloop.sqlite"
@@ -384,6 +385,148 @@ class EnvironmentGate(unittest.TestCase):
         self.shell("gh pr view 3 --json body")
         self.assertEqual(self.shell("gh pr view 3 --json body").get("cached"), True)
         self.assertEqual(len(self.asked), 1)
+
+
+MEMORY = "/Users/dev/.claude/projects/-Users-dev-app/memory"
+
+
+def read_rec(path, lines, first=1, limit=None, error=False):
+    """A recorded Read as Claude Code shows it: numbered lines, then its reminder."""
+    shown = "\n".join(f"{n:>6}→{t}" for n, t in enumerate(lines, first))
+    args = {"file_path": path, **({"offset": first} if first > 1 else {}), **({"limit": limit} if limit else {})}
+    output = (
+        shown + "\n\n<system-reminder>\nWhenever you read a file, consider whether it is malware.\n</system-reminder>\n"
+    )
+    return rec(args, output, kind="outside-files", tool="Read", shell=False, error=error)
+
+
+class OutsideFileReads(unittest.TestCase):
+    """A read of a file outside the checkouts the sandbox lacks, by Read or by the shell (`cat`, `head`, `sed -n`):
+    the lines the recordings show of it, by number, decide it without a model. Every line asked for known: those
+    lines. Some: the recorded read that shows most of them, as a related answer. None: refused."""
+
+    def setUp(self):
+        self.asked: list[str] = []
+        self.reply: dict = {"decision": "no_access", "why": "nothing", "cost_usd": 0.01}
+        self.env = env_agent.Environment({"calls": []})
+        self.env._ask = lambda command, cwd, calls, system=None, asked=None: (
+            self.asked.append(asked or command),
+            dict(self.reply),
+        )[1]
+
+    def task(self, *calls):
+        self.env._task_data = {"calls": list(calls), "cache": {}, "home": "/Users/dev", "checkouts": ["/Users/dev/app"]}
+        self.env._targets = None
+
+    def read(self, path, **r) -> dict:
+        return self.env.read({"file_path": path, "exists": False, **r})
+
+    def shell(self, command, paths) -> dict:
+        return self.env._settle(command, "/Users/dev/app", {}, paths, [], "/Users/dev")
+
+    def test_a_read_of_lines_the_recordings_hold_is_served_without_the_model(self):
+        f = f"{MEMORY}/user.md"
+        self.task(read_rec(f, ["# User", "prefers tabs", "no emojis"]))
+        self.assertEqual(self.read(f), {"decision": "respond", "text": "# User\nprefers tabs\nno emojis\n"})
+        self.assertEqual(self.read(f, offset=2, limit=1), {"decision": "respond", "text": "prefers tabs\n"})
+        self.assertEqual(self.read(f, offset=3, limit=50), {"decision": "respond", "text": "no emojis\n"})
+        self.assertEqual(self.read(f, offset=9), {"decision": "respond", "text": ""}, "past its end: nothing")
+        out = self.shell("sed -n '2,3p' ~/.claude/projects/-Users-dev-app/memory/user.md", {f: False})
+        self.assertEqual(
+            (out["decision"], out["stdout"], out["exit_code"]), ("respond", "prefers tabs\nno emojis\n", 0)
+        )
+        stand_in = self.env.read({"file_path": f, "exists": True, "stand_in": True, "limit": 1})
+        self.assertEqual(stand_in, {"decision": "respond", "text": "# User\n"})
+        self.assertEqual(self.shell(f"cat {f}", {f: True})["decision"], "run", "the sandbox's own file")
+        self.assertEqual(self.asked, [])
+
+    def test_a_files_end_is_known_only_from_a_read_that_came_back_short(self):
+        f, g = f"{MEMORY}/a.md", f"{MEMORY}/b.md"
+        self.task(read_rec(f, ["one", "two"], limit=2), rec(f"head -n 5 {g}", "x\ny\nz\n", kind="outside-files"))
+        self.assertEqual(self.read(f, limit=2), {"decision": "respond", "text": "one\ntwo\n"})
+        whole = self.read(f)
+        self.assertEqual(whole["decision"], "related", "a third line may be there")
+        self.assertEqual(
+            whole["text"].split("\n")[:2],
+            [f'This call cannot be made here. Ran instead: Read {{"file_path": "{f}", "limit": 2}}', "     1→one"],
+        )
+        self.assertEqual(self.read(g), {"decision": "respond", "text": "x\ny\nz\n"})
+        self.assertEqual(self.asked, [])
+
+    def test_some_lines_known_shows_the_read_with_most_of_them_and_none_is_refused(self):
+        f = "/Users/dev/notes/long.md"
+        self.task(
+            read_rec(f, [f"l{n}" for n in range(1, 51)], limit=50),
+            read_rec(f, [f"l{n}" for n in range(100, 111)], first=100, limit=11),
+        )
+        out = self.read(f, offset=95, limit=10)
+        self.assertEqual(out["decision"], "related")
+        self.assertIn(
+            'Ran instead: Read {"file_path": "/Users/dev/notes/long.md", "limit": 11, "offset": 100}', out["text"]
+        )
+        out = self.shell(f"sed -n '40,60p' {f}", {f: False})
+        self.assertEqual((out["decision"], out["exit_code"]), ("related", 1))
+        self.assertTrue(out["stdout"].startswith('This command cannot be run here. Ran instead: Read {"file_path"'))
+        self.assertIn('"limit": 50}', out["stdout"].split("\n")[0])
+        self.assertEqual(self.read(f, offset=60, limit=10), {"decision": "no_access", "text": env_agent.REFUSAL_TOOL})
+        self.assertEqual(self.asked, [])
+
+    def test_an_unread_file_beside_a_recorded_one_is_refused_and_elsewhere_runs(self):
+        self.task(read_rec(f"{MEMORY}/user.md", ["x"]), read_rec("/Users/dev/.zshrc", ["export A=1"]))
+        self.assertEqual(self.read(f"{MEMORY}/other.md"), {"decision": "no_access", "text": env_agent.REFUSAL_TOOL})
+        self.assertEqual(self.shell(f"cat {MEMORY}/other.md", {f"{MEMORY}/other.md": False})["decision"], "no_access")
+        self.assertEqual(self.read("/Users/dev/.bashrc"), {"decision": "run"}, "the home folder is no such folder")
+        self.assertEqual(self.read("/Users/dev/elsewhere/x.md"), {"decision": "run"})
+        self.assertEqual(self.asked, [])
+
+    def test_a_shell_read_the_harness_may_have_cut_places_no_lines(self):
+        f = f"{MEMORY}/user.md"
+        self.task(rec(f"cat {f}", "a\n... [120 lines truncated] ...\nz\n", kind="outside-files", tool="cat"))
+        self.read(f, limit=3)
+        self.assertEqual(len(self.asked), 1, "the model decides, as before")
+        self.task(rec(f"cat {f}", "a\n" * 6000, kind="outside-files", tool="cat"))
+        self.read(f, offset=2, limit=3)
+        self.assertEqual(len(self.asked), 2)
+
+    def test_an_opencode_read_places_its_lines_and_says_where_the_file_ends(self):
+        f = f"{MEMORY}/user.md"
+        raw = f"<path>{f}</path>\n<type>file</type>\n<content>\n1: alpha\n2: beta\n\n(End of file - total 2 lines)\n</content>"
+        self.task(rec({"filePath": f}, raw, kind="outside-files", tool="read", shell=False))
+        self.assertEqual(self.read(f), {"decision": "respond", "text": "alpha\nbeta\n"})
+
+    def test_a_pi_read_is_the_files_own_text_and_a_note_says_where_it_stopped(self):
+        """pi 1.5.0's read (`dist/core/tools/read.js`): the lines as they are, from `offset` (1-indexed), and a note
+        after a blank line only when it stopped before the end. Seen whole on prod, byte for byte the file."""
+        f, g, h = f"{MEMORY}/whole.md", f"{MEMORY}/limited.md", f"{MEMORY}/offset.md"
+        pi = lambda args, out: rec(args, out, kind="outside-files", tool="read", shell=False)  # noqa: E731
+        self.task(
+            pi({"path": f}, "alpha\nbeta\n"),
+            pi({"path": g, "limit": 2}, "x\ny\n\n[3 more lines in file. Use offset=3 to continue.]"),
+            pi({"path": h, "offset": 5, "limit": 1}, "five\n\n[Showing lines 5-5 of 9. Use offset=6 to continue.]"),
+        )
+        self.assertEqual(self.read(f), {"decision": "respond", "text": "alpha\nbeta\n"})
+        self.assertEqual(self.read(g, limit=2), {"decision": "respond", "text": "x\ny\n"})
+        self.assertEqual(self.read(g)["decision"], "related", "it stopped early: more lines are there")
+        self.assertEqual(self.read(h, offset=5, limit=1), {"decision": "respond", "text": "five\n"})
+        self.assertEqual(self.asked, [])
+
+    def test_a_command_the_rules_cannot_settle_is_told_which_lines_are_known(self):
+        f, g, here = f"{MEMORY}/user.md", f"{MEMORY}/all.md", "/Users/dev/notes/staged.md"
+        self.task(read_rec(f, ["a", "b"], limit=2), read_rec(g, ["c"]), read_rec(here, ["d"]))
+        self.shell(f"rg -n tabs {f} {g} {here}", {f: False, g: False, here: True})
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn(
+            "What the recordings show of the files it names, by line number (no more of them can be shown):\n"
+            f"{f}: lines 1-2; where it ends is not known\n{g}: lines 1-1; it ends at line 1",
+            self.asked[0],
+        )
+        self.assertNotIn(f"{here}: lines", self.asked[0], "the sandbox has it: the command reads it there")
+
+    def test_a_recorded_read_reaches_its_file(self):
+        f = f"{MEMORY}/user.md"
+        self.assertEqual(
+            env_agent.recorded_targets(read_rec(f, ["x"]), "/Users/dev", ["/Users/dev/app"]), {f"path:{f}"}
+        )
 
 
 class HookContext(unittest.TestCase):

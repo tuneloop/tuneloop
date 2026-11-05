@@ -222,7 +222,7 @@ def test_a_call_that_reads_or_shows_credentials_is_never_captured():
             Call("c", "Bash", "shell", {"command": "source .env && psql -c 'select 1'"}, " 1", False, 1.0, None, 2),
         ),
     ]
-    assert [c.tool_id for c in captured(calls, {}, {})] == ["c"]
+    assert [c.tool_id for c in captured(calls, {}, {}, SNAP)] == ["c"]
 
 
 def test_answers_read_every_form_the_harness_writes():
@@ -268,10 +268,10 @@ def test_a_write_the_rules_settle_is_a_write_in_the_playback_windows():
         (1, True, shell_call("w", "gh api repos/o/r/issues -f title=bug")),
         (1, True, shell_call("r", "gh api repos/o/r/issues")),
     ]
-    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {}, SNAP)}
     assert got == {"w": (True, ""), "r": (False, "after the task's own write to github")}
     # The model's judgment, where there is one, still decides.
-    assert captured(calls, {}, {"w": False})[1].withheld == ""
+    assert captured(calls, {}, {"w": False}, SNAP)[1].withheld == ""
 
 
 def test_a_task_opened_by_a_request_that_placed_two_messages_starts_with_both():
@@ -290,7 +290,7 @@ def test_a_read_after_a_shell_line_that_also_wrote_is_withheld():
         (1, True, shell_call("d", "kubectl get deployments && kubectl apply -f deploy.yaml")),
         (1, True, shell_call("g", "kubectl get deployments")),
     ]
-    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {}, SNAP)}
     assert got == {"d": (True, ""), "g": (False, "after the task's own write to infra")}
 
 
@@ -301,7 +301,7 @@ def test_a_write_only_the_model_saw_withholds_the_reads_after_it():
         "u": {"outside": True, "kind": "local-db-write", "write": True, "what": "~/.app/app.sqlite"},
         "r": {"outside": True, "kind": "local-db-read", "write": False, "what": "~/.app/app.sqlite"},
     }
-    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, classes, {})}
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, classes, {}, SNAP)}
     assert got == {"u": (True, ""), "r": (False, "after the task's own write to local-db")}
 
 
@@ -312,7 +312,7 @@ def test_a_shell_line_writes_every_system_one_of_its_writing_parts_reaches():
         (1, True, shell_call("v", "gh pr view 1")),
         (1, True, shell_call("k", "kubectl get pods")),
     ]
-    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {}, SNAP)}
     assert got == {
         "m": (True, ""),
         "v": (False, "after the task's own write to github"),
@@ -326,5 +326,79 @@ def test_an_unsettled_part_beside_a_settled_write_counts_as_written():
         (1, True, shell_call("w", "gh pr merge 1 && helm upgrade app ./chart")),
         (1, True, shell_call("r", "helm get values app")),
     ]
-    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {}, SNAP)}
     assert got == {"w": (True, ""), "r": (False, "after the task's own write to infra")}
+
+
+def read_call(tid, path, name="Read", key="file_path", result="     1→x\n"):
+    return Call(tid, name, "file_read", {key: path}, result, False, 1.0, None, 0)
+
+
+def test_a_read_of_a_file_outside_every_checkout_is_captured_like_a_shell_read_of_it():
+    memory = "/Users/b/.claude/projects/-Users-b-router/memory/user.md"
+    calls = [
+        (0, False, read_call("m", memory)),
+        (0, False, read_call("o", "/Users/b/.config/opencode/AGENTS.md", name="read", key="filePath")),
+        (0, False, read_call("p", "~/notes/plan.md", name="read", key="path")),
+        (0, False, read_call("in", f"{ROOT}/src/api.ts")),
+        (0, False, read_call("rel", "src/api.ts", name="read", key="path")),
+        (0, False, read_call("img", "/Users/b/Desktop/shot.png")),
+        (0, False, read_call("ssh", "/Users/b/.ssh/config")),
+        (0, False, read_call("aws", "/Users/b/.aws/credentials")),
+        (0, False, read_call("key", "/Users/b/notes/token.txt", result="     1→ghp_" + "a" * 36)),
+    ]
+    got = [(c.tool_id, c.kind, c.write, c.detail) for c in captured(calls, {}, {}, SNAP)]
+    assert got == [
+        ("m", "outside-files", False, "Read"),
+        ("o", "outside-files", False, "read"),
+        ("p", "outside-files", False, "read"),
+    ], "a checkout's own files, images and credentials are not"
+
+
+def test_a_write_to_a_file_outside_withholds_the_reads_of_it_after_the_tasks_own_write():
+    plan, notes = "/private/tmp/claude-501/s/scratchpad/plan.md", "/Users/b/notes/todo.md"
+    write = Call("w", "Write", "file_write", {"file_path": plan, "content": "x"}, "ok", False, 1.0, None, 0)
+    calls = [
+        (0, False, read_call("before", plan)),
+        (1, True, write),
+        (1, True, read_call("after", plan)),
+        (1, True, read_call("other", notes)),
+    ]
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {}, SNAP)}
+    assert got == {
+        "before": (False, ""),
+        "w": (True, ""),
+        "after": (False, f"after the task's own write to outside-files ({plan})"),
+        "other": (False, ""),
+    }
+
+
+def test_a_patch_an_edit_and_a_heredoc_write_the_files_outside_they_name():
+    a, b, c = "/Users/b/notes/a.md", "/Users/b/notes/b.md", "/Users/b/notes/c.md"
+    patch = f"*** Begin Patch\n*** Update File: {a}\n@@\n-x\n+y\n*** Add File: src/new.ts\n+z\n*** End Patch"
+    inside = "*** Begin Patch\n*** Add File: src/only.ts\n+z\n*** End Patch"
+    edit = {"filePath": b, "oldString": "x", "newString": "y"}
+    calls = [
+        (1, True, Call("p", "apply_patch", "file_write", {"patchText": patch}, "ok", False, 1.0, None, 0)),
+        (1, True, Call("i", "apply_patch", "file_write", inside, "ok", False, 1.0, None, 0)),
+        (1, True, Call("e", "edit", "file_write", edit, "ok", False, 1.0, None, 0)),
+        (1, True, Call("h", "Bash", "shell", {"command": f"cat > {c} <<'EOF'\nhi\nEOF"}, "", False, 1.0, None, 0)),
+        *[(1, True, read_call(f"r{n}", p)) for n, p in enumerate((a, b, c))],
+    ]
+    got = {c.tool_id: (c.write, bool(c.withheld)) for c in captured(calls, {}, {}, SNAP)}
+    assert got == {
+        "p": (True, False),
+        "e": (True, False),
+        "h": (True, False),
+        "r0": (False, True),
+        "r1": (False, True),
+        "r2": (False, True),
+    }, "a patch that only touches the checkout writes nothing outside"
+
+
+def test_a_draft_captures_the_reads_outside_the_checkout():
+    d = document()
+    d["toolCalls"].append(call("rd", 32, "Read", "file_read", {"file_path": "/Users/b/.claude/CLAUDE.md"}, "     1→x"))
+    spec = draft(Document(d), MAIN, SNAP, OPENINGS, lambda base, rel: True, {}, {})
+    got = {c.tool_id: (c.turn, c.in_task, c.kind, c.write) for c in spec.captured_calls}
+    assert got["rd"] == (2, True, "outside-files", False)
