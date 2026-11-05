@@ -857,7 +857,9 @@ One PR each:
    - Cells finish ungraded.
 
    Checked: every piece against fakes and a real Postgres, and one cell end
-   to end on a real Docker daemon (`test_replay_cell_docker.py`): the harness
+   to end on a real Docker daemon (`test_replay_cell_docker.py`, marked
+   `slow`: `pytest --slow`, run nightly in CI rather than on each pull
+   request): the harness
    layer installs Claude Code 2.1.318 from npm, and Claude Code runs as root in
    a sandbox with no network, through the relay, against a stub gateway on the
    host that only the worker reaches, over two agent runs, the second

@@ -1,0 +1,38 @@
+name: Nightly
+
+# The mining tests marked `slow` (`pytest --slow -m slow`): a replay cell end
+# to end on Docker with every real harness installed from npm, which takes
+# most of 20 minutes. CI skips them on pull requests; they run here, nightly,
+# which also catches a harness release that breaks them.
+on:
+  schedule:
+    - cron: "0 7 * * *" # 07:00 UTC
+
+permissions:
+  contents: read
+
+env:
+  TUNELOOP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/tuneloop_test
+
+jobs:
+  python-slow:
+    name: Python (slow)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tuneloop_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: 0.8.4
+          enable-cache: true
+          cache-dependency-glob: mining/uv.lock
+      - name: slow mining tests
+        working-directory: mining
+        run: uv run --frozen pytest -q -rs --slow -m slow
