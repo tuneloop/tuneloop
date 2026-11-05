@@ -5,7 +5,8 @@ gateway on the host through the relay (docs/task-replay.md §13), and Claude
 Code grades it. The stub answers as the Messages API or the Responses API
 streams, so nothing is spent; the simulated user and the environment agent are
 fakes. Slow: the layer installs every harness from npm, and the base image runs
-under emulation on an arm64 host."""
+under emulation on an arm64 host. So it runs only with `--slow`: nightly in CI
+(`.github/workflows/nightly.yml`), not on every pull request."""
 
 import json
 import threading
@@ -20,7 +21,7 @@ from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import db
 from tuneloop_mining.sandbox.base import Limits
 
-pytestmark = pytest.mark.docker
+pytestmark = [pytest.mark.docker, pytest.mark.slow]
 
 
 def sse(text: str) -> bytes:
