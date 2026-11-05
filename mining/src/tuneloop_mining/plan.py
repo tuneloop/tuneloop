@@ -10,7 +10,9 @@ rather than from a transcript:
   edit     old and new text as each agent names them; the wire carries no
            original file and no hunks
   shell    run at its recorded time, its exit status to match; checks,
-           outside systems, background commands and credential reads skipped
+           background commands and credential reads skipped. A part that
+           goes outside (`gh`, `git push`) is `true` and the rest runs; a
+           `git fetch` (or `git pull`) is taken offline, from the mirror
   worktree Claude Code's EnterWorktree and ExitWorktree
 
 Anchors are enterprise's too: the commit a checkout stood on is the one whose
@@ -29,7 +31,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from . import rules
+from . import reach, rules
 from .mirror import Mirror
 from .reach import segments
 from .session import Call, command_of, edit_pairs, numbered_lines, unix
@@ -37,6 +39,12 @@ from .session import Call, command_of, edit_pairs, numbered_lines, unix
 _COMMIT_LINE = re.compile(r"^\[([^\]\s]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\]", re.M)
 _PULL = re.compile(r"^\s*(?:cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*&&\s*)?git\s+pull\b[^;&|\n]*$")
 _UPDATING = re.compile(r"^Updating ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})$", re.M)
+# `git [-C dir] fetch …` at the start of a part of a line, with its arguments: not a redirection, nor what follows.
+_FETCH = re.compile(
+    r"""git(\s+-C\s+("[^"]+"|'[^']+'|[^\s;&|<>]+))?\s+fetch(?![\w-])(?:\s+(?![0-9]*[<>])[^\s;&|<>()]+)*"""
+)
+# The driver's offline fetch (driver.py): origin's branches moved to where they stood then, success.
+OFFLINE_FETCH = "__tr_fetched"
 _CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
 # Claude Code quotes both, curly (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
 _CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
@@ -221,6 +229,51 @@ def _read(call: Call, ctx: Context) -> dict:
     return step
 
 
+def _redirected_at(part: str) -> int:
+    """Where a part's first redirection (`>`, `<`, `<<`, `2>&1`) outside quotes begins, or its length."""
+    quote, i = None, 0
+    while i < len(part):
+        ch = part[i]
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            i += 1
+        elif ch in "<>" and (i == 0 or part[i - 1].isspace() or part[i - 1].isdigit()):
+            j = i
+            while j > 0 and part[j - 1].isdigit():
+                j -= 1
+            return j
+        i += 1
+    return len(part)
+
+
+def _offline(cmd: str) -> tuple[str, bool] | None:
+    """The line with what reaches outside made local, so the rest of it runs: a `git fetch` the driver's offline
+    fetch, any other part that goes out (`gh`, `git push`, the web) `true`, its redirections kept (a heredoc's body
+    stays its input). (line, whether it fetched); None when what is left only reads, which changes nothing: the
+    line is skipped whole, as before. A `cd` counts: the next command may run where it went."""
+    out, cur, fetched, kept = cmd, 0, False, False
+    for seg in segments(cmd):
+        part = seg.strip()
+        at = out.find(part, cur) if part else -1
+        if at < 0:
+            continue
+        if m := _FETCH.match(part):
+            new = OFFLINE_FETCH + (f" -C {m.group(2)}" if m.group(2) else "") + part[m.end() :]
+            fetched = kept = True
+        elif reach.shell(part):
+            rest = part[_redirected_at(part) :].strip()
+            new = "true" + (" " + rest if rest else "")
+        else:
+            new = part
+            kept = kept or rules.may_write(part) or rules.words(part)[:1] == ["cd"]
+        out = out[:at] + new + out[at + len(part) :]
+        cur = at + len(new)
+    return (out, fetched) if kept else None
+
+
 def _shell(call: Call, ctx: Context) -> dict:
     cmd = command_of(call)
     if not cmd.strip():
@@ -237,9 +290,13 @@ def _shell(call: Call, ctx: Context) -> dict:
             "result": call.result[-2000:],
             "fast_forward": updating.group(2),
         }
-    ext = rules.outside(call.name, call.action, cmd)
-    if ext:
-        return {"kind": "skip", "why": f"outside: {ext.kind}"}
+    ext, fetched = rules.outside(call.name, call.action, cmd), False
+    if ext or _FETCH.search(cmd):  # reach.py names `git fetch`, not `git -C <dir> fetch`
+        local = None if call.is_error else _offline(cmd)  # a line that failed: which part failed isn't known
+        if local is None and ext:
+            return {"kind": "skip", "why": f"outside: {ext.kind}"}
+        if local is not None:
+            cmd, fetched = local
     if _background(call):
         return {"kind": "skip", "why": "left running in the background"}
     ms = call.input.get("timeout") if isinstance(call.input, dict) else None
@@ -254,6 +311,8 @@ def _shell(call: Call, ctx: Context) -> dict:
         "timeout": max(timeout, 120),
         "result": (call.result or "")[-2000:],
     }
+    if fetched:
+        step["fetch"] = True  # build_plan names the tips (`fetch_tips`)
     last = rules.words((segments(cmd) or [""])[-1])
     if last and last[0] in _NO_MATCH_IS_OK:
         step["ok_codes"] = [0, 1]
@@ -270,6 +329,26 @@ def _shell(call: Call, ctx: Context) -> dict:
     if full:
         step.update(expect_commit=full, expect_tree=ctx.repo.git("rev-parse", f"{full}^{{tree}}").strip())
     return step
+
+
+def _fetch_tips(steps: list[dict], mirror: Mirror | None, task_start: float | None) -> set[str]:
+    """Each offline fetch's `fetch_tips`: origin's branches where they stood when it ran, and never past the task's
+    start, since the candidate starts from the snapshot and must not find its own future there. The commits, for
+    `needs`."""
+    from .image import tips_at  # image reads plans' neighbours (start), not plans
+
+    seen: dict[int, dict[str, str]] = {}
+    for st in steps:
+        if not st.get("fetch"):
+            continue
+        at = min(t for t in (unix_of(st.get("time")), task_start) if t is not None) if st.get("time") else task_start
+        if mirror is None or at is None:
+            st["fetch_tips"] = {}
+            continue
+        if int(at) not in seen:
+            seen[int(at)] = tips_at(mirror, at)
+        st["fetch_tips"] = seen[int(at)]
+    return {sha for tips in seen.values() for sha in tips.values()}
 
 
 def cap_timeouts(steps: list[dict]) -> None:
@@ -512,6 +591,7 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
     for st in before:
         if st.get("fast_forward") and start.mirror and (full := start.mirror.full_sha(st["fast_forward"])):
             needs.add(full)
+    needs |= _fetch_tips(before + task, start.mirror, span.start)
     return {
         "checkouts": [entry],
         "before": before,

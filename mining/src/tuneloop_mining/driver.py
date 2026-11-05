@@ -79,7 +79,10 @@ redacted. Per kind:
                  exit_unknown (optional: the recording kept no exit status, so any exit is taken);
                  cwd_after (optional: where the harness put the shell back after it); expect_tree (optional: the tree
                  of the commit the command made, checked against HEAD's); expect_commit (recorded, optional: that
-                 commit); checks_removed (recorded, optional: the planner made the line's checks `true`)
+                 commit); checks_removed (recorded, optional: the planner made the line's checks `true`);
+                 fetch_tips (optional: {branch: commit}; the planner made the line's `git [-C dir] fetch`
+                 `__tr_fetched [-C dir]`, which moves origin's branches there and succeeds: the sandbox has no
+                 network); fetch (recorded: the line fetched)
   worktree       path; branch (defaults to the path's last part); created (true: the harness made it, so it is made
                  if missing, from base, else from HEAD); base (optional: the ref it was made from, e.g. origin/HEAD;
                  HEAD when the checkout lacks it). The shell moves there
@@ -389,13 +392,27 @@ def new_branches(command):
     return re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+worktree\s+add\b(?:\s+(?!-b\b)[^\s;&|]+)*?)\s+-b\b", r"\1 -B", command)
 
 
+OFFLINE_FETCH = "__tr_fetched"  # plan.OFFLINE_FETCH: what the planner put where the line ran `git fetch`
+
+
+def offline_fetch(tips):
+    """The shell function a line's `git [-C dir] fetch` became: origin's branches moved to `tips` ({branch: commit},
+    where they stood when it ran) in the repo it would have fetched into, and success, as the fetch had."""
+    moves = "".join(
+        f'git -C "$__d" update-ref {shlex.quote("refs/remotes/origin/" + b)} {shlex.quote(sha)} 2>/dev/null; '
+        for b, sha in sorted((tips or {}).items())
+    )
+    return f'{OFFLINE_FETCH}() {{ __d=.; [ "$1" = -C ] && __d=$2; {moves}return 0; }}\n'
+
+
 def shell(step, state, faketime):
     cwd = state["cwd"] if os.path.isdir(state["cwd"]) else existing(state["home"])
     command = step["command"] if step.get("error") else new_branches(step["command"])
     with open(SCRIPT, "w") as f:
         f.write(
             f"[ -n \"$ZSH_VERSION\" ] && setopt nonomatch noextendedglob nobareglobqual\ntrap 'pwd -P > {CWD_FILE}' EXIT\n"
-            f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
+            + (offline_fetch(step.get("fetch_tips")) if OFFLINE_FETCH in command else "")
+            + f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
         )
     env = {
         **os.environ,

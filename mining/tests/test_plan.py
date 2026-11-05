@@ -118,6 +118,37 @@ def test_a_pull_is_the_fast_forward_its_output_showed():
     assert s["command"] == "cd /r && git merge -q --ff-only 5d6e7f8"
 
 
+def test_a_fetch_is_taken_offline_wherever_it_is_on_the_line():
+    """The sandbox has no network, so `git fetch` exits 128 and what is chained after it never runs (prod,
+    2026-11-05: `git fetch -q origin && git worktree add …` lost the worktree). It becomes the driver's offline
+    fetch, which moves origin's branches to where they stood then."""
+    chained = step(
+        call("Bash", "shell", {"command": "cd /r && git fetch -q origin && git worktree add .claude/worktrees/x -b x"})
+    )
+    assert chained["command"] == "cd /r && __tr_fetched && git worktree add .claude/worktrees/x -b x"
+    assert chained["fetch"] is True
+    piped = step(call("Bash", "shell", {"command": "git -C /r fetch origin main 2>&1 | tail -3; git log -1 origin/main"}))
+    assert piped["command"] == "__tr_fetched -C /r 2>&1 | tail -3; git log -1 origin/main"
+    for other in ("git fetch-pack x", "echo 'git fetch origin'", "git log --grep fetch"):
+        assert "fetch" not in step(call("Bash", "shell", {"command": other})), other
+
+
+def test_only_the_part_of_a_line_that_goes_out_is_left_out():
+    """A line skipped whole for one part that reaches GitHub took the rest with it (prod: `git fetch && git worktree
+    add …`, `gh pr view && git merge-base …`). That part becomes `true`, as it succeeded; a heredoc it read stays its
+    input, never commands."""
+    s = step(call("Bash", "shell", {"command": "gh pr view 94 --json state && git merge-base --is-ancestor a b"}))
+    assert s["command"] == "true && git merge-base --is-ancestor a b"
+    body = step(
+        call("Bash", "shell", {"command": "gh pr comment 9 --body-file - <<'EOF'\nrm -rf src\nEOF\npython3 fix.py"})
+    )
+    assert body["command"] == "true <<'EOF'\nrm -rf src\nEOF\npython3 fix.py"
+    assert step(call("Bash", "shell", {"command": "cd /r && gh pr list"}))["command"] == "cd /r && true"
+    assert step(call("Bash", "shell", {"command": "gh pr list | head -3"}))["kind"] == "skip", "the rest only reads"
+    failed = step(call("Bash", "shell", {"command": "gh pr view 9 && git status"}, "boom", is_error=True))
+    assert failed["kind"] == "skip", "a line that failed: which part did isn't known"
+
+
 def test_a_line_ending_in_grep_may_exit_1_as_the_harness_counts_it():
     assert step(call("Bash", "shell", {"command": "cat x && grep -n foo y.rs"}))["ok_codes"] == [0, 1]
     assert "ok_codes" not in step(call("Bash", "shell", {"command": "grep foo y.rs | wc -l"}))
@@ -414,6 +445,37 @@ def test_a_read_that_fits_a_later_commit_is_where_the_tree_moved(tmp_path):
     assert [s["kind"] for s in p["before"]] == ["read", "move", "read"]
     assert p["before"][1]["to"] == commits[2]
     assert set(p["needs"]) == {commits[1], commits[2]}
+
+
+def test_a_fetch_brings_origin_where_it_stood_then_and_never_past_the_tasks_start(tmp_path):
+    """Commits a fetch brought go in for the replay (`needs`); one in the task brings nothing from after the task
+    began: the candidate starts from the snapshot, and must not find its own future there."""
+    repo, commits = tiny_repo(tmp_path)  # main at days 1, 3 and 5
+    when = lambda day: datetime.fromtimestamp(DAY(day), UTC).isoformat().replace("+00:00", "Z")
+    fetch = lambda id, day: {
+        "id": id,
+        "name": "Bash",
+        "action": "shell",
+        "input": {"command": "git fetch -q origin && git log -1 origin/main"},
+        "result": {"raw": "abc"},
+        "ts": when(day),
+    }
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": when(2),
+            "git": {},
+            "project": {},
+            "events": [],
+            "toolCalls": [fetch("c1", 4), fetch("c2", 6)],
+        }
+    )
+    doc.events = [{**user("r1", 0), "ts": when(2)}, {**user("r2", 0), "ts": when(4.5)}]
+    p = plan.build_plan(doc, doc.span("main", "r2", "r2", {"r1", "r2"}), checkout(repo, commits[0]))
+    assert p["before"][0]["fetch_tips"] == {"main": commits[1]}
+    assert p["task"][0]["fetch_tips"] == {"main": commits[1]}, "day 5's commit came after the task began"
+    assert commits[1] in p["needs"] and commits[2] not in p["needs"]
 
 
 def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):

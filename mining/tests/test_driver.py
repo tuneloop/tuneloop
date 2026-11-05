@@ -386,6 +386,22 @@ def test_a_worktree_the_harness_made_is_made_at_head_and_the_shell_works_there_u
     assert (app / "here.txt").read_text() == f"{app}\n"
 
 
+def test_an_offline_fetch_moves_origin_where_the_plan_says_and_succeeds(drv, tmp_path, shell):
+    app, sub = tmp_path / "app", tmp_path / "app" / "sub"
+    first = make_repo(app, {"a.py": "x = 1\n", "sub/b.py": "y\n"})
+    later = commit(app, {"a.py": "x = 2\n"}, "on origin")
+    git(app, "reset", "-q", "--hard", first)
+    git(app, "update-ref", "refs/remotes/origin/main", first)
+    steps = [
+        sh("__tr_fetched && git rev-parse origin/main > got.txt", fetch_tips={"main": later, "gone": "0" * 40}),
+        sh(f"cd {sub} && __tr_fetched -C {app} 2>&1 | tail -1; git rev-parse origin/main > got2.txt", fetch_tips={}),
+    ]
+    recs, _ = run(drv, steps, app, checkouts=[checkout(app)], shell=shell)
+    assert [r["status"] for r in recs] == ["ok", "ok"], recs
+    assert (app / "got.txt").read_text().strip() == later
+    assert (sub / "got2.txt").read_text().strip() == later, "a fetch that brought nothing new leaves origin be"
+
+
 def test_a_worktree_the_harness_made_from_origin_is_made_where_origin_head_points(drv, tmp_path, shell):
     """Claude Code's default (`worktree.baseRef: fresh`) branches from origin/<default branch>, not the session's own
     branch: prod's sessions sat on a feature branch and their worktrees began at origin/main (2026-10-26)."""

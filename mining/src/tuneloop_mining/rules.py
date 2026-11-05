@@ -175,6 +175,11 @@ def _part(seg: str) -> str:
     return "quiet" if ws[0] in _QUIET else "other"
 
 
+def may_write(seg: str) -> bool:
+    """One part of a shell line that may write: neither a check nor a read."""
+    return _part(seg) == "other"
+
+
 def only_checks(cmd: str) -> bool:
     """Every part of a shell line is a check or reads only, and one is a check."""
     parts = [_part(seg) for seg in segments(cmd)]
