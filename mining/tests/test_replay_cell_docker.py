@@ -298,7 +298,12 @@ def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811
     out = cell_mod.run(ctx, claimed)
     h = claimed.harness
     assert out.status == "ok", (h, out.error, out.detail.get("runs"))
-    assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in."] * 2, h
+    failed = [  # what a failed run said, and the end of its output
+        (n, r["error"], (blobs.get(out.blobs.get(f"runs/{n}")) or b"")[-1500:].decode("utf-8", "replace"))
+        for n, r in enumerate(out.detail["runs"], 1)
+        if not r["ok"]
+    ]
+    assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in."] * 2, (h, failed)
     every = [s for s in sent[before:] if s["method"] == "POST" and s["path"].startswith("/v1/")]
     for s in every:
         assert s["headers"]["x-tuneloop-key"] == "tl_sk_mining", h
