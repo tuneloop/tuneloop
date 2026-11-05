@@ -146,6 +146,23 @@ def test_a_code_task_that_changed_nothing_is_dropped_without_a_sandbox_or_a_cura
     assert {c["name"]: c["ok"] for c in checks}["reference_has_patch"] is False
 
 
+def test_a_diagnosis_that_changed_nothing_is_curated_into_claims_and_verified(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
+    snapshotted(conn, commit, "s1-r2", "coding:debug")
+    with_mining_model(conn, minutes_ago=2)
+    model = Mining(turns=[reply(("verdict", VERDICT))], answers=[CLAIMS, {"title": "why auth rejects keys"}])
+    assert "ok" in run(conn, model, None, tmp_path, root, "draft")
+    assert model.asked, "curated: its reference is written, not taken from a patch"
+    box = Recorded(answers=[("ls-files", Exec(0, "src/api.ts\n", "")), ("src/api.ts", Exec(0, "check(key)\n", ""))])
+    line = run(conn, model, Provider(box), tmp_path, root, "verify")
+    assert "pass" in line, line
+    checks = {c["name"]: c["ok"] for c in conn.execute("select checks from tr_verifications").fetchone()[0]}
+    assert "reference_has_patch" not in checks
+    assert checks["citations_resolve"] is True, "its claims are checked against the code, as an exploration's are"
+
+
 def test_a_pass_whose_freeze_failed_is_frozen_on_the_next_try_without_asking_again(
     conn, mirrors, tmp_path, monkeypatch
 ):  # noqa: F811

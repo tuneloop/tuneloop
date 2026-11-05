@@ -678,12 +678,14 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
       can't resolve in it, the session before the task as a pointer (rendered
       as plain text where an agent reads it), the later messages for the user
       simulator, the captured calls with their playback windows, and the
-      reference: a code task's is its snapshot's patch. Reads and writes of
-      files outside every checkout by a file tool (Read, Write, Edit, a
-      patch) or a heredoc are captured too, one system per file.
+      reference: a code task's (implement, testing) is its snapshot's patch.
+      Reads and writes of files outside every checkout by a file tool (Read,
+      Write, Edit, a patch) or a heredoc are captured too, one system per file.
     - *curate* (`curate.py`): any other task's reference, written by the model
       from the whole session and the files the task left (`tr_snapshots.ended`):
-      claims for explore, findings for review, a document for the rest.
+      claims for explore and debug (a diagnosis: the cause and what fixing it
+      takes; the fix is an implement task of its own), findings for review, a
+      document for the rest.
 
     None of enterprise's prefilter drops carry over. **The mining model** is
     the organization's choice on the Benchmarks tab (`org_sandbox.mining_model`,

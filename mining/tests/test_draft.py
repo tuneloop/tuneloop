@@ -192,6 +192,13 @@ def test_a_code_task_that_changed_nothing_is_answered_in_words():
     assert drafted(snap=snap).reference.kind == "text"
 
 
+def test_a_diagnosis_is_answered_in_words_even_when_its_calls_changed_code():
+    debug = Candidate("s1", "main", "r2", "r3", "coding:debug", 2, {"task_type": "coding:debug"})
+    ref = drafted(debug).reference
+    assert (ref.kind, ref.status) == ("text", "raw"), "its deliverable is the diagnosis, not SNAP's patch"
+    assert ref.data["files"] == ["src/api.ts"], "what it changed is still there for curation to read"
+
+
 def test_a_subagents_task_starts_from_its_brief_with_no_history_and_only_its_calls():
     sub = Candidate("s1", "ag1", "ra", "ra", "coding:explore", 1, {"task_type": "coding:explore"})
     spec = drafted(sub)

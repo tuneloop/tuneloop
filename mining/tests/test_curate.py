@@ -20,12 +20,10 @@ def call(name, action, result="", **inp):
 
 
 def test_the_reference_kind_follows_the_task_type():
-    assert [reference_kind(t) for t in ("coding:explore", "coding:review", "coding:plan", "writing:doc")] == [
-        "claims",
-        "review",
-        "text",
-        "text",
-    ]
+    types = ("coding:explore", "coding:debug", "coding:review", "coding:plan", "writing:doc")
+    assert [reference_kind(t) for t in types] == ["claims", "claims", "review", "text", "text"], (
+        "a diagnosis is an answer about the code, checked like an exploration's"
+    )
 
 
 def test_a_turn_shows_what_the_agent_did_and_the_developers_answers():
