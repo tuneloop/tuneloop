@@ -243,7 +243,7 @@ class Harness:
         )
 
 
-def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task"):
+def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task", calls=()):
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
         "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')"
@@ -286,7 +286,7 @@ def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-ta
         "source": {"first_request_id": "r1", "last_request_id": "r2"},
         "replay": [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
         "session": {"blob": blobs.put(json.dumps(session).encode())},
-        "captured_calls": [],
+        "captured_calls": list(calls),
         "reference": {"kind": "code", "status": "snapshot", "data": {"patch_blob": blobs.put(PATCH.encode())}},
     }
     conn.execute(
@@ -313,6 +313,31 @@ def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-ta
         (harness_name,),
     )
     return db.claim_cell(conn)
+
+
+def test_a_file_the_recordings_read_that_the_sandbox_lacks_is_there_as_a_stand_in(conn):
+    blobs = Blobs()
+    read = {
+        "kind": "local-db-read",
+        "input": "sqlite3 ~/.tuneloop/tuneloop.sqlite .tables",
+        "detail": "x",
+        "write": False,
+    }
+    claimed = seed(conn, blobs, calls=[read])
+    h = Harness(conn, blobs)
+    original = h.provider.start
+
+    def start(image, **kw):  # the cell's sandbox has no such file
+        sb = original(image, **kw)
+        sb.answers.insert(0, ("[ -e", Exec(0, "/Users/dev/.tuneloop/tuneloop.sqlite\n", "")))
+        return sb
+
+    h.provider.start = start
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    sb = h.provider.started[-1][2]
+    assert json.loads(sb.files["/tr/placeholders.json"]) == ["/Users/dev/.tuneloop/tuneloop.sqlite"]
+    assert any("truncate -s 0 /Users/dev/.tuneloop/tuneloop.sqlite" in c for c in sb.commands)
 
 
 def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_of_it(conn):

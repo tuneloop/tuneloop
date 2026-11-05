@@ -863,10 +863,14 @@ One PR each:
    host that only the worker reaches, over two agent runs, the second
    resuming the first, given a `[1m]` id and sending the bare one. Left out
    of step 2, to come:
-   - **Stand-ins** (`image.placeholders`): empty files of a recorded size for
-     files the recordings read that the sandbox lacks. Enterprise derived them
-     from `host.missing`, which our freeze doesn't write; the hook gets an
-     empty list until it does.
+   - Since built (2026-11-05): **stand-ins** (`replay/stand_ins.py`,
+     enterprise's `image.placeholders`), empty files of a recorded size and
+     date for files the recordings read that the sandbox lacks. Enterprise
+     took its paths from the draft's `host.missing`, which our freeze never
+     wrote; here the sandbox says what it lacks when the cell starts. A path a
+     recorded write names, or a temporary one, gets none (the session may have
+     made it); one in a checkout goes in its `.git/info/exclude`, out of the
+     graded diff.
    - **A history over the window is cut, not compacted** (deferred,
      2026-11-04). Enterprise's native resume compacted it first with the
      candidate's own `/compact`, cached per task and model (`tr_compactions`);

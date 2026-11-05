@@ -38,10 +38,10 @@ from ..llm import Model
 from ..messages import ModelError
 from ..sandbox import Limits, Provider, SandboxError
 from ..session import unix
-from . import db, env_agent, grader, harness, history, layer, prep, relay, score, simulator, verifier
+from . import db, env_agent, grader, harness, history, layer, prep, relay, score, simulator, stand_ins, verifier
 from . import task as task_mod
 
-PREP_VERSION = 1
+PREP_VERSION = 2  # 2: the baseline runs with the stand-ins there
 MAX_RUNS = 8  # agent runs per cell, one per message the simulated user sends
 RUN_TIMEOUT_S = 30 * 60  # one agent run: one cut off ends its cell, graded on what it did
 SANDBOX_S = 3 * 3600
@@ -220,6 +220,8 @@ def _replay(
     conn, settings, model = ctx.conn, cell.settings, cell.model
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
     dev_home = home_of(cwd)
+    # files the recordings read that the sandbox lacks: there, empty, before anything runs (docs/task-replay.md §5.2)
+    placeholders = stand_ins.make(sb, task, ctx.blobs.get, dev_home)
 
     # What a task's cells share, made by its first.
     made = db.prep(conn, cell.org_id, task.id, PREP_VERSION)
@@ -253,7 +255,7 @@ def _replay(
     )
     for name in ("hook.py", "mcp_stub.py"):
         sb.put(f"/tr/{name}", (_HERE / name).read_bytes(), mode=0o755)
-    sb.put("/tr/placeholders.json", b"[]")
+    sb.put("/tr/placeholders.json", json.dumps(placeholders).encode())
     for path, data in adapter.files(candidate.model_id, candidate.window, task_mod.mcp_tools(task)).items():
         sb.put(path, data)
 
