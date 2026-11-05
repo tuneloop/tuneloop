@@ -225,8 +225,11 @@ class OpenCode:
 
     name = "opencode"
     version = OPENCODE_VERSION
+    # @vscode/ripgrep ships rg in a package per platform, and says where it is as `rgPath`
     install = (f"npm install -g --no-audit --no-fund opencode-ai@{OPENCODE_VERSION} @vscode/ripgrep@{RIPGREP_VERSION}"
-               ' && { command -v rg >/dev/null || ln -s "$(npm root -g)/@vscode/ripgrep/bin/rg" /usr/local/bin/rg; }')
+               ' && { command -v rg >/dev/null || ln -s "$(node --input-type=module -e '
+               """"import { rgPath } from '$(npm root -g)/@vscode/ripgrep/lib/index.js'; console.log(rgPath)")" """
+               "/usr/local/bin/rg; }")
     check = "opencode --version && rg --version"
     # every model opencode picks for itself, besides the session's
     AGENTS = ("build", "plan", "general", "explore", "title", "summary", "compaction")

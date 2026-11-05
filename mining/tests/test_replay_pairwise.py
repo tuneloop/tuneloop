@@ -134,6 +134,8 @@ class Pairwise(unittest.TestCase):
         self.assertEqual(sb.files["/judge/a/written/tmp/notes.md"], b"hi")
         self.assertIn("did not apply", notes["b"])
         self.assertNotIn("a", notes)
+        for key in ("a", "b"):  # a file a patch adds shows in `git diff start`, as the rest of its changes do
+            self.assertTrue(any(f"cd /judge/{key}/repo && git add -A --intent-to-add" in c for c in sb.commands), key)
 
 
 class Routing(unittest.TestCase):

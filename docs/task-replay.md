@@ -917,9 +917,10 @@ One PR each:
    Checked: against fakes and a real Postgres; the ratings and routing
    evidence computed by `judging.rate` on a seeded clone, and the pages read
    in a browser. Left out of step 4, to come:
-   - **The judge has not run with real Claude Code.** The grader's Docker
-     test proved `--json-schema` through the relay; the judge's worktrees
-     (`pairwise.prepare`) ran only against a fake sandbox.
+   - Since checked (2026-11-05): the judge with real Claude Code on Docker
+     (`test_replay_judge_docker.py`), which found a side that only added files
+     looking unchanged to `git diff start`; the worktrees now mark new files
+     (`git add -A --intent-to-add`).
    - **The Run models dialog's cost tiles** still show Cells and Cost; the
      Agents, Grading and Judging split (enterprise's `estimate`) is not
      ported.
@@ -940,11 +941,10 @@ One PR each:
    and only the candidate and the placeholder key on the wire. Left out of
    step 5, to come:
    - **Not run on Linux or without network.** The three ran on macOS against
-     stubs; their Linux packages (Codex's native one, opencode's binary,
-     ripgrep's download at install) and the cell's Docker test per harness
-     (§13) are not done. Local Docker is down until a machine restart; the
-     Claude Code cell's Docker test builds the layer with all four, so its
-     next run checks their installs.
+     stubs, and the cell's Docker test per harness (§13)
+     is not written for them. Their installs are checked: the Claude Code cell's
+     Docker test builds its layer with all four, on linux/amd64 (2026-11-05),
+     which found ripgrep's package keeps `rg` in a package per platform.
    - **A timed-out opencode run leaves its shell commands running:** its bash
      tool starts each in a process group of its own, which `timeout` misses.
    - **Codex's `write_stdin`**, typing into a command still running, is not

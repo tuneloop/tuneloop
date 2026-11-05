@@ -112,8 +112,9 @@ def gateway():
     server.shutdown()
 
 
-def task_with_dependencies(provider) -> str:
-    """The task snapshot, with an installed dependency folder git ignores: linked into each side's worktree."""
+def task_with_dependencies(provider) -> tuple[str, str]:
+    """The task snapshot, with an installed dependency folder git ignores: linked into each side's worktree; and
+    the image it was made from, which can go only once the snapshot has."""
     base = task_image(provider)
     sb = provider.start(base, limits=Limits(cpu=1, memory_mb=1024, timeout_s=900))
     try:
@@ -121,10 +122,9 @@ def task_with_dependencies(provider) -> str:
                       "echo node_modules > .gitignore && git add .gitignore && git commit -qm ignore && git tag -f start",
                       timeout=120)
         assert got.code == 0, got.stderr
-        return sb.snapshot()
+        return sb.snapshot(), base
     finally:
         sb.close()
-        docker.from_env().images.remove(base, force=True)
 
 
 def seed(conn, blobs, image):  # noqa: F811
@@ -157,12 +157,12 @@ def test_real_claude_code_judges_two_sides_in_their_worktrees_with_no_network(co
     if not docker_answers():
         pytest.skip("`docker version` did not answer within 5 seconds")
     provider, blobs = DockerProvider(), Blobs()
-    image = task_with_dependencies(provider)
+    image, base = task_with_dependencies(provider)
     try:
         _judge(conn, gateway, provider, blobs, image)
     finally:  # the task image and its harness layer: snapshots are never deleted otherwise
         layers = [r for (r,) in conn.execute("select ref from replay_images where ref is not null").fetchall()]
-        for ref in [*layers, image]:
+        for ref in [*layers, image, base]:
             try:
                 docker.from_env().images.remove(ref, force=True)
             except docker.errors.DockerException:

@@ -486,6 +486,9 @@ def prepare(sb, task: ReplayTask, sides: dict[str, dict]) -> dict[str, str]:
                         "find . -name '*.rej' -not -path './node_modules/*' -delete", timeout=120)
                 err = got.stderr.strip().splitlines()
                 notes[key] = f"part of its patch did not apply here ({err[-1][:160] if err else 'see git'})"
+            # a file the patch adds is untracked, which `git diff start` leaves out: a side that only added files
+            # would look unchanged. Ignored files, the linked dependencies among them, stay out.
+            sb.exec(f"cd {wt} && git add -A --intent-to-add", timeout=120)
         for path, b64 in s["written"].items():
             if b64:
                 sb.put(f"{DIR}/{key}/written{path}", base64.b64decode(b64))
