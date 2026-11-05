@@ -94,6 +94,8 @@ jobs:
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/shadow-check.py
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/shutdown-check.py
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/statusline-check.py
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/subagent-statusline-check.py

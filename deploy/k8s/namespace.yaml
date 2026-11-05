@@ -2,3 +2,10 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: tuneloop
+  labels:
+    # The AWS Load Balancer Controller then adds a readiness gate to every pod
+    # behind an ALB target group (the gateway and the control plane). A new pod
+    # isn't Ready until the ALB reports it healthy, so a rollout keeps the old
+    # pod until the ALB can route to its replacement. Without the gate, the old
+    # pod can be stopped while the new one is still registering.
+    elbv2.k8s.aws/pod-readiness-gate-inject: enabled
