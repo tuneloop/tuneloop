@@ -122,3 +122,147 @@ def test_pi_parses_its_reply_and_reads_failure_from_its_stream_not_its_exit():
                                 if '"agent_settled"' not in line))
     assert (killed.ok, killed.error) == (False, "pi did not settle: killed, or crashed")
     assert PI.parse("").error == "no reply from pi"
+
+
+OC = harness.OPENCODE
+
+
+def test_opencode_reaches_only_the_relay_and_every_model_it_picks_is_the_candidate():
+    files = OC.files("fireworks/qwen3.8-max", 1_000_000, {"linear": ["get_issue"]})
+    config = json.loads(files["/tr/opencode/opencode.json"])
+    assert config["enabled_providers"] == ["tuneloop"], "its own opencode provider is always on otherwise"
+    provider = config["provider"]["tuneloop"]
+    assert provider["npm"] == "@ai-sdk/anthropic"
+    assert provider["options"] == {"baseURL": f"{relay.HARNESS_URL}/v1", "apiKey": harness.PLACEHOLDER_KEY}
+    model = provider["models"]["fireworks/qwen3.8-max"]
+    assert model["limit"] == {"context": 1_000_000, "output": harness.MAX_OUTPUT}
+    assert model["reasoning_options"] == [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}], \
+        "opencode makes effort variants only for ids it knows; --variant is dropped silently otherwise"
+    pinned = "tuneloop/fireworks/qwen3.8-max"
+    assert config["model"] == config["small_model"] == pinned
+    assert {a: c["model"] for a, c in config["agent"].items()} == {a: pinned for a in OC.AGENTS}
+    assert config["tools"] == {"webfetch": False} and config["snapshot"] is False
+    assert set(config["mcp"]) == {"linear", "web"}
+    assert config["mcp"]["linear"]["command"] == ["python3", "/tr/mcp_stub.py", "linear"]
+    assert config["mcp"]["linear"]["environment"] == {"TR_ENV_URL": relay.ENV_URL}, "its MCP servers get no env"
+    assert config["mcp"]["linear"]["timeout"] == 600_000, "its default is 5 seconds a call"
+    assert config["plugin"] == ["file:///tr/opencode/plugin.ts"] and b"/hook.py" in files["/tr/opencode/plugin.ts"]
+    assert json.loads(files["/tr/mcp.json"]) == {"linear": ["get_issue"]}
+    assert OC.model_id("bedrock/claude-opus-5-5", {"bedrock/claude-opus-5-5[1m]": {}}) == "bedrock/claude-opus-5-5"
+
+
+def test_opencode_runs_from_its_config_alone_and_continues_its_own_session():
+    env = OC.env("bedrock/claude-opus-5-5")
+    assert env["OPENCODE_DISABLE_MODELS_FETCH"] == "1"
+    assert "OPENCODE_DISABLE_PROJECT_CONFIG" not in env, "it drops the repo's AGENTS.md and CLAUDE.md too"
+    assert not any(k.startswith("ANTHROPIC") for k in env)
+    first = OC.command("bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app",
+                       name="cell_1")
+    assert first == ('cd /Users/dev/app && OPENCODE_CONFIG_CONTENT="$(cat /tr/opencode/opencode.json)" '
+                     "timeout -k 10 1800 opencode run --auto --format json --title replay "
+                     "-m tuneloop/bedrock/claude-opus-5-5 --variant high < /tmp/tr_message.txt")
+    later = OC.command("bedrock/claude-opus-5-5", effort=None, session="ses_1", limit=600, cwd="/w", name="cell_1")
+    assert "--session ses_1 " in later and "--variant" not in later and "cell_1" not in later
+
+
+def test_opencode_takes_the_reply_from_the_last_finished_step_and_failure_from_its_stream():
+    ok = OC.parse((FIXTURES / "opencode-ok.jsonl").read_text())
+    assert (ok.session, ok.reply, ok.ok, ok.error) == ("ses_e56eae0e5ffetWFyuQSE1zq0hW", "All finished.", True, None)
+    compacted = OC.parse((FIXTURES / "opencode-compacted.jsonl").read_text())
+    assert (compacted.reply, compacted.ok) == ("after compaction", True), \
+        "neither the summary nor the synthetic Continue is the reply"
+    down = OC.parse((FIXTURES / "opencode-unreachable.jsonl").read_text())
+    assert not down.ok and down.error.startswith("Cannot connect to API")
+    refused = OC.parse((FIXTURES / "opencode-400.jsonl").read_text())
+    assert (refused.ok, refused.error) == (False, "stub says the request is bad")
+    killed = OC.parse((FIXTURES / "opencode-killed.jsonl").read_text())
+    assert (killed.ok, killed.error) == (False, "the run ended before the model's final reply")
+    assert killed.session, "a killed run's session is still continued"
+
+
+CX = harness.CODEX
+
+
+def test_codex_reaches_only_the_relay_with_the_candidate_everywhere_and_the_hook_on_its_shell():
+    import tomllib
+
+    files = CX.files("bedrock/claude-opus-5-5", 1_000_000, {"linear": ["get_issue"]})
+    config = tomllib.loads(files["/tr/codex/config.toml"].decode())
+    assert (config["model"], config["review_model"], config["agents"]["default_subagent_model"]) == \
+        ("bedrock/claude-opus-5-5",) * 3
+    assert config["model_catalog_json"] == "/tr/codex/models.json"
+    provider = config["model_providers"][config["model_provider"]]
+    assert (provider["base_url"], provider["wire_api"]) == (f"{relay.HARNESS_URL}/v1", "responses")
+    assert provider["experimental_bearer_token"] == harness.PLACEHOLDER_KEY and "env_key" not in provider
+    assert (config["approval_policy"], config["sandbox_mode"], config["web_search"]) == \
+        ("never", "danger-full-access", "disabled")
+    assert config["allow_login_shell"] is False, "a login shell's profile may reset PATH"
+    assert config["features"] == {"plugins": False, "unbounded_connection_retries": False}
+    assert config["analytics"] == {"enabled": False} and not config["tools"]["experimental_request_user_input"]["enabled"]
+    hook, = config["hooks"]["PreToolUse"]
+    assert hook["matcher"] == "^Bash$", "apply_patch is its own tool name, and stays out of the hook"
+    assert hook["hooks"] == [{"type": "command", "command": "python3 /tr/hook.py", "timeout": 600}]
+    assert set(config["mcp_servers"]) == {"linear", "web"}
+    assert config["mcp_servers"]["linear"] == {"command": "python3", "args": ["/tr/mcp_stub.py", "linear"],
+                                               "env": {"TR_ENV_URL": relay.ENV_URL}, "tool_timeout_sec": 600}
+    assert json.loads(files["/tr/codex/candidate.json"]) == {"slug": "bedrock/claude-opus-5-5", "window": 1_000_000}
+    assert b"debug" in files["/tr/codex_catalog.py"]
+    assert CX.model_id("bedrock/claude-opus-5-5", {"bedrock/claude-opus-5-5[1m]": {}}) == "bedrock/claude-opus-5-5", \
+        "Codex would send [1m] on as part of the id"
+
+
+def test_codex_catalog_copies_its_own_reference_entry_with_the_candidates_id_and_window():
+    from tuneloop_mining.replay import codex_catalog
+
+    bundled = {"models": [{"slug": "gpt-6-sol", "base_instructions": "other"},
+                          {"slug": "gpt-5.5", "display_name": "GPT-5.5", "base_instructions": "Codex's own",
+                           "supports_search_tool": True, "context_window": 272000, "max_context_window": 272000,
+                           "priority": 13, "service_tiers": [{"id": "priority"}], "additional_speed_tiers": ["fast"],
+                           "upgrade": {"model": "gpt-6-sol"}}]}
+    got = codex_catalog.entry(bundled, "fireworks/qwen3.8-max", 200_000)
+    assert got["slug"] == got["display_name"] == "fireworks/qwen3.8-max"
+    assert (got["context_window"], got["max_context_window"]) == (200_000, 200_000)
+    assert (got["base_instructions"], got["supports_search_tool"]) == ("Codex's own", True)
+    assert (got["service_tiers"], got["additional_speed_tiers"], got["upgrade"]) == ([], [], None)
+    assert bundled["models"][1]["slug"] == "gpt-5.5", "the bundled list is not changed"
+
+
+def test_codex_sets_on_its_command_line_what_a_task_repos_own_config_must_not_change():
+    env = CX.env("bedrock/claude-opus-5-5")
+    assert env["CODEX_HOME"] == "/tr/codex" and not any(k.startswith(("OPENAI", "ANTHROPIC")) for k in env)
+    first = CX.command("bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app",
+                       name="cell_1")
+    assert first == (
+        "cd /Users/dev/app && python3 /tr/codex_catalog.py /tr/codex/candidate.json /tr/codex/models.json && "
+        "timeout -k 10 1800 codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "
+        "--dangerously-bypass-hook-trust -m bedrock/claude-opus-5-5 "
+        "-c 'review_model=\"bedrock/claude-opus-5-5\"' -c 'agents.default_subagent_model=\"bedrock/claude-opus-5-5\"' "
+        "-c 'model_catalog_json=\"/tr/codex/models.json\"' -c 'web_search=\"disabled\"' "
+        "-c 'model_reasoning_effort=\"high\"' -c 'agents.default_subagent_reasoning_effort=\"high\"' "
+        "- < /tmp/tr_message.txt")
+    later = CX.command("bedrock/claude-opus-5-5", effort=None, session="01a1-thread", limit=600, cwd="/w",
+                       name="cell_1")
+    assert " codex exec resume --json " in later and later.endswith(" 01a1-thread - < /tmp/tr_message.txt")
+    assert "model_reasoning_effort" not in later and "cell_1" not in later
+
+
+def test_codex_parses_its_reply_and_reads_failure_from_its_turn():
+    ok = CX.parse((FIXTURES / "codex-ok.jsonl").read_text())
+    assert (ok.session, ok.reply, ok.ok, ok.error) == ("01a1a915-ef5a-7833-99c7-d9e1324f9f61", "ROOT-FINAL", True, None)
+    retried = CX.parse((FIXTURES / "codex-retried.jsonl").read_text())
+    assert (retried.reply, retried.ok) == ("done", True), "its error events are retries, not failures"
+    refused = CX.parse((FIXTURES / "codex-400.jsonl").read_text())
+    assert not refused.ok and "rejects this" in refused.error
+    down = CX.parse((FIXTURES / "codex-unreachable.jsonl").read_text())
+    assert (down.ok, down.error) == (False, "Connection failed: error sending request")
+    failed = CX.parse((FIXTURES / "codex-failed.jsonl").read_text())
+    assert (failed.ok, failed.error) == (False, "stream disconnected before completion: upstream exploded")
+    killed = CX.parse((FIXTURES / "codex-killed.jsonl").read_text())
+    assert (killed.ok, killed.error) == (False, "the turn never completed: killed, or crashed") and killed.session
+
+
+def test_every_harness_is_in_the_layer():
+    from tuneloop_mining.replay import layer
+
+    assert layer.bundle() == (f"claude-code={harness.CLAUDE_CODE_VERSION},codex={harness.CODEX_VERSION},"
+                              f"opencode={harness.OPENCODE_VERSION},pi={harness.PI_VERSION}")

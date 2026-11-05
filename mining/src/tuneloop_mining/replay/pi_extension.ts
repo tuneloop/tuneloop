@@ -9,13 +9,28 @@
 // pi checks neither change against the tool's schema, and its own record keeps the model's original call. A read
 // pointed at /tr/read is deleted once shown, as `hook.py after` does for Claude Code. Loaded from the agent dir's
 // `extensions/`; pi compiles it, and needs nothing installed for it.
+//
+// It also holds the first request until every MCP server of the agent dir's mcp.json has its tools: pi's own MCP
+// waits 10 seconds at most (not configurable), then sends the request without them, and says so nowhere.
 import { execFile } from "node:child_process";
-import { unlink } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { readFileSync, unlink } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 
 const TR = process.env.TR_DIR ?? "/tr";
 const READS = TR + "/read/";
 const REFUSAL_TOOL = "This call cannot be made. Try something else."; // env_agent.REFUSAL_TOOL
+const MCP_WAIT_MS = 120_000; // a server that never connects costs this once, then the run goes on without it
+
+/** The prefix pi names each configured server's tools with (its createMcpToolName). */
+function mcpPrefixes(): string[] {
+  try {
+    const dir = process.env.PI_CODING_AGENT_DIR ?? "";
+    const servers = JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8")).mcpServers ?? {};
+    return Object.keys(servers).map((name) => `mcp__${name}__`.replace(/[^A-Za-z0-9_]/g, "_"));
+  } catch {
+    return [];
+  }
+}
 
 /** hook.py's answer to a Claude Code shaped PreToolUse event; {} when it says nothing, or fails. */
 function hook(event: object): Promise<any> {
@@ -32,6 +47,20 @@ function hook(event: object): Promise<any> {
 }
 
 export default function (pi: any) {
+  let waited = false;
+  pi.on("before_agent_start", async (_event: any, ctx: any) => {
+    if (waited) return;
+    waited = true;
+    const want = mcpPrefixes();
+    const missing = () => {
+      const names: string[] = pi.getAllTools().map((t: any) => t.name);
+      return want.filter((p) => !names.some((n) => n.startsWith(p)));
+    };
+    const start = Date.now();
+    while (missing().length > 0 && Date.now() - start < MCP_WAIT_MS && !ctx.signal?.aborted)
+      await new Promise((r) => setTimeout(r, 100));
+  });
+
   pi.on("tool_call", async (event: any, ctx: any) => {
     const input = event.input ?? {};
     let asked: { tool_name: string; tool_input: Record<string, unknown> };

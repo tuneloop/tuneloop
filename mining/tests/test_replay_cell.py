@@ -8,6 +8,7 @@ import tarfile
 import hashlib
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 
@@ -381,11 +382,11 @@ def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):
     assert len(out.detail["runs"]) == 1
 
 
-def test_a_harness_not_built_yet_and_a_task_frozen_on_another_provider_are_errors(conn):
-    blobs = Blobs()
-    claimed = seed(conn, blobs, harness_name="codex")
-    out = cell_mod.run(Harness(conn, blobs).context(), claimed)
-    assert out.status == "error" and "codex" in out.error
+def test_every_harness_a_run_may_name_has_an_adapter():
+    migration, = (Path(__file__).parents[2] / "migrations").glob("*_replay_runs.sql")
+    sql = migration.read_text()
+    allowed = re.search(r"harness\s+text\s+not null check \(harness in \(([^)]*)\)\)", sql).group(1)
+    assert {h.strip(" '") for h in allowed.split(",")} == set(harness.ADAPTERS)
 
 
 def test_a_task_frozen_on_another_provider_is_an_error(conn):

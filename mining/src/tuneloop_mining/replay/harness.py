@@ -41,6 +41,10 @@ TR = "/tr"
 MESSAGE = "/tmp/tr_message.txt"
 CLAUDE_CODE_VERSION = "2.1.318"
 PI_VERSION = "1.5.0"
+OPENCODE_VERSION = "1.19.5"
+RIPGREP_VERSION = "1.18.0"  # @vscode/ripgrep, for opencode
+CODEX_VERSION = "0.166.0"
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # the rungs a harness that asks is told every model has
 CLAUDE_CONFIG = "/root/.claude"
 # Questions come as text and end the run; the web is the MCP stub's; plan mode would wait on a user.
 CLAUDE_CODE_OFF = ("AskUserQuestion", "WebFetch", "WebSearch", "EnterPlanMode", "ExitPlanMode")
@@ -206,6 +210,197 @@ class Pi:
         return Run(session, reply, True, None)
 
 
+class OpenCode:
+    """opencode 1.19.5 (`opencode-ai`). Its whole config is passed as OPENCODE_CONFIG_CONTENT, which is merged over
+    every other, the task repo's own included (as a developer's opencode reads it, with its AGENTS.md or CLAUDE.md):
+    the relay as the only provider (`@ai-sdk/anthropic`, bundled), the candidate as every model opencode picks for
+    itself (titles, the subagents, compaction), its web fetch off for the MCP stub's, and the plugin that hands
+    its bash and read calls to `hook.py`. `--auto` answers its permission asks; without it `run` rejects them.
+
+    opencode names its sessions itself, and exits 0 when a permission was refused or the run stopped short, so
+    failure is read from its stream. Effort is a variant; opencode makes them only for the ids it knows, so the
+    candidate declares every rung, and the gateway rounds one it lacks (the same as Claude Code's `--effort`).
+
+    It needs `rg` for glob and grep, and downloads it otherwise, so the layer installs it."""
+
+    name = "opencode"
+    version = OPENCODE_VERSION
+    install = (f"npm install -g --no-audit --no-fund opencode-ai@{OPENCODE_VERSION} @vscode/ripgrep@{RIPGREP_VERSION}"
+               ' && { command -v rg >/dev/null || ln -s "$(npm root -g)/@vscode/ripgrep/bin/rg" /usr/local/bin/rg; }')
+    check = "opencode --version && rg --version"
+    # every model opencode picks for itself, besides the session's
+    AGENTS = ("build", "plan", "general", "explore", "title", "summary", "compaction")
+
+    @staticmethod
+    def _dir() -> str:
+        return f"{TR}/opencode"
+
+    def model_id(self, model: str, listed: dict) -> str:
+        """The bare id: opencode takes the window from its provider config."""
+        return model
+
+    def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
+        d, pinned = self._dir(), f"{PROVIDER}/{model_id}"
+        model = {"reasoning": True, "reasoning_options": [{"type": "effort", "values": list(EFFORTS)}],
+                 "limit": {"context": window, "output": MAX_OUTPUT}}
+        config = {
+            "model": pinned, "small_model": pinned, "enabled_providers": [PROVIDER],
+            "autoupdate": False, "share": "disabled", "snapshot": False,
+            "provider": {PROVIDER: {"npm": "@ai-sdk/anthropic", "models": {model_id: model},
+                                    "options": {"baseURL": f"{relay.HARNESS_URL}/v1", "apiKey": PLACEHOLDER_KEY}}},
+            "agent": {a: {"model": pinned} for a in self.AGENTS},
+            "tools": {"webfetch": False},
+            # its default is 5 seconds a call; a played-back call waits on the environment agent
+            "mcp": {n: {"type": "local", "command": ["python3", f"{TR}/mcp_stub.py", n],
+                        "environment": {"TR_ENV_URL": relay.ENV_URL}, "timeout": 600_000} for n in _servers(mcp_tools)},
+            "plugin": [f"file://{d}/plugin.ts"],
+        }
+        return {f"{d}/opencode.json": json.dumps(config).encode(),
+                f"{d}/plugin.ts": (_HERE / "opencode_plugin.ts").read_bytes(),
+                f"{TR}/mcp.json": json.dumps(mcp_tools).encode()}
+
+    def env(self, model: str) -> dict[str, str]:
+        # not OPENCODE_DISABLE_PROJECT_CONFIG: it stops the repo's AGENTS.md and CLAUDE.md being read too
+        return {"OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
+                "TR_ENV_URL": relay.ENV_URL, "TR_DIR": TR}
+
+    def command(self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str,
+                name: str = "") -> str:
+        """stdin is the message: `run` reads all of it whenever it is not a terminal, so it is never left open."""
+        q = shlex.quote
+        return (f'cd {q(cwd)} && OPENCODE_CONFIG_CONTENT="$(cat {self._dir()}/opencode.json)" '
+                f"timeout -k 10 {limit} opencode run --auto --format json --title replay -m {q(f'{PROVIDER}/{model}')} "
+                + (f"--variant {q(effort)} " if effort else "") + (f"--session {q(session)} " if session else "")
+                + f"< {MESSAGE}")
+
+    def parse(self, stdout: str) -> Run:
+        """Every line carries the session. The reply is the text of the message whose step finished with `stop`,
+        the last one: a compaction's summary and its synthetic "Continue" come before it. A run failed on an
+        `error` event, or when no step finished with `stop` (killed, or a refused permission ended the loop)."""
+        session, texts, last_stop, error, tool_error = None, {}, None, None, None
+        for e in _lines(stdout):
+            session = session or e.get("sessionID")
+            part = e.get("part") or {}
+            kind = e.get("type")
+            if kind == "text" and not part.get("synthetic"):
+                texts.setdefault(part.get("messageID"), []).append(part.get("text") or "")
+            elif kind == "step_finish" and part.get("reason") == "stop":
+                last_stop = part.get("messageID")
+            elif kind == "tool_use" and (part.get("state") or {}).get("status") == "error":
+                tool_error = part["state"].get("error")
+            elif kind == "error":
+                err = e.get("error") or {}
+                error = (err.get("data") or {}).get("message") or err.get("name") or "error"
+        reply = "".join(texts.get(last_stop, [])) if last_stop else ""
+        if error:
+            return Run(session, reply, False, error)
+        if last_stop is None:
+            return Run(session, "", False, tool_error or "the run ended before the model's final reply")
+        return Run(session, reply, True, None)
+
+
+def _toml(value) -> str:
+    """A TOML value: JSON's strings, numbers, booleans and arrays of them are TOML's too."""
+    return json.dumps(value)
+
+
+class Codex:
+    """Codex 0.166.0 (`@openai/codex`). Everything it reads is in its CODEX_HOME: the relay as a Responses provider
+    (Codex never asks it for a model list), the candidate as every model Codex picks for itself (subagents,
+    review), in a catalog of one entry that `codex_catalog.py` copies from Codex's own (Codex runs any id, but
+    without its instructions, `apply_patch` or tool search on one it doesn't know), the MCP stub's servers, and
+    `hook.py` as its PreToolUse hook for shell commands (Codex reads files through the shell; its edits are
+    `apply_patch`, which the hook leaves alone). Off: its hosted web search (the MCP stub's instead), the question
+    tool, plugins and analytics (they reach for chatgpt.com and github.com), and retrying a dead relay forever.
+
+    Hooks run only when trusted, else are skipped without a word; `--dangerously-bypass-hook-trust` trusts them,
+    the task repo's own too, and with them its `.codex/config.toml`, which may then set the model. So what a repo
+    must not change is set again on the command line, which beats every config. Commands run in a plain shell
+    with the cell's environment, not a login shell, whose profile may reset PATH.
+
+    Codex names its sessions (threads) itself, and the run failed when its turn did; its `error` events are
+    retries and warnings."""
+
+    name = "codex"
+    version = CODEX_VERSION
+    install = f"npm install -g --no-audit --no-fund @openai/codex@{CODEX_VERSION}"
+    check = "codex --version"
+    FLAGS = ("--json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "
+             "--dangerously-bypass-hook-trust")
+
+    @staticmethod
+    def _home() -> str:
+        return f"{TR}/codex"
+
+    def model_id(self, model: str, listed: dict) -> str:
+        """The bare id: Codex sends `[1m]` on as part of the id, and takes the window from its catalog."""
+        return model
+
+    def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
+        h, v = self._home(), _toml
+        config = [
+            f"model = {v(model_id)}", f"model_provider = {v(PROVIDER)}", f"model_catalog_json = {v(h + '/models.json')}",
+            f"review_model = {v(model_id)}", 'approval_policy = "never"', 'sandbox_mode = "danger-full-access"',
+            'web_search = "disabled"', "allow_login_shell = false",
+            "", f"[model_providers.{PROVIDER}]", f"name = {v(PROVIDER)}", f"base_url = {v(relay.HARNESS_URL + '/v1')}",
+            'wire_api = "responses"', f"experimental_bearer_token = {v(PLACEHOLDER_KEY)}",
+            "stream_idle_timeout_ms = 7200000",  # an idle stream is asked again; a model may think for long
+            "", "[agents]", f"default_subagent_model = {v(model_id)}",
+            "", "[features]", "plugins = false", "unbounded_connection_retries = false",
+            "", "[analytics]", "enabled = false",
+            "", "[tools.experimental_request_user_input]", "enabled = false",
+            "", "[[hooks.PreToolUse]]", 'matcher = "^Bash$"', "[[hooks.PreToolUse.hooks]]", 'type = "command"',
+            f"command = {v(f'python3 {TR}/hook.py')}", "timeout = 600",
+        ]
+        for n in _servers(mcp_tools):  # its MCP servers get none of its environment
+            config += ["", f"[mcp_servers.{v(n)}]", 'command = "python3"', f"args = {v([f'{TR}/mcp_stub.py', n])}",
+                       f"env = {{ TR_ENV_URL = {v(relay.ENV_URL)} }}", "tool_timeout_sec = 600"]
+        return {f"{h}/config.toml": ("\n".join(config) + "\n").encode(),
+                f"{h}/candidate.json": json.dumps({"slug": model_id, "window": window}).encode(),
+                f"{TR}/codex_catalog.py": (_HERE / "codex_catalog.py").read_bytes(),
+                f"{TR}/mcp.json": json.dumps(mcp_tools).encode()}
+
+    def env(self, model: str) -> dict[str, str]:
+        # no SHELL: Codex takes the user's shell from the password database
+        return {"CODEX_HOME": self._home(), "TR_ENV_URL": relay.ENV_URL, "TR_DIR": TR}
+
+    def command(self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str,
+                name: str = "") -> str:
+        """`exec resume` takes no directory, so the run starts in it. Subagents are given the candidate's effort
+        too: Codex gives them its catalog's default otherwise."""
+        q, h = shlex.quote, self._home()
+        sets = [f"review_model={_toml(model)}", f"agents.default_subagent_model={_toml(model)}",
+                f"model_catalog_json={_toml(h + '/models.json')}", 'web_search="disabled"']
+        if effort:
+            sets += [f"model_reasoning_effort={_toml(effort)}", f"agents.default_subagent_reasoning_effort={_toml(effort)}"]
+        return (f"cd {q(cwd)} && python3 {TR}/codex_catalog.py {h}/candidate.json {h}/models.json && "
+                f"timeout -k 10 {limit} codex exec " + ("resume " if session else "") + f"{self.FLAGS} -m {q(model)} "
+                + "".join(f"-c {q(s)} " for s in sets) + (f"{q(session)} " if session else "") + f"- < {MESSAGE}")
+
+    def parse(self, stdout: str) -> Run:
+        """The session is the thread's id; the reply, the last agent message. A run failed when its turn failed,
+        or never completed (killed)."""
+        session, reply, done, failed = None, "", False, None
+        for e in _lines(stdout):
+            kind = e.get("type")
+            if kind == "thread.started":
+                session = e.get("thread_id") or session
+            elif kind == "item.completed" and (e.get("item") or {}).get("type") == "agent_message":
+                reply = e["item"].get("text") or ""
+            elif kind == "turn.completed":
+                done = True
+            elif kind == "turn.failed":
+                failed = (e.get("error") or {}).get("message") or "the turn failed"
+        if failed:
+            return Run(session, reply, False, failed)
+        if not done:
+            return Run(session, reply, False, "the turn never completed: killed, or crashed")
+        return Run(session, reply, True, None)
+
+
 CLAUDE_CODE = ClaudeCode()
 PI = Pi()
-ADAPTERS = {a.name: a for a in (CLAUDE_CODE, PI)}
+OPENCODE = OpenCode()
+CODEX = Codex()
+ADAPTERS = {a.name: a for a in (CLAUDE_CODE, PI, OPENCODE, CODEX)}

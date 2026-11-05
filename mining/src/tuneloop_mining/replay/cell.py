@@ -149,9 +149,7 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
     setup = mining_db.setup(conn, cell.org_id)
     if setup is None or not setup.mining_key:
         return Outcome("error", error="no sandbox setup, or no mining model chosen")
-    adapter = harness.ADAPTERS.get(cell.harness)
-    if adapter is None:
-        return Outcome("error", error=f"the {cell.harness} harness is not built for replay yet")
+    adapter = harness.ADAPTERS[cell.harness]  # replay_runs' check holds the harness to one of them
     try:
         task = task_mod.load(conn, cell.org_id, cell.task_id)
     except LookupError as e:

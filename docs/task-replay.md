@@ -300,25 +300,59 @@ Each harness has an adapter: how it runs headless, how it reaches the relay,
 how its tool calls are intercepted, and how the recorded MCP tools are
 offered.
 
-| | Claude Code | Codex | opencode | pi |
+| | Claude Code 2.1.318 | Codex 0.166.0 | opencode 1.19.5 | pi 1.5.0 |
 |---|---|---|---|---|
-| Headless | `claude -p --output-format stream-json`, `--resume` between runs | `codex exec --json`, `exec resume` between runs | `opencode run --format json`, continuing the session | `pi --mode json`, `--session` between runs |
-| Wire to the gateway | Messages | Responses | Messages | Messages (`anthropic-messages`) |
-| Pointed at the relay by | `ANTHROPIC_BASE_URL`; a placeholder `ANTHROPIC_API_KEY` | `model_providers` in `config.toml` | a provider in `opencode.json` | a provider in `~/.pi/agent/models.json` (pi reads no base-URL env var) |
-| Every model it picks is the candidate | `ANTHROPIC_MODEL`, the subagent model with `_FORCE`, the small fast model, each default tier | `-m`; the review model | `model` and `small_model` | `--model`; pi has no subagents |
-| Shell and file interception | `PreToolUse` hook with `updatedInput` (enterprise's `hook.py`) | The same hook protocol: Codex 0.166 ships `PreToolUse` with `updatedInput`. Check that it rewrites its shell tool's command, and whether hooks need a feature flag. | A plugin's `tool.execute.before`, which may change `output.args` | An extension's `tool_call`, whose `event.input` may be changed in place, or blocked |
-| Recorded MCP tools | MCP stub | MCP stub (`mcp_servers`) | MCP stub (`mcp`) | pi has no MCP: the extension registers the recorded tools itself, forwarding to `/call` |
-| Turned off | AskUserQuestion, the native web tools, plan mode | Its question tool and native web search | Its question tool and `webfetch` | Nothing built in to turn off |
+| Headless | `claude -p --output-format stream-json`, `--resume` between runs | `codex exec --json`, `exec resume <thread>` between runs | `opencode run --auto --format json`, `--session` between runs | `pi --mode json --session-id`, the cell's id from the first run |
+| Wire to the gateway | Messages | Responses | Messages (`@ai-sdk/anthropic`, bundled) | Messages (`anthropic-messages`) |
+| Pointed at the relay by | `ANTHROPIC_BASE_URL`; a placeholder `ANTHROPIC_API_KEY` | `model_providers` in `$CODEX_HOME/config.toml`; a placeholder bearer | the only enabled provider, in `OPENCODE_CONFIG_CONTENT` | a provider in the agent dir's `models.json` |
+| Window from | `<id>[1m]` | its catalog: one entry, a copy of Codex's own `gpt-5.5` with the candidate's id and window (`codex_catalog.py`, in the sandbox, from the installed Codex) | the model's `limit.context` | the model's `contextWindow` |
+| Every model it picks is the candidate | `ANTHROPIC_MODEL`, the subagent model with `_FORCE`, the small fast model, each default tier | `-m`, the review model, the subagent model; the catalog holds no other | `model`, `small_model`, every agent (titles, subagents, compaction) | its default model; pi has no subagents |
+| Shell and file interception | `PreToolUse` hook (Bash, Read) with `updatedInput` | the same hook on `Bash`. Codex reads through the shell; its edits are `apply_patch`, a tool of its own the hook leaves alone | a plugin's `tool.execute.before`, for bash and read | an extension's `tool_call`, for bash and read |
+| Recorded MCP tools | MCP stub | MCP stub (`mcp_servers`, behind Codex's tool search) | MCP stub (`mcp`) | MCP stub (pi's built-in MCP, each tool by name) |
+| Turned off | AskUserQuestion, the native web tools, plan mode | its question tool, hosted web search, plugins and analytics (they reach for chatgpt.com and github.com), retrying a dead relay forever | `webfetch`; the title call (`--title`) | nothing built in |
+| A run failed when | the result event says so | its turn failed, or never completed | an `error` event came, or no step finished with `stop` | the last reply stopped on an error, or pi never settled |
 
-- **Interceptors share one client** for the environment agent's protocol
-  (`/decide`, `/read`, `/call`). `hook.py` serves Claude Code and Codex. The
-  opencode plugin and the pi extension are small TypeScript files calling the
-  same endpoints. The decisions, the refusal wording and the stand-ins are
-  the environment agent's, so they are the same for every harness.
+- **Interceptors share one client.** Each harness hands its shell and read
+  calls to the same `hook.py`, in Claude Code's event shape, and applies its
+  answer: the opencode plugin and the pi extension are small TypeScript files
+  that run it; Codex's hooks speak Claude Code's protocol already. The
+  decisions, the refusal wording and the stand-ins are the environment
+  agent's, so they are the same for every harness.
+- **What each harness got wrong, that its adapter puts right** (each found by
+  running it against a stub gateway):
+  - opencode stores a rewritten call as the model's own, so the model would
+    read back the heredoc it never wrote. The plugin keeps the model's own
+    args by call id and puts them back in every history sent.
+  - opencode makes effort variants only for ids it knows; for any other id
+    `--variant` is dropped without a word. The candidate declares every rung
+    (`reasoning_options`), and the gateway rounds one it lacks.
+  - opencode's local MCP calls time out after 5 seconds by default (600 here);
+    Codex's MCP servers get none of its environment (`TR_ENV_URL` is set).
+  - pi waits at most 10 seconds for its MCP servers, not configurable, then
+    sends the first request without their tools. The extension holds the
+    first request until every server has its tools (two minutes at most).
+  - Codex skips untrusted hooks silently. `--dangerously-bypass-hook-trust`
+    trusts them, and the task repo's `.codex/` with them, whose
+    `config.toml` may then set the model; so the model, the subagent and
+    review models, the catalog, web search and effort are set again on the
+    command line, which beats every config. Codex gives subagents its
+    catalog's default effort, so they get the candidate's.
+  - Codex runs commands in a login shell, and Debian's `/etc/profile` resets
+    PATH there (the default image is bookworm): `allow_login_shell = false`
+    keeps the cell's environment.
+  - opencode needs `rg` for glob and grep, and downloads it otherwise; the
+    layer installs it (`@vscode/ripgrep`).
+- **The task repo's own config** reaches each harness as it would a
+  developer's: Claude Code reads its settings and CLAUDE.md, opencode merges
+  its `opencode.json` under the adapter's and reads AGENTS.md or CLAUDE.md
+  (`OPENCODE_DISABLE_PROJECT_CONFIG` would drop the instructions too, so it
+  is not set), Codex reads AGENTS.md and `.codex/`, pi reads AGENTS.md. The
+  model is the candidate's whatever it says.
 - **The harness layer.** Each task gets a layer, made once per harness bundle
   version:
   - start a sandbox from the task snapshot, with network for this step only;
-  - install all four harnesses at their pinned versions (one npm install);
+  - install all four harnesses at their pinned versions, each its own npm
+    install, and check each runs;
   - snapshot it.
 
   The reference is kept in `replay_images`, a job row claimed like the
@@ -347,8 +381,8 @@ offered.
   it comes from the timestamp of the session document's event for that
   request.
 - **Effort** goes to each harness its own way: `--effort` for Claude Code,
-  `model_reasoning_effort` for Codex, the model's variant for opencode, and
-  `:<thinking>` for pi.
+  `model_reasoning_effort` for Codex (and its subagents), `--variant` for
+  opencode, and `--thinking` for pi.
 
 ### 5.3 The environment agent
 
@@ -891,8 +925,33 @@ One PR each:
      ported.
    - **A run cancelled while judging** keeps its queued comparisons, unjudged,
      and its pools are not rated again until another run ends.
-5. **Codex, opencode and pi.** Their adapters, the opencode plugin and the
-   pi extension, and the harness picker.
+5. **Codex, opencode and pi.** *Built.* Their adapters (`replay/harness.py`),
+   the opencode plugin, the pi extension and Codex's catalog
+   (`opencode_plugin.ts`, `pi_extension.ts`, `codex_catalog.py`), all four in
+   the harness layer. The harness picker offers all four, as it did.
+
+   Checked: each adapter's files, command and parser against the streams its
+   harness wrote (`tests/fixtures/harness/`); and each harness run for real on
+   the host (`test_replay_harness_live.py`, `-m harness`, with
+   `TR_HARNESS_PATH` naming where they are installed) against a stub gateway
+   and environment agent: a recorded command played back through `hook.py`,
+   the model's own call in its next request, the recorded MCP servers
+   offered, the repo's AGENTS.md read, the session continued by a second run,
+   and only the candidate and the placeholder key on the wire. Left out of
+   step 5, to come:
+   - **Not run on Linux or without network.** The three ran on macOS against
+     stubs; their Linux packages (Codex's native one, opencode's binary,
+     ripgrep's download at install) and the cell's Docker test per harness
+     (§13) are not done. Local Docker is down until a machine restart; the
+     Claude Code cell's Docker test builds the layer with all four, so its
+     next run checks their installs.
+   - **A timed-out opencode run leaves its shell commands running:** its bash
+     tool starts each in a process group of its own, which `timeout` misses.
+   - **Codex's `write_stdin`**, typing into a command still running, is not
+     seen by any hook.
+   - **The transcript rebuilt from capture** is checked in a cell only for
+     Claude Code. Each harness compacts a long session its own way
+     (opencode's "What did we do so far?"), which the rebuild must recognise.
 6. **Deploy.**
    - The `replay` Deployment, and notes in `deploy/k8s/MINING.md`.
    - Then a first real run, which is the user's call since it spends money:
@@ -964,6 +1023,12 @@ stub is used so the test spends no money.
   after this one.
 - **A history over the window is cut, not compacted, for now** (§12,
   step 2).
+- **Every harness hands its calls to `hook.py`** (§5.2), in Claude Code's
+  shape, rather than the opencode plugin and the pi extension each speaking
+  the environment agent's protocol: one implementation of playback, reads
+  and stand-ins.
+- **The task repo's own harness config reaches the candidate**, as a
+  developer's would, with the model pinned whatever it says (§5.2).
 
 **Proposed, for confirmation.** Each has a recommendation, and the plan above
 assumes it:
@@ -991,6 +1056,5 @@ assumes it:
 - Modal: that a sandbox under `block_network` still has loopback, so the
   harness reaches the relay server; and that a binary exec held open for an
   hour or more stays up.
-- Codex: that its `PreToolUse` `updatedInput` rewrites its shell command,
-  and whether hooks need a feature flag.
-- That the pinned harness packages install and run in the layer.
+- That the pinned Codex, opencode and pi packages install and run in the
+  layer, on Linux (§12, step 5).

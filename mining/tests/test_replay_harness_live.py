@@ -62,12 +62,39 @@ def _texts(req: dict) -> str:
     return "\n".join(out)
 
 
-class Gateway:
-    """A stub of the gateway behind the relay's harness port, on the Messages API: asked to start, the model runs
-    COMMAND in the harness's shell tool; once that result is back, or asked anything else, it answers in text."""
+def _responses_sse(item: dict, model: str) -> bytes:
+    """The Responses API's stream of one reply of one output item: a message's text, or a function call."""
+    if "text" in item:
+        item = {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": item["text"], "annotations": []}]}
+    else:
+        item = {"id": "fc_1", "type": "function_call", "status": "completed", "call_id": item["call_id"],
+                "name": item["name"], "arguments": json.dumps(item["arguments"])}
+    base = {"id": "resp_1", "object": "response", "created_at": 0, "model": model}
+    usage = {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 5,
+             "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 15}
+    events = [{"type": "response.created", "response": {**base, "status": "in_progress", "output": []}},
+              {"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress"}},
+              {"type": "response.output_item.done", "output_index": 0, "item": item},
+              {"type": "response.completed", "response": {**base, "status": "completed", "output": [item],
+                                                           "usage": usage}}]
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
 
-    def __init__(self, shell_tool: str):
-        self.shell_tool, self.requests = shell_tool, []
+
+def _last_user_text(body: dict) -> str:
+    """A Responses request's last user message: what the run was asked, past Codex's own context messages."""
+    texts = [c.get("text") or "" for i in body.get("input") or [] if i.get("type") == "message" and i.get("role") == "user"
+             for c in i.get("content") or [] if not (c.get("text") or "").startswith("<environment_context>")]
+    return texts[-1] if texts else ""
+
+
+class Gateway:
+    """A stub of the gateway behind the relay's harness port, on the Messages API or the Responses API: asked to
+    start, the model runs COMMAND in the harness's shell tool; once that result is back, or asked anything else, it
+    answers in text."""
+
+    def __init__(self, shell_tool: str, wire: str = "messages"):
+        self.shell_tool, self.wire, self.requests = shell_tool, wire, []
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -89,6 +116,16 @@ class Gateway:
                                       "body": body})
                 if "count_tokens" in self.path:
                     return self._send(200, "application/json", b'{"input_tokens": 10}')
+                if test.wire == "responses":
+                    said, asked = json.dumps(body.get("input")), _last_user_text(body)
+                    tools = [t.get("name") for t in body.get("tools") or []]
+                    if PLAYED_BACK in said and asked == "look at the PR":
+                        item = {"text": "The PR is merged."}
+                    elif asked == "look at the PR" and test.shell_tool in tools:
+                        item = {"call_id": "call_shell", "name": test.shell_tool, "arguments": {"cmd": COMMAND}}
+                    else:
+                        item = {"text": "Continuing."}
+                    return self._send(200, "text/event-stream", _responses_sse(item, body.get("model")))
                 said = _texts(body)
                 tools = [t.get("name") for t in body.get("tools") or []]
                 if PLAYED_BACK in said:
@@ -155,21 +192,31 @@ def sandbox(tmp_path, monkeypatch):
 
 
 def _run(adapter, sandbox, monkeypatch, gateway: Gateway, env_agent: Environment, *, message: str,
-         session: str | None) -> harness.Run:
+         session: str | None, model: str = MODEL, effort: str | None = None) -> harness.Run:
     monkeypatch.setattr(relay, "HARNESS_URL", gateway.url)
     monkeypatch.setattr(relay, "ENV_URL", env_agent.url)
-    for path, data in adapter.files(MODEL, 200_000, {"linear": ["get_issue"]}).items():
+    for path, data in adapter.files(model, 200_000, {"linear": ["get_issue"]}).items():
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(data)
     sandbox["message"].write_text(message)
     # a clean environment: the user's own (keys, ANTHROPIC_CUSTOM_HEADERS) must never reach a harness
     env = {"PATH": sandbox["path"], "HOME": str(sandbox["home"]), "TMPDIR": str(sandbox["home"]), "LANG": "C.UTF-8",
-           **adapter.env(MODEL)}
-    got = subprocess.run(["bash", "-c", adapter.command(MODEL, effort=None, session=session, limit=300,
+           **adapter.env(model)}
+    got = subprocess.run(["bash", "-c", adapter.command(model, effort=effort, session=session, limit=300,
                                                         cwd=str(sandbox["work"]), name="cell_live")],
                          env=env, capture_output=True, text=True, timeout=300)
     assert got.returncode == 0, got.stderr[-2000:]
+    sandbox["stdout"] = got.stdout
     return adapter.parse(got.stdout)
+
+
+def _calls(gateway: Gateway) -> list[dict]:
+    return [r for r in gateway.requests if r["path"].startswith(("/v1/messages", "/v1/responses"))]
+
+
+def _tool_uses(req: dict) -> list[dict]:
+    return [b for m in req.get("messages") or [] if isinstance(m.get("content"), list)
+            for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
 
 
 def _found(binary: str) -> bool:
@@ -178,6 +225,7 @@ def _found(binary: str) -> bool:
 
 @pytest.mark.skipif(not _found("pi"), reason="pi is not on TR_HARNESS_PATH")
 def test_pi_runs_a_session_through_the_hook_and_continues_it(sandbox, monkeypatch):
+    (sandbox["work"] / "AGENTS.md").write_text("The repo's own instructions: REPLAY-AGENTS-MARKER\n")
     gateway, env_agent = Gateway("bash"), Environment()
     first = _run(harness.PI, sandbox, monkeypatch, gateway, env_agent, message="look at the PR", session=None)
     assert first.ok, first.error
@@ -188,6 +236,7 @@ def test_pi_runs_a_session_through_the_hook_and_continues_it(sandbox, monkeypatc
     assert {r["body"].get("model") for r in calls} == {MODEL}
     assert {r["headers"].get("x-session-affinity") for r in calls} == {"cell_live"}
     assert {r["headers"].get("x-api-key") for r in calls} == {harness.PLACEHOLDER_KEY}
+    assert "REPLAY-AGENTS-MARKER" in json.dumps(calls[0]["body"].get("system")), "the repo's AGENTS.md reached it"
     tools = {t["name"] for t in calls[0]["body"].get("tools") or []}
     assert {"bash", "read", "mcp__linear__get_issue", "mcp__web__fetch", "mcp__web__search"} <= tools, tools
 
@@ -196,3 +245,85 @@ def test_pi_runs_a_session_through_the_hook_and_continues_it(sandbox, monkeypatc
     assert second.ok and second.session == "cell_live"
     later = [r for r in gateway.requests if r["path"].startswith("/v1/messages")][before:]
     assert later and "The PR is merged." in _texts(later[0]["body"]), "the second run continues the first"
+
+
+@pytest.mark.skipif(not _found("opencode"), reason="opencode is not on TR_HARNESS_PATH")
+def test_opencode_runs_a_session_through_the_hook_and_continues_it(sandbox, monkeypatch):
+    (sandbox["work"] / "AGENTS.md").write_text("The repo's own instructions: REPLAY-AGENTS-MARKER\n")
+    (sandbox["work"] / "opencode.json").write_text(json.dumps({"model": "elsewhere/other-model"}))
+    gateway, env_agent = Gateway("bash"), Environment()
+    first = _run(harness.OPENCODE, sandbox, monkeypatch, gateway, env_agent, message="look at the PR", session=None,
+                 effort="high")
+    assert first.ok, first.error
+    assert first.reply == "The PR is merged." and first.session.startswith("ses_")
+    assert ("/decide", COMMAND) in [(p, b.get("command")) for p, b in env_agent.asked], "the shell call went past the hook"
+    calls = _calls(gateway)
+    assert {r["body"].get("model") for r in calls} == {MODEL}, "no title call, no other model"
+    assert {r["headers"].get("x-api-key") for r in calls} == {harness.PLACEHOLDER_KEY}
+    assert {(r["body"].get("output_config") or {}).get("effort") for r in calls} == {"high"}
+    assert "REPLAY-AGENTS-MARKER" in json.dumps(calls[0]["body"].get("system")), "the repo's AGENTS.md reached it"
+    tools = {t["name"] for t in calls[0]["body"].get("tools") or []}
+    assert {"bash", "read", "linear_get_issue", "web_fetch", "web_search"} <= tools and "webfetch" not in tools, tools
+    played = [r for r in calls if PLAYED_BACK in _texts(r["body"])]
+    assert played, "the model saw the played-back output"
+    shell, = [b for b in _tool_uses(played[0]["body"]) if b["id"] == "toolu_shell"]
+    assert shell["input"] == {"command": COMMAND}, "the model's own call goes back, not the command that ran"
+
+    before = len(calls)
+    second = _run(harness.OPENCODE, sandbox, monkeypatch, gateway, env_agent, message="continue",
+                  session=first.session)
+    assert second.ok and second.session == first.session
+    later = _calls(gateway)[before:]
+    assert later and "The PR is merged." in _texts(later[0]["body"]), "the second run continues the first"
+    shell, = [b for b in _tool_uses(later[0]["body"]) if b["id"] == "toolu_shell"]
+    assert shell["input"] == {"command": COMMAND}, "and so does a later run of the session"
+
+
+@pytest.mark.skipif(not _found("opencode"), reason="opencode is not on TR_HARNESS_PATH")
+def test_opencode_sends_effort_for_a_model_it_does_not_know(sandbox, monkeypatch):
+    gateway, env_agent = Gateway("bash"), Environment()
+    got = _run(harness.OPENCODE, sandbox, monkeypatch, gateway, env_agent, message="hello", session=None,
+               model="fireworks/qwen3.8-max", effort="xhigh")
+    assert got.ok, got.error
+    assert {(r["body"].get("model"), (r["body"].get("output_config") or {}).get("effort"))
+            for r in _calls(gateway)} == {("fireworks/qwen3.8-max", "xhigh")}
+
+
+def _function_calls(body: dict) -> list[dict]:
+    return [i for i in body.get("input") or [] if i.get("type") == "function_call"]
+
+
+@pytest.mark.skipif(not _found("codex"), reason="codex is not on TR_HARNESS_PATH")
+def test_codex_runs_a_session_through_the_hook_and_continues_it(sandbox, monkeypatch):
+    (sandbox["work"] / "AGENTS.md").write_text("The repo's own instructions: REPLAY-AGENTS-MARKER\n")
+    (sandbox["work"] / ".codex").mkdir()
+    (sandbox["work"] / ".codex" / "config.toml").write_text(
+        'model = "elsewhere/other-model"\nreview_model = "elsewhere/other-model"\nweb_search = "live"\n')
+    gateway, env_agent = Gateway("exec_command", wire="responses"), Environment()
+    first = _run(harness.CODEX, sandbox, monkeypatch, gateway, env_agent, message="look at the PR", session=None,
+                 effort="high")
+    assert first.ok, first.error
+    assert first.reply == "The PR is merged." and first.session
+    assert "Model metadata" not in sandbox["stdout"], "the candidate is in its catalog"
+    assert "-lc " not in sandbox["stdout"], "commands run in a plain shell, not a login shell"
+    assert ("/decide", COMMAND) in [(p, b.get("command")) for p, b in env_agent.asked], "the shell call went past the hook"
+    calls = _calls(gateway)
+    assert {r["body"].get("model") for r in calls} == {MODEL}, "the repo's own config does not change the model"
+    assert {r["headers"].get("authorization") for r in calls} == {f"Bearer {harness.PLACEHOLDER_KEY}"}
+    assert {(r["body"].get("reasoning") or {}).get("effort") for r in calls} == {"high"}
+    assert "REPLAY-AGENTS-MARKER" in json.dumps(calls[0]["body"].get("input")), "the repo's AGENTS.md reached it"
+    tools = calls[0]["body"].get("tools") or []
+    names, kinds = {t.get("name") for t in tools}, {t.get("type") for t in tools}
+    assert {"exec_command", "apply_patch"} <= names and "request_user_input" not in names, names
+    assert "web_search" not in kinds, "its hosted search stays off, whatever the repo says"
+    assert "linear" in json.dumps(tools) and "web" in json.dumps(tools), "the recorded servers are offered"
+    played = [r for r in calls if PLAYED_BACK in json.dumps(r["body"].get("input"))]
+    assert played, "the model saw the played-back output"
+    shell, = _function_calls(played[0]["body"])
+    assert json.loads(shell["arguments"]) == {"cmd": COMMAND}, "the model's own call goes back, not the one that ran"
+
+    before = len(calls)
+    second = _run(harness.CODEX, sandbox, monkeypatch, gateway, env_agent, message="continue", session=first.session)
+    assert second.ok and second.session == first.session, second.error
+    later = _calls(gateway)[before:]
+    assert later and "The PR is merged." in json.dumps(later[0]["body"].get("input")), "the second run continues the first"
