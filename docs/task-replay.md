@@ -948,8 +948,12 @@ One PR each:
      is not written for them. Their installs are checked: the Claude Code cell's
      Docker test builds its layer with all four, on linux/amd64 (2026-11-05),
      which found ripgrep's package keeps `rg` in a package per platform.
-   - **A timed-out opencode run leaves its shell commands running:** its bash
-     tool starts each in a process group of its own, which `timeout` misses.
+   - Since built (2026-11-05): a run stopped at its time limit leaves nothing
+     it started running, opencode's shell commands included (its bash tool
+     starts each in a session of its own, which `timeout` misses). Every
+     run's environment carries `TR_RUN=<cell>`, and after a timeout each
+     process carrying it is killed (`harness._reaped`; checked on Docker in
+     `test_replay_harness_docker.py`).
    - **Codex's `write_stdin`**, typing into a command still running, is not
      seen by any hook.
    - **The transcript rebuilt from capture** is checked in a cell only for

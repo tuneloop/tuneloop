@@ -73,6 +73,25 @@ def _lines(stdout: str):
             yield e
 
 
+def _timed(limit: int, name: str) -> str:
+    """The start of a harness's run: stopped at its time limit, its environment marked with the cell's name."""
+    return f"TR_RUN={shlex.quote(name)} timeout -k 10 {limit} "
+
+
+def _reaped(command: str, name: str) -> str:
+    """A run that kills what it left running when it was stopped at its time limit (`timeout`'s 124, or 137 once
+    it had to kill): `timeout` signals only its own process group, and a harness whose shell tool starts each
+    command in a session of its own (opencode's) leaves those running. Each still carries the run's mark in its
+    environment (`_timed`), which nothing else in the sandbox does, the relay included. The run's own exit code
+    is kept."""
+    mark = shlex.quote(f"TR_RUN={name}")
+    reap = (
+        f"for e in $(grep -lzx {mark} /proc/[0-9]*/environ 2>/dev/null); do "
+        'p="${e#/proc/}"; kill -9 "${p%/environ}" 2>/dev/null; done'
+    )
+    return f"{command}; rc=$?; if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then {reap}; fi; exit $rc"
+
+
 def _servers(mcp_tools: dict[str, list[str]]) -> list[str]:
     """The MCP stub's servers: one per server the session called, and the web (the harness's own is off)."""
     return [*mcp_tools, "web"]
@@ -141,15 +160,16 @@ class ClaudeCode:
         self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str, name: str = ""
     ) -> str:
         q = shlex.quote
-        return (
-            f"cd {q(cwd)} && timeout -k 10 {limit} claude -p "
+        return _reaped(
+            f"cd {q(cwd)} && {_timed(limit, name)}claude -p "
             + (f"--resume {q(session)} " if session else "")
             + f"--model {q(model)} --output-format stream-json --verbose --dangerously-skip-permissions "
             f"--mcp-config {TR}/mcp-config.json --strict-mcp-config "
             + (f"--effort {q(effort)} " if effort else "")
             + "--disallowedTools "
             + " ".join(CLAUDE_CODE_OFF)
-            + f" < {MESSAGE}"
+            + f" < {MESSAGE}",
+            name,
         )
 
     def parse(self, stdout: str) -> Run:
@@ -250,10 +270,11 @@ class Pi:
     ) -> str:
         """`--session-id` continues the session by that id, or starts it: the cell's own on the first run."""
         q = shlex.quote
-        return (
-            f"cd {q(cwd)} && timeout -k 10 {limit} pi --mode json --session-id {q(session or name)} "
+        return _reaped(
+            f"cd {q(cwd)} && {_timed(limit, name)}pi --mode json --session-id {q(session or name)} "
             + (f"--thinking {q(effort)} " if effort else "")
-            + f"< {MESSAGE}"
+            + f"< {MESSAGE}",
+            name,
         )
 
     def parse(self, stdout: str) -> Run:
@@ -371,12 +392,13 @@ class OpenCode:
     ) -> str:
         """stdin is the message: `run` reads all of it whenever it is not a terminal, so it is never left open."""
         q = shlex.quote
-        return (
+        return _reaped(
             f'cd {q(cwd)} && OPENCODE_CONFIG_CONTENT="$(cat {self._dir()}/opencode.json)" '
-            f"timeout -k 10 {limit} opencode run --auto --format json --title replay -m {q(f'{PROVIDER}/{model}')} "
+            f"{_timed(limit, name)}opencode run --auto --format json --title replay -m {q(f'{PROVIDER}/{model}')} "
             + (f"--variant {q(effort)} " if effort else "")
             + (f"--session {q(session)} " if session else "")
-            + f"< {MESSAGE}"
+            + f"< {MESSAGE}",
+            name,
         )
 
     def parse(self, stdout: str) -> Run:
@@ -517,14 +539,15 @@ class Codex:
                 f"model_reasoning_effort={_toml(effort)}",
                 f"agents.default_subagent_reasoning_effort={_toml(effort)}",
             ]
-        return (
+        return _reaped(
             f"cd {q(cwd)} && python3 {TR}/codex_catalog.py {h}/candidate.json {h}/models.json && "
-            f"timeout -k 10 {limit} codex exec "
+            f"{_timed(limit, name)}codex exec "
             + ("resume " if session else "")
             + f"{self.FLAGS} -m {q(model)} "
             + "".join(f"-c {q(s)} " for s in sets)
             + (f"{q(session)} " if session else "")
-            + f"- < {MESSAGE}"
+            + f"- < {MESSAGE}",
+            name,
         )
 
     def parse(self, stdout: str) -> Run:

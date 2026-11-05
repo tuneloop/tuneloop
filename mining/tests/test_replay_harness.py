@@ -42,8 +42,12 @@ def test_every_model_it_picks_is_the_candidate_and_it_reaches_only_the_relay():
 
 
 def test_its_command_resumes_its_session_stops_in_time_and_turns_off_what_a_replay_cannot_use():
-    first = CC.command("bedrock/claude-sonnet-5-5", effort=None, session=None, limit=1800, cwd="/Users/dev/app")
-    assert first.startswith("cd /Users/dev/app && timeout -k 10 1800 claude -p ")
+    first = CC.command(
+        "bedrock/claude-sonnet-5-5", effort=None, session=None, limit=1800, cwd="/Users/dev/app", name="cell_1"
+    )
+    assert first.startswith("cd /Users/dev/app && TR_RUN=cell_1 timeout -k 10 1800 claude -p ")
+    assert first == harness._reaped(first.split("; rc=$?", 1)[0], "cell_1"), "what a timed-out run left is killed"
+    first = first.split("; rc=$?", 1)[0]
     assert "--resume" not in first
     assert "--model bedrock/claude-sonnet-5-5" in first
     assert "--output-format stream-json --verbose --dangerously-skip-permissions" in first
@@ -51,9 +55,19 @@ def test_its_command_resumes_its_session_stops_in_time_and_turns_off_what_a_repl
     for tool in ("AskUserQuestion", "WebFetch", "WebSearch", "EnterPlanMode", "ExitPlanMode"):
         assert tool in first.split("--disallowedTools", 1)[1]
     assert first.endswith("< /tmp/tr_message.txt")
-    again = CC.command("bedrock/claude-sonnet-5-5", effort="high", session="sess-1", limit=60, cwd="/a b")
-    assert "cd '/a b' && timeout -k 10 60 claude -p --resume sess-1 " in again
+    again = CC.command("bedrock/claude-sonnet-5-5", effort="high", session="sess-1", limit=60, cwd="/a b", name="c")
+    assert "cd '/a b' && TR_RUN=c timeout -k 10 60 claude -p --resume sess-1 " in again
     assert "--effort high" in again
+
+
+def test_a_timed_out_run_kills_what_carries_its_mark_and_keeps_its_exit_code():
+    got = harness._reaped("cd /w && x", "cell 1")
+    assert got == (
+        "cd /w && x; rc=$?; if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then "
+        "for e in $(grep -lzx 'TR_RUN=cell 1' /proc/[0-9]*/environ 2>/dev/null); do "
+        'p="${e#/proc/}"; kill -9 "${p%/environ}" 2>/dev/null; done; fi; exit $rc'
+    )
+    assert harness._timed(60, "cell 1") == "TR_RUN='cell 1' timeout -k 10 60 "
 
 
 def test_its_stream_says_its_session_its_reply_and_whether_it_failed():
@@ -133,9 +147,10 @@ def test_pi_starts_its_session_under_the_cells_name_and_continues_it():
     first = PI.command(
         "bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app", name="cell_1"
     )
-    assert first == (
-        "cd /Users/dev/app && timeout -k 10 1800 pi --mode json --session-id cell_1 --thinking high "
-        "< /tmp/tr_message.txt"
+    assert first == harness._reaped(
+        "cd /Users/dev/app && TR_RUN=cell_1 timeout -k 10 1800 pi --mode json --session-id cell_1 --thinking high "
+        "< /tmp/tr_message.txt",
+        "cell_1",
     )
     later = PI.command(
         "bedrock/claude-opus-5-5", effort=None, session="cell_1", limit=600, cwd="/Users/dev/app", name="cell_1"
@@ -193,13 +208,14 @@ def test_opencode_runs_from_its_config_alone_and_continues_its_own_session():
     first = OC.command(
         "bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app", name="cell_1"
     )
-    assert first == (
+    assert first == harness._reaped(
         'cd /Users/dev/app && OPENCODE_CONFIG_CONTENT="$(cat /tr/opencode/opencode.json)" '
-        "timeout -k 10 1800 opencode run --auto --format json --title replay "
-        "-m tuneloop/bedrock/claude-opus-5-5 --variant high < /tmp/tr_message.txt"
+        "TR_RUN=cell_1 timeout -k 10 1800 opencode run --auto --format json --title replay "
+        "-m tuneloop/bedrock/claude-opus-5-5 --variant high < /tmp/tr_message.txt",
+        "cell_1",
     )
     later = OC.command("bedrock/claude-opus-5-5", effort=None, session="ses_1", limit=600, cwd="/w", name="cell_1")
-    assert "--session ses_1 " in later and "--variant" not in later and "cell_1" not in later
+    assert "--session ses_1 " in later and "--variant" not in later and "--session cell_1" not in later
 
 
 def test_opencode_takes_the_reply_from_the_last_finished_step_and_failure_from_its_stream():
@@ -294,20 +310,21 @@ def test_codex_sets_on_its_command_line_what_a_task_repos_own_config_must_not_ch
     first = CX.command(
         "bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app", name="cell_1"
     )
-    assert first == (
+    assert first == harness._reaped(
         "cd /Users/dev/app && python3 /tr/codex_catalog.py /tr/codex/candidate.json /tr/codex/models.json && "
-        "timeout -k 10 1800 codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "
+        "TR_RUN=cell_1 timeout -k 10 1800 codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "
         "--dangerously-bypass-hook-trust -m bedrock/claude-opus-5-5 "
         "-c 'review_model=\"bedrock/claude-opus-5-5\"' -c 'agents.default_subagent_model=\"bedrock/claude-opus-5-5\"' "
         "-c 'model_catalog_json=\"/tr/codex/models.json\"' -c 'web_search=\"disabled\"' "
         "-c 'model_reasoning_effort=\"high\"' -c 'agents.default_subagent_reasoning_effort=\"high\"' "
-        "- < /tmp/tr_message.txt"
+        "- < /tmp/tr_message.txt",
+        "cell_1",
     )
     later = CX.command(
         "bedrock/claude-opus-5-5", effort=None, session="01a1-thread", limit=600, cwd="/w", name="cell_1"
     )
-    assert " codex exec resume --json " in later and later.endswith(" 01a1-thread - < /tmp/tr_message.txt")
-    assert "model_reasoning_effort" not in later and "cell_1" not in later
+    assert " codex exec resume --json " in later and " 01a1-thread - < /tmp/tr_message.txt;" in later
+    assert "model_reasoning_effort" not in later and " cell_1 -" not in later
 
 
 def test_codex_parses_its_reply_and_reads_failure_from_its_turn():
