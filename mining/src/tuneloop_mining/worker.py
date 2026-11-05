@@ -293,9 +293,9 @@ def _session_snapshot(conn, task, provider, base, start, started, key) -> tuple[
     return "ok", ref
 
 
-def model_for_setup(setup: db.Setup, key: ConfigKey | None, settings: Settings, dataset: str | None) -> Model:
+def model_for_setup(setup: db.Setup | None, key: ConfigKey | None, settings: Settings, dataset: str | None) -> Model:
     """The organization's mining model, on its Mining key, through the gateway."""
-    if not setup.mining_model or not setup.mining_key:
+    if setup is None or not setup.mining_model or not setup.mining_key:
         raise ModelError("no mining model chosen: pick one on the Benchmarks tab")
     if key is None:
         raise ModelError("TUNELOOP_CONFIG_KEY is not set, so the Mining key cannot be opened")
@@ -704,7 +704,9 @@ def run(
         while True:
             ds = db.claim_dataset(conn)
             if ds is not None:
-                print(mine.mine_one(conn, ds, label), flush=True)
+                # The segmenter's cuts are asked of the mining model on the dataset's account.
+                model_of = lambda org, dataset: model_for_setup(db.setup(conn, org), key, settings, dataset)  # noqa: E731
+                print(mine.mine_one(conn, ds, label, model_of), flush=True)
             check_setups(conn, key, settings)
             task = db.claim_task(conn, version=VERSION)
             if task is not None:

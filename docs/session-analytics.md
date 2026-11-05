@@ -812,8 +812,13 @@ Notes:
    published question and model, over the sessions it picks (`router labels`), so a task's slice is the one live routing would put it in. A
    turn answered under another question (a republish) or none (a live timeout)
    is asked again into `classifications` alone, and its `requests` row keeps
-   what routing was told; `Store::turn_labels` reads both. Tasks split only
-   where `task_type` changes: no `new_task` signal.
+   what routing was told; `Store::turn_labels` reads both. No `new_task`
+   signal. Tasks split where `task_type` changed until 2026-11-05; since then
+   (segmenter 3) the mining model cuts each thread by deliverable and types
+   each task by the question's definitions, its other signals the majority of
+   its turns'. Drift from the online labels is accepted: each candidate
+   records the turn they first reach its type (`type_reached_at`), and none
+   is left out for it.
 6. **opencode and pi start state.** Use the default branch at session start,
    or write a small plugin or extension for each?
 7. **Capture durability.** The 1024-entry capture queue drops records when it
