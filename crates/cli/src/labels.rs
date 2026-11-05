@@ -15,6 +15,9 @@
 //! - `fingerprint`: the question the labels answer;
 //! - `signals`: each signal's declared values, in order (none for a header's),
 //!   which a task's majority breaks ties by;
+//! - `definitions`: each signal's description and its values' descriptions,
+//!   which the segmenter asks the mining model with, so its task types mean
+//!   what the classifier's do under this question;
 //! - `sessions`: each session's turns, by the request that opened them, with
 //!   their labels or `null` ([`Store::turn_labels`]): a turn's last
 //!   classification, which for a turn short of data may be a re-run on one of
@@ -170,9 +173,24 @@ fn render(fingerprint: &str, signals: &Signals, pass: &Pass, sessions: &SessionL
             )
         })
         .collect();
+    let definitions: serde_json::Map<String, Value> = signals
+        .iter()
+        .map(|signal| {
+            let values: Vec<Value> = signal
+                .values
+                .iter()
+                .map(|v| json!({ "name": v.name, "description": v.description }))
+                .collect();
+            (
+                signal.name.clone(),
+                json!({ "description": signal.description, "values": values }),
+            )
+        })
+        .collect();
     json!({
         "fingerprint": fingerprint,
         "signals": declared,
+        "definitions": definitions,
         "spent_usd": pass.cost_usd,
         "labelled": pass.labelled,
         "failed": pass.failed,
@@ -252,12 +270,18 @@ mod tests {
             "../../../mining/tests/fixtures/router_labels.json"
         ))
         .unwrap();
+        // The segmenter asks the mining model with the question's own
+        // definitions, so they are printed beside the values.
+        let mut task_type = signal(
+            "task_type",
+            Method::Llm,
+            &["coding:implement", "coding:debug"],
+        );
+        task_type.description = "the user's goal".into();
+        task_type.values[0].description = "new code or changed behavior".into();
+        task_type.values[1].description = "why something is broken".into();
         let signals = Signals(vec![
-            signal(
-                "task_type",
-                Method::Llm,
-                &["coding:implement", "coding:debug"],
-            ),
+            task_type,
             signal("complexity", Method::Llm, &["trivial", "routine"]),
             signal("repo", Method::Header, &[]),
         ]);

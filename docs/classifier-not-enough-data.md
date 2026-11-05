@@ -239,10 +239,11 @@ ticket (a loose regex). In the 40 sampled:
 - Mining labels a dataset's sessions with `router labels`
   (`crates/cli/src/labels.rs`): the gateway's own classifier, prompt and turn
   reading, called from `mining/src/tuneloop_mining/mine.py`.
-- Segmentation (`mining/src/tuneloop_mining/segment.py`) splits a session
-  where `task_type` changes (decided 2026-10-28). `not-enough-data` is "not
-  labelled yet", never a type of its own: a turn's label is its last
-  classification. Otherwise a pointer turn makes false splits.
+- Segmentation (`mining/src/tuneloop_mining/segment.py`) split a session
+  where `task_type` changed (decided 2026-10-28; the mining model cuts since
+  segmenter 3). `not-enough-data` is "not labelled yet", never a type of its
+  own: a turn's label is its last classification, and it counts toward no
+  majority. As a type it made false splits at every pointer turn.
 - `router labels` should follow the same procedure as live routing: classify
   the ask, then re-run at the same N and K over the turn's continuations.
   Datasets must slice where live routing would (task-mining decisions,

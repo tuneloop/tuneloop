@@ -8,7 +8,9 @@ it (`db.claim_dataset`) and works through it a few sessions at a time:
    already cut with a candidate its filters take first;
 2. label their turns with the organization's own classifier, so a task's
    slice is the one live routing would put it in;
-3. segment each into candidate tasks (`segment.py`).
+3. segment each into candidate tasks (`segment.py`): the organization's
+   mining model cuts each thread, asked on the dataset's account, and a
+   session cut before under the same question keeps its cuts.
 
 It mines only for the tasks the dataset still lacks: some may be reused,
 frozen for another dataset. It stops once its sessions hold enough open
@@ -38,9 +40,10 @@ import math
 import os
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import db
+from .llm import ModelError
 from .segment import SEGMENTER_VERSION, TASK_TYPE, segment
 
 BATCH = 5  # sessions picked at a time
@@ -60,6 +63,8 @@ class Answer:
     signals: dict[str, list[str]]  # each signal's declared values, in order; none for a header's
     spent_usd: float  # what labelling them cost
     sessions: dict[str, dict[str, dict | None]]  # each session's turns, by the request that opened them
+    # Each signal's description and its values', which the mining model types tasks by.
+    definitions: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, out: str) -> Answer:
@@ -67,11 +72,35 @@ class Answer:
         if "refused" in data:
             raise Refused(data["refused"])
         return cls(
-            data["fingerprint"], data["signals"], float(data.get("spent_usd") or 0.0), data.get("sessions") or {}
+            data["fingerprint"],
+            data["signals"],
+            float(data.get("spent_usd") or 0.0),
+            data.get("sessions") or {},
+            data.get("definitions") or {},
         )
 
 
 Label = Callable[[str, list[str]], Answer]
+
+# The organization's mining model, made for one of its datasets: (org, dataset) -> a model.
+ModelOf = Callable[[str, str], object]
+
+
+class _Asked:
+    """The mining model, made when the first thread needs cutting: a dataset
+    whose sessions are one turn a thread never asks it. A setup that can't
+    make one (no model chosen, no key) is no retry's to change."""
+
+    def __init__(self, make: Callable[[], object]):
+        self.make, self.model = make, None
+
+    def structured(self, *args, **kwargs):
+        if self.model is None:
+            try:
+                self.model = self.make()
+            except ModelError as e:
+                raise Refused(str(e)) from None
+        return self.model.structured(*args, **kwargs)
 
 
 def router_labels(router: str, database_url: str) -> Label:
@@ -102,11 +131,11 @@ def oversample(round: int, frozen: int, ended: int) -> float:
     return min(MAX_OVERSAMPLE, max(OVERSAMPLE, ended / frozen))
 
 
-def mine_one(conn, ds: db.Dataset, label: Label) -> str:
+def mine_one(conn, ds: db.Dataset, label: Label, model_of: ModelOf) -> str:
     """Mine one claimed dataset's candidates. A log line."""
     name = f"dataset {ds.org_id} {ds.id}"
     try:
-        outcome, reason = _mine(conn, ds, label)
+        outcome, reason = _mine(conn, ds, label, _Asked(lambda: model_of(ds.org_id, ds.id)))
     except Refused as e:
         outcome, reason = "refused", str(e)
     except Exception as e:  # tried again, up to its attempts
@@ -118,7 +147,7 @@ def mine_one(conn, ds: db.Dataset, label: Label) -> str:
     return f"{name}: {outcome}" + (f" ({reason})" if reason else "")
 
 
-def _mine(conn, ds: db.Dataset, label: Label) -> tuple[str, str | None]:
+def _mine(conn, ds: db.Dataset, label: Label, model: _Asked) -> tuple[str, str | None]:
     question = label(ds.org_id, [])
     if TASK_TYPE not in question.signals:
         raise Refused(f"its signals have no `{TASK_TYPE}` to split tasks on")
@@ -139,7 +168,9 @@ def _mine(conn, ds: db.Dataset, label: Label) -> tuple[str, str | None]:
             # A session picked had a document, and documents are replaced rather
             # than removed, so one that's gone is a session deleted since.
             if (raw := db.document(conn, ds.org_id, session)) is not None:
-                cut = segment(raw, answer.sessions.get(session) or {}, answer.signals)
+                kept = db.kept_cuts(conn, ds.org_id, session, question.fingerprint, SEGMENTER_VERSION)
+                openings = answer.sessions.get(session) or {}
+                cut = segment(raw, openings, answer.signals, answer.definitions, model, kept)
                 db.replace_candidates(conn, ds.org_id, session, question.fingerprint, SEGMENTER_VERSION, cut)
             if not db.renew_dataset(conn, ds, answer.spent_usd) or not db.session_segmented(conn, ds, session):
                 return "lost", None

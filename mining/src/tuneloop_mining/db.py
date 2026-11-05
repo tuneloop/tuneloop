@@ -19,6 +19,8 @@ from datetime import datetime
 
 import psycopg
 
+from .segment import Kept
+
 LEASE_S = 4 * 3600  # longer than a sandbox lives (3h)
 MAX_ATTEMPTS = 3
 
@@ -417,7 +419,7 @@ _REPLACE_CANDIDATES = """
 with fresh as (
     select * from jsonb_to_recordset(%(rows)s::jsonb)
         as f(agent_id text, first_request_id text, last_request_id text, turns int, task_type text, labels jsonb,
-             first_prompt text)
+             first_prompt text, type_reached_at int)
 ),
 gone as (
     delete from tr_candidates c
@@ -426,14 +428,32 @@ gone as (
        and not exists (select 1 from fresh f where f.agent_id = c.agent_id and f.first_request_id = c.first_request_id)
 )
 insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, task_type, labels,
-                           first_prompt, fingerprint, segmenter_version)
+                           first_prompt, fingerprint, segmenter_version, type_reached_at)
 select %(org)s, %(session)s, agent_id, first_request_id, last_request_id, turns, task_type, labels, first_prompt,
-       %(fingerprint)s, %(version)s
+       %(fingerprint)s, %(version)s, type_reached_at
   from fresh
 on conflict (org_id, session_id, fingerprint, segmenter_version, agent_id, first_request_id)
 do update set last_request_id = excluded.last_request_id, turns = excluded.turns, task_type = excluded.task_type,
-              labels = excluded.labels, first_prompt = excluded.first_prompt, created_at = now()
+              labels = excluded.labels, first_prompt = excluded.first_prompt,
+              type_reached_at = excluded.type_reached_at, created_at = now()
 """
+
+
+def kept_cuts(
+    conn: psycopg.Connection, org_id: str, session_id: str, fingerprint: str, segmenter_version: int
+) -> dict[str, list[Kept]]:
+    """The tasks a session was cut into before under one question and
+    segmenter, by thread: what cutting it again keeps while its threads'
+    turns are the same. The segmenter's own, not the spans fixes made."""
+    rows = conn.execute(
+        "select agent_id, first_request_id, last_request_id, turns, task_type from tr_candidates "
+        "where org_id = %s and session_id = %s and fingerprint = %s and segmenter_version = %s",
+        (org_id, session_id, fingerprint, segmenter_version),
+    ).fetchall()
+    kept: dict[str, list[Kept]] = {}
+    for agent, *task in rows:
+        kept.setdefault(agent, []).append(Kept(*task))
+    return kept
 
 
 def replace_candidates(
@@ -452,6 +472,7 @@ def replace_candidates(
             "task_type": c.task_type,
             "labels": c.labels,
             "first_prompt": c.first_prompt,
+            "type_reached_at": c.type_reached_at,
         }
         for c in candidates
     ]

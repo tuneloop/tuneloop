@@ -5,6 +5,23 @@
     "repo": [],
     "task_type": ["coding:implement", "coding:debug"]
   },
+  "definitions": {
+    "complexity": {
+      "description": "",
+      "values": [
+        {"name": "trivial", "description": ""},
+        {"name": "routine", "description": ""}
+      ]
+    },
+    "repo": {"description": "", "values": []},
+    "task_type": {
+      "description": "the user's goal",
+      "values": [
+        {"name": "coding:implement", "description": "new code or changed behavior"},
+        {"name": "coding:debug", "description": "why something is broken"}
+      ]
+    }
+  },
   "spent_usd": 0.25,
   "labelled": 2,
   "failed": 1,
