@@ -115,6 +115,7 @@ _READS_CREDENTIALS = re.compile(
     r"\b(cat|head|tail|less|more|bat|grep|egrep|rg|jq|cp|base64|xxd|od|strings|ls|find|stat|mdfind)"
     r"\b[^|;&\n]*" + _CREDENTIAL_FILE
 )
+_CREDENTIAL_PATH = re.compile(_CREDENTIAL_FILE)  # a file tool's own path: no command reads it
 _ASKS_FOR_TOKENS = re.compile(
     r"\b(gh auth token|aws sts get-session-token|aws configure (get|list|export-credentials)|"
     r"aws sso get-role-credentials|security find-(generic|internet)-password|printenv)\b|"
@@ -193,8 +194,12 @@ def without_checks(cmd: str) -> str:
 
 def reads_secrets(text: str, path: str = "") -> bool:
     """A command or input that reads a credential store or asks for a token,
-    or a file named like a credential."""
-    return bool(_READS_CREDENTIALS.search(text) or _ASKS_FOR_TOKENS.search(text) or (path and SECRET_NAME.search(path)))
+    or a file named like a credential or kept in a credential store."""
+    return bool(
+        _READS_CREDENTIALS.search(text)
+        or _ASKS_FOR_TOKENS.search(text)
+        or (path and (SECRET_NAME.search(path) or _CREDENTIAL_PATH.search(path)))
+    )
 
 
 def redact(value):

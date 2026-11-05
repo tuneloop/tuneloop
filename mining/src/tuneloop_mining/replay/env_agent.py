@@ -62,8 +62,9 @@ from urllib.parse import urlsplit
 
 from .. import reach
 from ..messages import ModelError
+from . import file_reads
 
-VERSION = 2  # the rules and the prompt: a decision cached under another version is not reused
+VERSION = 3  # the rules and the prompt: a decision cached under another version is not reused
 # matching a rewritten request to a recording, and rebuilding its output, needs care
 EFFORT = "medium"
 CLIP = 30_000  # characters of each recorded output shown to the model
@@ -511,6 +512,10 @@ class Environment:
         if exact is not None:
             return {**_played(calls[exact], "the same command was recorded"), "recorded": [exact]}
         checkouts = self._task().get("checkouts") or []
+        files = file_reads.seen(calls, self._task().get("home"))
+        plain = self._plain_read(command, cwd, paths, stand_ins, home or self._task().get("home"), checkouts, files)
+        if plain is not None:
+            return plain
         targets, outside = request_targets(
             command, scripts, paths, stand_ins, home or self._task().get("home"), checkouts
         )
@@ -546,6 +551,18 @@ class Environment:
                 if stand_ins
                 else ""
             )
+            + (
+                "\n\nWhat the recordings show of the files it names, by line number (no more of them can be shown):\n"
+                + "\n".join(shown)
+                if (
+                    shown := [
+                        f"{p}: {file_reads.known(s)}"
+                        for p, s in files.items()
+                        if paths.get(p) is False or p in stand_ins  # what the sandbox has, the command reads there
+                    ]
+                )
+                else ""
+            )
         )
         out = self._ask(command, cwd, calls, asked=asked)
         if out.get("decision") == "related":
@@ -561,6 +578,33 @@ class Environment:
         with self._lock:
             self.cache[key] = {k: v for k, v in out.items() if k != "key"}
         return out
+
+    def _plain_read(
+        self,
+        command: str,
+        cwd: str,
+        paths: dict[str, bool],
+        stand_ins: list[str],
+        home: str | None,
+        checkouts: list[str],
+        files: dict[str, file_reads.Seen],
+    ) -> dict | None:
+        """A plain read (`file_reads.shell_read`) of a file outside the checkouts that the sandbox lacks or holds as
+        a stand-in, decided by what the recordings show of it; a file nothing recorded reads, beside files that were,
+        is refused (its folder was there, so "no such file" may not be true). None for anything else."""
+        read = file_reads.shell_read(command)
+        if read is None:
+            return None
+        path = os.path.normpath(os.path.join(cwd or "/", _expand(read[0], home)))
+        if not (paths.get(path) is False or path in stand_ins) or not _outside_path(path, checkouts, home):
+            return None
+        if path in files:
+            out = file_reads.decide(files[path], read[1], read[2])
+            return _related(out, self._calls()) if out["decision"] == "related" else out
+        folder = os.path.dirname(path)
+        if _outside_path(folder, checkouts, home) and any(os.path.dirname(p) == folder for p in files):
+            return {"decision": "no_access", "rule": True, "why": f"nothing recorded reads it; others in {folder} were"}
+        return None
 
     def decide(self, req: dict) -> dict:
         command, cwd = req.get("command") or "", req.get("cwd") or "/"

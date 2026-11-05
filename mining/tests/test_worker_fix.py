@@ -156,7 +156,9 @@ def test_a_trim_becomes_its_own_task_drafted_with_what_the_fix_kept(conn, mirror
         "from tr_task_drafts where task_key = %s order by version",
         (span_key,),
     ).fetchall()
-    assert rows[0][:3] == ("draft", "draft v1", "where are keys checked?"), "the edit to its first message holds"
+    assert rows[0][:3] == ("draft", f"draft v{worker.DRAFT_VERSION}", "where are keys checked?"), (
+        "the edit to its first message holds"
+    )
     assert (
         rows[1][0] == "curated"
         and rows[1][1].startswith("fix v1: kept from")

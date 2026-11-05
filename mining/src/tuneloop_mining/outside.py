@@ -215,7 +215,7 @@ def handles_credentials(call: Call) -> bool:
     """A call that reads credentials, asks for a token, or whose command or
     output shows one: never recorded, and never sent to a model."""
     text = command_of(call) if call.action == "shell" else rules.as_json(call.input)
-    return rules.reads_secrets(text) or bool(
+    return rules.reads_secrets(text, "" if call.action == "shell" else path_of(call) or "") or bool(
         rules.SECRET_TEXT.search(call.result or "") or rules.SECRET_TEXT.search(text)
     )
 

@@ -53,6 +53,9 @@ def test_credential_stores_and_files_named_like_keys_are_read_as_secrets():
     assert rules.reads_secrets("cat ~/.aws/credentials")
     assert rules.reads_secrets("gh auth token")
     assert rules.reads_secrets("{}", "/r/.env")
+    assert rules.reads_secrets("{}", "/Users/b/.ssh/config"), "a file tool's read of a credential store"
+    assert rules.reads_secrets("{}", "/home/b/.kube/config")
+    assert not rules.reads_secrets("{}", "/Users/b/.claude/CLAUDE.md")
     assert not rules.reads_secrets("source .env && psql -c 'select 1'")
 
 
