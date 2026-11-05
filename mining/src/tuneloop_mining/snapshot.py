@@ -30,7 +30,9 @@ from .blobs import Blobs
 from .sandbox.base import Exec, Limits, Provider
 from .shims import SHIMS
 
-VERSION = 2  # 2: the task's changed files are kept as they ended (`ended`)
+# 2: the task's changed files are kept as they ended (`ended`). 3: EnterWorktree as Claude Code prints it, git
+# fetch offline, every part of a line that succeeded run, Codex skills and unread programs run.
+VERSION = 3
 HERE = Path(__file__).parent
 # The types whose reference is the patch the task's own calls made. Not debug:
 # it delivers why something is broken and how to fix it, and the fix is an
