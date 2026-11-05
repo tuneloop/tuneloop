@@ -81,7 +81,8 @@ redacted. Per kind:
                  of the commit the command made, checked against HEAD's); expect_commit (recorded, optional: that
                  commit); checks_removed (recorded, optional: the planner made the line's checks `true`)
   worktree       path; branch (defaults to the path's last part); created (true: the harness made it, so it is made
-                 from HEAD if missing). The shell moves there
+                 if missing, from base, else from HEAD); base (optional: the ref it was made from, e.g. origin/HEAD;
+                 HEAD when the checkout lacks it). The shell moves there
   exit_worktree  remove (true: the worktree is removed). The shell goes back to home
   move           checkout; to: the checkout put on commit `to`, with its uncommitted work carried on top
   skip           why: not taken (an outside system, a background command, a credential read, a check)
@@ -457,7 +458,10 @@ def worktree(step, state):
     path = step["path"]
     if step.get("created") and not os.path.isdir(path):
         repo = git(state["cwd"], "rev-parse", "--show-toplevel").stdout.strip() or state["home"]
-        r = git(repo, "worktree", "add", "-B", step.get("branch") or os.path.basename(path), path, "HEAD")
+        base = step.get("base")
+        if not base or git(repo, "rev-parse", "-q", "--verify", base + "^{commit}").returncode:
+            base = "HEAD"
+        r = git(repo, "worktree", "add", "-B", step.get("branch") or os.path.basename(path), path, base)
         if r.returncode:
             return "diverged", "could not make the worktree: " + clip(r.stderr, 300)
     state["cwd"] = path

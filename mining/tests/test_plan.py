@@ -169,10 +169,36 @@ def test_claude_codes_worktree_tools_make_and_leave_a_worktree():
             "Created worktree at /r/.claude/worktrees/fix on branch worktree-fix. The session is now working in the worktree.",
         )
     )
-    assert made == {"kind": "worktree", "path": "/r/.claude/worktrees/fix", "branch": "worktree-fix", "created": True}
+    assert made == {
+        "kind": "worktree",
+        "path": "/r/.claude/worktrees/fix",
+        "branch": "worktree-fix",
+        "created": True,
+        "base": "origin/HEAD",
+    }
     assert step(
         call("ExitWorktree", "other", {"action": "remove"}, "Exited and removed worktree at /r/.claude/worktrees/fix.")
     )["remove"]
+
+
+def test_enter_worktree_as_claude_code_prints_it_quotes_the_path_and_branch():
+    """Prod, 2026-10-26: Claude Code puts curly quotes around both; a path taken with them is a folder nobody reads."""
+    made = step(
+        call(
+            "EnterWorktree",
+            "other",
+            {"name": "deepseek-provider"},
+            "Created worktree at “/r/.claude/worktrees/deepseek-provider” on branch “worktree-deepseek-provider”. "
+            "The session is now working in the worktree. Use ExitWorktree to leave mid-session.",
+        )
+    )
+    assert (made["path"], made["branch"]) == ("/r/.claude/worktrees/deepseek-provider", "worktree-deepseek-provider")
+
+
+def test_enter_worktree_by_path_moves_into_one_that_exists():
+    """EnterWorktree's `path`: a worktree already made (by `git worktree add`), entered, not made."""
+    entered = step(call("EnterWorktree", "other", {"path": ".claude/worktrees/fix"}, "Switched to the worktree."))
+    assert entered == {"kind": "worktree", "path": "/r/.claude/worktrees/fix", "created": False}
 
 
 def test_tools_that_touch_no_files_are_skipped():

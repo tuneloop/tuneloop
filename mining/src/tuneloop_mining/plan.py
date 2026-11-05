@@ -38,7 +38,11 @@ _COMMIT_LINE = re.compile(r"^\[([^\]\s]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\
 _PULL = re.compile(r"^\s*(?:cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*&&\s*)?git\s+pull\b[^;&|\n]*$")
 _UPDATING = re.compile(r"^Updating ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})$", re.M)
 _CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
-_CREATED = re.compile(r"Created worktree at (\S+?) on branch (\S+?)\.(?:\s|$)")
+# Claude Code quotes both, curly (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
+_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
+# Where Claude Code's EnterWorktree branches from, by its default `worktree.baseRef: fresh`: origin/<default
+# branch>. The setting isn't on the wire; `head` (the local HEAD) is the driver's fallback when the ref is missing.
+_WORKTREE_BASE = "origin/HEAD"
 # The harness does not call a line failed when it ends in one of these with exit 1 (no match, a difference, false).
 _NO_MATCH_IS_OK = {"grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "test", "["}
 _NO_FILES = {
@@ -140,9 +144,14 @@ def _step_of(call: Call, ctx: Context) -> dict:
     if rules.reads_secrets(text, _path(call) or ""):
         return {"kind": "skip", "why": "reads credentials"}
     if call.name == "EnterWorktree":
-        m = _CREATED.search(call.result) if not call.is_error else None
+        if call.is_error:
+            return {"kind": "skip", "why": "failed"}
+        entered = call.input.get("path") if isinstance(call.input, dict) else None
+        if isinstance(entered, str) and entered:  # one that exists (a `git worktree add` made it): moved into
+            return {"kind": "worktree", "path": _abs(entered, ctx, call), "created": False}
+        m = _CREATED.search(call.result)
         return (
-            {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True}
+            {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True, "base": _WORKTREE_BASE}
             if m
             else {"kind": "skip", "why": "failed"}
         )

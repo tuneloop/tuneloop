@@ -386,6 +386,30 @@ def test_a_worktree_the_harness_made_is_made_at_head_and_the_shell_works_there_u
     assert (app / "here.txt").read_text() == f"{app}\n"
 
 
+def test_a_worktree_the_harness_made_from_origin_is_made_where_origin_head_points(drv, tmp_path, shell):
+    """Claude Code's default (`worktree.baseRef: fresh`) branches from origin/<default branch>, not the session's own
+    branch: prod's sessions sat on a feature branch and their worktrees began at origin/main (2026-10-26)."""
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    later = commit(app, {"a.py": "x = 2\n"}, "on main")
+    git(app, "update-ref", "refs/remotes/origin/main", later)
+    git(app, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git(app, "checkout", "-q", "-b", "session", first)
+    step = {"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "wt", "created": True}
+    recs, _ = run(drv, [{**step, "base": "origin/HEAD"}], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok"
+    assert git(wt, "rev-parse", "HEAD") == later
+
+
+def test_a_worktree_made_from_a_base_the_checkout_lacks_is_made_at_head(drv, tmp_path, shell):
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    step = {"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "wt", "created": True}
+    recs, _ = run(drv, [{**step, "base": "origin/HEAD"}], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok"
+    assert git(wt, "rev-parse", "HEAD") == first
+
+
 def move(app, to):
     return {"kind": "move", "agent": "snapshot", "tool": "move", "checkout": str(app), "to": to}
 
