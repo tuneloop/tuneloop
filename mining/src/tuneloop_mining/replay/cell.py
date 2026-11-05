@@ -223,7 +223,7 @@ def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, can
     for name in ("hook.py", "mcp_stub.py"):
         sb.put(f"/tr/{name}", (_HERE / name).read_bytes(), mode=0o755)
     sb.put("/tr/placeholders.json", b"[]")
-    for path, data in adapter.files(task_mod.mcp_tools(task)).items():
+    for path, data in adapter.files(candidate.model_id, candidate.window, task_mod.mcp_tools(task)).items():
         sb.put(path, data)
 
     part = ["agent-0"]  # what the relay tags the calls with: the agent run in progress, then the grader
@@ -340,7 +340,7 @@ def _runs(ctx: Context, cell, task, adapter, candidate: Candidate, sb, link, env
         limit = int(min(RUN_TIMEOUT_S, max(60, SANDBOX_S - (ctx.clock() - t0) - 900)))
         t1 = ctx.clock()
         got = sb.exec(adapter.command(candidate.model_id, effort=settings.get("effort"), session=session_id,
-                                      limit=limit, cwd=cwd), timeout=limit + 60, env=env_vars)
+                                      limit=limit, cwd=cwd, name=cell.id), timeout=limit + 60, env=env_vars)
         result = adapter.parse(got.stdout)
         session_id = result.session or session_id
         out.blobs[f"runs/{n}"] = ctx.blobs.put(got.stdout.encode())

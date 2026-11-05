@@ -6,7 +6,7 @@ worker answers from the cell's environment agent.
 A stdio MCP server in the replay sandbox, standing in for one of the session's MCP
 servers, or for the web (`web`: fetch and search, as the native WebFetch/WebSearch
 are off). It offers the tools the session called on that server, by their own names
-(from /tr/mcp.json), and forwards every call to the environment agent, through the
+(from mcp.json beside it, /tr/mcp.json), and forwards every call to the environment agent, through the
 relay, which answers from the recordings or says the service is unreachable.
 
   python3 /tr/mcp_stub.py <server>
@@ -20,6 +20,7 @@ import sys
 import urllib.request
 
 ENV = os.environ.get("TR_ENV_URL", "http://127.0.0.1:8080").rstrip("/") + "/call"
+RECORDED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp.json")  # beside it: /tr/mcp.json
 WEB = [
     {"name": "fetch", "description": "Fetch a URL and return its content, or what the prompt asks of it.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "prompt": {"type": "string"}},
@@ -33,7 +34,7 @@ def tools(server: str) -> list[dict]:
     if server == "web":
         return WEB
     try:
-        names = json.load(open("/tr/mcp.json")).get(server) or []
+        names = json.load(open(RECORDED)).get(server) or []
     except (OSError, ValueError):
         names = []
     return [{"name": n, "description": f"{n} ({server})", "inputSchema": {"type": "object", "additionalProperties": True}}

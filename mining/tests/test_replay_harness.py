@@ -12,7 +12,7 @@ CC = harness.CLAUDE_CODE
 
 
 def test_its_settings_send_shell_and_reads_to_the_hook_and_its_mcp_config_offers_the_recorded_servers():
-    files = CC.files({"atlassian": ["getJiraIssue"]})
+    files = CC.files("bedrock/claude-sonnet-5-5", 200_000, {"atlassian": ["getJiraIssue"]})
     settings = json.loads(files[f"{harness.CLAUDE_CONFIG}/settings.json"])
     pre, = settings["hooks"]["PreToolUse"]
     assert pre["matcher"] == "Bash|Read"
@@ -72,3 +72,53 @@ def test_its_harness_layer_installs_the_pinned_version():
     assert CC.install == f"npm install -g --no-audit --no-fund @anthropic-ai/claude-code@{harness.CLAUDE_CODE_VERSION}"
     assert CC.check == "claude --version"
     assert harness.ADAPTERS["claude-code"] is CC
+
+
+PI = harness.PI
+FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures" / "harness"
+
+
+def test_pi_reaches_only_the_relay_with_the_candidate_its_window_and_the_recorded_servers():
+    files = PI.files("bedrock/claude-opus-5-5", 1_000_000, {"linear": ["get_issue"]})
+    provider = json.loads(files["/tr/pi/models.json"])["providers"]["tuneloop"]
+    assert (provider["baseUrl"], provider["api"]) == (relay.HARNESS_URL, "anthropic-messages")
+    assert provider["apiKey"] == harness.PLACEHOLDER_KEY and "sk-ant-oat" not in provider["apiKey"], \
+        "an OAuth-looking key would switch pi to a subscription's headers"
+    assert provider["compat"] == {"sendSessionAffinityHeaders": True, "forceAdaptiveThinking": True}
+    model, = provider["models"]
+    assert (model["id"], model["contextWindow"]) == ("bedrock/claude-opus-5-5", 1_000_000)
+    settings = json.loads(files["/tr/pi/settings.json"])
+    assert (settings["defaultProvider"], settings["defaultModel"]) == ("tuneloop", "bedrock/claude-opus-5-5")
+    assert settings["defaultProjectTrust"] == "never", "a project's own .pi is not loaded"
+    servers = json.loads(files["/tr/pi/mcp.json"])["mcpServers"]
+    assert set(servers) == {"linear", "web"}
+    assert servers["linear"]["args"] == ["/tr/mcp_stub.py", "linear"] and servers["linear"]["exposure"] == "direct"
+    assert b"/hook.py" in files["/tr/pi/extensions/replay.ts"]
+    assert PI.model_id("bedrock/claude-opus-5-5", {"bedrock/claude-opus-5-5[1m]": {}}) == "bedrock/claude-opus-5-5", \
+        "pi reads the window from its config, never from the id"
+
+
+def test_pi_starts_its_session_under_the_cells_name_and_continues_it():
+    env = PI.env("bedrock/claude-opus-5-5")
+    assert env["PI_CODING_AGENT_DIR"] == "/tr/pi" and env["PI_OFFLINE"] == "1"
+    assert not any(k.startswith("ANTHROPIC") for k in env), "pi's SDK would send ANTHROPIC_CUSTOM_HEADERS"
+    first = PI.command("bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app",
+                       name="cell_1")
+    assert first == ("cd /Users/dev/app && timeout -k 10 1800 pi --mode json --session-id cell_1 --thinking high "
+                     "< /tmp/tr_message.txt")
+    later = PI.command("bedrock/claude-opus-5-5", effort=None, session="cell_1", limit=600, cwd="/Users/dev/app",
+                       name="cell_1")
+    assert "--session-id cell_1 " in later and "--thinking" not in later
+
+
+def test_pi_parses_its_reply_and_reads_failure_from_its_stream_not_its_exit():
+    ok = PI.parse((FIXTURES / "pi-ok.jsonl").read_text())
+    assert (ok.session, ok.reply, ok.ok, ok.error) == ("final-1", "final answer", True, None)
+    down = PI.parse((FIXTURES / "pi-unreachable.jsonl").read_text())
+    assert (down.ok, down.error) == (False, "Connection error.")
+    refused = PI.parse((FIXTURES / "pi-400.jsonl").read_text())
+    assert not refused.ok and refused.error.startswith("400 ")
+    killed = PI.parse("\n".join(line for line in (FIXTURES / "pi-ok.jsonl").read_text().split("\n")
+                                if '"agent_settled"' not in line))
+    assert (killed.ok, killed.error) == (False, "pi did not settle: killed, or crashed")
+    assert PI.parse("").error == "no reply from pi"

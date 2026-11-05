@@ -19,7 +19,7 @@ INSTALL_TIMEOUT_S = 900
 
 def bundle() -> str:
     """The harnesses a layer holds, at their versions: a new version is a new layer."""
-    return ",".join(sorted(f"{name}={a.install.rsplit('@', 1)[-1]}" for name, a in harness.ADAPTERS.items()))
+    return ",".join(sorted(f"{name}={a.version}" for name, a in harness.ADAPTERS.items()))
 
 
 def build(provider: Provider, snapshot_ref: str, labels: dict[str, str] | None = None) -> str:
