@@ -589,10 +589,12 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
         return plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
 
     opaque = {"_raw": "{cmd}"}
-    for name in ("exec_command", "apply_patch", "write_stdin"):
+    for name in ("exec_command", "apply_patch", "write_stdin"):  # its program isn't in the events: nothing to run
         assert name in planned(("e1:0", name, "other", opaque))["drop"], name
     assert "frobnicate" in planned(("e1:0", "frobnicate", "other", {"x": 1}))["drop"], "a tool the replay doesn't know"
-    assert "whole" in planned(("e1", "exec", "other", "text(...)"))["drop"], "a program the rebuild left whole"
+    whole = planned(("e1", "exec", "other", "text(await tools.exec_command({cmd: `make ${x}`}))"))
+    assert "drop" not in whole, "a program the rebuild left whole is run whole"
+    assert whole["task"][0]["kind"] == "program"
     typed = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "echo new > a.txt\n"}))
     assert "input" in typed["drop"], "what it typed into a running command is not replayed"
     # A Ctrl-C to a running command (prod, 2026-11-05: a `cargo test`): the driver ends each command with its step.
@@ -620,3 +622,35 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
     kept = planned(("e1:0", "mcp__docs__search", "mcp_call", opaque), ("e1:1", "exec_command", "shell", {"cmd": "ls"}))
     assert "drop" not in kept
     assert [s["kind"] for s in kept["task"]] == ["skip", "shell"]
+
+
+def test_a_codex_program_the_reader_cant_read_is_run_whole(tmp_path):
+    """Prod, 2026-11-05: a review payload built in code and written with apply_patch (`content.split(…)`), which
+    the rebuild can only keep as written. The driver runs such a program in node and takes its tools one by one."""
+    repo, commits = tiny_repo(tmp_path)
+    program = (
+        "const content = JSON.stringify({a: 1})\n"
+        'text(await tools.apply_patch("*** Begin Patch\\n*** Add File: /tmp/p.json\\n+" + content + "\\n*** End Patch"))\n'
+        'text(await tools.exec_command({cmd: "ls"}))\n'
+    )
+    made = [
+        {**raw_call("e1:0", "apply_patch", "other", {"_raw": '"*** Begin Patch" + content'}, "", 2), "parentId": "e1"},
+        {**raw_call("e1:1", "exec_command", "shell", {"cmd": "ls"}, "", 2), "parentId": "e1"},
+        raw_call("e2", "exec_command", "shell", {"cmd": "ls"}, "", 3),
+    ]
+    events = [
+        user("r1", 1),
+        {
+            "kind": "assistant",
+            "ts": at(2),
+            "blocks": [{"type": "tool_use", "id": "e1", "name": "exec", "input": program}],
+        },
+        said("e2", 3),
+    ]
+    doc = session(made, events, source="codex")
+    p = plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
+    assert "drop" not in p
+    assert [s["kind"] for s in p["task"]] == ["program", "shell"], "the program's calls are one step"
+    run = p["task"][0]
+    assert (run["source"], run["tool"], run["cwd"], run["cwd_after"]) == (program, "exec", "/r", "/r")
+    assert [c["tool"] for c in run["calls"]] == ["apply_patch", "exec_command"], "what it recorded, in order"

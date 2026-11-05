@@ -319,7 +319,7 @@ def verdict(plan: dict, ran: dict, task_type: str, evidence_of=None) -> dict:
             for r in diverged[:12]
         ],
         "uncertain_files": uncertain,
-        "shell_secs": round(sum(r.get("secs") or 0 for r in recs if r["kind"] == "shell"), 1),
+        "shell_secs": round(sum(r.get("secs") or 0 for r in recs if r["kind"] in ("shell", "program")), 1),
     }
     return {"status": "dropped" if reasons else "ok", "reasons": reasons, "reference": reference, "summary": summary}
 

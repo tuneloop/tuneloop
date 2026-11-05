@@ -902,3 +902,67 @@ def test_a_branch_the_image_already_holds_is_made_again_wherever_worktree_adds_b
 def test_a_command_whose_recording_kept_no_exit_takes_any(drv, tmp_path, shell):
     recs, _ = run(drv, [sh("exit 3", exit_unknown=True), sh("exit 3")], tmp_path, shell=shell)
     assert [(r["status"], r["rc"]) for r in recs] == [("ok", 3), ("diverged", 3)]
+
+
+# --- Codex programs the planner can't read -------------------------------------------------------
+
+
+def program(source, calls=(), cwd=None, **more):
+    return {"kind": "program", "tool": "exec", "source": source, "calls": list(calls), "timeout": 60, **more}
+
+
+needs_node = pytest.mark.skipif(not shutil.which("node"), reason="needs node, as the sandbox image has it")
+
+
+@needs_node
+def test_a_codex_program_runs_in_node_with_each_tool_taken_here(drv, tmp_path):
+    """A patch built in code and a loop over what a command printed (prod, 2026-11-05) run as they ran in Codex:
+    the program runs, and each `tools.<name>(arg)` is the driver's own step."""
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    source = (
+        'const content = ["x = 2"].join("\\n")\n'
+        'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: a.py\\n@@\\n-x = 1\\n+" + content'
+        ' + "\\n*** End Patch"))\n'
+        'const r = await tools.exec_command({cmd: "cat a.py"})\n'
+        'for (const f of ["one", "two"]) if (r.output.includes("x = 2")) await tools.exec_command({cmd: `echo ${f} >> done.txt`})\n'
+        "await tools.update_plan({plan: []})\n"
+        'console.log("the program\'s own output")\n'
+    )
+    recorded = [{"tool": "apply_patch", "exit_code": None, "error": False}, {"tool": "exec_command", "exit_code": 0}]
+    recs, state = run(drv, [program(source, recorded, cwd_after=str(app))], app, checkouts=[checkout(app)])
+    rec = recs[0]
+    assert rec["status"] == "ok", rec
+    assert (app / "a.py").read_text() == "x = 2\n"
+    assert (app / "done.txt").read_text() == "one\ntwo\n"
+    assert [c["tool"] for c in rec["calls"]] == [
+        "apply_patch",
+        "exec_command",
+        "exec_command",
+        "exec_command",
+        "update_plan",
+    ]
+    assert [c["status"] for c in rec["calls"]] == ["ok", "ok", "ok", "ok", "skipped"]
+    assert rec["changed"], "what it changed in the checkout is logged, as a command's is"
+    assert state["cwd"] == str(app)
+
+
+@needs_node
+def test_a_codex_program_whose_call_exits_unlike_the_recording_or_that_throws_diverges(drv, tmp_path):
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    exits = program('await tools.exec_command({cmd: "exit 3"})', [{"tool": "exec_command", "exit_code": 0}])
+    throws = program('await tools.exec_command({cmd: "true"})\nthrow new Error("boom")')
+    recs, _ = run(drv, [exits, throws], app, checkouts=[checkout(app)])
+    assert [r["status"] for r in recs] == ["diverged", "diverged"]
+    assert "exit 3" in recs[0]["calls"][0]["why"]
+    assert "boom" in recs[1]["why"]
+
+
+@needs_node
+def test_a_codex_program_that_hangs_between_its_calls_is_ended_at_its_timeout(drv, tmp_path):
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    t0 = time.time()
+    recs, _ = run(drv, [{**program("await new Promise(() => {})"), "timeout": 2}], app, checkouts=[checkout(app)])
+    assert recs[0]["status"] == "diverged" and time.time() - t0 < 15

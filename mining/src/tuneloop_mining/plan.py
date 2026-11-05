@@ -433,7 +433,7 @@ def cap_timeouts(steps: list[dict]) -> None:
     for st in steps:
         t = unix_of(st.get("time"))
         later = [x for x in times.get(st.get("agent"), []) if t is not None and x > t]
-        if st.get("kind") == "shell" and later and not st.get("polled"):
+        if st.get("kind") in ("shell", "program") and later and not st.get("polled"):
             st["timeout"] = min(st["timeout"], max(60, 3 * (min(later) - t) + 30))
 
 
@@ -585,6 +585,37 @@ def _unread(call: Call) -> str | None:
     return None
 
 
+def _runnable(doc, calls: list[Call]) -> set[str]:
+    """The Codex `exec` programs (their call ids) the driver runs whole, in node, rather than call by call: one
+    the rebuild left whole, and one with a call it could only keep as written (an input the program computes, a
+    call in a loop or a branch), when its program is in the session."""
+    whole = {c.id for c in calls if not c.parent and c.name == "exec" and isinstance(c.input, str)}
+    kept = {c.parent for c in calls if c.parent and isinstance(c.input, dict) and "_raw" in c.input}
+    return whole | {p for p in kept if p in doc.programs}
+
+
+def _program(doc, key: str, ctx: Context) -> dict:
+    """A program `_runnable` named, as the driver's `program` step: its source, and its recorded calls in order,
+    which the driver checks each call at that place against."""
+    whole = next((c for c in doc.calls if c.id == key and not c.parent), None)
+    step = {
+        "kind": "program",
+        "tool": "exec",
+        "source": whole.input if whole else doc.programs[key],
+        "calls": [
+            {"tool": c.name, "exit_code": c.exit_code, "error": c.is_error} for c in doc.calls if c.parent == key
+        ],
+        "error": bool(whole and whole.is_error),
+        "timeout": 600,
+        "cwd": ctx.cwd,  # Codex runs each command in its workdir, else here, and keeps no `cd`
+        "cwd_after": ctx.cwd,
+    }
+    out = rules.redact(step)
+    if out != step:
+        out["redacted"] = True
+    return out
+
+
 _INTERRUPT = "\u0003"  # Ctrl-C
 
 
@@ -609,9 +640,12 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
         for c in doc.calls
         if c.id == s.get("toolUseId") and isinstance(c.input, dict) and c.input.get("isolation") == "worktree"
     }
+    run: set[str] = set()
     if doc.source == "codex":
-        for c in [c for c in span.before if c.agent not in isolated] + span.task:
-            if why := _unread(c):
+        calls = [c for c in span.before if c.agent not in isolated] + span.task
+        run = _runnable(doc, calls)
+        for c in calls:
+            if (c.parent or c.id) not in run and (why := _unread(c)):
                 return {"drop": why}
     ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
     openings = sorted(
@@ -624,18 +658,22 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
     )
     turn = lambda ts: sum(1 for t in openings if ts is not None and t <= ts)
 
+    taken: set[str] = set()
+
     def steps(calls, first):
-        return [
-            {
-                "n": first + i,
-                "turn": turn(c.ts),
-                "agent": c.agent or "main",
-                "tool": c.name,
-                "time": when(c.ts),
-                **step_of(c, ctx, checks),
-            }
-            for i, c in enumerate(calls)
-        ]
+        out = []
+        for i, c in enumerate(calls):
+            program = (c.parent or c.id) if (c.parent or c.id) in run else None
+            if program in taken:
+                continue  # the program's step stands for all its calls
+            if program:
+                taken.add(program)
+            body = _program(doc, program, ctx) if program else step_of(c, ctx, checks)
+            out.append(
+                {"n": first + i, "turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "time": when(c.ts)}
+                | body
+            )
+        return out
 
     before = steps([c for c in span.before if c.agent not in isolated], 0)
     task = steps(span.task, len(before))
