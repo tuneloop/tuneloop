@@ -281,6 +281,41 @@ describe('what a run can be started with', () => {
     })
   })
 
+  it('estimates from what the organization’s cells and comparisons cost so far', async () => {
+    const planner = await signup(h.app, { email: 'owner@plan-replay.test', orgName: 'Plan Replay Co' })
+    await setUp(planner)
+    const ds = await datasetWith(planner, ['tr-p1', 'tr-p2', 'tr-p3'])
+    const run = (await start(planner, ds, { harness: 'claude-code', models: [OPUS] })).json().runs[0]
+    await h.db.run(
+      `UPDATE replay_cells SET status = 'ok', score = 0.5, grade_cost_usd = 0.2, replay_cost_usd = 0.4,
+              agent_cost_usd = CASE task_id WHEN 'tr-p1' THEN 1 ELSE 3 END
+        WHERE run_id = $1 AND task_id <> 'tr-p3'`,
+      [run.id],
+    )
+    await h.db.run(
+      `UPDATE replay_cells SET status = 'error', agent_cost_usd = 50 WHERE run_id = $1 AND task_id = 'tr-p3'`,
+      [run.id],
+    )
+    await h.db.run(
+      `INSERT INTO replay_comparisons (org_id, id, run_id, task_id, cell_a, cell_b, side_a, side_b, judge_model,
+                                       judge_version, status, cost_usd)
+       VALUES ($1, 'cmp_plan', $2, 'tr-p1', 'x', 'y', 'a', 'b', $3, 'v1', 'ok', 0.1)`,
+      [planner.orgId, run.id, OPUS],
+    )
+    const res = await as(h.app, planner, { method: 'GET', url: `/api/datasets/${ds}/run-options` })
+    expect(res.json().planning).toEqual({
+      agentCost: { [`claude-code/${OPUS}`]: { 'coding:implement': 2, '': 2 } },
+      gradeCost: 0.2,
+      replayCost: 0.4,
+      judgeCost: 0.1,
+    })
+    const fresh = await as(h.app, unset, {
+      method: 'GET',
+      url: `/api/datasets/${await datasetWith(unset, ['tr-p9'])}/run-options`,
+    })
+    expect(fresh.json().planning).toEqual({ agentCost: {}, gradeCost: null, replayCost: null, judgeCost: null })
+  })
+
   it('says what is missing before one can start', async () => {
     const ds = await datasetWith(unset, ['tr-opt-unset'])
     const res = await as(h.app, unset, { method: 'GET', url: `/api/datasets/${ds}/run-options` })

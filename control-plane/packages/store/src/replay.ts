@@ -17,7 +17,7 @@
 import type { DB } from './db'
 import type { DatasetPerson } from './datasets'
 import { newCellId, newRunId } from './ids'
-import { headline, type Headline, type RoutingEvidence } from './replay-rules'
+import { headline, type Headline, type Planning, type RoutingEvidence } from './replay-rules'
 import { miningModels, sandboxSetup } from './sandbox'
 import { TASK_TITLE } from './tasks'
 
@@ -132,6 +132,8 @@ export interface RunOptions {
   }
   /** The sentence that says what to do first; null when a run can start. */
   unready: string | null
+  /** What a run's cost is estimated from. */
+  planning: Planning
 }
 
 const NO_SETUP = 'Choose how sandboxes run, and the mining model, on the Benchmarks tab before running models.'
@@ -151,7 +153,11 @@ async function unreadyFor(db: DB, orgId: string, datasetId: string) {
 }
 
 export async function runOptions(db: DB, orgId: string, datasetId: string): Promise<RunOptions> {
-  const [{ setup, why }, models] = await Promise.all([unreadyFor(db, orgId, datasetId), miningModels(db, orgId)])
+  const [{ setup, why }, models, planning] = await Promise.all([
+    unreadyFor(db, orgId, datasetId),
+    miningModels(db, orgId),
+    planningOf(db, orgId),
+  ])
   const m = setup?.miningModel ?? null
   return {
     harnesses: HARNESSES,
@@ -162,6 +168,44 @@ export async function runOptions(db: DB, orgId: string, datasetId: string): Prom
       support: m ? { grader: m, simulator: m, environment: m } : null,
     },
     unready: why,
+    planning,
+  }
+}
+
+const num = (v: string | number | null | undefined) => (v == null ? null : Number(v))
+
+/**
+ * What the organization's cells and comparisons cost so far, for a run's estimate (enterprise's `planning()`): a
+ * candidate's mean per task by side and task type, and over every type; the grader's and the replay's own agents'
+ * mean per cell; the judge's mean per comparison. Only what came out ok counts: a failure's cost says little of
+ * what a run costs.
+ */
+export async function planningOf(db: DB, orgId: string): Promise<Planning> {
+  const [agents, cells, judged] = await Promise.all([
+    db.all<{ harness: string; model: string; task_type: string | null; cost: string | number }>(
+      `SELECT c.harness, c.model, t.task_type, AVG(c.agent_cost_usd) AS cost
+         FROM replay_cells c JOIN tr_tasks t ON t.org_id = c.org_id AND t.id = c.task_id
+        WHERE c.org_id = $1 AND c.status = 'ok' AND c.agent_cost_usd IS NOT NULL
+        GROUP BY GROUPING SETS ((c.harness, c.model, t.task_type), (c.harness, c.model))`,
+      [orgId],
+    ),
+    db.get<{ grade: string | number | null; replay: string | number | null }>(
+      `SELECT AVG(grade_cost_usd) AS grade, AVG(replay_cost_usd) AS replay FROM replay_cells
+        WHERE org_id = $1 AND status = 'ok'`,
+      [orgId],
+    ),
+    db.get<{ cost: string | number | null }>(
+      `SELECT AVG(cost_usd) AS cost FROM replay_comparisons WHERE org_id = $1 AND status = 'ok'`,
+      [orgId],
+    ),
+  ])
+  const agentCost: Record<string, Record<string, number>> = {}
+  for (const a of agents) (agentCost[`${a.harness}/${a.model}`] ??= {})[a.task_type ?? ''] = Number(a.cost)
+  return {
+    agentCost,
+    gradeCost: num(cells?.grade),
+    replayCost: num(cells?.replay),
+    judgeCost: num(judged?.cost),
   }
 }
 

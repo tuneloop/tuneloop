@@ -921,9 +921,11 @@ One PR each:
      (`test_replay_judge_docker.py`), which found a side that only added files
      looking unchanged to `git diff start`; the worktrees now mark new files
      (`git add -A --intent-to-add`).
-   - **The Run models dialog's cost tiles** still show Cells and Cost; the
-     Agents, Grading and Judging split (enterprise's `estimate`) is not
-     ported.
+   - Since built (2026-11-05): **the Run models dialog's cost to run**, split
+     into agents, grading and judging (enterprise's `planning()` and
+     `estimate`, in `replay-rules.ts`). Its averages are the organization's,
+     and a candidate's are by side (`<harness>/<model>`): a model costs what
+     it did in that harness. Not yet looked at in a browser.
    - Since built (2026-11-05): **a run cancelled while judging** cancels its
      queued comparisons and lets a running one finish; once nothing of it is
      judging, its pools are rated with what it judged (`replay_runs.rated_at`

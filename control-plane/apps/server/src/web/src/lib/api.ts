@@ -12,7 +12,7 @@
  * this line rather than quietly at the server.
  */
 
-import type { Headline, RoutingEvidence } from './replay-rules'
+import type { Headline, Planning, RoutingEvidence } from './replay-rules'
 export type { Headline, RoutingEvidence, Slice } from './replay-rules'
 export interface FieldProblem {
   path: string
@@ -914,6 +914,8 @@ export interface RunOptions {
     support: Pick<RunSettings, 'grader' | 'simulator' | 'environment'> | null
   }
   unready: string | null
+  /** What a run's cost is estimated from: the averages of what the organization's cells cost so far. */
+  planning: Planning
 }
 
 export interface NewRuns {

@@ -9,8 +9,11 @@
  * organization's mining model. The server works out the same counts again and
  * groups models that miss the same tasks into one run.
  *
- * Cost estimates come once cells have run: they are averages of what cells
- * cost (enterprise's `planning()`), and there are none yet.
+ * The cost to run is estimated from what the organization's cells cost so far
+ * (enterprise's `planning()` and `estimate`): each model's candidate cost in
+ * this harness by task type, grading and the replay's own agents per cell, and
+ * the judge per new pair. A model never run in this harness adds nothing to it,
+ * and says so.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, runs as runsApi, type DatasetTask, type Effort, type Harness, type RunOptions } from '@/lib/api'
@@ -18,8 +21,9 @@ import { Button } from '@/components/ui/button'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Label } from '@/components/ui/misc'
 import { Tile } from '@/components/ui/tile'
+import { estimate } from '@/lib/replay-rules'
 import { cn } from '@/lib/utils'
-import { plural } from './parts'
+import { money, plural } from './parts'
 
 export const HARNESS_NAMES: Record<Harness, string> = {
   'claude-code': 'Claude Code',
@@ -103,6 +107,15 @@ export function RunDialog({
   )
   const chosen = picked.filter((m) => (counts.get(m) ?? 0) > 0)
   const cells = chosen.reduce((sum, m) => sum + (counts.get(m) ?? 0), 0)
+  const est = options
+    ? estimate(
+        tasks.map((t) => ({ taskType: t.taskType, sides: t.taken.map((x) => `${x.harness}/${x.model}`) })),
+        chosen.map((m) => `${harness}/${m}`),
+        force,
+        options.planning,
+      )
+    : null
+  const unknown = est?.known ? chosen.filter((m) => est.agent[`${harness}/${m}`] === null) : []
   const parallelN = Number(parallel)
   const parallelOk = Number.isInteger(parallelN) && parallelN >= 1 && parallelN <= 32
 
@@ -206,6 +219,7 @@ export function RunDialog({
                           onChange={(e) => setPicked((p) => (e.target.checked ? [...p, m] : p.filter((x) => x !== m)))}
                         />
                         <span className="font-mono text-[12.5px]">{m}</span>
+                        {unknown.includes(m) ? <span className="text-[12px] text-subtle">no runs here yet</span> : null}
                         <span className="ml-auto font-mono text-[12px] text-muted-fg">
                           {n ? `${n} to run` : 'nothing to run'}
                         </span>
@@ -268,7 +282,19 @@ export function RunDialog({
 
             <div className="grid grid-cols-2 gap-3">
               <Tile label="Cells" value={cells} sub={chosen.length ? plural(chosen.length, 'model') : 'pick a model'} />
-              <Tile label="Cost" value="—" sub="estimated once cells have run" />
+              {est?.known && chosen.length ? (
+                <Tile
+                  label="Cost to run"
+                  value={money(est.total)}
+                  sub={`agents ${money(Object.values(est.agent).reduce<number>((a, v) => a + (v ?? 0), 0))} · grading ${money(est.grading)} · judging ${money(est.judging)}`}
+                />
+              ) : (
+                <Tile
+                  label="Cost to run"
+                  value="—"
+                  sub={est?.known ? 'pick a model' : 'estimated once cells have run'}
+                />
+              )}
             </div>
           </>
         ) : !failure ? (

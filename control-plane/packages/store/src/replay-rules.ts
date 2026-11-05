@@ -186,3 +186,60 @@ export function headline(rows: RoutingEvidence[]): Headline | null {
   }
   return { kind: 'none', baseline }
 }
+
+/** What a run's cost is estimated from (`planningOf`): the averages of what the organization's cells cost so far. */
+export interface Planning {
+  /** A candidate's mean cost per task, by side (`<harness>/<model>`) and task type ("" is every type). */
+  agentCost: Record<string, Record<string, number>>
+  /** Per cell: the grader's mean cost, and the replay's own agents' (simulated user, environment); per pair: the judge's. */
+  gradeCost: number | null
+  replayCost: number | null
+  judgeCost: number | null
+}
+
+export interface Estimate {
+  /** Each side's candidate cost over the tasks it runs; null when it has never run in this harness. */
+  agent: Record<string, number | null>
+  /** Grading and the replay's own agents, per cell. */
+  grading: number
+  /** The judge, on each new pair of sides on each task. */
+  judging: number
+  total: number
+  /** Whether anything is known to estimate from. */
+  known: boolean
+}
+
+/**
+ * What running `sides` on a dataset's `tasks` costs, from the averages so far (enterprise's `estimate`): each
+ * side's candidate cost by task type (its mean over every type where a type is new to it), grading and the replay's
+ * own agents per cell, and the judge per pair, between the new sides and each with the sides already on the task.
+ * A side runs the tasks it holds no cell for, or every task when `force`, its new cell then replacing its old.
+ */
+export function estimate(
+  tasks: Array<{ taskType: string; sides: string[] }>,
+  sides: string[],
+  force: boolean,
+  p: Planning,
+): Estimate {
+  const runs = (t: { sides: string[] }, side: string) => force || !t.sides.includes(side)
+  const agent: Record<string, number | null> = {}
+  for (const side of sides) {
+    const by = p.agentCost[side]
+    agent[side] = by
+      ? tasks.filter((t) => runs(t, side)).reduce((a, t) => a + (by[t.taskType] ?? by[''] ?? 0), 0)
+      : null
+  }
+  let cells = 0
+  let pairs = 0
+  for (const t of tasks) {
+    const fresh = sides.filter((s) => runs(t, s))
+    const others = t.sides.filter((s) => !fresh.includes(s)).length
+    cells += fresh.length
+    pairs += (fresh.length * (fresh.length - 1)) / 2 + fresh.length * others
+  }
+  const grading = cells * ((p.gradeCost ?? 0) + (p.replayCost ?? 0))
+  const judging = pairs * (p.judgeCost ?? 0)
+  const total = Object.values(agent).reduce<number>((a, v) => a + (v ?? 0), 0) + grading + judging
+  const known = sides.some((s) => p.agentCost[s]) || p.gradeCost != null || p.replayCost != null || p.judgeCost != null
+  return { agent, grading, judging, total, known }
+}

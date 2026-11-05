@@ -5,6 +5,7 @@ import {
   bound,
   broader,
   defaultBaseline,
+  estimate,
   expectedScore,
   headline,
   recommend,
@@ -141,5 +142,51 @@ describe('headline', () => {
     })
     expect(headline([row({}, 'haiku', -90, { q05: -150 })])).toEqual({ kind: 'none', baseline: 'opus' })
     expect(headline([])).toBeNull()
+  })
+})
+
+describe('estimate', () => {
+  // enterprise's: agents by task type, grading per cell, the judge per new pair; here by side, over the tasks each runs
+  const planning = {
+    agentCost: { 'claude-code/a': { 'coding:explore': 1, '': 2 }, 'claude-code/b': { '': 0.5 } },
+    gradeCost: 0.2,
+    replayCost: 0.3,
+    judgeCost: 0.1,
+  }
+  const tasks = [
+    { taskType: 'coding:explore', sides: ['claude-code/d'] },
+    { taskType: 'coding:plan', sides: ['claude-code/d'] },
+  ]
+
+  it('costs agents by task type, grading per cell and the judge per new pair', () => {
+    const e = estimate(tasks, ['claude-code/a', 'claude-code/b', 'claude-code/c'], false, planning)
+    expect(e.agent).toEqual({ 'claude-code/a': 3, 'claude-code/b': 1, 'claude-code/c': null })
+    expect(e.grading).toBeCloseTo(2 * 3 * 0.5)
+    expect(e.judging).toBeCloseTo(2 * (3 + 3) * 0.1) // three pairs among the new sides, three with the one already there
+    expect(e.total).toBeCloseTo(4 + 3 + 1.2)
+  })
+
+  it('counts only the tasks a side runs: one it has a cell for is skipped, unless every cell is run again', () => {
+    const held = [
+      { taskType: 'coding:explore', sides: ['claude-code/a', 'claude-code/d'] },
+      { taskType: 'coding:plan', sides: ['claude-code/d'] },
+    ]
+    const e = estimate(held, ['claude-code/a'], false, planning)
+    expect(e.agent).toEqual({ 'claude-code/a': 2 })
+    expect(e.grading).toBeCloseTo(0.5)
+    expect(e.judging).toBeCloseTo(0.1) // a against d on the one task it runs
+    const forced = estimate(held, ['claude-code/a'], true, planning)
+    expect(forced.agent).toEqual({ 'claude-code/a': 3 })
+    expect(forced.judging).toBeCloseTo(2 * 0.1) // its own old cell is replaced, not judged against
+  })
+
+  it('knows nothing before any cell has run', () => {
+    const e = estimate(tasks, ['claude-code/a'], false, {
+      agentCost: {},
+      gradeCost: null,
+      replayCost: null,
+      judgeCost: null,
+    })
+    expect(e).toEqual({ agent: { 'claude-code/a': null }, grading: 0, judging: 0, total: 0, known: false })
   })
 })
