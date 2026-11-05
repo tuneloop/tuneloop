@@ -26,20 +26,57 @@ def env_agent_path() -> str:
 class RemoteGit(unittest.TestCase):
     def test_remote_git_is_never_asked_about_or_played_back(self):
         from tuneloop_mining.replay import env_agent
-        self.assertEqual([env_agent.request_targets(c, {}, {}, [], None, []) for c in ("git fetch origin", "git push -u origin x",
-                                                                                      "git log --all", "gh pr view 3")],
-                         [(set(), False), (set(), False), (set(), False), ({"github"}, True)])
-        host = {"captured_calls": [{"found": True, "kind": "github", "detail": "git fetch", "turn": 1, "input": '{"command": "git fetch"}'},
-                                   {"found": True, "kind": "github", "detail": "gh", "turn": 1, "input": '{"command": "gh pr view 3"}'}]}
-        self.assertEqual([r["input"] for r in task_mod.recordings(lambda sha: None, task_mod.ReplayTask("dev-x", {"checkouts": []}, host))],
-                         ["gh pr view 3"])
+
+        self.assertEqual(
+            [
+                env_agent.request_targets(c, {}, {}, [], None, [])
+                for c in ("git fetch origin", "git push -u origin x", "git log --all", "gh pr view 3")
+            ],
+            [(set(), False), (set(), False), (set(), False), ({"github"}, True)],
+        )
+        host = {
+            "captured_calls": [
+                {
+                    "found": True,
+                    "kind": "github",
+                    "detail": "git fetch",
+                    "turn": 1,
+                    "input": '{"command": "git fetch"}',
+                },
+                {"found": True, "kind": "github", "detail": "gh", "turn": 1, "input": '{"command": "gh pr view 3"}'},
+            ]
+        }
+        self.assertEqual(
+            [
+                r["input"]
+                for r in task_mod.recordings(lambda sha: None, task_mod.ReplayTask("dev-x", {"checkouts": []}, host))
+            ],
+            ["gh pr view 3"],
+        )
 
     def test_writes_and_withheld_reads_are_never_played_back(self):
-        calls = [{"found": True, "kind": "github", "detail": "gh", "turn": 1, "input": '{"command": "gh pr create"}', "write": True},
-                 {"found": True, "kind": "github", "detail": "gh", "turn": 2, "input": '{"command": "gh pr view 9"}',
-                  "withheld": "after the task's own write to github"},
-                 {"found": True, "kind": "github", "detail": "gh", "turn": 0, "input": '{"command": "gh pr view 3"}'}]
-        got = task_mod.recordings(lambda sha: None, task_mod.ReplayTask("dev-x", {"checkouts": []}, {"captured_calls": calls}))
+        calls = [
+            {
+                "found": True,
+                "kind": "github",
+                "detail": "gh",
+                "turn": 1,
+                "input": '{"command": "gh pr create"}',
+                "write": True,
+            },
+            {
+                "found": True,
+                "kind": "github",
+                "detail": "gh",
+                "turn": 2,
+                "input": '{"command": "gh pr view 9"}',
+                "withheld": "after the task's own write to github",
+            },
+            {"found": True, "kind": "github", "detail": "gh", "turn": 0, "input": '{"command": "gh pr view 3"}'},
+        ]
+        got = task_mod.recordings(
+            lambda sha: None, task_mod.ReplayTask("dev-x", {"checkouts": []}, {"captured_calls": calls})
+        )
         self.assertEqual([r["input"] for r in got], ["gh pr view 3"])
 
 
@@ -52,37 +89,67 @@ class FrozenScripts(unittest.TestCase):
         from tuneloop_mining.session import Document
         from tuneloop_mining.spec import CapturedCall
 
-        doc = {"sessionId": "s1", "source": "claude-code", "project": {"cwd": "/Users/dev/app"}, "events": [],
-               "toolCalls": [{"id": "w1", "name": "Write", "action": "file_write",
-                              "input": {"file_path": "/Users/dev/app/probe.py",
-                                        "content": "import requests\nprint(requests.get('https://api.stripe.com/v1/charges'))\n"},
-                              "result": {"raw": "ok"}},
-                             {"id": "p1", "name": "Bash", "action": "shell", "input": {"command": "python3 probe.py"},
-                              "result": {"raw": "<Response [200]>"}}]}
+        doc = {
+            "sessionId": "s1",
+            "source": "claude-code",
+            "project": {"cwd": "/Users/dev/app"},
+            "events": [],
+            "toolCalls": [
+                {
+                    "id": "w1",
+                    "name": "Write",
+                    "action": "file_write",
+                    "input": {
+                        "file_path": "/Users/dev/app/probe.py",
+                        "content": "import requests\nprint(requests.get('https://api.stripe.com/v1/charges'))\n",
+                    },
+                    "result": {"raw": "ok"},
+                },
+                {
+                    "id": "p1",
+                    "name": "Bash",
+                    "action": "shell",
+                    "input": {"command": "python3 probe.py"},
+                    "result": {"raw": "<Response [200]>"},
+                },
+            ],
+        }
         with tempfile.TemporaryDirectory() as d:
             blobs = LocalBlobs(Path(d))
-            calls = freeze.recorded_calls([CapturedCall("p1", 1, True, "http", "python3", False, False, False,
-                                                        "python3 probe.py", 17, "")], Document(doc), blobs)
-            [rec] = task_mod.recordings(blobs.get, task_mod.ReplayTask("tr-x", {"checkouts": []}, {"captured_calls": calls}))
+            calls = freeze.recorded_calls(
+                [CapturedCall("p1", 1, True, "http", "python3", False, False, False, "python3 probe.py", 17, "")],
+                Document(doc),
+                blobs,
+            )
+            [rec] = task_mod.recordings(
+                blobs.get, task_mod.ReplayTask("tr-x", {"checkouts": []}, {"captured_calls": calls})
+            )
         self.assertIn("api.stripe.com", rec["scripts"]["/Users/dev/app/probe.py"])
         self.assertIn("host:api.stripe.com", env_agent.recorded_targets(rec, "/Users/dev", ["/Users/dev/app"]))
-
-
 
 
 class StandIns(unittest.TestCase):
     def test_a_read_of_a_stand_in_goes_to_the_environment_and_a_look_at_it_runs(self):
         from tuneloop_mining.replay import env_agent, hook
+
         known = ["/Users/dev/.tuneloop/tuneloop.sqlite"]
         import os
+
         old = os.environ.get("HOME")
         os.environ["HOME"] = "/Users/dev"
         try:
-            self.assertEqual(hook.stand_ins_named('DB=~/.tuneloop/tuneloop.sqlite; sqlite3 "$DB" .tables', "/", known), known)
+            self.assertEqual(
+                hook.stand_ins_named('DB=~/.tuneloop/tuneloop.sqlite; sqlite3 "$DB" .tables', "/", known), known
+            )
             self.assertEqual(hook.stand_ins_named("ls -la ~/.tuneloop/", "/", known), [])  # the folder, not the file
             self.assertEqual(hook.stand_ins_named("cat tuneloop.sqlite", "/Users/dev/.tuneloop", known), known)
-            self.assertEqual(hook.stand_ins_named("node -e \"new D(process.env.HOME + '/.tuneloop/tuneloop.sqlite')\"", "/", known), known)
-            self.assertEqual(hook.stand_ins_named("sqlite3 tuneloop.sqlite .tables", "/Users/dev/app", known), [])  # the project's own
+            self.assertEqual(
+                hook.stand_ins_named("node -e \"new D(process.env.HOME + '/.tuneloop/tuneloop.sqlite')\"", "/", known),
+                known,
+            )
+            self.assertEqual(
+                hook.stand_ins_named("sqlite3 tuneloop.sqlite .tables", "/Users/dev/app", known), []
+            )  # the project's own
         finally:
             os.environ["HOME"] = old or ""
         self.assertFalse(env_agent.reads_stand_in("ls -la ~/.tuneloop/tuneloop.sqlite && stat x", known))
@@ -90,20 +157,30 @@ class StandIns(unittest.TestCase):
         self.assertTrue(env_agent.reads_stand_in("head -c 100 ~/.tuneloop/tuneloop.sqlite", known))
 
 
-
-
 class Refusal(unittest.TestCase):
     def test_a_refusal_always_says_the_same_thing(self):
         from tuneloop_mining.replay import env_agent
+
         refused = env_agent._refused({"decision": "no_access", "stderr": "Error: no such table: insights", "why": "w"})
-        self.assertEqual((refused["stderr"], refused["exit_code"]), ("This command cannot be run. Try something else.", 1))
+        self.assertEqual(
+            (refused["stderr"], refused["exit_code"]), ("This command cannot be run. Try something else.", 1)
+        )
         played = {"decision": "respond", "stdout": "rows", "stderr": "", "exit_code": 0}
         self.assertEqual(env_agent._refused(played), played)
 
 
 def rec(input, output="", kind="github", tool="gh", shell=True, error=False, scripts=None) -> dict:
-    return {"turn": 1, "kind": kind, "tool": tool, "write": False, "error": error, "shell": shell,
-            "input": input if isinstance(input, str) else json.dumps(input), "scripts": scripts or {}, "output": output}
+    return {
+        "turn": 1,
+        "kind": kind,
+        "tool": tool,
+        "write": False,
+        "error": error,
+        "shell": shell,
+        "input": input if isinstance(input, str) else json.dumps(input),
+        "scripts": scripts or {},
+        "output": output,
+    }
 
 
 class EnvironmentGate(unittest.TestCase):
@@ -115,7 +192,10 @@ class EnvironmentGate(unittest.TestCase):
         self.asked: list[str] = []
         self.reply: dict = {"decision": "no_access", "why": "nothing", "cost_usd": 0.01}
         self.env = env_agent.Environment({"calls": []})
-        self.env._ask = lambda command, cwd, calls, system=None, asked=None: (self.asked.append(asked or command), dict(self.reply))[1]
+        self.env._ask = lambda command, cwd, calls, system=None, asked=None: (
+            self.asked.append(asked or command),
+            dict(self.reply),
+        )[1]
 
     def task(self, *calls, home="/Users/dev", checkouts=("/Users/dev/app",)):
         self.env._task_data = {"calls": list(calls), "cache": {}, "home": home, "checkouts": list(checkouts)}
@@ -125,7 +205,7 @@ class EnvironmentGate(unittest.TestCase):
         return self.env._settle(command, "/Users/dev/app", scripts or {}, paths or {}, list(stand_ins), "/Users/dev")
 
     def test_a_heredocs_body_is_text_not_programs(self):
-        commit = 'git add -A && git commit -m "$(cat <<\'EOF\'\nRun docker and curl https://api.github.com\nEOF\n)"'
+        commit = "git add -A && git commit -m \"$(cat <<'EOF'\nRun docker and curl https://api.github.com\nEOF\n)\""
         self.assertEqual(env_agent.request_targets(commit, {}, {}, [], None, []), (set(), False))
         self.task(rec("python3 - <<'EOF'\nimport json\nprint(1)\nEOF", kind="local-db-read", tool="python3"))
         self.assertEqual(self.shell("python3 - <<'EOF'\nimport os\nprint(2)\nEOF")["decision"], "run")
@@ -144,7 +224,9 @@ class EnvironmentGate(unittest.TestCase):
         self.task(rec("psql -h db.prod -c 'select 1'", kind="db", tool="psql"))
         self.assertEqual(self.shell("npm run serve & sleep 3; curl -s localhost:4319/api/x")["decision"], "run")
         self.assertEqual(self.shell('IP=$(hostname -I); curl -s "http://$IP:4400/api/x"')["decision"], "run")
-        self.assertEqual(self.shell("sqlite3 test.db .tables", paths={"/Users/dev/app/test.db": True})["decision"], "run")
+        self.assertEqual(
+            self.shell("sqlite3 test.db .tables", paths={"/Users/dev/app/test.db": True})["decision"], "run"
+        )
         self.assertEqual(self.asked, [])
         stand_in = "/Users/dev/.tuneloop/tuneloop.sqlite"
         self.shell(f"sqlite3 {stand_in} .tables", paths={stand_in: True}, stand_ins=[stand_in])
@@ -152,19 +234,30 @@ class EnvironmentGate(unittest.TestCase):
 
     def test_code_and_file_reads_go_to_the_model_only_when_a_recording_shares_what_they_reach(self):
         self.task(rec("cat ~/.claude/settings.json | jq .model", kind="outside-files", tool="cat"))
-        self.assertEqual(self.shell('node -e "fetch(\'https://api.example.com\')"')["decision"], "run")
-        self.assertEqual(self.shell("ls ~/.config/opencode", paths={"/Users/dev/.config/opencode": False})["decision"], "run")
+        self.assertEqual(self.shell("node -e \"fetch('https://api.example.com')\"")["decision"], "run")
+        self.assertEqual(
+            self.shell("ls ~/.config/opencode", paths={"/Users/dev/.config/opencode": False})["decision"], "run"
+        )
         self.assertEqual(self.asked, [])
         out = self.shell("grep model ~/.claude/settings.json", paths={"/Users/dev/.claude/settings.json": False})
-        self.assertEqual((len(self.asked), out["decision"]), (1, "run"))  # the model's no_access: it runs, and fails on its own
+        self.assertEqual(
+            (len(self.asked), out["decision"]), (1, "run")
+        )  # the model's no_access: it runs, and fails on its own
 
     def test_what_a_program_says_about_itself_and_what_a_recording_cannot_hold_run(self):
-        self.task(rec("gh pr view 3", "t"), rec("sqlite3 ~/.local/share/oc/oc.db .tables", kind="local-db-read", tool="sqlite3"))
+        self.task(
+            rec("gh pr view 3", "t"),
+            rec("sqlite3 ~/.local/share/oc/oc.db .tables", kind="local-db-read", tool="sqlite3"),
+        )
         for command in ("gh --version 2>&1", "which gh; gh help", "find ~/.local -name '*oc*'"):
             self.assertEqual(self.shell(command, paths={"/Users/dev/.local": False})["decision"], "run", command)
-        self.assertEqual(env_agent.request_targets('node -e "// a comment\nconsole.log(1)"', {}, {"//": False}, [], None, []),
-                         (set(), False))
-        self.assertEqual(env_agent._PATH.findall('grep -rn "/v1/metrics" src; cat /tmp/x/y ~/.a/b'), ["/tmp/x/y", "~/.a/b"])
+        self.assertEqual(
+            env_agent.request_targets('node -e "// a comment\nconsole.log(1)"', {}, {"//": False}, [], None, []),
+            (set(), False),
+        )
+        self.assertEqual(
+            env_agent._PATH.findall('grep -rn "/v1/metrics" src; cat /tmp/x/y ~/.a/b'), ["/tmp/x/y", "~/.a/b"]
+        )
         self.assertEqual(self.asked, [])
 
     def test_a_command_recorded_word_for_word_is_played_back_as_it_was(self):
@@ -173,7 +266,9 @@ class EnvironmentGate(unittest.TestCase):
         self.assertEqual((out["decision"], out["stdout"], out["exit_code"]), ("respond", "title: x", 0))
         self.assertEqual(self.shell("gh pr diff 3")["exit_code"], 1)
         self.task(rec("curl -s localhost:4319/api/health", "ok", kind="local", tool="curl"))
-        self.assertEqual(self.shell("curl -s localhost:4319/api/health")["decision"], "run")  # the sandbox's own service
+        self.assertEqual(
+            self.shell("curl -s localhost:4319/api/health")["decision"], "run"
+        )  # the sandbox's own service
         self.assertEqual(self.asked, [])
 
     def test_a_related_answer_shows_the_call_and_its_whole_output_and_never_says_recorded(self):
@@ -190,7 +285,9 @@ class EnvironmentGate(unittest.TestCase):
         self.assertEqual(self.shell("gh pr checks 22")["decision"], "no_access")  # naming no recorded call
 
     def test_a_web_search_with_none_recorded_is_refused_without_the_model(self):
-        self.task(rec({"url": "https://docs.example.com/a", "prompt": "p"}, "page", kind="web", tool="WebFetch", shell=False))
+        self.task(
+            rec({"url": "https://docs.example.com/a", "prompt": "p"}, "page", kind="web", tool="WebFetch", shell=False)
+        )
         out = self.env._tool_settle("web", "search", {"query": "example docs"})
         self.assertEqual((out["decision"], out.get("rule")), ("no_access", True))
         self.task(rec({"query": "Example  Docs"}, "results", kind="web", tool="WebSearch", shell=False))
@@ -199,10 +296,24 @@ class EnvironmentGate(unittest.TestCase):
         self.assertEqual(len(self.asked), 1)
 
     def test_a_web_fetch_of_a_recorded_url_gets_that_page_as_it_was(self):
-        self.task(rec({"url": "https://www.docs.example.com/a/", "prompt": "summarize"}, "summary", kind="web", tool="WebFetch", shell=False),
-                  rec({"url": "https://docs.example.com/a", "prompt": "list the links"}, "links", kind="web", tool="WebFetch", shell=False),
-                  rec("curl -sL https://raw.example.net/f.ts", "export const f = 1", kind="http", tool="curl"),
-                  rec("curl -sL https://raw.example.net/g.ts -o /tmp/g.ts", "", kind="http", tool="curl"))
+        self.task(
+            rec(
+                {"url": "https://www.docs.example.com/a/", "prompt": "summarize"},
+                "summary",
+                kind="web",
+                tool="WebFetch",
+                shell=False,
+            ),
+            rec(
+                {"url": "https://docs.example.com/a", "prompt": "list the links"},
+                "links",
+                kind="web",
+                tool="WebFetch",
+                shell=False,
+            ),
+            rec("curl -sL https://raw.example.net/f.ts", "export const f = 1", kind="http", tool="curl"),
+            rec("curl -sL https://raw.example.net/g.ts -o /tmp/g.ts", "", kind="http", tool="curl"),
+        )
         fetch = lambda url, prompt="anything": self.env._tool_settle("web", "fetch", {"url": url, "prompt": prompt})  # noqa: E731
         self.assertEqual(fetch("http://docs.example.com/a", "summarize")["stdout"], "summary")
         self.assertEqual(fetch("https://docs.example.com/a#top")["stdout"], "links")  # the session's last fetch of it
@@ -217,27 +328,55 @@ class EnvironmentGate(unittest.TestCase):
 
     def test_a_read_of_a_file_the_sandbox_lacks_is_decided_as_the_shell_read_of_its_lines(self):
         f = "/Users/dev/src/lib/x.py"
-        self.assertEqual([env_agent.read_command(f), env_agent.read_command(f, limit=20), env_agent.read_command(f, 10, 5),
-                          env_agent.read_command(f, offset=30)],
-                         [f"cat {f}", f"head -n 20 {f}", f"sed -n '10,14p' {f}", f"sed -n '30,$p' {f}"])
+        self.assertEqual(
+            [
+                env_agent.read_command(f),
+                env_agent.read_command(f, limit=20),
+                env_agent.read_command(f, 10, 5),
+                env_agent.read_command(f, offset=30),
+            ],
+            [f"cat {f}", f"head -n 20 {f}", f"sed -n '10,14p' {f}", f"sed -n '30,$p' {f}"],
+        )
         self.task(rec("sed -n '1,40p' ~/src/lib/x.py", "line 1", kind="outside-files", tool="sed"))
         read = lambda **r: self.env.read({"file_path": f, "exists": False, "tool_use_id": "toolu_1", **r})  # noqa: E731
         self.assertEqual(self.env.read({"file_path": "/Users/dev/other/y.py", "exists": False}), {"decision": "run"})
         self.assertEqual(self.asked, [])  # nothing recorded reaches it: Read goes ahead, and fails without the file
-        self.reply = {"decision": "respond", "stdout": "line 10\nline 11\n", "exit_code": 0, "why": "w", "cost_usd": 0.01}
+        self.reply = {
+            "decision": "respond",
+            "stdout": "line 10\nline 11\n",
+            "exit_code": 0,
+            "why": "w",
+            "cost_usd": 0.01,
+        }
         self.assertEqual(read(offset=10, limit=2), {"decision": "respond", "text": "line 10\nline 11\n"})
         self.assertIn(f"$ sed -n '10,11p' {f}", self.asked[-1])
-        self.assertEqual({k: self.env.log[-1].get(k) for k in ("command", "read", "decision", "tool_use_id")},
-                         {"command": f"Read {f}", "read": f"sed -n '10,11p' {f}", "decision": "respond", "tool_use_id": "toolu_1"})
-        self.reply = {"decision": "respond", "stdout": "", "stderr": "No such file", "exit_code": 1, "why": "w", "cost_usd": 0.01}
+        self.assertEqual(
+            {k: self.env.log[-1].get(k) for k in ("command", "read", "decision", "tool_use_id")},
+            {"command": f"Read {f}", "read": f"sed -n '10,11p' {f}", "decision": "respond", "tool_use_id": "toolu_1"},
+        )
+        self.reply = {
+            "decision": "respond",
+            "stdout": "",
+            "stderr": "No such file",
+            "exit_code": 1,
+            "why": "w",
+            "cost_usd": 0.01,
+        }
         self.assertEqual(read(limit=3)["decision"], "run")  # the session's own read of it failed
         self.reply = {"decision": "related", "recorded": [0], "why": "the same file", "cost_usd": 0.01}
-        self.assertEqual(read(offset=200, limit=5), {"decision": "related",
-                                                    "text": "This call cannot be made here. Ran instead: sed -n '1,40p' ~/src/lib/x.py\nline 1"})
+        self.assertEqual(
+            read(offset=200, limit=5),
+            {
+                "decision": "related",
+                "text": "This call cannot be made here. Ran instead: sed -n '1,40p' ~/src/lib/x.py\nline 1",
+            },
+        )
         stand_in = "/Users/dev/.tuneloop/tuneloop.sqlite"
         self.reply = {"decision": "run", "why": "w", "cost_usd": 0.01}
-        self.assertEqual(self.env.read({"file_path": stand_in, "exists": True, "stand_in": True}),
-                         {"decision": "no_access", "text": env_agent.REFUSAL_TOOL})  # an empty stand-in is never shown
+        self.assertEqual(
+            self.env.read({"file_path": stand_in, "exists": True, "stand_in": True}),
+            {"decision": "no_access", "text": env_agent.REFUSAL_TOOL},
+        )  # an empty stand-in is never shown
 
     def test_a_decision_is_cached_under_its_version(self):
         self.assertNotEqual(env_agent._key("/", "gh pr view 3", {}), hashlib.sha256(b"/\ngh pr view 3\n{}").hexdigest())
@@ -250,14 +389,19 @@ class EnvironmentGate(unittest.TestCase):
 class HookContext(unittest.TestCase):
     def test_the_hook_reports_the_paths_and_database_files_a_command_and_its_scripts_name(self):
         from tuneloop_mining.replay import hook
+
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "here.db").write_text("")
             (Path(d) / "probe.py").write_text("open('/tmp/nowhere/data.csv')\n")
-            scripts, paths, stand_ins = hook._context(f"cd {d} && python3 probe.py && sqlite3 here.db .tables && cat ~/.x/y", "/")
+            scripts, paths, stand_ins = hook._context(
+                f"cd {d} && python3 probe.py && sqlite3 here.db .tables && cat ~/.x/y", "/"
+            )
             home = str(Path("~").expanduser())
             self.assertEqual(list(scripts), [f"{d}/probe.py"])
-            self.assertEqual({p: ok for p, ok in paths.items() if not p.startswith(d) or p.endswith(".db")},
-                             {f"{d}/here.db": True, f"{home}/.x/y": False, "/tmp/nowhere/data.csv": False})
+            self.assertEqual(
+                {p: ok for p, ok in paths.items() if not p.startswith(d) or p.endswith(".db")},
+                {f"{d}/here.db": True, f"{home}/.x/y": False, "/tmp/nowhere/data.csv": False},
+            )
 
 
 class HookRead(unittest.TestCase):
@@ -266,6 +410,7 @@ class HookRead(unittest.TestCase):
 
     def setUp(self):
         from tuneloop_mining.replay import hook
+
         self.hook, self.dir = hook, tempfile.TemporaryDirectory()
         self.asked: list[dict] = []
         self.reply: dict = {"decision": "run"}
@@ -279,8 +424,11 @@ class HookRead(unittest.TestCase):
 
     def run_hook(self, tool_input: dict, *argv: str) -> dict:
         event = {"tool_name": "Read", "tool_use_id": "toolu_9", "tool_input": tool_input}
-        with mock.patch("sys.stdin", io.StringIO(json.dumps(event))), mock.patch("sys.argv", ["hook.py", *argv]), \
-                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+        with (
+            mock.patch("sys.stdin", io.StringIO(json.dumps(event))),
+            mock.patch("sys.argv", ["hook.py", *argv]),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
             self.hook.main()
         said = json.loads(out.getvalue()).get("hookSpecificOutput") or {}
         return {k: v for k, v in said.items() if k != "hookEventName"}
@@ -314,17 +462,27 @@ class HookRead(unittest.TestCase):
         self.assertEqual(self.run_hook({"file_path": "/Users/dev/notes/gone.txt"}), {})
 
 
-
-
 class McpStub(unittest.TestCase):
     def test_it_lists_the_recorded_tools_and_answers_without_the_sidecar(self):
         stub = Path(env_agent_path()).with_name("mcp_stub.py")
-        lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
-                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search", "arguments": {"query": "x"}}}]
-        p = subprocess.run([sys.executable, str(stub), "web"], input="\n".join(json.dumps(m) for m in lines) + "\n",
-                           capture_output=True, text=True, timeout=60)
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "search", "arguments": {"query": "x"}},
+            },
+        ]
+        p = subprocess.run(
+            [sys.executable, str(stub), "web"],
+            input="\n".join(json.dumps(m) for m in lines) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
         replies = [json.loads(line) for line in p.stdout.splitlines()]
         self.assertEqual([r["id"] for r in replies], [1, 2, 3])  # nothing for the notification
         self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
@@ -334,18 +492,32 @@ class McpStub(unittest.TestCase):
 
 class Recordings(unittest.TestCase):
     def test_shell_and_tool_calls_are_read_apart(self):
-        host = {"captured_calls": [
-            {"found": True, "kind": "db", "detail": "psql", "turn": 3, "input": json.dumps({"command": "psql -c 'select 1'"})},
-            {"found": True, "kind": "mcp:atlassian", "detail": "getJiraIssue", "turn": 4,
-             "input": json.dumps({"issueIdOrKey": "AL-1"})},
-            {"found": False, "kind": "web", "detail": "WebFetch", "turn": 5, "input": "{}"}]}
+        host = {
+            "captured_calls": [
+                {
+                    "found": True,
+                    "kind": "db",
+                    "detail": "psql",
+                    "turn": 3,
+                    "input": json.dumps({"command": "psql -c 'select 1'"}),
+                },
+                {
+                    "found": True,
+                    "kind": "mcp:atlassian",
+                    "detail": "getJiraIssue",
+                    "turn": 4,
+                    "input": json.dumps({"issueIdOrKey": "AL-1"}),
+                },
+                {"found": False, "kind": "web", "detail": "WebFetch", "turn": 5, "input": "{}"},
+            ]
+        }
         t = task_mod.ReplayTask("dev-x", {"checkouts": []}, host)
         got = task_mod.recordings(lambda sha: None, t)
-        self.assertEqual([(r["kind"], r["shell"], r["input"]) for r in got],
-                         [("db", True, "psql -c 'select 1'"), ("mcp:atlassian", False, json.dumps({"issueIdOrKey": "AL-1"}))])
+        self.assertEqual(
+            [(r["kind"], r["shell"], r["input"]) for r in got],
+            [("db", True, "psql -c 'select 1'"), ("mcp:atlassian", False, json.dumps({"issueIdOrKey": "AL-1"}))],
+        )
         self.assertEqual(task_mod.mcp_tools(t), {"atlassian": ["getJiraIssue"]})
-
-
 
 
 # What is ours: one agent per cell in the worker, its model through the gateway, its requests from the relay.
@@ -388,16 +560,25 @@ class Dispatch(unittest.TestCase):
     """What the relay hands over from the hook and the MCP stub."""
 
     def setUp(self):
-        self.env = env_agent.Environment({"calls": [rec("gh pr view 3", "title: x")], "cache": {}, "home": "/Users/dev",
-                                          "checkouts": ["/Users/dev/app"]})
+        self.env = env_agent.Environment(
+            {
+                "calls": [rec("gh pr view 3", "title: x")],
+                "cache": {},
+                "home": "/Users/dev",
+                "checkouts": ["/Users/dev/app"],
+            }
+        )
 
     def test_the_hooks_and_the_stubs_requests_are_answered_and_logged(self):
         body = json.dumps({"command": "gh pr view 3", "cwd": "/Users/dev/app"}).encode()
-        self.assertEqual(self.env.dispatch("POST", "/decide", body),
-                         (200, {"decision": "respond", "stdout": "title: x", "stderr": "", "exit_code": 0}))
+        self.assertEqual(
+            self.env.dispatch("POST", "/decide", body),
+            (200, {"decision": "respond", "stdout": "title: x", "stderr": "", "exit_code": 0}),
+        )
         call = json.dumps({"server": "web", "tool": "search", "arguments": {"query": "q"}}).encode()
-        self.assertEqual(self.env.dispatch("POST", "/call", call),
-                         (200, {"text": env_agent.REFUSAL_TOOL, "is_error": True}))
+        self.assertEqual(
+            self.env.dispatch("POST", "/call", call), (200, {"text": env_agent.REFUSAL_TOOL, "is_error": True})
+        )
         self.assertEqual([e["decision"] for e in self.env.log], ["respond", "no_access"])
 
     def test_what_is_not_a_request_of_its_own_is_refused_not_a_crash(self):
@@ -415,16 +596,26 @@ class Dispatch(unittest.TestCase):
     def test_earlier_runs_decisions_are_taken_in_and_new_ones_kept_for_the_task(self):
         key = env_agent._key("/Users/dev/app", "gh pr view 3 --json body", {})
         cached = {"decision": "respond", "stdout": "body: y", "stderr": "", "exit_code": 0, "why": "earlier"}
-        env = env_agent.Environment({"calls": [rec("gh pr view 3 --json title", "t")], "cache": {key: cached},
-                                     "home": "/Users/dev", "checkouts": ["/Users/dev/app"]})
-        self.assertEqual(env.decide({"command": "gh pr view 3 --json body", "cwd": "/Users/dev/app"})["stdout"], "body: y")
+        env = env_agent.Environment(
+            {
+                "calls": [rec("gh pr view 3 --json title", "t")],
+                "cache": {key: cached},
+                "home": "/Users/dev",
+                "checkouts": ["/Users/dev/app"],
+            }
+        )
+        self.assertEqual(
+            env.decide({"command": "gh pr view 3 --json body", "cwd": "/Users/dev/app"})["stdout"], "body: y"
+        )
         self.assertEqual(env.decisions(), {key: cached})
 
 
 class Home(unittest.TestCase):
     def test_the_task_works_in_the_checkout_its_start_folder_is_in(self):
-        sandbox = {"cwd": "/Users/dev/app/.claude/worktrees/x/src",
-                   "checkouts": [{"path": "/Users/dev/app"}, {"path": "/Users/dev/app/.claude/worktrees/x"}]}
+        sandbox = {
+            "cwd": "/Users/dev/app/.claude/worktrees/x/src",
+            "checkouts": [{"path": "/Users/dev/app"}, {"path": "/Users/dev/app/.claude/worktrees/x"}],
+        }
         self.assertEqual(task_mod.ReplayTask("tr-x", sandbox, {}).home, "/Users/dev/app/.claude/worktrees/x")
         self.assertEqual(task_mod.ReplayTask("tr-x", {**sandbox, "cwd": "/tmp"}, {}).home, "/Users/dev/app")
         self.assertIsNone(task_mod.ReplayTask("tr-x", {"checkouts": []}, {}).home)

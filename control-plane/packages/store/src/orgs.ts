@@ -104,11 +104,7 @@ export async function createOrgWithOwner(
     const orgId = newOrgId()
     try {
       return await db.tx(async (tx) => {
-        await tx.run(`INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $3)`, [
-          orgId,
-          input.orgName,
-          slug,
-        ])
+        await tx.run(`INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $3)`, [orgId, input.orgName, slug])
         const userId = await createActiveUser(tx, {
           orgId,
           email: input.email,

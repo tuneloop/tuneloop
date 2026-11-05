@@ -52,11 +52,15 @@ def test_every_way_a_task_ends(conn, ending):  # noqa: F811
     elif ending == "rounds":
         judged(conn, key, "fix")
         for r in (1, 2):
-            conn.execute("insert into tr_llm_fixes (org_id, task_key, version, spec_hash, fix_root, round, dataset_id, "
-                         "status) values ('o1', %s, %s, 'h', %s, %s, 'd1', 'ok')", (key, 10 + r, key, r))
+            conn.execute(
+                "insert into tr_llm_fixes (org_id, task_key, version, spec_hash, fix_root, round, dataset_id, "
+                "status) values ('o1', %s, %s, 'h', %s, %s, 'd1', 'ok')",
+                (key, 10 + r, key, r),
+            )
     else:
-        conn.execute("update tr_draft_jobs set status = 'failed', attempts = %s where task_key = %s",
-                     (db.MAX_ATTEMPTS, key))
+        conn.execute(
+            "update tr_draft_jobs set status = 'failed', attempts = %s where task_key = %s", (db.MAX_ATTEMPTS, key)
+        )
     assert close(conn) == ["d1"]
 
 
@@ -81,9 +85,12 @@ def test_after_a_provider_switch_a_task_waits_for_its_new_snapshot(conn):  # noq
     seed(conn)
     with_model(conn)
     gone = db.snapshot_key("s1", "main", "s1-r1", "s1-r1", "coding:implement", "modal", "ak", SNAPSHOT_VERSION)
-    conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, "
-                 "task_type, provider, status, version) values ('o1', %s, 's1', 'main', 's1-r1', 's1-r1', "
-                 "'coding:implement', 'modal', 'dropped', %s)", (gone, SNAPSHOT_VERSION))
+    conn.execute(
+        "insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, "
+        "task_type, provider, status, version) values ('o1', %s, 's1', 'main', 's1-r1', 's1-r1', "
+        "'coding:implement', 'modal', 'dropped', %s)",
+        (gone, SNAPSHOT_VERSION),
+    )
     judged(conn, drafted(conn, n=2), "drop")
     conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak', modal_token_secret = '{}'")
     assert close(conn) == [], "candidate 2 has no modal snapshot yet"

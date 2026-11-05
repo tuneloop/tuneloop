@@ -43,8 +43,10 @@ NOT_TEXT = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|ico|pdf|ipynb)$", re.I)  # R
 CODE_FILE = re.compile(r"[\w./~$-]+\.(?:py|mjs|cjs|js|ts|tsx|rb|sh|pl)\b")
 # the paths a command or its scripts name (env_agent._PATH), and the database files (env_agent._DB_FILE), which may
 # be relative: the environment agent is told which exist here
-PATH = re.compile(r"(?<![\w.:/$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,]*"
-                  r"|/(?:Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/[^\s'\"`;|&)<>,*]+)")
+PATH = re.compile(
+    r"(?<![\w.:/$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,]*"
+    r"|/(?:Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/[^\s'\"`;|&)<>,*]+)"
+)
 DB_FILE = re.compile(r"[^\s'\"=]+\.(?:db|sqlite3?|duckdb)\b")
 
 
@@ -53,12 +55,14 @@ def stand_ins_named(command: str, base: str, known: list[str]) -> list[str]:
     path below the home folder anywhere in it (code builds it: `HOME + '/.tuneloop/tuneloop.sqlite'`)."""
     found: list[str] = []
     for word in re.findall(r"[^\s'\"|;&()<>=`]+", command) if known else []:
-        path = os.path.normpath(os.path.join(base, os.path.expanduser(word.replace("${HOME}", "~", 1).replace("$HOME", "~", 1))))
+        path = os.path.normpath(
+            os.path.join(base, os.path.expanduser(word.replace("${HOME}", "~", 1).replace("$HOME", "~", 1)))
+        )
         if path in known and path not in found:
             found.append(path)
     home = os.path.expanduser("~").rstrip("/") + "/"
     for path in known:
-        if path.startswith(home) and "/" in path[len(home):] and path[len(home):] in command and path not in found:
+        if path.startswith(home) and "/" in path[len(home) :] and path[len(home) :] in command and path not in found:
             found.append(path)
     return found
 
@@ -86,7 +90,9 @@ def _context(command: str, cwd: str) -> tuple[dict, dict, list[str]]:
     database files it or those files name, the stand-ins they name): what the environment agent needs to judge
     a script or a file read."""
     m = re.match(r"\s*cd\s+(\S+)", command)
-    base = os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(m.group(1).strip("'\"")))) if m else (cwd or "/")
+    base = (
+        os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(m.group(1).strip("'\"")))) if m else (cwd or "/")
+    )
     scripts = {}
     for raw in CODE_FILE.findall(command)[:5]:
         path = os.path.normpath(os.path.join(base, os.path.expanduser(raw)))
@@ -124,9 +130,18 @@ def _read(event: dict, tool_input: dict) -> dict:
     known = _stand_ins()
     if not path.startswith("/") or NOT_TEXT.search(path) or (os.path.exists(path) and path not in known):
         return {}
-    decision = _ask(READ, {"file_path": path, "offset": tool_input.get("offset"), "limit": tool_input.get("limit"),
-                           "exists": os.path.exists(path), "stand_in": path in known, "home": os.path.expanduser("~"),
-                           "tool_use_id": event.get("tool_use_id")})
+    decision = _ask(
+        READ,
+        {
+            "file_path": path,
+            "offset": tool_input.get("offset"),
+            "limit": tool_input.get("limit"),
+            "exists": os.path.exists(path),
+            "stand_in": path in known,
+            "home": os.path.expanduser("~"),
+            "tool_use_id": event.get("tool_use_id"),
+        },
+    )
     kind, text = decision.get("decision"), decision.get("text") or ""
     if kind == "respond":
         os.makedirs(READS, exist_ok=True)
@@ -148,8 +163,18 @@ def _bash(event: dict, tool_input: dict) -> dict:
     if not command:
         return {}
     scripts, paths, stand_ins = _context(command, event.get("cwd") or "/")
-    decision = _ask(ENV, {"command": command, "cwd": event.get("cwd"), "scripts": scripts, "paths": paths,
-                          "stand_ins": stand_ins, "home": os.path.expanduser("~"), "tool_use_id": event.get("tool_use_id")})
+    decision = _ask(
+        ENV,
+        {
+            "command": command,
+            "cwd": event.get("cwd"),
+            "scripts": scripts,
+            "paths": paths,
+            "stand_ins": stand_ins,
+            "home": os.path.expanduser("~"),
+            "tool_use_id": event.get("tool_use_id"),
+        },
+    )
     kind = decision.get("decision")
     if kind == "respond":
         replaced = _print(decision.get("stdout") or "") + _print(decision.get("stderr") or "", ">&2 ")

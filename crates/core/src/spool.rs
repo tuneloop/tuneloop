@@ -306,6 +306,7 @@ pub(crate) mod tests {
             harness_version: Some("2.1.233".into()),
             session_id: None,
             agent_id: None,
+            synthetic: None,
             betas: vec![],
             shape: Shape::default(),
             request_headers: Default::default(),

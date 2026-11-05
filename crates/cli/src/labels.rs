@@ -37,6 +37,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use tuneloop_core::blob::AnyBlobStore;
 use tuneloop_core::config::Config;
+use tuneloop_core::recheck::Recheck;
 use tuneloop_core::sealed::ConfigKey;
 use tuneloop_core::signal::{Labels, Method, Signals};
 use tuneloop_core::store::{ClassifyScope, Store};
@@ -121,12 +122,10 @@ async fn label(
             .collect();
 
         // A turn short of data, classified again over its continuations at the
-        // organization's own schedule, as its routing would: a dataset slices
-        // where live routing does.
-        let schedule = config.classifier.as_ref().map(|c| c.recheck);
-        if let (Some(schedule), Some(routing)) = (schedule, config.routing.as_ref()) {
+        // organization's own schedule.
+        if let Some((schedule, short)) = reruns(&config) {
             let done = worker
-                .recheck(sessions, routing, &schedule, &headers)
+                .recheck(sessions, &short, &schedule, &headers)
                 .await?;
             pass.claimed += done.claimed;
             pass.labelled += done.labelled;
@@ -143,6 +142,21 @@ async fn label(
         }
     }
     Ok(render(worker.fingerprint(), &signals, &pass, &labels))
+}
+
+/// When a turn short of data is classified again, and for which signals: the
+/// organization's own schedule, for every `llm` signal it defines. `None`
+/// without a classifier, which asks nothing.
+///
+/// **Every signal, routing or not.** Live routing asks again only while a
+/// signal some rule reads is short of data (`Routing::lacks_data`): a signal
+/// nothing routes on changes no route. Mining splits tasks on `task_type` and
+/// filters datasets on any label, so a label left short is a split missed or
+/// a task a filter misses (docs/dataset-builder.md, decision 5).
+pub(crate) fn reruns(config: &Config) -> Option<(Recheck, Vec<String>)> {
+    let schedule = config.classifier.as_ref()?.recheck;
+    let signals = config.signals();
+    Some((schedule, signals.llm().map(|s| s.name.clone()).collect()))
 }
 
 /// What `router labels` prints when it labelled.
@@ -184,6 +198,50 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A published configuration with the seeded signals (`task_type`,
+    /// `complexity`), a classifier unless `classifier` is false, and
+    /// `routing` with one rule on `task_type` when `routing` is true.
+    fn published(classifier: bool, routing: bool) -> Config {
+        let mut yaml = "providers: []\n".to_string();
+        if classifier {
+            yaml.push_str("classifier: {model: anthropic/claude-haiku-4-5}\n");
+        }
+        if routing {
+            yaml.push_str(
+                "routing:\n  model_id: tuneloop-auto\n  default_tier: t1\n  \
+                 tiers: [{id: t1, options: [{model: m}]}]\n  \
+                 rules: [{match: {task_type: [coding:review]}, tier: t1}]\n",
+            );
+        }
+        Config::from_yaml(&yaml, "test").unwrap()
+    }
+
+    /// Mining asks again for every `llm` signal, not only the ones a rule
+    /// reads as live routing does: a task is split on `task_type` and a
+    /// dataset filtered on any label, so a label left short of data is a
+    /// missed split or a task a filter misses (docs/dataset-builder.md,
+    /// decision 5).
+    #[test]
+    fn a_signal_no_rule_reads_is_asked_again() {
+        let (_, short) = reruns(&published(true, true)).expect("a classifier asks again");
+        assert_eq!(short, ["task_type", "complexity"]);
+    }
+
+    /// An organization that labels without routing has its turns asked
+    /// again all the same, at the seeded schedule.
+    #[test]
+    fn an_organization_without_routing_asks_again() {
+        let (schedule, short) = reruns(&published(true, false)).expect("a classifier asks again");
+        assert_eq!(schedule, Recheck::default());
+        assert_eq!(short, ["task_type", "complexity"]);
+    }
+
+    /// With no classifier there is nothing to ask.
+    #[test]
+    fn without_a_classifier_nothing_is_asked_again() {
+        assert!(reruns(&published(false, true)).is_none());
     }
 
     /// The mining service's tests read the same file, so a change to what

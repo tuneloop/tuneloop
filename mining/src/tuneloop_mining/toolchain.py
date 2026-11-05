@@ -33,7 +33,9 @@ def install(root: Path) -> str | None:
     """The first marker that matches decides: an npm project with a Makefile is
     still an npm project."""
     if (root / "pnpm-lock.yaml").exists():
-        return _or_resolve("pnpm install --frozen-lockfile", "pnpm install --no-frozen-lockfile", "corepack enable pnpm")
+        return _or_resolve(
+            "pnpm install --frozen-lockfile", "pnpm install --no-frozen-lockfile", "corepack enable pnpm"
+        )
     if (root / "yarn.lock").exists():
         return _or_resolve("yarn install --frozen-lockfile", "yarn install", "corepack enable yarn")
     if (root / "bun.lockb").exists():
@@ -116,8 +118,11 @@ def installs(root: Path) -> list[str]:
         steps.append(f"npm install -g n && n {major}")
     if r := rust(root):
         channel, profile, components = r
-        steps.append(f"rustup toolchain install {q(channel)} --profile {q(profile)}"
-                     + "".join(f" -c {q(c)}" for c in components) + f" && rustup default {q(channel)}")
+        steps.append(
+            f"rustup toolchain install {q(channel)} --profile {q(profile)}"
+            + "".join(f" -c {q(c)}" for c in components)
+            + f" && rustup default {q(channel)}"
+        )
         steps.append("cargo fetch --locked || cargo fetch")
     if own := install(root):
         steps.append(own)

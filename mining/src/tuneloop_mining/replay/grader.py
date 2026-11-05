@@ -35,7 +35,9 @@ from .simulator import _main
 from .task import Read, ReplayTask, text
 
 EFFORT = "high"
-BUDGET = 5.0  # dollars per cell, Claude Code's --max-budget-usd (it prices the ids it knows; the timeout bounds the rest)
+BUDGET = (
+    5.0  # dollars per cell, Claude Code's --max-budget-usd (it prices the ids it knows; the timeout bounds the rest)
+)
 TIMEOUT_S = 40 * 60  # inside the cell's lease, which is renewed just before (db.LEASE_S)
 HISTORY_CHARS = 250_000  # the conversation before the task; the grader reads it with its tools, not all at once
 OUTSIDE_CLIP = 6_000
@@ -44,30 +46,44 @@ TRACE_MAX = 150_000
 WRITTEN_MAX = 2_000_000  # bytes of one file written outside the checkouts, kept for a regrade
 DIR = "/grader"
 PROMPT = "Read /grader/GRADE.md and grade the candidate as it says. Return the grade as your structured output."
-SYSTEM = ("You grade a replay of a coding session from inside its sandbox, after the candidate agent has finished. "
-          "/grader/GRADE.md has the rules, the task and the rubric.")
-NO_SESSION = ("(the candidate's session could not be rebuilt from capture, so its tool calls are not listed: read "
-              "its changes in the checkouts)")
+SYSTEM = (
+    "You grade a replay of a coding session from inside its sandbox, after the candidate agent has finished. "
+    "/grader/GRADE.md has the rules, the task and the rubric."
+)
+NO_SESSION = (
+    "(the candidate's session could not be rebuilt from capture, so its tool calls are not listed: read "
+    "its changes in the checkouts)"
+)
 
 
 def _clip(s: str, n: int) -> str:
-    return s if len(s) <= n else s[: n // 2] + f"\n[… {len(s) - n:,} characters cut …]\n" + s[-(n // 2):]
+    return s if len(s) <= n else s[: n // 2] + f"\n[… {len(s) - n:,} characters cut …]\n" + s[-(n // 2) :]
 
 
 # --- the candidate's session -------------------------------------------------------------
+
 
 def _runs(doc: dict, sent: list[str]) -> list[tuple[str, list[dict]]]:
     """(the message sent, the main thread's events of that agent run): a run begins at each of the user's messages."""
     events = _main(doc)
     starts = [i for i, e in enumerate(events) if is_real_user_event(e)]
-    return [(sent[k] if k < len(sent) else (events[at].get("text") or ""),
-             events[at + 1:(starts[k + 1] if k + 1 < len(starts) else len(events))]) for k, at in enumerate(starts)]
+    return [
+        (
+            sent[k] if k < len(sent) else (events[at].get("text") or ""),
+            events[at + 1 : (starts[k + 1] if k + 1 < len(starts) else len(events))],
+        )
+        for k, at in enumerate(starts)
+    ]
 
 
 def _results(doc: dict) -> dict[str, dict]:
     """tool_result blocks by the call they answer: the result as the agent read it."""
-    return {b.get("toolUseId"): b for e in doc.get("events") or [] for b in e.get("blocks") or []
-            if isinstance(b, dict) and b.get("type") == "tool_result"}
+    return {
+        b.get("toolUseId"): b
+        for e in doc.get("events") or []
+        for b in e.get("blocks") or []
+        if isinstance(b, dict) and b.get("type") == "tool_result"
+    }
 
 
 def _failed(block: dict | None) -> bool:
@@ -117,14 +133,24 @@ def _findings(inp) -> str:
             continue
         where = f"{f.get('file')}:{f.get('line')}" if f.get("line") is not None else str(f.get("file") or "")
         head = f"- {where} — {f.get('short_summary') or ''}".rstrip(" —")
-        body = [x for x in (f.get("summary"), f.get("failure_scenario") and f"Fails when: {f['failure_scenario']}",
-                             f.get("verdict") and f"({f['verdict']})") if x]
+        body = [
+            x
+            for x in (
+                f.get("summary"),
+                f.get("failure_scenario") and f"Fails when: {f['failure_scenario']}",
+                f.get("verdict") and f"({f['verdict']})",
+            )
+            if x
+        ]
         out.append(head + ("\n  " + "\n  ".join(body) if body else ""))
     return "\n".join(out) or "(no findings)"
 
 
-_MARK = {"respond": "environment: played back", "related": "environment: a related call shown instead",
-         "no_access": "environment: refused"}
+_MARK = {
+    "respond": "environment: played back",
+    "related": "environment: a related call shown instead",
+    "no_access": "environment: refused",
+}
 
 
 def trace(doc: dict | None, sent: list[str], entries: list[dict], notes: list[str] = ()) -> str:
@@ -160,12 +186,16 @@ def trace(doc: dict | None, sent: list[str], entries: list[dict], notes: list[st
                     command = " ".join(command) if isinstance(command, list) else command
                     what = command or inp.get("file_path") or inp.get("pattern") or json.dumps(inp)
                     # one call answers the block as the agent read it; a Codex exec's calls each have their own
-                    result = _content_text(block.get("content")) if block is not None and len(made) == 1 else _result_text(c)
+                    result = (
+                        _content_text(block.get("content")) if block is not None and len(made) == 1 else _result_text(c)
+                    )
                     error = _failed(block) if len(made) == 1 else bool((c.get("result") or {}).get("isError"))
                     mark = _MARK.get(by_call.get(b.get("id"), handled.get(command)))
                     tags = "".join(f" [{t}]" for t in (mark, "error" if error else None) if t)
-                    got.append(f"[{c.get('name')}]{tags}\n$ {str(what)[:400]}\n"
-                               f"{_clip(result.strip(), TRACE_RESULT_CLIP) or '(no output)'}")
+                    got.append(
+                        f"[{c.get('name')}]{tags}\n$ {str(what)[:400]}\n"
+                        f"{_clip(result.strip(), TRACE_RESULT_CLIP) or '(no output)'}"
+                    )
                 agent = spawned.get(b.get("id"))
                 if agent and agent not in seen:
                     got += lines(threads.get(agent) or [], seen | {agent})
@@ -188,9 +218,17 @@ def outside(entries: list[dict]) -> list[dict]:
         if decision not in ("respond", "related", "no_access"):
             continue  # it ran locally: its output is in the sandbox to see again
         answer = (e.get("stdout") if decision in ("respond", "related") else e.get("stderr")) or ""
-        out.append({"call": e.get("command"), "kind": "tool" if e.get("tool") else "read" if e.get("read") else "shell",
-                    "answered": {"respond": "played back", "related": "related call shown instead"}.get(decision, "no access"),
-                    "answer": _clip(str(answer), OUTSIDE_CLIP), "why": e.get("why") or ""})
+        out.append(
+            {
+                "call": e.get("command"),
+                "kind": "tool" if e.get("tool") else "read" if e.get("read") else "shell",
+                "answered": {"respond": "played back", "related": "related call shown instead"}.get(
+                    decision, "no access"
+                ),
+                "answer": _clip(str(answer), OUTSIDE_CLIP),
+                "why": e.get("why") or "",
+            }
+        )
     return out
 
 
@@ -209,6 +247,7 @@ def written(doc: dict | None, checkouts: list[str]) -> list[str]:
 
 # --- the inputs --------------------------------------------------------------------------
 
+
 def reference_files(read: Read, task: ReplayTask, name: str) -> dict[str, str]:
     """reference/ for the grader: the patch, the document, and a review's findings or an exploration's
     claims with the ids GRADE.md counts by."""
@@ -220,11 +259,13 @@ def reference_files(read: Read, task: ReplayTask, name: str) -> dict[str, str]:
     if data.get("document"):
         files["reference.md"] = data["document"]
     if name == "review" and data.get("findings"):
-        files["findings.json"] = json.dumps([{"id": f"R{i + 1}", **f} for i, f in enumerate(data["findings"])
-                                             if isinstance(f, dict)], indent=1)
+        files["findings.json"] = json.dumps(
+            [{"id": f"R{i + 1}", **f} for i, f in enumerate(data["findings"]) if isinstance(f, dict)], indent=1
+        )
     if name == "explore" and data.get("claims"):
-        files["claims.json"] = json.dumps([{"id": f"C{i + 1}", **c} for i, c in enumerate(data["claims"])
-                                           if isinstance(c, dict)], indent=1)
+        files["claims.json"] = json.dumps(
+            [{"id": f"C{i + 1}", **c} for i, c in enumerate(data["claims"]) if isinstance(c, dict)], indent=1
+        )
     return files or {"reference.md": "(the reference has no text)"}
 
 
@@ -232,14 +273,27 @@ def history_notes(stats: dict | None, window: int) -> list[str]:
     """What environment.txt says up front about how the conversation before the task was given."""
     notes = ["The conversation before the task was given as a plain-text transcript in the first message."]
     if stats and (stats.get("results_cut") or stats.get("items_left_out") or stats.get("inputs_cut")):
-        notes.append(f"It was cut to fit this model's {window:,}-token window: {stats.get('results_cut', 0)} older tool "
-                     f"results shortened ({stats.get('results_left_out', 0)} left out), {stats.get('inputs_cut', 0)} long "
-                     f"inputs shortened, and {stats.get('items_left_out', 0)} of the oldest items left out.")
+        notes.append(
+            f"It was cut to fit this model's {window:,}-token window: {stats.get('results_cut', 0)} older tool "
+            f"results shortened ({stats.get('results_left_out', 0)} left out), {stats.get('inputs_cut', 0)} long "
+            f"inputs shortened, and {stats.get('items_left_out', 0)} of the oldest items left out."
+        )
     return notes
 
 
-def inputs(read: Read, task: ReplayTask, doc: dict | None, sent: list[str], replies: list[str], entries: list[dict], *,
-           work_dir: str, has_tests: bool, baseline: dict | None, notes: list[str] = ()) -> tuple[str, list[dict], dict[str, str], list[str]]:
+def inputs(
+    read: Read,
+    task: ReplayTask,
+    doc: dict | None,
+    sent: list[str],
+    replies: list[str],
+    entries: list[dict],
+    *,
+    work_dir: str,
+    has_tests: bool,
+    baseline: dict | None,
+    notes: list[str] = (),
+) -> tuple[str, list[dict], dict[str, str], list[str]]:
     """(rubric name, reference items, {path under /grader: content}, files written outside the checkouts)."""
     ref = task.host.get("reference") or {}
     name = rubrics.rubric_for(task.sandbox.get("task_type") or "", ref)
@@ -255,9 +309,16 @@ def inputs(read: Read, task: ReplayTask, doc: dict | None, sent: list[str], repl
     wrote = written(doc, [c["path"] for c in checkouts])
     files = {
         "GRADE.md": rubrics.grade_md(
-            name, task_type=task.sandbox.get("task_type") or "", start_dir=task.sandbox.get("cwd") or task.home or "/",
-            checkouts=checkouts, work_dir=work_dir, reference_files=list(refs), ref_items=items,
-            has_tests=has_tests, has_baseline=baseline is not None),
+            name,
+            task_type=task.sandbox.get("task_type") or "",
+            start_dir=task.sandbox.get("cwd") or task.home or "/",
+            checkouts=checkouts,
+            work_dir=work_dir,
+            reference_files=list(refs),
+            ref_items=items,
+            has_tests=has_tests,
+            has_baseline=baseline is not None,
+        ),
         "history.txt": hist,
         "conversation.txt": conversation(doc, sent, replies),
         "outside.json": json.dumps(outside(entries), indent=1),
@@ -273,6 +334,7 @@ def inputs(read: Read, task: ReplayTask, doc: dict | None, sent: list[str], repl
 
 # --- the run -----------------------------------------------------------------------------
 
+
 def env(model_id: str, folder: str = DIR) -> dict[str, str]:
     """Claude Code's, through the relay, every model it picks pinned to the grader's (or the judge's), with a config
     dir of its own: none of the candidate's hook, settings or MCP servers."""
@@ -281,16 +343,25 @@ def env(model_id: str, folder: str = DIR) -> dict[str, str]:
     return out
 
 
-def command(model_id: str, *, folder: str = DIR, prompt: str = PROMPT, system: str = SYSTEM, budget: float = BUDGET,
-            timeout: int = TIMEOUT_S) -> str:
+def command(
+    model_id: str,
+    *,
+    folder: str = DIR,
+    prompt: str = PROMPT,
+    system: str = SYSTEM,
+    budget: float = BUDGET,
+    timeout: int = TIMEOUT_S,
+) -> str:
     """One read-only Claude Code run over `folder`, answering in the shape of `folder`/schema.json: the grader's, and
     the pairwise judge's (`pairwise.run`)."""
     q = shlex.quote
-    return (f"mkdir -p {folder}/.claude && cd {folder} && timeout -k 10 {timeout} claude -p {q(prompt)} "
-            f"--model {q(model_id)} --effort {EFFORT} --output-format stream-json --verbose "
-            f"--json-schema \"$(cat {folder}/schema.json)\" --append-system-prompt {q(system)} "
-            "--allowedTools Read Grep Glob Bash --disallowedTools Edit Write NotebookEdit WebFetch WebSearch Task Agent "
-            f"--strict-mcp-config --no-session-persistence --max-budget-usd {budget}")
+    return (
+        f"mkdir -p {folder}/.claude && cd {folder} && timeout -k 10 {timeout} claude -p {q(prompt)} "
+        f"--model {q(model_id)} --effort {EFFORT} --output-format stream-json --verbose "
+        f'--json-schema "$(cat {folder}/schema.json)" --append-system-prompt {q(system)} '
+        "--allowedTools Read Grep Glob Bash --disallowedTools Edit Write NotebookEdit WebFetch WebSearch Task Agent "
+        f"--strict-mcp-config --no-session-persistence --max-budget-usd {budget}"
+    )
 
 
 def parse(stdout: str, code: int | None, stderr: str) -> dict:
@@ -303,8 +374,13 @@ def parse(stdout: str, code: int | None, stderr: str) -> dict:
             continue
     final = next((e for e in reversed(events) if isinstance(e, dict) and e.get("type") == "result"), None) or {}
     answer = final.get("structured_output") if isinstance(final.get("structured_output"), dict) else None
-    error = (f"claude -p exit {code}: {(stderr or stdout)[-300:]}" if not final
-             else str(final.get("result") or final.get("subtype"))[:300] if final.get("is_error") or not answer else None)
+    error = (
+        f"claude -p exit {code}: {(stderr or stdout)[-300:]}"
+        if not final
+        else str(final.get("result") or final.get("subtype"))[:300]
+        if final.get("is_error") or not answer
+        else None
+    )
     return {"answer": answer, "error": error, "turns": final.get("num_turns")}
 
 
@@ -324,12 +400,26 @@ def restore_written(sb, kept: dict[str, str | None]) -> None:
             sb.put(p, base64.b64decode(b64))
 
 
-def run(sb, read: Read, task: ReplayTask, model_id: str, doc: dict | None, sent: list[str], replies: list[str],
-        entries: list[dict], *, work_dir: str, has_tests: bool, baseline: dict | None, notes: list[str] = ()) -> dict:
+def run(
+    sb,
+    read: Read,
+    task: ReplayTask,
+    model_id: str,
+    doc: dict | None,
+    sent: list[str],
+    replies: list[str],
+    entries: list[dict],
+    *,
+    work_dir: str,
+    has_tests: bool,
+    baseline: dict | None,
+    notes: list[str] = (),
+) -> dict:
     """Grade the candidate in `sb`. {grade: grade.json's contents, stream: the grader's own output, written: the
     files kept}."""
-    name, items, files, wrote = inputs(read, task, doc, sent, replies, entries, work_dir=work_dir, has_tests=has_tests,
-                                       baseline=baseline, notes=notes)
+    name, items, files, wrote = inputs(
+        read, task, doc, sent, replies, entries, work_dir=work_dir, has_tests=has_tests, baseline=baseline, notes=notes
+    )
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())
     kept = keep_written(sb, wrote) if wrote else {}
@@ -337,7 +427,16 @@ def run(sb, read: Read, task: ReplayTask, model_id: str, doc: dict | None, sent:
     parsed = parse(got.stdout, got.code, got.stderr)
     answer = parsed["answer"]
     error = None if answer else f"no grade: {parsed['error']}"
-    grade = {"rubric": name, "model": model_id, "harness": "claude-code", "effort": EFFORT, "ok": error is None,
-             "error": error, "environment": (answer or {}).get("environment"), "turns": parsed["turns"],
-             "reference_items": [it["id"] for it in items], "answer": answer}
+    grade = {
+        "rubric": name,
+        "model": model_id,
+        "harness": "claude-code",
+        "effort": EFFORT,
+        "ok": error is None,
+        "error": error,
+        "environment": (answer or {}).get("environment"),
+        "turns": parsed["turns"],
+        "reference_items": [it["id"] for it in items],
+        "answer": answer,
+    }
     return {"grade": grade, "stream": got.stdout, "written": kept}

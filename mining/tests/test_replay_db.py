@@ -33,18 +33,27 @@ def conn():
 
 def seed(c, org="o1", cells=2, parallel=4, cap=4, run="run_1", status="queued", dataset="d1"):
     if not c.execute("select 1 from org_sandbox where org_id = %s", (org,)).fetchone():
-        c.execute("insert into org_sandbox (org_id, provider, max_sandboxes, updated_by) values (%s, 'docker', %s, 'u')",
-                  (org, cap))
+        c.execute(
+            "insert into org_sandbox (org_id, provider, max_sandboxes, updated_by) values (%s, 'docker', %s, 'u')",
+            (org, cap),
+        )
     if not c.execute("select 1 from datasets where org_id = %s and id = %s", (org, dataset)).fetchone():
-        c.execute("insert into datasets (org_id, id, name, created_by, size, status) values (%s, %s, 'd', 'u', 1, 'done')",
-                  (org, dataset))
+        c.execute(
+            "insert into datasets (org_id, id, name, created_by, size, status) values (%s, %s, 'd', 'u', 1, 'done')",
+            (org, dataset),
+        )
     settings = {"effort": None, "parallel": parallel, "grader": "g", "simulator": "s", "environment": "e"}
-    c.execute("insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, status, created_by) "
-              "values (%s, %s, %s, 'l', 'claude-code', '{m}', %s, %s, %s, 'u')",
-              (org, run, dataset, json.dumps(settings), cells, status))
+    c.execute(
+        "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, status, created_by) "
+        "values (%s, %s, %s, 'l', 'claude-code', '{m}', %s, %s, %s, 'u')",
+        (org, run, dataset, json.dumps(settings), cells, status),
+    )
     for n in range(cells):
-        c.execute("insert into replay_cells (org_id, id, run_id, task_id, model, harness) "
-                  "values (%s, %s, %s, %s, 'm', 'claude-code')", (org, f"{run}-c{n}", run, f"tr-{n}"))
+        c.execute(
+            "insert into replay_cells (org_id, id, run_id, task_id, model, harness) "
+            "values (%s, %s, %s, %s, 'm', 'claude-code')",
+            (org, f"{run}-c{n}", run, f"tr-{n}"),
+        )
 
 
 def test_queued_cells_are_claimed_one_at_a_time_and_their_run_starts(conn):
@@ -66,9 +75,11 @@ def test_a_run_runs_no_more_cells_at_once_than_its_parallel_setting(conn):
 
 def test_an_organization_runs_no_more_sandboxes_than_its_cap_counting_mining_too(conn):
     seed(conn, cells=3, cap=2)
-    conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, "
-                 "task_type, provider, status, version, claimed_at) values ('o1', 'k', 's', 'main', 'r', 'r', 't', "
-                 "'docker', 'running', 1, now())")
+    conn.execute(
+        "insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, "
+        "task_type, provider, status, version, claimed_at) values ('o1', 'k', 's', 'main', 'r', 'r', 't', "
+        "'docker', 'running', 1, now())"
+    )
     assert db.claim_cell(conn) is not None
     assert db.claim_cell(conn) is None, "a snapshot being made holds one of the two"
 
@@ -90,10 +101,12 @@ def test_a_lapsed_lease_is_taken_over_and_the_old_worker_can_no_longer_write(con
     assert (new.id, new.attempts) == (old.id, 2)
     assert db.renew(conn, old) == "lost"
     assert not db.finish_cell(conn, old, status="ok", seconds=1.0)
-    assert db.finish_cell(conn, new, status="ok", seconds=2.0, stopped_reason="end", detail={"runs": []},
-                          blobs={"patch": "sha"})
-    row = conn.execute("select status, seconds, stopped_reason, detail, blobs, finished_at is not null from replay_cells"
-                       ).fetchone()
+    assert db.finish_cell(
+        conn, new, status="ok", seconds=2.0, stopped_reason="end", detail={"runs": []}, blobs={"patch": "sha"}
+    )
+    row = conn.execute(
+        "select status, seconds, stopped_reason, detail, blobs, finished_at is not null from replay_cells"
+    ).fetchone()
     assert row == ("ok", 2.0, "end", {"runs": []}, {"patch": "sha"}, True)
 
 
@@ -117,7 +130,9 @@ def test_a_run_whose_cells_have_all_ended_is_judged_next_and_a_cancelled_one_sta
     assert [(r.org_id, r.id) for r in db.finish_judging(conn)] == [("o1", "run_1")], "nothing queued to judge"
     assert db.finish_judging(conn) == []
     assert conn.execute("select id, status, finished_at is not null from replay_runs order by id").fetchall() == [
-        ("run_1", "done", True), ("run_2", "cancelled", False)]
+        ("run_1", "done", True),
+        ("run_2", "cancelled", False),
+    ]
 
 
 def test_a_cell_handed_back_waits_without_spending_an_attempt(conn):
@@ -146,20 +161,30 @@ def test_a_tasks_prep_and_its_environment_decisions_are_kept_for_its_next_cells(
     assert db.prep(conn, "o2", "tr-1", 1) is None
     db.keep_decisions(conn, "o1", "tr-1", {"k1": {"decision": "run"}})
     db.keep_decisions(conn, "o1", "tr-1", {"k1": {"decision": "no_access"}, "k2": {"decision": "respond"}})
-    assert db.decisions(conn, "o1", "tr-1") == {"k1": {"decision": "run"}, "k2": {"decision": "respond"}}, \
+    assert db.decisions(conn, "o1", "tr-1") == {"k1": {"decision": "run"}, "k2": {"decision": "respond"}}, (
         "the first decision stands: every model gets the same answer"
+    )
     assert db.decisions(conn, "o2", "tr-1") == {}
 
 
 def test_what_a_cells_calls_cost_is_summed_from_the_gateways_requests_by_part(conn):
-    for i, (part, cost, session) in enumerate([("c1/agent-1", 0.5, "sess"), ("c1/agent-2", 0.25, "sess"),
-                                                ("c1/environment", 0.1, "env-s"), ("c1/simulator", 0.05, None),
-                                                ("c1/grader", 0.2, None), ("c2/agent-1", 9.0, "other")]):
-        conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
-                     "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
-                     "session_id, cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', "
-                     "true, 200, 1, 'gateway', 1, 1, %s, %s, %s)",
-                     (f"r{i}", session, cost, json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})))
+    for i, (part, cost, session) in enumerate(
+        [
+            ("c1/agent-1", 0.5, "sess"),
+            ("c1/agent-2", 0.25, "sess"),
+            ("c1/environment", 0.1, "env-s"),
+            ("c1/simulator", 0.05, None),
+            ("c1/grader", 0.2, None),
+            ("c2/agent-1", 9.0, "other"),
+        ]
+    ):
+        conn.execute(
+            "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+            "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+            "session_id, cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', "
+            "true, 200, 1, 'gateway', 1, 1, %s, %s, %s)",
+            (f"r{i}", session, cost, json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})),
+        )
     got = db.spend(conn, "o1", "c1")
     assert got == {"agent": pytest.approx(0.75), "grade": pytest.approx(0.2), "replay": pytest.approx(0.15)}
     assert db.candidate_sessions(conn, "o1", "c1") == ["sess"]

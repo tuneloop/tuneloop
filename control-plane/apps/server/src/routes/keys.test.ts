@@ -64,14 +64,11 @@ describe('minting', () => {
    */
   it('stores a hash the gateway would find, and no material', async () => {
     const body = (await mint(owner, { name: 'ci' })).json() as { id: string; key: string }
-    const row = await h.db.get<{ id: string; hash: string }>(
-      `SELECT id, hash FROM api_keys WHERE hash = $1`,
-      [hashKey(body.key)],
-    )
-    expect(row?.id).toBe(body.id)
-    const stored = await h.db.get<Record<string, unknown>>(`SELECT * FROM api_keys WHERE id = $1`, [
-      body.id,
+    const row = await h.db.get<{ id: string; hash: string }>(`SELECT id, hash FROM api_keys WHERE hash = $1`, [
+      hashKey(body.key),
     ])
+    expect(row?.id).toBe(body.id)
+    const stored = await h.db.get<Record<string, unknown>>(`SELECT * FROM api_keys WHERE id = $1`, [body.id])
     expect(JSON.stringify(stored)).not.toContain(body.key.slice(12))
   })
 
@@ -144,9 +141,7 @@ describe('what each role may do', () => {
 
   it('refuses everyone without a session', async () => {
     expect((await h.app.inject({ method: 'GET', url: '/api/keys' })).statusCode).toBe(401)
-    expect(
-      (await h.app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'x' } })).statusCode,
-    ).toBe(401)
+    expect((await h.app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'x' } })).statusCode).toBe(401)
   })
 })
 
@@ -275,10 +270,9 @@ describe('expiry is a state, not a deletion', () => {
    * and it decides whether un-revoking or re-minting is the fix. */
   it('reads as revoked when it is both', async () => {
     const { id } = (await mint(owner, { name: 'both', expiresInDays: 1 })).json() as { id: string }
-    await h.db.run(
-      `UPDATE api_keys SET expires_at = now() - interval '1 second', revoked_at = now() WHERE id = $1`,
-      [id],
-    )
+    await h.db.run(`UPDATE api_keys SET expires_at = now() - interval '1 second', revoked_at = now() WHERE id = $1`, [
+      id,
+    ])
     const after = (await list(owner)).json() as { keys: Array<{ id: string; state: string }> }
     expect(after.keys.find((k) => k.id === id)?.state).toBe('revoked')
   })

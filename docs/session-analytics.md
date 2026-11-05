@@ -401,6 +401,10 @@ unchanged.
   - Until E6 it counts only explicit links: sessions that opened the PR,
     touched the ticket, or were linked by hand.
   - Don't publish the number before E6. Inferred links will change it.
+- **Synthetic sessions are left out** (`docs/synthetic-traffic.md`). PR and
+  ticket linkage, cost per artifact and E6's line attribution skip a session
+  marked `sessions.synthetic`, since a replay's spend charged to a PR is wrong.
+  Spend and usage still count it.
 - **Exit:**
   - A session that runs `gh pr create` shows that PR in Artifacts, charged
     with that session's block spend.
@@ -612,7 +616,9 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     data is classified again over its continuations at the organization's
     `classifier.recheck` schedule, as live routing does, and a continuation a
     live re-run already answered is not asked again
-    (docs/classifier-not-enough-data.md §5).
+    (docs/classifier-not-enough-data.md §5). Unlike live routing, it asks
+    again for every `llm` signal, whether or not a rule reads it and whether
+    or not the organization routes (dataset-builder.md, decision 5).
   - **The segmenter** (`mining/src/tuneloop_mining/segment.py`, a port of
     the Rust one that cut the same candidates from the local documents): a
     task is a run of a
@@ -683,7 +689,9 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     **through the gateway** on a "Mining" key minted for the admin who saved
     it, each call tagged with its dataset (`x-tuneloop-dataset`). So the
     gateway prices it, and a dataset's model spend is summed from `requests`.
-    A dataset never picks the Mining key's own sessions. For a ready dataset,
+    A dataset never picks a session marked synthetic (`sessions.synthetic`,
+    `docs/synthetic-traffic.md`), and the mining model's calls mark their own
+    (`x-tuneloop-synthetic: mining`). For a ready dataset,
     the Benchmarks tab shows how many candidates have their snapshot and their
     draft and how many tasks are frozen, and refreshes until it is done.
   - **Verify, fix and freeze** (`mining/`, built 2026-10-29; migration 035).
@@ -741,6 +749,11 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        sandbox, so egress to the gateway on a key of its own. Then a
        seeded-defect run of the verifier (enterprise's "Evaluating the
        pipeline"). Planned in [task-replay.md](task-replay.md).
+    5. **The dataset builder** ([dataset-builder.md](dataset-builder.md),
+       built 2026-11-04 on branch `dataset-builder`): datasets filtered by
+       signals and a range, filled first from frozen tasks that match and
+       then by mining only matching candidates, in top-up rounds until
+       full.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.

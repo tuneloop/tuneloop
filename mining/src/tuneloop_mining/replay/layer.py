@@ -24,8 +24,7 @@ def bundle() -> str:
 
 def build(provider: Provider, snapshot_ref: str, labels: dict[str, str] | None = None) -> str:
     """Install every harness on the task's snapshot and snapshot that."""
-    sb = provider.start(snapshot_ref, network=True, limits=Limits(cpu=2, memory_mb=4096, timeout_s=3600),
-                        labels=labels)
+    sb = provider.start(snapshot_ref, network=True, limits=Limits(cpu=2, memory_mb=4096, timeout_s=3600), labels=labels)
     try:
         for name, adapter in sorted(harness.ADAPTERS.items()):
             got = sb.exec(adapter.install, timeout=INSTALL_TIMEOUT_S)
@@ -47,7 +46,9 @@ def ensure(conn, provider: Provider, org_id: str, snapshot: dict) -> tuple[str, 
     if state != "mine":
         return state, got
     try:
-        ref = build(provider, snapshot["ref"], labels={"tuneloop.dev/org": org_id, "tuneloop.dev/kind": "harness-layer"})
+        ref = build(
+            provider, snapshot["ref"], labels={"tuneloop.dev/org": org_id, "tuneloop.dev/kind": "harness-layer"}
+        )
     except SandboxError as e:
         db.finish_layer(conn, org_id, key, b, ref=None, error=str(e)[:500])
         return "failed", str(e)

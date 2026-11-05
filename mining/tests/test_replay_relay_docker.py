@@ -64,14 +64,17 @@ def test_a_sandbox_with_no_network_reaches_the_gateway_and_its_environment_throu
 
     r = relay.open_in(sandbox, url, "tl_sk_mining", tag=lambda: "cell_9/agent-1", environment=environment)
     try:
-        got = sandbox.exec(f"curl -sS -N -X POST {relay.HARNESS_URL}/v1/messages -H 'x-api-key: placeholder' "
-                           "-H 'content-type: application/json' -d '{\"model\": \"m\"}'", timeout=60)
+        got = sandbox.exec(
+            f"curl -sS -N -X POST {relay.HARNESS_URL}/v1/messages -H 'x-api-key: placeholder' "
+            "-H 'content-type: application/json' -d '{\"model\": \"m\"}'",
+            timeout=60,
+        )
         assert got.code == 0, got.stderr
         assert got.stdout == "event: message_start\ndata: {}\n\n"
         assert sent[0]["headers"]["x-tuneloop-key"] == "tl_sk_mining"
         assert sent[0]["headers"]["x-tuneloop-replay-cell"] == "cell_9/agent-1"
 
-        got = sandbox.exec(f"curl -sS -X POST {relay.ENV_URL}/decide -d '{{\"command\": \"ls\"}}'", timeout=60)
+        got = sandbox.exec(f'curl -sS -X POST {relay.ENV_URL}/decide -d \'{{"command": "ls"}}\'', timeout=60)
         assert json.loads(got.stdout) == {"decision": "run"}
         assert asked == [("/decide", {"command": "ls"})]
 

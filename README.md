@@ -59,6 +59,7 @@ correct rather than broken: there is no seeded org and no single-tenant mode.
 |---|---|---|
 | `REDIS_URL` | unset | Shared prefix/pin tables. Unset is right for one process; **set and unreachable is fatal**, because the alternative is a silently worse cache hit rate |
 | `ROUTER_SPOOL_DIR` | `spool` | The durable buffer in front of the writer |
+| `ROUTER_SPOOL_KEEP` | `0` | Drained spool day-files to keep. The gateway deletes the rest once they're past a 6-hour grace after midnight UTC, because S3 and Postgres already hold them. Raise it to keep a local spool for debugging |
 | `ROUTER_BLOB_DIR` | `blobs` | Where compressed bodies go, without S3 |
 
 ### 4. The control plane
@@ -129,17 +130,35 @@ organization either — `orgs_serving` counts every organization in the database
 export TUNELOOP_TEST_DATABASE_URL="postgres://$USER@127.0.0.1:5432/tuneloop_check"
 
 cargo test                                    # the Rust tree
-cargo test -p tuneloop-core -- --ignored --test-threads=1   # the Postgres-backed store tests
+cargo test -p tuneloop-core -- --ignored --test-threads=1 --skip write_the_frozen_prompt   # the Postgres-backed store tests (and Redis ones: TUNELOOP_TEST_REDIS_URL)
 (cd control-plane && pnpm typecheck && pnpm test)
+(cd mining && uv run pytest)
 ```
 
 A missing test database is a hard failure rather than a skip on both sides: the
 TypeScript suite is the only coverage of the authorization surface, and a skip
 would report green while verifying none of it.
 
-**There is no CI.** `scripts/*-check.py` drives real binaries against mock
-upstreams and nothing runs them automatically — including the two pairs of tests
-that hold the cross-language fixtures together (`crates/core/data/sealed-vectors.json`
-and `key-vectors.json`, each read by one test in each language). Run the suites
-before trusting a change, and `cargo build --release` first if the check scripts
-are pointed at release binaries.
+`scripts/*-check.py` drive real binaries against mock upstreams, including the
+two pairs of tests that hold the cross-language fixtures together
+(`crates/core/data/sealed-vectors.json` and `key-vectors.json`, each read by one
+test in each language). Run `cargo build --workspace && cargo build --release
+--workspace` first: some scripts exec `target/debug`, the rest `target/release`.
+
+### Lint
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+uvx ruff@0.17.3 check . && uvx ruff@0.17.3 format --check .   # scripts/, deploy/, mining/ (ruff.toml)
+(cd control-plane && pnpm lint)                                # ESLint, then prettier --check
+```
+
+`cargo fmt`, `uvx ruff@0.17.3 format .` and `pnpm format` fix formatting.
+
+### CI
+
+`.github/workflows/ci.yml` runs all of the above on every pull request and push
+to `main`: lint and tests per language, the Postgres- and Redis-backed tests
+against service containers, and every `scripts/*-check.py` against fresh debug
+and release builds.

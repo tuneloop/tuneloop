@@ -70,7 +70,8 @@ function fakeGithub(): GithubClient & {
     async installationToken(jwt: string, installationId: number) {
       if (fake.down) throw new Error('GitHub could not be reached')
       verifyJwt(jwt)
-      if (!fake.installedOn.some((i) => i.id === installationId)) throw new Error('GitHub has no such installation (404)')
+      if (!fake.installedOn.some((i) => i.id === installationId))
+        throw new Error('GitHub has no such installation (404)')
       return INSTALLATION_TOKEN
     },
     async repositories(token: string) {
@@ -192,7 +193,8 @@ describe('connecting', () => {
       expect(h.configKey.open(row![column], owner.orgId)).toBe(plain)
     }
     const shown = JSON.stringify(await connection(owner))
-    for (const secret of ['secret-client', 'secret-webhook', 'PRIVATE KEY', 'ciphertext']) expect(shown).not.toContain(secret)
+    for (const secret of ['secret-client', 'secret-webhook', 'PRIVATE KEY', 'ciphertext'])
+      expect(shown).not.toContain(secret)
   })
 
   it('records the installation once GitHub confirms it is this App’s', async () => {
@@ -267,7 +269,10 @@ describe('finding the installation without its redirect', () => {
     const res = await check(owner)
     expect(res.statusCode).toBe(200)
     expect(res.json().github).toMatchObject({ installed: true })
-    const row = await h.db.get<{ installation_id: string }>(`SELECT installation_id FROM org_github WHERE org_id = $1`, [owner.orgId])
+    const row = await h.db.get<{ installation_id: string }>(
+      `SELECT installation_id FROM org_github WHERE org_id = $1`,
+      [owner.orgId],
+    )
     expect(Number(row!.installation_id)).toBe(REAL_INSTALLATION)
   })
 
@@ -441,7 +446,9 @@ describe('a setup link, for a GitHub owner with no account here', () => {
     const shown = await connection(owner)
     expect(shown.link).toMatchObject({ expiresAt: res.json().expiresAt })
     expect(JSON.stringify(shown)).not.toContain(token)
-    const row = await h.db.get<{ token_hash: string }>(`SELECT token_hash FROM github_links WHERE org_id = $1`, [owner.orgId])
+    const row = await h.db.get<{ token_hash: string }>(`SELECT token_hash FROM github_links WHERE org_id = $1`, [
+      owner.orgId,
+    ])
     expect(row!.token_hash).not.toBe(token)
   })
 
@@ -488,7 +495,9 @@ describe('a setup link, for a GitHub owner with no account here', () => {
   it('links made at the same moment leave one, and only one, usable', async () => {
     const made = await Promise.all(Array.from({ length: 8 }, (_, i) => makeLink(i % 2 ? owner : admin)))
     expect(made.every((m) => m.res.statusCode === 201)).toBe(true)
-    const rows = await h.db.get<{ n: string }>(`SELECT count(*) AS n FROM github_links WHERE org_id = $1`, [owner.orgId])
+    const rows = await h.db.get<{ n: string }>(`SELECT count(*) AS n FROM github_links WHERE org_id = $1`, [
+      owner.orgId,
+    ])
     expect(Number(rows!.n)).toBe(1)
     const usable = await Promise.all(made.map((m) => preview(m.token)))
     expect(usable.filter((r) => r.statusCode === 200)).toHaveLength(1)
@@ -512,7 +521,9 @@ describe('a setup link, for a GitHub owner with no account here', () => {
 
     const res = await createdNoSession('good-code', linkState)
     expect(res.headers.location).toBe('/github/done?outcome=connected')
-    const row = await h.db.get<{ created_by: string }>(`SELECT created_by FROM org_github WHERE org_id = $1`, [owner.orgId])
+    const row = await h.db.get<{ created_by: string }>(`SELECT created_by FROM org_github WHERE org_id = $1`, [
+      owner.orgId,
+    ])
     expect(row!.created_by).toBe(owner.userId)
   })
 

@@ -73,9 +73,9 @@ class Reader:
         if len(buf) < 8 + n + m:
             return None
         try:
-            header = json.loads(bytes(buf[4:4 + n]))
+            header = json.loads(bytes(buf[4 : 4 + n]))
         except ValueError:
             raise FrameError("a frame header that is not JSON") from None
-        body = bytes(buf[8 + n:8 + n + m])
-        del buf[:8 + n + m]
+        body = bytes(buf[8 + n : 8 + n + m])
+        del buf[: 8 + n + m]
         return header, body

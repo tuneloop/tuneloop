@@ -9,7 +9,9 @@ control plane minted for that admin ("Mining"), so the gateway resolves the
 model, holds the provider's credential, translates to whatever wire the model
 speaks, and prices and records each call like any other. Every call carries
 its dataset in `x-tuneloop-dataset`: a dataset's spend is summed from
-`requests` by it, not computed here.
+`requests` by it, not computed here. And every call says it isn't developer
+work, `x-tuneloop-synthetic: mining` (docs/synthetic-traffic.md), so the
+sessions the gateway rebuilds from mining's calls are never mined.
 
 One shape of call, `structured`: a system prompt, context blocks (what other
 calls repeat, such as a session's rendering, cached), the per-call prompt, and
@@ -34,7 +36,8 @@ from dataclasses import dataclass
 
 import requests
 
-from .messages import Declined, ModelError, Reply, Usage, read_stream as _read
+from .messages import Declined, ModelError, Reply, Usage
+from .messages import read_stream as _read
 
 RETRIED = {408, 409, 429, 500, 502, 503, 504, 529}  # worth asking again: busy, or a hiccup on the way
 
@@ -52,20 +55,44 @@ class Refused(ModelError):
 
 
 class Model:
-    def __init__(self, gateway_url: str, key: str, model: str, dataset: str | None = None, timeout: float = 900,
-                 retries: int = 2, backoff: float = 2.0, headers: dict[str, str] | None = None):
+    def __init__(
+        self,
+        gateway_url: str,
+        key: str,
+        model: str,
+        dataset: str | None = None,
+        timeout: float = 900,
+        retries: int = 2,
+        backoff: float = 2.0,
+        headers: dict[str, str] | None = None,
+    ):
         """`headers` go on every call besides the key's: a replay's
-        `x-tuneloop-synthetic` and the part of a cell it is for
-        (docs/task-replay.md §7). They never replace the key."""
+        `x-tuneloop-synthetic` (in place of mining's) and the part of a cell
+        it is for (docs/task-replay.md §7). They never replace the key."""
         self.url = gateway_url.rstrip("/") + "/v1/messages"
         self.model, self.timeout, self.retries, self.backoff = model, timeout, retries, backoff
-        self.headers = {**(headers or {}), "x-api-key": key, "anthropic-version": "2023-06-01",
-                        "content-type": "application/json", **({"x-tuneloop-dataset": dataset} if dataset else {})}
+        self.headers = {
+            "x-tuneloop-synthetic": "mining",
+            **(headers or {}),
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+            **({"x-tuneloop-dataset": dataset} if dataset else {}),
+        }
         self.session = requests.Session()
 
-    def structured(self, system: str, context: list[str], prompt: str, tool: dict, *, effort: str = "medium",
-                   max_tokens: int = 32000, marks: list[int] | None = None,
-                   hour: frozenset[int] = frozenset()) -> Answer:
+    def structured(
+        self,
+        system: str,
+        context: list[str],
+        prompt: str,
+        tool: dict,
+        *,
+        effort: str = "medium",
+        max_tokens: int = 32000,
+        marks: list[int] | None = None,
+        hour: frozenset[int] = frozenset(),
+    ) -> Answer:
         """`tool` is {name, description, input_schema}; the answer is its call's
         input. The last three non-empty `context` blocks end cache entries:
         put what changes least first. `marks` names the blocks instead, by
@@ -73,11 +100,15 @@ class Model:
         cell of a task reads again (the simulated user's session)."""
         kept = [(i, c) for i, c in enumerate(context) if c]
         blocks = [{"type": "text", "text": c} for _, c in kept]
-        ends = [n for n, (i, _) in enumerate(kept) if i in set(marks)] if marks is not None else \
-            list(range(len(blocks)))[-3:]
+        ends = (
+            [n for n, (i, _) in enumerate(kept) if i in set(marks)]
+            if marks is not None
+            else list(range(len(blocks)))[-3:]
+        )
         for n in ends:
-            blocks[n]["cache_control"] = {"type": "ephemeral", "ttl": "1h"} if kept[n][0] in hour \
-                else {"type": "ephemeral"}
+            blocks[n]["cache_control"] = (
+                {"type": "ephemeral", "ttl": "1h"} if kept[n][0] in hour else {"type": "ephemeral"}
+            )
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
@@ -92,8 +123,14 @@ class Model:
         while True:
             reply = self._turn(body)
             used = used.add(reply.usage)
-            call = next((b for b in reply.blocks if b["type"] == "tool_use" and b.get("name") == tool["name"]
-                         and not b.get("cut")), None)
+            call = next(
+                (
+                    b
+                    for b in reply.blocks
+                    if b["type"] == "tool_use" and b.get("name") == tool["name"] and not b.get("cut")
+                ),
+                None,
+            )
             if call is not None:
                 return Answer(call["input"], used)
             if reply.stop_reason == "max_tokens" and not grown:  # thinking counts against the limit
@@ -103,8 +140,9 @@ class Model:
             if missed == 2:
                 raise ModelError(f"{self.model} answered without calling {tool['name']}, twice")
 
-    def converse(self, system: str, messages: list[dict], tools: list[dict], *, effort: str = "medium",
-                 max_tokens: int = 32000) -> Reply:
+    def converse(
+        self, system: str, messages: list[dict], tools: list[dict], *, effort: str = "medium", max_tokens: int = 32000
+    ) -> Reply:
         """One turn of an agent's conversation: the reply as it came, so it
         can be sent back with the next turn (thinking keeps its signature).
         The caller keeps the messages, and marks where they cache."""
@@ -136,14 +174,21 @@ class Model:
 
     def ping(self) -> None:
         """One small call: that the key works and the gateway serves the model."""
-        self._ask({"model": self.model, "max_tokens": 8, "stream": True,
-                   "messages": [{"role": "user", "content": "Reply with OK."}]})
+        self._ask(
+            {
+                "model": self.model,
+                "max_tokens": 8,
+                "stream": True,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+            }
+        )
 
     def _ask(self, body: dict) -> Reply:
         for attempt in range(self.retries + 1):
             try:
-                with self.session.post(self.url, headers=self.headers, json=body, stream=True,
-                                       timeout=(30, self.timeout)) as r:
+                with self.session.post(
+                    self.url, headers=self.headers, json=body, stream=True, timeout=(30, self.timeout)
+                ) as r:
                     if r.status_code != 200:
                         raise Refused(r.status_code, _message(r))
                     # UTF-8 whatever the headers say: `requests` takes a bare

@@ -3,12 +3,12 @@
 writes the gateway's capture, and fake models for the simulated user."""
 
 import gzip
-import io
-import tarfile
 import hashlib
+import io
 import json
 import os
 import re
+import tarfile
 import uuid
 from pathlib import Path
 
@@ -54,9 +54,13 @@ class Blobs:
 
 
 def result_stream(session: str, reply: str) -> str:
-    return "\n".join(json.dumps(e) for e in [
-        {"type": "system", "subtype": "init", "session_id": session},
-        {"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": session}])
+    return "\n".join(
+        json.dumps(e)
+        for e in [
+            {"type": "system", "subtype": "init", "session_id": session},
+            {"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": session},
+        ]
+    )
 
 
 PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -74,9 +78,14 @@ def verifier_tar() -> bytes:
 
 
 def full_marks() -> dict:
-    return {"criteria": {c["name"]: {"evidence": "checked", "label": c["labels"][0]["label"]}
-                         for c in rubrics.RUBRICS["implement"]["criteria"]},
-            "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False}, "analysis": "Good."}
+    return {
+        "criteria": {
+            c["name"]: {"evidence": "checked", "label": c["labels"][0]["label"]}
+            for c in rubrics.RUBRICS["implement"]["criteria"]
+        },
+        "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False},
+        "analysis": "Good.",
+    }
 
 
 class CellSandbox(Recorded):
@@ -102,9 +111,23 @@ class Provider:
         self.test, self.started = test, []
 
     def start(self, image, *, network=False, limits=None, labels=None):
-        sb = Recorded(answers=[("claude --version", Exec(0, "2.1.318", ""))]) if network else CellSandbox(
-            self.test, answers=[("ls -1A", Exec(0, 'package-lock.json\npackage.json\n---TR-PACKAGE-JSON---\n'
-                                                      '{"scripts": {"test": "jest"}}', ""))])
+        sb = (
+            Recorded(answers=[("claude --version", Exec(0, "2.1.318", ""))])
+            if network
+            else CellSandbox(
+                self.test,
+                answers=[
+                    (
+                        "ls -1A",
+                        Exec(
+                            0,
+                            'package-lock.json\npackage.json\n---TR-PACKAGE-JSON---\n{"scripts": {"test": "jest"}}',
+                            "",
+                        ),
+                    )
+                ],
+            )
+        )
         if not network:
             sb.files["/logs/verifier/<tar>"] = verifier_tar()
         self.started.append((image, network, sb))
@@ -155,7 +178,8 @@ class Harness:
             "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
             "session_id, cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', "
             "true, 200, 1, 'gateway', 1, 1, %s, %s, %s)",
-            (rid, session, cost, json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})))
+            (rid, session, cost, json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})),
+        )
 
     def harness_run(self, command):
         self.runs += 1
@@ -173,8 +197,13 @@ class Harness:
         if self.grade is False:
             final = {"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "result": "budget"}
         else:
-            final = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 7,
-                     "structured_output": self.grade}
+            final = {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "num_turns": 7,
+                "structured_output": self.grade,
+            }
         return Exec(0, json.dumps(final), "")
 
     def context(self):
@@ -185,54 +214,104 @@ class Harness:
         def document_of(org, session):
             events = []
             for i in range(self.runs):
-                events += [{"kind": "user", "text": f"message {i}", "blocks": [{"type": "text", "text": f"message {i}"}],
-                            "isSidechain": False},
-                           {"kind": "assistant", "blocks": [{"type": "text", "text": f"reply {i + 1}"}],
-                            "isSidechain": False}]
+                events += [
+                    {
+                        "kind": "user",
+                        "text": f"message {i}",
+                        "blocks": [{"type": "text", "text": f"message {i}"}],
+                        "isSidechain": False,
+                    },
+                    {"kind": "assistant", "blocks": [{"type": "text", "text": f"reply {i + 1}"}], "isSidechain": False},
+                ]
             return {"sessionId": session, "events": events, "toolCalls": []}
 
         def listing_of(url, key):
             self.listing_asked.append((url, key))
             return self.listed
 
-        return cell_mod.Context(conn=self.conn, blobs=self.blobs, gateway_url="http://gateway",
-                                provider_of=lambda setup: self.provider, mining_key_of=lambda setup: "tl_sk_mining",
-                                document_of=document_of, open_relay=open_relay,
-                                model_of=lambda url, key, model, headers: SimModel(self, headers),
-                                listing_of=listing_of, sleep=lambda s: None)
+        return cell_mod.Context(
+            conn=self.conn,
+            blobs=self.blobs,
+            gateway_url="http://gateway",
+            provider_of=lambda setup: self.provider,
+            mining_key_of=lambda setup: "tl_sk_mining",
+            document_of=document_of,
+            open_relay=open_relay,
+            model_of=lambda url, key, model, headers: SimModel(self, headers),
+            listing_of=listing_of,
+            sleep=lambda s: None,
+        )
 
 
 def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task"):
-    conn.execute("insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
-                 "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')")
-    conn.execute("insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')")
-    history = {"events": [{"kind": "user", "text": "set up the project", "blocks": [], "isSidechain": False},
-                          {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}], "isSidechain": False}]}
-    session = {"events": [
-        {"kind": "user", "text": "set up the project", "requestId": "r0", "ts": "2026-10-01T10:00:00Z", "blocks": []},
-        {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}]},
-        {"kind": "user", "text": "add a parser", "requestId": "r1", "ts": "2026-10-01T11:00:00Z", "blocks": []},
-        {"kind": "assistant", "blocks": [{"type": "text", "text": "Two ways."}]},
-        {"kind": "user", "text": "use option 2", "requestId": "r2", "ts": "2026-10-01T11:05:00Z", "blocks": []},
-    ], "toolCalls": []}
-    sandbox = {"snapshot": {"provider": provider, "ref": ref, "key": "sk"}, "input": "add a parser",
-               "task_type": "coding:implement",
-               "cwd": HOME, "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}], "started": 1790000000,
-               "history": {"blob": blobs.put(json.dumps(history).encode())}}
-    host = {"source": {"first_request_id": "r1", "last_request_id": "r2"},
-            "replay": [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
-            "session": {"blob": blobs.put(json.dumps(session).encode())}, "captured_calls": [],
-            "reference": {"kind": "code", "status": "snapshot", "data": {"patch_blob": blobs.put(PATCH.encode())}}}
-    conn.execute("insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
-                 "repo, spec_version, sandbox, host, frozen_by) values ('o1', 'tr-1', 'k', 1, 'h', 's', "
-                 "'coding:implement', '{}', 'acme/app', 1, %s, %s, 'freeze v1')", (json.dumps(sandbox), json.dumps(host)))
-    settings = {"effort": "high", "parallel": 2, "grader": "bedrock/grader", "simulator": "bedrock/sim",
-                "environment": "bedrock/env"}
-    conn.execute("insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by) "
-                 "values ('o1', 'run_1', 'd1', 'l', %s, '{bedrock/claude-sonnet-5-5}', %s, 1, 'u')",
-                 (harness_name, json.dumps(settings)))
-    conn.execute("insert into replay_cells (org_id, id, run_id, task_id, model, harness) "
-                 "values ('o1', 'cell_1', 'run_1', 'tr-1', 'bedrock/claude-sonnet-5-5', %s)", (harness_name,))
+    conn.execute(
+        "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
+        "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')"
+    )
+    conn.execute(
+        "insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')"
+    )
+    history = {
+        "events": [
+            {"kind": "user", "text": "set up the project", "blocks": [], "isSidechain": False},
+            {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}], "isSidechain": False},
+        ]
+    }
+    session = {
+        "events": [
+            {
+                "kind": "user",
+                "text": "set up the project",
+                "requestId": "r0",
+                "ts": "2026-10-01T10:00:00Z",
+                "blocks": [],
+            },
+            {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}]},
+            {"kind": "user", "text": "add a parser", "requestId": "r1", "ts": "2026-10-01T11:00:00Z", "blocks": []},
+            {"kind": "assistant", "blocks": [{"type": "text", "text": "Two ways."}]},
+            {"kind": "user", "text": "use option 2", "requestId": "r2", "ts": "2026-10-01T11:05:00Z", "blocks": []},
+        ],
+        "toolCalls": [],
+    }
+    sandbox = {
+        "snapshot": {"provider": provider, "ref": ref, "key": "sk"},
+        "input": "add a parser",
+        "task_type": "coding:implement",
+        "cwd": HOME,
+        "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}],
+        "started": 1790000000,
+        "history": {"blob": blobs.put(json.dumps(history).encode())},
+    }
+    host = {
+        "source": {"first_request_id": "r1", "last_request_id": "r2"},
+        "replay": [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
+        "session": {"blob": blobs.put(json.dumps(session).encode())},
+        "captured_calls": [],
+        "reference": {"kind": "code", "status": "snapshot", "data": {"patch_blob": blobs.put(PATCH.encode())}},
+    }
+    conn.execute(
+        "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
+        "repo, spec_version, sandbox, host, frozen_by) values ('o1', 'tr-1', 'k', 1, 'h', 's', "
+        "'coding:implement', '{}', 'acme/app', 1, %s, %s, 'freeze v1')",
+        (json.dumps(sandbox), json.dumps(host)),
+    )
+    settings = {
+        "effort": "high",
+        "parallel": 2,
+        "grader": "bedrock/grader",
+        "simulator": "bedrock/sim",
+        "environment": "bedrock/env",
+    }
+    conn.execute(
+        "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by) "
+        "values ('o1', 'run_1', 'd1', 'l', %s, '{bedrock/claude-sonnet-5-5}', %s, 1, 'u')",
+        (harness_name, json.dumps(settings)),
+    )
+    conn.execute(
+        "insert into replay_cells (org_id, id, run_id, task_id, model, harness) "
+        "values ('o1', 'cell_1', 'run_1', 'tr-1', 'bedrock/claude-sonnet-5-5', %s)",
+        (harness_name,),
+    )
     return db.claim_cell(conn)
 
 
@@ -306,8 +385,9 @@ def test_a_model_the_gateway_lists_with_a_million_tokens_is_given_to_claude_code
     assert h.listing_asked == [("http://gateway", "tl_sk_mining")], "on the Mining key"
     command, env = _claude(h.provider.started[-1][2])
     assert f"--model '{MODEL}[1m]' " in command
-    assert {env[v] for v in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")} == \
-        {f"{MODEL}[1m]"}
+    assert {env[v] for v in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")} == {
+        f"{MODEL}[1m]"
+    }
     assert out.detail["settings"]["window"] == 1_000_000
     assert out.detail["history"]["budget"] == int(1_000_000 * cell_mod.COMPACT_AT * 3)
 
@@ -315,7 +395,9 @@ def test_a_model_the_gateway_lists_with_a_million_tokens_is_given_to_claude_code
 def test_a_declared_window_sizes_the_history(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, listed={MODEL: {"id": MODEL, "max_input_tokens": 131072}, **{m: {"id": m} for m in SUPPORT}})
+    h = Harness(
+        conn, blobs, listed={MODEL: {"id": MODEL, "max_input_tokens": 131072}, **{m: {"id": m} for m in SUPPORT}}
+    )
     out = cell_mod.run(h.context(), claimed)
     assert f"--model {MODEL} " in _claude(h.provider.started[-1][2])[0]
     assert out.detail["settings"]["window"] == 131072
@@ -383,7 +465,7 @@ def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):
 
 
 def test_every_harness_a_run_may_name_has_an_adapter():
-    migration, = (Path(__file__).parents[2] / "migrations").glob("*_replay_runs.sql")
+    (migration,) = (Path(__file__).parents[2] / "migrations").glob("*_replay_runs.sql")
     sql = migration.read_text()
     allowed = re.search(r"harness\s+text\s+not null check \(harness in \(([^)]*)\)\)", sql).group(1)
     assert {h.strip(" '") for h in allowed.split(",")} == set(harness.ADAPTERS)
@@ -399,8 +481,11 @@ def test_a_task_frozen_on_another_provider_is_an_error(conn):
 def test_a_cell_waits_while_another_worker_makes_its_harness_layer(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    conn.execute("insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
-                 "values ('o1', 'sk', %s, 'docker', 'running', now(), 1)", (cell_mod.layer.bundle(),))
+    conn.execute(
+        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
+        "values ('o1', 'sk', %s, 'docker', 'running', now(), 1)",
+        (cell_mod.layer.bundle(),),
+    )
     out = cell_mod.run(Harness(conn, blobs).context(), claimed)
     assert out.status == "waiting"
 
@@ -415,24 +500,47 @@ def outcome(status, **kw):
 def test_a_cells_outcome_is_written_with_its_costs_as_the_gateway_priced_them(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
-                 "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
-                 "cost_usd, record) values ('q1', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
-                 "'gateway', 1, 1, 0.75, %s)", (json.dumps({"request_headers": {"x-tuneloop-replay-cell": "cell_1/agent-1"}}),))
-    checks = [{"name": "grader:implement", "kind": "judge", "score": 0.9, "weight": 3.0, "passed": True,
-               "detail": "d", "informational": False}]
-    line = loop.replay_one(Harness(conn, blobs).context(), claimed,
-                           runner=lambda ctx, c: outcome("ok", stopped_reason="the simulated user ended",
-                                                         detail={"runs": [1]}, blobs={"transcript": "sha"},
-                                                         score=0.9, verdict="resolved", checks=checks))
+    conn.execute(
+        "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+        "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+        "cost_usd, record) values ('q1', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
+        "'gateway', 1, 1, 0.75, %s)",
+        (json.dumps({"request_headers": {"x-tuneloop-replay-cell": "cell_1/agent-1"}}),),
+    )
+    checks = [
+        {
+            "name": "grader:implement",
+            "kind": "judge",
+            "score": 0.9,
+            "weight": 3.0,
+            "passed": True,
+            "detail": "d",
+            "informational": False,
+        }
+    ]
+    line = loop.replay_one(
+        Harness(conn, blobs).context(),
+        claimed,
+        runner=lambda ctx, c: outcome(
+            "ok",
+            stopped_reason="the simulated user ended",
+            detail={"runs": [1]},
+            blobs={"transcript": "sha"},
+            score=0.9,
+            verdict="resolved",
+            checks=checks,
+        ),
+    )
     assert "ok" in line
-    row = conn.execute("select status, stopped_reason, agent_cost_usd, detail, blobs, score, verdict, checks "
-                       "from replay_cells").fetchone()
+    row = conn.execute(
+        "select status, stopped_reason, agent_cost_usd, detail, blobs, score, verdict, checks from replay_cells"
+    ).fetchone()
     assert row[:3] == ("ok", "the simulated user ended", 0.75)
     assert (row[3], row[4]) == ({"runs": [1]}, {"transcript": "sha"})
     assert (round(row[5], 3), row[6], row[7]) == (0.9, "resolved", checks)
-    assert loop.close(conn, boot=10) == {"judging": [("o1", "run_1")], "done": [("o1", "run_1")]}, \
+    assert loop.close(conn, boot=10) == {"judging": [("o1", "run_1")], "done": [("o1", "run_1")]}, (
         "one model: nothing to judge, so rated and done at once"
+    )
     assert conn.execute("select status from replay_runs").fetchone() == ("done",)
 
 

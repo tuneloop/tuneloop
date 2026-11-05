@@ -40,7 +40,11 @@ describe('replayTimeline', () => {
   })
 
   it("puts the simulated user's decision after each run, a skip with the decision that followed it", () => {
-    const t = replayTimeline(turns, ['add a parser', 'use option 2'], [decide('skip', 'already done'), decide('send'), decide('end')])
+    const t = replayTimeline(
+      turns,
+      ['add a parser', 'use option 2'],
+      [decide('skip', 'already done'), decide('send'), decide('end')],
+    )
     expect(t.before(3).map((d) => d.action)).toEqual(['skip', 'send'])
     expect(t.before(0)).toEqual([])
     expect(t.tail.map((d) => d.action)).toEqual(['end'])

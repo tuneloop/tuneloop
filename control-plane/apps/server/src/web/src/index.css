@@ -74,8 +74,7 @@ body {
 body {
   /* Enterprise sets 15px/1.5; Tailwind's default 16px makes every panel run
    * wider than its counterpart in the other app. */
-  font:
-    15px/1.5 var(--font-sans);
+  font: 15px/1.5 var(--font-sans);
   -webkit-font-smoothing: antialiased;
 }
 

@@ -40,23 +40,45 @@ class Provider:
 def snapshotted(conn, commit, rid, task_type, reference=None):  # noqa: F811
     conn.execute("update tr_candidates set task_type = %s where first_request_id = %s", (task_type, rid))
     key = db.snapshot_key("s1", "main", rid, rid, task_type, "docker", None, snapshot.VERSION)
-    conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
-                 "provider, status, version, ref, state, reference, ended, summary) values ('o1', %s, 's1', 'main', %s, %s, "
-                 "%s, 'docker', 'ok', %s, 'task-img', %s, %s, '{}', %s)",
-                 (key, rid, rid, task_type, snapshot.VERSION,
-                  json.dumps({"checkouts": {ROOT: {"files": {}, "deleted": [], "base": commit}}, "outside": {}, "cwd": ROOT}),
-                  json.dumps(reference) if reference else None,
-                  json.dumps({"started": 1.0, "start": {"repo": "acme/router", "path": ROOT, "commit": commit,
-                                                        "dirty": [], "guessed": False}, "uncertain_files": []})))
+    conn.execute(
+        "insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
+        "provider, status, version, ref, state, reference, ended, summary) values ('o1', %s, 's1', 'main', %s, %s, "
+        "%s, 'docker', 'ok', %s, 'task-img', %s, %s, '{}', %s)",
+        (
+            key,
+            rid,
+            rid,
+            task_type,
+            snapshot.VERSION,
+            json.dumps({"checkouts": {ROOT: {"files": {}, "deleted": [], "base": commit}}, "outside": {}, "cwd": ROOT}),
+            json.dumps(reference) if reference else None,
+            json.dumps(
+                {
+                    "started": 1.0,
+                    "start": {"repo": "acme/router", "path": ROOT, "commit": commit, "dirty": [], "guessed": False},
+                    "uncertain_files": [],
+                }
+            ),
+        ),
+    )
 
 
 def with_pr_view(conn, commit):  # noqa: F811
     """The task's turn also read a PR: a call to GitHub, which the sandbox lacks."""
     from test_worker import at, document
+
     doc = document(commit)
     doc["events"][-1]["blocks"].append({"type": "tool_use", "id": "c3"})
-    doc["toolCalls"].append({"id": "c3", "name": "Bash", "action": "shell", "input": {"command": "gh pr view 3"},
-                             "result": {"raw": "PR #3 adds the key check"}, "ts": at(12)})
+    doc["toolCalls"].append(
+        {
+            "id": "c3",
+            "name": "Bash",
+            "action": "shell",
+            "input": {"command": "gh pr view 3"},
+            "result": {"raw": "PR #3 adds the key check"},
+            "ts": at(12),
+        }
+    )
     conn.execute("update session_blobs set gz = %s where session_id = 's1'", (gzip.compress(json.dumps(doc).encode()),))
 
 
@@ -67,8 +89,12 @@ def run(conn, model, provider, tmp_path, root, stage):  # noqa: F811
     if stage == "draft":
         job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
         return worker.draft_one(conn, job, settings, blobs, key, model_of=model_of)
-    job = db.claim_verify(conn, verify_version=worker.VERIFY_VERSION, draft_version=worker.DRAFT_VERSION,
-                          snapshot_version=snapshot.VERSION)
+    job = db.claim_verify(
+        conn,
+        verify_version=worker.VERIFY_VERSION,
+        draft_version=worker.DRAFT_VERSION,
+        snapshot_version=snapshot.VERSION,
+    )
     assert job is not None, "nothing to verify"
     return worker.verify_one(conn, job, settings, blobs, key, model_of=model_of, provider_of=lambda s, k: provider)
 
@@ -80,8 +106,10 @@ def test_a_sound_task_is_verified_in_its_own_sandbox_frozen_and_fills_its_datase
     conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
     snapshotted(conn, commit, "s1-r2", "coding:explore")
     with_mining_model(conn, minutes_ago=2)
-    model = Mining(turns=[reply(("bash", "cat TASK.md")), reply(("verdict", VERDICT))],
-                   answers=[CLAIMS, {"title": "how auth checks keys."}])
+    model = Mining(
+        turns=[reply(("bash", "cat TASK.md")), reply(("verdict", VERDICT))],
+        answers=[CLAIMS, {"title": "how auth checks keys."}],
+    )
     assert "ok" in run(conn, model, None, tmp_path, root, "draft")
     box = Recorded(answers=[("ls-files", Exec(0, "src/api.ts\n", "")), ("src/api.ts", Exec(0, "check(key)\n", ""))])
     provider = Provider(box)
@@ -91,7 +119,8 @@ def test_a_sound_task_is_verified_in_its_own_sandbox_frozen_and_fills_its_datase
     assert "/tr/verify/TASK.md" in box.files and "cd /tr/verify && cat TASK.md" in box.commands
     assert b"PR #3 adds the key check" in box.files["/tr/verify/recorded/001-github.txt"], "what the PR said, recorded"
     status, verdict, checks, findings, session = conn.execute(
-        "select status, verdict, checks, findings, session from tr_verifications").fetchone()
+        "select status, verdict, checks, findings, session from tr_verifications"
+    ).fetchone()
     assert (status, verdict, findings["verify_version"]) == ("ok", "pass", worker.VERIFY_VERSION)
     assert {c["name"]: c["ok"] for c in checks}["citations_resolve"] is True
     assert LocalBlobs(tmp_path / "blobs").get(session["blob"]), "the verifier's conversation is kept"
@@ -117,7 +146,9 @@ def test_a_code_task_that_changed_nothing_is_dropped_without_a_sandbox_or_a_cura
     assert {c["name"]: c["ok"] for c in checks}["reference_has_patch"] is False
 
 
-def test_a_pass_whose_freeze_failed_is_frozen_on_the_next_try_without_asking_again(conn, mirrors, tmp_path, monkeypatch):  # noqa: F811
+def test_a_pass_whose_freeze_failed_is_frozen_on_the_next_try_without_asking_again(
+    conn, mirrors, tmp_path, monkeypatch
+):  # noqa: F811
     root, commit = mirrors
     ready_session(conn, commit)
     conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
@@ -139,6 +170,7 @@ def test_a_pass_whose_freeze_failed_is_frozen_on_the_next_try_without_asking_aga
 
 def test_a_worker_with_nothing_to_claim_closes_the_datasets_whose_tasks_all_ended(conn, tmp_path):  # noqa: F811
     from test_db import seed
+
     seed(conn)
     conn.execute("delete from tr_candidates")  # its sessions gave no task
     schema = conn.execute("show search_path").fetchone()[0]
@@ -150,6 +182,7 @@ def test_a_worker_with_nothing_to_claim_closes_the_datasets_whose_tasks_all_ende
 def test_the_tidy_attaches_frozen_tasks_before_it_closes_a_dataset(conn, tmp_path):  # noqa: F811
     from test_db import seed
     from test_freeze_db import frozen
+
     seed(conn)
     conn.execute("delete from tr_candidates where first_request_id = 's1-r2'")
     tid, key = frozen(conn)  # frozen for another dataset, before this one picked s1

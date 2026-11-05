@@ -89,12 +89,7 @@ function blob(name: string, aad: string, plaintext: string, nonceHex: string): B
   return { name, aad, plaintext, ...sealed }
 }
 
-function credential(
-  name: string,
-  aad: string,
-  input: CredentialInput,
-  firstNonce: number,
-): CredentialCase {
+function credential(name: string, aad: string, input: CredentialInput, firstNonce: number): CredentialCase {
   const sealed = sealCredential(keyWithNonces(firstNonce), aad, input)
   const plaintext: Record<string, string> =
     input.kind === 'api_key'
@@ -132,12 +127,7 @@ export function vectors(): Vectors {
     ],
     credentials: [
       credential('api_key', 'org_2abc', { kind: 'api_key', key: 'sk-ant-api03-EXAMPLE' }, 0x10),
-      credential(
-        'bedrock_bearer',
-        'org_2abc',
-        { kind: 'bedrock_bearer', token: 'bedrock-bearer-EXAMPLE' },
-        0x20,
-      ),
+      credential('bedrock_bearer', 'org_2abc', { kind: 'bedrock_bearer', token: 'bedrock-bearer-EXAMPLE' }, 0x20),
       // The triple, complete. `session_token` present.
       credential(
         'aws_with_session_token',

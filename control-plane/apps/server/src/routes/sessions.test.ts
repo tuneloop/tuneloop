@@ -43,10 +43,20 @@ function document(sessionId: string, prompt: string) {
         costUsd: 0.02,
         blocks: [
           { type: 'text', text: 'Editing.' },
-          { type: 'tool_use', id: 'tu_1', name: 'Edit', input: { file_path: 'src/a.rs', old_string: 'x = 1', new_string: 'x = 2' } },
+          {
+            type: 'tool_use',
+            id: 'tu_1',
+            name: 'Edit',
+            input: { file_path: 'src/a.rs', old_string: 'x = 1', new_string: 'x = 2' },
+          },
         ],
       },
-      { kind: 'user', isSidechain: false, text: '', blocks: [{ type: 'tool_result', toolUseId: 'tu_1', isError: false, content: 'ok' }] },
+      {
+        kind: 'user',
+        isSidechain: false,
+        text: '',
+        blocks: [{ type: 'tool_result', toolUseId: 'tu_1', isError: false, content: 'ok' }],
+      },
     ],
     toolCalls: [
       {
@@ -132,12 +142,43 @@ beforeAll(async () => {
   await key('k_member', member)
   await key('k_rival', rival)
 
-  await session({ orgId: owner.orgId, id: 's_owner_old', keyId: 'k_owner', startedAt: at(1), firstPrompt: 'fix the flaky writer test' })
-  await session({ orgId: owner.orgId, id: 's_member', keyId: 'k_member', startedAt: at(2), firstPrompt: 'add 100% coverage to spool' })
-  await session({ orgId: owner.orgId, id: 's_owner_new', keyId: 'k_owner', startedAt: at(3), firstPrompt: 'migrate the router config' })
-  await session({ orgId: owner.orgId, id: 's_waiting', keyId: 'k_owner', startedAt: at(4), firstPrompt: null, rebuilt: false })
+  await session({
+    orgId: owner.orgId,
+    id: 's_owner_old',
+    keyId: 'k_owner',
+    startedAt: at(1),
+    firstPrompt: 'fix the flaky writer test',
+  })
+  await session({
+    orgId: owner.orgId,
+    id: 's_member',
+    keyId: 'k_member',
+    startedAt: at(2),
+    firstPrompt: 'add 100% coverage to spool',
+  })
+  await session({
+    orgId: owner.orgId,
+    id: 's_owner_new',
+    keyId: 'k_owner',
+    startedAt: at(3),
+    firstPrompt: 'migrate the router config',
+  })
+  await session({
+    orgId: owner.orgId,
+    id: 's_waiting',
+    keyId: 'k_owner',
+    startedAt: at(4),
+    firstPrompt: null,
+    rebuilt: false,
+  })
   await session({ orgId: owner.orgId, id: 's_nobody', keyId: null, startedAt: at(5), firstPrompt: 'no key on record' })
-  await session({ orgId: rival.orgId, id: 's_rival', keyId: 'k_rival', startedAt: at(2), firstPrompt: 'the rival work' })
+  await session({
+    orgId: rival.orgId,
+    id: 's_rival',
+    keyId: 'k_rival',
+    startedAt: at(2),
+    firstPrompt: 'the rival work',
+  })
 }, 120_000)
 
 afterAll(async () => {
@@ -145,7 +186,7 @@ afterAll(async () => {
 })
 
 describe('the list', () => {
-  it("an owner or admin sees every rebuilt session in the organization, newest first, with whose it is", async () => {
+  it('an owner or admin sees every rebuilt session in the organization, newest first, with whose it is', async () => {
     for (const who of [owner, admin]) {
       const { status, ids, body } = await list(who)
       expect(status).toBe(200)
@@ -206,7 +247,8 @@ describe('the list', () => {
 })
 
 describe('one session', () => {
-  const open = (who: Session, id: string, rest = '') => as(h.app, who, { method: 'GET', url: `/api/sessions/${encodeURIComponent(id)}${rest}` })
+  const open = (who: Session, id: string, rest = '') =>
+    as(h.app, who, { method: 'GET', url: `/api/sessions/${encodeURIComponent(id)}${rest}` })
 
   it('opens with its summary and its transcript, and says how many files it changed', async () => {
     const res = await open(owner, 's_member')
@@ -237,7 +279,7 @@ describe('one session', () => {
     ])
   })
 
-  it("is a 404 to a member who did not run it, to another organization, and before it is rebuilt", async () => {
+  it('is a 404 to a member who did not run it, to another organization, and before it is rebuilt', async () => {
     expect((await open(member, 's_member')).statusCode).toBe(200)
     for (const [who, id] of [
       [member, 's_owner_new'],

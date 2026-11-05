@@ -56,20 +56,22 @@ export interface KeyDeps {
  */
 const RECONCILE_SECONDS = 30
 
-const CreateBody = z.object({
-  name: z.string().trim().min(1, 'a name is required').max(64, 'a name is at most 64 characters'),
-  /**
-   * Null is the ordinary case and means no expiry -- the same meaning
-   * `api_keys.expires_at` gives null.
-   */
-  expiresInDays: z
-    .number()
-    .int('expiry is a whole number of days')
-    .min(1, 'expiry is at least one day')
-    .max(MAX_EXPIRY_DAYS, `expiry is at most ${MAX_EXPIRY_DAYS} days`)
-    .nullable()
-    .default(null),
-}).strict()
+const CreateBody = z
+  .object({
+    name: z.string().trim().min(1, 'a name is required').max(64, 'a name is at most 64 characters'),
+    /**
+     * Null is the ordinary case and means no expiry -- the same meaning
+     * `api_keys.expires_at` gives null.
+     */
+    expiresInDays: z
+      .number()
+      .int('expiry is a whole number of days')
+      .min(1, 'expiry is at least one day')
+      .max(MAX_EXPIRY_DAYS, `expiry is at most ${MAX_EXPIRY_DAYS} days`)
+      .nullable()
+      .default(null),
+  })
+  .strict()
 
 function policyViewer(request: FastifyRequest): Viewer {
   const v = viewerOf(request)

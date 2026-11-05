@@ -91,7 +91,10 @@ const REPO_PAGES = 20
  */
 export function manifest(origin: string, orgName: string): Record<string, unknown> {
   return {
-    name: `tuneloop-${orgName}`.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 34),
+    name: `tuneloop-${orgName}`
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .slice(0, 34),
     url: origin,
     description: 'Reads repo history for tuneloop task mining. Read-only.',
     public: false,
@@ -188,7 +191,12 @@ export function githubClient(api = GITHUB_API): GithubClient {
         }
         total = body.total_count
         for (const r of body.repositories) {
-          repos.push({ fullName: r.full_name, private: r.private, archived: r.archived, defaultBranch: r.default_branch })
+          repos.push({
+            fullName: r.full_name,
+            private: r.private,
+            archived: r.archived,
+            defaultBranch: r.default_branch,
+          })
         }
         if (repos.length >= total || body.repositories.length === 0) break
       }
@@ -331,7 +339,9 @@ export async function githubLinkOut(db: DB, orgId: string): Promise<{ createdAt:
       WHERE org_id = $1 AND used_at IS NULL AND expires_at > now()`,
     [orgId],
   )
-  return row ? { createdAt: new Date(row.createdAt).toISOString(), expiresAt: new Date(row.expiresAt).toISOString() } : null
+  return row
+    ? { createdAt: new Date(row.createdAt).toISOString(), expiresAt: new Date(row.expiresAt).toISOString() }
+    : null
 }
 
 /** Revoke the organization's link. */
@@ -448,7 +458,12 @@ export async function saveGithubInstallation(
  * someone else's browser, an owner approving an install another person asked
  * for. Records what it finds, an uninstalled App included.
  */
-export async function syncGithubInstallation(db: DB, key: MasterKey, orgId: string, github: GithubClient): Promise<void> {
+export async function syncGithubInstallation(
+  db: DB,
+  key: MasterKey,
+  orgId: string,
+  github: GithubClient,
+): Promise<void> {
   const app = await githubAppKey(db, key, orgId)
   if (!app) return
   const owner = app.ownerLogin.toLowerCase()

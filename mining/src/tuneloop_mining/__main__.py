@@ -33,12 +33,16 @@ def busy(conn) -> tuple[int, str]:
     held = db.in_flight(conn)
     if not held:
         return 0, "idle"
-    return BUSY, ("in flight: " + ", ".join(f"{n} {step}" for step, n in held.items())
-                  + " (a restart strands each until its lease lapses)")
+    return BUSY, (
+        "in flight: "
+        + ", ".join(f"{n} {step}" for step, n in held.items())
+        + " (a restart strands each until its lease lapses)"
+    )
 
 
-def mirror(settings: worker.Settings, key: ConfigKey | None, org: str, commit: str | None,
-           http: github.Http = github.send) -> list[str]:
+def mirror(
+    settings: worker.Settings, key: ConfigKey | None, org: str, commit: str | None, http: github.Http = github.send
+) -> list[str]:
     """Sync one organization's mirrors now, and say what each holds: lines to print."""
     with db.connect(settings.database_url) as conn:
         app = github.app_for(conn, key, org, http=http)
@@ -62,8 +66,9 @@ def mirror(settings: worker.Settings, key: ConfigKey | None, org: str, commit: s
 def main() -> None:
     parser = argparse.ArgumentParser(prog="tuneloop_mining")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("snapshot", help="snapshot, draft, verify, fix and freeze the tasks of ready datasets, and keep "
-                                        "doing it")
+    p = sub.add_parser(
+        "snapshot", help="snapshot, draft, verify, fix and freeze the tasks of ready datasets, and keep doing it"
+    )
     p.add_argument("--once", action="store_true", help="snapshot what is waiting, then exit")
     p.add_argument("--parallel", type=int, default=2, help="tasks at once in this process")
     p.add_argument("--interval", type=float, default=30.0, help="seconds between looks when there is nothing to do")
@@ -87,11 +92,23 @@ def main() -> None:
     if args.cmd == "replay":
         from .replay import loop
 
-        loop.run(worker.Settings.from_env(), blobs.from_env(), key, once=args.once, parallel=args.parallel,
-                 interval=args.interval)
+        loop.run(
+            worker.Settings.from_env(),
+            blobs.from_env(),
+            key,
+            once=args.once,
+            parallel=args.parallel,
+            interval=args.interval,
+        )
         return
-    worker.run(worker.Settings.from_env(), blobs.from_env(), key, once=args.once, parallel=args.parallel,
-               interval=args.interval)
+    worker.run(
+        worker.Settings.from_env(),
+        blobs.from_env(),
+        key,
+        once=args.once,
+        parallel=args.parallel,
+        interval=args.interval,
+    )
 
 
 if __name__ == "__main__":

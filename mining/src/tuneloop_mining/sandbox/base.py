@@ -19,8 +19,8 @@ replay cell's model calls reach the worker (docs/task-replay.md §5.1).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
@@ -90,8 +90,9 @@ class Sandbox(Protocol):
 class Provider(Protocol):
     name: str
 
-    def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
-              labels: dict[str, str] | None = None) -> Sandbox:
+    def start(
+        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+    ) -> Sandbox:
         """A sandbox from `image`: a registry reference, or one of this
         provider's own snapshots."""
         ...

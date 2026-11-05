@@ -91,35 +91,66 @@ class ClaudeCode:
         return f"{model}[1m]" if f"{model}[1m]" in listed else model
 
     def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
-        hooks = {"hooks": {
-            "PreToolUse": [{"matcher": "Bash|Read",
-                            "hooks": [{"type": "command", "command": f"python3 {TR}/hook.py", "timeout": 600}]}],
-            "PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": f"python3 {TR}/hook.py after"}]}],
-        }}
+        hooks = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash|Read",
+                        "hooks": [{"type": "command", "command": f"python3 {TR}/hook.py", "timeout": 600}],
+                    }
+                ],
+                "PostToolUse": [
+                    {"matcher": "Read", "hooks": [{"type": "command", "command": f"python3 {TR}/hook.py after"}]}
+                ],
+            }
+        }
         servers = {n: {"command": "python3", "args": [f"{TR}/mcp_stub.py", n]} for n in _servers(mcp_tools)}
-        return {f"{CLAUDE_CONFIG}/settings.json": json.dumps(hooks).encode(),
-                f"{TR}/mcp-config.json": json.dumps({"mcpServers": servers}).encode(),
-                f"{TR}/mcp.json": json.dumps(mcp_tools).encode()}
+        return {
+            f"{CLAUDE_CONFIG}/settings.json": json.dumps(hooks).encode(),
+            f"{TR}/mcp-config.json": json.dumps({"mcpServers": servers}).encode(),
+            f"{TR}/mcp.json": json.dumps(mcp_tools).encode(),
+        }
 
     def env(self, model: str) -> dict[str, str]:
-        pinned = {v: model for v in ("ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
-                                     "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                                     "ANTHROPIC_DEFAULT_HAIKU_MODEL")}
-        return {"IS_SANDBOX": "1", "CLAUDE_CONFIG_DIR": CLAUDE_CONFIG, "DISABLE_AUTOUPDATER": "1",
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **pinned, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
-                "ANTHROPIC_BASE_URL": relay.HARNESS_URL, "ANTHROPIC_API_KEY": PLACEHOLDER_KEY,
-                "ENABLE_TOOL_SEARCH": "true", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
-                "TR_ENV_URL": relay.ENV_URL}
+        pinned = {
+            v: model
+            for v in (
+                "ANTHROPIC_MODEL",
+                "CLAUDE_CODE_SUBAGENT_MODEL",
+                "ANTHROPIC_SMALL_FAST_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            )
+        }
+        return {
+            "IS_SANDBOX": "1",
+            "CLAUDE_CONFIG_DIR": CLAUDE_CONFIG,
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            **pinned,
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+            "ANTHROPIC_BASE_URL": relay.HARNESS_URL,
+            "ANTHROPIC_API_KEY": PLACEHOLDER_KEY,
+            "ENABLE_TOOL_SEARCH": "true",
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+            "TR_ENV_URL": relay.ENV_URL,
+        }
 
-    def command(self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str,
-                name: str = "") -> str:
+    def command(
+        self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str, name: str = ""
+    ) -> str:
         q = shlex.quote
-        return (f"cd {q(cwd)} && timeout -k 10 {limit} claude -p "
-                + (f"--resume {q(session)} " if session else "")
-                + f"--model {q(model)} --output-format stream-json --verbose --dangerously-skip-permissions "
-                  f"--mcp-config {TR}/mcp-config.json --strict-mcp-config "
-                + (f"--effort {q(effort)} " if effort else "")
-                + "--disallowedTools " + " ".join(CLAUDE_CODE_OFF) + f" < {MESSAGE}")
+        return (
+            f"cd {q(cwd)} && timeout -k 10 {limit} claude -p "
+            + (f"--resume {q(session)} " if session else "")
+            + f"--model {q(model)} --output-format stream-json --verbose --dangerously-skip-permissions "
+            f"--mcp-config {TR}/mcp-config.json --strict-mcp-config "
+            + (f"--effort {q(effort)} " if effort else "")
+            + "--disallowedTools "
+            + " ".join(CLAUDE_CODE_OFF)
+            + f" < {MESSAGE}"
+        )
 
     def parse(self, stdout: str) -> Run:
         session, result = None, None
@@ -159,32 +190,71 @@ class Pi:
 
     def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
         d = self._dir()
-        models = {"providers": {PROVIDER: {
-            "baseUrl": relay.HARNESS_URL, "api": "anthropic-messages", "apiKey": PLACEHOLDER_KEY,
-            # its session as `x-session-affinity`; effort as adaptive thinking (a budget, which the Claude 5 models
-            # refuse, otherwise), passing xhigh and max through rather than clamping them to high
-            "compat": {"sendSessionAffinityHeaders": True, "forceAdaptiveThinking": True},
-            "models": [{"id": model_id, "reasoning": True, "contextWindow": window, "maxTokens": MAX_OUTPUT,
-                        "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}}]}}}
-        settings = {"defaultProvider": PROVIDER, "defaultModel": model_id, "cacheWarming": "off",
-                    "enableInstallTelemetry": False, "defaultProjectTrust": "never"}
-        servers = {n: {"command": "python3", "args": [f"{TR}/mcp_stub.py", n], "env": {"TR_ENV_URL": relay.ENV_URL},
-                       "exposure": "direct", "timeout": 600} for n in _servers(mcp_tools)}
-        return {f"{d}/models.json": json.dumps(models).encode(), f"{d}/settings.json": json.dumps(settings).encode(),
-                f"{d}/mcp.json": json.dumps({"mcpServers": servers}).encode(),
-                f"{d}/extensions/replay.ts": (_HERE / "pi_extension.ts").read_bytes(),
-                f"{TR}/mcp.json": json.dumps(mcp_tools).encode()}
+        models = {
+            "providers": {
+                PROVIDER: {
+                    "baseUrl": relay.HARNESS_URL,
+                    "api": "anthropic-messages",
+                    "apiKey": PLACEHOLDER_KEY,
+                    # its session as `x-session-affinity`; effort as adaptive thinking (a budget, which the Claude 5 models
+                    # refuse, otherwise), passing xhigh and max through rather than clamping them to high
+                    "compat": {"sendSessionAffinityHeaders": True, "forceAdaptiveThinking": True},
+                    "models": [
+                        {
+                            "id": model_id,
+                            "reasoning": True,
+                            "contextWindow": window,
+                            "maxTokens": MAX_OUTPUT,
+                            "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"},
+                        }
+                    ],
+                }
+            }
+        }
+        settings = {
+            "defaultProvider": PROVIDER,
+            "defaultModel": model_id,
+            "cacheWarming": "off",
+            "enableInstallTelemetry": False,
+            "defaultProjectTrust": "never",
+        }
+        servers = {
+            n: {
+                "command": "python3",
+                "args": [f"{TR}/mcp_stub.py", n],
+                "env": {"TR_ENV_URL": relay.ENV_URL},
+                "exposure": "direct",
+                "timeout": 600,
+            }
+            for n in _servers(mcp_tools)
+        }
+        return {
+            f"{d}/models.json": json.dumps(models).encode(),
+            f"{d}/settings.json": json.dumps(settings).encode(),
+            f"{d}/mcp.json": json.dumps({"mcpServers": servers}).encode(),
+            f"{d}/extensions/replay.ts": (_HERE / "pi_extension.ts").read_bytes(),
+            f"{TR}/mcp.json": json.dumps(mcp_tools).encode(),
+        }
 
     def env(self, model: str) -> dict[str, str]:
-        return {"PI_CODING_AGENT_DIR": self._dir(), "PI_OFFLINE": "1", "PI_TELEMETRY": "0",
-                "TR_ENV_URL": relay.ENV_URL, "TR_DIR": TR}
+        return {
+            "PI_CODING_AGENT_DIR": self._dir(),
+            "PI_OFFLINE": "1",
+            "PI_TELEMETRY": "0",
+            "TR_ENV_URL": relay.ENV_URL,
+            "TR_DIR": TR,
+        }
 
-    def command(self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str,
-                name: str = "") -> str:
+    def command(
+        self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str, name: str = ""
+    ) -> str:
         """`--session-id` continues the session by that id, or starts it: the cell's own on the first run."""
         q = shlex.quote
-        return (f"cd {q(cwd)} && timeout -k 10 {limit} pi --mode json --session-id {q(session or name)} "
-                + (f"--thinking {q(effort)} " if effort else "") + f"< {MESSAGE}")
+        return (
+            f"cd {q(cwd)} && timeout -k 10 {limit} pi --mode json --session-id {q(session or name)} "
+            + (f"--thinking {q(effort)} " if effort else "")
+            + f"< {MESSAGE}"
+        )
 
     def parse(self, stdout: str) -> Run:
         """The session is the `session` record's id; the reply, the last assistant message's text (a retried
@@ -201,8 +271,9 @@ class Pi:
                 settled = True
         if last is None:
             return Run(session, "", False, "no reply from pi")
-        reply = "".join(b.get("text", "") for b in last.get("content") or []
-                        if isinstance(b, dict) and b.get("type") == "text")
+        reply = "".join(
+            b.get("text", "") for b in last.get("content") or [] if isinstance(b, dict) and b.get("type") == "text"
+        )
         if last.get("stopReason") in ("error", "aborted"):
             return Run(session, reply, False, last.get("errorMessage") or last["stopReason"])
         if not settled:
@@ -226,10 +297,12 @@ class OpenCode:
     name = "opencode"
     version = OPENCODE_VERSION
     # @vscode/ripgrep ships rg in a package per platform, and says where it is as `rgPath`
-    install = (f"npm install -g --no-audit --no-fund opencode-ai@{OPENCODE_VERSION} @vscode/ripgrep@{RIPGREP_VERSION}"
-               ' && { command -v rg >/dev/null || ln -s "$(node --input-type=module -e '
-               """"import { rgPath } from '$(npm root -g)/@vscode/ripgrep/lib/index.js'; console.log(rgPath)")" """
-               "/usr/local/bin/rg; }")
+    install = (
+        f"npm install -g --no-audit --no-fund opencode-ai@{OPENCODE_VERSION} @vscode/ripgrep@{RIPGREP_VERSION}"
+        ' && { command -v rg >/dev/null || ln -s "$(node --input-type=module -e '
+        """"import { rgPath } from '$(npm root -g)/@vscode/ripgrep/lib/index.js'; console.log(rgPath)")" """
+        "/usr/local/bin/rg; }"
+    )
     check = "opencode --version && rg --version"
     # every model opencode picks for itself, besides the session's
     AGENTS = ("build", "plan", "general", "explore", "title", "summary", "compaction")
@@ -244,38 +317,67 @@ class OpenCode:
 
     def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
         d, pinned = self._dir(), f"{PROVIDER}/{model_id}"
-        model = {"reasoning": True, "reasoning_options": [{"type": "effort", "values": list(EFFORTS)}],
-                 "limit": {"context": window, "output": MAX_OUTPUT}}
+        model = {
+            "reasoning": True,
+            "reasoning_options": [{"type": "effort", "values": list(EFFORTS)}],
+            "limit": {"context": window, "output": MAX_OUTPUT},
+        }
         config = {
-            "model": pinned, "small_model": pinned, "enabled_providers": [PROVIDER],
-            "autoupdate": False, "share": "disabled", "snapshot": False,
-            "provider": {PROVIDER: {"npm": "@ai-sdk/anthropic", "models": {model_id: model},
-                                    "options": {"baseURL": f"{relay.HARNESS_URL}/v1", "apiKey": PLACEHOLDER_KEY}}},
+            "model": pinned,
+            "small_model": pinned,
+            "enabled_providers": [PROVIDER],
+            "autoupdate": False,
+            "share": "disabled",
+            "snapshot": False,
+            "provider": {
+                PROVIDER: {
+                    "npm": "@ai-sdk/anthropic",
+                    "models": {model_id: model},
+                    "options": {"baseURL": f"{relay.HARNESS_URL}/v1", "apiKey": PLACEHOLDER_KEY},
+                }
+            },
             "agent": {a: {"model": pinned} for a in self.AGENTS},
             "tools": {"webfetch": False},
             # its default is 5 seconds a call; a played-back call waits on the environment agent
-            "mcp": {n: {"type": "local", "command": ["python3", f"{TR}/mcp_stub.py", n],
-                        "environment": {"TR_ENV_URL": relay.ENV_URL}, "timeout": 600_000} for n in _servers(mcp_tools)},
+            "mcp": {
+                n: {
+                    "type": "local",
+                    "command": ["python3", f"{TR}/mcp_stub.py", n],
+                    "environment": {"TR_ENV_URL": relay.ENV_URL},
+                    "timeout": 600_000,
+                }
+                for n in _servers(mcp_tools)
+            },
             "plugin": [f"file://{d}/plugin.ts"],
         }
-        return {f"{d}/opencode.json": json.dumps(config).encode(),
-                f"{d}/plugin.ts": (_HERE / "opencode_plugin.ts").read_bytes(),
-                f"{TR}/mcp.json": json.dumps(mcp_tools).encode()}
+        return {
+            f"{d}/opencode.json": json.dumps(config).encode(),
+            f"{d}/plugin.ts": (_HERE / "opencode_plugin.ts").read_bytes(),
+            f"{TR}/mcp.json": json.dumps(mcp_tools).encode(),
+        }
 
     def env(self, model: str) -> dict[str, str]:
         # not OPENCODE_DISABLE_PROJECT_CONFIG: it stops the repo's AGENTS.md and CLAUDE.md being read too
-        return {"OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
-                "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
-                "TR_ENV_URL": relay.ENV_URL, "TR_DIR": TR}
+        return {
+            "OPENCODE_DISABLE_MODELS_FETCH": "1",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
+            "TR_ENV_URL": relay.ENV_URL,
+            "TR_DIR": TR,
+        }
 
-    def command(self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str,
-                name: str = "") -> str:
+    def command(
+        self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str, name: str = ""
+    ) -> str:
         """stdin is the message: `run` reads all of it whenever it is not a terminal, so it is never left open."""
         q = shlex.quote
-        return (f'cd {q(cwd)} && OPENCODE_CONFIG_CONTENT="$(cat {self._dir()}/opencode.json)" '
-                f"timeout -k 10 {limit} opencode run --auto --format json --title replay -m {q(f'{PROVIDER}/{model}')} "
-                + (f"--variant {q(effort)} " if effort else "") + (f"--session {q(session)} " if session else "")
-                + f"< {MESSAGE}")
+        return (
+            f'cd {q(cwd)} && OPENCODE_CONFIG_CONTENT="$(cat {self._dir()}/opencode.json)" '
+            f"timeout -k 10 {limit} opencode run --auto --format json --title replay -m {q(f'{PROVIDER}/{model}')} "
+            + (f"--variant {q(effort)} " if effort else "")
+            + (f"--session {q(session)} " if session else "")
+            + f"< {MESSAGE}"
+        )
 
     def parse(self, stdout: str) -> Run:
         """Every line carries the session. The reply is the text of the message whose step finished with `stop`,
@@ -329,8 +431,7 @@ class Codex:
     version = CODEX_VERSION
     install = f"npm install -g --no-audit --no-fund @openai/codex@{CODEX_VERSION}"
     check = "codex --version"
-    FLAGS = ("--json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "
-             "--dangerously-bypass-hook-trust")
+    FLAGS = "--json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
 
     @staticmethod
     def _home() -> str:
@@ -343,43 +444,88 @@ class Codex:
     def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
         h, v = self._home(), _toml
         config = [
-            f"model = {v(model_id)}", f"model_provider = {v(PROVIDER)}", f"model_catalog_json = {v(h + '/models.json')}",
-            f"review_model = {v(model_id)}", 'approval_policy = "never"', 'sandbox_mode = "danger-full-access"',
-            'web_search = "disabled"', "allow_login_shell = false",
-            "", f"[model_providers.{PROVIDER}]", f"name = {v(PROVIDER)}", f"base_url = {v(relay.HARNESS_URL + '/v1')}",
-            'wire_api = "responses"', f"experimental_bearer_token = {v(PLACEHOLDER_KEY)}",
+            f"model = {v(model_id)}",
+            f"model_provider = {v(PROVIDER)}",
+            f"model_catalog_json = {v(h + '/models.json')}",
+            f"review_model = {v(model_id)}",
+            'approval_policy = "never"',
+            'sandbox_mode = "danger-full-access"',
+            'web_search = "disabled"',
+            "allow_login_shell = false",
+            "",
+            f"[model_providers.{PROVIDER}]",
+            f"name = {v(PROVIDER)}",
+            f"base_url = {v(relay.HARNESS_URL + '/v1')}",
+            'wire_api = "responses"',
+            f"experimental_bearer_token = {v(PLACEHOLDER_KEY)}",
             "stream_idle_timeout_ms = 7200000",  # an idle stream is asked again; a model may think for long
-            "", "[agents]", f"default_subagent_model = {v(model_id)}",
-            "", "[features]", "plugins = false", "unbounded_connection_retries = false",
-            "", "[analytics]", "enabled = false",
-            "", "[tools.experimental_request_user_input]", "enabled = false",
-            "", "[[hooks.PreToolUse]]", 'matcher = "^Bash$"', "[[hooks.PreToolUse.hooks]]", 'type = "command"',
-            f"command = {v(f'python3 {TR}/hook.py')}", "timeout = 600",
+            "",
+            "[agents]",
+            f"default_subagent_model = {v(model_id)}",
+            "",
+            "[features]",
+            "plugins = false",
+            "unbounded_connection_retries = false",
+            "",
+            "[analytics]",
+            "enabled = false",
+            "",
+            "[tools.experimental_request_user_input]",
+            "enabled = false",
+            "",
+            "[[hooks.PreToolUse]]",
+            'matcher = "^Bash$"',
+            "[[hooks.PreToolUse.hooks]]",
+            'type = "command"',
+            f"command = {v(f'python3 {TR}/hook.py')}",
+            "timeout = 600",
         ]
         for n in _servers(mcp_tools):  # its MCP servers get none of its environment
-            config += ["", f"[mcp_servers.{v(n)}]", 'command = "python3"', f"args = {v([f'{TR}/mcp_stub.py', n])}",
-                       f"env = {{ TR_ENV_URL = {v(relay.ENV_URL)} }}", "tool_timeout_sec = 600"]
-        return {f"{h}/config.toml": ("\n".join(config) + "\n").encode(),
-                f"{h}/candidate.json": json.dumps({"slug": model_id, "window": window}).encode(),
-                f"{TR}/codex_catalog.py": (_HERE / "codex_catalog.py").read_bytes(),
-                f"{TR}/mcp.json": json.dumps(mcp_tools).encode()}
+            config += [
+                "",
+                f"[mcp_servers.{v(n)}]",
+                'command = "python3"',
+                f"args = {v([f'{TR}/mcp_stub.py', n])}",
+                f"env = {{ TR_ENV_URL = {v(relay.ENV_URL)} }}",
+                "tool_timeout_sec = 600",
+            ]
+        return {
+            f"{h}/config.toml": ("\n".join(config) + "\n").encode(),
+            f"{h}/candidate.json": json.dumps({"slug": model_id, "window": window}).encode(),
+            f"{TR}/codex_catalog.py": (_HERE / "codex_catalog.py").read_bytes(),
+            f"{TR}/mcp.json": json.dumps(mcp_tools).encode(),
+        }
 
     def env(self, model: str) -> dict[str, str]:
         # no SHELL: Codex takes the user's shell from the password database
         return {"CODEX_HOME": self._home(), "TR_ENV_URL": relay.ENV_URL, "TR_DIR": TR}
 
-    def command(self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str,
-                name: str = "") -> str:
+    def command(
+        self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str, name: str = ""
+    ) -> str:
         """`exec resume` takes no directory, so the run starts in it. Subagents are given the candidate's effort
         too: Codex gives them its catalog's default otherwise."""
         q, h = shlex.quote, self._home()
-        sets = [f"review_model={_toml(model)}", f"agents.default_subagent_model={_toml(model)}",
-                f"model_catalog_json={_toml(h + '/models.json')}", 'web_search="disabled"']
+        sets = [
+            f"review_model={_toml(model)}",
+            f"agents.default_subagent_model={_toml(model)}",
+            f"model_catalog_json={_toml(h + '/models.json')}",
+            'web_search="disabled"',
+        ]
         if effort:
-            sets += [f"model_reasoning_effort={_toml(effort)}", f"agents.default_subagent_reasoning_effort={_toml(effort)}"]
-        return (f"cd {q(cwd)} && python3 {TR}/codex_catalog.py {h}/candidate.json {h}/models.json && "
-                f"timeout -k 10 {limit} codex exec " + ("resume " if session else "") + f"{self.FLAGS} -m {q(model)} "
-                + "".join(f"-c {q(s)} " for s in sets) + (f"{q(session)} " if session else "") + f"- < {MESSAGE}")
+            sets += [
+                f"model_reasoning_effort={_toml(effort)}",
+                f"agents.default_subagent_reasoning_effort={_toml(effort)}",
+            ]
+        return (
+            f"cd {q(cwd)} && python3 {TR}/codex_catalog.py {h}/candidate.json {h}/models.json && "
+            f"timeout -k 10 {limit} codex exec "
+            + ("resume " if session else "")
+            + f"{self.FLAGS} -m {q(model)} "
+            + "".join(f"-c {q(s)} " for s in sets)
+            + (f"{q(session)} " if session else "")
+            + f"- < {MESSAGE}"
+        )
 
     def parse(self, stdout: str) -> Run:
         """The session is the thread's id; the reply, the last agent message. A run failed when its turn failed,

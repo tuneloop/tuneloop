@@ -284,10 +284,7 @@ export async function loadTask(db: DB, orgId: string, id: string): Promise<TaskD
   }
 }
 
-function startingState(
-  state: Record<string, unknown> | null,
-  summary: Record<string, unknown> | null,
-): StartingState {
+function startingState(state: Record<string, unknown> | null, summary: Record<string, unknown> | null): StartingState {
   const checkouts = obj(state?.checkouts)
   return {
     checkouts: Object.keys(checkouts)
@@ -445,10 +442,10 @@ async function lineOf(db: DB, orgId: string, taskKey: string): Promise<Provenanc
  * and outputs. Null when the organization has no such task.
  */
 export async function taskBlobDigests(db: DB, orgId: string, id: string): Promise<Set<string> | null> {
-  const row = await db.get<{ host: Record<string, unknown> }>(`SELECT host FROM tr_tasks WHERE org_id = $1 AND id = $2`, [
-    orgId,
-    id,
-  ])
+  const row = await db.get<{ host: Record<string, unknown> }>(
+    `SELECT host FROM tr_tasks WHERE org_id = $1 AND id = $2`,
+    [orgId, id],
+  )
   if (!row) return null
   const named = new Set<string>()
   const add = (x: unknown) => {

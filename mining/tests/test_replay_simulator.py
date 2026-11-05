@@ -18,8 +18,14 @@ class FakeModel:
 
 
 def user(text, rid=None, **kw):
-    return {"kind": "user", "text": text, "blocks": [{"type": "text", "text": text}], "isSidechain": False,
-            **({"requestId": rid} if rid else {}), **kw}
+    return {
+        "kind": "user",
+        "text": text,
+        "blocks": [{"type": "text", "text": text}],
+        "isSidechain": False,
+        **({"requestId": rid} if rid else {}),
+        **kw,
+    }
 
 
 def agent(*blocks, **kw):
@@ -35,19 +41,34 @@ SESSION = {
         user("set up the project", "r1"),
         agent({"type": "text", "text": "Done."}),
         user("add a parser <system-reminder>noise</system-reminder>", "r2"),
-        agent({"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "Two ways: 1) regex 2) a grammar."},
-              {"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Which?"}]}}),
+        agent(
+            {"type": "thinking", "thinking": "hm"},
+            {"type": "text", "text": "Two ways: 1) regex 2) a grammar."},
+            {
+                "type": "tool_use",
+                "id": "q1",
+                "name": "AskUserQuestion",
+                "input": {"questions": [{"question": "Which?"}]},
+            },
+        ),
         results({"type": "tool_result", "toolUseId": "q1", "content": "User answered: the grammar"}),
         agent({"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest"}}),
         results({"type": "tool_result", "toolUseId": "b1", "content": "x" * 5000}),
-        {"kind": "assistant", "isSidechain": True, "agentId": "a1", "blocks": [{"type": "text", "text": "subagent step"}]},
+        {
+            "kind": "assistant",
+            "isSidechain": True,
+            "agentId": "a1",
+            "blocks": [{"type": "text", "text": "subagent step"}],
+        },
         {"kind": "system", "subtype": "compact_boundary", "isSidechain": False},
         user("use option 2", "r3"),
         agent({"type": "text", "text": "Grammar it is."}),
         user("thanks, commit it", "r4"),
     ],
-    "toolCalls": [{"id": "q1", "name": "AskUserQuestion", "input": {}, "result": {"raw": "User answered: the grammar"}},
-                  {"id": "b1", "name": "Bash", "input": {"command": "pytest"}, "result": {"raw": "x" * 5000}}],
+    "toolCalls": [
+        {"id": "q1", "name": "AskUserQuestion", "input": {}, "result": {"raw": "User answered: the grammar"}},
+        {"id": "b1", "name": "Bash", "input": {"command": "pytest"}, "result": {"raw": "x" * 5000}},
+    ],
 }
 
 
@@ -86,8 +107,9 @@ def test_what_changes_least_comes_first_and_the_session_lives_an_hour():
 
 def test_the_message_being_decided_on_carries_its_answers_and_how_many_remain():
     m = FakeModel({"action": "send", "message": "use option 2", "why": "fits"})
-    got = simulator.next_step(m, "", ["P"], {"user": "use option 2", "answers": [{"question": "Which?", "answer": "2"}]},
-                              1, [])
+    got = simulator.next_step(
+        m, "", ["P"], {"user": "use option 2", "answers": [{"question": "Which?", "answer": "2"}]}, 1, []
+    )
     assert got["action"] == "send"
     assert "use option 2" in m.seen[0]["prompt"] and "Which? -> '2'" in m.seen[0]["prompt"]
     assert "1 more of the user's messages remain" in m.seen[0]["prompt"]
@@ -95,14 +117,19 @@ def test_the_message_being_decided_on_carries_its_answers_and_how_many_remain():
 
 def test_the_rerun_is_one_text_per_agent_run_from_the_candidates_own_session():
     sent = ["[Current time: Mon]\n\nadd a parser", "use the grammar"]
-    candidate = {"events": [
-        user("This continues an earlier session…\n<transcript>…</transcript>\n\n" + sent[0]),
-        agent({"type": "text", "text": "On it."}, {"type": "tool_use", "id": "c1", "name": "shell",
-                                                   "input": {"command": ["pytest"]}}),
-        results({"type": "tool_result", "toolUseId": "c1", "content": "1 passed", "isError": False}),
-        user(sent[1]),
-        agent({"type": "text", "text": "Done."}),
-    ], "toolCalls": [{"id": "c1", "name": "shell", "input": {"command": ["pytest"]}, "result": {"raw": "1 passed"}}]}
+    candidate = {
+        "events": [
+            user("This continues an earlier session…\n<transcript>…</transcript>\n\n" + sent[0]),
+            agent(
+                {"type": "text", "text": "On it."},
+                {"type": "tool_use", "id": "c1", "name": "shell", "input": {"command": ["pytest"]}},
+            ),
+            results({"type": "tool_result", "toolUseId": "c1", "content": "1 passed", "isError": False}),
+            user(sent[1]),
+            agent({"type": "text", "text": "Done."}),
+        ],
+        "toolCalls": [{"id": "c1", "name": "shell", "input": {"command": ["pytest"]}, "result": {"raw": "1 passed"}}],
+    }
     runs = simulator.render_runs(candidate, sent)
     assert len(runs) == 2
     assert runs[0].startswith(f"USER: {sent[0]}"), "the message as sent, not the history it carried"

@@ -39,8 +39,17 @@ from . import frames
 
 HEARTBEAT_S = 15.0
 MAX_HEAD = 64 * 1024
-HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "proxy-connection",
-       "te", "trailer", "upgrade"}
+HOP = {
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "content-length",
+    "content-encoding",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+}
 
 
 class Server:
@@ -134,10 +143,16 @@ class Server:
                 elif kind == "error":
                     if started:
                         return False  # the answer broke off: the caller sees the connection close
-                    text = json.dumps({"type": "error", "error": {"type": "api_error",
-                                                                  "message": header.get("message") or "relay error"}})
-                    writer.write(f"HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\n"
-                                 f"content-length: {len(text)}\r\nconnection: close\r\n\r\n{text}".encode())
+                    text = json.dumps(
+                        {
+                            "type": "error",
+                            "error": {"type": "api_error", "message": header.get("message") or "relay error"},
+                        }
+                    )
+                    writer.write(
+                        f"HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\n"
+                        f"content-length: {len(text)}\r\nconnection: close\r\n\r\n{text}".encode()
+                    )
                     await writer.drain()
                     return False
         except (ConnectionError, asyncio.CancelledError):
@@ -196,8 +211,10 @@ async def serve(host: str, port: int, env_port: int) -> None:
     server = Server(sys.stdout.buffer)
     server.loop = asyncio.get_running_loop()
     threading.Thread(target=server.read_stdin, args=(sys.stdin.buffer,), daemon=True).start()
-    listeners = [await asyncio.start_server(server.serving("harness"), host, port),
-                 await asyncio.start_server(server.serving("environment"), host, env_port)]
+    listeners = [
+        await asyncio.start_server(server.serving("harness"), host, port),
+        await asyncio.start_server(server.serving("environment"), host, env_port),
+    ]
     server.send({"t": "ready"})
     beat = asyncio.create_task(server.heartbeat())
     await server.closed.wait()

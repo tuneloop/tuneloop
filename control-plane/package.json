@@ -11,15 +11,24 @@
     "build": "pnpm --filter @tuneloop/cp-server build",
     "typecheck": "tsc -p tsconfig.json && tsc -p apps/server/src/web/tsconfig.json",
     "test": "vitest run",
+    "lint": "eslint . --max-warnings 0 && prettier --check .",
+    "format": "prettier --write .",
     "dev": "pnpm --filter @tuneloop/cp-server dev",
     "migrate": "tsx packages/store/src/migrate-cli.ts",
     "emit-snapshots": "tsx scripts/emit-snapshots.ts",
     "emit-vectors": "tsx scripts/emit-vectors.ts"
   },
   "devDependencies": {
+    "@eslint/js": "10.0.1",
     "@types/node": "^22.10.5",
+    "eslint": "10.13.0",
+    "eslint-config-prettier": "10.1.8",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.13.0",
+    "prettier": "3.9.10",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
+    "typescript-eslint": "8.72.0",
     "vitest": "^4.1.9"
   }
 }

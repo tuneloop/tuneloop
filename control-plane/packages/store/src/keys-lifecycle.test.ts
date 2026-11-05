@@ -19,23 +19,35 @@ afterAll(async () => {
 
 function signal() {
   let resolve!: () => void
-  const promise = new Promise<void>((done) => { resolve = done })
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
   return { promise, resolve }
 }
 
 /** Observe a real lock wait, rather than guessing with a sleep. */
 async function finishesOrBlocks(operation: Promise<unknown>, pid: number) {
   let finished = false
-  void operation.then(() => { finished = true }, () => { finished = true })
-  return vi.waitFor(async () => {
-    if (finished) return 'finished'
-    const row = await test.db.get<{ blocked: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked`,
-      [pid],
-    )
-    expect(row?.blocked).toBe(true)
-    return 'blocked'
-  }, { timeout: 2000, interval: 10 })
+  void operation.then(
+    () => {
+      finished = true
+    },
+    () => {
+      finished = true
+    },
+  )
+  return vi.waitFor(
+    async () => {
+      if (finished) return 'finished'
+      const row = await test.db.get<{ blocked: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked`,
+        [pid],
+      )
+      expect(row?.blocked).toBe(true)
+      return 'blocked'
+    },
+    { timeout: 2000, interval: 10 },
+  )
 }
 
 describe('member removal and key minting', () => {
@@ -71,7 +83,8 @@ describe('member removal and key minting', () => {
     const key = await minting
     expect(await removing).toBe(true)
     const row = await test.db.get<{ revokedAt: Date | null }>(
-      `SELECT revoked_at AS "revokedAt" FROM api_keys WHERE id = $1`, [key!.id],
+      `SELECT revoked_at AS "revokedAt" FROM api_keys WHERE id = $1`,
+      [key!.id],
     )
     expect(row?.revokedAt).toBeInstanceOf(Date)
   })
@@ -104,14 +117,18 @@ describe('member removal and key minting', () => {
 
   it('refuses an inactive holder even when called directly', async () => {
     const userId = await createPendingUser(test.db, {
-      orgId: 'org_keys', email: 'pending@keys.test', role: 'member',
+      orgId: 'org_keys',
+      email: 'pending@keys.test',
+      role: 'member',
     })
     expect(await mint(test.db, userId)).toBeUndefined()
   })
 
   it('withdrawal revokes any keys previously assigned to a pending user', async () => {
     const userId = await createPendingUser(test.db, {
-      orgId: 'org_keys', email: 'legacy@keys.test', role: 'member',
+      orgId: 'org_keys',
+      email: 'legacy@keys.test',
+      role: 'member',
     })
     const key = mintKey()
     // Simulate a key assigned before minting was restricted to active creators.
@@ -121,7 +138,8 @@ describe('member removal and key minting', () => {
     )
     expect(await revokeInvite(test.db, 'org_keys', userId)).toBe(true)
     const row = await test.db.get<{ revokedAt: Date | null }>(
-      `SELECT revoked_at AS "revokedAt" FROM api_keys WHERE id = $1`, [key.id],
+      `SELECT revoked_at AS "revokedAt" FROM api_keys WHERE id = $1`,
+      [key.id],
     )
     expect(row?.revokedAt).toBeInstanceOf(Date)
   })

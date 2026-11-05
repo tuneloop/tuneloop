@@ -32,7 +32,12 @@ async function setUp(who: Session) {
     orgId: who.orgId,
     compiled: {
       providers: [
-        { id: 'bedrock', type: 'bedrock', credential, models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] },
+        {
+          id: 'bedrock',
+          type: 'bedrock',
+          credential,
+          models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+        },
       ],
     },
     publishedBy: who.userId,
@@ -41,7 +46,13 @@ async function setUp(who: Session) {
   const res = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
-    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test', miningModel: OPUS, maxSandboxes: 6 },
+    payload: {
+      provider: 'modal',
+      modalTokenId: 'ak-test',
+      modalTokenSecret: 'as-test',
+      miningModel: OPUS,
+      maxSandboxes: 6,
+    },
   })
   if (res.statusCode !== 200) throw new Error(`setting up failed: ${res.statusCode} ${res.body}`)
 }
@@ -124,7 +135,13 @@ describe('starting a run', () => {
       createdBy: { id: owner.userId },
     })
     expect(d.runs[0].label).toMatch(/^Plan study · \d{4}-\d{2}-\d{2}$/)
-    expect(d.runs[0].settings).toMatchObject({ effort: null, parallel: 6, grader: OPUS, simulator: OPUS, environment: OPUS })
+    expect(d.runs[0].settings).toMatchObject({
+      effort: null,
+      parallel: 6,
+      grader: OPUS,
+      simulator: OPUS,
+      environment: OPUS,
+    })
     const s1 = d.tasks.find((t: { id: string }) => t.id === 'tr-s1')
     expect(s1.taken).toEqual(
       expect.arrayContaining([
@@ -157,10 +174,13 @@ describe('starting a run', () => {
     const ds = await datasetWith(owner, ['tr-m1', 'tr-m2', 'tr-m3'])
     const first = (await start(owner, ds, { harness: 'claude-code', models: [OPUS] })).json().runs[0]
     // tr-m1 ran; tr-m2 failed; tr-m3 is still queued.
-    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = 0.8 WHERE run_id = $1 AND task_id = 'tr-m1'`, [first.id])
-    await h.db.run(`UPDATE replay_cells SET status = 'error', error = 'sandbox died' WHERE run_id = $1 AND task_id = 'tr-m2'`, [
+    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = 0.8 WHERE run_id = $1 AND task_id = 'tr-m1'`, [
       first.id,
     ])
+    await h.db.run(
+      `UPDATE replay_cells SET status = 'error', error = 'sandbox died' WHERE run_id = $1 AND task_id = 'tr-m2'`,
+      [first.id],
+    )
 
     const again = await start(owner, ds, { harness: 'claude-code', models: [OPUS] })
     expect(again.statusCode).toBe(201)
@@ -183,14 +203,14 @@ describe('starting a run', () => {
   it('puts models that miss the same tasks in one run, and the others in runs of their own', async () => {
     const ds = await datasetWith(owner, ['tr-g1', 'tr-g2'])
     await start(owner, ds, { harness: 'claude-code', models: [HAIKU] })
-    await h.db.run(
-      `UPDATE replay_cells SET status = 'ok' WHERE org_id = $1 AND task_id = 'tr-g1' AND model = $2`,
-      [owner.orgId, HAIKU],
-    )
-    await h.db.run(
-      `DELETE FROM replay_cells WHERE org_id = $1 AND task_id = 'tr-g2' AND model = $2`,
-      [owner.orgId, HAIKU],
-    )
+    await h.db.run(`UPDATE replay_cells SET status = 'ok' WHERE org_id = $1 AND task_id = 'tr-g1' AND model = $2`, [
+      owner.orgId,
+      HAIKU,
+    ])
+    await h.db.run(`DELETE FROM replay_cells WHERE org_id = $1 AND task_id = 'tr-g2' AND model = $2`, [
+      owner.orgId,
+      HAIKU,
+    ])
     const res = await start(owner, ds, { harness: 'claude-code', models: [OPUS, SONNET, HAIKU] })
     expect(res.statusCode).toBe(201)
     const runs = res.json().runs
@@ -230,7 +250,9 @@ describe('starting a run', () => {
     expect((await start(owner, ds, { harness: 'aider', models: [OPUS] })).statusCode).toBe(400)
     expect((await start(owner, ds, { harness: 'claude-code', models: [] })).statusCode).toBe(400)
     expect((await start(owner, ds, { harness: 'claude-code', models: [OPUS], effort: 'max' })).statusCode).toBe(400)
-    expect(Number((await h.db.get<{ n: string }>(`SELECT count(*) AS n FROM replay_runs WHERE dataset_id = $1`, [ds]))!.n)).toBe(0)
+    expect(
+      Number((await h.db.get<{ n: string }>(`SELECT count(*) AS n FROM replay_runs WHERE dataset_id = $1`, [ds]))!.n),
+    ).toBe(0)
   })
 
   it('needs frozen tasks, and the sandbox setup', async () => {
@@ -272,7 +294,9 @@ describe('cancelling and resuming', () => {
     const ds = await datasetWith(owner, ['tr-c1', 'tr-c2'])
     const run = (await start(owner, ds, { harness: 'claude-code', models: [OPUS] })).json().runs[0]
     await h.db.run(`UPDATE replay_runs SET status = 'running', started_at = now() WHERE id = $1`, [run.id])
-    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = 0.5 WHERE run_id = $1 AND task_id = 'tr-c1'`, [run.id])
+    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = 0.5 WHERE run_id = $1 AND task_id = 'tr-c1'`, [
+      run.id,
+    ])
 
     const res = await as(h.app, owner, { method: 'POST', url: `/api/replay-runs/${run.id}/cancel` })
     expect(res.statusCode).toBe(200)
@@ -288,8 +312,12 @@ describe('cancelling and resuming', () => {
     const ds = await datasetWith(owner, ['tr-r1', 'tr-r2', 'tr-r3', 'tr-r4'])
     const run = (await start(owner, ds, { harness: 'claude-code', models: [OPUS] })).json().runs[0]
     await h.db.run(`UPDATE replay_runs SET status = 'cancelled', finished_at = now() WHERE id = $1`, [run.id])
-    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = 0.9 WHERE run_id = $1 AND task_id = 'tr-r1'`, [run.id])
-    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = NULL WHERE run_id = $1 AND task_id = 'tr-r2'`, [run.id])
+    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = 0.9 WHERE run_id = $1 AND task_id = 'tr-r1'`, [
+      run.id,
+    ])
+    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = NULL WHERE run_id = $1 AND task_id = 'tr-r2'`, [
+      run.id,
+    ])
     await h.db.run(
       `UPDATE replay_cells SET status = 'error', error = 'timed out', attempts = 2 WHERE run_id = $1 AND task_id = 'tr-r3'`,
       [run.id],
@@ -339,6 +367,8 @@ describe('who may', () => {
     const run = (await start(owner, ds, { harness: 'claude-code', models: [OPUS] })).json().runs[0]
     expect((await as(h.app, rival, { method: 'POST', url: `/api/replay-runs/${run.id}/cancel` })).statusCode).toBe(404)
     expect((await cellsOf(run.id)).map((c) => c.status)).toEqual(['queued'])
-    expect((await as(h.app, owner, { method: 'POST', url: '/api/replay-runs/run_nonesuch/cancel' })).statusCode).toBe(404)
+    expect((await as(h.app, owner, { method: 'POST', url: '/api/replay-runs/run_nonesuch/cancel' })).statusCode).toBe(
+      404,
+    )
   })
 })

@@ -1,7 +1,7 @@
 # Task replay: running frozen tasks against models
 
 Status (2026-11-04): **step 1 of §12 built** on branch `replay-runs`
-(migration 041, starting, cancelling and resuming runs, the Run models dialog
+(migration 043, starting, cancelling and resuming runs, the Run models dialog
 and the Runs section). **Step 2 built** there too, on Claude Code: the
 relay, streams in the providers, the environment agent, its hook and the MCP
 stub, text history, the simulated user, `router session-doc`, task prep, the
@@ -669,7 +669,7 @@ to be deleted rather than replayed without them.
 | The `taskreplay_tasks` mirror: `ground_truth`, `instruction`, `spec.gt_git` | `host.reference`, `sandbox.input`, `task_type` | Read directly. |
 | `turns` (turn times) | The session document's events | Read from the document. |
 
-## 10. Schema: migration 041
+## 10. Schema: migration 043
 
 The tables go in the gateway ledger, like the other mining tables: the mining
 service writes them, and the control plane creates runs and reads the rest.
@@ -837,7 +837,7 @@ Verdict, Agent cost, Time, Run and When, newest first.
 One PR each:
 
 1. **Runs and cells, with no runtime yet.**
-   - Migration 041.
+   - Migration 043.
    - The control plane's run creation, cancel and resume.
    - The judge panel setting.
    - The Run models dialog and the Runs section.

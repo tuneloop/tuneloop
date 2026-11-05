@@ -49,16 +49,25 @@ def queue(conn, run: db.Run) -> int:
         version = pairwise.judge_version(rubric)
         sides = sorted(sides, key=lambda c: c["model"])
         for i, x in enumerate(sides):
-            for y in sides[i + 1:]:
+            for y in sides[i + 1 :]:
                 if (frozenset((x["id"], y["id"])), version) in done:
                     continue
                 if not pairwise.in_share(task_id, x["model"], y["model"], SHARE):
                     continue
                 a_side, _ = pairwise.assign(task_id, x["model"], y["model"])
                 a, b = (x, y) if a_side == x["model"] else (y, x)
-                db.queue_comparison(conn, run, task_id=task_id, cell_a=a["id"], cell_b=b["id"], side_a=a["model"],
-                                    side_b=b["model"], judge_model=pairwise.judge_of(task_id, x["model"], y["model"], panel),
-                                    judge_version=version, rubric=rubric)
+                db.queue_comparison(
+                    conn,
+                    run,
+                    task_id=task_id,
+                    cell_a=a["id"],
+                    cell_b=b["id"],
+                    side_a=a["model"],
+                    side_b=b["model"],
+                    judge_model=pairwise.judge_of(task_id, x["model"], y["model"], panel),
+                    judge_version=version,
+                    rubric=rubric,
+                )
                 queued += 1
     return queued
 
@@ -70,10 +79,21 @@ def rate(conn, run: db.Run, boot: int = routing.BOOT) -> list[str]:
     for pool, dataset in pools:
         js, cells = db.judgments(conn, run.org_id, dataset), db.latest_cells(conn, run.org_id, dataset)
         db.save_ratings(conn, run.org_id, pool, pairwise.rated(js, cells, panel, boot=boot))
-        db.save_routing(conn, run.org_id, pool, routing.evidence(js, cells, boot=boot),
-                        {"rating": "combined", "anchor": pairwise.ANCHOR, "bootstrap": boot,
-                         "min_tasks": routing.MIN_TASKS, "dimensions": list(routing.DIMENSIONS),
-                         "per_cell": "0.5 + (a - b) / 2", "judge_panel": panel})
+        db.save_routing(
+            conn,
+            run.org_id,
+            pool,
+            routing.evidence(js, cells, boot=boot),
+            {
+                "rating": "combined",
+                "anchor": pairwise.ANCHOR,
+                "bootstrap": boot,
+                "min_tasks": routing.MIN_TASKS,
+                "dimensions": list(routing.DIMENSIONS),
+                "per_cell": "0.5 + (a - b) / 2",
+                "judge_panel": panel,
+            },
+        )
     return [p for p, _ in pools]
 
 
@@ -103,12 +123,25 @@ def judge_one(ctx: cell_mod.Context, cmp: db.Comparison) -> str:
         db.release_comparison(ctx.conn, cmp, out["error"])
         return f"{name}: waiting ({out['error']})"
     written = db.finish_comparison(
-        ctx.conn, cmp, status=out["status"], preference=out.get("preference"), criteria=out.get("criteria"),
-        analysis=out.get("analysis"), error=out.get("error"), turns=out.get("turns"), rubric=out.get("rubric"),
-        blobs=out.get("blobs"), cost=db.part_spend(ctx.conn, cmp.org_id, f"{cmp.id}/judge"))
-    return (f"{name}: {out['status']}" + (f" {out['preference']}" if out.get("preference") else "")
-            + (f" ({out['error']})" if out.get("error") else "") + f" in {round(time.time() - t0)}s"
-            + ("" if written else ", but its lease lapsed first"))
+        ctx.conn,
+        cmp,
+        status=out["status"],
+        preference=out.get("preference"),
+        criteria=out.get("criteria"),
+        analysis=out.get("analysis"),
+        error=out.get("error"),
+        turns=out.get("turns"),
+        rubric=out.get("rubric"),
+        blobs=out.get("blobs"),
+        cost=db.part_spend(ctx.conn, cmp.org_id, f"{cmp.id}/judge"),
+    )
+    return (
+        f"{name}: {out['status']}"
+        + (f" {out['preference']}" if out.get("preference") else "")
+        + (f" ({out['error']})" if out.get("error") else "")
+        + f" in {round(time.time() - t0)}s"
+        + ("" if written else ", but its lease lapsed first")
+    )
 
 
 def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
@@ -119,13 +152,18 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
     task = task_mod.load(conn, cmp.org_id, cmp.task_id)
     snapshot = task.sandbox.get("snapshot") or {}
     if snapshot.get("provider") != setup.provider:
-        return {"status": "error", "error": f"the task was frozen on {snapshot.get('provider')} sandboxes, and the "
-                                            f"organization now runs {setup.provider}"}
+        return {
+            "status": "error",
+            "error": f"the task was frozen on {snapshot.get('provider')} sandboxes, and the "
+            f"organization now runs {setup.provider}",
+        }
     key = ctx.mining_key_of(setup)
     listed = ctx.listing_of(ctx.gateway_url, key)
     if cell_mod.window_of(cmp.judge_model, listed) is None:
-        return {"status": "error",
-                "error": f"the gateway does not serve the judge's model, {cmp.judge_model}, to this organization"}
+        return {
+            "status": "error",
+            "error": f"the gateway does not serve the judge's model, {cmp.judge_model}, to this organization",
+        }
     cells = db.cells_of(conn, cmp.org_id, [cmp.cell_a, cmp.cell_b])
     if len(cells) < 2:
         return {"status": "error", "error": "a cell it compares is gone"}
@@ -135,13 +173,23 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
         return {"status": "waiting", "error": "its harness layer is being made"}
     if state != "ok":
         return {"status": "error", "error": f"its harness layer could not be made: {ref}"}
-    sb = provider.start(ref, network=False, limits=Limits(cpu=2, memory_mb=8192, timeout_s=SANDBOX_S),
-                        labels={"tuneloop.dev/org": cmp.org_id, "tuneloop.dev/kind": "replay-judge"})
+    sb = provider.start(
+        ref,
+        network=False,
+        limits=Limits(cpu=2, memory_mb=8192, timeout_s=SANDBOX_S),
+        labels={"tuneloop.dev/org": cmp.org_id, "tuneloop.dev/kind": "replay-judge"},
+    )
     try:
         link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cmp.id}/judge", None)
         try:
-            got = pairwise.run(sb, ctx.blobs.get, task, harness.CLAUDE_CODE.model_id(cmp.judge_model, listed),
-                               cells[cmp.cell_a], cells[cmp.cell_b])
+            got = pairwise.run(
+                sb,
+                ctx.blobs.get,
+                task,
+                harness.CLAUDE_CODE.model_id(cmp.judge_model, listed),
+                cells[cmp.cell_a],
+                cells[cmp.cell_b],
+            )
         finally:
             link.close()
     except (SandboxError, relay.RelayError, OSError) as e:
@@ -149,9 +197,22 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
     finally:
         sb.close()
     answer = got["answer"]
-    criteria = {k: {"preference": v.get("preference"), "evidence": v.get("evidence")}
-                for k, v in (answer or {}).get("criteria", {}).items()} if answer else None
+    criteria = (
+        {
+            k: {"preference": v.get("preference"), "evidence": v.get("evidence")}
+            for k, v in (answer or {}).get("criteria", {}).items()
+        }
+        if answer
+        else None
+    )
     kept = {"session": ctx.blobs.put(got["stream"].encode()), "judge": ctx.blobs.put(got["judge_md"].encode())}
-    return {"status": "ok" if answer else "error", "rubric": got["rubric"], "turns": got["turns"], "blobs": kept,
-            "preference": (answer or {}).get("overall", {}).get("preference") if answer else None,
-            "criteria": criteria, "analysis": (answer or {}).get("analysis") if answer else None, "error": got["error"]}
+    return {
+        "status": "ok" if answer else "error",
+        "rubric": got["rubric"],
+        "turns": got["turns"],
+        "blobs": kept,
+        "preference": (answer or {}).get("overall", {}).get("preference") if answer else None,
+        "criteria": criteria,
+        "analysis": (answer or {}).get("analysis") if answer else None,
+        "error": got["error"],
+    }

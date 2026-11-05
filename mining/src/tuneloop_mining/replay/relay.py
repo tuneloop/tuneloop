@@ -53,8 +53,19 @@ HEARTBEAT_S = 15.0
 READY_S = 60.0
 READ = 64 * 1024
 # Not passed on: hop-by-hop, and how the body was framed, which `requests` decides again.
-HOP = {"host", "connection", "keep-alive", "transfer-encoding", "content-length", "proxy-connection",
-       "proxy-authorization", "te", "trailer", "upgrade", "accept-encoding"}
+HOP = {
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "content-length",
+    "proxy-connection",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+    "accept-encoding",
+}
 # The sandbox's credentials: placeholders the harness needs to start, never the key.
 CREDENTIALS = {"authorization", "x-api-key", "api-key"}
 # Not passed back: hop-by-hop, and an encoding `read1` has already undone.
@@ -72,22 +83,35 @@ def code_tar() -> bytes:
     """The relay server and its frames, as the package they import from: all the sandbox gets of the worker."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:
-        for rel, data in (("tuneloop_mining/__init__.py", b""), ("tuneloop_mining/replay/__init__.py", b""),
-                          ("tuneloop_mining/replay/frames.py", (_PACKAGE / "replay" / "frames.py").read_bytes()),
-                          ("tuneloop_mining/replay/relay_server.py",
-                           (_PACKAGE / "replay" / "relay_server.py").read_bytes())):
+        for rel, data in (
+            ("tuneloop_mining/__init__.py", b""),
+            ("tuneloop_mining/replay/__init__.py", b""),
+            ("tuneloop_mining/replay/frames.py", (_PACKAGE / "replay" / "frames.py").read_bytes()),
+            ("tuneloop_mining/replay/relay_server.py", (_PACKAGE / "replay" / "relay_server.py").read_bytes()),
+        ):
             info = tarfile.TarInfo(rel)
             info.size, info.mode = len(data), 0o644
             t.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 
-def open_in(sb, gateway_url: str, key: str, tag: Callable[[], str], environment: Environment | None,
-            **kw) -> Relay:
+def open_in(sb, gateway_url: str, key: str, tag: Callable[[], str], environment: Environment | None, **kw) -> Relay:
     """The relay, running in the sandbox's own container and ready: its two ports listen on loopback."""
     sb.put_tar(CODE, code_tar())
-    stream = sb.stream(["env", f"PYTHONPATH={CODE}", "python3", "-u", "-m", "tuneloop_mining.replay.relay_server",
-                        "--port", str(HARNESS_PORT), "--env-port", str(ENV_PORT)])
+    stream = sb.stream(
+        [
+            "env",
+            f"PYTHONPATH={CODE}",
+            "python3",
+            "-u",
+            "-m",
+            "tuneloop_mining.replay.relay_server",
+            "--port",
+            str(HARNESS_PORT),
+            "--env-port",
+            str(ENV_PORT),
+        ]
+    )
     return Relay(stream, gateway_url, key, tag, environment=environment, **kw).start()
 
 
@@ -113,9 +137,19 @@ class PipeStream:
 
 
 class Relay:
-    def __init__(self, stream, gateway_url: str, key: str, tag: Callable[[], str], *,
-                 environment: Environment | None = None, workers: int = 32, heartbeat_s: float = HEARTBEAT_S,
-                 ready_s: float = READY_S, timeout: float = 1800):
+    def __init__(
+        self,
+        stream,
+        gateway_url: str,
+        key: str,
+        tag: Callable[[], str],
+        *,
+        environment: Environment | None = None,
+        workers: int = 32,
+        heartbeat_s: float = HEARTBEAT_S,
+        ready_s: float = READY_S,
+        timeout: float = 1800,
+    ):
         self.stream, self.gateway, self.key, self.tag = stream, gateway_url.rstrip("/"), key, tag
         self.environment = environment
         self.heartbeat_s, self.ready_s, self.timeout = heartbeat_s, ready_s, timeout
@@ -210,12 +244,21 @@ class Relay:
         part = self.tag()
         call = {"part": part, "path": header.get("path"), "model": _model(body), "status": None}
         self.calls.append(call)
-        headers = {k: v for k, v in header.get("headers") or []
-                   if k.lower() not in HOP and k.lower() not in CREDENTIALS and not k.lower().startswith("x-tuneloop-")}
+        headers = {
+            k: v
+            for k, v in header.get("headers") or []
+            if k.lower() not in HOP and k.lower() not in CREDENTIALS and not k.lower().startswith("x-tuneloop-")
+        }
         headers |= {"x-tuneloop-key": self.key, "x-tuneloop-synthetic": SYNTHETIC, "x-tuneloop-replay-cell": part}
         try:
-            r = self._http.request(header.get("method") or "POST", self.gateway + (header.get("path") or "/"),
-                                   data=body, headers=headers, stream=True, timeout=(30, self.timeout))
+            r = self._http.request(
+                header.get("method") or "POST",
+                self.gateway + (header.get("path") or "/"),
+                data=body,
+                headers=headers,
+                stream=True,
+                timeout=(30, self.timeout),
+            )
         except requests.RequestException as e:
             call["status"] = 502
             self._send({"t": "error", "id": rid, "message": f"the gateway did not answer: {type(e).__name__}"})

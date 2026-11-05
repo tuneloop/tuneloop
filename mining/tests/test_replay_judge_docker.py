@@ -31,11 +31,28 @@ LOOK = f"git -C /judge/a/repo diff start --stat; git -C /judge/b/repo diff start
 
 def sse_tool(tool_id: str, name: str, answer: dict) -> bytes:
     events = [
-        {"type": "message_start", "message": {"id": f"msg_{tool_id}", "type": "message", "role": "assistant",
-                                              "model": JUDGE, "content": [], "stop_reason": None,
-                                              "usage": {"input_tokens": 12, "output_tokens": 1}}},
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps(answer)}},
+        {
+            "type": "message_start",
+            "message": {
+                "id": f"msg_{tool_id}",
+                "type": "message",
+                "role": "assistant",
+                "model": JUDGE,
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 12, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps(answer)},
+        },
         {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
         {"type": "message_stop"},
@@ -50,14 +67,17 @@ def results(req: dict) -> dict[str, str]:
         for b in m.get("content") if isinstance(m.get("content"), list) else []:
             if isinstance(b, dict) and b.get("type") == "tool_result":
                 c = b.get("content")
-                out[b.get("tool_use_id")] = c if isinstance(c, str) else "".join(
-                    x.get("text", "") for x in c or [] if isinstance(x, dict))
+                out[b.get("tool_use_id")] = (
+                    c if isinstance(c, str) else "".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                )
     return out
 
 
-JUDGMENT = {"criteria": {c: {"evidence": "read both worktrees", "preference": "A"} for c, _ in pairwise.CRITERIA["implement"]},
-            "overall": {"evidence": "A changed what was asked", "preference": "A_slightly"},
-            "analysis": "A changed a.py as the user asked; B added an unrelated file."}
+JUDGMENT = {
+    "criteria": {c: {"evidence": "read both worktrees", "preference": "A"} for c, _ in pairwise.CRITERIA["implement"]},
+    "overall": {"evidence": "A changed what was asked", "preference": "A_slightly"},
+    "analysis": "A changed a.py as the user asked; B added an unrelated file.",
+}
 
 
 @pytest.fixture
@@ -75,8 +95,16 @@ def gateway():
             self.wfile.write(body)
 
         def do_GET(self):
-            self._send(200, "application/json", json.dumps({"data": [
-                {"id": m, "type": "model", "display_name": m} for m in (OPUS, HAIKU, JUDGE)], "has_more": False}).encode())
+            self._send(
+                200,
+                "application/json",
+                json.dumps(
+                    {
+                        "data": [{"id": m, "type": "model", "display_name": m} for m in (OPUS, HAIKU, JUDGE)],
+                        "has_more": False,
+                    }
+                ).encode(),
+            )
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -87,9 +115,15 @@ def gateway():
             seen["keys"].add(self.headers.get("x-tuneloop-key", ""))
             seen["models"].add(req.get("model"))
             if not req.get("stream"):
-                msg = {"id": "m", "type": "message", "role": "assistant", "model": req.get("model"),
-                       "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
-                       "usage": {"input_tokens": 1, "output_tokens": 1}}
+                msg = {
+                    "id": "m",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": req.get("model"),
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
                 return self._send(200, "application/json", json.dumps(msg).encode())
             tools = [t.get("name") for t in req.get("tools") or []]
             got = results(req)
@@ -100,8 +134,11 @@ def gateway():
             if "toolu_look" in got:
                 seen["looked"] = got["toolu_look"]
                 return self._send(200, "text/event-stream", sse_tool("toolu_judged", "StructuredOutput", JUDGMENT))
-            return self._send(200, "text/event-stream", sse_tool("toolu_look", "Bash", {
-                "command": LOOK, "description": "What each side changed"}))
+            return self._send(
+                200,
+                "text/event-stream",
+                sse_tool("toolu_look", "Bash", {"command": LOOK, "description": "What each side changed"}),
+            )
 
         def log_message(self, *a):
             pass
@@ -118,9 +155,11 @@ def task_with_dependencies(provider) -> tuple[str, str]:
     base = task_image(provider)
     sb = provider.start(base, limits=Limits(cpu=1, memory_mb=1024, timeout_s=900))
     try:
-        got = sb.exec(f"cd {HOME} && mkdir -p node_modules/left-pad && echo 1 > node_modules/left-pad/index.js && "
-                      "echo node_modules > .gitignore && git add .gitignore && git commit -qm ignore && git tag -f start",
-                      timeout=120)
+        got = sb.exec(
+            f"cd {HOME} && mkdir -p node_modules/left-pad && echo 1 > node_modules/left-pad/index.js && "
+            "echo node_modules > .gitignore && git add .gitignore && git commit -qm ignore && git tag -f start",
+            timeout=120,
+        )
         assert got.code == 0, got.stderr
         return sb.snapshot(), base
     finally:
@@ -128,29 +167,63 @@ def task_with_dependencies(provider) -> tuple[str, str]:
 
 
 def seed(conn, blobs, image):  # noqa: F811
-    conn.execute("insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges) "
-                 "values ('o1', 'docker', 4, %s, '{\"sealed\": true}', 'u', %s)", (OPUS, [JUDGE]))
-    conn.execute("insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')")
-    sandbox = {"snapshot": {"provider": "docker", "ref": image, "key": "sk"}, "input": "set x to 2",
-               "task_type": "coding:implement", "cwd": HOME, "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}]}
+    conn.execute(
+        "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges) "
+        "values ('o1', 'docker', 4, %s, '{\"sealed\": true}', 'u', %s)",
+        (OPUS, [JUDGE]),
+    )
+    conn.execute(
+        "insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')"
+    )
+    sandbox = {
+        "snapshot": {"provider": "docker", "ref": image, "key": "sk"},
+        "input": "set x to 2",
+        "task_type": "coding:implement",
+        "cwd": HOME,
+        "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}],
+    }
     host = {"reference": {"kind": "code", "data": {"patch_blob": blobs.put(PATCH_A.encode())}}, "captured_calls": []}
-    conn.execute("insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
-                 "repo, spec_version, sandbox, host, frozen_by) values ('o1', 'tr-1', 'k', 1, 'h', 's', 'coding:implement', "
-                 "'{}', 'acme/app', 1, %s, %s, 'freeze v2')", (json.dumps(sandbox), json.dumps(host)))
+    conn.execute(
+        "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
+        "repo, spec_version, sandbox, host, frozen_by) values ('o1', 'tr-1', 'k', 1, 'h', 's', 'coding:implement', "
+        "'{}', 'acme/app', 1, %s, %s, 'freeze v2')",
+        (json.dumps(sandbox), json.dumps(host)),
+    )
     conn.execute("insert into dataset_tasks (org_id, dataset_id, task_id) values ('o1', 'd1', 'tr-1')")
     settings = {"effort": None, "parallel": 2, "grader": OPUS, "simulator": OPUS, "environment": OPUS}
-    conn.execute("insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by, "
-                 "status) values ('o1', 'run_1', 'd1', 'l', 'claude-code', %s, %s, 2, 'u', 'running')",
-                 ([OPUS, HAIKU], json.dumps(settings)))
+    conn.execute(
+        "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by, "
+        "status) values ('o1', 'run_1', 'd1', 'l', 'claude-code', %s, %s, 2, 'u', 'running')",
+        ([OPUS, HAIKU], json.dumps(settings)),
+    )
     for model, patch in ((OPUS, PATCH_A), (HAIKU, PATCH_B)):
-        doc = {"sessionId": model, "events": [
-            {"kind": "user", "text": "set x to 2", "requestId": "q", "blocks": [{"type": "text", "text": "set x to 2"}]},
-            {"kind": "assistant", "blocks": [{"type": "text", "text": f"Done ({model})."}]}], "toolCalls": []}
-        kept = {"transcript": blobs.put(gzip.compress(json.dumps(doc).encode())), "verifier/agent.patch": blobs.put(patch.encode())}
-        conn.execute("insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, score, detail, blobs, "
-                     "started_at, finished_at) values ('o1', %s, 'run_1', 'tr-1', %s, 'claude-code', 'ok', 0.8, %s, %s, now(), now())",
-                     (f"cell_{model.split('-')[-3]}", model,
-                      json.dumps({"runs": [{"message": "set x to 2", "reply": "Done."}]}), json.dumps(kept)))
+        doc = {
+            "sessionId": model,
+            "events": [
+                {
+                    "kind": "user",
+                    "text": "set x to 2",
+                    "requestId": "q",
+                    "blocks": [{"type": "text", "text": "set x to 2"}],
+                },
+                {"kind": "assistant", "blocks": [{"type": "text", "text": f"Done ({model})."}]},
+            ],
+            "toolCalls": [],
+        }
+        kept = {
+            "transcript": blobs.put(gzip.compress(json.dumps(doc).encode())),
+            "verifier/agent.patch": blobs.put(patch.encode()),
+        }
+        conn.execute(
+            "insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, score, detail, blobs, "
+            "started_at, finished_at) values ('o1', %s, 'run_1', 'tr-1', %s, 'claude-code', 'ok', 0.8, %s, %s, now(), now())",
+            (
+                f"cell_{model.split('-')[-3]}",
+                model,
+                json.dumps({"runs": [{"message": "set x to 2", "reply": "Done."}]}),
+                json.dumps(kept),
+            ),
+        )
 
 
 def test_real_claude_code_judges_two_sides_in_their_worktrees_with_no_network(conn, gateway):  # noqa: F811
@@ -175,12 +248,20 @@ def _judge(conn, gateway, provider, blobs, image):  # noqa: F811
     assert judging.close(conn)["judging"] == [("o1", "run_1")]
     claimed = db.claim_comparison(conn)
     assert claimed is not None and claimed.judge_model == JUDGE
-    ctx = cell_mod.Context(conn=conn, blobs=blobs, gateway_url=url, provider_of=lambda s: provider,
-                           mining_key_of=lambda s: "tl_sk_mining", document_of=lambda o, s: None)
+    ctx = cell_mod.Context(
+        conn=conn,
+        blobs=blobs,
+        gateway_url=url,
+        provider_of=lambda s: provider,
+        mining_key_of=lambda s: "tl_sk_mining",
+        document_of=lambda o, s: None,
+    )
     line = judging.judge_one(ctx, claimed)
     assert ": ok A_slightly" in line, line
 
-    row = conn.execute("select status, preference, analysis, criteria, blobs, side_a from replay_comparisons").fetchone()
+    row = conn.execute(
+        "select status, preference, analysis, criteria, blobs, side_a from replay_comparisons"
+    ).fetchone()
     assert row[:3] == ("ok", "A_slightly", JUDGMENT["analysis"])
     assert row[3]["correctness"] == {"preference": "A", "evidence": "read both worktrees"}
     md = blobs.get(row[4]["judge"]).decode()

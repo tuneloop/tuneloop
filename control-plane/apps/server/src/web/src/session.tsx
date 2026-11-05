@@ -47,9 +47,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     void refresh()
   }, [refresh])
 
-  return (
-    <SessionContext.Provider value={{ me, loading, refresh, signOut }}>{children}</SessionContext.Provider>
-  )
+  return <SessionContext.Provider value={{ me, loading, refresh, signOut }}>{children}</SessionContext.Provider>
 }
 
 export function useSession(): SessionState {

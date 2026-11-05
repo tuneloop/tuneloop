@@ -33,9 +33,8 @@ import shlex
 import socket
 import tarfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
-from typing import Callable
 
 import docker
 import docker.errors
@@ -43,17 +42,21 @@ import docker.errors
 from . import deadline
 from .base import Exec, Limits, SandboxError
 
-CONTROL_TIMEOUT = 60     # everything but exec and commit
-COMMIT_TIMEOUT = 1800    # writing a large container's layer
+CONTROL_TIMEOUT = 60  # everything but exec and commit
+COMMIT_TIMEOUT = 1800  # writing a large container's layer
 CHECK_TIMEOUT = 5
-GRACE = 60               # beyond a command's own deadline, for the reply to arrive
+GRACE = 60  # beyond a command's own deadline, for the reply to arrive
 
 
 class DockerProvider:
     name = "docker"
 
-    def __init__(self, *, connect: Callable[[float], docker.DockerClient] | None = None,
-                 clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        *,
+        connect: Callable[[float], docker.DockerClient] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         # Opening a client asks the daemon its API version, so nothing
         # connects until a sandbox is wanted.
         self._connect = connect or (lambda timeout: docker.from_env(timeout=timeout))
@@ -65,17 +68,22 @@ class DockerProvider:
             self._client = self._connect(CONTROL_TIMEOUT)
         return self._client
 
-    def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
-              labels: dict[str, str] | None = None) -> DockerSandbox:
+    def start(
+        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+    ) -> DockerSandbox:
         kw = {}
         if not network:
             kw["network_mode"] = "none"
         try:
             container = self.client().containers.run(
                 image,
-                entrypoint=["sleep"], command=[str(limits.timeout_s)],
-                detach=True, auto_remove=True, **kw,
-                nano_cpus=int(limits.cpu * 1e9), mem_limit=f"{limits.memory_mb}m",
+                entrypoint=["sleep"],
+                command=[str(limits.timeout_s)],
+                detach=True,
+                auto_remove=True,
+                **kw,
+                nano_cpus=int(limits.cpu * 1e9),
+                mem_limit=f"{limits.memory_mb}m",
                 labels=labels or {},
             )
             config = container.image.attrs.get("Config") or {}
@@ -101,12 +109,16 @@ class DockerSandbox:
         try:
             with closing(self._provider._connect(timeout + GRACE)) as client:
                 result = client.containers.get(self._container.id).exec_run(
-                    deadline.argv(command, timeout, env), demux=True, workdir="/", user="0")
+                    deadline.argv(command, timeout, env), demux=True, workdir="/", user="0"
+                )
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker exec failed: {e}") from e
         out, err = result.output or (None, None)
-        code = None if deadline.timed_out(result.exit_code, self._provider._clock() - started, timeout) \
+        code = (
+            None
+            if deadline.timed_out(result.exit_code, self._provider._clock() - started, timeout)
             else result.exit_code
+        )
         return Exec(code, _text(out), _text(err))
 
     def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
@@ -138,8 +150,9 @@ class DockerSandbox:
     def stream(self, argv: list[str]) -> DockerStream:
         try:
             client = self._provider._connect(CONTROL_TIMEOUT)
-            exec_id = client.api.exec_create(self._container.id, argv, stdin=True, stdout=True, stderr=False,
-                                             tty=False, workdir="/", user="0")["Id"]
+            exec_id = client.api.exec_create(
+                self._container.id, argv, stdin=True, stdout=True, stderr=False, tty=False, workdir="/", user="0"
+            )["Id"]
             sock = client.api.exec_start(exec_id, socket=True)
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker could not hold {argv[0]!r} open: {e}") from e
@@ -215,8 +228,8 @@ def demux(parts: Iterator[bytes]) -> Iterator[bytes]:
             size = int.from_bytes(buf[4:8], "big")
             if len(buf) < 8 + size:
                 break
-            kind, data = buf[0], bytes(buf[8:8 + size])
-            del buf[:8 + size]
+            kind, data = buf[0], bytes(buf[8 : 8 + size])
+            del buf[: 8 + size]
             if kind == 1 and data:
                 yield data
 
@@ -229,8 +242,10 @@ def _rebase(raw: bytes) -> bytes:
     """Docker's archive of `/a/b` is rooted at `b`; ours, like `tar -C /a/b .`,
     at `.`."""
     out = io.BytesIO()
-    with tarfile.open(fileobj=io.BytesIO(raw)) as src, tarfile.open(fileobj=out, mode="w",
-                                                                      format=tarfile.PAX_FORMAT) as dst:
+    with (
+        tarfile.open(fileobj=io.BytesIO(raw)) as src,
+        tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as dst,
+    ):
         for m in src:
             _, _, rest = m.name.partition("/")
             m.name = "./" + rest if rest else "."

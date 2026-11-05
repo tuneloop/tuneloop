@@ -108,8 +108,8 @@ export function Publish() {
 
       {unavailable && (
         <Alert>
-          {unavailable} — nothing was published. This is the gateway being unreachable, not a problem
-          with your configuration.
+          {unavailable} — nothing was published. This is the gateway being unreachable, not a problem with your
+          configuration.
         </Alert>
       )}
       {outcome && <Alert tone="info">{outcome}</Alert>}
@@ -118,8 +118,7 @@ export function Publish() {
           <CardHeader>
             <CardTitle>This configuration was refused</CardTitle>
             <CardDescription>
-              Checked by the gateway itself, with the same functions it loads with. Nothing was
-              published.
+              Checked by the gateway itself, with the same functions it loads with. Nothing was published.
             </CardDescription>
           </CardHeader>
           <CardBody className="flex flex-col gap-3">
@@ -159,9 +158,8 @@ export function Publish() {
         <CardHeader>
           <CardTitle>Publish</CardTitle>
           <CardDescription>
-            Publishing compiles these rows into a document, has the gateway expand each provider
-            from its type and validate the result, writes that as an immutable version, and points
-            this organization at it.
+            Publishing compiles these rows into a document, has the gateway expand each provider from its type and
+            validate the result, writes that as an immutable version, and points this organization at it.
           </CardDescription>
         </CardHeader>
         <CardBody className="flex flex-wrap items-end gap-3">
@@ -189,8 +187,7 @@ export function Publish() {
         <div className="divide-y divide-border">
           {draft.versions.length === 0 && (
             <div className="px-5 py-4 text-sm text-muted-fg">
-              Nothing published yet. The gateway answers 503 for this organization until something
-              is.
+              Nothing published yet. The gateway answers 503 for this organization until something is.
             </div>
           )}
           {draft.versions.map((version) => (
@@ -198,9 +195,7 @@ export function Publish() {
               <span className="font-mono text-sm">v{version.version}</span>
               {version.active && <Badge tone="primary">active</Badge>}
               <span className="text-sm">{version.label ?? <span className="text-muted-fg">no label</span>}</span>
-              <span className="ml-auto text-xs text-muted-fg">
-                {new Date(version.publishedAt).toLocaleString()}
-              </span>
+              <span className="ml-auto text-xs text-muted-fg">{new Date(version.publishedAt).toLocaleString()}</span>
               {/* The column is there on every row, the active one included, so
                   the timestamps line up whether or not a row has the button. */}
               {canEdit && (
@@ -228,8 +223,8 @@ export function Publish() {
             <CardTitle>{snapshot ? 'Snapshot' : 'Current configuration'}</CardTitle>
             {snapshot && (
               <CardDescription>
-                What publishing would store: every provider expanded from its type, and the bare-name
-                table. This is the whole snapshot.
+                What publishing would store: every provider expanded from its type, and the bare-name table. This is the
+                whole snapshot.
               </CardDescription>
             )}
           </div>
@@ -270,7 +265,13 @@ function CopyButton({ text }: { text: string }) {
       variant="outline"
       onClick={() => void copy()}
       aria-live="polite"
-      className={state === 'copied' ? 'border-primary text-primary' : state === 'failed' ? 'border-danger text-danger' : undefined}
+      className={
+        state === 'copied'
+          ? 'border-primary text-primary'
+          : state === 'failed'
+            ? 'border-danger text-danger'
+            : undefined
+      }
     >
       {state === 'copied' ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
       {state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy'}
@@ -290,8 +291,8 @@ function AliasTable({ aliases }: { aliases: AliasReport[] }) {
       <CardHeader>
         <CardTitle>Bare model names</CardTitle>
         <CardDescription>
-          A client asking for a bare name reaches the first option, and falls to the next only on a
-          429, 529, 503 or an unreachable upstream.
+          A client asking for a bare name reaches the first option, and falls to the next only on a 429, 529, 503 or an
+          unreachable upstream.
         </CardDescription>
       </CardHeader>
       <div className="divide-y divide-border">
@@ -302,9 +303,7 @@ function AliasTable({ aliases }: { aliases: AliasReport[] }) {
             {alias.options.map((option, i) => (
               <span key={option} className="flex items-center gap-1">
                 <span className="font-mono text-xs">{option}</span>
-                {i === 0 && alias.source === 'generated' && (
-                  <Badge>owner · position {alias.owner_position}</Badge>
-                )}
+                {i === 0 && alias.source === 'generated' && <Badge>owner · position {alias.owner_position}</Badge>}
                 {i > 0 && alias.fallback && <Badge tone="primary">fallback: {alias.fallback}</Badge>}
                 {i === 0 && alias.source === 'hand_written' && <Badge tone="warn">hand-written</Badge>}
               </span>

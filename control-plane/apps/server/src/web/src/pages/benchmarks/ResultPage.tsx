@@ -10,7 +10,14 @@
  * on the same task, each from this side's view.
  */
 import { useEffect, useRef, useState } from 'react'
-import { ApiError, cells as cellsApi, type CellCheck, type CellComparison, type CellResult, type TaskBlob } from '@/lib/api'
+import {
+  ApiError,
+  cells as cellsApi,
+  type CellCheck,
+  type CellComparison,
+  type CellResult,
+  type TaskBlob,
+} from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { renderMd } from '@/sessions/markdown'
 import { transcriptBlocks, wireBlocks, type TurnMarks } from '@/sessions/drawer'
@@ -91,7 +98,10 @@ export function ResultPage({
   if (!r) {
     return (
       <div className="flex flex-col gap-4">
-        <PageHead trail={trail} title={missing ? 'No such result' : failure ? 'Could not load this result' : 'Loading…'} />
+        <PageHead
+          trail={trail}
+          title={missing ? 'No such result' : failure ? 'Could not load this result' : 'Loading…'}
+        />
         {failure ? (
           <Alert>
             {failure.message}
@@ -147,13 +157,19 @@ export function ResultPage({
       </div>
 
       {r.stoppedReason || r.error ? (
-        <div className={cn('rounded-panel border px-3 py-2 text-[13px]', r.status === 'error' ? 'border-danger text-danger' : 'border-border')}>
-          {r.status === 'error' ? r.error ?? r.stoppedReason : r.stoppedReason}
+        <div
+          className={cn(
+            'rounded-panel border px-3 py-2 text-[13px]',
+            r.status === 'error' ? 'border-danger text-danger' : 'border-border',
+          )}
+        >
+          {r.status === 'error' ? (r.error ?? r.stoppedReason) : r.stoppedReason}
         </div>
       ) : null}
       {others.length ? (
         <div className="rounded-panel border border-border px-3 py-2 text-[13px]">
-          Some calls went to <span className="font-mono">{others.join(', ')}</span>, not <span className="font-mono">{r.model}</span>.
+          Some calls went to <span className="font-mono">{others.join(', ')}</span>, not{' '}
+          <span className="font-mono">{r.model}</span>.
         </div>
       ) : null}
 
@@ -161,7 +177,11 @@ export function ResultPage({
         id="bmGrade"
         title="Grade"
         sub={
-          [str(grade.rubric) && `${str(grade.rubric)} rubric`, str(grade.model), grade.turns ? `${grade.turns} turns` : '']
+          [
+            str(grade.rubric) && `${str(grade.rubric)} rubric`,
+            str(grade.model),
+            grade.turns ? `${grade.turns} turns` : '',
+          ]
             .filter(Boolean)
             .join(' · ') || undefined
         }
@@ -193,7 +213,12 @@ export function ResultPage({
 function ScoreBadge({ score, verdict }: { score: number; verdict: string | null }) {
   const tone = { good: 'bg-primary', mid: 'bg-warn', bad: 'bg-danger' }[scoreTone(score)]
   return (
-    <span className={cn('inline-flex items-baseline gap-1.5 rounded-btn px-2.5 py-1 font-mono text-[15px] font-semibold text-white', tone)}>
+    <span
+      className={cn(
+        'inline-flex items-baseline gap-1.5 rounded-btn px-2.5 py-1 font-mono text-[15px] font-semibold text-white',
+        tone,
+      )}
+    >
       {Math.round(score * 100)}
       {verdict ? <span className="font-sans text-[11.5px] font-medium opacity-90">{verdict}</span> : null}
     </span>
@@ -212,7 +237,12 @@ function Tile({ k, sub, children }: { k: string; sub?: string; children: React.R
 
 function Prose({ text }: { text: string }) {
   if (!text) return null
-  return <div className="tl-sx text-[13px] leading-relaxed [&_p]:my-1" dangerouslySetInnerHTML={{ __html: renderMd(text) }} />
+  return (
+    <div
+      className="tl-sx text-[13px] leading-relaxed [&_p]:my-1"
+      dangerouslySetInnerHTML={{ __html: renderMd(text) }}
+    />
+  )
 }
 
 // ---- The grade ---------------------------------------------------------------
@@ -270,7 +300,11 @@ const VERDICT_TONE: Record<string, 'good' | 'mid' | 'bad'> = {
   worked_around: 'mid',
   blocked: 'bad',
 }
-const ENV_LABEL: Record<string, string> = { no: 'no effect on the run', worked_around: 'worked around it', blocked: 'blocked the run' }
+const ENV_LABEL: Record<string, string> = {
+  no: 'no effect on the run',
+  worked_around: 'worked around it',
+  blocked: 'blocked the run',
+}
 const ITEM_LABEL: Record<string, string> = {
   matched: 'in the reference',
   valid: 'right, not in the reference',
@@ -301,7 +335,9 @@ function Grade({ grade, checks }: { grade: Any; checks: CellCheck[] }) {
   // In the rubric's order, which the checks keep: the answer is jsonb, whose keys Postgres reorders.
   const given = obj(answer.criteria)
   const order = checks.filter((c) => c.kind === 'criterion' && c.name in given).map((c) => c.name)
-  const criteria = [...order, ...Object.keys(given).filter((k) => !order.includes(k))].map((k) => [k, given[k]] as const)
+  const criteria = [...order, ...Object.keys(given).filter((k) => !order.includes(k))].map(
+    (k) => [k, given[k]] as const,
+  )
   const env = obj(answer.environment)
   return (
     <div className="flex flex-col gap-4">
@@ -322,7 +358,9 @@ function Grade({ grade, checks }: { grade: Any; checks: CellCheck[] }) {
                 return (
                   <tr key={k} className="align-top [&:last-child>td]:border-b-0">
                     <td className={cn(td, 'whitespace-nowrap font-medium')}>{words(k)}</td>
-                    <td className={td}>{label ? <Pill tone={label === 'n_a' ? 'none' : tone(label, k)}>{words(label)}</Pill> : '—'}</td>
+                    <td className={td}>
+                      {label ? <Pill tone={label === 'n_a' ? 'none' : tone(label, k)}>{words(label)}</Pill> : '—'}
+                    </td>
                     <td className={td}>
                       <Prose text={str(obj(v).evidence)} />
                     </td>
@@ -333,11 +371,14 @@ function Grade({ grade, checks }: { grade: Any; checks: CellCheck[] }) {
           </table>
         </TableCard>
       ) : null}
-      {Object.entries(answer).map(([k, v]) => <Counted key={k} name={k} items={arr(v)} />)}
+      {Object.entries(answer).map(([k, v]) => (
+        <Counted key={k} name={k} items={arr(v)} />
+      ))}
       {env.verdict ? (
         <div className="flex flex-col gap-1.5">
           <PartHead>
-            Environment · <Pill tone={tone(str(env.verdict))}>{ENV_LABEL[str(env.verdict)] ?? words(str(env.verdict))}</Pill>
+            Environment ·{' '}
+            <Pill tone={tone(str(env.verdict))}>{ENV_LABEL[str(env.verdict)] ?? words(str(env.verdict))}</Pill>
           </PartHead>
           <Prose text={str(env.evidence)} />
           {Array.isArray(env.gaps) && env.gaps.length ? (
@@ -376,7 +417,11 @@ function Gates({ gates }: { gates: CellCheck[] }) {
             title={c.detail}
             className={cn(
               'rounded-full border px-2 py-px text-[12px]',
-              na ? 'border-dashed border-border text-subtle' : c.passed ? 'border-border text-muted-fg' : 'border-danger text-danger',
+              na
+                ? 'border-dashed border-border text-subtle'
+                : c.passed
+                  ? 'border-border text-muted-fg'
+                  : 'border-danger text-danger',
             )}
           >
             {na ? '–' : c.passed ? '✓' : '✗'} {GATE[c.name] ?? words(c.name)}
@@ -436,7 +481,9 @@ function Counted({ name, items }: { name: string; items: Any[] }) {
               <tr key={i} className="align-top [&:last-child>td]:border-b-0">
                 <td className={cn(td, 'w-44')}>
                   <Pill tone={tone(str(x.verdict))}>{ITEM_LABEL[str(x.verdict)] ?? words(str(x.verdict))}</Pill>
-                  {x.matches ? <span className="ml-1 font-mono text-[12px] text-muted-fg">{str(x.matches)}</span> : null}
+                  {x.matches ? (
+                    <span className="ml-1 font-mono text-[12px] text-muted-fg">{str(x.matches)}</span>
+                  ) : null}
                 </td>
                 <td className={td}>
                   <div className="font-medium">{String(x[what] ?? '')}</div>
@@ -633,13 +680,19 @@ function Changes({ cell }: { cell: CellResult }) {
   const patch = useCellBlob(cell, 'verifier/agent.patch')
   if (!patch) return <p className="text-[13px] italic text-muted-fg">Loading the changes…</p>
   if ('error' in patch) {
-    return <p className="text-[13px] italic text-muted-fg">{patch.error === 'not kept' ? 'No changes.' : `The changes could not be read: ${patch.error}`}</p>
+    return (
+      <p className="text-[13px] italic text-muted-fg">
+        {patch.error === 'not kept' ? 'No changes.' : `The changes could not be read: ${patch.error}`}
+      </p>
+    )
   }
   if (!patch.text.trim()) return <p className="text-[13px] italic text-muted-fg">No changes.</p>
   return (
     <div className="flex flex-col gap-1.5">
       <DiffView patch={patch.text} />
-      {patch.truncated ? <p className="text-[12.5px] italic text-muted-fg">The patch is cut at a million characters.</p> : null}
+      {patch.truncated ? (
+        <p className="text-[12.5px] italic text-muted-fg">The patch is cut at a million characters.</p>
+      ) : null}
     </div>
   )
 }
@@ -678,7 +731,9 @@ function Settings({ cell }: { cell: CellResult }) {
                 <tr key={i} className="align-top [&:last-child>td]:border-b-0">
                   <td className={cn(td, 'font-mono')}>{i + 1}</td>
                   <td className={cn(td, 'text-right font-mono')}>{duration(Number(run.seconds))}</td>
-                  <td className={cn(td, 'text-right font-mono')}>{typeof run.api_calls === 'number' ? run.api_calls : '—'}</td>
+                  <td className={cn(td, 'text-right font-mono')}>
+                    {typeof run.api_calls === 'number' ? run.api_calls : '—'}
+                  </td>
                   <td className={cn(td, 'max-w-[520px] text-[12.5px]', run.ok === false && 'text-danger')}>
                     {run.ok === false ? str(run.error) || 'error' : str(run.reply).slice(0, 300)}
                   </td>

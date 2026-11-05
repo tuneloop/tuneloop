@@ -228,21 +228,22 @@ refresh_locked() {
   # present the gateway key. Splitting it on commas and passing each field to
   # curl as a `-H` means the key value is never extracted, assigned or
   # interpolated — there is no variable holding a credential to leak into a
-  # trace, a log line or a `set -x`. CONNECT.md's two-header form falls out for
-  # free: `x-tuneloop-repo` rides along and the gateway ignores it here.
+  # trace, a log line or a `set -x`. CONNECT.md's extra header lines fall out
+  # for free: `x-tuneloop-repo` rides along and the gateway ignores it here.
   local -a auth_args=()
   local custom="${ANTHROPIC_CUSTOM_HEADERS:-}"
   if [ -n "$custom" ]; then
     local field rest="$custom"
-    # Commas separate headers; newlines are accepted too, since a developer who
-    # set the variable across lines meant the same thing.
+    # Newlines separate headers, as Claude Code itself reads the variable
+    # (CONNECT.md's form). Commas are accepted too, for a variable written
+    # before CONNECT.md said so.
     rest="${rest//$'\n'/,}"
     while [ -n "$rest" ]; do
       case "$rest" in
         *,*) field="${rest%%,*}"; rest="${rest#*,}" ;;
         *)   field="$rest"; rest="" ;;
       esac
-      # Trim surrounding whitespace, which CONNECT.md's `, ` form leaves behind.
+      # Trim surrounding whitespace, which a `, ` list or indented lines leave.
       field="${field#"${field%%[![:space:]]*}"}"
       field="${field%"${field##*[![:space:]]}"}"
       if [ -n "$field" ]; then

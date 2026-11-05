@@ -27,7 +27,12 @@ export function shortNames(keys: string[]): Map<string, string> {
   return new Map(
     keys.map((k, i) => {
       const n = names[i]!
-      return [k, names.indexOf(n) === names.lastIndexOf(n) ? n : `${n} · ${HARNESS_LABEL[sideParts(k).harness] ?? sideParts(k).harness}`]
+      return [
+        k,
+        names.indexOf(n) === names.lastIndexOf(n)
+          ? n
+          : `${n} · ${HARNESS_LABEL[sideParts(k).harness] ?? sideParts(k).harness}`,
+      ]
     }),
   )
 }
@@ -72,7 +77,9 @@ export interface ChartPoint {
 export function frontier(points: ChartPoint[]): Set<string> {
   return new Set(
     points
-      .filter((p) => !points.some((q) => q !== p && q.cost <= p.cost && q.elo >= p.elo && (q.cost < p.cost || q.elo > p.elo)))
+      .filter(
+        (p) => !points.some((q) => q !== p && q.cost <= p.cost && q.elo >= p.elo && (q.cost < p.cost || q.elo > p.elo)),
+      )
       .map((p) => p.side),
   )
 }

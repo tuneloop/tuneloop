@@ -91,9 +91,7 @@ describe('the organization binding', () => {
       secretKey: 'secret-alpha',
       sessionToken: null,
     })
-    expect(() => openCredential(key(), 'org_beta', credential)).toThrow(
-      /the sealed access key would not open/,
-    )
+    expect(() => openCredential(key(), 'org_beta', credential)).toThrow(/the sealed access key would not open/)
     expect(openCredential(key(), 'org_alpha', credential)).toEqual({
       kind: 'aws',
       accessKey: 'AKIA-alpha',
@@ -163,9 +161,7 @@ describe('failures are distinguished', () => {
 
   it('does not open under a different key', () => {
     const sealed = key().seal('sk-a', 'org_1')
-    expect(() => MasterKey.fromHex('ab'.repeat(32)).open(sealed, 'org_1')).toThrow(
-      /authentication failed/,
-    )
+    expect(() => MasterKey.fromHex('ab'.repeat(32)).open(sealed, 'org_1')).toThrow(/authentication failed/)
   })
 })
 

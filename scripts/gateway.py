@@ -60,6 +60,7 @@ def use(bin_dir):
     GATEWAY = os.path.join(bin_dir, "tuneloop-gateway")
     require_binaries()
 
+
 # A throwaway master key, committed on purpose. Everything these checks seal is
 # a mock credential they made up a line earlier; the key that opens them has to
 # be the same in the publish and in the gateway, and hard-coding it here is what
@@ -94,13 +95,9 @@ def _router(args, env=None, check=True):
     env = dict(env or os.environ)
     env.setdefault("DATABASE_URL", database_url())
     env.setdefault("TUNELOOP_CONFIG_KEY", CONFIG_KEY)
-    result = subprocess.run(
-        [ROUTER] + args, cwd=ROOT, env=env, capture_output=True, text=True
-    )
+    result = subprocess.run([ROUTER] + args, cwd=ROOT, env=env, capture_output=True, text=True)
     if check and result.returncode != 0:
-        raise SystemExit(
-            f"`router {' '.join(args)}` failed:\n{result.stderr or result.stdout}"
-        )
+        raise SystemExit(f"`router {' '.join(args)}` failed:\n{result.stderr or result.stdout}")
     return result
 
 
@@ -200,16 +197,14 @@ def wait_healthy(port, proc, timeout_s=20):
         except Exception:
             if proc.poll() is not None:
                 stderr = proc.stderr.read().decode() if proc.stderr else ""
-                raise SystemExit("gateway exited:\n" + stderr)
+                raise SystemExit("gateway exited:\n" + stderr) from None
             time.sleep(0.1)
     raise SystemExit("gateway did not become healthy")
 
 
 def start(env, port, stderr=subprocess.PIPE):
     """Run the gateway, and wait for it to be serving."""
-    proc = subprocess.Popen(
-        [GATEWAY], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=stderr
-    )
+    proc = subprocess.Popen([GATEWAY], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=stderr)
     wait_healthy(port, proc)
     return proc
 
@@ -222,9 +217,7 @@ def require_binaries():
     """
     missing = [path for path in (ROUTER, GATEWAY) if not os.path.exists(path)]
     if missing:
-        raise SystemExit(
-            "build first: cargo build\n  missing: " + ", ".join(missing)
-        )
+        raise SystemExit("build first: cargo build\n  missing: " + ", ".join(missing))
 
 
 if __name__ == "__main__":

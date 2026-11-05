@@ -53,7 +53,8 @@ _SANDBOXES = """(
   + (select count(*) from replay_comparisons j where j.org_id = c.org_id and j.status = 'running'
        and j.claimed_at > now() - make_interval(secs => %(judge_lease)s)))"""
 
-_CLAIM = """
+_CLAIM = (
+    """
 with next as (
     select c.org_id, c.id
     from replay_cells c
@@ -62,7 +63,9 @@ with next as (
     where r.status in ('queued', 'running')
       and (c.status = 'queued' or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(lease)s)))
       and c.attempts < %(cap)s
-      and """ + _SANDBOXES + """ < o.max_sandboxes
+      and """
+    + _SANDBOXES
+    + """ < o.max_sandboxes
       and (select count(*) from replay_cells x where x.org_id = c.org_id and x.run_id = c.run_id
              and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(lease)s))
           < coalesce((r.settings ->> 'parallel')::int, 1)
@@ -77,9 +80,15 @@ update replay_cells c
  where c.org_id = next.org_id and c.id = next.id
 returning c.org_id, c.id, c.run_id, c.task_id, c.model, c.harness, c.attempts
 """
+)
 
-_LEASES = {"lease": LEASE_S, "layer_lease": LAYER_LEASE_S, "snapshot_lease": SNAPSHOT_LEASE_S,
-           "verify_lease": VERIFY_LEASE_S, "judge_lease": JUDGE_LEASE_S}
+_LEASES = {
+    "lease": LEASE_S,
+    "layer_lease": LAYER_LEASE_S,
+    "snapshot_lease": SNAPSHOT_LEASE_S,
+    "verify_lease": VERIFY_LEASE_S,
+    "judge_lease": JUDGE_LEASE_S,
+}
 
 
 def claim_cell(conn, cap: int = MAX_ATTEMPTS) -> Cell | None:
@@ -91,7 +100,8 @@ def claim_cell(conn, cap: int = MAX_ATTEMPTS) -> Cell | None:
     settings, dataset_id = conn.execute(
         "update replay_runs set status = case when status = 'queued' then 'running' else status end, "
         "started_at = coalesce(started_at, now()) where org_id = %s and id = %s returning settings, dataset_id",
-        (org_id, run_id)).fetchone()
+        (org_id, run_id),
+    ).fetchone()
     return Cell(org_id, cell_id, run_id, task_id, model, harness, attempts, settings, dataset_id)
 
 
@@ -101,16 +111,28 @@ def renew(conn, cell: Cell) -> str:
     row = conn.execute(
         "update replay_cells c set claimed_at = now() where c.org_id = %s and c.id = %s and c.status = 'running' "
         "and c.attempts = %s returning (select status from replay_runs r where r.org_id = c.org_id and r.id = c.run_id)",
-        (cell.org_id, cell.id, cell.attempts)).fetchone()
+        (cell.org_id, cell.id, cell.attempts),
+    ).fetchone()
     if not row:
         return "lost"
     return "cancelled" if row[0] == "cancelled" else "mine"
 
 
-def finish_cell(conn, cell: Cell, *, status: str, seconds: float, stopped_reason: str | None = None,
-                error: str | None = None, detail: dict | None = None, blobs: dict | None = None,
-                costs: dict | None = None, score: float | None = None, verdict: str | None = None,
-                checks: list | None = None) -> bool:
+def finish_cell(
+    conn,
+    cell: Cell,
+    *,
+    status: str,
+    seconds: float,
+    stopped_reason: str | None = None,
+    error: str | None = None,
+    detail: dict | None = None,
+    blobs: dict | None = None,
+    costs: dict | None = None,
+    score: float | None = None,
+    verdict: str | None = None,
+    checks: list | None = None,
+) -> bool:
     """What the cell came to; False when the claim is no longer this worker's."""
     costs = costs or {}
     row = conn.execute(
@@ -119,16 +141,34 @@ def finish_cell(conn, cell: Cell, *, status: str, seconds: float, stopped_reason
         "agent_cost_usd = %s, grade_cost_usd = %s, replay_cost_usd = %s, score = %s, verdict = %s, "
         "checks = %s::jsonb, finished_at = now(), claimed_at = null "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
-        (status, seconds, stopped_reason, error, _json(detail), _json(blobs), costs.get("agent"), costs.get("grade"),
-         costs.get("replay"), score, verdict, json.dumps(checks or []), cell.org_id, cell.id, cell.attempts)).fetchone()
+        (
+            status,
+            seconds,
+            stopped_reason,
+            error,
+            _json(detail),
+            _json(blobs),
+            costs.get("agent"),
+            costs.get("grade"),
+            costs.get("replay"),
+            score,
+            verdict,
+            json.dumps(checks or []),
+            cell.org_id,
+            cell.id,
+            cell.attempts,
+        ),
+    ).fetchone()
     return row is not None
 
 
 def release_cell(conn, cell: Cell, why: str) -> None:
     """Hand a claim back without spending an attempt: the cell can't start yet."""
-    conn.execute("update replay_cells set status = 'queued', claimed_at = null, attempts = greatest(attempts - 1, 0), "
-                 "error = %s where org_id = %s and id = %s and attempts = %s",
-                 (why, cell.org_id, cell.id, cell.attempts))
+    conn.execute(
+        "update replay_cells set status = 'queued', claimed_at = null, attempts = greatest(attempts - 1, 0), "
+        "error = %s where org_id = %s and id = %s and attempts = %s",
+        (why, cell.org_id, cell.id, cell.attempts),
+    )
 
 
 @dataclass
@@ -140,59 +180,74 @@ class Run:
 
 
 def run_of(conn, org_id: str, run_id: str) -> Run:
-    row = conn.execute("select org_id, id, dataset_id, settings from replay_runs where org_id = %s and id = %s",
-                       (org_id, run_id)).fetchone()
+    row = conn.execute(
+        "select org_id, id, dataset_id, settings from replay_runs where org_id = %s and id = %s", (org_id, run_id)
+    ).fetchone()
     return Run(*row)
 
 
 def start_judging(conn) -> list[Run]:
     """Runs whose cells have all ended, moved to judging: the update is the claim, so one worker queues each run's
     comparisons. A cell whose worker died on its last attempt has ended too, in an error."""
-    conn.execute("update replay_cells set status = 'error', finished_at = now(), "
-                 "error = 'its worker stopped answering, ' || attempts || ' times' "
-                 "where status = 'running' and claimed_at <= now() - make_interval(secs => %s) and attempts >= %s",
-                 (LEASE_S, MAX_ATTEMPTS))
+    conn.execute(
+        "update replay_cells set status = 'error', finished_at = now(), "
+        "error = 'its worker stopped answering, ' || attempts || ' times' "
+        "where status = 'running' and claimed_at <= now() - make_interval(secs => %s) and attempts >= %s",
+        (LEASE_S, MAX_ATTEMPTS),
+    )
     rows = conn.execute(
         "update replay_runs r set status = 'judging' "
         "where r.status in ('queued', 'running') and not exists (select 1 from replay_cells c "
         "where c.org_id = r.org_id and c.run_id = r.id and c.status in ('queued', 'running')) "
-        "returning r.org_id, r.id, r.dataset_id, r.settings").fetchall()
+        "returning r.org_id, r.id, r.dataset_id, r.settings"
+    ).fetchall()
     return sorted((Run(*r) for r in rows), key=lambda r: (r.org_id, r.id))
 
 
 def finish_judging(conn) -> list[Run]:
     """Runs judging with no comparison left, marked done: the update is the claim, so one worker rates each run's
     pools. A comparison whose worker died on its last attempt has ended too, in an error."""
-    conn.execute("update replay_comparisons set status = 'error', finished_at = now(), "
-                 "error = 'its worker stopped answering, ' || attempts || ' times' "
-                 "where status = 'running' and claimed_at <= now() - make_interval(secs => %s) and attempts >= %s",
-                 (JUDGE_LEASE_S, MAX_ATTEMPTS))
+    conn.execute(
+        "update replay_comparisons set status = 'error', finished_at = now(), "
+        "error = 'its worker stopped answering, ' || attempts || ' times' "
+        "where status = 'running' and claimed_at <= now() - make_interval(secs => %s) and attempts >= %s",
+        (JUDGE_LEASE_S, MAX_ATTEMPTS),
+    )
     rows = conn.execute(
         "update replay_runs r set status = 'done', finished_at = now() "
         "where r.status = 'judging' and not exists (select 1 from replay_comparisons j "
         "where j.org_id = r.org_id and j.run_id = r.id and j.status in ('queued', 'running')) "
-        "returning r.org_id, r.id, r.dataset_id, r.settings").fetchall()
+        "returning r.org_id, r.id, r.dataset_id, r.settings"
+    ).fetchall()
     return sorted((Run(*r) for r in rows), key=lambda r: (r.org_id, r.id))
 
 
 def datasets_holding(conn, org_id: str, run_id: str) -> list[str]:
     """The datasets holding any of a run's tasks: each reads their latest cells, whichever run made them."""
-    rows = conn.execute("select distinct x.dataset_id from dataset_tasks x where x.org_id = %s and x.task_id in "
-                        "(select task_id from replay_cells where org_id = %s and run_id = %s) order by 1",
-                        (org_id, org_id, run_id)).fetchall()
+    rows = conn.execute(
+        "select distinct x.dataset_id from dataset_tasks x where x.org_id = %s and x.task_id in "
+        "(select task_id from replay_cells where org_id = %s and run_id = %s) order by 1",
+        (org_id, org_id, run_id),
+    ).fetchall()
     return [r[0] for r in rows]
 
 
 # -- the latest cells, and their comparisons ------------------------------------------
 
+
 def _latest(dataset: bool) -> str:
     """Each (task, model, harness)'s latest graded cell, on a dataset's tasks (`%(dataset)s`) or on every task of the
     organization: a cell a later run redid is replaced by it, in what is judged and in the ratings."""
-    return ("select distinct on (c.task_id, c.model, c.harness) c.id, c.task_id, c.model, c.harness, c.score, "
-            "c.agent_cost_usd from replay_cells c where c.org_id = %(org)s and c.status = 'ok' and c.score is not null"
-            + (" and c.task_id in (select task_id from dataset_tasks where org_id = %(org)s and dataset_id = %(dataset)s)"
-               if dataset else "")
-            + " order by c.task_id, c.model, c.harness, c.finished_at desc nulls last, c.created_at desc, c.id")
+    return (
+        "select distinct on (c.task_id, c.model, c.harness) c.id, c.task_id, c.model, c.harness, c.score, "
+        "c.agent_cost_usd from replay_cells c where c.org_id = %(org)s and c.status = 'ok' and c.score is not null"
+        + (
+            " and c.task_id in (select task_id from dataset_tasks where org_id = %(org)s and dataset_id = %(dataset)s)"
+            if dataset
+            else ""
+        )
+        + " order by c.task_id, c.model, c.harness, c.finished_at desc nulls last, c.created_at desc, c.id"
+    )
 
 
 def latest_cells(conn, org_id: str, dataset_id: str | None) -> list[dict]:
@@ -202,10 +257,21 @@ def latest_cells(conn, org_id: str, dataset_id: str | None) -> list[dict]:
         f"select l.id, l.task_id, t.task_type, coalesce(t.labels ->> 'complexity', ''), t.repo, l.model, l.harness, "
         f"l.score, l.agent_cost_usd from ({_latest(dataset_id is not None)}) l "
         "join tr_tasks t on t.org_id = %(org)s and t.id = l.task_id order by l.task_id, l.model, l.harness",
-        {"org": org_id, "dataset": dataset_id}).fetchall()
-    return [{"id": i, "task": t, "task_type": tt or "", "complexity": cx, "repo": repo or "",
-             "model": f"{harness}/{model}", "score": float(score), "cost": float(cost) if cost is not None else None}
-            for i, t, tt, cx, repo, model, harness, score, cost in rows]
+        {"org": org_id, "dataset": dataset_id},
+    ).fetchall()
+    return [
+        {
+            "id": i,
+            "task": t,
+            "task_type": tt or "",
+            "complexity": cx,
+            "repo": repo or "",
+            "model": f"{harness}/{model}",
+            "score": float(score),
+            "cost": float(cost) if cost is not None else None,
+        }
+        for i, t, tt, cx, repo, model, harness, score, cost in rows
+    ]
 
 
 def judgments(conn, org_id: str, dataset_id: str | None) -> list[dict]:
@@ -217,22 +283,49 @@ def judgments(conn, org_id: str, dataset_id: str | None) -> list[dict]:
         f"j.judge_version, j.judge_model from replay_comparisons j join tr_tasks t on t.org_id = j.org_id "
         f"and t.id = j.task_id where j.org_id = %(org)s and j.status = 'ok' "
         f"and j.cell_a in (select id from ({latest}) a) and j.cell_b in (select id from ({latest}) b) "
-        "order by j.task_id, j.id", {"org": org_id, "dataset": dataset_id}).fetchall()
-    return [{"ok": True, "task": t, "task_type": tt or "", "complexity": cx, "A": {"model": a}, "B": {"model": b},
-             "answer": {"overall": {"preference": p}}, "judge_version": v, "judge": who}
-            for t, tt, cx, a, b, p, v, who in rows]
+        "order by j.task_id, j.id",
+        {"org": org_id, "dataset": dataset_id},
+    ).fetchall()
+    return [
+        {
+            "ok": True,
+            "task": t,
+            "task_type": tt or "",
+            "complexity": cx,
+            "A": {"model": a},
+            "B": {"model": b},
+            "answer": {"overall": {"preference": p}},
+            "judge_version": v,
+            "judge": who,
+        }
+        for t, tt, cx, a, b, p, v, who in rows
+    ]
 
 
 def judged(conn, org_id: str, task_ids: list[str]) -> set[tuple[frozenset, str]]:
     """(the two cells, judge version) of every comparison on these tasks that is done or on its way, by any judge:
     a verdict an earlier judge gave stands."""
-    rows = conn.execute("select cell_a, cell_b, judge_version from replay_comparisons where org_id = %s "
-                        "and task_id = any(%s) and status in ('ok', 'queued', 'running')", (org_id, task_ids)).fetchall()
+    rows = conn.execute(
+        "select cell_a, cell_b, judge_version from replay_comparisons where org_id = %s "
+        "and task_id = any(%s) and status in ('ok', 'queued', 'running')",
+        (org_id, task_ids),
+    ).fetchall()
     return {(frozenset((a, b)), v) for a, b, v in rows}
 
 
-def queue_comparison(conn, run: Run, *, task_id: str, cell_a: str, cell_b: str, side_a: str, side_b: str,
-                     judge_model: str, judge_version: str, rubric: str) -> None:
+def queue_comparison(
+    conn,
+    run: Run,
+    *,
+    task_id: str,
+    cell_a: str,
+    cell_b: str,
+    side_a: str,
+    side_b: str,
+    judge_model: str,
+    judge_version: str,
+    rubric: str,
+) -> None:
     """Queue a comparison for the run's judging; one that failed before under the same judge is queued again."""
     conn.execute(
         "insert into replay_comparisons (org_id, id, run_id, task_id, cell_a, cell_b, side_a, side_b, judge_model, "
@@ -240,7 +333,8 @@ def queue_comparison(conn, run: Run, *, task_id: str, cell_a: str, cell_b: str, 
         "%s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict (org_id, cell_a, cell_b, judge_model, judge_version) do update "
         "set status = 'queued', run_id = excluded.run_id, attempts = 0, error = null, claimed_at = null "
         "where replay_comparisons.status in ('error', 'cancelled')",
-        (run.org_id, run.id, task_id, cell_a, cell_b, side_a, side_b, judge_model, judge_version, rubric))
+        (run.org_id, run.id, task_id, cell_a, cell_b, side_a, side_b, judge_model, judge_version, rubric),
+    )
 
 
 @dataclass
@@ -257,7 +351,8 @@ class Comparison:
     attempts: int
 
 
-_CLAIM_COMPARISON = """
+_CLAIM_COMPARISON = (
+    """
 with next as (
     select c.org_id, c.id
     from replay_comparisons c
@@ -266,7 +361,9 @@ with next as (
     where r.status = 'judging'
       and (c.status = 'queued' or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(judge_lease)s)))
       and c.attempts < %(cap)s
-      and """ + _SANDBOXES + """ < o.max_sandboxes
+      and """
+    + _SANDBOXES
+    + """ < o.max_sandboxes
       and (select count(*) from replay_comparisons x where x.org_id = c.org_id and x.run_id = c.run_id
              and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(judge_lease)s))
           < coalesce((r.settings ->> 'parallel')::int, 1)
@@ -280,6 +377,7 @@ update replay_comparisons c
  where c.org_id = next.org_id and c.id = next.id
 returning c.org_id, c.id, c.run_id, c.task_id, c.cell_a, c.cell_b, c.side_a, c.side_b, c.judge_model, c.attempts
 """
+)
 
 
 def claim_comparison(conn, cap: int = MAX_ATTEMPTS) -> Comparison | None:
@@ -288,44 +386,81 @@ def claim_comparison(conn, cap: int = MAX_ATTEMPTS) -> Comparison | None:
     return Comparison(*row) if row else None
 
 
-def finish_comparison(conn, cmp: Comparison, *, status: str, preference: str | None = None,
-                      criteria: dict | None = None, analysis: str | None = None, error: str | None = None,
-                      cost: float | None = None, turns: int | None = None, rubric: str | None = None,
-                      blobs: dict | None = None) -> bool:
+def finish_comparison(
+    conn,
+    cmp: Comparison,
+    *,
+    status: str,
+    preference: str | None = None,
+    criteria: dict | None = None,
+    analysis: str | None = None,
+    error: str | None = None,
+    cost: float | None = None,
+    turns: int | None = None,
+    rubric: str | None = None,
+    blobs: dict | None = None,
+) -> bool:
     """What the judge said; False when the claim is no longer this worker's."""
     row = conn.execute(
         "update replay_comparisons set status = %s, preference = %s, criteria = %s, analysis = %s, error = %s, "
         "cost_usd = %s, turns = %s, rubric = coalesce(%s, rubric), blobs = coalesce(%s::jsonb, blobs), "
         "finished_at = now(), claimed_at = null "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
-        (status, preference, _json(criteria), analysis, error, cost, turns, rubric, _json(blobs), cmp.org_id, cmp.id,
-         cmp.attempts)).fetchone()
+        (
+            status,
+            preference,
+            _json(criteria),
+            analysis,
+            error,
+            cost,
+            turns,
+            rubric,
+            _json(blobs),
+            cmp.org_id,
+            cmp.id,
+            cmp.attempts,
+        ),
+    ).fetchone()
     return row is not None
 
 
 def release_comparison(conn, cmp: Comparison, why: str) -> None:
     """Hand a claim back without spending an attempt: its task's harness layer is being made."""
-    conn.execute("update replay_comparisons set status = 'queued', claimed_at = null, "
-                 "attempts = greatest(attempts - 1, 0), error = %s where org_id = %s and id = %s and attempts = %s",
-                 (why, cmp.org_id, cmp.id, cmp.attempts))
+    conn.execute(
+        "update replay_comparisons set status = 'queued', claimed_at = null, "
+        "attempts = greatest(attempts - 1, 0), error = %s where org_id = %s and id = %s and attempts = %s",
+        (why, cmp.org_id, cmp.id, cmp.attempts),
+    )
 
 
 def cells_of(conn, org_id: str, ids: list[str]) -> dict[str, dict]:
     """Cells as the judge reads them: {id: {detail, blobs}}."""
-    rows = conn.execute("select id, detail, blobs from replay_cells where org_id = %s and id = any(%s)",
-                        (org_id, ids)).fetchall()
+    rows = conn.execute(
+        "select id, detail, blobs from replay_cells where org_id = %s and id = any(%s)", (org_id, ids)
+    ).fetchall()
     return {i: {"detail": d, "blobs": b} for i, d, b in rows}
 
 
 # -- ratings and routing evidence -----------------------------------------------------
 
+
 def save_ratings(conn, org_id: str, pool: str, rows: list[dict]) -> None:
     """A pool's ratings, appended: readers take the latest per (pool, metric, scope)."""
     for r in rows:
-        conn.execute("insert into replay_ratings (org_id, pool, metric, scope, ratings, comparisons, tasks, method) "
-                     "values (%s, %s, %s, %s, %s, %s, %s, %s)",
-                     (org_id, pool, r["metric"], r["scope"], json.dumps(r["ratings"]), r["comparisons"], r["tasks"],
-                      json.dumps(r["method"])))
+        conn.execute(
+            "insert into replay_ratings (org_id, pool, metric, scope, ratings, comparisons, tasks, method) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                org_id,
+                pool,
+                r["metric"],
+                r["scope"],
+                json.dumps(r["ratings"]),
+                r["comparisons"],
+                r["tasks"],
+                json.dumps(r["method"]),
+            ),
+        )
 
 
 def save_routing(conn, org_id: str, pool: str, rows: list[dict], method: dict) -> None:
@@ -333,13 +468,27 @@ def save_routing(conn, org_id: str, pool: str, rows: list[dict], method: dict) -
     with conn.transaction():
         conn.execute("delete from replay_routing where org_id = %s and pool = %s", (org_id, pool))
         for r in rows:
-            conn.execute("insert into replay_routing (org_id, pool, slice, baseline, candidate, tasks, gap, quantiles, "
-                         "parts, cost, method) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                         (org_id, pool, json.dumps(r["slice"]), r["baseline"], r["candidate"], r["tasks"], r["gap"],
-                          json.dumps(r["quantiles"]), json.dumps(r["parts"]), json.dumps(r["cost"]), json.dumps(method)))
+            conn.execute(
+                "insert into replay_routing (org_id, pool, slice, baseline, candidate, tasks, gap, quantiles, "
+                "parts, cost, method) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    org_id,
+                    pool,
+                    json.dumps(r["slice"]),
+                    r["baseline"],
+                    r["candidate"],
+                    r["tasks"],
+                    r["gap"],
+                    json.dumps(r["quantiles"]),
+                    json.dumps(r["parts"]),
+                    json.dumps(r["cost"]),
+                    json.dumps(method),
+                ),
+            )
 
 
 # -- a task's harness layer ----------------------------------------------------------
+
 
 def claim_layer(conn, org_id: str, snapshot_key: str, bundle: str, provider: str) -> tuple[str, str | None]:
     """(`mine`, None): this worker makes it; (`wait`, None): another is; (`ok`, ref); (`failed`, why), once it has
@@ -351,58 +500,74 @@ def claim_layer(conn, org_id: str, snapshot_key: str, bundle: str, provider: str
         "attempts = replay_images.attempts + 1, error = null "
         "where replay_images.attempts < %(cap)s and (replay_images.status = 'failed' or (replay_images.status = "
         "'running' and replay_images.claimed_at <= now() - make_interval(secs => %(lease)s))) returning 1",
-        {"o": org_id, "k": snapshot_key, "b": bundle, "p": provider, "cap": LAYER_ATTEMPTS,
-         "lease": LAYER_LEASE_S}).fetchone()
+        {"o": org_id, "k": snapshot_key, "b": bundle, "p": provider, "cap": LAYER_ATTEMPTS, "lease": LAYER_LEASE_S},
+    ).fetchone()
     if took:
         return "mine", None
     status, ref, error = conn.execute(
         "select status, ref, error from replay_images where org_id = %s and snapshot_key = %s and bundle = %s",
-        (org_id, snapshot_key, bundle)).fetchone()
+        (org_id, snapshot_key, bundle),
+    ).fetchone()
     if status == "ok":
         return "ok", ref
     return ("failed", error) if status == "failed" else ("wait", None)
 
 
 def finish_layer(conn, org_id: str, snapshot_key: str, bundle: str, *, ref: str | None, error: str | None) -> None:
-    conn.execute("update replay_images set status = %s, ref = %s, error = %s, claimed_at = null "
-                 "where org_id = %s and snapshot_key = %s and bundle = %s",
-                 ("ok" if ref else "failed", ref, error, org_id, snapshot_key, bundle))
+    conn.execute(
+        "update replay_images set status = %s, ref = %s, error = %s, claimed_at = null "
+        "where org_id = %s and snapshot_key = %s and bundle = %s",
+        ("ok" if ref else "failed", ref, error, org_id, snapshot_key, bundle),
+    )
 
 
 # -- what a task's cells share ---------------------------------------------------------
 
+
 def prep(conn, org_id: str, task_id: str, version: int) -> tuple[str | None, dict | None] | None:
-    row = conn.execute("select test_cmd, baseline from replay_task_prep where org_id = %s and task_id = %s "
-                       "and version = %s", (org_id, task_id, version)).fetchone()
+    row = conn.execute(
+        "select test_cmd, baseline from replay_task_prep where org_id = %s and task_id = %s and version = %s",
+        (org_id, task_id, version),
+    ).fetchone()
     return (row[0], row[1]) if row else None
 
 
 def keep_prep(conn, org_id: str, task_id: str, version: int, *, test_cmd: str | None, baseline: dict | None) -> None:
-    conn.execute("insert into replay_task_prep (org_id, task_id, version, test_cmd, baseline) values (%s, %s, %s, %s, %s) "
-                 "on conflict do nothing", (org_id, task_id, version, test_cmd, _json(baseline)))
+    conn.execute(
+        "insert into replay_task_prep (org_id, task_id, version, test_cmd, baseline) values (%s, %s, %s, %s, %s) "
+        "on conflict do nothing",
+        (org_id, task_id, version, test_cmd, _json(baseline)),
+    )
 
 
 def decisions(conn, org_id: str, task_id: str) -> dict[str, dict]:
-    rows = conn.execute("select key, decision from replay_env_cache where org_id = %s and task_id = %s",
-                        (org_id, task_id)).fetchall()
+    rows = conn.execute(
+        "select key, decision from replay_env_cache where org_id = %s and task_id = %s", (org_id, task_id)
+    ).fetchall()
     return {k: d for k, d in rows}
 
 
 def keep_decisions(conn, org_id: str, task_id: str, made: dict[str, dict]) -> None:
     """The environment agent's decisions, the first of each standing: every model gets the same answer."""
     for key, decision in made.items():
-        conn.execute("insert into replay_env_cache (org_id, task_id, key, decision) values (%s, %s, %s, %s) "
-                     "on conflict do nothing", (org_id, task_id, key, json.dumps(decision)))
+        conn.execute(
+            "insert into replay_env_cache (org_id, task_id, key, decision) values (%s, %s, %s, %s) "
+            "on conflict do nothing",
+            (org_id, task_id, key, json.dumps(decision)),
+        )
 
 
 # -- what the gateway captured of a cell ---------------------------------------------
+
 
 def spend(conn, org_id: str, cell_id: str) -> dict[str, float]:
     """What a cell's calls cost, as the gateway priced them: the candidate's (`agent`), the grader's (`grade`), and
     the simulated user's and environment agent's together (`replay`)."""
     rows = conn.execute(
         f"select split_part({_PART}, '/', 2), coalesce(sum(cost_usd), 0) from requests "
-        f"where org_id = %s and {_PART} like %s group by 1", (org_id, f"{cell_id}/%")).fetchall()
+        f"where org_id = %s and {_PART} like %s group by 1",
+        (org_id, f"{cell_id}/%"),
+    ).fetchall()
     out = {"agent": 0.0, "grade": 0.0, "replay": 0.0}
     for part, cost in rows:
         kind = "agent" if part.startswith("agent-") else "grade" if part == "grader" else "replay"
@@ -414,19 +579,25 @@ def candidate_sessions(conn, org_id: str, cell_id: str) -> list[str]:
     """The sessions the candidate's calls opened, first first: what its transcript is rebuilt from."""
     rows = conn.execute(
         f"select session_id from requests where org_id = %s and {_PART} like %s and session_id is not null "
-        "group by session_id order by min(received_at)", (org_id, f"{cell_id}/agent-%")).fetchall()
+        "group by session_id order by min(received_at)",
+        (org_id, f"{cell_id}/agent-%"),
+    ).fetchall()
     return [r[0] for r in rows]
 
 
 def part_spend(conn, org_id: str, part: str) -> float:
     """What the calls tagged with one part cost (`<comparison>/judge`)."""
-    return float(conn.execute(f"select coalesce(sum(cost_usd), 0) from requests where org_id = %s and {_PART} = %s",
-                              (org_id, part)).fetchone()[0])
+    return float(
+        conn.execute(
+            f"select coalesce(sum(cost_usd), 0) from requests where org_id = %s and {_PART} = %s", (org_id, part)
+        ).fetchone()[0]
+    )
 
 
 def calls_captured(conn, org_id: str, cell_id: str, part: str) -> int:
-    return conn.execute(f"select count(*) from requests where org_id = %s and {_PART} = %s",
-                        (org_id, f"{cell_id}/{part}")).fetchone()[0]
+    return conn.execute(
+        f"select count(*) from requests where org_id = %s and {_PART} = %s", (org_id, f"{cell_id}/{part}")
+    ).fetchone()[0]
 
 
 def _json(value) -> str | None:

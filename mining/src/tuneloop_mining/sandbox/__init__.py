@@ -47,8 +47,14 @@ __all__ = ["Exec", "Limits", "Provider", "Sandbox", "SandboxError", "Stream", "p
 NAMES = ("docker", "kubernetes", "modal")
 
 
-def provider_for(name: str, *, modal_token_id: str | None = None, modal_token_secret: str | None = None,
-                 modal_registry_secret: str | None = None, environ: Mapping[str, str] | None = None) -> Provider:
+def provider_for(
+    name: str,
+    *,
+    modal_token_id: str | None = None,
+    modal_token_secret: str | None = None,
+    modal_registry_secret: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Provider:
     env = os.environ if environ is None else environ
     if name == "docker":
         from .docker import DockerProvider

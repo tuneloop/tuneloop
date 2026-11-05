@@ -15,7 +15,9 @@ from tuneloop_mining.sandbox.base import Exec, Recorded
 
 def _junit(path: Path, cases: dict[str, bool]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = "".join(f'<testcase classname="t.py" name="{n}">{"" if ok else "<failure/>"}</testcase>' for n, ok in cases.items())
+    body = "".join(
+        f'<testcase classname="t.py" name="{n}">{"" if ok else "<failure/>"}</testcase>' for n, ok in cases.items()
+    )
     path.write_text(f'<testsuites><testsuite name="s" tests="{len(cases)}">{body}</testsuite></testsuites>')
 
 
@@ -28,8 +30,10 @@ class Baseline(unittest.TestCase):
             for i in range(2):
                 (cell / "baseline" / f"exit-{i}").write_text("1\n")
             doc = tests_check.baseline_doc(cell / "baseline", 2, "test")
-            self.assertEqual((doc["outcome"]["passing"], doc["flaky_excluded"], doc["usable"]),
-                             (["t.py::a", "t.py::b"], ["t.py::flaky"], True))
+            self.assertEqual(
+                (doc["outcome"]["passing"], doc["flaky_excluded"], doc["usable"]),
+                (["t.py::a", "t.py::b"], ["t.py::flaky"], True),
+            )
 
 
 class TestCommand(unittest.TestCase):
@@ -38,13 +42,18 @@ class TestCommand(unittest.TestCase):
 
     def test_the_first_marker_decides_and_junit_goes_where_the_verifier_reads_it(self):
         vitest = {"scripts": {"test": "vitest run"}}
-        self.assertEqual(prep.test_command({"pnpm-lock.yaml", "package.json", "Makefile"}, vitest),
-                         "npx vitest run --reporter=junit --outputFile=/logs/verifier/junit.xml")
-        self.assertEqual(prep.test_command({"package-lock.json", "package.json"}, {"scripts": {"test": "jest"}}),
-                         "npm test --silent")
+        self.assertEqual(
+            prep.test_command({"pnpm-lock.yaml", "package.json", "Makefile"}, vitest),
+            "npx vitest run --reporter=junit --outputFile=/logs/verifier/junit.xml",
+        )
+        self.assertEqual(
+            prep.test_command({"package-lock.json", "package.json"}, {"scripts": {"test": "jest"}}), "npm test --silent"
+        )
         self.assertIsNone(prep.test_command({"package.json"}, {"scripts": {}}), "no test script: no test check")
-        self.assertEqual(prep.test_command({"uv.lock", "pyproject.toml"}, {}),
-                         "uv run --frozen python -m pytest -q --junitxml=/logs/verifier/junit.xml")
+        self.assertEqual(
+            prep.test_command({"uv.lock", "pyproject.toml"}, {}),
+            "uv run --frozen python -m pytest -q --junitxml=/logs/verifier/junit.xml",
+        )
         self.assertEqual(prep.test_command({"Cargo.toml"}, {}), "cargo test")
         self.assertEqual(prep.test_command({"go.mod"}, {}), "go test ./...")
         self.assertIsNone(prep.test_command({"README.md"}, {}))
@@ -61,22 +70,31 @@ def tar_of(files: dict[str, bytes]) -> bytes:
 
 
 def junit_bytes(cases: dict[str, bool]) -> bytes:
-    body = "".join(f'<testcase classname="t.py" name="{n}">{"" if ok else "<failure/>"}</testcase>' for n, ok in cases.items())
+    body = "".join(
+        f'<testcase classname="t.py" name="{n}">{"" if ok else "<failure/>"}</testcase>' for n, ok in cases.items()
+    )
     return f'<testsuites><testsuite name="s">{body}</testsuite></testsuites>'.encode()
 
 
 class Prepare(unittest.TestCase):
     def test_the_command_is_read_from_the_tasks_own_checkout_in_the_sandbox(self):
         sb = Recorded(answers=[("ls -1A", Exec(0, "uv.lock\npyproject.toml\nsrc\n", ""))])
-        self.assertEqual(prep.read_test_command(sb, "/Users/dev/app"),
-                         "uv run --frozen python -m pytest -q --junitxml=/logs/verifier/junit.xml")
+        self.assertEqual(
+            prep.read_test_command(sb, "/Users/dev/app"),
+            "uv run --frozen python -m pytest -q --junitxml=/logs/verifier/junit.xml",
+        )
         self.assertIn("cd /Users/dev/app", sb.commands[0])
 
     def test_the_baseline_runs_twice_in_a_copy_and_keeps_what_passed_both_times(self):
         sb = Recorded()
-        sb.files["/logs/baseline/<tar>"] = tar_of({
-            "./junit-0.xml": junit_bytes({"a": True, "flaky": True}), "./exit-0": b"0\n",
-            "./junit-1.xml": junit_bytes({"a": True, "flaky": False}), "./exit-1": b"1\n"})
+        sb.files["/logs/baseline/<tar>"] = tar_of(
+            {
+                "./junit-0.xml": junit_bytes({"a": True, "flaky": True}),
+                "./exit-0": b"0\n",
+                "./junit-1.xml": junit_bytes({"a": True, "flaky": False}),
+                "./exit-1": b"1\n",
+            }
+        )
         doc = prep.baseline(sb, "/Users/dev/app", "python -m pytest -q --junitxml=/logs/verifier/junit.xml")
         self.assertEqual((doc["outcome"]["passing"], doc["flaky_excluded"]), (["t.py::a"], ["t.py::flaky"]))
         run = sb.commands[0]
@@ -90,12 +108,15 @@ class Prepare(unittest.TestCase):
 class Verifier(unittest.TestCase):
     def test_the_phase_runs_enterprises_script_on_the_tasks_checkout_from_start(self):
         sb = Recorded(answers=[("bash /tr/verify.sh", Exec(0, "ran: …", ""))])
-        sb.files["/logs/verifier/<tar>"] = tar_of({"./agent.patch": b"diff --git a/x b/x\n+1\n",
-                                                   "./agent.diffstat": b" 1 file(s) changed, 1 insertion(+)\n"})
+        sb.files["/logs/verifier/<tar>"] = tar_of(
+            {"./agent.patch": b"diff --git a/x b/x\n+1\n", "./agent.diffstat": b" 1 file(s) changed, 1 insertion(+)\n"}
+        )
         out = verifier.run(sb, "/Users/dev/app", "npm test --silent")
         self.assertEqual(sb.files["/tr/verify.sh"], verifier.VERIFIER_SH.encode())
         self.assertIn("bash /tr/verify.sh", sb.commands[0])
-        self.assertEqual(sb.envs[0], {"TR_HOME": "/Users/dev/app", "TR_BASE": "start", "TR_TEST_CMD": "npm test --silent"})
+        self.assertEqual(
+            sb.envs[0], {"TR_HOME": "/Users/dev/app", "TR_BASE": "start", "TR_TEST_CMD": "npm test --silent"}
+        )
         self.assertEqual(out["files"]["agent.patch"], b"diff --git a/x b/x\n+1\n")
         self.assertEqual(out["diffstat"], "1 file(s) changed, 1 insertion(+)")
         self.assertTrue(out["tests"])

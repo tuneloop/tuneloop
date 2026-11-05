@@ -9,25 +9,48 @@ from tuneloop_mining.replay import pairwise, routing
 from tuneloop_mining.replay import task as task_mod
 from tuneloop_mining.sandbox.base import Exec, Recorded
 
-OPUS, SONNET, HAIKU = "claude-code/bedrock/claude-opus-5-5", "claude-code/bedrock/claude-sonnet-5-5", "claude-code/bedrock/claude-haiku-5-5"
+OPUS, SONNET, HAIKU = (
+    "claude-code/bedrock/claude-opus-5-5",
+    "claude-code/bedrock/claude-sonnet-5-5",
+    "claude-code/bedrock/claude-haiku-5-5",
+)
 
 
 class Pairwise(unittest.TestCase):
     def test_every_rubric_is_asked_as_a_comparison_with_an_answer_shape(self):
         self.assertEqual(pairwise.pair_rubric("strategy", {"kind": "text"}), "strategy")
         self.assertEqual(pairwise.pair_rubric("coding:testing", {"kind": "text"}), "answer")
-        self.assertEqual(pairwise.pair_rubric("coding:testing", {"kind": "code", "data": {"patch_blob": "x"}}), "testing")
-        self.assertIn("strategy or decision question", pairwise.judge_md(
-            "strategy", task_type="strategy", home={"path": "/r", "repo": "o/r"}, checkouts=[{"path": "/r"}],
-            reference_files=["reference.md"], written={}, patched={}))
+        self.assertEqual(
+            pairwise.pair_rubric("coding:testing", {"kind": "code", "data": {"patch_blob": "x"}}), "testing"
+        )
+        self.assertIn(
+            "strategy or decision question",
+            pairwise.judge_md(
+                "strategy",
+                task_type="strategy",
+                home={"path": "/r", "repo": "o/r"},
+                checkouts=[{"path": "/r"}],
+                reference_files=["reference.md"],
+                written={},
+                patched={},
+            ),
+        )
         for name in pairwise.CRITERIA:
             s = pairwise.schema(name)
             self.assertEqual(set(s["properties"]["criteria"]["properties"]), {c for c, _ in pairwise.CRITERIA[name]})
-            self.assertEqual(s["properties"]["overall"]["properties"]["preference"]["enum"],
-                             ["A_clearly", "A_slightly", "tie", "B_slightly", "B_clearly"])
-        md = pairwise.judge_md("review", task_type="coding:review", home={"path": "/r", "repo": "o/r"},
-                               checkouts=[{"path": "/r"}, {"path": "/s"}], reference_files=["findings.json"],
-                               written={"a": [], "b": ["/tmp/x.md"]}, patched={"b": "part of its patch did not apply here"})
+            self.assertEqual(
+                s["properties"]["overall"]["properties"]["preference"]["enum"],
+                ["A_clearly", "A_slightly", "tie", "B_slightly", "B_clearly"],
+            )
+        md = pairwise.judge_md(
+            "review",
+            task_type="coding:review",
+            home={"path": "/r", "repo": "o/r"},
+            checkouts=[{"path": "/r"}, {"path": "/s"}],
+            reference_files=["findings.json"],
+            written={"a": [], "b": ["/tmp/x.md"]},
+            patched={"b": "part of its patch did not apply here"},
+        )
         for bit in ("/judge/a/repo", "/judge/b/repo", "dismissing", "`/s`", "Side A wrote no files", "did not apply"):
             self.assertIn(bit, md)
         self.assertNotIn("Side B wrote no files", md)
@@ -60,24 +83,39 @@ class Pairwise(unittest.TestCase):
         self.assertEqual(pairwise.elo({OPUS: 2.0, SONNET: 1.0})[SONNET], 1000.0, "the sonnet side is the anchor")
 
     def test_cell_scores_become_one_partial_match_per_two_models_and_task(self):
-        cells = [{"task": "t1", "task_type": "coding:x", "model": "opus", "score": 1.0},
-                 {"task": "t1", "task_type": "coding:x", "model": "sonnet", "score": 0.96},  # a near miss: nearly a tie
-                 {"task": "t1", "task_type": "coding:x", "model": "haiku", "score": 0.0},  # a failure: a full loss
-                 {"task": "t2", "task_type": "writing:y", "model": "opus", "score": 0.5},
-                 {"task": "t2", "task_type": "writing:y", "model": "opus", "score": 0.9},  # two cells: their mean, 0.7
-                 {"task": "t2", "task_type": "writing:y", "model": "sonnet", "score": 0.8}]
-        got = {(m["task"], m["A"]["model"], m["B"]["model"]): round(pairwise.a_score(m), 3)
-               for m in pairwise.score_matches(cells)}
-        self.assertEqual(got, {("t1", "haiku", "opus"): 0.0, ("t1", "haiku", "sonnet"): 0.02,
-                               ("t1", "opus", "sonnet"): 0.52, ("t2", "opus", "sonnet"): 0.45})
+        cells = [
+            {"task": "t1", "task_type": "coding:x", "model": "opus", "score": 1.0},
+            {"task": "t1", "task_type": "coding:x", "model": "sonnet", "score": 0.96},  # a near miss: nearly a tie
+            {"task": "t1", "task_type": "coding:x", "model": "haiku", "score": 0.0},  # a failure: a full loss
+            {"task": "t2", "task_type": "writing:y", "model": "opus", "score": 0.5},
+            {"task": "t2", "task_type": "writing:y", "model": "opus", "score": 0.9},  # two cells: their mean, 0.7
+            {"task": "t2", "task_type": "writing:y", "model": "sonnet", "score": 0.8},
+        ]
+        got = {
+            (m["task"], m["A"]["model"], m["B"]["model"]): round(pairwise.a_score(m), 3)
+            for m in pairwise.score_matches(cells)
+        }
+        self.assertEqual(
+            got,
+            {
+                ("t1", "haiku", "opus"): 0.0,
+                ("t1", "haiku", "sonnet"): 0.02,
+                ("t1", "opus", "sonnet"): 0.52,
+                ("t2", "opus", "sonnet"): 0.45,
+            },
+        )
         self.assertEqual(pairwise.mean_scores(cells)["writing:y"], {"opus": 0.7, "sonnet": 0.8})
         self.assertAlmostEqual(pairwise.mean_scores(cells)["overall"]["opus"], 0.85)
 
     def test_ratings_and_mean_scores_are_scoped_by_complexity_too(self):
-        cells = [{"task": t, "task_type": "coding:x", "complexity": cx, "model": m, "score": s}
-                 for t, cx, scores in (("t1", "routine", {"opus": 1.0, "haiku": 0.9}),
-                                       ("t2", "substantial", {"opus": 1.0, "haiku": 0.2}))
-                 for m, s in scores.items()]
+        cells = [
+            {"task": t, "task_type": "coding:x", "complexity": cx, "model": m, "score": s}
+            for t, cx, scores in (
+                ("t1", "routine", {"opus": 1.0, "haiku": 0.9}),
+                ("t2", "substantial", {"opus": 1.0, "haiku": 0.2}),
+            )
+            for m, s in scores.items()
+        ]
         matches = pairwise.score_matches(cells)
         r = pairwise.ratings(matches, boot=20)
         self.assertEqual(set(r), {"overall", "coding:x", "complexity:routine", "complexity:substantial"})
@@ -89,14 +127,24 @@ class Pairwise(unittest.TestCase):
 
     def test_a_judged_match_counts_a_slight_preference_for_less(self):
         judged = lambda p: {"answer": {"overall": {"preference": p}}}  # noqa: E731
-        self.assertEqual([pairwise.a_score(judged(p)) for p in ("A_clearly", "A_slightly", "tie", "B_slightly", "B_clearly")],
-                         [1.0, 0.75, 0.5, 0.25, 0.0])
+        self.assertEqual(
+            [pairwise.a_score(judged(p)) for p in ("A_clearly", "A_slightly", "tie", "B_slightly", "B_clearly")],
+            [1.0, 0.75, 0.5, 0.25, 0.0],
+        )
 
     def test_the_combined_rating_lies_between_the_judge_and_the_cells_scores(self):
         js, cells = [], []
         for i in range(8):  # the judge prefers opus every time; the cells' own scores tie
-            js.append({"ok": True, "task": f"t{i}", "task_type": "coding:x", "A": {"model": "opus"},
-                       "B": {"model": "sonnet"}, "answer": {"overall": {"preference": "A_slightly"}}})
+            js.append(
+                {
+                    "ok": True,
+                    "task": f"t{i}",
+                    "task_type": "coding:x",
+                    "A": {"model": "opus"},
+                    "B": {"model": "sonnet"},
+                    "answer": {"overall": {"preference": "A_slightly"}},
+                }
+            )
             cells += [{"task": f"t{i}", "task_type": "coding:x", "model": m, "score": 1.0} for m in ("opus", "sonnet")]
         judged = pairwise.ratings(js, boot=20)["overall"]["elo"]["opus"]
         cell = pairwise.ratings(pairwise.score_matches(cells), boot=20)["overall"]["elo"]["opus"]
@@ -109,12 +157,32 @@ class Pairwise(unittest.TestCase):
         js = []
         for i in range(6):  # opus beats sonnet 5 of 6; both beat haiku; one sonnet-opus tie
             pref = "tie" if i == 0 else "A_slightly"
-            js += [{"ok": True, "task": f"t{i}", "task_type": "coding:x", "A": {"model": "opus"}, "B": {"model": "sonnet"},
-                    "answer": {"overall": {"preference": pref}}},
-                   {"ok": True, "task": f"t{i}", "task_type": "coding:x", "A": {"model": "haiku"}, "B": {"model": "sonnet"},
-                    "answer": {"overall": {"preference": "B_clearly"}}},
-                   {"ok": True, "task": f"t{i}", "task_type": "coding:x", "A": {"model": "opus"}, "B": {"model": "haiku"},
-                    "answer": {"overall": {"preference": "A_clearly"}}}]
+            js += [
+                {
+                    "ok": True,
+                    "task": f"t{i}",
+                    "task_type": "coding:x",
+                    "A": {"model": "opus"},
+                    "B": {"model": "sonnet"},
+                    "answer": {"overall": {"preference": pref}},
+                },
+                {
+                    "ok": True,
+                    "task": f"t{i}",
+                    "task_type": "coding:x",
+                    "A": {"model": "haiku"},
+                    "B": {"model": "sonnet"},
+                    "answer": {"overall": {"preference": "B_clearly"}},
+                },
+                {
+                    "ok": True,
+                    "task": f"t{i}",
+                    "task_type": "coding:x",
+                    "A": {"model": "opus"},
+                    "B": {"model": "haiku"},
+                    "answer": {"overall": {"preference": "A_clearly"}},
+                },
+            ]
         r = pairwise.ratings(js, boot=50)["overall"]
         self.assertEqual(r["elo"]["sonnet"], 1000)
         self.assertGreater(r["elo"]["opus"], r["elo"]["sonnet"])
@@ -122,15 +190,27 @@ class Pairwise(unittest.TestCase):
         self.assertEqual(r["record"]["opus"], [11, 1, 0])
 
     def test_each_side_gets_a_worktree_at_start_with_its_patch_and_files(self):
-        t = task_mod.ReplayTask("tr-x", {"checkouts": [{"path": "/Users/dev/app", "repo": "acme/app"}],
-                                         "cwd": "/Users/dev/app"}, {})
-        sb = Recorded(answers=[("git -C /Users/dev/app ls-files", Exec(0, "node_modules/\n.venv/\ndist/\n", "")),
-                               ("git apply --whitespace=nowarn /tmp/b.patch", Exec(1, "", "error: patch failed: a.py:1"))])
-        notes = pairwise.prepare(sb, t, {"a": {"patch": "diff a", "written": {"/tmp/notes.md": "aGk="}},
-                                         "b": {"patch": "diff b", "written": {}}})
-        self.assertTrue(any("git -C /Users/dev/app worktree add --detach /judge/a/repo start" in c for c in sb.commands))
+        t = task_mod.ReplayTask(
+            "tr-x", {"checkouts": [{"path": "/Users/dev/app", "repo": "acme/app"}], "cwd": "/Users/dev/app"}, {}
+        )
+        sb = Recorded(
+            answers=[
+                ("git -C /Users/dev/app ls-files", Exec(0, "node_modules/\n.venv/\ndist/\n", "")),
+                ("git apply --whitespace=nowarn /tmp/b.patch", Exec(1, "", "error: patch failed: a.py:1")),
+            ]
+        )
+        notes = pairwise.prepare(
+            sb,
+            t,
+            {"a": {"patch": "diff a", "written": {"/tmp/notes.md": "aGk="}}, "b": {"patch": "diff b", "written": {}}},
+        )
+        self.assertTrue(
+            any("git -C /Users/dev/app worktree add --detach /judge/a/repo start" in c for c in sb.commands)
+        )
         self.assertTrue(any("ln -sfn /Users/dev/app/node_modules" in c for c in sb.commands))
-        self.assertFalse(any("dist" in c and "ln -sfn" in c for c in sb.commands), "only installed dependencies are linked")
+        self.assertFalse(
+            any("dist" in c and "ln -sfn" in c for c in sb.commands), "only installed dependencies are linked"
+        )
         self.assertEqual(sb.files["/judge/a/written/tmp/notes.md"], b"hi")
         self.assertIn("did not apply", notes["b"])
         self.assertNotIn("a", notes)
@@ -140,8 +220,14 @@ class Pairwise(unittest.TestCase):
 
 class Routing(unittest.TestCase):
     def test_slices_are_the_dimension_values_enough_tasks_share(self):
-        attrs = {f"t{i}": {"task_type": "coding:explore" if i < 12 else "writing:doc",
-                           "complexity": "routine" if i % 2 else "trivial", "repo": "a/b"} for i in range(20)}
+        attrs = {
+            f"t{i}": {
+                "task_type": "coding:explore" if i < 12 else "writing:doc",
+                "complexity": "routine" if i % 2 else "trivial",
+                "repo": "a/b",
+            }
+            for i in range(20)
+        }
         got = routing.slices(attrs)
         self.assertIn({}, got)
         self.assertIn({"task_type": "coding:explore"}, got)
@@ -155,9 +241,20 @@ class Routing(unittest.TestCase):
         for i in range(12):  # the cheap model fails one task in four; the judge agrees
             t = {"task": f"t{i}", "task_type": "coding:x", "complexity": "routine", "repo": "a/b"}
             cheap = 0.0 if i % 4 == 0 else 1.0
-            cells += [{**t, "model": "dear", "score": 1.0, "cost": 2.0}, {**t, "model": "cheap", "score": cheap, "cost": 0.5}]
-            js.append({"ok": True, "task": f"t{i}", "task_type": "coding:x", "A": {"model": "cheap"}, "B": {"model": "dear"},
-                       "answer": {"overall": {"preference": "B_clearly" if cheap == 0 else "tie"}}})
+            cells += [
+                {**t, "model": "dear", "score": 1.0, "cost": 2.0},
+                {**t, "model": "cheap", "score": cheap, "cost": 0.5},
+            ]
+            js.append(
+                {
+                    "ok": True,
+                    "task": f"t{i}",
+                    "task_type": "coding:x",
+                    "A": {"model": "cheap"},
+                    "B": {"model": "dear"},
+                    "answer": {"overall": {"preference": "B_clearly" if cheap == 0 else "tie"}},
+                }
+            )
         rows = routing.evidence(js, cells, boot=200)
         everything = next(r for r in rows if r["slice"] == {})
         self.assertEqual((everything["candidate"], everything["baseline"], everything["tasks"]), ("cheap", "dear", 12))

@@ -57,10 +57,12 @@ def _result_text(tc: dict) -> str:
     return json.dumps(raw) if raw is not None else ""
 
 
-TEXT_PREAMBLE = ("This continues an earlier session between you and the user. The conversation so far is below as a "
-                 "transcript: the user's messages, your replies, and each tool call you made, exactly as you made it, "
-                 "with its result. Long results may be cut where marked. The files and repositories are as they were "
-                 "when the conversation ended. The user's next message follows the transcript; carry on from there.")
+TEXT_PREAMBLE = (
+    "This continues an earlier session between you and the user. The conversation so far is below as a "
+    "transcript: the user's messages, your replies, and each tool call you made, exactly as you made it, "
+    "with its result. Long results may be cut where marked. The files and repositories are as they were "
+    "when the conversation ended. The user's next message follows the transcript; carry on from there."
+)
 
 CHARS_PER_TOKEN = 3  # a text history's budget, in characters per token of the model's window (low: code and JSON)
 _CUT = "\n[… {n:,} characters cut …]\n"
@@ -76,7 +78,7 @@ def _clip(text: str, keep: int | None) -> str:
         return text
     if keep == 0:
         return f"[{len(text):,} characters left out]"
-    return text[: keep // 2] + _CUT.format(n=len(text) - keep) + text[-(keep // 2):]
+    return text[: keep // 2] + _CUT.format(n=len(text) - keep) + text[-(keep // 2) :]
 
 
 def _output(text: str | None) -> str:
@@ -107,11 +109,15 @@ def _items(prefix: dict) -> list[dict]:
     (their reports are their calls' results) and harness housekeeping are left out."""
     events = [e for e in prefix.get("events") or [] if not e.get("isSidechain")]
     last = max((i for i, e in enumerate(events) if e.get("subtype") == "compact_boundary"), default=-1)
-    results = {b.get("toolUseId"): b for e in events for b in e.get("blocks") or []
-               if isinstance(b, dict) and b.get("type") == "tool_result"}
+    results = {
+        b.get("toolUseId"): b
+        for e in events
+        for b in e.get("blocks") or []
+        if isinstance(b, dict) and b.get("type") == "tool_result"
+    }
     calls = _calls_by_block(prefix)
     items, turn = [], 0
-    for e in events[last + 1:]:
+    for e in events[last + 1 :]:
         kind = e.get("kind")
         if kind == "user":
             raw = e.get("text") or ""
@@ -119,22 +125,46 @@ def _items(prefix: dict) -> list[dict]:
             if is_real_user_event(e):
                 turn += 1
                 if text.startswith("This session is being continued from a previous conversation"):
-                    items.append({"kind": "note", "head": "summary of the earlier conversation", "text": text, "turn": turn})
+                    items.append(
+                        {"kind": "note", "head": "summary of the earlier conversation", "text": text, "turn": turn}
+                    )
                 elif text.startswith(("<task-notification>", "<bash-input>", "<bash-stdout>", "<bash-stderr>")):
-                    head = "notification" if text.startswith("<task-notification>") else \
-                        "the user ran in the shell" if text.startswith("<bash-input>") else "shell output"
-                    items.append({"kind": "note", "head": head, "text": _TAG.sub("", text).strip(), "turn": turn,
-                                  "clip": head != "the user ran in the shell"})
+                    head = (
+                        "notification"
+                        if text.startswith("<task-notification>")
+                        else "the user ran in the shell"
+                        if text.startswith("<bash-input>")
+                        else "shell output"
+                    )
+                    items.append(
+                        {
+                            "kind": "note",
+                            "head": head,
+                            "text": _TAG.sub("", text).strip(),
+                            "turn": turn,
+                            "clip": head != "the user ran in the shell",
+                        }
+                    )
                 else:
                     images = sum(1 for b in e.get("blocks") or [] if isinstance(b, dict) and b.get("type") == "image")
-                    extra = f"\n[{images} image{'s' if images > 1 else ''} attached: not in this transcript]" if images else ""
+                    extra = (
+                        f"\n[{images} image{'s' if images > 1 else ''} attached: not in this transcript]"
+                        if images
+                        else ""
+                    )
                     items.append({"kind": "user", "text": text + extra, "turn": turn})
             elif text.startswith("[Request interrupted"):
                 items.append({"kind": "note", "head": "the user interrupted you", "text": "", "turn": turn})
             elif m := _COMMAND.search(raw):
                 args = _ARGS.search(raw)
-                items.append({"kind": "note", "head": f"the user ran {m.group(1).strip()} {args.group(1).strip() if args else ''}".strip(),
-                              "text": "", "turn": turn})
+                items.append(
+                    {
+                        "kind": "note",
+                        "head": f"the user ran {m.group(1).strip()} {args.group(1).strip() if args else ''}".strip(),
+                        "text": "",
+                        "turn": turn,
+                    }
+                )
             elif "<local-command-stdout>" in raw:
                 out = _TAG.sub("", text).strip()
                 if out:
@@ -158,9 +188,16 @@ def _items(prefix: dict) -> list[dict]:
                     done = calls.get(b.get("id")) or []
                     result = "\n".join(_output(_result_text(c)) for c in done)
                     error = any((c.get("result") or {}).get("isError") for c in done)
-                items.append({"kind": "call", "name": b.get("name") or "",
-                              "input": inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False),
-                              "result": result, "error": error, "turn": turn})
+                items.append(
+                    {
+                        "kind": "call",
+                        "name": b.get("name") or "",
+                        "input": inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False),
+                        "result": result,
+                        "error": error,
+                        "turn": turn,
+                    }
+                )
     return items
 
 
@@ -175,7 +212,10 @@ def _render(item: dict) -> str:
     head = f"[you called {item['name']}]\n{_clip(item['input'], item.get('input_keep'))}"
     if item.get("keep") == 0:
         return head + "\n[result left out for length]"
-    return head + f"\n[result{' (error)' if item['error'] else ''}]\n{_clip(item['result'], item.get('keep')) or '(empty)'}"
+    return (
+        head
+        + f"\n[result{' (error)' if item['error'] else ''}]\n{_clip(item['result'], item.get('keep')) or '(empty)'}"
+    )
 
 
 def text_history(prefix: dict, budget: int) -> tuple[str, dict]:
@@ -189,8 +229,15 @@ def text_history(prefix: dict, budget: int) -> tuple[str, dict]:
     total = sum(sizes)
     last_turn = max((i["turn"] for i in items), default=0)
     older = [n for n, i in enumerate(items) if i["turn"] < last_turn]
-    stats = {"budget": budget, "items": len(items), "whole_chars": total, "results_cut": 0, "results_left_out": 0,
-             "inputs_cut": 0, "items_left_out": 0}
+    stats = {
+        "budget": budget,
+        "items": len(items),
+        "whole_chars": total,
+        "results_cut": 0,
+        "results_left_out": 0,
+        "inputs_cut": 0,
+        "items_left_out": 0,
+    }
 
     def set_(n: int, key: str, value: int) -> None:
         nonlocal total
@@ -221,9 +268,12 @@ def text_history(prefix: dict, budget: int) -> tuple[str, dict]:
         dropped += 1
     gone = set(older[:dropped])
     keep_items = [i for n, i in enumerate(items) if n not in gone]
-    stats.update(results_cut=sum(1 for i in items if i["kind"] == "call" and i.get("keep")),
-                 results_left_out=sum(1 for i in items if i["kind"] == "call" and i.get("keep") == 0),
-                 inputs_cut=sum(1 for i in items if i.get("input_keep")), items_left_out=dropped)
+    stats.update(
+        results_cut=sum(1 for i in items if i["kind"] == "call" and i.get("keep")),
+        results_left_out=sum(1 for i in items if i["kind"] == "call" and i.get("keep") == 0),
+        inputs_cut=sum(1 for i in items if i.get("input_keep")),
+        items_left_out=dropped,
+    )
     body = "\n\n".join(_render(i) for i in keep_items)
     if dropped:
         body = f"[the earliest {dropped:,} items of the conversation are left out for length]\n\n" + body

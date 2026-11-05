@@ -49,6 +49,7 @@ class Call:
 @dataclass
 class Turn:
     """A main-thread turn: a developer's message, and what the agent did with it."""
+
     idx: int  # its place among the session's turns, from 0
     request_id: str
     ts: float | None
@@ -60,6 +61,7 @@ class Turn:
 @dataclass
 class Run:
     """A subagent's run: its own conversation, from the brief it was given."""
+
     agent_id: str
     brief: str
     report: str  # its last words: what the main thread read back
@@ -121,9 +123,13 @@ def edit_pairs(i: dict) -> list[tuple[str, str, bool]] | None:
     them: Claude Code's `old_string`/`new_string` (MultiEdit: a list of them,
     `edits`), opencode's `oldString`/`newString`/`replaceAll`, pi's
     `oldText`/`newText`. None when one names no old or new text."""
+
     def pair(e: dict) -> tuple:
-        return (_given(e, "old_string", "oldString", "oldText"), _given(e, "new_string", "newString", "newText"),
-                bool(e.get("replace_all") or e.get("replaceAll")))
+        return (
+            _given(e, "old_string", "oldString", "oldText"),
+            _given(e, "new_string", "newString", "newText"),
+            bool(e.get("replace_all") or e.get("replaceAll")),
+        )
 
     pairs = [pair(e) for e in i["edits"] if isinstance(e, dict)] if isinstance(i.get("edits"), list) else [pair(i)]
     return pairs if all(isinstance(old, str) and isinstance(new, str) for old, new, _ in pairs) else None
@@ -225,14 +231,27 @@ class Document:
         for i, tc in enumerate(doc.get("toolCalls") or []):
             result = tc.get("result") or {}
             parent = tc.get("parentId")
-            text, code, process = exec_result(result.get("raw")) if parent else (result_text(result.get("raw")), None, None)
+            text, code, process = (
+                exec_result(result.get("raw")) if parent else (result_text(result.get("raw")), None, None)
+            )
             process = process if tc.get("name") == "exec_command" else None  # a poll leaves no process of its own
-            calls.append(Call(
-                id=tc.get("id") or "", name=tc.get("name") or "", action=tc.get("action") or "",
-                input=tc.get("input") if isinstance(tc.get("input"), (dict, str)) else {},
-                result=text, is_error=bool(result.get("isError")),
-                ts=unix(tc.get("ts")), agent=agent_of.get(parent or tc.get("id")), order=i,
-                parent=parent, exit_code=code, left_running=process is not None, process=process))
+            calls.append(
+                Call(
+                    id=tc.get("id") or "",
+                    name=tc.get("name") or "",
+                    action=tc.get("action") or "",
+                    input=tc.get("input") if isinstance(tc.get("input"), (dict, str)) else {},
+                    result=text,
+                    is_error=bool(result.get("isError")),
+                    ts=unix(tc.get("ts")),
+                    agent=agent_of.get(parent or tc.get("id")),
+                    order=i,
+                    parent=parent,
+                    exit_code=code,
+                    left_running=process is not None,
+                    process=process,
+                )
+            )
         # In the order they ran: the rebuild writes the main thread's first, then
         # each subagent's, so time decides and the document breaks ties.
         self.calls = sorted(calls, key=lambda c: (c.ts if c.ts is not None else float("inf"), c.order))
@@ -272,8 +291,9 @@ class Document:
             elif e.get("kind") == "assistant" and out:
                 if said := text_of(e).strip():
                     out[-1].agent = said
-                out[-1].calls += [c for b in e.get("blocks") or [] if b.get("type") == "tool_use"
-                                  for c in by_id.get(b.get("id"), [])]
+                out[-1].calls += [
+                    c for b in e.get("blocks") or [] if b.get("type") == "tool_use" for c in by_id.get(b.get("id"), [])
+                ]
         return out
 
     def run(self, agent_id: str) -> Run:
@@ -288,12 +308,23 @@ class Document:
                 report = said
         meta = next((s for s in self.subagents if s.get("agentId") == agent_id), {})
         spawn = next((c for c in self.calls if meta and c.id == meta.get("toolUseId")), None)
-        return Run(agent_id, brief or meta.get("description") or "", report,
-                   [c for c in self.calls if c.agent == agent_id], spawn)
+        return Run(
+            agent_id,
+            brief or meta.get("description") or "",
+            report,
+            [c for c in self.calls if c.agent == agent_id],
+            spawn,
+        )
 
     def _opening(self, agent: str | None, request_id: str) -> dict | None:
-        return next((e for e in self.events if e.get("kind") == "user" and e.get("requestId") == request_id
-                     and e.get("agentId") == agent), None)
+        return next(
+            (
+                e
+                for e in self.events
+                if e.get("kind") == "user" and e.get("requestId") == request_id and e.get("agentId") == agent
+            ),
+            None,
+        )
 
     def span(self, agent_id: str, first_request_id: str, last_request_id: str, openings: set[str]) -> Span:
         """A candidate's calls (`tr_candidates`): the ones before it and its own.
@@ -304,11 +335,22 @@ class Document:
         first = self._opening(None, first_request_id)
         last = self._opening(None, last_request_id)
         if not first or not last:
-            raise SpanError(f"the task's first or last request is not in the session ({first_request_id}, {last_request_id})")
+            raise SpanError(
+                f"the task's first or last request is not in the session ({first_request_id}, {last_request_id})"
+            )
         start, after = unix(first.get("ts")), unix(last.get("ts"))
-        nxt = next((unix(e.get("ts")) for e in self.events
-                    if e.get("kind") == "user" and not e.get("agentId") and e.get("requestId") in openings
-                    and e.get("requestId") != last_request_id and (unix(e.get("ts")) or 0) > (after or 0)), None)
+        nxt = next(
+            (
+                unix(e.get("ts"))
+                for e in self.events
+                if e.get("kind") == "user"
+                and not e.get("agentId")
+                and e.get("requestId") in openings
+                and e.get("requestId") != last_request_id
+                and (unix(e.get("ts")) or 0) > (after or 0)
+            ),
+            None,
+        )
         end = nxt if nxt is not None else float("inf")
         before = [c for c in self.calls if c.ts is not None and start is not None and c.ts < start]
         task = [c for c in self.calls if c.ts is not None and start is not None and start <= c.ts < end]

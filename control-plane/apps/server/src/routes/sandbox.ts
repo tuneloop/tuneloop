@@ -70,21 +70,17 @@ function saveSchema(offered: readonly string[]) {
   return z.object({
     provider: z
       .enum(SANDBOX_PROVIDERS, { errorMap: () => ({ message: `one of ${SANDBOX_PROVIDERS.join(', ')}` }) })
-      .refine((p) => offered.includes(p), (p) => ({
-        message: `this deployment does not offer ${p} sandboxes; it offers ${offered.join(', ')}`,
-      })),
-    modalTokenId: optional(
-      z.string().trim().min(1).max(128).regex(/^\S+$/, 'a Modal token id, such as ak-…'),
-    ),
+      .refine(
+        (p) => offered.includes(p),
+        (p) => ({
+          message: `this deployment does not offer ${p} sandboxes; it offers ${offered.join(', ')}`,
+        }),
+      ),
+    modalTokenId: optional(z.string().trim().min(1).max(128).regex(/^\S+$/, 'a Modal token id, such as ak-…')),
     modalTokenSecret: optional(z.string().trim().min(1).max(256).regex(/^\S+$/, 'a Modal token secret, such as as-…')),
     modalRegistrySecret: optional(z.string().trim().min(1).max(64, MODAL_NAME_HINT).regex(MODAL_NAME, MODAL_NAME_HINT)),
     baseImage: optional(z.string().trim().min(1).max(512, IMAGE_HINT).regex(IMAGE_REFERENCE, IMAGE_HINT)),
-    maxSandboxes: z
-      .number({ invalid_type_error: WHOLE })
-      .int(WHOLE)
-      .min(1, WHOLE)
-      .max(100, WHOLE)
-      .default(4),
+    maxSandboxes: z.number({ invalid_type_error: WHOLE }).int(WHOLE).min(1, WHOLE).max(100, WHOLE).default(4),
     miningModel: z
       .string({ required_error: 'choose the model mining asks' })
       .trim()

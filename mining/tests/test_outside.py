@@ -35,21 +35,26 @@ class Scripted:
 
 
 def test_code_runs_and_outside_paths_go_to_the_model_tests_and_known_calls_do_not():
-    calls = [shell("python3 - <<'PY'\nimport sqlite3\nPY", tid="code"),
-             shell("npx tsx probe.ts db.sqlite", tid="tsx"),
-             shell("uv run pytest -q", tid="tests"),
-             shell("psql -c 'select 1'", tid="rules"),  # the rules record it already
-             shell("jq . ~/.claude/projects/x.jsonl | head", tid="home"),
-             shell("grep -n foo /Users/b/projects/aivue/src/a.ts", tid="project"),
-             shell("cat ~/.aws/credentials", tid="secret"),  # never recorded, so never asked about
-             shell("ls", tid="plain")]
+    calls = [
+        shell("python3 - <<'PY'\nimport sqlite3\nPY", tid="code"),
+        shell("npx tsx probe.ts db.sqlite", tid="tsx"),
+        shell("uv run pytest -q", tid="tests"),
+        shell("psql -c 'select 1'", tid="rules"),  # the rules record it already
+        shell("jq . ~/.claude/projects/x.jsonl | head", tid="home"),
+        shell("grep -n foo /Users/b/projects/aivue/src/a.ts", tid="project"),
+        shell("cat ~/.aws/credentials", tid="secret"),  # never recorded, so never asked about
+        shell("ls", tid="plain"),
+    ]
     assert [c["call"].id for c in candidates(calls, PROJECT)] == ["code", "tsx", "home"]
 
 
 def test_a_path_outside_the_checkout_is_outside_and_a_toolchains_folder_is_not():
-    assert outside_paths("cat /Users/b/projects/aivue/a.rs /Users/b/projects/litellm/r.py "
-                         "$HOME/.tuneloop/tuneloop.sqlite ~/.cargo/bin/x", PROJECT.roots, "/Users/b") \
-        == ["/Users/b/projects/litellm/r.py", "/Users/b/.tuneloop/tuneloop.sqlite"]
+    assert outside_paths(
+        "cat /Users/b/projects/aivue/a.rs /Users/b/projects/litellm/r.py "
+        "$HOME/.tuneloop/tuneloop.sqlite ~/.cargo/bin/x",
+        PROJECT.roots,
+        "/Users/b",
+    ) == ["/Users/b/projects/litellm/r.py", "/Users/b/.tuneloop/tuneloop.sqlite"]
 
 
 def test_a_file_the_session_wrote_is_not_outside_and_its_source_is_read():
@@ -61,14 +66,22 @@ def test_a_file_the_session_wrote_is_not_outside_and_its_source_is_read():
 def test_a_heredoc_written_script_is_read_too():
     files = Files()
     files.see(shell("cd /tmp/s && cat > probe.ts <<'TS'\nimport { openDb } from './db'\nTS"), "/x")
-    assert files.scripts(shell("cd /tmp/s && npx tsx probe.ts"), "/x") == {"/tmp/s/probe.ts": "import { openDb } from './db'\n"}
+    assert files.scripts(shell("cd /tmp/s && npx tsx probe.ts"), "/x") == {
+        "/tmp/s/probe.ts": "import { openDb } from './db'\n"
+    }
 
 
 def test_rules_settle_the_clear_writes():
-    cases = {"gh pr view 3": False, "kubectl get pods -n x": False, "curl -s https://api.x.io/v1/a": False,
-             "curl -X POST https://api.x.io/v1/a -d '{}'": None, "git push -u origin feat": True,
-             "gh api repos/o/r/pulls/3": False, "gh api -X PATCH repos/o/r/pulls/3 -f title=x": True,
-             "kubectl exec db-0 -- sh -c 'ls'": None}
+    cases = {
+        "gh pr view 3": False,
+        "kubectl get pods -n x": False,
+        "curl -s https://api.x.io/v1/a": False,
+        "curl -X POST https://api.x.io/v1/a -d '{}'": None,
+        "git push -u origin feat": True,
+        "gh api repos/o/r/pulls/3": False,
+        "gh api -X PATCH repos/o/r/pulls/3 -f title=x": True,
+        "kubectl exec db-0 -- sh -c 'ls'": None,
+    }
     got = {c: write_settled(shell(c), rules.outside("Bash", "shell", c)) for c in cases}
     assert got == cases
     fetch = tool("WebFetch", {"url": "https://x.io"})
@@ -78,11 +91,26 @@ def test_rules_settle_the_clear_writes():
 
 
 def test_the_model_is_asked_about_calls_not_yet_classified_and_its_findings_come_back():
-    calls = [shell("python3 probe.py", "rows: 12", tid="a"), shell("node -e 'x'", "1", tid="b"),
-             shell("kubectl exec db-0 -- sh -c './fix.sh'", "fixed 3", tid="k")]
-    model = Scripted({"calls": [{"id": "a", "outside": True, "kind": "local-db", "write": False,
-                                 "what": "~/.tuneloop/tuneloop.sqlite", "why": "opens it"}]},
-                     {"calls": [{"id": "k", "write": True, "why": "an update"}]})
+    calls = [
+        shell("python3 probe.py", "rows: 12", tid="a"),
+        shell("node -e 'x'", "1", tid="b"),
+        shell("kubectl exec db-0 -- sh -c './fix.sh'", "fixed 3", tid="k"),
+    ]
+    model = Scripted(
+        {
+            "calls": [
+                {
+                    "id": "a",
+                    "outside": True,
+                    "kind": "local-db",
+                    "write": False,
+                    "what": "~/.tuneloop/tuneloop.sqlite",
+                    "why": "opens it",
+                }
+            ]
+        },
+        {"calls": [{"id": "k", "write": True, "why": "an update"}]},
+    )
     got = classify(model, PROJECT, calls, classified={"b"}, judged=set())
     assert [(f["tool_id"], f["kind"], f["outside"]) for f in got.classes] == [("a", "local-db-read", True)]
     assert [(w["tool_id"], w["write"]) for w in got.writes] == [("k", True)]
@@ -93,8 +121,11 @@ def test_the_model_is_asked_about_calls_not_yet_classified_and_its_findings_come
 
 def test_what_goes_to_the_model_is_redacted_and_a_call_that_shows_a_key_never_goes():
     model = Scripted({"calls": []})
-    calls = [write("/Users/b/projects/aivue/x.py", "KEY = 'sk-ant-abcdefghijklmnopqrstuvwxyz'\n"),
-             shell("python3 x.py", "ok", tid="a"), shell("python3 y.py", "token sk-ant-abcdefghijklmnopqrstuvwxyz", tid="b")]
+    calls = [
+        write("/Users/b/projects/aivue/x.py", "KEY = 'sk-ant-abcdefghijklmnopqrstuvwxyz'\n"),
+        shell("python3 x.py", "ok", tid="a"),
+        shell("python3 y.py", "token sk-ant-abcdefghijklmnopqrstuvwxyz", tid="b"),
+    ]
     classify(model, PROJECT, calls, set(), set())
     assert "x.py" in model.asked[0]["prompt"] and "y.py" not in model.asked[0]["prompt"]
     assert "sk-ant-abcdefghijklmnopqrstuvwxyz" not in model.asked[0]["prompt"]
@@ -102,19 +133,28 @@ def test_what_goes_to_the_model_is_redacted_and_a_call_that_shows_a_key_never_go
 
 def test_a_batch_the_model_declines_is_asked_one_call_at_a_time():
     calls = [shell("python3 a.py", tid="a"), shell("python3 b.py", tid="b")]
-    model = Scripted(Declined("declined"),
-                     {"calls": [{"id": "a", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}]},
-                     Declined("declined"))
+    model = Scripted(
+        Declined("declined"),
+        {"calls": [{"id": "a", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}]},
+        Declined("declined"),
+    )
     got = classify(model, PROJECT, calls, set(), set())
     assert [(f["tool_id"], f["outside"], f["why"]) for f in got.classes] == [
-        ("a", False, "edits"), ("b", False, "the model declined to classify it")]
+        ("a", False, "edits"),
+        ("b", False, "the model declined to classify it"),
+    ]
 
 
 def test_a_call_the_answer_leaves_out_is_a_failure_to_ask_again_not_a_silence():
-    calls = [shell("python3 a.py", tid="a"), shell("python3 b.py", tid="b"),
-             shell("kubectl exec db-0 -- sh -c './fix.sh'", "fixed", tid="k")]
-    model = Scripted({"calls": [{"id": "a", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}]},
-                     {"calls": []})
+    calls = [
+        shell("python3 a.py", tid="a"),
+        shell("python3 b.py", tid="b"),
+        shell("kubectl exec db-0 -- sh -c './fix.sh'", "fixed", tid="k"),
+    ]
+    model = Scripted(
+        {"calls": [{"id": "a", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}]},
+        {"calls": []},
+    )
     got = classify(model, PROJECT, calls, set(), set())
     assert [f["tool_id"] for f in got.classes] == ["a"]
     assert got.writes == []
@@ -124,15 +164,29 @@ def test_a_call_the_answer_leaves_out_is_a_failure_to_ask_again_not_a_silence():
 def test_a_script_the_session_trimmed_is_read_as_trimmed():
     files = Files()
     files.see(write("/tmp/s/probe.py", "import sqlite3\nprint(1)\n"), "/x")
-    files.see(Call("e", "Edit", "file_write", {"file_path": "/tmp/s/probe.py", "old_string": "import sqlite3\n",
-                                                "new_string": ""}, "", False, 0.0, None, 0), "/x")
+    files.see(
+        Call(
+            "e",
+            "Edit",
+            "file_write",
+            {"file_path": "/tmp/s/probe.py", "old_string": "import sqlite3\n", "new_string": ""},
+            "",
+            False,
+            0.0,
+            None,
+            0,
+        ),
+        "/x",
+    )
     assert files.scripts(shell("python3 /tmp/s/probe.py"), "/x") == {"/tmp/s/probe.py": "print(1)\n"}
 
 
 def test_a_shell_line_is_settled_by_every_part_of_it_not_its_first():
-    cases = {"kubectl get deployments && kubectl apply -f deploy.yaml": True,
-             "kubectl get pods && kubectl describe pod web-0": False,
-             "kubectl get pods; kubectl exec db-0 -- sh -c './fix.sh'": None}
+    cases = {
+        "kubectl get deployments && kubectl apply -f deploy.yaml": True,
+        "kubectl get pods && kubectl describe pod web-0": False,
+        "kubectl get pods; kubectl exec db-0 -- sh -c './fix.sh'": None,
+    }
     got = {c: write_settled(shell(c), rules.outside("Bash", "shell", c)) for c in cases}
     assert got == cases
 
@@ -144,5 +198,6 @@ def test_a_lookup_first_doesnt_settle_the_rest_of_a_line():
 
 def test_a_codex_command_is_its_cmd():
     from tuneloop_mining.session import command_of
+
     codex = Call("e1:0", "exec_command", "shell", {"cmd": "git push", "workdir": "/r"}, "", False, 1.0, None, 0)
     assert command_of(codex) == "git push"

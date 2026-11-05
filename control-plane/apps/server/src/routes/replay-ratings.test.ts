@@ -21,14 +21,22 @@ async function setUp(who: Session) {
   const credential = { kind: 'bedrock_bearer', token: { nonce: '00', ciphertext: '00', key_version: 1 } }
   await publishSnapshot(h.db, {
     orgId: who.orgId,
-    compiled: { providers: [{ id: 'bedrock', type: 'bedrock', credential, models: ['claude-opus-5-5', 'claude-haiku-5-5'] }] },
+    compiled: {
+      providers: [{ id: 'bedrock', type: 'bedrock', credential, models: ['claude-opus-5-5', 'claude-haiku-5-5'] }],
+    },
     publishedBy: who.userId,
     label: null,
   })
   const res = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
-    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test', miningModel: OPUS, maxSandboxes: 4 },
+    payload: {
+      provider: 'modal',
+      modalTokenId: 'ak-test',
+      modalTokenSecret: 'as-test',
+      miningModel: OPUS,
+      maxSandboxes: 4,
+    },
   })
   if (res.statusCode !== 200) throw new Error(`setting up failed: ${res.statusCode} ${res.body}`)
 }
@@ -36,10 +44,10 @@ async function setUp(who: Session) {
 /** A dataset of two tasks, one routine and one substantial, and a run of Opus and Haiku on both, graded and judged. */
 async function judged(who: Session) {
   const { orgId } = who
-  await h.db.run(`INSERT INTO datasets (org_id, id, name, created_by, size, status) VALUES ($1, 'ds_rated', 'Rated', $2, 2, 'done')`, [
-    orgId,
-    who.userId,
-  ])
+  await h.db.run(
+    `INSERT INTO datasets (org_id, id, name, created_by, size, status) VALUES ($1, 'ds_rated', 'Rated', $2, 2, 'done')`,
+    [orgId, who.userId],
+  )
   for (const [task, cx] of [
     ['tr-a', 'routine'],
     ['tr-b', 'substantial'],
@@ -80,7 +88,9 @@ async function judged(who: Session) {
     [orgId, side(HAIKU), side(OPUS), OPUS, JSON.stringify({ correctness: { preference: 'B', evidence: 'ran both' } })],
   )
   const rating = (elo: Record<string, number>) =>
-    Object.fromEntries(Object.entries(elo).map(([s, e]) => [s, { elo: e, low: e - 40, high: e + 40, wins: 1, ties: 0, losses: 1 }]))
+    Object.fromEntries(
+      Object.entries(elo).map(([s, e]) => [s, { elo: e, low: e - 40, high: e + 40, wins: 1, ties: 0, losses: 1 }]),
+    )
   for (const [metric, scope, elo, at] of [
     ['combined', 'overall', { [side(OPUS)]: 1050, [side(HAIKU)]: 990 }, "now() - interval '1 day'"],
     ['combined', 'overall', { [side(OPUS)]: 1080, [side(HAIKU)]: 960 }, 'now()'],
@@ -101,7 +111,12 @@ async function judged(who: Session) {
       side(OPUS),
       side(HAIKU),
       JSON.stringify(quantiles),
-      JSON.stringify({ pairwise: -10, per_cell: -3, judge: { wins: 2, ties: 6, losses: 4 }, scores: { baseline: 0.9, candidate: 0.65 } }),
+      JSON.stringify({
+        pairwise: -10,
+        per_cell: -3,
+        judge: { wins: 2, ties: 6, losses: 4 },
+        scores: { baseline: 0.9, candidate: 0.65 },
+      }),
       JSON.stringify({ baseline: 2, candidate: 0.3, savings: 0.85 }),
     ],
   )
@@ -123,7 +138,11 @@ describe("a dataset's replay", () => {
   it('has the latest ratings per metric and scope, the routing evidence, and each side’s stats and scores', async () => {
     const d = (await as(h.app, owner, { method: 'GET', url: '/api/datasets/ds_rated' })).json()
     expect(d.replay.ratings.combined.overall[side(OPUS)].elo).toBe(1080)
-    expect(d.replay.ratings.combined['complexity:routine'][side(HAIKU)]).toMatchObject({ elo: 1000, low: 960, high: 1040 })
+    expect(d.replay.ratings.combined['complexity:routine'][side(HAIKU)]).toMatchObject({
+      elo: 1000,
+      low: 960,
+      high: 1040,
+    })
     expect(d.replay.routing).toEqual([
       expect.objectContaining({ slice: {}, baseline: side(OPUS), candidate: side(HAIKU), tasks: 12, gap: -5 }),
     ])
@@ -137,7 +156,9 @@ describe("a dataset's replay", () => {
       costPerTask: 0.3,
       secondsPerTask: 150,
     })
-    expect(d.replay.stats.byComplexity.routine.map((s: { side: string; meanScore: number }) => [s.side, s.meanScore])).toEqual([
+    expect(
+      d.replay.stats.byComplexity.routine.map((s: { side: string; meanScore: number }) => [s.side, s.meanScore]),
+    ).toEqual([
       [side(OPUS), 1],
       [side(HAIKU), 0.9],
     ])

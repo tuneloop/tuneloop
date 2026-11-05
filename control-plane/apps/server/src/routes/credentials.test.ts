@@ -47,10 +47,7 @@ beforeEach(() => {
   h.validator.seen = []
 })
 
-async function addProvider(
-  session: Session,
-  overrides: Record<string, unknown> = {},
-): Promise<string> {
+async function addProvider(session: Session, overrides: Record<string, unknown> = {}): Promise<string> {
   const res = await as(h.app, session, {
     method: 'POST',
     url: '/api/providers',
@@ -113,9 +110,7 @@ describe('a credential never comes back', () => {
       expect(body).not.toContain(ciphertext)
       // The nonce alone is not material, but it is half of a blob and there is
       // no reason for it to travel either.
-      expect(body).not.toContain(
-        (stored as Extract<SealedCredential, { kind: 'api_key' }>).key.nonce,
-      )
+      expect(body).not.toContain((stored as Extract<SealedCredential, { kind: 'api_key' }>).key.nonce)
     }
   })
 
@@ -144,9 +139,7 @@ describe('a credential never comes back', () => {
 
     const draft = await as(h.app, owner, { method: 'GET', url: '/api/config/draft' })
     const rows = (draft.json() as any).rows.providers.find((p: any) => p.id === providerId)
-    const compiled = (draft.json() as any).compiled.providers.find(
-      (p: any) => p.id === rows.providerKey,
-    )
+    const compiled = (draft.json() as any).compiled.providers.find((p: any) => p.id === rows.providerKey)
     expect(compiled.credential).toEqual({
       kind: 'aws',
       access_key: '<sealed>',
@@ -173,12 +166,9 @@ describe('the organization binding', () => {
     expect(() => openCredential(key, other.orgId, stored)).toThrow(/would not open/)
   })
 
-  it('refuses to touch another organization\'s provider', async () => {
+  it("refuses to touch another organization's provider", async () => {
     const providerId = await addProvider(owner)
-    for (const url of [
-      `/api/providers/${providerId}/credential`,
-      `/api/providers/${providerId}/credential/delete`,
-    ]) {
+    for (const url of [`/api/providers/${providerId}/credential`, `/api/providers/${providerId}/credential/delete`]) {
       const res = await as(h.app, other, {
         method: 'POST',
         url,
@@ -280,10 +270,10 @@ describe('publishing checks that the material opens', () => {
       kind: 'api_key',
       key: 'sk-sealed-elsewhere',
     })
-    await h.db.run(
-      `UPDATE org_providers SET credential = $2, credential_key_version = 1 WHERE id = $1`,
-      [providerId, JSON.stringify(foreign)],
-    )
+    await h.db.run(`UPDATE org_providers SET credential = $2, credential_key_version = 1 WHERE id = $1`, [
+      providerId,
+      JSON.stringify(foreign),
+    ])
 
     const before = await as(h.app, owner, { method: 'GET', url: '/api/config/versions' })
     const res = await as(h.app, owner, { method: 'POST', url: '/api/config/publish', payload: {} })
@@ -303,10 +293,9 @@ describe('publishing checks that the material opens', () => {
     expect(dry.json().ok).toBe(false)
     expect((dry.json().errors as any[]).some((e) => e.kind === 'CredentialWillNotOpen')).toBe(true)
 
-    await h.db.run(
-      `UPDATE org_providers SET credential = NULL, credential_key_version = NULL WHERE id = $1`,
-      [providerId],
-    )
+    await h.db.run(`UPDATE org_providers SET credential = NULL, credential_key_version = NULL WHERE id = $1`, [
+      providerId,
+    ])
   })
 
   it('reports one refusal per provider, not one per leg', async () => {
@@ -321,19 +310,18 @@ describe('publishing checks that the material opens', () => {
       secretKey: 'B',
       sessionToken: 'C',
     })
-    await h.db.run(
-      `UPDATE org_providers SET credential = $2, credential_key_version = 1 WHERE id = $1`,
-      [providerId, JSON.stringify(foreign)],
-    )
+    await h.db.run(`UPDATE org_providers SET credential = $2, credential_key_version = 1 WHERE id = $1`, [
+      providerId,
+      JSON.stringify(foreign),
+    ])
 
     const res = await as(h.app, owner, { method: 'POST', url: '/api/config/publish', payload: {} })
     const refusals = (res.json().errors as any[]).filter((e) => e.kind === 'CredentialWillNotOpen')
     expect(refusals).toHaveLength(1)
 
-    await h.db.run(
-      `UPDATE org_providers SET credential = NULL, credential_key_version = NULL WHERE id = $1`,
-      [providerId],
-    )
+    await h.db.run(`UPDATE org_providers SET credential = NULL, credential_key_version = NULL WHERE id = $1`, [
+      providerId,
+    ])
   })
 
   it('lets a good credential through', async () => {
@@ -367,7 +355,6 @@ describe('clearing', () => {
     expect(row!.credential).toBeNull()
     expect(row!.credentialKeyVersion).toBeNull()
   })
-
 })
 
 describe('a deployment with no master key', () => {

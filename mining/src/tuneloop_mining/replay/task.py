@@ -67,11 +67,19 @@ def recordings(read: Read, task: ReplayTask) -> list[dict]:
             args = raw
         shell = isinstance(args, dict) and isinstance(args.get("command") or args.get("cmd"), (str, list))
         command = args.get("command") or args.get("cmd") if shell else None
-        out.append({"turn": c.get("turn"), "kind": c["kind"], "tool": c.get("detail"), "write": c.get("write"),
-                    "error": c.get("error"), "shell": shell,
-                    "input": " ".join(command) if isinstance(command, list) else command if shell else raw,
-                    "scripts": {p: text(read, sha) for p, sha in (c.get("scripts") or {}).items()},
-                    "output": text(read, c.get("output_blob"))})
+        out.append(
+            {
+                "turn": c.get("turn"),
+                "kind": c["kind"],
+                "tool": c.get("detail"),
+                "write": c.get("write"),
+                "error": c.get("error"),
+                "shell": shell,
+                "input": " ".join(command) if isinstance(command, list) else command if shell else raw,
+                "scripts": {p: text(read, sha) for p, sha in (c.get("scripts") or {}).items()},
+                "output": text(read, c.get("output_blob")),
+            }
+        )
     return out
 
 

@@ -35,14 +35,26 @@ def replay_one(ctx: cell_mod.Context, claimed: db.Cell, runner=cell_mod.run) -> 
         return f"{name}: waiting ({out.error})"
     if out.status == "lost":
         return f"{name}: lost its lease"
-    written = db.finish_cell(ctx.conn, claimed, status=out.status, seconds=round(time.time() - t0, 1),
-                             stopped_reason=out.stopped_reason, error=out.error, detail=out.detail, blobs=out.blobs,
-                             costs=db.spend(ctx.conn, claimed.org_id, claimed.id), score=out.score,
-                             verdict=out.verdict, checks=out.checks)
+    written = db.finish_cell(
+        ctx.conn,
+        claimed,
+        status=out.status,
+        seconds=round(time.time() - t0, 1),
+        stopped_reason=out.stopped_reason,
+        error=out.error,
+        detail=out.detail,
+        blobs=out.blobs,
+        costs=db.spend(ctx.conn, claimed.org_id, claimed.id),
+        score=out.score,
+        verdict=out.verdict,
+        checks=out.checks,
+    )
     graded = f", {out.verdict}" + (f" {out.score:.2f}" if out.score is not None else "") if out.verdict else ""
-    return f"{name}: {out.status}{graded}" \
-        + (f" ({out.stopped_reason or out.error})" if out.stopped_reason or out.error else "") \
+    return (
+        f"{name}: {out.status}{graded}"
+        + (f" ({out.stopped_reason or out.error})" if out.stopped_reason or out.error else "")
         + ("" if written else ", but its lease lapsed first")
+    )
 
 
 def close(conn, boot: int = routing.BOOT) -> dict[str, list[tuple[str, str]]]:
@@ -58,9 +70,14 @@ def context(conn, settings, blobs, key: ConfigKey | None) -> cell_mod.Context:
             raise RuntimeError("TUNELOOP_CONFIG_KEY is not set, so the Mining key cannot be opened")
         return key.open(setup.mining_key, setup.org_id)
 
-    return cell_mod.Context(conn=conn, blobs=blobs, gateway_url=settings.gateway_url,
-                            provider_of=lambda setup: provider_for_setup(setup, key), mining_key_of=mining_key_of,
-                            document_of=cell_mod.router_document_of(settings.router, settings.database_url))
+    return cell_mod.Context(
+        conn=conn,
+        blobs=blobs,
+        gateway_url=settings.gateway_url,
+        provider_of=lambda setup: provider_for_setup(setup, key),
+        mining_key_of=mining_key_of,
+        document_of=cell_mod.router_document_of(settings.router, settings.database_url),
+    )
 
 
 def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: int = 2, interval: float = 30.0) -> None:

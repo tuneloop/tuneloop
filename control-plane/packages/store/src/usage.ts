@@ -518,11 +518,7 @@ function params(orgId: string, window: UsageWindow): unknown[] {
   return [orgId, window.from, window.to]
 }
 
-export async function usageSummary(
-  db: DB,
-  orgId: string,
-  window: UsageWindow,
-): Promise<UsageSummary> {
+export async function usageSummary(db: DB, orgId: string, window: UsageWindow): Promise<UsageSummary> {
   const row = await db.get<RawTokens & Record<string, number | null>>(
     `SELECT count(*)::int AS requests,
             count(*) FILTER (WHERE status >= 400)::int AS errors,
@@ -697,11 +693,7 @@ export async function usageByKey(db: DB, orgId: string, window: UsageWindow): Pr
  * price. Naming the models is what turns "142 requests could not be priced"
  * into a change somebody can make.
  */
-export async function unpricedReasons(
-  db: DB,
-  orgId: string,
-  window: UsageWindow,
-): Promise<UnpricedReason[]> {
+export async function unpricedReasons(db: DB, orgId: string, window: UsageWindow): Promise<UnpricedReason[]> {
   const rows = await db.all<Record<string, unknown>>(
     `SELECT coalesce(cost_absent, '(unrecorded)') AS reason,
             count(*)::int AS requests,
@@ -758,8 +750,6 @@ export async function recentRequests(
         ${cursor ? 'AND (received_at, id) < ($4, $5)' : ''}
       ORDER BY received_at DESC, id DESC
       LIMIT ${limit}`,
-    cursor
-      ? [...params(orgId, window), cursor.receivedAt, cursor.id]
-      : params(orgId, window),
+    cursor ? [...params(orgId, window), cursor.receivedAt, cursor.id] : params(orgId, window),
   )
 }

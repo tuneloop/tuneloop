@@ -29,8 +29,12 @@ describe('reading a blob from the gateway', () => {
   })
 
   it('is unavailable when the gateway refuses, fails or cannot be reached', async () => {
-    await expect(reader(() => new Response('{}', { status: 401 })).blobs.read(DIGEST)).rejects.toThrow(/TUNELOOP_CONFIG_KEY/)
-    await expect(reader(() => new Response('{}', { status: 502 })).blobs.read(DIGEST)).rejects.toBeInstanceOf(BlobsUnavailable)
+    await expect(reader(() => new Response('{}', { status: 401 })).blobs.read(DIGEST)).rejects.toThrow(
+      /TUNELOOP_CONFIG_KEY/,
+    )
+    await expect(reader(() => new Response('{}', { status: 502 })).blobs.read(DIGEST)).rejects.toBeInstanceOf(
+      BlobsUnavailable,
+    )
     await expect(
       reader(() => {
         throw new TypeError('fetch failed')

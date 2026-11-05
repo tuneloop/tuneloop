@@ -65,18 +65,21 @@ def database_url():
 
 def querier(use_kubectl, namespace, pod):
     """A function from SQL to rows, running psql locally or in the pod."""
+
     def run(sql):
         if use_kubectl:
-            argv = ["kubectl", "-n", namespace, "exec", pod, "--",
-                    "psql", "-U", "router", "-d", "router"]
+            argv = ["kubectl", "-n", namespace, "exec", pod, "--", "psql", "-U", "router", "-d", "router"]
         else:
             argv = ["psql", database_url()]
         out = subprocess.run(
-            argv + ["-At", "-F", "\t", "-c", sql], capture_output=True, text=True,
+            argv + ["-At", "-F", "\t", "-c", sql],
+            capture_output=True,
+            text=True,
         )
         if out.returncode != 0:
             sys.exit(out.stderr.strip())
         return [line.split("\t") for line in out.stdout.splitlines() if line.strip()]
+
     return run
 
 
@@ -89,8 +92,7 @@ def table(headers, rows, aligns=None):
         for i, cell in enumerate(r):
             widths[i] = max(widths[i], len(str(cell)))
     aligns = aligns or ["<"] * len(headers)
-    line = "  " + "  ".join(
-        "{:%s%d}" % (a, w) for a, w in zip(aligns, widths))
+    line = "  " + "  ".join(f"{{:{a}{w}}}" for a, w in zip(aligns, widths))
     print(line.format(*headers))
     print("  " + "  ".join("-" * w for w in widths))
     for r in rows:
@@ -134,13 +136,11 @@ def warmth(q, since):
     table(["PREDICTED", "ACTUAL", "N"], rows, ["<", "<", ">"])
 
     scored = {(r[0], r[1]): int(r[2]) for r in rows}
-    right = sum(n for (p, a), n in scored.items()
-                if (p == "warm") == (a == "provider: warm") and p != "unmarked")
+    right = sum(n for (p, a), n in scored.items() if (p == "warm") == (a == "provider: warm") and p != "unmarked")
     total = sum(n for (p, _), n in scored.items() if p != "unmarked")
     false_warm = scored.get(("warm", "provider: cold"), 0)
     if total:
-        print(f"\n  accuracy {100.0 * right / total:.1f}%  "
-              f"({right}/{total}, unmarked excluded)")
+        print(f"\n  accuracy {100.0 * right / total:.1f}%  ({right}/{total}, unmarked excluded)")
     print(f"  FALSE WARM {false_warm}" if false_warm else "  false warm 0")
 
     if false_warm:
@@ -152,8 +152,7 @@ def warmth(q, since):
               and cache_read_tokens = 0 and status = 200
             group by 1, 2, 3 order by 4 desc
         """)
-        table(["PROVIDER", "UPSTREAM MODEL", "TURN KIND", "N"], rows,
-              ["<", "<", "<", ">"])
+        table(["PROVIDER", "UPSTREAM MODEL", "TURN KIND", "N"], rows, ["<", "<", "<", ">"])
 
 
 def false_warms(q, since):
@@ -189,8 +188,7 @@ def false_warms(q, since):
              > o.received_at + (o.duration_ms || ' ms')::interval
         order by fw.received_at
     """)
-    table(["TIME", "PREDICTED", "DUR MS", "SIBLING", "SIBLING WROTE", "SIB DUR"],
-          rows, ["<", ">", ">", "<", ">", ">"])
+    table(["TIME", "PREDICTED", "DUR MS", "SIBLING", "SIBLING WROTE", "SIB DUR"], rows, ["<", ">", ">", "<", ">", ">"])
     print("\n  A matching SIBLING WROTE is the completion-order inversion.")
     print("  A '-' is not: look there for a shared anchor digest instead,")
     print("  which is the other way a live entry can describe someone else's")
@@ -314,17 +312,16 @@ def error(q, since):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--since", default="2026-09-12",
-                   help="ignore rows before this; the default is the first day "
-                        "the shadow columns were filled")
-    p.add_argument("--kubectl", action="store_true",
-                   help="run psql inside the cluster's postgres pod")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument(
+        "--since",
+        default="2026-09-12",
+        help="ignore rows before this; the default is the first day the shadow columns were filled",
+    )
+    p.add_argument("--kubectl", action="store_true", help="run psql inside the cluster's postgres pod")
     p.add_argument("--namespace", default="tuneloop")
     p.add_argument("--pod", default="postgres-0")
-    p.add_argument("--false-warms", action="store_true",
-                   help="one row per false warm, with the overlapping sibling")
+    p.add_argument("--false-warms", action="store_true", help="one row per false warm, with the overlapping sibling")
     args = p.parse_args()
 
     q = querier(args.kubectl, args.namespace, args.pod)

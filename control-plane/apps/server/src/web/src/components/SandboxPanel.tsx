@@ -276,7 +276,11 @@ function SandboxForm({
       ) : null}
       {modal ? (
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Modal token ID" error={fieldError('modalTokenId')} hint="From your Modal workspace’s API tokens.">
+          <Field
+            label="Modal token ID"
+            error={fieldError('modalTokenId')}
+            hint="From your Modal workspace’s API tokens."
+          >
             <Input value={tokenId} onChange={(e) => setTokenId(e.target.value)} placeholder="ak-…" autoComplete="off" />
           </Field>
           <Field

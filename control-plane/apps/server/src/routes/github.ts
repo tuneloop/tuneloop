@@ -111,8 +111,10 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
   app.post('/api/github/links', async (request, reply) => {
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
-    if (!deps.configKey) return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be kept' })
-    if (await githubConnection(deps.db, v.orgId)) return reply.code(409).send({ error: 'a GitHub App is already connected' })
+    if (!deps.configKey)
+      return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be kept' })
+    if (await githubConnection(deps.db, v.orgId))
+      return reply.code(409).send({ error: 'a GitHub App is already connected' })
     const { token, expiresAt } = await createGithubLink(deps.db, v.orgId, v.userId)
     const url = `${originOf(request, deps.publicOrigin)}/github/setup?link=${encodeURIComponent(token)}`
     return reply.code(201).send({ url, expiresAt })
@@ -130,7 +132,8 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
     if (!query) return
     const link = await githubLinkOf(deps.db, { token: query.link })
     const refused = refusal(link)
-    if (refused) return reply.code(refused.code).send({ error: 'this setup link cannot be used', reason: refused.reason })
+    if (refused)
+      return reply.code(refused.code).send({ error: 'this setup link cannot be used', reason: refused.reason })
     return reply.send({ org: link!.org, by: link!.by, expiresAt: link!.expiresAt })
   })
 
@@ -141,7 +144,8 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
     if (!deps.configKey) return reply.code(503).send({ error: 'this control plane cannot keep a GitHub App’s key yet' })
     const link = await githubLinkOf(deps.db, { token: body.link })
     const refused = refusal(link)
-    if (refused) return reply.code(refused.code).send({ error: 'this setup link cannot be used', reason: refused.reason })
+    if (refused)
+      return reply.code(refused.code).send({ error: 'this setup link cannot be used', reason: refused.reason })
     const state = await startGithubSetup(deps.db, link!.orgId, link!.createdBy, link!.hash)
     const org = await deps.db.get<{ slug: string }>(`SELECT slug FROM organizations WHERE id = $1`, [link!.orgId])
     return reply.send({
@@ -153,7 +157,8 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
   app.post('/api/github/setup', async (request, reply) => {
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
-    if (!deps.configKey) return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be kept' })
+    if (!deps.configKey)
+      return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be kept' })
     const body = parseOr400(setupSchema, request.body, reply)
     if (!body) return
     const state = await startGithubSetup(deps.db, v.orgId, v.userId)
@@ -248,7 +253,8 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
   app.post('/api/github/check', async (request, reply) => {
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
-    if (!deps.configKey) return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be opened' })
+    if (!deps.configKey)
+      return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be opened' })
     try {
       await syncGithubInstallation(deps.db, deps.configKey, v.orgId, deps.github)
     } catch (error) {
@@ -261,7 +267,8 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
   app.get('/api/github/repos', async (request, reply) => {
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
-    if (!deps.configKey) return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be opened' })
+    if (!deps.configKey)
+      return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be opened' })
     let listed
     try {
       listed = await githubRepos(deps.db, deps.configKey, v.orgId, deps.github)

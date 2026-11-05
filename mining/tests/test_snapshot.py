@@ -12,8 +12,10 @@ H = "/r"
 
 
 def recs(*rows):
-    return [{"n": i, "kind": k, "status": st, "path": f"/r/{p}" if p else None, "in_task": t}
-            for i, (k, st, p, t) in enumerate(rows)]
+    return [
+        {"n": i, "kind": k, "status": st, "path": f"/r/{p}" if p else None, "in_task": t}
+        for i, (k, st, p, t) in enumerate(rows)
+    ]
 
 
 def test_a_wrong_file_the_task_never_touches_is_kept_as_uncertain():
@@ -41,8 +43,10 @@ def test_the_tasks_own_first_read_checks_the_start_but_not_after_its_own_edit():
 
 
 def test_a_removed_line_that_starts_with_two_dashes_is_not_a_file_header():
-    patch = ("diff --git a/m.sql b/m.sql\n--- a/m.sql\n+++ b/m.sql\n@@ -1,2 +1,1 @@\n"
-             "--- lifecycle tracking (AL-103)\n-create table pull_requests ();\n+create table prs ();\n")
+    patch = (
+        "diff --git a/m.sql b/m.sql\n--- a/m.sql\n+++ b/m.sql\n@@ -1,2 +1,1 @@\n"
+        "--- lifecycle tracking (AL-103)\n-create table pull_requests ();\n+create table prs ();\n"
+    )
     out = snapshot.patch_lines(patch)
     assert set(out) == {"m.sql"} and len(out["m.sql"]["removed"]) == 2
 
@@ -94,16 +98,30 @@ class Scripted:
 
 
 def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
-    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n"
-              + json.dumps({"n": 0, "turn": 1, "kind": "read", "status": "ok", "path": "/r/a.py", "in_task": False}) + "\n",
-              "before.json": json.dumps({"cwd": "/r/sub", "made": {}, "marks": {}}),
-              "state.json": json.dumps({"checkouts": {"/r": {"files": ["a.py"], "deleted": ["old.py"], "base": "b" * 40}},
-                                        "outside": ["/tmp/notes.md"], "skipped": []}),
-              "state/checkouts/r/a.py": "x = 2\n", "state/outside/tmp/notes.md": "notes\n"}
-    task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n"
-            + json.dumps({"n": 1, "turn": 2, "kind": "edit", "status": "ok", "path": "/r/a.py", "in_task": True}) + "\n",
-            "task.json": json.dumps({"cwd": "/r/sub"}),
-            "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 2\n+x = 3\n"}
+    before = {
+        "log-before.jsonl": json.dumps({"phase": "before", "prepare": []})
+        + "\n"
+        + json.dumps({"n": 0, "turn": 1, "kind": "read", "status": "ok", "path": "/r/a.py", "in_task": False})
+        + "\n",
+        "before.json": json.dumps({"cwd": "/r/sub", "made": {}, "marks": {}}),
+        "state.json": json.dumps(
+            {
+                "checkouts": {"/r": {"files": ["a.py"], "deleted": ["old.py"], "base": "b" * 40}},
+                "outside": ["/tmp/notes.md"],
+                "skipped": [],
+            }
+        ),
+        "state/checkouts/r/a.py": "x = 2\n",
+        "state/outside/tmp/notes.md": "notes\n",
+    }
+    task = {
+        "log-task.jsonl": json.dumps({"phase": "task"})
+        + "\n"
+        + json.dumps({"n": 1, "turn": 2, "kind": "edit", "status": "ok", "path": "/r/a.py", "in_task": True})
+        + "\n",
+        "task.json": json.dumps({"cwd": "/r/sub"}),
+        "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 2\n+x = 3\n",
+    }
     box = Scripted([before, task])
 
     class Provider:
@@ -111,9 +129,21 @@ def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
             assert (image, network) == ("session-image", False)
             return box
 
-    p = {"checkouts": [{"path": "/r"}], "before": [{"n": 0}], "task": [{"n": 1}], "cwd": "/r", "home": "/r",
-         "task_checkout": "/r", "base": "b" * 40, "repo": "acme/r", "started": 1, "faketime": True, "redact": "x",
-         "user_home": "/Users/b", "needs": []}
+    p = {
+        "checkouts": [{"path": "/r"}],
+        "before": [{"n": 0}],
+        "task": [{"n": 1}],
+        "cwd": "/r",
+        "home": "/r",
+        "task_checkout": "/r",
+        "base": "b" * 40,
+        "repo": "acme/r",
+        "started": 1,
+        "faketime": True,
+        "redact": "x",
+        "user_home": "/Users/b",
+        "needs": [],
+    }
     ran = snapshot.run(Provider(), "session-image", p, pack=b"PACK")
     assert ran["ref"] == "task-image" and box.closed
     driver_runs = [i for i, c in enumerate(box.commands) if "driver.py" in c]
@@ -132,23 +162,49 @@ def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
 def test_the_task_runs_in_the_checkout_the_replay_says_and_is_judged_there():
     """A worktree the session entered, or made with a command, is the driver's
     to find: the plan names only where the session started."""
-    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
-              "before.json": json.dumps({"cwd": "/r/.claude/worktrees/fix", "task_checkout": "/r/.claude/worktrees/fix"}),
-              "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
-    task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n"
-            + json.dumps({"n": 1, "turn": 2, "kind": "edit", "status": "diverged", "path": "/r/.claude/worktrees/fix/a.py",
-                          "in_task": True}) + "\n",
-            "task.json": json.dumps({"checkout": "/r/.claude/worktrees/fix"}),
-            "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"}
+    before = {
+        "log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+        "before.json": json.dumps({"cwd": "/r/.claude/worktrees/fix", "task_checkout": "/r/.claude/worktrees/fix"}),
+        "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []}),
+    }
+    task = {
+        "log-task.jsonl": json.dumps({"phase": "task"})
+        + "\n"
+        + json.dumps(
+            {
+                "n": 1,
+                "turn": 2,
+                "kind": "edit",
+                "status": "diverged",
+                "path": "/r/.claude/worktrees/fix/a.py",
+                "in_task": True,
+            }
+        )
+        + "\n",
+        "task.json": json.dumps({"checkout": "/r/.claude/worktrees/fix"}),
+        "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n",
+    }
     box = Scripted([before, task])
 
     class Provider:
         def start(self, image, *, network=False, limits=None, labels=None):
             return box
 
-    p = {"checkouts": [{"path": "/r"}], "before": [], "task": [{"n": 1}], "cwd": "/r", "home": "/r",
-         "task_checkout": "/r", "base": "b" * 40, "repo": "acme/r", "started": 1, "faketime": True, "redact": "x",
-         "user_home": None, "needs": []}
+    p = {
+        "checkouts": [{"path": "/r"}],
+        "before": [],
+        "task": [{"n": 1}],
+        "cwd": "/r",
+        "home": "/r",
+        "task_checkout": "/r",
+        "base": "b" * 40,
+        "repo": "acme/r",
+        "started": 1,
+        "faketime": True,
+        "redact": "x",
+        "user_home": None,
+        "needs": [],
+    }
     ran = snapshot.run(Provider(), "img", p)
     assert json.loads(box.files["/rerun/plan.json"])["task_checkout"] == "/r/.claude/worktrees/fix"
     v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
@@ -163,6 +219,12 @@ def test_the_files_a_task_changed_are_kept_as_they_ended_whatever_its_type(tmp_p
 
 
 def test_a_credentials_file_the_task_left_is_never_kept(tmp_path):
-    ran = {"before": {}, "task": {"ended.json": json.dumps({".env": "DB_PASSWORD=hunter2\n", "app/key.pem": "x",
-                                                            "docs/a.md": "# A\n"}).encode()}}
+    ran = {
+        "before": {},
+        "task": {
+            "ended.json": json.dumps(
+                {".env": "DB_PASSWORD=hunter2\n", "app/key.pem": "x", "docs/a.md": "# A\n"}
+            ).encode()
+        },
+    }
     assert list(snapshot.ended_of(ran, LocalBlobs(tmp_path))) == ["docs/a.md"]

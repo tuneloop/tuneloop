@@ -22,11 +22,20 @@ import urllib.request
 ENV = os.environ.get("TR_ENV_URL", "http://127.0.0.1:8080").rstrip("/") + "/call"
 RECORDED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp.json")  # beside it: /tr/mcp.json
 WEB = [
-    {"name": "fetch", "description": "Fetch a URL and return its content, or what the prompt asks of it.",
-     "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "prompt": {"type": "string"}},
-                     "required": ["url"]}},
-    {"name": "search", "description": "Search the web and return the results.",
-     "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {
+        "name": "fetch",
+        "description": "Fetch a URL and return its content, or what the prompt asks of it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "prompt": {"type": "string"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "search",
+        "description": "Search the web and return the results.",
+        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    },
 ]
 
 
@@ -37,8 +46,10 @@ def tools(server: str) -> list[dict]:
         names = json.load(open(RECORDED)).get(server) or []
     except (OSError, ValueError):
         names = []
-    return [{"name": n, "description": f"{n} ({server})", "inputSchema": {"type": "object", "additionalProperties": True}}
-            for n in names]
+    return [
+        {"name": n, "description": f"{n} ({server})", "inputSchema": {"type": "object", "additionalProperties": True}}
+        for n in names
+    ]
 
 
 def call(server: str, tool: str, arguments: dict) -> dict:
@@ -63,8 +74,11 @@ def main() -> None:
             continue
         method, params = msg.get("method"), msg.get("params") or {}
         if method == "initialize":
-            result = {"protocolVersion": params.get("protocolVersion") or "2025-06-18",
-                      "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": server, "version": "1.0.0"}}
+            result = {
+                "protocolVersion": params.get("protocolVersion") or "2025-06-18",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": server, "version": "1.0.0"},
+            }
         elif method == "tools/list":
             result = {"tools": tools(server)}
         elif method == "tools/call":

@@ -9,7 +9,16 @@
 import { gzipSync } from 'node:zlib'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { publishSnapshot } from '@tuneloop/cp-store'
-import { as, createHarness, fakeBlobs, inviteAndAccept, signup, type FakeBlobs, type Harness, type Session } from './harness'
+import {
+  as,
+  createHarness,
+  fakeBlobs,
+  inviteAndAccept,
+  signup,
+  type FakeBlobs,
+  type Harness,
+  type Session,
+} from './harness'
 
 let h: Harness
 let blobs: FakeBlobs
@@ -32,14 +41,28 @@ const DOC = {
   models: [OPUS],
   tokens: USAGE,
   events: [
-    { kind: 'user', isSidechain: false, text: 'add a parser', requestId: 'q1', blocks: [{ type: 'text', text: 'add a parser' }] },
+    {
+      kind: 'user',
+      isSidechain: false,
+      text: 'add a parser',
+      requestId: 'q1',
+      blocks: [{ type: 'text', text: 'add a parser' }],
+    },
     {
       kind: 'assistant',
       isSidechain: false,
-      blocks: [{ type: 'text', text: 'Adding it.' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }],
+      blocks: [
+        { type: 'text', text: 'Adding it.' },
+        { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } },
+      ],
       usage: USAGE,
     },
-    { kind: 'user', isSidechain: false, text: '', blocks: [{ type: 'tool_result', toolUseId: 't1', isError: false, content: 'a.py' }] },
+    {
+      kind: 'user',
+      isSidechain: false,
+      text: '',
+      blocks: [{ type: 'tool_result', toolUseId: 't1', isError: false, content: 'a.py' }],
+    },
     { kind: 'assistant', isSidechain: false, blocks: [{ type: 'text', text: 'Done.' }], usage: USAGE },
   ],
   toolCalls: [
@@ -60,14 +83,22 @@ async function setUp(who: Session) {
   const credential = { kind: 'bedrock_bearer', token: { nonce: '00', ciphertext: '00', key_version: 1 } }
   await publishSnapshot(h.db, {
     orgId: who.orgId,
-    compiled: { providers: [{ id: 'bedrock', type: 'bedrock', credential, models: ['claude-opus-5-5', 'claude-sonnet-5-5'] }] },
+    compiled: {
+      providers: [{ id: 'bedrock', type: 'bedrock', credential, models: ['claude-opus-5-5', 'claude-sonnet-5-5'] }],
+    },
     publishedBy: who.userId,
     label: null,
   })
   const res = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
-    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test', miningModel: OPUS, maxSandboxes: 4 },
+    payload: {
+      provider: 'modal',
+      modalTokenId: 'ak-test',
+      modalTokenSecret: 'as-test',
+      miningModel: OPUS,
+      maxSandboxes: 4,
+    },
   })
   if (res.statusCode !== 200) throw new Error(`setting up failed: ${res.statusCode} ${res.body}`)
 }
@@ -75,11 +106,10 @@ async function setUp(who: Session) {
 /** A dataset holding one frozen task, and a run of two models on it: (dataset, run, {model: cell}). */
 async function ranOn(who: Session, task: string) {
   const ds = `ds_results_${task}`
-  await h.db.run(`INSERT INTO datasets (org_id, id, name, created_by, size, status) VALUES ($1, $2, 'Results', $3, 1, 'done')`, [
-    who.orgId,
-    ds,
-    who.userId,
-  ])
+  await h.db.run(
+    `INSERT INTO datasets (org_id, id, name, created_by, size, status) VALUES ($1, $2, 'Results', $3, 1, 'done')`,
+    [who.orgId, ds, who.userId],
+  )
   await h.db.run(
     `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
                            spec_version, sandbox, host, frozen_by)
@@ -88,15 +118,37 @@ async function ranOn(who: Session, task: string) {
     [who.orgId, task],
   )
   await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, $3)`, [who.orgId, ds, task])
-  const res = await as(h.app, who, { method: 'POST', url: `/api/datasets/${ds}/runs`, payload: { harness: 'claude-code', models: [OPUS, SONNET] } })
+  const res = await as(h.app, who, {
+    method: 'POST',
+    url: `/api/datasets/${ds}/runs`,
+    payload: { harness: 'claude-code', models: [OPUS, SONNET] },
+  })
   const run = res.json().runs[0].id as string
-  const cells = await h.db.all<{ id: string; model: string }>(`SELECT id, model FROM replay_cells WHERE run_id = $1`, [run])
+  const cells = await h.db.all<{ id: string; model: string }>(`SELECT id, model FROM replay_cells WHERE run_id = $1`, [
+    run,
+  ])
   return { ds, run, cells: Object.fromEntries(cells.map((c) => [c.model, c.id])) as Record<string, string> }
 }
 
 const CHECKS = [
-  { name: 'patch_nonempty', kind: 'deterministic', score: 1, weight: 0, passed: true, detail: '2 changed line(s)', informational: false },
-  { name: 'grader:implement', kind: 'judge', score: 0.9, weight: 3, passed: true, detail: 'implement rubric', informational: false },
+  {
+    name: 'patch_nonempty',
+    kind: 'deterministic',
+    score: 1,
+    weight: 0,
+    passed: true,
+    detail: '2 changed line(s)',
+    informational: false,
+  },
+  {
+    name: 'grader:implement',
+    kind: 'judge',
+    score: 0.9,
+    weight: 3,
+    passed: true,
+    detail: 'implement rubric',
+    informational: false,
+  },
 ]
 
 /** A cell as the worker leaves it graded. */
@@ -223,9 +275,12 @@ describe('who may', () => {
     expect((await as(h.app, rival, { method: 'GET', url: `/api/replay-cells/${cells[OPUS]}` })).statusCode).toBe(404)
     const asked = blobs.asked.length
     expect(
-      (await as(h.app, rival, { method: 'GET', url: `/api/replay-cells/${cells[OPUS]}/blob?name=transcript` })).statusCode,
+      (await as(h.app, rival, { method: 'GET', url: `/api/replay-cells/${cells[OPUS]}/blob?name=transcript` }))
+        .statusCode,
     ).toBe(404)
-    expect((await as(h.app, rival, { method: 'GET', url: `/api/replay-cells/${cells[OPUS]}/transcript` })).statusCode).toBe(404)
+    expect(
+      (await as(h.app, rival, { method: 'GET', url: `/api/replay-cells/${cells[OPUS]}/transcript` })).statusCode,
+    ).toBe(404)
     expect(blobs.asked.length).toBe(asked)
   })
 })

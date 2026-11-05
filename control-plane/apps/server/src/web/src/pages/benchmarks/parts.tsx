@@ -11,6 +11,9 @@ import { cn } from '@/lib/utils'
 /** How often a page whose dataset is still being made is read again. */
 export const POLL_MS = 4000
 
+/** Candidates mined per task asked for, in a dataset's first round (mining/src/tuneloop_mining/mine.py). */
+export const OVERSAMPLE = 2.5
+
 /**
  * A failure worth trying again: the server unreachable or failing, as across a
  * deploy, rather than refusing. A refusal (signed out, not permitted) will say
@@ -95,6 +98,33 @@ export function day(iso: string | null | undefined): string {
   return isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
+/**
+ * When a dataset's sessions started, in words. `until` is exclusive, so the
+ * last day named is the one before it.
+ */
+export function rangeText(since: string | null, until: string | null): string {
+  const last = until ? day(new Date(Date.parse(until) - 1).toISOString()) : ''
+  if (since && until) return `sessions from ${day(since)} to ${last}`
+  if (since) return `sessions from ${day(since)}`
+  if (until) return `sessions to ${last}`
+  return 'sessions from any time'
+}
+
+/** A dataset's filters, a chip per signal: "type: Plan, Debug". */
+export function FilterChips({ filters }: { filters: Record<string, string[]> | null }) {
+  if (!filters) return null
+  return (
+    <>
+      {Object.entries(filters).map(([name, values]) => (
+        <Tag key={name} className="border-primary bg-tint-success text-primary">
+          {name === 'task_type' ? 'type' : name.replace(/_/g, ' ')}:{' '}
+          {(name === 'task_type' ? values.map(typeName) : values).join(', ')}
+        </Tag>
+      ))}
+    </>
+  )
+}
+
 export const money = (x: number) => (x > 0 && x < 0.01 ? '<$0.01' : `$${x.toFixed(2)}`)
 
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
@@ -129,7 +159,12 @@ export function PageHead({
         <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1.5 text-[13px] text-muted-fg">
           {trail.map((c, i) => (
             <span key={i} className="flex items-center gap-1.5">
-              <button type="button" className="max-w-[320px] truncate hover:text-primary" title={c.label} onClick={c.go}>
+              <button
+                type="button"
+                className="max-w-[320px] truncate hover:text-primary"
+                title={c.label}
+                onClick={c.go}
+              >
                 {c.label}
               </button>
               <span className="text-subtle">/</span>
@@ -159,7 +194,13 @@ export const jumpTo = (id: string) =>
   document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 
 /** Links to the page's sections, under its header; `right`, at the row's end (the page's filter). */
-export function OnThisPage({ sections, right }: { sections: Array<[id: string, label: string]>; right?: React.ReactNode }) {
+export function OnThisPage({
+  sections,
+  right,
+}: {
+  sections: Array<[id: string, label: string]>
+  right?: React.ReactNode
+}) {
   return (
     <nav
       aria-label="On this page"
@@ -228,14 +269,17 @@ export function Pill({ tone, children }: { tone: 'good' | 'mid' | 'bad' | 'none'
     none: 'bg-tint-neutral text-muted-fg',
   }
   return (
-    <span className={cn('inline-block whitespace-nowrap rounded-full px-2 py-px text-[11px] font-semibold', tones[tone])}>
+    <span
+      className={cn('inline-block whitespace-nowrap rounded-full px-2 py-px text-[11px] font-semibold', tones[tone])}
+    >
       {children}
     </span>
   )
 }
 
 /** A score's tone, by the verdict's thresholds (resolved from 0.8, partial from 0.4). */
-export const scoreTone = (score: number): 'good' | 'mid' | 'bad' => (score >= 0.8 ? 'good' : score >= 0.4 ? 'mid' : 'bad')
+export const scoreTone = (score: number): 'good' | 'mid' | 'bad' =>
+  score >= 0.8 ? 'good' : score >= 0.4 ? 'mid' : 'bad'
 
 const BAR = { good: 'bg-primary', mid: 'bg-warn', bad: 'bg-danger' }
 
@@ -245,7 +289,10 @@ export function ScoreBar({ score }: { score: number | null }) {
   return (
     <span className="inline-flex items-center gap-2">
       <span className="relative inline-block h-1.5 w-16 overflow-hidden rounded-full bg-muted">
-        <span className={cn('absolute inset-y-0 left-0', BAR[scoreTone(score)])} style={{ width: `${Math.round(score * 100)}%` }} />
+        <span
+          className={cn('absolute inset-y-0 left-0', BAR[scoreTone(score)])}
+          style={{ width: `${Math.round(score * 100)}%` }}
+        />
       </span>
       <span className="font-mono text-[12.5px]">{Math.round(score * 100)}</span>
     </span>

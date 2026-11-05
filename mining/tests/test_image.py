@@ -15,7 +15,10 @@ DAY = lambda n: 1_700_000_000 + n * 86400
 
 
 def git(d, *a, when=None):
-    env = {**os.environ, **({"GIT_AUTHOR_DATE": f"{when} +0000", "GIT_COMMITTER_DATE": f"{when} +0000"} if when else {})}
+    env = {
+        **os.environ,
+        **({"GIT_AUTHOR_DATE": f"{when} +0000", "GIT_COMMITTER_DATE": f"{when} +0000"} if when else {}),
+    }
     return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
@@ -51,8 +54,17 @@ def mirror(tmp_path, partial=False):
 
 
 def start(m, commit):
-    return Checkout(path="/Users/b/r", cwd="/Users/b/r", repo="acme/r", commit=commit, branch="main",
-                    home="/Users/b", how="test", guessed=False, mirror=m)
+    return Checkout(
+        path="/Users/b/r",
+        cwd="/Users/b/r",
+        repo="acme/r",
+        commit=commit,
+        branch="main",
+        home="/Users/b",
+        how="test",
+        guessed=False,
+        mirror=m,
+    )
 
 
 def untar(data, into):
@@ -68,8 +80,9 @@ def test_the_checkout_is_the_start_commit_with_history_only_as_of_the_session(tm
     assert git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
     assert git(repo, "rev-parse", "refs/tags/base") == c["m1"]
     assert git(repo, "rev-parse", "refs/remotes/origin/fix") == c["f1"], "the branch where it stood then"
-    assert subprocess.run(["git", "-C", str(repo), "cat-file", "-e", c["m5"]], capture_output=True).returncode != 0, \
+    assert subprocess.run(["git", "-C", str(repo), "cat-file", "-e", c["m5"]], capture_output=True).returncode != 0, (
         "nothing from after the session started"
+    )
     assert (repo / "m1.txt").read_text() == "m1" and not (repo / "f1.txt").exists()
     assert not git(repo, "status", "--porcelain"), "a clean tree at the commit"
 
@@ -90,7 +103,9 @@ def test_commits_a_replay_needs_later_go_in_as_a_pack(tmp_path):
     m, c = mirror(tmp_path)
     untar(image.checkout_tar(start(m, c["m1"]), started=DAY(3)), tmp_path / "out")
     pack = image.needs_pack(m, [c["m5"], c["m1"]], have=[c["m1"]])
-    subprocess.run(["git", "-C", str(tmp_path / "out"), "index-pack", "--stdin"], input=pack, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path / "out"), "index-pack", "--stdin"], input=pack, check=True, capture_output=True
+    )
     assert git(tmp_path / "out", "cat-file", "-t", c["m5"]) == "commit"
     assert image.needs_pack(m, [c["m1"]], have=[c["m1"]]) == b"", "nothing it already has"
 

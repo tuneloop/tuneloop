@@ -193,10 +193,10 @@ export async function createKey(
  * them working.
  */
 export async function revokeUserKeys(db: DB, orgId: string, userId: string): Promise<number> {
-  return db.run(
-    `UPDATE api_keys SET revoked_at = now() WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
-    [orgId, userId],
-  )
+  return db.run(`UPDATE api_keys SET revoked_at = now() WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL`, [
+    orgId,
+    userId,
+  ])
 }
 
 /**

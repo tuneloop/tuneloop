@@ -79,9 +79,9 @@ export function Keys() {
           <CardHeader>
             <CardTitle>Mint a gateway key</CardTitle>
             <CardDescription>
-              The value is shown once — only its hash is stored, so it cannot be shown again. A new key
-              starts working within {reconcileSeconds} seconds, when the gateway next reloads. Requests
-              made with it are attributed to you.
+              The value is shown once — only its hash is stored, so it cannot be shown again. A new key starts working
+              within {reconcileSeconds} seconds, when the gateway next reloads. Requests made with it are attributed to
+              you.
             </CardDescription>
           </CardHeader>
           <CardBody>
@@ -129,12 +129,7 @@ export function Keys() {
                 caption="Shown once. Copy it now — it is not stored and cannot be shown again."
               >
                 <div className="mt-2 flex gap-2">
-                  <Input
-                    readOnly
-                    value={minted.key}
-                    className="font-mono"
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
+                  <Input readOnly value={minted.key} className="font-mono" onFocus={(e) => e.currentTarget.select()} />
                   <Button
                     type="button"
                     variant="outline"
@@ -149,8 +144,7 @@ export function Keys() {
                 <div className="mt-2 text-xs text-muted-fg">
                   Send it to the gateway as <code className="font-mono">x-tuneloop-key</code>, or as{' '}
                   <code className="font-mono">x-api-key</code> or{' '}
-                  <code className="font-mono">Authorization: Bearer</code> when a client will only send
-                  those.
+                  <code className="font-mono">Authorization: Bearer</code> when a client will only send those.
                 </div>
               </Panel>
             )}
@@ -174,9 +168,7 @@ export function Keys() {
                 <div className="truncate text-sm font-medium">{key.name}</div>
                 <div className="truncate font-mono text-xs text-muted-fg">{key.prefix}…</div>
               </div>
-              <div className="min-w-0 truncate text-xs text-muted-fg">
-                {key.user.email ?? 'removed member'}
-              </div>
+              <div className="min-w-0 truncate text-xs text-muted-fg">{key.user.email ?? 'removed member'}</div>
               <div className="text-xs text-muted-fg">
                 <div>created {new Date(key.createdAt).toLocaleDateString()}</div>
                 <div>
@@ -205,9 +197,9 @@ export function Keys() {
         </div>
         {rows.some((key) => key.state === 'revoked') && (
           <CardBody className="border-t border-border text-xs text-muted-fg">
-            A revoked key is kept rather than deleted: captured requests point at it, so removing the
-            row would leave what it spent attributed to nobody. The gateway stops accepting it within{' '}
-            {reconcileSeconds} seconds of the revocation.
+            A revoked key is kept rather than deleted: captured requests point at it, so removing the row would leave
+            what it spent attributed to nobody. The gateway stops accepting it within {reconcileSeconds} seconds of the
+            revocation.
           </CardBody>
         )}
       </Card>

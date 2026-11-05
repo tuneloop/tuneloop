@@ -20,7 +20,19 @@ import {
   type Recommendation,
 } from '@/lib/replay-rules'
 import { cn } from '@/lib/utils'
-import { HARNESS_LABEL, FOLD, frontier, logTicks, placeLabels, shortNames, sideColors, sideParts, textBox, type Box, type ChartPoint } from './sides'
+import {
+  HARNESS_LABEL,
+  FOLD,
+  frontier,
+  logTicks,
+  placeLabels,
+  shortNames,
+  sideColors,
+  sideParts,
+  textBox,
+  type Box,
+  type ChartPoint,
+} from './sides'
 import { ScoreBar, TableCard, duration, money, td, th } from './parts'
 
 export const pct = (x: number | null | undefined, digits = 0) => (x == null ? '—' : `${(x * 100).toFixed(digits)}%`)
@@ -31,10 +43,14 @@ export function SideName({ side, color, compact }: { side: string; color?: strin
   const { model, harness } = sideParts(side)
   return (
     <span className="inline-flex min-w-0 items-start gap-1.5">
-      {color ? <span className="mt-[5px] inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: color }} /> : null}
+      {color ? (
+        <span className="mt-[5px] inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: color }} />
+      ) : null}
       <span className="min-w-0">
         <span className="block truncate font-mono text-[12.5px]">{model}</span>
-        {compact ? null : <span className="block text-[11.5px] text-muted-fg">{HARNESS_LABEL[harness] ?? harness}</span>}
+        {compact ? null : (
+          <span className="block text-[11.5px] text-muted-fg">{HARNESS_LABEL[harness] ?? harness}</span>
+        )}
       </span>
     </span>
   )
@@ -47,7 +63,9 @@ export function view(replay: DatasetReplay, cx: string) {
   const combined: Record<string, SideRating> = replay.ratings.combined?.[scope] ?? {}
   const statsList = cx ? (replay.stats.byComplexity[cx] ?? []) : replay.stats.overall
   const stats = new Map(statsList.map((s) => [s.side, s]))
-  const all = [...new Set([...Object.keys(replay.ratings.combined?.overall ?? {}), ...replay.stats.overall.map((s) => s.side)])]
+  const all = [
+    ...new Set([...Object.keys(replay.ratings.combined?.overall ?? {}), ...replay.stats.overall.map((s) => s.side)]),
+  ]
   const sides = all
     .filter((s) => combined[s] || stats.has(s))
     .sort((a, b) => (combined[b]?.elo ?? -Infinity) - (combined[a]?.elo ?? -Infinity) || a.localeCompare(b))
@@ -86,7 +104,15 @@ function asGood(r: Recommendation): string {
 }
 
 /** The dataset's conclusion at the reader's settings, under its header: its broadest rule, or why there is none. */
-export function Verdict({ rows, settings, names }: { rows: RoutingEvidence[]; settings: Partial<RouteSettings>; names: Map<string, string> }) {
+export function Verdict({
+  rows,
+  settings,
+  names,
+}: {
+  rows: RoutingEvidence[]
+  settings: Partial<RouteSettings>
+  names: Map<string, string>
+}) {
   if (!rows.length) return null
   const { baseline, margin, routes, inconclusive } = judged(rows, settings)
   const name = (s: string) => names.get(s) ?? s
@@ -94,7 +120,11 @@ export function Verdict({ rows, settings, names }: { rows: RoutingEvidence[]; se
     <div
       className={cn(
         'rounded-panel border px-3 py-2 text-[13.5px]',
-        tone === 'good' ? 'border-primary bg-tint-success' : tone === 'mid' ? 'border-warn bg-tint-warn' : 'border-border bg-surface',
+        tone === 'good'
+          ? 'border-primary bg-tint-success'
+          : tone === 'mid'
+            ? 'border-warn bg-tint-warn'
+            : 'border-border bg-surface',
       )}
     >
       {children}
@@ -105,9 +135,10 @@ export function Verdict({ rows, settings, names }: { rows: RoutingEvidence[]; se
     return box(
       'good',
       <>
-        <b>{sliceLabel(r.row.slice)}</b> → <b>{name(r.row.candidate)}</b> · {pct(r.row.cost.savings)} cheaper than {name(baseline)} ·{' '}
-        {r.bound < 0 ? `at most ${Math.round(-r.bound)} Elo behind` : 'no worse'}
-        {asGood(r)} ({level(r)}){routes.length > 1 ? ` · ${routes.length - 1} more rule${routes.length > 2 ? 's' : ''}` : ''}
+        <b>{sliceLabel(r.row.slice)}</b> → <b>{name(r.row.candidate)}</b> · {pct(r.row.cost.savings)} cheaper than{' '}
+        {name(baseline)} · {r.bound < 0 ? `at most ${Math.round(-r.bound)} Elo behind` : 'no worse'}
+        {asGood(r)} ({level(r)})
+        {routes.length > 1 ? ` · ${routes.length - 1} more rule${routes.length > 2 ? 's' : ''}` : ''}
       </>,
     )
   }
@@ -121,7 +152,12 @@ export function Verdict({ rows, settings, names }: { rows: RoutingEvidence[]; se
       </>,
     )
   }
-  return box('none', <>No cheaper side is within {margin} Elo of {name(baseline)}.</>)
+  return box(
+    'none',
+    <>
+      No cheaper side is within {margin} Elo of {name(baseline)}.
+    </>,
+  )
 }
 
 /** The routing rules at the reader's settings, and the close calls. */
@@ -147,7 +183,11 @@ export function RoutingSection({
   const name = (s: string) => names.get(s) ?? s
   const whole = rows.filter((r) => r.baseline === baseline && !Object.values(r.slice).some(Boolean))
   const record = whole.reduce(
-    (a, r) => ({ wins: a.wins + r.parts.judge.wins, ties: a.ties + r.parts.judge.ties, losses: a.losses + r.parts.judge.losses }),
+    (a, r) => ({
+      wins: a.wins + r.parts.judge.wins,
+      ties: a.ties + r.parts.judge.ties,
+      losses: a.losses + r.parts.judge.losses,
+    }),
     { wins: 0, ties: 0, losses: 0 },
   )
   const marginShare = asGoodOrBetter(-margin, record)
@@ -160,7 +200,11 @@ export function RoutingSection({
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-1.5 text-[13.5px]">
         For traffic on
-        <select className={inline} value={baseline} onChange={(e) => onSettings({ ...settings, baseline: e.target.value })}>
+        <select
+          className={inline}
+          value={baseline}
+          onChange={(e) => onSettings({ ...settings, baseline: e.target.value })}
+        >
           {choices.map((m) => (
             <option key={m} value={m}>
               {name(m)}
@@ -179,7 +223,11 @@ export function RoutingSection({
           onChange={(e) => onSettings({ ...settings, margin: Math.round(Number(e.target.value)) || undefined })}
         />
         Elo, and at least
-        <select className={inline} value={save} onChange={(e) => onSettings({ ...settings, save: Number(e.target.value) })}>
+        <select
+          className={inline}
+          value={save}
+          onChange={(e) => onSettings({ ...settings, save: Number(e.target.value) })}
+        >
           {[0.1, 0.2, 0.3, 0.5].map((s) => (
             <option key={s} value={s}>
               {pct(s)}
@@ -196,7 +244,9 @@ export function RoutingSection({
         </div>
       ) : (
         <p className="text-[13px] italic text-muted-fg">
-          {inconclusive.length ? 'No rule at these settings yet: the close calls are below.' : 'No cheaper side is within the margin.'}
+          {inconclusive.length
+            ? 'No rule at these settings yet: the close calls are below.'
+            : 'No cheaper side is within the margin.'}
         </p>
       )}
       {inconclusive.length ? (
@@ -226,7 +276,9 @@ export function RoutingSection({
                     <td className={cn(td, 'text-right font-mono')}>{signed(r.row.gap)}</td>
                     <td className={cn(td, 'text-right font-mono')}>{signed(r.bound)}</td>
                     <td className={cn(td, 'text-right font-mono')}>{r.row.tasks}</td>
-                    <td className={cn(td, 'text-right font-mono')}>{r.moreTasks != null ? `+${r.moreTasks} tasks` : '—'}</td>
+                    <td className={cn(td, 'text-right font-mono')}>
+                      {r.moreTasks != null ? `+${r.moreTasks} tasks` : '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -243,7 +295,9 @@ function RuleCard({ r, margin, name }: { r: Recommendation; margin: number; name
   const j = row.parts.judge
   return (
     <div className="flex flex-col gap-1 rounded-panel border border-border bg-surface px-3 py-2.5 shadow-card">
-      <div className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-primary">{sliceLabel(row.slice)}</div>
+      <div className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-primary">
+        {sliceLabel(row.slice)}
+      </div>
       <div className="font-medium">{name(row.candidate)}</div>
       <div className="text-[12px] text-muted-fg">from {name(row.baseline)}</div>
       <div className="flex items-baseline gap-1.5">
@@ -252,8 +306,8 @@ function RuleCard({ r, margin, name }: { r: Recommendation; margin: number; name
       </div>
       <div className="text-[12px] text-muted-fg">
         {r.bound < 0 ? `≤ ${Math.round(-r.bound)} Elo behind` : 'ahead even at the bound'}
-        {asGood(r)} ({level(r)}) · {money(row.cost.baseline)} → {money(row.cost.candidate)} · judge {j.wins}–{j.ties}–{j.losses} ·{' '}
-        {row.tasks} tasks
+        {asGood(r)} ({level(r)}) · {money(row.cost.baseline)} → {money(row.cost.candidate)} · judge {j.wins}–{j.ties}–
+        {j.losses} · {row.tasks} tasks
       </div>
       <Strip gap={row.gap} bound={r.bound} margin={margin} />
     </div>
@@ -267,12 +321,34 @@ function Strip({ gap, bound, margin }: { gap: number; bound: number; margin: num
   const w = 300
   const x = (v: number) => ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * w
   return (
-    <svg viewBox={`0 0 ${w} 22`} className="mt-1 h-[22px] w-full" role="img" aria-label={`gap ${signed(gap)} Elo, bound ${signed(bound)}, margin −${margin}`}>
+    <svg
+      viewBox={`0 0 ${w} 22`}
+      className="mt-1 h-[22px] w-full"
+      role="img"
+      aria-label={`gap ${signed(gap)} Elo, bound ${signed(bound)}, margin −${margin}`}
+    >
       <title>{`gap ${signed(gap)} Elo\nbound ${signed(bound)} · margin −${margin}`}</title>
       <line x1={0} y1={11} x2={w} y2={11} className="stroke-border" strokeWidth={1} />
       <line x1={x(0)} y1={4} x2={x(0)} y2={18} className="stroke-muted-fg" strokeWidth={1} />
-      <line x1={x(-margin)} y1={2} x2={x(-margin)} y2={20} className="stroke-warn" strokeWidth={1} strokeDasharray="2 2" />
-      <line x1={x(bound)} y1={11} x2={x(gap)} y2={11} className="stroke-primary" strokeWidth={3} strokeLinecap="round" strokeOpacity={0.5} />
+      <line
+        x1={x(-margin)}
+        y1={2}
+        x2={x(-margin)}
+        y2={20}
+        className="stroke-warn"
+        strokeWidth={1}
+        strokeDasharray="2 2"
+      />
+      <line
+        x1={x(bound)}
+        y1={11}
+        x2={x(gap)}
+        y2={11}
+        className="stroke-primary"
+        strokeWidth={3}
+        strokeLinecap="round"
+        strokeOpacity={0.5}
+      />
       <circle cx={x(gap)} cy={11} r={4} className="fill-primary" />
     </svg>
   )
@@ -316,7 +392,17 @@ export function QualityCost({ v }: { v: View }) {
   )
 }
 
-function Scatter({ points, colors, pareto, labels }: { points: ChartPoint[]; colors: Map<string, string>; pareto: boolean; labels: boolean }) {
+function Scatter({
+  points,
+  colors,
+  pareto,
+  labels,
+}: {
+  points: ChartPoint[]
+  colors: Map<string, string>
+  pareto: boolean
+  labels: boolean
+}) {
   const W = 960
   const H = 300
   const padL = 48
@@ -342,20 +428,31 @@ function Scatter({ points, colors, pareto, labels }: { points: ChartPoint[]; col
   for (const p of points) {
     const cx = sx(p.cost)
     const cy = sy(p.elo)
-    if (p.low != null && p.high != null && p.high > p.low) taken.push({ x0: cx - 2, y0: sy(p.high), x1: cx + 2, y1: sy(p.low) })
+    if (p.low != null && p.high != null && p.high > p.low)
+      taken.push({ x0: cx - 2, y0: sy(p.high), x1: cx + 2, y1: sy(p.low) })
     const ring = ringed(p) ? r + 5 : r + 1
     taken.push({ x0: cx - ring, y0: cy - ring, x1: cx + ring, y1: cy + ring })
     if (ringed(p)) taken.push(textBox(cx, cy - r - 6, 'middle', String(Math.round(p.elo))))
   }
   const order = [...points].sort((a, b) => Number(ringed(b)) - Number(ringed(a)) || b.elo - a.elo)
-  const dots = order.map((p) => ({ cx: sx(p.cost), cy: sy(p.elo), gap: (ringed(p) ? r + 4 : r) + 5, text: names.get(p.side)! }))
+  const dots = order.map((p) => ({
+    cx: sx(p.cost),
+    cy: sy(p.elo),
+    gap: (ringed(p) ? r + 4 : r) + 5,
+    text: names.get(p.side)!,
+  }))
   const at = labels ? placeLabels(dots, taken, { x0: padL + 2, y0: 0, x1: W - 2, y1: padT + ph }) : []
   const ys: number[] = []
   for (let yv = ylo; yv <= yhi; yv += step) ys.push(yv)
   const fs = points.filter((p) => front.has(p.side)).sort((a, b) => a.cost - b.cost)
   return (
     <div className="flex flex-col gap-1.5">
-      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full" role="img" aria-label="Rating against agent cost per task">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="h-auto w-full"
+        role="img"
+        aria-label="Rating against agent cost per task"
+      >
         {ys.map((yv) => (
           <g key={yv}>
             <line x1={padL} y1={sy(yv)} x2={padL + pw} y2={sy(yv)} className="stroke-border" strokeWidth={1} />
@@ -375,7 +472,13 @@ function Scatter({ points, colors, pareto, labels }: { points: ChartPoint[]; col
         <text x={padL + pw / 2} y={H - 6} textAnchor="middle" className="fill-muted-fg text-[12px]">
           Agent cost / task (log) →
         </text>
-        <text x={14} y={padT + ph / 2} textAnchor="middle" transform={`rotate(-90 14 ${padT + ph / 2})`} className="fill-muted-fg text-[12px]">
+        <text
+          x={14}
+          y={padT + ph / 2}
+          textAnchor="middle"
+          transform={`rotate(-90 14 ${padT + ph / 2})`}
+          className="fill-muted-fg text-[12px]"
+        >
           Rating →
         </text>
         {pareto && fs.length > 1 ? (
@@ -396,9 +499,20 @@ function Scatter({ points, colors, pareto, labels }: { points: ChartPoint[]; col
           return (
             <g key={p.side}>
               {p.low != null && p.high != null && p.high > p.low ? (
-                <line x1={cx} y1={sy(p.low)} x2={cx} y2={sy(p.high)} stroke={c} strokeWidth={2} strokeLinecap="round" strokeOpacity={0.45} />
+                <line
+                  x1={cx}
+                  y1={sy(p.low)}
+                  x2={cx}
+                  y2={sy(p.high)}
+                  stroke={c}
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeOpacity={0.45}
+                />
               ) : null}
-              {ringed(p) ? <circle cx={cx} cy={cy} r={r + 4} fill="none" stroke={c} strokeOpacity={0.6} strokeWidth={2} /> : null}
+              {ringed(p) ? (
+                <circle cx={cx} cy={cy} r={r + 4} fill="none" stroke={c} strokeOpacity={0.6} strokeWidth={2} />
+              ) : null}
               <circle cx={cx} cy={cy} r={r} fill={c}>
                 <title>
                   {`${names.get(p.side)}\nrating ${Math.round(p.elo)}${p.low != null && p.high != null && p.high > p.low ? ` [${p.low}, ${p.high}]` : ''} · ${money(p.cost)} / task · ${p.tasks} tasks`}
@@ -414,7 +528,13 @@ function Scatter({ points, colors, pareto, labels }: { points: ChartPoint[]; col
         })}
         {dots.map((d, i) =>
           at[i] ? (
-            <text key={d.text + i} x={at[i]!.x.toFixed(1)} y={at[i]!.y.toFixed(1)} textAnchor={at[i]!.anchor} className="fill-fg text-[11px]">
+            <text
+              key={d.text + i}
+              x={at[i]!.x.toFixed(1)}
+              y={at[i]!.y.toFixed(1)}
+              textAnchor={at[i]!.anchor}
+              className="fill-fg text-[11px]"
+            >
               {d.text}
             </text>
           ) : null,
@@ -423,7 +543,10 @@ function Scatter({ points, colors, pareto, labels }: { points: ChartPoint[]; col
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[12px] text-muted-fg">
         <span>bar = 90% interval{pareto ? ' · ◯ on the frontier' : ''}</span>
         {points.map((p) => (
-          <span key={p.side} className={cn('inline-flex items-center gap-1.5', pareto && front.has(p.side) && 'font-medium text-fg')}>
+          <span
+            key={p.side}
+            className={cn('inline-flex items-center gap-1.5', pareto && front.has(p.side) && 'font-medium text-fg')}
+          >
             <span className="inline-block h-2 w-2 rounded-full" style={{ background: colors.get(p.side) ?? FOLD }} />
             {names.get(p.side)}
           </span>
@@ -458,7 +581,9 @@ export function Leaderboard({ v }: { v: View }) {
     if (key === 'elo') {
       const r = v.combined[s]
       return r ? (
-        <span title={`rating ${Math.round(r.elo)}\njudge only ${elo(v.pairwise[s])}\nown scores only ${elo(v.perCell[s])}`}>
+        <span
+          title={`rating ${Math.round(r.elo)}\njudge only ${elo(v.pairwise[s])}\nown scores only ${elo(v.perCell[s])}`}
+        >
           <b>{Math.round(r.elo)}</b>
           {r.low != null && r.high != null && r.high > r.low ? (
             <span className="text-muted-fg">
@@ -486,7 +611,12 @@ export function Leaderboard({ v }: { v: View }) {
             {COLS.map((c) => (
               <th
                 key={c.key}
-                className={cn(th, c.key !== 'score' && 'text-right', 'cursor-pointer select-none hover:text-fg', c.key === sort && 'text-fg')}
+                className={cn(
+                  th,
+                  c.key !== 'score' && 'text-right',
+                  'cursor-pointer select-none hover:text-fg',
+                  c.key === sort && 'text-fg',
+                )}
                 onClick={() => {
                   setDir(c.key === sort ? -dir : c.key === 'cost' || c.key === 'time' ? 1 : -1)
                   setSort(c.key)
@@ -513,7 +643,9 @@ export function Leaderboard({ v }: { v: View }) {
           ))}
         </tbody>
       </table>
-      {Object.keys(v.combined).length ? null : <p className="px-3 py-2 text-[12.5px] italic text-muted-fg">Not rated yet.</p>}
+      {Object.keys(v.combined).length ? null : (
+        <p className="px-3 py-2 text-[12.5px] italic text-muted-fg">Not rated yet.</p>
+      )}
     </TableCard>
   )
 }

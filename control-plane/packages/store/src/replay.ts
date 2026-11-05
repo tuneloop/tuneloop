@@ -1,6 +1,6 @@
 /**
  * Task replay's runs (docs/task-replay.md §4), in the gateway's `replay_runs`
- * and `replay_cells` (repo-root migrations/041_replay_runs.sql).
+ * and `replay_cells` (repo-root migrations/043_replay_runs.sql).
  *
  * A run is started on a dataset, for a harness and some models. Each model gets
  * a cell for every task of the dataset it has no ok, queued or running cell for
@@ -123,13 +123,18 @@ export interface RunOptions {
   harnesses: readonly Harness[]
   /** The published models that hold a credential, as the mining model is picked from. */
   models: string[]
-  defaults: { harness: Harness; parallel: number; support: Pick<RunSettings, 'grader' | 'simulator' | 'environment'> | null }
+  defaults: {
+    harness: Harness
+    parallel: number
+    support: Pick<RunSettings, 'grader' | 'simulator' | 'environment'> | null
+  }
   /** The sentence that says what to do first; null when a run can start. */
   unready: string | null
 }
 
 const NO_SETUP = 'Choose how sandboxes run, and the mining model, on the Benchmarks tab before running models.'
-const NO_MINING_MODEL = 'Choose the mining model on the Benchmarks tab before running models: replays call models on its key.'
+const NO_MINING_MODEL =
+  'Choose the mining model on the Benchmarks tab before running models: replays call models on its key.'
 const NO_TASKS = 'This dataset has no frozen tasks yet: models run once mining freezes some.'
 
 async function unreadyFor(db: DB, orgId: string, datasetId: string) {
@@ -173,7 +178,10 @@ export async function startRuns(db: DB, orgId: string, datasetId: string, input:
     const served = new Set(await miningModels(tx, orgId))
     const unserved = input.models.filter((m) => !served.has(m))
     if (unserved.length) {
-      throw new RunRefused(400, `not a model this organization’s published configuration serves: ${unserved.join(', ')}`)
+      throw new RunRefused(
+        400,
+        `not a model this organization’s published configuration serves: ${unserved.join(', ')}`,
+      )
     }
     const m = setup!.miningModel!
     const support = {
@@ -182,7 +190,8 @@ export async function startRuns(db: DB, orgId: string, datasetId: string, input:
       environment: input.support.environment ?? m,
     }
     for (const [role, model] of Object.entries(support)) {
-      if (!served.has(model)) throw new RunRefused(400, `the ${role}'s model is not one this organization serves: ${model}`)
+      if (!served.has(model))
+        throw new RunRefused(400, `the ${role}'s model is not one this organization serves: ${model}`)
     }
     const settings: RunSettings = {
       effort: input.effort,
@@ -230,8 +239,10 @@ export async function startRuns(db: DB, orgId: string, datasetId: string, input:
       }
     }
 
-    const name = (await tx.get<{ name: string }>(`SELECT name FROM datasets WHERE org_id = $1 AND id = $2`, [orgId, datasetId]))!
-      .name
+    const name = (await tx.get<{ name: string }>(`SELECT name FROM datasets WHERE org_id = $1 AND id = $2`, [
+      orgId,
+      datasetId,
+    ]))!.name
     const label = input.label ?? `${name} · ${today()}`
     const started: StartedRun[] = []
     for (const g of groups.values()) {
@@ -239,8 +250,18 @@ export async function startRuns(db: DB, orgId: string, datasetId: string, input:
       await tx.run(
         `INSERT INTO replay_runs (org_id, id, dataset_id, label, harness, models, settings, force, cells, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [orgId, id, datasetId, label, input.harness, g.models, JSON.stringify(settings), input.force,
-         g.tasks.length * g.models.length, input.createdBy],
+        [
+          orgId,
+          id,
+          datasetId,
+          label,
+          input.harness,
+          g.models,
+          JSON.stringify(settings),
+          input.force,
+          g.tasks.length * g.models.length,
+          input.createdBy,
+        ],
       )
       const cells = g.tasks.flatMap((task) => g.models.map((model) => ({ id: newCellId(), task, model })))
       await tx.run(
@@ -386,10 +407,10 @@ async function failuresOf(db: DB, orgId: string, runIds: string[]): Promise<Map<
 
 /** One run; null when the organization has none by that id. */
 export async function loadRun(db: DB, orgId: string, runId: string): Promise<ReplayRun | null> {
-  const row = await db.get<RunRow>(`SELECT ${RUN_COLUMNS} FROM replay_runs r ${RUN_CREATOR} WHERE r.org_id = $1 AND r.id = $2`, [
-    orgId,
-    runId,
-  ])
+  const row = await db.get<RunRow>(
+    `SELECT ${RUN_COLUMNS} FROM replay_runs r ${RUN_CREATOR} WHERE r.org_id = $1 AND r.id = $2`,
+    [orgId, runId],
+  )
   if (!row) return null
   return shownRun(row, (await failuresOf(db, orgId, [row.id])).get(row.id) ?? [])
 }
@@ -401,7 +422,11 @@ export async function runsOf(db: DB, orgId: string, datasetId: string): Promise<
       WHERE r.org_id = $1 AND r.dataset_id = $2 ORDER BY r.created_at DESC, r.id`,
     [orgId, datasetId],
   )
-  const failures = await failuresOf(db, orgId, rows.map((r) => r.id))
+  const failures = await failuresOf(
+    db,
+    orgId,
+    rows.map((r) => r.id),
+  )
   return rows.map((r) => shownRun(r, failures.get(r.id) ?? []))
 }
 
@@ -707,7 +732,8 @@ export async function replayOf(db: DB, orgId: string, datasetId: string): Promis
     if (!g) stats.overall.push(stat)
     else (stats.byComplexity[g.slice(3)] ??= []).push(stat)
   }
-  const byScore = (a: SideStat, b: SideStat) => (b.meanScore ?? -1) - (a.meanScore ?? -1) || a.side.localeCompare(b.side)
+  const byScore = (a: SideStat, b: SideStat) =>
+    (b.meanScore ?? -1) - (a.meanScore ?? -1) || a.side.localeCompare(b.side)
   stats.overall.sort(byScore)
   for (const list of Object.values(stats.byComplexity)) list.sort(byScore)
   return { ratings, routing, stats, scores }

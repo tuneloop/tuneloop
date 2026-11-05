@@ -48,12 +48,20 @@ You get the original session up to that message (what the user had seen when the
 
 Rules: say only what the user said or plainly meant. Never add requirements, hints, file names, approaches or fixes that are not in the user's own words, and never pass on the original agent's text or work. Keep the user's voice and brevity."""
 
-TOOL = {"name": "next_step", "description": "What the user says next.", "input_schema": {
-    "type": "object", "additionalProperties": False, "required": ["action", "message", "why"],
-    "properties": {
-        "action": {"type": "string", "enum": ["send", "rewrite", "skip", "answer", "end"]},
-        "message": {"type": "string", "description": "The text to send (empty for skip and end)."},
-        "why": {"type": "string"}}}}
+TOOL = {
+    "name": "next_step",
+    "description": "What the user says next.",
+    "input_schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["action", "message", "why"],
+        "properties": {
+            "action": {"type": "string", "enum": ["send", "rewrite", "skip", "answer", "end"]},
+            "message": {"type": "string", "description": "The text to send (empty for skip and end)."},
+            "why": {"type": "string"},
+        },
+    },
+}
 
 RESULT_CLIP = 2_000
 
@@ -61,21 +69,28 @@ RESULT_CLIP = 2_000
 def _clip(text: str, keep: int = RESULT_CLIP) -> str:
     if len(text) <= keep + 200:
         return text
-    return text[: keep // 2] + f"\n[… {len(text) - keep:,} characters cut …]\n" + text[-(keep // 2):]
+    return text[: keep // 2] + f"\n[… {len(text) - keep:,} characters cut …]\n" + text[-(keep // 2) :]
 
 
 def _main(doc: dict) -> list[dict]:
     """The main thread's events, as the user saw them: no subagent's own steps, nothing a rewind left."""
-    return [e for e in doc.get("events") or [] if not e.get("isSidechain") and not e.get("agentId")
-            and not e.get("abandoned")]
+    return [
+        e
+        for e in doc.get("events") or []
+        if not e.get("isSidechain") and not e.get("agentId") and not e.get("abandoned")
+    ]
 
 
 def _render(doc: dict, events: list[dict], user: str, agent: str) -> list[str]:
     calls = _calls_by_block(doc)
     # the result as the agent read it ("The file … has been updated"), not the harness's record of the call,
     # which for an edit holds the whole file
-    seen = {b.get("toolUseId"): b for e in events for b in e.get("blocks") or []
-            if isinstance(b, dict) and b.get("type") == "tool_result"}
+    seen = {
+        b.get("toolUseId"): b
+        for e in events
+        for b in e.get("blocks") or []
+        if isinstance(b, dict) and b.get("type") == "tool_result"
+    }
     out = []
     for e in events:
         kind = e.get("kind")
@@ -98,8 +113,10 @@ def _render(doc: dict, events: list[dict], user: str, agent: str) -> list[str]:
                     asked = c.get("name") == "AskUserQuestion"
                     result = _content_text(block.get("content")) if block is not None and not asked else _result_text(c)
                     error = " (error)" if block is not None and str(block.get("isError")).lower() == "true" else ""
-                    out.append(f"{agent} CALLED {c.get('name')}: {json.dumps(c.get('input'), ensure_ascii=False)}\n"
-                               f"RESULT{error}: {result if asked else _clip(result)}")
+                    out.append(
+                        f"{agent} CALLED {c.get('name')}: {json.dumps(c.get('input'), ensure_ascii=False)}\n"
+                        f"RESULT{error}: {result if asked else _clip(result)}"
+                    )
     return out
 
 
@@ -115,7 +132,7 @@ def render_original(session: dict, start: str | None, stop: str | None) -> str:
     events = _main(session)
     lo = _at(events, start) if start else 0
     hi = _at(events, stop) if stop else None
-    return "\n\n".join(_render(session, events[lo or 0:hi], "USER", "AGENT"))
+    return "\n\n".join(_render(session, events[lo or 0 : hi], "USER", "AGENT"))
 
 
 def render_runs(candidate: dict, sent: list[str]) -> list[str]:
@@ -128,13 +145,20 @@ def render_runs(candidate: dict, sent: list[str]) -> list[str]:
     for k, at in enumerate(starts):
         end = starts[k + 1] if k + 1 < len(starts) else len(events)
         message = sent[k] if k < len(sent) else strip_reminders(events[at].get("text") or "")
-        out.append("\n\n".join([f"USER: {message}", *_render(candidate, events[at + 1:end], "USER", "CANDIDATE")]))
+        out.append("\n\n".join([f"USER: {message}", *_render(candidate, events[at + 1 : end], "USER", "CANDIDATE")]))
     return out
 
 
-WAITING = {"name": "waiting", "description": "Whether the agent is waiting on its user.", "input_schema": {
-    "type": "object", "additionalProperties": False, "required": ["waiting", "why"],
-    "properties": {"waiting": {"type": "boolean"}, "why": {"type": "string"}}}}
+WAITING = {
+    "name": "waiting",
+    "description": "Whether the agent is waiting on its user.",
+    "input_schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["waiting", "why"],
+        "properties": {"waiting": {"type": "boolean"}, "why": {"type": "string"}},
+    },
+}
 
 
 def waiting_on_user(model, reply: str) -> bool:
@@ -144,7 +168,12 @@ def waiting_on_user(model, reply: str) -> bool:
         "You read the last message a coding agent sent its user. Say whether it ends waiting on the user: asking "
         "a question, asking them to choose or confirm something, or saying it needs something from them before it "
         "can go on. A report of finished work, even with suggestions for next steps, is not waiting.",
-        [], f"The agent's last message:\n<<<\n{reply}\n>>>\n\nCall waiting.", WAITING, effort="low", max_tokens=2000)
+        [],
+        f"The agent's last message:\n<<<\n{reply}\n>>>\n\nCall waiting.",
+        WAITING,
+        effort="low",
+        max_tokens=2000,
+    )
     return bool(res.data["waiting"])
 
 
@@ -156,19 +185,24 @@ def task_parts(upto: list[str], after_last: str) -> list[str] | None:
     whole = [*upto, after_last]
     if not all(b.startswith(a) for a, b in zip(whole, whole[1:])):
         return None
-    return [whole[0], *(b[len(a):] for a, b in zip(whole, whole[1:]))]
+    return [whole[0], *(b[len(a) :] for a, b in zip(whole, whole[1:]))]
 
 
-def next_step(model, before_task: str, task_parts: list[str], current: dict | None, remaining: int,
-              runs: list[str]) -> dict:
+def next_step(
+    model, before_task: str, task_parts: list[str], current: dict | None, remaining: int, runs: list[str]
+) -> dict:
     """The decision. `task_parts`: the original session from the task's start up to the message being
     considered, as `task_parts()` cuts it; `current`: the message ({user, answers}), or None when all have
     been sent or skipped; `remaining`: how many messages come after it."""
     if current:
-        answers = "".join(f"\n(with it, the user answered: {a.get('question')} -> {a.get('answer')!r})"
-                          for a in current.get("answers") or [])
-        now = (f"The user's next message from the original session:\n<<<\n{current.get('user')}\n>>>{answers}\n"
-               f"After it, {remaining} more of the user's messages remain.")
+        answers = "".join(
+            f"\n(with it, the user answered: {a.get('question')} -> {a.get('answer')!r})"
+            for a in current.get("answers") or []
+        )
+        now = (
+            f"The user's next message from the original session:\n<<<\n{current.get('user')}\n>>>{answers}\n"
+            f"After it, {remaining} more of the user's messages remain."
+        )
     else:
         now = "All of the user's messages have been sent or skipped; none remain."
     # Ordered by how rarely each part changes, so a decision reads what came before the newest part from the
@@ -177,10 +211,22 @@ def next_step(model, before_task: str, task_parts: list[str], current: dict | No
     # agent run and is this cell's own.
     parts = [p for p in task_parts if p] or ["(nothing yet)"]
     runs = runs or ["(nothing yet)"]
-    context = [f"THE ORIGINAL SESSION BEFORE THE TASK:\n\n{before_task or '(the task starts the session)'}",
-               f"THE ORIGINAL SESSION FROM THE TASK'S START, UP TO THE MESSAGE BELOW:\n\n{parts[0]}", *parts[1:],
-               f"THE RE-RUN SO FAR, one agent run after another:\n\n{runs[0]}", *runs[1:]]
+    context = [
+        f"THE ORIGINAL SESSION BEFORE THE TASK:\n\n{before_task or '(the task starts the session)'}",
+        f"THE ORIGINAL SESSION FROM THE TASK'S START, UP TO THE MESSAGE BELOW:\n\n{parts[0]}",
+        *parts[1:],
+        f"THE RE-RUN SO FAR, one agent run after another:\n\n{runs[0]}",
+        *runs[1:],
+    ]
     last_part = len(parts)
-    res = model.structured(SYSTEM, context, f"{now}\n\nCall next_step.", TOOL, effort="low", max_tokens=8000,
-                           marks=[0, last_part, len(context) - 1], hour=frozenset({0, last_part}))
+    res = model.structured(
+        SYSTEM,
+        context,
+        f"{now}\n\nCall next_step.",
+        TOOL,
+        effort="low",
+        max_tokens=8000,
+        marks=[0, last_part, len(context) - 1],
+        hour=frozenset({0, last_part}),
+    )
     return res.data

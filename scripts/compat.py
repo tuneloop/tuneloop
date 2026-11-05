@@ -26,18 +26,17 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import gateway  # noqa: E402  -- the path has to be set first
 import urllib.request
+
+import gateway  # noqa: E402  -- the path has to be set first
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # A 1x1 PNG, enough to prove an image block round-trips.
-PNG_1X1 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8"
-           "BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
 PASS, FAIL, SKIP = "pass", "fail", "skip"
 
@@ -93,9 +92,10 @@ class Gateway:
 
     def records(self):
         out = subprocess.run(
-            [os.path.join(ROOT, "target/debug/router"),
-             "--spool", self.spool, "tail", "-n", "500", "--json"],
-            capture_output=True, text=True, check=True,
+            [os.path.join(ROOT, "target/debug/router"), "--spool", self.spool, "tail", "-n", "500", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
         )
         return [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
 
@@ -115,10 +115,16 @@ def error_of(body):
 # gateway did its job, and a model or account without a feature is not a proxy
 # bug. Only a gateway-side failure is FAIL.
 
+
 def row_basic(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-haiku-4-5", "max_tokens": 16,
-        "messages": [{"role": "user", "content": "Reply with exactly: ok"}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-haiku-4-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
+        },
+    )
     if status != 200:
         return FAIL, error_of(body)
     record = gw.last_record()
@@ -128,9 +134,16 @@ def row_basic(gw):
 
 
 def row_basic_streaming(gw):
-    status, raw = gw.post("/v1/messages", {
-        "model": "claude-haiku-4-5", "max_tokens": 32, "stream": True,
-        "messages": [{"role": "user", "content": "Count to three"}]}, stream=True)
+    status, raw = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-haiku-4-5",
+            "max_tokens": 32,
+            "stream": True,
+            "messages": [{"role": "user", "content": "Count to three"}],
+        },
+        stream=True,
+    )
     if status != 200:
         return FAIL, error_of(raw)
     if "event: message_start" not in raw or "event: message_stop" not in raw:
@@ -146,13 +159,25 @@ def row_basic_streaming(gw):
 
 
 def row_tool_use(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-haiku-4-5", "max_tokens": 256,
-        "tools": [{"name": "get_weather", "description": "Weather for a city",
-                   "input_schema": {"type": "object",
-                                    "properties": {"city": {"type": "string"}},
-                                    "required": ["city"]}}],
-        "messages": [{"role": "user", "content": "Weather in Paris? Use the tool."}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-haiku-4-5",
+            "max_tokens": 256,
+            "tools": [
+                {
+                    "name": "get_weather",
+                    "description": "Weather for a city",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                }
+            ],
+            "messages": [{"role": "user", "content": "Weather in Paris? Use the tool."}],
+        },
+    )
     if status != 200:
         return FAIL, error_of(body)
     kinds = [b["type"] for b in body.get("content", [])]
@@ -164,14 +189,27 @@ def row_tool_use(gw):
 
 
 def row_tool_use_streaming(gw):
-    status, raw = gw.post("/v1/messages", {
-        "model": "claude-haiku-4-5", "max_tokens": 256, "stream": True,
-        "tools": [{"name": "get_weather", "description": "Weather for a city",
-                   "input_schema": {"type": "object",
-                                    "properties": {"city": {"type": "string"}},
-                                    "required": ["city"]}}],
-        "messages": [{"role": "user", "content": "Weather in Tokyo? Use the tool."}]},
-        stream=True)
+    status, raw = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-haiku-4-5",
+            "max_tokens": 256,
+            "stream": True,
+            "tools": [
+                {
+                    "name": "get_weather",
+                    "description": "Weather for a city",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                }
+            ],
+            "messages": [{"role": "user", "content": "Weather in Tokyo? Use the tool."}],
+        },
+        stream=True,
+    )
     if status != 200:
         return FAIL, error_of(raw)
     frames = raw.count("input_json_delta")
@@ -188,10 +226,15 @@ def _cache_payload(ttl=None, salt=""):
     # row simply reads the first row's cache and proves nothing about its own
     # TTL -- which is exactly how this test passed while asserting nothing.
     return {
-        "model": "claude-haiku-4-5", "max_tokens": 8,
-        "system": [{"type": "text",
-                    "text": f"You are a meticulous assistant{salt}. Follow instructions exactly. " * 900,
-                    "cache_control": control}],
+        "model": "claude-haiku-4-5",
+        "max_tokens": 8,
+        "system": [
+            {
+                "type": "text",
+                "text": f"You are a meticulous assistant{salt}. Follow instructions exactly. " * 900,
+                "cache_control": control,
+            }
+        ],
         "messages": [{"role": "user", "content": "Say OK"}],
     }
 
@@ -210,8 +253,11 @@ def row_cache_1h(gw):
     # A distinct prefix, so this must mint its own entry rather than reading
     # the 5m one. The 1h split prices differently and is not derivable from the
     # total, so a row that cannot tell them apart is not testing anything.
-    status, body = gw.post("/v1/messages", _cache_payload(ttl="1h", salt=" beta"),
-                           headers={"anthropic-beta": "extended-cache-ttl-2025-04-11"})
+    status, body = gw.post(
+        "/v1/messages",
+        _cache_payload(ttl="1h", salt=" beta"),
+        headers={"anthropic-beta": "extended-cache-ttl-2025-04-11"},
+    )
     if status != 200:
         return SKIP, error_of(body)
     usage = gw.last_record()["usage"]
@@ -223,12 +269,22 @@ def row_cache_1h(gw):
 
 
 def row_vision(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-haiku-4-5", "max_tokens": 16,
-        "messages": [{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                         "data": PNG_1X1}},
-            {"type": "text", "text": "Reply with exactly: seen"}]}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-haiku-4-5",
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_1X1}},
+                        {"type": "text", "text": "Reply with exactly: seen"},
+                    ],
+                }
+            ],
+        },
+    )
     if status != 200:
         return FAIL, error_of(body)
     if not gw.last_record()["shape"]["has_images"]:
@@ -237,10 +293,15 @@ def row_vision(gw):
 
 
 def row_thinking_adaptive(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-sonnet-5", "max_tokens": 2048,
-        "thinking": {"type": "adaptive"},
-        "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number."}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-sonnet-5",
+            "max_tokens": 2048,
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number."}],
+        },
+    )
     if status != 200:
         return FAIL, error_of(body)
     if not gw.last_record()["shape"]["thinking_enabled"]:
@@ -250,24 +311,41 @@ def row_thinking_adaptive(gw):
 
 def row_thinking_budget(gw):
     # Haiku 4.5 still takes the older fixed-budget form.
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-haiku-4-5", "max_tokens": 2048,
-        "thinking": {"type": "enabled", "budget_tokens": 1024},
-        "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number."}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-haiku-4-5",
+            "max_tokens": 2048,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number."}],
+        },
+    )
     if status != 200:
         return SKIP, error_of(body)
     return PASS, "budget_tokens accepted"
 
 
 def row_thinking_with_tools(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-sonnet-5", "max_tokens": 2048,
-        "thinking": {"type": "adaptive"},
-        "tools": [{"name": "get_weather", "description": "Weather for a city",
-                   "input_schema": {"type": "object",
-                                    "properties": {"city": {"type": "string"}},
-                                    "required": ["city"]}}],
-        "messages": [{"role": "user", "content": "Weather in Oslo? Use the tool."}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-sonnet-5",
+            "max_tokens": 2048,
+            "thinking": {"type": "adaptive"},
+            "tools": [
+                {
+                    "name": "get_weather",
+                    "description": "Weather for a city",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                }
+            ],
+            "messages": [{"role": "user", "content": "Weather in Oslo? Use the tool."}],
+        },
+    )
     if status != 200:
         return FAIL, error_of(body)
     shape = gw.last_record()["shape"]
@@ -277,46 +355,75 @@ def row_thinking_with_tools(gw):
 
 
 def row_pdf(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-haiku-4-5", "max_tokens": 32,
-        "messages": [{"role": "user", "content": [
-            {"type": "document", "source": {"type": "base64",
-                                            "media_type": "application/pdf",
-                                            "data": minimal_pdf()}},
-            {"type": "text", "text": "What word is on this page?"}]}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-haiku-4-5",
+            "max_tokens": 32,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": minimal_pdf()},
+                        },
+                        {"type": "text", "text": "What word is on this page?"},
+                    ],
+                }
+            ],
+        },
+    )
     if status != 200:
         return SKIP, error_of(body)
     return PASS, "document block accepted"
 
 
 def row_web_search(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-sonnet-5", "max_tokens": 1024,
-        "tools": [{"type": "web_search_20260209", "name": "web_search", "max_uses": 1}],
-        "messages": [{"role": "user", "content": "Search the web for today's date."}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-sonnet-5",
+            "max_tokens": 1024,
+            "tools": [{"type": "web_search_20260209", "name": "web_search", "max_uses": 1}],
+            "messages": [{"role": "user", "content": "Search the web for today's date."}],
+        },
+    )
     if status != 200:
         return SKIP, error_of(body)
     return PASS, "server tool accepted"
 
 
 def row_structured_outputs(gw):
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-sonnet-5", "max_tokens": 256,
-        "output_config": {"format": {
-            "type": "json_schema",
-            "schema": {"type": "object",
-                       "properties": {"city": {"type": "string"}},
-                       "required": ["city"], "additionalProperties": False}}},
-        "messages": [{"role": "user", "content": "The capital of France, as JSON."}]})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-sonnet-5",
+            "max_tokens": 256,
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "messages": [{"role": "user", "content": "The capital of France, as JSON."}],
+        },
+    )
     if status != 200:
         return SKIP, error_of(body)
     return PASS, "output_config accepted"
 
 
 def row_count_tokens(gw):
-    status, body = gw.post("/v1/messages/count_tokens", {
-        "model": "claude-haiku-4-5",
-        "messages": [{"role": "user", "content": "how many tokens is this"}]})
+    status, body = gw.post(
+        "/v1/messages/count_tokens",
+        {"model": "claude-haiku-4-5", "messages": [{"role": "user", "content": "how many tokens is this"}]},
+    )
     if status != 200:
         return FAIL, error_of(body)
     if not isinstance(body.get("input_tokens"), int) or body["input_tokens"] <= 0:
@@ -328,18 +435,28 @@ def row_count_tokens(gw):
 
 def row_tool_search(gw):
     beta = "advanced-tool-use-2025-11-20"
-    status, body = gw.post("/v1/messages", {
-        "model": "claude-sonnet-5", "max_tokens": 512,
-        "tools": [
-            {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
-            {"name": "get_weather", "description": "Weather for a city",
-             "input_schema": {"type": "object",
-                              "properties": {"city": {"type": "string"}},
-                              "required": ["city"]},
-             "defer_loading": True},
-        ],
-        "messages": [{"role": "user", "content": "Weather in Lisbon?"}],
-    }, headers={"anthropic-beta": beta})
+    status, body = gw.post(
+        "/v1/messages",
+        {
+            "model": "claude-sonnet-5",
+            "max_tokens": 512,
+            "tools": [
+                {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+                {
+                    "name": "get_weather",
+                    "description": "Weather for a city",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                    "defer_loading": True,
+                },
+            ],
+            "messages": [{"role": "user", "content": "Weather in Lisbon?"}],
+        },
+        headers={"anthropic-beta": beta},
+    )
     if status != 200:
         return SKIP, error_of(body)
     if beta not in gw.last_record()["betas"]:
@@ -405,11 +522,13 @@ def start_gateway(port, spool):
     """
     config = CONFIG
     env = dict(os.environ)
-    env.update({
-        "ROUTER_BIND": f"127.0.0.1:{port}",
-        "ROUTER_SPOOL_DIR": spool,
-        "RUST_LOG": "warn",
-    })
+    env.update(
+        {
+            "ROUTER_BIND": f"127.0.0.1:{port}",
+            "ROUTER_SPOOL_DIR": spool,
+            "RUST_LOG": "warn",
+        }
+    )
     org = gateway.org_id("compat")
     key, env = gateway.provision(config, org, env)
     proc = gateway.start(env, port)

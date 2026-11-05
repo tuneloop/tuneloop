@@ -85,10 +85,7 @@ export async function publishSnapshot(db: PgHandle, input: PublishInput): Promis
          VALUES ($1, $2, $3, $4, $5)`,
         [input.orgId, version, JSON.stringify(input.compiled), input.publishedBy, input.label],
       )
-      await tx.run(`UPDATE organizations SET active_config_version = $2 WHERE id = $1`, [
-        input.orgId,
-        version,
-      ])
+      await tx.run(`UPDATE organizations SET active_config_version = $2 WHERE id = $1`, [input.orgId, version])
       return version
     }),
   )
@@ -103,13 +100,7 @@ export async function publishSnapshot(db: PgHandle, input: PublishInput): Promis
  * where the constraint violation is a 500.
  */
 export async function rollbackTo(db: DB, orgId: string, version: number): Promise<boolean> {
-  const exists = await db.get(`SELECT 1 FROM org_config_versions WHERE org_id = $1 AND version = $2`, [
-    orgId,
-    version,
-  ])
+  const exists = await db.get(`SELECT 1 FROM org_config_versions WHERE org_id = $1 AND version = $2`, [orgId, version])
   if (!exists) return false
-  return (await db.run(`UPDATE organizations SET active_config_version = $2 WHERE id = $1`, [
-    orgId,
-    version,
-  ])) > 0
+  return (await db.run(`UPDATE organizations SET active_config_version = $2 WHERE id = $1`, [orgId, version])) > 0
 }

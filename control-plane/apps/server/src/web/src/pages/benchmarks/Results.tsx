@@ -45,12 +45,20 @@ export function ResultsTable({ results, onOpen }: { results: TaskResult[]; onOpe
                 <div className="font-mono text-[12.5px]">{r.model}</div>
                 <div className="text-[12px] text-muted-fg">{HARNESS_NAMES[r.harness]}</div>
               </td>
-              <td className={td}>{r.status === 'ok' ? <ScoreBar score={r.score} /> : <Pill tone={STATUS_TONE[r.status]}>{r.status}</Pill>}</td>
+              <td className={td}>
+                {r.status === 'ok' ? (
+                  <ScoreBar score={r.score} />
+                ) : (
+                  <Pill tone={STATUS_TONE[r.status]}>{r.status}</Pill>
+                )}
+              </td>
               <td className={cn(td, 'text-[12.5px]')}>{r.verdict ?? ''}</td>
               <td className={cn(td, 'text-right font-mono')}>{money(r.costs.agent)}</td>
               <td className={cn(td, 'whitespace-nowrap text-right font-mono text-[12.5px]')}>{duration(r.seconds)}</td>
               <td className={cn(td, 'max-w-[200px] truncate text-[12.5px]')}>{r.runLabel}</td>
-              <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{day(r.finishedAt ?? r.startedAt)}</td>
+              <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>
+                {day(r.finishedAt ?? r.startedAt)}
+              </td>
             </tr>
           ))}
         </tbody>

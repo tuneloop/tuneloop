@@ -110,7 +110,9 @@ export function RunsTable({
                   {r.failed || ''}
                 </td>
                 <td className={cn(td, 'text-right font-mono')}>{money(r.spentUsd)}</td>
-                <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{day(r.startedAt ?? r.createdAt)}</td>
+                <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>
+                  {day(r.startedAt ?? r.createdAt)}
+                </td>
                 <td className={cn(td, 'text-right')}>
                   {liveRun(r) ? (
                     <Button size="sm" variant="danger" disabled={acting === r.id} onClick={() => act(r, 'cancel')}>

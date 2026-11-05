@@ -92,16 +92,30 @@ def evidence(judgments: list[dict], cells: list[dict], boot: int = BOOT, seed: i
                     if is_judged and {a, b} == {cand, base}:
                         mine = s if a == cand else 1 - s
                         record["wins" if mine > 0.5 else "ties" if mine == 0.5 else "losses"] += 1
-            rows.append({
-                "slice": sl, "baseline": base, "candidate": cand, "tasks": len(both),
-                "gap": round(point[cand] - point[base], 1),
-                "quantiles": {str(p): round(gaps[min(len(gaps) - 1, int(p * len(gaps)))], 1) for p in QUANTILES},
-                "parts": {"pairwise": round(judged[cand] - judged[base], 1) if cand in judged and base in judged else None,
-                          "per_cell": round(own[cand] - own[base], 1) if cand in own and base in own else None,
-                          "judge": record,
-                          "scores": {"baseline": round(_mean([_mean(score[(t, base)]) for t in both]), 4),
-                                     "candidate": round(_mean([_mean(score[(t, cand)]) for t in both]), 4)}},
-                "cost": {"baseline": round(cb, 4), "candidate": round(cc, 4),
-                         "savings": round(1 - cc / cb, 4) if cb else None},
-            })
+            rows.append(
+                {
+                    "slice": sl,
+                    "baseline": base,
+                    "candidate": cand,
+                    "tasks": len(both),
+                    "gap": round(point[cand] - point[base], 1),
+                    "quantiles": {str(p): round(gaps[min(len(gaps) - 1, int(p * len(gaps)))], 1) for p in QUANTILES},
+                    "parts": {
+                        "pairwise": round(judged[cand] - judged[base], 1)
+                        if cand in judged and base in judged
+                        else None,
+                        "per_cell": round(own[cand] - own[base], 1) if cand in own and base in own else None,
+                        "judge": record,
+                        "scores": {
+                            "baseline": round(_mean([_mean(score[(t, base)]) for t in both]), 4),
+                            "candidate": round(_mean([_mean(score[(t, cand)]) for t in both]), 4),
+                        },
+                    },
+                    "cost": {
+                        "baseline": round(cb, 4),
+                        "candidate": round(cc, 4),
+                        "savings": round(1 - cc / cb, 4) if cb else None,
+                    },
+                }
+            )
     return rows

@@ -18,12 +18,23 @@ import { Alert } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { cn } from '@/lib/utils'
 import { Spent, busy, mining, progress } from './DatasetList'
-import { Leaderboard, QualityCost, RoutingSection, Verdict, heat, judged, view, type RouteSettings, type View } from './Judging'
+import {
+  Leaderboard,
+  QualityCost,
+  RoutingSection,
+  Verdict,
+  heat,
+  judged,
+  view,
+  type RouteSettings,
+  type View,
+} from './Judging'
 import { shortNames } from './sides'
 import { MiningSection } from './Mining'
 import { RunDialog } from './RunDialog'
 import { RunsTable, liveRun } from './Runs'
 import {
+  FilterChips,
   OnThisPage,
   POLL_MS,
   PageHead,
@@ -39,6 +50,7 @@ import {
   day,
   jumpTo,
   plural,
+  rangeText,
   td,
   th,
   transient,
@@ -142,7 +154,9 @@ export function DatasetPage({
     complexityOrder,
   )
   const inCx = cx ? tasks.filter((t) => t.complexity === cx) : tasks
-  const shown = inCx.filter((t) => (!filter.type || t.taskType === filter.type) && (!filter.cx || t.complexity === filter.cx))
+  const shown = inCx.filter(
+    (t) => (!filter.type || t.taskType === filter.type) && (!filter.cx || t.complexity === filter.cx),
+  )
   const by = d.createdBy?.name || d.createdBy?.email
   return (
     <div className="flex flex-col gap-6">
@@ -150,7 +164,12 @@ export function DatasetPage({
         <PageHead
           trail={trail}
           title={d.name}
-          chips={<StatusBadge status={d.status} />}
+          chips={
+            <>
+              <StatusBadge status={d.status} />
+              <FilterChips filters={d.filters} />
+            </>
+          }
           actions={
             <Button size="sm" disabled={!tasks.length} onClick={() => setRunning(true)}>
               Run models
@@ -158,7 +177,10 @@ export function DatasetPage({
           }
           facts={[
             `${d.tasks} of ${d.size} tasks frozen`,
-            plural(d.sessions, 'session'),
+            d.reused ? `${d.reused} reused` : null,
+            rangeText(d.since, d.until),
+            d.sessions || mining(d.status) ? plural(d.sessions, 'session') : null,
+            d.round > 1 ? `round ${d.round}` : null,
             liveRuns.length ? (
               <button type="button" className="text-primary hover:underline" onClick={() => jumpTo('bmRuns')}>
                 {plural(liveRuns.length, 'run')} live · {liveRuns.reduce((n, r) => n + r.done, 0)}/
@@ -196,7 +218,10 @@ export function DatasetPage({
                 <Seg
                   options={[
                     { value: '', label: `all ${tasks.length}` },
-                    ...levels.map((c) => ({ value: c, label: `${c} ${tasks.filter((t) => t.complexity === c).length}` })),
+                    ...levels.map((c) => ({
+                      value: c,
+                      label: `${c} ${tasks.filter((t) => t.complexity === c).length}`,
+                    })),
                   ]}
                   value={cx}
                   onChange={(c) => {
@@ -211,6 +236,11 @@ export function DatasetPage({
       </div>
       {failure && !transient(failure) ? <Alert>{failure.message}</Alert> : null}
       {d.error ? <Alert>{d.status === 'failed' ? d.error : `Retrying after: ${d.error}`}</Alert> : null}
+      {d.shortReason ? (
+        <Alert tone="info">
+          Done with {plural(d.tasks, 'task')} of {d.size}: {d.shortReason}.
+        </Alert>
+      ) : null}
 
       {rated ? (
         <>
@@ -230,7 +260,11 @@ export function DatasetPage({
         </>
       ) : null}
 
-      <Section id="bmComposition" title="Composition" sub={tasks.length ? 'frozen tasks, by type and complexity' : undefined}>
+      <Section
+        id="bmComposition"
+        title="Composition"
+        sub={tasks.length ? 'frozen tasks, by type and complexity' : undefined}
+      >
         {inCx.length ? (
           <Composition tasks={inCx} filter={filter} onFilter={setFilter} />
         ) : (
@@ -252,7 +286,11 @@ export function DatasetPage({
               </button>
             </>
           ) : inCx.length ? (
-            rated ? 'each side’s own score · click one to open it' : 'frozen, oldest first'
+            rated ? (
+              'each side’s own score · click one to open it'
+            ) : (
+              'frozen, oldest first'
+            )
           ) : undefined
         }
       >
@@ -295,8 +333,7 @@ function Composition({
 }) {
   const types = [...new Set(tasks.map((t) => t.taskType))].sort(typeOrder)
   const levels = [...new Set(tasks.map((t) => t.complexity ?? '').filter(Boolean))].sort(complexityOrder)
-  const pick = (type: string, cx: string) =>
-    onFilter(filter.type === type && filter.cx === cx ? NONE : { type, cx })
+  const pick = (type: string, cx: string) => onFilter(filter.type === type && filter.cx === cx ? NONE : { type, cx })
   return (
     <div className="flex flex-col gap-1.5">
       {types.map((type) => {
@@ -398,7 +435,9 @@ function TaskTable({
               <td className={td}>
                 <TypeChip type={t.taskType} />
               </td>
-              <td className={td}>{t.complexity ? <Tag>{t.complexity}</Tag> : <span className="text-subtle">—</span>}</td>
+              <td className={td}>
+                {t.complexity ? <Tag>{t.complexity}</Tag> : <span className="text-subtle">—</span>}
+              </td>
               {heatmap ? null : (
                 <>
                   <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{t.repo}</td>
@@ -426,7 +465,9 @@ function TaskTable({
                     }}
                   >
                     {got ? (
-                      <span className={cn('inline-block min-w-[30px] rounded px-1', got.score === best && 'ring-1 ring-fg')}>
+                      <span
+                        className={cn('inline-block min-w-[30px] rounded px-1', got.score === best && 'ring-1 ring-fg')}
+                      >
                         {Math.round(got.score * 100)}
                       </span>
                     ) : (

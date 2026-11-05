@@ -43,9 +43,7 @@ export function keyVectorContents(): string {
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const v = vectors()
   writeFileSync(VECTOR_PATH, vectorContents())
-  console.log(
-    `wrote ${v.cases.length} blob cases and ${v.credentials.length} credential cases to ${VECTOR_PATH}`,
-  )
+  console.log(`wrote ${v.cases.length} blob cases and ${v.credentials.length} credential cases to ${VECTOR_PATH}`)
   const k = keyVectors()
   writeFileSync(KEY_VECTOR_PATH, keyVectorContents())
   console.log(`wrote ${k.cases.length} gateway-key cases to ${KEY_VECTOR_PATH}`)

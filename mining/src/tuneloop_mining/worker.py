@@ -92,10 +92,13 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> Settings:
-        return cls(database_url=os.environ["DATABASE_URL"], mirror_dir=os.environ.get("ROUTER_MIRROR_DIR", "mirrors"),
-                   base_image=os.environ.get("SANDBOX_BASE_IMAGE", "").strip() or DEFAULT_BASE_IMAGE,
-                   router=os.environ.get("ROUTER_BIN", "router"),
-                   gateway_url=os.environ.get("TUNELOOP_GATEWAY_URL", ""))
+        return cls(
+            database_url=os.environ["DATABASE_URL"],
+            mirror_dir=os.environ.get("ROUTER_MIRROR_DIR", "mirrors"),
+            base_image=os.environ.get("SANDBOX_BASE_IMAGE", "").strip() or DEFAULT_BASE_IMAGE,
+            router=os.environ.get("ROUTER_BIN", "router"),
+            gateway_url=os.environ.get("TUNELOOP_GATEWAY_URL", ""),
+        )
 
 
 @dataclass
@@ -140,8 +143,12 @@ class GitHub:
 
 def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
     secret = key.open(setup.modal_token_secret, setup.org_id) if setup.provider == "modal" and key else None
-    return sandbox.provider_for(setup.provider, modal_token_id=setup.modal_token_id, modal_token_secret=secret,
-                                modal_registry_secret=setup.modal_registry_secret)
+    return sandbox.provider_for(
+        setup.provider,
+        modal_token_id=setup.modal_token_id,
+        modal_token_secret=secret,
+        modal_registry_secret=setup.modal_registry_secret,
+    )
 
 
 def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str]) -> str:
@@ -152,16 +159,27 @@ def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str])
     return hashlib.sha256(body.encode()).hexdigest()[:24]
 
 
-def snapshot_one(conn, task: db.Task, settings: Settings, github, blobs: Blobs, key: ConfigKey | None,
-                 provider_of=provider_for_setup) -> str:
+def snapshot_one(
+    conn, task: db.Task, settings: Settings, github, blobs: Blobs, key: ConfigKey | None, provider_of=provider_for_setup
+) -> str:
     """Take one claimed task to its row. A log line."""
     name = f"{task.org_id} {task.session_id} {task.agent_id} {task.first_request_id}"
     t0 = time.time()
 
     def finish(status: str, reasons: list[str], **fields) -> str:
-        db.finish_task(conn, task, status=status, reasons=reasons, seconds=round(time.time() - t0, 1),
-                       ref=fields.get("ref"), state=fields.get("state"), reference=fields.get("reference"),
-                       ended=fields.get("ended"), summary=fields.get("summary"), session_key=fields.get("session_key"))
+        db.finish_task(
+            conn,
+            task,
+            status=status,
+            reasons=reasons,
+            seconds=round(time.time() - t0, 1),
+            ref=fields.get("ref"),
+            state=fields.get("state"),
+            reference=fields.get("reference"),
+            ended=fields.get("ended"),
+            summary=fields.get("summary"),
+            session_key=fields.get("session_key"),
+        )
         return f"{name}: {status}" + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
 
     try:
@@ -195,21 +213,46 @@ def snapshot_one(conn, task: db.Task, settings: Settings, github, blobs: Blobs, 
             db.release_task(conn, task, "waiting for its session's snapshot, which another worker is making")
             return f"{name}: waiting for its session's snapshot"
         if made == "failed":
-            return finish("failed", [f"its session's snapshot could not be made: {'; '.join(session_ref)}"[:500]],
-                          session_key=session_key)
+            return finish(
+                "failed",
+                [f"its session's snapshot could not be made: {'; '.join(session_ref)}"[:500]],
+                session_key=session_key,
+            )
         pack = image.needs_pack(start.mirror, plan["needs"], have=[start.commit, *tips.values()])
         ran = snapshot.run(provider, session_ref, plan, pack, labels={"tuneloop.dev/org": task.org_id})
-        v = snapshot.verdict(plan, ran, task.task_type,
-                             evidence_of=lambda files: snapshot.evidence(start.mirror, files, plan["started"]))
+        v = snapshot.verdict(
+            plan, ran, task.task_type, evidence_of=lambda files: snapshot.evidence(start.mirror, files, plan["started"])
+        )
         reference = None
         if v["reference"]:
             r = v["reference"]
-            reference = {"patch_blob": blobs.put(r["patch"].encode()), "files": r["files"], "evidence": r["evidence"],
-                         "files_without_evidence": r["files_without_evidence"]}
-        summary = {**v["summary"], "start": {"how": start.how, "guessed": start.guessed, "dirty": start.dirty,
-                                              "commit": start.commit, "repo": start.repo, "path": start.path}}
-        return finish(v["status"], v["reasons"], ref=ran["ref"], state=snapshot.state_of(ran, blobs),
-                      reference=reference, ended=snapshot.ended_of(ran, blobs), summary=summary, session_key=session_key)
+            reference = {
+                "patch_blob": blobs.put(r["patch"].encode()),
+                "files": r["files"],
+                "evidence": r["evidence"],
+                "files_without_evidence": r["files_without_evidence"],
+            }
+        summary = {
+            **v["summary"],
+            "start": {
+                "how": start.how,
+                "guessed": start.guessed,
+                "dirty": start.dirty,
+                "commit": start.commit,
+                "repo": start.repo,
+                "path": start.path,
+            },
+        }
+        return finish(
+            v["status"],
+            v["reasons"],
+            ref=ran["ref"],
+            state=snapshot.state_of(ran, blobs),
+            reference=reference,
+            ended=snapshot.ended_of(ran, blobs),
+            summary=summary,
+            session_key=session_key,
+        )
     except Exception as e:
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
@@ -234,11 +277,19 @@ def _session_snapshot(conn, task, provider, base, start, started, key) -> tuple[
     try:
         ref, made = image.session_snapshot(provider, base, start, started, labels={"tuneloop.dev/org": task.org_id})
     except Exception as e:
-        db.finish_session_snapshot(conn, task.org_id, key, status="failed", ref=None,
-                                   reasons=[f"{type(e).__name__}: {e}"[:500]], seconds=round(time.time() - t0, 1))
+        db.finish_session_snapshot(
+            conn,
+            task.org_id,
+            key,
+            status="failed",
+            ref=None,
+            reasons=[f"{type(e).__name__}: {e}"[:500]],
+            seconds=round(time.time() - t0, 1),
+        )
         raise
-    db.finish_session_snapshot(conn, task.org_id, key, status="ok", ref=ref, reasons=made["failed"],
-                               seconds=made["seconds"])
+    db.finish_session_snapshot(
+        conn, task.org_id, key, status="ok", ref=ref, reasons=made["failed"], seconds=made["seconds"]
+    )
     return "ok", ref
 
 
@@ -253,8 +304,9 @@ def model_for_setup(setup: db.Setup, key: ConfigKey | None, settings: Settings, 
     return Model(settings.gateway_url, key.open(setup.mining_key, setup.org_id), setup.mining_model, dataset=dataset)
 
 
-def check_setups(conn, key: ConfigKey | None, settings: Settings, provider_of=provider_for_setup,
-                 model_of=model_for_setup) -> None:
+def check_setups(
+    conn, key: ConfigKey | None, settings: Settings, provider_of=provider_for_setup, model_of=model_for_setup
+) -> None:
     """Each setup saved since the last check, once its key can be live: does
     its provider answer, and does its mining model?"""
     for setup in db.unchecked(conn, settle_s=db.SETTLE_S):
@@ -273,15 +325,23 @@ def check_setups(conn, key: ConfigKey | None, settings: Settings, provider_of=pr
         db.checked(conn, setup.org_id, "; ".join(problems)[:500] or None)
 
 
-def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: ConfigKey | None,
-              model_of=model_for_setup) -> str:
+def draft_one(
+    conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: ConfigKey | None, model_of=model_for_setup
+) -> str:
     """Take one claimed task through classify-calls, draft and curate. A log line."""
     name = f"{job.org_id} {job.session_id} {job.agent_id} {job.first_request_id}"
     t0, used = time.time(), Usage()
 
     def finish(status: str, reasons: list[str]) -> str:
-        db.finish_draft(conn, job, status=status, reasons=reasons, input_tokens=used.input + used.cache_read + used.cache_write,
-                        output_tokens=used.output, seconds=round(time.time() - t0, 1))
+        db.finish_draft(
+            conn,
+            job,
+            status=status,
+            reasons=reasons,
+            input_tokens=used.input + used.cache_read + used.cache_write,
+            output_tokens=used.output,
+            seconds=round(time.time() - t0, 1),
+        )
         return f"{name}: draft {status}" + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
 
     try:
@@ -301,16 +361,28 @@ def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: Con
 
         with db.session_lock(conn, job.org_id, job.session_id):
             have = db.findings(conn, job.org_id, job.session_id)
-            found = outside.classify(model, outside.Project(sorted(snap.checkouts), home_of(root), snap.cwd, snap.repo),
-                                     doc.calls, have.classified, have.judged)
+            found = outside.classify(
+                model,
+                outside.Project(sorted(snap.checkouts), home_of(root), snap.cwd, snap.repo),
+                doc.calls,
+                have.classified,
+                have.judged,
+            )
             db.save_findings(conn, job.org_id, job.session_id, setup.mining_model, found)
         used = used.add(found.usage)
         if found.failed:
             return finish("failed", ["classify-calls: " + f for f in found.failed[:3]])
         have = db.findings(conn, job.org_id, job.session_id)
 
-        cand = Candidate(job.session_id, job.agent_id, job.first_request_id, job.last_request_id, job.task_type,
-                         job.turns, job.labels)
+        cand = Candidate(
+            job.session_id,
+            job.agent_id,
+            job.first_request_id,
+            job.last_request_id,
+            job.task_type,
+            job.turns,
+            job.labels,
+        )
         spec = draft(doc, cand, snap, openings, present, have.classes, have.writes)
         # What fixes changed in the messages holds while what they changed is as drafted.
         edits = [e for e in db.edits(conn, job.org_id, job.task_key) if e.field != "reference"]
@@ -324,8 +396,9 @@ def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: Con
             if not done or done.parent_version != drafted.version:
                 if carried := db.carried_reference(conn, job.org_id, job.task_key):
                     data, came_from = carried
-                    spec.reference = Reference(reference_kind(spec.task_type), "curated",
-                                               {**data, "raw": spec.reference.data})
+                    spec.reference = Reference(
+                        reference_kind(spec.task_type), "curated", {**data, "raw": spec.reference.data}
+                    )
                     spec.provenance = Provenance("curated", f"fix v{fix.VERSION}: kept from {came_from}")
                 else:
                     spec.reference, cost = curate(model, spec, doc, doc.turns(openings), snap, blobs)
@@ -352,8 +425,15 @@ def _snapshot_of(doc: Document, row: dict, key: str) -> Snapshot:
     return Snapshot(key, start["repo"], root, cwd, state, row["reference"], row["ended"])
 
 
-def verify_one(conn, job: db.VerifyJob, settings: Settings, blobs: Blobs, key: ConfigKey | None,
-               model_of=model_for_setup, provider_of=provider_for_setup) -> str:
+def verify_one(
+    conn,
+    job: db.VerifyJob,
+    settings: Settings,
+    blobs: Blobs,
+    key: ConfigKey | None,
+    model_of=model_for_setup,
+    provider_of=provider_for_setup,
+) -> str:
     """Take one claimed spec version through the checks, the verifier and, if
     it passed, freezing. A log line."""
     name = f"{job.org_id} {job.task_key} v{job.version}"
@@ -361,11 +441,24 @@ def verify_one(conn, job: db.VerifyJob, settings: Settings, blobs: Blobs, key: C
     out = {"verdict": job.verdict, "checks": None, "findings": None, "model": None, "session": None, "ref": None}
 
     def finish(status: str, reasons: list[str]) -> str:
-        db.finish_verify(conn, job, status=status, verdict=out["verdict"], checks=out["checks"], findings=out["findings"],
-                         model=out["model"], session=out["session"], reasons=reasons,
-                         input_tokens=used.input + used.cache_read + used.cache_write, output_tokens=used.output,
-                         seconds=round(time.time() - t0, 1), snapshot_ref=out["ref"])
-        return f"{name}: verify {status} {out['verdict'] or ''}".rstrip() + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
+        db.finish_verify(
+            conn,
+            job,
+            status=status,
+            verdict=out["verdict"],
+            checks=out["checks"],
+            findings=out["findings"],
+            model=out["model"],
+            session=out["session"],
+            reasons=reasons,
+            input_tokens=used.input + used.cache_read + used.cache_write,
+            output_tokens=used.output,
+            seconds=round(time.time() - t0, 1),
+            snapshot_ref=out["ref"],
+        )
+        return f"{name}: verify {status} {out['verdict'] or ''}".rstrip() + (
+            f" ({'; '.join(reasons)[:200]})" if reasons else ""
+        )
 
     try:
         held = db.draft_version(conn, job.org_id, job.task_key, job.version)
@@ -384,7 +477,9 @@ def verify_one(conn, job: db.VerifyJob, settings: Settings, blobs: Blobs, key: C
         model = model_of(setup, key, settings, job.dataset_id)
         out["ref"], out["model"] = row["ref"], setup.mining_model
         if job.verdict != "pass":
-            used = used.add(_judge(conn, job, spec, doc, openings, snap, row, blobs, provider_of(setup, key), model, out))
+            used = used.add(
+                _judge(conn, job, spec, doc, openings, snap, row, blobs, provider_of(setup, key), model, out)
+            )
         if out["verdict"] == "pass":
             findings = out["findings"] or db.verification(conn, job).get("findings") or {}
             used = used.add(_freeze(conn, job, spec, raw, openings, row, findings, setup.mining_model, blobs, model))
@@ -400,8 +495,11 @@ def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, ou
     """The checks, then the verifier in the task's sandbox; what they found, into `out`."""
     turns = doc.turns(openings)
     data = spec.reference.data
-    patch = blobs.get(data["patch_blob"]).decode("utf-8", "replace") \
-        if spec.reference.kind == "code" and data.get("patch_blob") else ""
+    patch = (
+        blobs.get(data["patch_blob"]).decode("utf-8", "replace")
+        if spec.reference.kind == "code" and data.get("patch_blob")
+        else ""
+    )
     starting = {}
     if spec.reference.kind != "code":  # what the leakage scan reads: the files changed before the task
         for root, checkout in snap.checkouts.items():
@@ -409,8 +507,14 @@ def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, ou
                 text = blobs.get(ref)
                 if len(text) <= MAX_FILE:
                     starting[f"{root.rstrip('/')}/{rel}"] = text.decode("utf-8", "replace")
-    facts = verify.Facts(turns, row["summary"] or {}, [snap.root, *sorted(r for r in snap.checkouts if r != snap.root)],
-                         sorted(snap.state.get("outside") or {}), starting, patch)
+    facts = verify.Facts(
+        turns,
+        row["summary"] or {},
+        [snap.root, *sorted(r for r in snap.checkouts if r != snap.root)],
+        sorted(snap.state.get("outside") or {}),
+        starting,
+        patch,
+    )
     checks = verify.checks(spec, facts)
     out["checks"], out["findings"] = [asdict(c) for c in checks], {}
     if verify.verdict(checks) == "drop":
@@ -423,15 +527,19 @@ def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, ou
             out["checks"] = [asdict(c) for c in checks]
         run = doc.run(spec.source.agent_id) if spec.source.agent_id != "main" else None
         fixed = db.fix_history(conn, job.org_id, db.root_of(conn, job.org_id, job.task_key))
-        verify_agent.prepare(box, spec, snap, turns, run, doc.source, checks, fixed, patch,
-                             verify_agent.recordings(spec, doc.calls))
+        verify_agent.prepare(
+            box, spec, snap, turns, run, doc.source, checks, fixed, patch, verify_agent.recordings(spec, doc.calls)
+        )
         judged = verify_agent.judge(model, box)
     finally:
         box.close()
     out["findings"] = {**judged.result, "verify_version": VERIFY_VERSION}
     out["verdict"] = verify_agent.verdict_of(judged.result)
-    out["session"] = {"blob": blobs.put(json.dumps(judged.messages).encode()), "turns": judged.turns,
-                      "tool_calls": judged.tool_calls}
+    out["session"] = {
+        "blob": blobs.put(json.dumps(judged.messages).encode()),
+        "turns": judged.turns,
+        "tool_calls": judged.tool_calls,
+    }
     return judged.usage
 
 
@@ -440,31 +548,64 @@ def _freeze(conn, job, spec, raw, openings, row, findings, model_id, blobs, mode
     task_id = freeze.task_id(job.task_key, job.spec_hash, row["ref"])
     verification = {"verdict": "pass", "findings": findings, "model": model_id, "verify_version": VERIFY_VERSION}
     sandbox_half, host = freeze.halves(spec, job.version, raw, openings, row, verification, blobs)
-    db.save_task(conn, db.Frozen(job.org_id, task_id, job.task_key, job.version, job.spec_hash, spec.source.session_id,
-                                 spec.task_type, spec.source.labels, spec.repo, SPEC_VERSION, sandbox_half, host,
-                                 f"freeze v{freeze.VERSION}"))
+    db.save_task(
+        conn,
+        db.Frozen(
+            job.org_id,
+            task_id,
+            job.task_key,
+            job.version,
+            job.spec_hash,
+            spec.source.session_id,
+            spec.task_type,
+            spec.source.labels,
+            spec.repo,
+            SPEC_VERSION,
+            sandbox_half,
+            host,
+            f"freeze v{freeze.VERSION}",
+        ),
+    )
     used = Usage()
     if not db.has_title(conn, job.org_id, task_id):
         try:  # a title for lists; the first message's first line when the model gives none
             title, used = titles.write(model, sandbox_half, host)
         except ModelError:
             title = ""
-        db.save_title(conn, job.org_id, task_id, title or freeze.title_of(spec), f"titles v{titles.VERSION}", model_id,
-                      used.input + used.cache_read + used.cache_write, used.output)
+        db.save_title(
+            conn,
+            job.org_id,
+            task_id,
+            title or freeze.title_of(spec),
+            f"titles v{titles.VERSION}",
+            model_id,
+            used.input + used.cache_read + used.cache_write,
+            used.output,
+        )
     db.add_to_datasets(conn, job.org_id, task_id, job.task_key)
     return used
 
 
-def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigKey | None,
-            model_of=model_for_setup) -> str:
+def fix_one(
+    conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigKey | None, model_of=model_for_setup
+) -> str:
     """Apply what the verifier asked of a task judged fix (`fix.py`). A log line."""
     name = f"{job.org_id} {job.task_key} v{job.version}"
     t0, used = time.time(), Usage()
 
     def finish(status: str, reasons: list[str], actions=(), result=None, model=None) -> str:
-        db.finish_fix(conn, job, status=status, actions=list(actions), result=result or {}, model=model, reasons=reasons,
-                      input_tokens=used.input + used.cache_read + used.cache_write, output_tokens=used.output,
-                      seconds=round(time.time() - t0, 1))
+        db.finish_fix(
+            conn,
+            job,
+            status=status,
+            actions=list(actions),
+            result=result or {},
+            model=model,
+            reasons=reasons,
+            input_tokens=used.input + used.cache_read + used.cache_write,
+            output_tokens=used.output,
+            seconds=round(time.time() - t0, 1),
+        )
         what = (result or {}).get("derived") or ", ".join((result or {}).get("edits") or []) or "nothing applied"
         return f"{name}: fix {status} ({what})" + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
 
@@ -489,8 +630,19 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
         base = fix.originals(doc, spec, turns, load_spec(curated.spec) if curated else None)
         live = db.session_tasks(conn, job.org_id, cand["session_id"], cand["fingerprint"], cand["segmenter_version"])
         frozen = db.frozen_keys(conn, job.org_id, [c["task_key"] for c in live])
-        done = fix.apply(spec, job.version, answer, fixes, turns, cand, base, live, frozen, job.org_id,
-                         held=db.edits(conn, job.org_id, job.task_key))
+        done = fix.apply(
+            spec,
+            job.version,
+            answer,
+            fixes,
+            turns,
+            cand,
+            base,
+            live,
+            frozen,
+            job.org_id,
+            held=db.edits(conn, job.org_id, job.task_key),
+        )
         with conn.transaction():  # all of a fix or none of it: a half-written one would count as a round
             if done.span:
                 db.save_fix_span(conn, done.span)
@@ -506,16 +658,21 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
 def record_versions(conn) -> None:
     """What this worker's claims take, for where each task stands to be read
     at (`db.record_versions`)."""
-    db.record_versions(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION, verify_version=VERIFY_VERSION,
-                       max_rounds=fix.MAX_ROUNDS)
+    db.record_versions(
+        conn,
+        snapshot_version=VERSION,
+        draft_version=DRAFT_VERSION,
+        verify_version=VERIFY_VERSION,
+        max_rounds=fix.MAX_ROUNDS,
+    )
 
 
 class Tidy:
     """What no claim does, now and then, busy or not: each ready dataset, in
-    turn, takes the tasks already frozen for another that it holds, and is
-    done short of its size once its tasks have all come to an end
-    (`db.close_datasets`). Every `every` seconds, and whenever the worker
-    finds nothing to claim."""
+    turn, takes the frozen tasks it may hold but lacks, its own or reused, and
+    once its tasks have all come to an end short of its size is mined again
+    or done short (`db.close_datasets`). Every `every` seconds, and whenever
+    the worker finds nothing to claim."""
 
     def __init__(self, every: float = 60.0, clock=time.time):
         self.every, self.clock, self.last = every, clock, None
@@ -528,8 +685,15 @@ class Tidy:
             print(f"dataset {dataset}: done", flush=True)
 
 
-def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,
-        interval: float = 30.0, label: mine.Label | None = None) -> None:
+def run(
+    settings: Settings,
+    blobs: Blobs,
+    key: ConfigKey | None,
+    once: bool = False,
+    parallel: int = 1,
+    interval: float = 30.0,
+    label: mine.Label | None = None,
+) -> None:
     github = GitHub(settings, key)
     label = label or mine.router_labels(settings.router, settings.database_url)
 
@@ -545,16 +709,27 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
             task = db.claim_task(conn, version=VERSION)
             if task is not None:
                 print(snapshot_one(conn, task, settings, github, blobs, key), flush=True)
-            job = db.claim_draft(conn, draft_version=DRAFT_VERSION, snapshot_version=VERSION) \
-                if settings.gateway_url else None
+            job = (
+                db.claim_draft(conn, draft_version=DRAFT_VERSION, snapshot_version=VERSION)
+                if settings.gateway_url
+                else None
+            )
             if job is not None:
                 print(draft_one(conn, job, settings, blobs, key), flush=True)
-            judged = db.claim_verify(conn, verify_version=VERIFY_VERSION, draft_version=DRAFT_VERSION,
-                                     snapshot_version=VERSION) if settings.gateway_url else None
+            judged = (
+                db.claim_verify(
+                    conn, verify_version=VERIFY_VERSION, draft_version=DRAFT_VERSION, snapshot_version=VERSION
+                )
+                if settings.gateway_url
+                else None
+            )
             if judged is not None:
                 print(verify_one(conn, judged, settings, blobs, key), flush=True)
-            fixing = db.claim_fix(conn, verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS) \
-                if settings.gateway_url else None
+            fixing = (
+                db.claim_fix(conn, verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS)
+                if settings.gateway_url
+                else None
+            )
             if fixing is not None:
                 print(fix_one(conn, fixing, settings, blobs, key), flush=True)
             idle = ds is None and task is None and job is None and judged is None and fixing is None

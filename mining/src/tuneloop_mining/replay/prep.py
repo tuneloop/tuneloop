@@ -75,14 +75,21 @@ def baseline(sb: Sandbox, home: str, test_cmd: str | None) -> dict | None:
     """The suite at `start`, as the candidate finds it: the pass-to-pass gate's baseline."""
     if not test_cmd:
         return None
-    runs = "".join(f"( {test_cmd.replace(JUNIT, f'{BASELINE}/junit-{i}.xml')} ) > {BASELINE}/tests-{i}.log 2>&1; "
-                   f"echo $? > {BASELINE}/exit-{i}; " for i in range(2))
-    sb.exec(f"rm -rf {COPY} {BASELINE} && mkdir -p {BASELINE} && cp -a {shlex.quote(home)} {COPY} && "
-            f"cd {COPY} && {runs}rm -rf {COPY}", timeout=BASELINE_TIMEOUT_S)
+    runs = "".join(
+        f"( {test_cmd.replace(JUNIT, f'{BASELINE}/junit-{i}.xml')} ) > {BASELINE}/tests-{i}.log 2>&1; "
+        f"echo $? > {BASELINE}/exit-{i}; "
+        for i in range(2)
+    )
+    sb.exec(
+        f"rm -rf {COPY} {BASELINE} && mkdir -p {BASELINE} && cp -a {shlex.quote(home)} {COPY} && "
+        f"cd {COPY} && {runs}rm -rf {COPY}",
+        timeout=BASELINE_TIMEOUT_S,
+    )
     with tempfile.TemporaryDirectory(prefix="tr-baseline-") as tmp:
         tar = sb.get_tar(BASELINE)
         if tar:
             with tarfile.open(fileobj=io.BytesIO(tar)) as t:
                 t.extractall(tmp, filter="data")
-        return tests_check.baseline_doc(Path(tmp), repeats=2,
-                                        note="replay sandbox at the task's start (a copy of the task checkout)")
+        return tests_check.baseline_doc(
+            Path(tmp), repeats=2, note="replay sandbox at the task's start (a copy of the task checkout)"
+        )

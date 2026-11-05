@@ -13,14 +13,7 @@
  * cost (enterprise's `planning()`), and there are none yet.
  */
 import { useEffect, useMemo, useState } from 'react'
-import {
-  ApiError,
-  runs as runsApi,
-  type DatasetTask,
-  type Effort,
-  type Harness,
-  type RunOptions,
-} from '@/lib/api'
+import { ApiError, runs as runsApi, type DatasetTask, type Effort, type Harness, type RunOptions } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Label } from '@/components/ui/misc'
@@ -154,7 +147,12 @@ export function RunDialog({
               {datasetName} · {plural(tasks.length, 'task')}
             </div>
           </div>
-          <button type="button" aria-label="Close" className="ml-auto text-[18px] text-muted-fg hover:text-fg" onClick={onClose}>
+          <button
+            type="button"
+            aria-label="Close"
+            className="ml-auto text-[18px] text-muted-fg hover:text-fg"
+            onClick={onClose}
+          >
             ×
           </button>
         </div>
@@ -175,7 +173,9 @@ export function RunDialog({
                     aria-checked={harness === h}
                     className={cn(
                       'rounded-full border px-3 py-1 text-[12.5px]',
-                      harness === h ? 'border-primary bg-tint-success text-primary' : 'border-border text-muted-fg hover:text-fg',
+                      harness === h
+                        ? 'border-primary bg-tint-success text-primary'
+                        : 'border-border text-muted-fg hover:text-fg',
                     )}
                     onClick={() => setHarness(h)}
                   >
@@ -206,7 +206,9 @@ export function RunDialog({
                           onChange={(e) => setPicked((p) => (e.target.checked ? [...p, m] : p.filter((x) => x !== m)))}
                         />
                         <span className="font-mono text-[12.5px]">{m}</span>
-                        <span className="ml-auto font-mono text-[12px] text-muted-fg">{n ? `${n} to run` : 'nothing to run'}</span>
+                        <span className="ml-auto font-mono text-[12px] text-muted-fg">
+                          {n ? `${n} to run` : 'nothing to run'}
+                        </span>
                       </label>
                     )
                   })}

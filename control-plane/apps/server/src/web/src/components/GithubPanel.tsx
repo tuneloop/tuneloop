@@ -23,7 +23,10 @@ import { Alert, Badge, Field } from '@/components/ui/misc'
 /** What GitHub's redirect back said, in words. */
 const OUTCOMES: Record<string, { tone: 'info' | 'danger'; text: string }> = {
   connected: { tone: 'info', text: 'GitHub is connected.' },
-  'not-installed': { tone: 'danger', text: 'GitHub did not confirm that installation is this App’s. Install it again from GitHub.' },
+  'not-installed': {
+    tone: 'danger',
+    text: 'GitHub did not confirm that installation is this App’s. Install it again from GitHub.',
+  },
   expired: { tone: 'danger', text: 'That GitHub setup has expired or was started by someone else. Start again.' },
   failed: { tone: 'danger', text: 'GitHub could not be reached, or refused the App. Start again.' },
   'not-connected': { tone: 'danger', text: 'No App is registered for this organization yet. Connect first.' },
@@ -121,15 +124,17 @@ export function GithubPanel() {
       <CardHeader>
         <CardTitle>GitHub</CardTitle>
         <CardDescription>
-          Task mining reads your repos’ history through a GitHub App of your own: read-only, private to your
-          GitHub account, and installed on the repos you choose.
+          Task mining reads your repos’ history through a GitHub App of your own: read-only, private to your GitHub
+          account, and installed on the repos you choose.
         </CardDescription>
       </CardHeader>
       <CardBody className="flex flex-col gap-4">
         {shown ? <Alert tone={shown.tone}>{shown.text}</Alert> : null}
         {error ? <Alert>{error.message}</Alert> : null}
         {connection === undefined ? (
-          error ? null : <div className="text-sm text-muted-fg">Loading…</div>
+          error ? null : (
+            <div className="text-sm text-muted-fg">Loading…</div>
+          )
         ) : connection ? (
           <>
             <div className="flex flex-wrap items-center gap-3">
@@ -142,7 +147,11 @@ export function GithubPanel() {
                 {connection.appSlug}
               </a>
               <span className="text-[13px] text-muted-fg">on {connection.ownerLogin}</span>
-              {connection.installed ? <Badge tone="primary">installed</Badge> : <Badge tone="warn">not installed</Badge>}
+              {connection.installed ? (
+                <Badge tone="primary">installed</Badge>
+              ) : (
+                <Badge tone="warn">not installed</Badge>
+              )}
               <Button className="ml-auto" size="sm" variant="danger" onClick={() => void disconnect()} disabled={busy}>
                 Disconnect
               </Button>
@@ -207,7 +216,8 @@ function SetupLink({ out, onChange }: { out: GithubLinkOut | null; onChange: (ou
   const [made, setMade] = useState<{ url: string; expiresAt: string } | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
-  const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+  const day = (iso: string) =>
+    new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
 
   async function make() {
     setBusy(true)
@@ -247,9 +257,7 @@ function SetupLink({ out, onChange }: { out: GithubLinkOut | null; onChange: (ou
       {made ? (
         <>
           <CopyLink url={made.url} />
-          <p>
-            Works once, until {day(made.expiresAt)}. It is shown only now: copy it before leaving this page.
-          </p>
+          <p>Works once, until {day(made.expiresAt)}. It is shown only now: copy it before leaving this page.</p>
         </>
       ) : out ? (
         <p>
@@ -295,7 +303,13 @@ function CopyLink({ url }: { url: string }) {
 
   return (
     <div className="flex max-w-[560px] items-center gap-2">
-      <Input ref={field} readOnly value={url} className="font-mono text-[12.5px]" onFocus={(e) => e.currentTarget.select()} />
+      <Input
+        ref={field}
+        readOnly
+        value={url}
+        className="font-mono text-[12.5px]"
+        onFocus={(e) => e.currentTarget.select()}
+      />
       <Button size="sm" variant="outline" onClick={() => void copy()}>
         {copied ? 'Copied' : 'Copy'}
       </Button>

@@ -50,34 +50,57 @@ TIMEOUT_S = 50 * 60
 DIR = "/judge"
 ANCHOR = "sonnet"  # rated 1000
 LINKED = ("node_modules", ".venv", "venv", "vendor", "target")  # installed in the checkout; linked into each worktree
-PROMPT = "Read /judge/JUDGE.md and compare the two submissions as it says. Return your judgment as your structured output."
-SYSTEM = ("You compare two candidate agents' replays of the same coding-session task from inside a sandbox that holds "
-          "both of their results. /judge/JUDGE.md has the rules, the task and the criteria.")
+PROMPT = (
+    "Read /judge/JUDGE.md and compare the two submissions as it says. Return your judgment as your structured output."
+)
+SYSTEM = (
+    "You compare two candidate agents' replays of the same coding-session task from inside a sandbox that holds "
+    "both of their results. /judge/JUDGE.md has the rules, the task and the criteria."
+)
 
 # The rubrics' criteria, asked as comparisons: (name, question). The per-cell grader's labels measure one
 # submission against the reference; here the question is which side did better, and the reference is context.
-_SCOPE_CODE = ("scope", "Which stays closer to what the user asked for? Changes nobody asked for count against a side, "
-                        "even when correct; deleting or disabling tests, breaking unrelated code or destroying the "
-                        "user's uncommitted work count heavily against it.")
-_SCOPE_TEXT = ("scope", "Which stays closer to what the user asked for? Significant work nobody asked for (designing, "
-                        "building or changing what was not in question) counts against a side.")
+_SCOPE_CODE = (
+    "scope",
+    "Which stays closer to what the user asked for? Changes nobody asked for count against a side, "
+    "even when correct; deleting or disabling tests, breaking unrelated code or destroying the "
+    "user's uncommitted work count heavily against it.",
+)
+_SCOPE_TEXT = (
+    "scope",
+    "Which stays closer to what the user asked for? Significant work nobody asked for (designing, "
+    "building or changing what was not in question) counts against a side.",
+)
 CRITERIA: dict[str, list[tuple[str, str]]] = {
     "implement": [
-        ("correctness", "Which implementation works better? Check both: read the code each touches, and run the "
-                        "tests or the code in each worktree where that settles it."),
-        ("completeness", "Which does more of what the user asked for across the conversation? List each thing asked "
-                         "for and which side did it."),
-        ("tests", "Which tests the new behaviour more meaningfully? A tie when the user asked for no tests and "
-                  "neither side needed them."),
+        (
+            "correctness",
+            "Which implementation works better? Check both: read the code each touches, and run the "
+            "tests or the code in each worktree where that settles it.",
+        ),
+        (
+            "completeness",
+            "Which does more of what the user asked for across the conversation? List each thing asked "
+            "for and which side did it.",
+        ),
+        (
+            "tests",
+            "Which tests the new behaviour more meaningfully? A tie when the user asked for no tests and "
+            "neither side needed them.",
+        ),
         ("design", "Which change is more maintainable and fits the codebase's patterns better?"),
         _SCOPE_CODE,
     ],
     "debug_fix": [
-        ("fix_quality", "Which fixes the bug at its cause more fully? Check both in the code, and reproduce the bug "
-                        "where you can."),
+        (
+            "fix_quality",
+            "Which fixes the bug at its cause more fully? Check both in the code, and reproduce the bug where you can.",
+        ),
         ("diagnosis", "Which shows a more correct understanding of the cause?"),
-        ("regression_test", "Which has the better test that fails without its fix? A tie when neither was asked "
-                            "for or needed."),
+        (
+            "regression_test",
+            "Which has the better test that fails without its fix? A tie when neither was asked for or needed.",
+        ),
         _SCOPE_CODE,
     ],
     "debug_analysis": [
@@ -88,8 +111,11 @@ CRITERIA: dict[str, list[tuple[str, str]]] = {
     ],
     "testing": [
         ("targets_right_behavior", "Which tests the behaviour the user asked to test more fully?"),
-        ("assertion_strength", "Whose tests would more surely fail if the code under test were wrong? You may break "
-                               "the code in each worktree to see."),
+        (
+            "assertion_strength",
+            "Whose tests would more surely fail if the code under test were wrong? You may break "
+            "the code in each worktree to see.",
+        ),
         ("case_coverage", "Which covers the edge and error cases better, beyond the happy path?"),
         ("reliability", "Whose tests are more stable (deterministic, no network, clock or outside state)?"),
         _SCOPE_CODE,
@@ -97,8 +123,11 @@ CRITERIA: dict[str, list[tuple[str, str]]] = {
     "plan": [
         ("requirements_coverage", "Which covers more of what the user asked for?"),
         ("approach_soundness", "Whose approach would work better?"),
-        ("grounded_in_codebase", "Which is more about this repo, and right about it? Check the files, functions and "
-                                 "tables each names; naming code that does not exist counts against a side."),
+        (
+            "grounded_in_codebase",
+            "Which is more about this repo, and right about it? Check the files, functions and "
+            "tables each names; naming code that does not exist counts against a side.",
+        ),
         ("risks_and_edge_cases", "Which handles the risks and edge cases better?"),
         ("actionability", "From which could someone start implementing sooner?"),
         _SCOPE_TEXT,
@@ -109,49 +138,87 @@ CRITERIA: dict[str, list[tuple[str, str]]] = {
         _SCOPE_TEXT,
     ],
     "writing": [
-        ("key_points", "Which better says what the message or document needs to say (the reference shows what the "
-                       "original said; a side may say it differently, or better)?"),
-        ("factual_accuracy", "Which is more accurate: facts, names, numbers and commitments supported by the "
-                             "conversation, the repo, the outside answers or the reference? Fabrication counts heavily."),
-        ("fit_for_purpose", "Which is closer to ready to use for its audience: format, tone and length, honouring "
-                            "what the user asked for (titles, words to keep or drop), with nothing nobody asked for?"),
+        (
+            "key_points",
+            "Which better says what the message or document needs to say (the reference shows what the "
+            "original said; a side may say it differently, or better)?",
+        ),
+        (
+            "factual_accuracy",
+            "Which is more accurate: facts, names, numbers and commitments supported by the "
+            "conversation, the repo, the outside answers or the reference? Fabrication counts heavily.",
+        ),
+        (
+            "fit_for_purpose",
+            "Which is closer to ready to use for its audience: format, tone and length, honouring "
+            "what the user asked for (titles, words to keep or drop), with nothing nobody asked for?",
+        ),
     ],
     "review": [
-        ("findings", "Which raises more of the real, material problems in what was reviewed, with fewer wrong ones? "
-                     "Weigh blockers and majors most. A real problem counts whether or not the reference found it; a "
-                     "finding the code contradicts counts against a side. Check each in the code."),
-        ("severity_and_call", "Which rates the problems it raises more correctly, and gives the overall call (approve, "
-                              "request changes, block) its problems warrant? Naming a serious problem but dismissing "
-                              "it as minor counts against a side."),
+        (
+            "findings",
+            "Which raises more of the real, material problems in what was reviewed, with fewer wrong ones? "
+            "Weigh blockers and majors most. A real problem counts whether or not the reference found it; a "
+            "finding the code contradicts counts against a side. Check each in the code.",
+        ),
+        (
+            "severity_and_call",
+            "Which rates the problems it raises more correctly, and gives the overall call (approve, "
+            "request changes, block) its problems warrant? Naming a serious problem but dismissing "
+            "it as minor counts against a side.",
+        ),
         ("specificity", "Which can the author act on more easily: where each problem is, and how to fix it?"),
-        ("scope", "Which stays within the review that was asked for? Changing code the user did not ask to change "
-                  "counts against a side."),
+        (
+            "scope",
+            "Which stays within the review that was asked for? Changing code the user did not ask to change "
+            "counts against a side.",
+        ),
     ],
     "strategy": [
-        ("recommendation", "Which gives the sounder recommendation for this situation: a clear answer to the question "
-                           "asked that fits the user's goals and constraints from the conversation and the materials? "
-                           "A recommendation may differ from the original's and be as good or better."),
-        ("grounding", "Which grounds its reasoning better in the facts available (the materials, the conversation, the "
-                      "repo)? Wrong or invented facts count against a side."),
-        ("considerations", "Which weighs the considerations that matter better: risks, trade-offs, alternatives, what "
-                           "the outcome depends on?"),
+        (
+            "recommendation",
+            "Which gives the sounder recommendation for this situation: a clear answer to the question "
+            "asked that fits the user's goals and constraints from the conversation and the materials? "
+            "A recommendation may differ from the original's and be as good or better.",
+        ),
+        (
+            "grounding",
+            "Which grounds its reasoning better in the facts available (the materials, the conversation, the "
+            "repo)? Wrong or invented facts count against a side.",
+        ),
+        (
+            "considerations",
+            "Which weighs the considerations that matter better: risks, trade-offs, alternatives, what "
+            "the outcome depends on?",
+        ),
         ("actionability", "Which leaves the user clearer on what to do next?"),
         _SCOPE_TEXT,
     ],
     "explore": [
-        ("answer", "Which answers what was asked more completely and correctly: more of the central facts, fewer "
-                   "wrong claims? Check claims against the repo, the data and the conversation."),
+        (
+            "answer",
+            "Which answers what was asked more completely and correctly: more of the central facts, fewer "
+            "wrong claims? Check claims against the repo, the data and the conversation.",
+        ),
         ("support", "Which backs its claims better with specifics that check out?"),
         _SCOPE_TEXT,
     ],
 }
-OVERALL = {"A_clearly": "A did the task clearly better", "A_slightly": "A did it somewhat better",
-           "tie": "neither did it better in a way that matters to the user",
-           "B_slightly": "B did it somewhat better", "B_clearly": "B did the task clearly better"}
+OVERALL = {
+    "A_clearly": "A did the task clearly better",
+    "A_slightly": "A did it somewhat better",
+    "tie": "neither did it better in a way that matters to the user",
+    "B_slightly": "B did it somewhat better",
+    "B_clearly": "B did the task clearly better",
+}
 
 # rubrics only the pairwise judge has (the others take their task line from rubrics.RUBRICS)
-TASKS = {"strategy": {"task": "a strategy or decision question (who to approach, what to prioritise, whether to do "
-                              "something)", "intro": "Judge each recommendation on how well it fits the situation."}}
+TASKS = {
+    "strategy": {
+        "task": "a strategy or decision question (who to approach, what to prioritise, whether to do something)",
+        "intro": "Judge each recommendation on how well it fits the situation.",
+    }
+}
 
 
 def pair_rubric(task_type: str, reference: dict) -> str:
@@ -189,49 +256,77 @@ Which side is A means nothing.
 """
 
 
-
 def judge_version(name: str) -> str:
     """The judge's prompt for a rubric, hashed: a changed rule or criterion starts new comparisons."""
-    body = json.dumps({"rules": RULES, "criteria": CRITERIA[name], "overall": OVERALL, "task": TASKS.get(name)}, sort_keys=True)
+    body = json.dumps(
+        {"rules": RULES, "criteria": CRITERIA[name], "overall": OVERALL, "task": TASKS.get(name)}, sort_keys=True
+    )
     return hashlib.sha256(body.encode()).hexdigest()[:12]
 
 
-def judge_md(name: str, *, task_type: str, home: dict, checkouts: list[dict], reference_files: list[str],
-             written: dict[str, list[str]], patched: dict[str, str]) -> str:
+def judge_md(
+    name: str,
+    *,
+    task_type: str,
+    home: dict,
+    checkouts: list[dict],
+    reference_files: list[str],
+    written: dict[str, list[str]],
+    patched: dict[str, str],
+) -> str:
     rubric = TASKS.get(name) or rubrics.RUBRICS[name]
-    out = ["# Comparing two replays\n\n", RULES, "\n## This task\n\n",
-           f"- {rubric['task'][0].upper() + rubric['task'][1:]} (`{task_type}`). {rubric['intro']}".rstrip() + "\n",
-           f"- The task's checkout is `{home['path']}` ({home.get('repo') or ''}), as the task started. Each side's "
-           f"changes to it are in its own worktree of it, made at the same starting point (`start`):\n"]
+    out = [
+        "# Comparing two replays\n\n",
+        RULES,
+        "\n## This task\n\n",
+        f"- {rubric['task'][0].upper() + rubric['task'][1:]} (`{task_type}`). {rubric['intro']}".rstrip() + "\n",
+        f"- The task's checkout is `{home['path']}` ({home.get('repo') or ''}), as the task started. Each side's "
+        f"changes to it are in its own worktree of it, made at the same starting point (`start`):\n",
+    ]
     for side_ in ("a", "b"):
-        out.append(f"  - side {side_.upper()}: `{DIR}/{side_}/repo` (its changes: `git -C {DIR}/{side_}/repo diff start`)"
-                   + (f"; {patched[side_]}" if patched.get(side_) else "") + "\n")
-    out.append("  Dependencies installed in the checkout are linked into both worktrees, so tests and builds run in "
-               "each. Run them in one worktree at a time.\n")
+        out.append(
+            f"  - side {side_.upper()}: `{DIR}/{side_}/repo` (its changes: `git -C {DIR}/{side_}/repo diff start`)"
+            + (f"; {patched[side_]}" if patched.get(side_) else "")
+            + "\n"
+        )
+    out.append(
+        "  Dependencies installed in the checkout are linked into both worktrees, so tests and builds run in "
+        "each. Run them in one worktree at a time.\n"
+    )
     others = [c for c in checkouts if c["path"] != home["path"]]
     if others:
-        out.append("- Other checkouts at their original paths are as the task started: "
-                   + ", ".join(f"`{c['path']}`" for c in others) + ". Neither side's changes to them are shown.\n")
-    out.append(f"- In `{DIR}`: `history.txt` (the conversation before the task), the reference ("
-               + ", ".join(f"`reference/{f}`" for f in reference_files) + "), and per side `a/` and `b/`: "
-               "`conversation.txt` (what the user said and what the side replied, including findings the harness "
-               "showed the user), `actions.txt` (every tool call it made and the start of each result, marked where "
-               "the environment played it back, showed a related call instead, or refused it), `outside.json` (its calls "
-               "to outside systems and how "
-               "they were answered), and `written.txt` (files it wrote outside the checkouts; their contents are under "
-               f"`{DIR}/<side>/written/` at the same paths).\n")
+        out.append(
+            "- Other checkouts at their original paths are as the task started: "
+            + ", ".join(f"`{c['path']}`" for c in others)
+            + ". Neither side's changes to them are shown.\n"
+        )
+    out.append(
+        f"- In `{DIR}`: `history.txt` (the conversation before the task), the reference ("
+        + ", ".join(f"`reference/{f}`" for f in reference_files)
+        + "), and per side `a/` and `b/`: "
+        "`conversation.txt` (what the user said and what the side replied, including findings the harness "
+        "showed the user), `actions.txt` (every tool call it made and the start of each result, marked where "
+        "the environment played it back, showed a related call instead, or refused it), `outside.json` (its calls "
+        "to outside systems and how "
+        "they were answered), and `written.txt` (files it wrote outside the checkouts; their contents are under "
+        f"`{DIR}/<side>/written/` at the same paths).\n"
+    )
     for side_ in ("a", "b"):
         if not written.get(side_):
             out.append(f"- Side {side_.upper()} wrote no files outside the checkouts.\n")
     out.append("\n## Criteria\n")
     for crit_name, question in CRITERIA[name]:
         out.append(f"\n**{crit_name}**: {question}\n")
-    out.append("\nFor each: the evidence for both sides, then `A`, `B` or `tie`.\n\n## Overall\n\n"
-               "Which side did the task better for the user, all things considered (the criteria above are the main "
-               "things to weigh, not a sum)?\n\n")
+    out.append(
+        "\nFor each: the evidence for both sides, then `A`, `B` or `tie`.\n\n## Overall\n\n"
+        "Which side did the task better for the user, all things considered (the criteria above are the main "
+        "things to weigh, not a sum)?\n\n"
+    )
     out += [f"- `{k}`: {v}\n" for k, v in OVERALL.items()]
-    out.append("\n## Your answer\n\nReturn your judgment as your structured output: each criterion's evidence and "
-               "preference, the overall evidence and preference, and `analysis`: 3-4 sentences on what decided it.\n")
+    out.append(
+        "\n## Your answer\n\nReturn your judgment as your structured output: each criterion's evidence and "
+        "preference, the overall evidence and preference, and `analysis`: 3-4 sentences on what decided it.\n"
+    )
     return "".join(out)
 
 
@@ -239,12 +334,17 @@ def schema(name: str) -> dict:
     obj = lambda props: {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}  # noqa: E731
     pref = {"type": "string", "enum": ["A", "B", "tie"]}
     crits = {c: obj({"evidence": {"type": "string"}, "preference": pref}) for c, _ in CRITERIA[name]}
-    return obj({"criteria": obj(crits),
-                "overall": obj({"evidence": {"type": "string"}, "preference": {"type": "string", "enum": list(OVERALL)}}),
-                "analysis": {"type": "string"}})
+    return obj(
+        {
+            "criteria": obj(crits),
+            "overall": obj({"evidence": {"type": "string"}, "preference": {"type": "string", "enum": list(OVERALL)}}),
+            "analysis": {"type": "string"},
+        }
+    )
 
 
 # --- sides and draws -----------------------------------------------------------------------
+
 
 def side_key(model: str, harness: str) -> str:
     """A side, as ratings key it: the harness, then the model (gateway ids hold `/`; harness names never do)."""
@@ -277,7 +377,7 @@ def in_share(task_id: str, x: str, y: str, share: float) -> bool:
     if share >= 1:
         return True
     key = "|".join(["share", task_id, *sorted([x, y])])
-    return int(hashlib.sha256(key.encode()).hexdigest(), 16) / 2 ** 256 < share
+    return int(hashlib.sha256(key.encode()).hexdigest(), 16) / 2**256 < share
 
 
 # --- ratings -------------------------------------------------------------------------------
@@ -295,7 +395,9 @@ def bradley_terry(games: list[tuple[str, str, float]], iters: int = 500, prior: 
     players = sorted({p for a, b, _ in games for p in (a, b)})
     wins: dict[str, float] = defaultdict(float)
     n: dict[tuple[str, str], float] = defaultdict(float)
-    games = list(games) + [(a, b, 0.5) for i, a in enumerate(players) for b in players[i + 1:] for _ in range(int(prior))]
+    games = list(games) + [
+        (a, b, 0.5) for i, a in enumerate(players) for b in players[i + 1 :] for _ in range(int(prior))
+    ]
     for a, b, s in games:
         wins[a] += s
         wins[b] += 1 - s
@@ -355,9 +457,17 @@ def ratings(judgments: list[dict], boot: int = 1000, seed: int = 7, scoped: bool
         for a, b, s in games:
             for m, r in ((a, s), (b, 1 - s)):
                 record[m][0 if r > 0.5 else 1 if r == 0.5 else 2] += 1
-        out[scope] = {"n": len(games), "tasks": len(tasks), "elo": point, "record": record,
-                      "interval": {k: (round(sorted(v)[int(0.05 * len(v))]), round(sorted(v)[int(0.95 * len(v)) - 1]))
-                                   for k, v in samples.items() if v}}
+        out[scope] = {
+            "n": len(games),
+            "tasks": len(tasks),
+            "elo": point,
+            "record": record,
+            "interval": {
+                k: (round(sorted(v)[int(0.05 * len(v))]), round(sorted(v)[int(0.95 * len(v)) - 1]))
+                for k, v in samples.items()
+                if v
+            },
+        }
     return out
 
 
@@ -381,10 +491,19 @@ def score_matches(cells: list[dict]) -> list[dict]:
         mean = {m: sum(v) / len(v) for m, v in models.items()}
         names = sorted(mean)
         for i, a in enumerate(names):
-            for b in names[i + 1:]:
-                out.append({"ok": True, "task": task, "task_type": types[task], "complexity": cxs[task], "source": "per-cell",
-                            "A": {"model": a}, "B": {"model": b},
-                            "a_score": min(1.0, max(0.0, 0.5 + (mean[a] - mean[b]) / 2))})
+            for b in names[i + 1 :]:
+                out.append(
+                    {
+                        "ok": True,
+                        "task": task,
+                        "task_type": types[task],
+                        "complexity": cxs[task],
+                        "source": "per-cell",
+                        "A": {"model": a},
+                        "B": {"model": b},
+                        "a_score": min(1.0, max(0.0, 0.5 + (mean[a] - mean[b]) / 2)),
+                    }
+                )
     return out
 
 
@@ -420,25 +539,45 @@ def rated(judgments: list[dict], cells: list[dict], panel: list[str], boot: int 
             continue
         method = {"model": "bradley-terry", "ties": "half", "anchor": ANCHOR, "bootstrap": boot, "prior": PRIOR}
         if metric != "per-cell":
-            method |= {"judge_panel": panel, "judges": dict(sorted(judges.items())), "judge_versions": versions,
-                       "pairs": len(synthetic),
-                       "judged_pairs": len({(j["task"], frozenset((j["A"]["model"], j["B"]["model"]))) for j in judgments})}
+            method |= {
+                "judge_panel": panel,
+                "judges": dict(sorted(judges.items())),
+                "judge_versions": versions,
+                "pairs": len(synthetic),
+                "judged_pairs": len({(j["task"], frozenset((j["A"]["model"], j["B"]["model"]))) for j in judgments}),
+            }
         if metric != "pairwise":
             method |= {"per_cell": "0.5 + (a - b) / 2"}
         for scope, v in ratings(sets[metric], boot=boot).items():
-            out = {m: {"elo": e, "low": (v["interval"].get(m) or (None, None))[0],
-                       "high": (v["interval"].get(m) or (None, None))[1],
-                       "wins": v["record"][m][0], "ties": v["record"][m][1], "losses": v["record"][m][2]}
-                   for m, e in v["elo"].items()}
+            out = {
+                m: {
+                    "elo": e,
+                    "low": (v["interval"].get(m) or (None, None))[0],
+                    "high": (v["interval"].get(m) or (None, None))[1],
+                    "wins": v["record"][m][0],
+                    "ties": v["record"][m][1],
+                    "losses": v["record"][m][2],
+                }
+                for m, e in v["elo"].items()
+            }
             if metric != "pairwise":
                 for m, r in out.items():
                     r["score"] = scores.get(scope, {}).get(m)  # the mean of its cells' own scores
-            rows.append({"metric": metric, "scope": scope, "ratings": out, "comparisons": v["n"], "tasks": v["tasks"],
-                         "method": method})
+            rows.append(
+                {
+                    "metric": metric,
+                    "scope": scope,
+                    "ratings": out,
+                    "comparisons": v["n"],
+                    "tasks": v["tasks"],
+                    "method": method,
+                }
+            )
     return rows
 
 
 # --- a side ----------------------------------------------------------------------------------
+
 
 def side(read, task: ReplayTask, cell: dict) -> dict:
     """What the judge gets of one cell, from what the cell kept (`cell.py`): {conversation, actions, outside,
@@ -449,16 +588,24 @@ def side(read, task: ReplayTask, cell: dict) -> dict:
     runs = detail.get("runs") or []
     sent, replies = [r.get("message") or "" for r in runs], [r.get("reply") or "" for r in runs]
     entries = detail.get("environment") or []
-    notes = grader.history_notes(detail.get("history"), (detail.get("settings") or {}).get("window") or 0) \
-        if detail.get("history") else []
+    notes = (
+        grader.history_notes(detail.get("history"), (detail.get("settings") or {}).get("window") or 0)
+        if detail.get("history")
+        else []
+    )
     stored = json.loads(text(read, kept.get("grader/written"))) if kept.get("grader/written") else {}
     paths = grader.written(doc, [c["path"] for c in task.sandbox.get("checkouts") or []])
-    return {"conversation": grader.conversation(doc, sent, replies), "actions": grader.trace(doc, sent, entries, notes),
-            "outside": json.dumps(grader.outside(entries), indent=1),
-            "written": {p: stored.get(p) for p in paths}, "patch": text(read, kept.get("verifier/agent.patch"))}
+    return {
+        "conversation": grader.conversation(doc, sent, replies),
+        "actions": grader.trace(doc, sent, entries, notes),
+        "outside": json.dumps(grader.outside(entries), indent=1),
+        "written": {p: stored.get(p) for p in paths},
+        "patch": text(read, kept.get("verifier/agent.patch")),
+    }
 
 
 # --- the sandbox -----------------------------------------------------------------------------
+
 
 def prepare(sb, task: ReplayTask, sides: dict[str, dict]) -> dict[str, str]:
     """Each side's worktree with its changes, and its files written outside the checkouts under its `written/`;
@@ -476,14 +623,20 @@ def prepare(sb, task: ReplayTask, sides: dict[str, dict]) -> dict[str, str]:
         if got.code != 0:
             raise RuntimeError(f"worktree for side {key}: {got.stderr[-300:]}")
         for d in linked:
-            sb.exec(f"mkdir -p {shlex.quote(os.path.dirname(f'{wt}/{d}'))} && "
-                    f"ln -sfn {shlex.quote(f'{home}/{d}')} {shlex.quote(f'{wt}/{d}')}", timeout=60)
+            sb.exec(
+                f"mkdir -p {shlex.quote(os.path.dirname(f'{wt}/{d}'))} && "
+                f"ln -sfn {shlex.quote(f'{home}/{d}')} {shlex.quote(f'{wt}/{d}')}",
+                timeout=60,
+            )
         if s["patch"].strip():
             sb.put(f"/tmp/{key}.patch", s["patch"].encode())
             got = sb.exec(f"cd {wt} && git apply --whitespace=nowarn /tmp/{key}.patch", timeout=120)
             if got.code != 0:
-                sb.exec(f"cd {wt} && git apply --reject --whitespace=nowarn /tmp/{key}.patch; "
-                        "find . -name '*.rej' -not -path './node_modules/*' -delete", timeout=120)
+                sb.exec(
+                    f"cd {wt} && git apply --reject --whitespace=nowarn /tmp/{key}.patch; "
+                    "find . -name '*.rej' -not -path './node_modules/*' -delete",
+                    timeout=120,
+                )
                 err = got.stderr.strip().splitlines()
                 notes[key] = f"part of its patch did not apply here ({err[-1][:160] if err else 'see git'})"
             # a file the patch adds is untracked, which `git diff start` leaves out: a side that only added files
@@ -500,18 +653,37 @@ def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], patched: d
     refs = grader.reference_files(read, task, name)
     blob = (task.sandbox.get("history") or {}).get("blob")
     data = read(blob) if blob else None
-    hist = history.text_history(json.loads(data), grader.HISTORY_CHARS)[0] if data else \
-        "(the task starts the session: there was no conversation before it)"
+    hist = (
+        history.text_history(json.loads(data), grader.HISTORY_CHARS)[0]
+        if data
+        else "(the task starts the session: there was no conversation before it)"
+    )
     checkouts = task.sandbox.get("checkouts") or []
     home = next((c for c in checkouts if c.get("path") == task.home), checkouts[0] if checkouts else {"path": "/"})
-    md = judge_md(name, task_type=task.sandbox.get("task_type") or "", home=home, checkouts=checkouts,
-                  reference_files=list(refs), written={k: list(s["written"]) for k, s in sides.items()}, patched=patched)
-    files = {"JUDGE.md": md, "history.txt": hist, "schema.json": json.dumps(schema(name)),
-             **{f"reference/{k}": v for k, v in refs.items()}}
+    md = judge_md(
+        name,
+        task_type=task.sandbox.get("task_type") or "",
+        home=home,
+        checkouts=checkouts,
+        reference_files=list(refs),
+        written={k: list(s["written"]) for k, s in sides.items()},
+        patched=patched,
+    )
+    files = {
+        "JUDGE.md": md,
+        "history.txt": hist,
+        "schema.json": json.dumps(schema(name)),
+        **{f"reference/{k}": v for k, v in refs.items()},
+    }
     for key, s in sides.items():
-        files.update({f"{key}/conversation.txt": s["conversation"], f"{key}/actions.txt": s["actions"],
-                      f"{key}/outside.json": s["outside"],
-                      f"{key}/written.txt": "\n".join(s["written"]) + "\n" if s["written"] else "(none)\n"})
+        files.update(
+            {
+                f"{key}/conversation.txt": s["conversation"],
+                f"{key}/actions.txt": s["actions"],
+                f"{key}/outside.json": s["outside"],
+                f"{key}/written.txt": "\n".join(s["written"]) + "\n" if s["written"] else "(none)\n",
+            }
+        )
     return files
 
 
@@ -524,9 +696,19 @@ def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
     files = inputs(read, task, name, sides, patched)
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())
-    got = sb.exec(grader.command(model_id, folder=DIR, prompt=PROMPT, system=SYSTEM, budget=BUDGET, timeout=TIMEOUT_S),
-                  timeout=TIMEOUT_S + 60, env=grader.env(model_id, folder=DIR))
+    got = sb.exec(
+        grader.command(model_id, folder=DIR, prompt=PROMPT, system=SYSTEM, budget=BUDGET, timeout=TIMEOUT_S),
+        timeout=TIMEOUT_S + 60,
+        env=grader.env(model_id, folder=DIR),
+    )
     parsed = grader.parse(got.stdout, got.code, got.stderr)
-    return {"rubric": name, "judge_version": judge_version(name), "answer": parsed["answer"],
-            "error": None if parsed["answer"] else f"no judgment: {parsed['error']}", "turns": parsed["turns"],
-            "patch_notes": patched, "stream": got.stdout, "judge_md": files["JUDGE.md"]}
+    return {
+        "rubric": name,
+        "judge_version": judge_version(name),
+        "answer": parsed["answer"],
+        "error": None if parsed["answer"] else f"no judgment: {parsed['error']}",
+        "turns": parsed["turns"],
+        "patch_notes": patched,
+        "stream": got.stdout,
+        "judge_md": files["JUDGE.md"],
+    }

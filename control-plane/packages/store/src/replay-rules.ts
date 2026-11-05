@@ -113,7 +113,8 @@ export function recommend(
   for (const r of mine) {
     if (!depth(r.slice) || !costOf.has(r.candidate)) costOf.set(r.candidate, r.cost.candidate)
   }
-  const cheapAsOrCheaper = (a: string, b: string) => a === b || (costOf.get(a) ?? Infinity) <= (costOf.get(b) ?? Infinity)
+  const cheapAsOrCheaper = (a: string, b: string) =>
+    a === b || (costOf.get(a) ?? Infinity) <= (costOf.get(b) ?? Infinity)
 
   const judged = mine.map((row): Recommendation => {
     const b = bound(row)
@@ -121,7 +122,9 @@ export function recommend(
   })
   const routes = judged.filter((r) => r.verdict === 'route')
   const covered = (r: Recommendation) =>
-    routes.some((o) => o !== r && broader(o.row.slice, r.row.slice) && cheapAsOrCheaper(o.row.candidate, r.row.candidate))
+    routes.some(
+      (o) => o !== r && broader(o.row.slice, r.row.slice) && cheapAsOrCheaper(o.row.candidate, r.row.candidate),
+    )
   const impact = (r: Recommendation) => -(r.row.tasks * (r.row.cost.savings ?? 0))
 
   return {
@@ -161,13 +164,24 @@ export function headline(rows: RoutingEvidence[]): Headline | null {
   const { routes, inconclusive } = recommend(rows, { baseline })
   const r = routes[0]
   if (r) {
-    return { kind: 'route', slice: r.row.slice, baseline, candidate: r.row.candidate, savings: r.row.cost.savings, rules: routes.length }
+    return {
+      kind: 'route',
+      slice: r.row.slice,
+      baseline,
+      candidate: r.row.candidate,
+      savings: r.row.cost.savings,
+      rules: routes.length,
+    }
   }
   const c = inconclusive[0]
   if (c) {
     return {
-      kind: 'close', slice: c.row.slice, baseline, candidate: c.row.candidate,
-      moreTasks: c.moreTasks ?? null, closeCalls: inconclusive.length,
+      kind: 'close',
+      slice: c.row.slice,
+      baseline,
+      candidate: c.row.candidate,
+      moreTasks: c.moreTasks ?? null,
+      closeCalls: inconclusive.length,
     }
   }
   return { kind: 'none', baseline }

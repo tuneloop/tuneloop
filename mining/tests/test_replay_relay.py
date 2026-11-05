@@ -31,7 +31,7 @@ def test_frames_come_back_whole_however_the_bytes_are_cut():
         reader = frames.Reader()
         got = []
         for i in range(0, len(wire), size):
-            got += reader.feed(wire[i:i + size])
+            got += reader.feed(wire[i : i + size])
         assert got == sent
 
 
@@ -70,7 +70,7 @@ def gateway():
             self.send_header("content-type", "text/event-stream")
             self.send_header("transfer-encoding", "chunked")
             self.end_headers()
-            parts = [b"event: one\ndata: {}\n\n", b"event: two\ndata: {\"\xc3\xa9\": 1}\n\n"]
+            parts = [b"event: one\ndata: {}\n\n", b'event: two\ndata: {"\xc3\xa9": 1}\n\n']
             for i, part in enumerate(parts):
                 if i == 1 and self.path == "/v1/parts":
                     next_part.wait(10)
@@ -98,7 +98,9 @@ def free_port() -> int:
 def serve(port: int, env_port: int) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-m", "tuneloop_mining.replay.relay_server", "--port", str(port), "--env-port", str(env_port)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
 
 
@@ -118,10 +120,20 @@ def relayed(gateway):
         return 404, {"error": "no such route"}
 
     part = {"harness": "cell_1/agent-1"}
-    relay = Relay(PipeStream(proc), url, KEY, tag=lambda: part["harness"], environment=environment,
-                  heartbeat_s=0.2).start()
-    yield {"base": f"http://127.0.0.1:{port}", "env": f"http://127.0.0.1:{env_port}", "sent": sent,
-           "release": release, "next_part": next_part, "relay": relay, "part": part, "proc": proc, "asked": asked}
+    relay = Relay(
+        PipeStream(proc), url, KEY, tag=lambda: part["harness"], environment=environment, heartbeat_s=0.2
+    ).start()
+    yield {
+        "base": f"http://127.0.0.1:{port}",
+        "env": f"http://127.0.0.1:{env_port}",
+        "sent": sent,
+        "release": release,
+        "next_part": next_part,
+        "relay": relay,
+        "part": part,
+        "proc": proc,
+        "asked": asked,
+    }
     relay.close()
     proc.kill()
     proc.wait()
@@ -138,15 +150,24 @@ def post_harness(base, path, body, headers=None, **kw):
 
 def test_a_harness_call_reaches_the_gateway_on_the_mining_key_marked_as_a_replay_cell(relayed):
     body = json.dumps({"model": "bedrock/claude-opus-5-5", "stream": True}).encode()
-    r = post_harness(relayed["base"], "/v1/messages?beta=true", body, headers={
-        "x-api-key": "placeholder", "authorization": "Bearer placeholder", "content-type": "application/json",
-        "anthropic-version": "2023-06-01", "x-claude-code-session-id": "sess-1",
-        "x-tuneloop-key": "a-key-of-its-own", "x-tuneloop-replay-cell": "someone-else/grader",
-        "x-tuneloop-synthetic": "",
-    })
+    r = post_harness(
+        relayed["base"],
+        "/v1/messages?beta=true",
+        body,
+        headers={
+            "x-api-key": "placeholder",
+            "authorization": "Bearer placeholder",
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+            "x-claude-code-session-id": "sess-1",
+            "x-tuneloop-key": "a-key-of-its-own",
+            "x-tuneloop-replay-cell": "someone-else/grader",
+            "x-tuneloop-synthetic": "",
+        },
+    )
     assert r.status_code == 200
     assert r.headers["content-type"] == "text/event-stream"
-    assert r.content == b"event: one\ndata: {}\n\nevent: two\ndata: {\"\xc3\xa9\": 1}\n\n"
+    assert r.content == b'event: one\ndata: {}\n\nevent: two\ndata: {"\xc3\xa9": 1}\n\n'
     got = relayed["sent"][0]
     assert got["path"] == "/v1/messages?beta=true"
     assert got["body"] == body
@@ -267,8 +288,9 @@ def test_the_relay_is_ready_once_both_ports_listen():
 
 
 def test_a_relay_that_never_says_it_is_ready_is_an_error():
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
     try:
         with pytest.raises(RelayError):
             Relay(PipeStream(proc), "http://127.0.0.1:1", KEY, tag=lambda: "c/agent-1", ready_s=0.5).start()

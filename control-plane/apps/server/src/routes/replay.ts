@@ -60,7 +60,9 @@ const startSchema = z.object({
   models: z.array(MODEL).min(1, 'pick at least one model').max(50),
   effort: z.enum(EFFORTS).nullish(),
   parallel: z.number().int().min(1).max(MAX_PARALLEL).nullish(),
-  support: z.object({ grader: MODEL.optional(), simulator: MODEL.optional(), environment: MODEL.optional() }).optional(),
+  support: z
+    .object({ grader: MODEL.optional(), simulator: MODEL.optional(), environment: MODEL.optional() })
+    .optional(),
   force: z.boolean().optional(),
   label: z.string().trim().min(1).max(120).nullish(),
 })
@@ -169,12 +171,19 @@ export function registerReplayRoutes(app: FastifyInstance, deps: ReplayDeps): vo
     return reply.send(cell)
   })
 
-  app.get<{ Params: { id: string }; Querystring: { name?: string } }>('/api/replay-cells/:id/blob', async (request, reply) => {
-    const bytes = await cellBlob(request, reply, String(request.query.name ?? ''))
-    if (!bytes) return
-    const text = bytes.toString('utf8')
-    return reply.send({ text: text.slice(0, MAX_BLOB_CHARS), bytes: bytes.length, truncated: text.length > MAX_BLOB_CHARS })
-  })
+  app.get<{ Params: { id: string }; Querystring: { name?: string } }>(
+    '/api/replay-cells/:id/blob',
+    async (request, reply) => {
+      const bytes = await cellBlob(request, reply, String(request.query.name ?? ''))
+      if (!bytes) return
+      const text = bytes.toString('utf8')
+      return reply.send({
+        text: text.slice(0, MAX_BLOB_CHARS),
+        bytes: bytes.length,
+        truncated: text.length > MAX_BLOB_CHARS,
+      })
+    },
+  )
 
   app.get<{ Params: { id: string } }>('/api/replay-cells/:id/transcript', async (request, reply) => {
     const bytes = await cellBlob(request, reply, 'transcript')

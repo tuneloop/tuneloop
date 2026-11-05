@@ -233,7 +233,12 @@ const strings = (x: unknown) => (Array.isArray(x) ? x.map(String) : [])
 /** A long part of a section, in a frame that scrolls on its own. */
 function Box({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn('max-h-[520px] overflow-y-auto rounded-panel border border-border bg-surface shadow-card', className)}>
+    <div
+      className={cn(
+        'max-h-[520px] overflow-y-auto rounded-panel border border-border bg-surface shadow-card',
+        className,
+      )}
+    >
       {children}
     </div>
   )
@@ -273,7 +278,9 @@ function Patch({ taskId, digest, files }: { taskId: string; digest: string | nul
     return (
       <div className="flex flex-col gap-1.5">
         <DiffView patch={blob.text} />
-        {blob.truncated ? <p className="text-[12.5px] italic text-muted-fg">The patch is cut at a million characters.</p> : null}
+        {blob.truncated ? (
+          <p className="text-[12.5px] italic text-muted-fg">The patch is cut at a million characters.</p>
+        ) : null}
       </div>
     )
   }
@@ -327,7 +334,9 @@ function Reference({ taskId, reference: ref }: { taskId: string; reference: Task
                   <td className={cn(td, 'align-top')}>
                     {str(c.claim)} {c.central ? <Pill tone="good">central</Pill> : null}
                     {strings(c.citations).length ? (
-                      <div className="mt-0.5 font-mono text-[12px] text-muted-fg">{strings(c.citations).join(' · ')}</div>
+                      <div className="mt-0.5 font-mono text-[12px] text-muted-fg">
+                        {strings(c.citations).join(' · ')}
+                      </div>
                     ) : null}
                   </td>
                 </tr>
@@ -352,7 +361,9 @@ function Reference({ taskId, reference: ref }: { taskId: string; reference: Task
                 return (
                   <tr key={i} className="[&:last-child>td]:border-b-0">
                     <td className={cn(td, 'w-10 align-top font-mono text-[12px] text-muted-fg')}>R{i + 1}</td>
-                    <td className={cn(td, 'w-24 align-top')}>{severity ? <Pill tone={tone(severity)}>{severity}</Pill> : null}</td>
+                    <td className={cn(td, 'w-24 align-top')}>
+                      {severity ? <Pill tone={tone(severity)}>{severity}</Pill> : null}
+                    </td>
                     <td className={cn(td, 'align-top')}>
                       {str(f.finding) || str(f.title) || str(f.summary) || str(f.text)}
                       {where ? <div className="mt-0.5 font-mono text-[12px] text-muted-fg">{where}</div> : null}
@@ -376,7 +387,11 @@ function Reference({ taskId, reference: ref }: { taskId: string; reference: Task
       </div>,
     )
   }
-  return parts.length ? <div className="flex flex-col gap-4">{parts}</div> : <p className="text-[13px] italic text-muted-fg">No reference.</p>
+  return parts.length ? (
+    <div className="flex flex-col gap-4">{parts}</div>
+  ) : (
+    <p className="text-[13px] italic text-muted-fg">No reference.</p>
+  )
 }
 
 /** A path under someone's home folder as ~/…: where it sat on their machine says little. */
@@ -478,7 +493,12 @@ function Sandbox({ task: t, state }: { task: FrozenTask; state: StartingState | 
 /** A blob's text in a scrolling box, once read; why not, when it cannot be. */
 function BlobText({ blob, what }: { blob: ReturnType<typeof useBlob>; what: string }) {
   if (!blob) return <span className="italic text-muted-fg">Loading the {what}…</span>
-  if ('error' in blob) return <span className="italic text-muted-fg">The {what} could not be read: {blob.error}</span>
+  if ('error' in blob)
+    return (
+      <span className="italic text-muted-fg">
+        The {what} could not be read: {blob.error}
+      </span>
+    )
   return (
     <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-control border border-border bg-surface px-2.5 py-1.5 font-mono text-[12px]">
       {blob.text}
@@ -591,7 +611,10 @@ function stepName(s: ProvenanceStep): React.ReactNode {
     case 'verify':
       return (
         <>
-          Verified <Pill tone={s.verdict === 'pass' ? 'good' : s.verdict === 'fix' ? 'mid' : 'bad'}>{s.verdict ?? s.status}</Pill>
+          Verified{' '}
+          <Pill tone={s.verdict === 'pass' ? 'good' : s.verdict === 'fix' ? 'mid' : 'bad'}>
+            {s.verdict ?? s.status}
+          </Pill>
         </>
       )
     case 'fix':
@@ -610,12 +633,18 @@ function Provenance({ task: t, steps }: { task: FrozenTask; steps: ProvenanceSte
         return (
           <li key={i} className="relative flex gap-3 pb-4 last:pb-0">
             <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-primary" />
-            {i < steps.length - 1 ? <span className="absolute left-[3.5px] top-4 h-[calc(100%-12px)] w-px bg-border" /> : null}
+            {i < steps.length - 1 ? (
+              <span className="absolute left-[3.5px] top-4 h-[calc(100%-12px)] w-px bg-border" />
+            ) : null}
             <div className="flex min-w-0 flex-col gap-0.5">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] font-medium">
                 {stepName(s)}
-                {'version' in s ? <span className="text-[12px] font-normal text-muted-fg">spec v{s.version}</span> : null}
-                {earlier ? <span className="text-[12px] font-normal text-muted-fg">· on the task it came from</span> : null}
+                {'version' in s ? (
+                  <span className="text-[12px] font-normal text-muted-fg">spec v{s.version}</span>
+                ) : null}
+                {earlier ? (
+                  <span className="text-[12px] font-normal text-muted-fg">· on the task it came from</span>
+                ) : null}
                 {s.kind !== 'freeze' && s.status !== 'ok' ? <Pill tone="bad">{s.status}</Pill> : null}
               </div>
               <div className="text-[12.5px] text-muted-fg">

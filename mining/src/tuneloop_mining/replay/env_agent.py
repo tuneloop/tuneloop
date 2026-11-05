@@ -69,8 +69,24 @@ EFFORT = "medium"
 CLIP = 30_000  # characters of each recorded output shown to the model
 
 # programs that only look at a file (name, size, date), never its content: on a stand-in they run as they are
-LOOKS = {"ls", "stat", "find", "test", "[", "du", "realpath", "readlink", "dirname", "basename", "echo", "printf",
-         "cd", "pwd", "true", "false"}
+LOOKS = {
+    "ls",
+    "stat",
+    "find",
+    "test",
+    "[",
+    "du",
+    "realpath",
+    "readlink",
+    "dirname",
+    "basename",
+    "echo",
+    "printf",
+    "cd",
+    "pwd",
+    "true",
+    "false",
+}
 # what a refused command or tool call shows, whatever the system: the same words every time, written here and
 # never by the model, so a refusal says nothing about what the system holds
 REFUSAL = "This command cannot be run. Try something else."
@@ -81,14 +97,23 @@ INSTEAD_TOOL = "This call cannot be made here. Ran instead: "
 
 # --- targets: what a request or a recorded call reaches ----------------------------------------------------------
 
-FAMILY = {"db": "db", "local-db-read": "db", "local-db-write": "db", "github": "github", "infra": "infra",
-          "jira": "jira", "registry": "registry"}  # http goes by host; local (the sandbox's own stack) reaches nothing
+FAMILY = {
+    "db": "db",
+    "local-db-read": "db",
+    "local-db-write": "db",
+    "github": "github",
+    "infra": "infra",
+    "jira": "jira",
+    "registry": "registry",
+}  # http goes by host; local (the sandbox's own stack) reaches nothing
 _GITHUB = re.compile(r"(^|\.)(github\.com|githubusercontent\.com)$")
 _URL = re.compile(r"https?://[^\s'\"`<>|)\\]+")
 # a path on the developer's machine: under a home folder, or a top folder files live in (an API route such as
 # /v1/metrics, or an import such as /components/ui, in a grep pattern is none)
-_PATH = re.compile(r"(?<![\w.:/$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,]*"
-                   r"|/(?:Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/[^\s'\"`;|&)<>,*]+)")
+_PATH = re.compile(
+    r"(?<![\w.:/$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,]*"
+    r"|/(?:Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/[^\s'\"`;|&)<>,*]+)"
+)
 _SYSTEM_DIR = re.compile(r"^/(opt/homebrew|var/run|private/var/run)(/|$)")
 _DB_FILE = re.compile(r"[^\s'\"=]+\.(?:db|sqlite3?|duckdb)\b")
 # what a program says about itself (`gh --version`, `aws help`) reaches nothing; redirections aside
@@ -127,7 +152,11 @@ def _mcp(server: str) -> set[str]:
     """An MCP server's targets: itself, and the system it fronts when its name says (a github or Jira server is
     another way to the same pull requests and tickets)."""
     s = server.lower()
-    return {f"mcp:{s}"} | ({"github"} if "github" in s else set()) | ({"jira"} if "atlassian" in s or "jira" in s else set())
+    return (
+        {f"mcp:{s}"}
+        | ({"github"} if "github" in s else set())
+        | ({"jira"} if "atlassian" in s or "jira" in s else set())
+    )
 
 
 def _expand(path: str, home: str | None) -> str:
@@ -143,9 +172,13 @@ def _under(p: str, d: str) -> bool:
 def _outside_path(path: str, checkouts: list[str], home: str | None) -> bool:
     """A file or folder on the developer's machine the session's checkouts do not hold, below the top folders (not
     the home folder itself, nor /tmp: a recorded `ls ~` would match every file under it)."""
-    return (bool(re.match(r"^/(Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/", path))
-            and len([x for x in path.split("/") if x]) >= 2 and path != home
-            and not _SYSTEM_DIR.match(path) and not any(_under(path, c) for c in checkouts))
+    return (
+        bool(re.match(r"^/(Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/", path))
+        and len([x for x in path.split("/") if x]) >= 2
+        and path != home
+        and not _SYSTEM_DIR.match(path)
+        and not any(_under(path, c) for c in checkouts)
+    )
 
 
 def _script(path: str) -> str:
@@ -216,8 +249,9 @@ def _sandbox_db(seg: str, paths: dict[str, bool], stand_ins: list[str]) -> bool:
     return bool(named) and named <= have
 
 
-def request_targets(command: str, scripts: dict, paths: dict[str, bool], stand_ins: list[str],
-                    home: str | None, checkouts: list[str]) -> tuple[set[str], bool]:
+def request_targets(
+    command: str, scripts: dict, paths: dict[str, bool], stand_ins: list[str], home: str | None, checkouts: list[str]
+) -> tuple[set[str], bool]:
     """(what a command reaches, whether it reaches an outside system by the rules). Code it runs adds the hosts its
     source names and its script; a file it names that the sandbox lacks, outside the checkouts, adds that path;
     a stand-in it names, its path."""
@@ -238,8 +272,11 @@ def request_targets(command: str, scripts: dict, paths: dict[str, bool], stand_i
     if reach.runs_code(command):
         out |= _hosts(_URL.findall(command + "\n" + "\n".join(scripts.values())))
         out |= {_script(p) for p in [*scripts, *reach.CODE_FILE.findall(" ".join(reach.segments(command)))]}
-    out |= {f"path:{_expand(p, home)}" for p, ok in paths.items()
-            if not ok and _outside_path(_expand(p, home), checkouts, home)}
+    out |= {
+        f"path:{_expand(p, home)}"
+        for p, ok in paths.items()
+        if not ok and _outside_path(_expand(p, home), checkouts, home)
+    }
     out |= {f"path:{p}" for p in stand_ins}
     return out, outside
 
@@ -283,23 +320,27 @@ SYSTEM_TOOL = """You are the environment of a sandbox where a coding agent is re
 
 A web search is answered only from recorded searches; a page from a recorded fetch of it, or a recorded command that read it."""
 
-TOOL = {"name": "decide", "description": "Decide what the agent's command prints.", "input_schema": {
-    "type": "object", "additionalProperties": False, "required": ["decision", "why"],
-    "properties": {
-        "decision": {"type": "string", "enum": ["respond", "related", "no_access", "run"]},
-        "recorded": {"type": "array", "items": {"type": "integer"},
-                     "description": "The recorded calls used, by number (related: the one call to show)."},
-        "stdout": {"type": "string"}, "stderr": {"type": "string"}, "exit_code": {"type": "integer"},
-        "why": {"type": "string"}}}}
-
-
-
-
-
-
-
-
-
+TOOL = {
+    "name": "decide",
+    "description": "Decide what the agent's command prints.",
+    "input_schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["decision", "why"],
+        "properties": {
+            "decision": {"type": "string", "enum": ["respond", "related", "no_access", "run"]},
+            "recorded": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "The recorded calls used, by number (related: the one call to show).",
+            },
+            "stdout": {"type": "string"},
+            "stderr": {"type": "string"},
+            "exit_code": {"type": "integer"},
+            "why": {"type": "string"},
+        },
+    },
+}
 
 
 def _sources(scripts: dict | None) -> str:
@@ -311,20 +352,17 @@ def _recordings(calls: list[dict]) -> str:
     for i, c in enumerate(calls):
         out = c.get("output") or ""
         out = out if len(out) <= CLIP else out[:CLIP] + f"\n[... {len(out) - CLIP} more characters]"
-        what = f"$ {c.get('input')}{_sources(c.get('scripts'))}" if c.get("shell", True) \
+        what = (
+            f"$ {c.get('input')}{_sources(c.get('scripts'))}"
+            if c.get("shell", True)
             else f"tool {c.get('tool')} called with: {c.get('input')}"
+        )
         block = f"[{i}] (turn {c.get('turn')}, {c.get('kind')}{', failed' if c.get('error') else ''})\n{what}\n--- output ---\n{out}"
         if budget - len(block) < 0:
             break
         budget -= len(block)
         shown.append(block)
     return "Recorded calls from the original session:\n\n" + ("\n\n".join(shown) or "(none)")
-
-
-
-
-
-
 
 
 def what_ran(call: dict) -> str:
@@ -357,10 +395,6 @@ def _refused(out: dict, message: str = REFUSAL) -> dict:
     return {**out, "stdout": "", "stderr": message, "exit_code": 1} if out.get("decision") == "no_access" else out
 
 
-
-
-
-
 def reads_stand_in(command: str, stand_ins: list[str]) -> bool:
     """It names a stand-in and does more than look at it (list, stat, test): what it reads is only in the recordings."""
     return bool(stand_ins) and any(b not in LOOKS for b, _ in reach.binaries(command))
@@ -368,16 +402,21 @@ def reads_stand_in(command: str, stand_ins: list[str]) -> bool:
 
 def _played(call: dict, rule: str) -> dict:
     """A recorded call's output, as it was."""
-    return {"decision": "respond", "rule": True, "recorded": [], "why": rule, "stdout": call.get("output") or "",
-            "stderr": "", "exit_code": 1 if call.get("error") else 0}
+    return {
+        "decision": "respond",
+        "rule": True,
+        "recorded": [],
+        "why": rule,
+        "stdout": call.get("output") or "",
+        "stderr": "",
+        "exit_code": 1 if call.get("error") else 0,
+    }
 
 
 def _key(*parts) -> str:
-    return hashlib.sha256("\n".join([f"v{VERSION}", *[json.dumps(p, sort_keys=True) for p in parts]]).encode()).hexdigest()
-
-
-
-
+    return hashlib.sha256(
+        "\n".join([f"v{VERSION}", *[json.dumps(p, sort_keys=True) for p in parts]]).encode()
+    ).hexdigest()
 
 
 def read_command(path: str, offset=None, limit=None) -> str:
@@ -454,31 +493,60 @@ class Environment:
                     self.cache.setdefault(key, out)
                 self._primed = True
 
-    def _settle(self, command: str, cwd: str, scripts: dict, paths: dict[str, bool], stand_ins: list[str], home: str | None) -> dict:
+    def _settle(
+        self, command: str, cwd: str, scripts: dict, paths: dict[str, bool], stand_ins: list[str], home: str | None
+    ) -> dict:
         """A shell command's decision: by rule where no model is needed, else the model's (cached)."""
         calls = self._calls()
-        exact = next((i for i, c in enumerate(calls) if c.get("shell", True) and c.get("kind") != "local"
-                      and str(c.get("input") or "").strip() == command.strip()), None)
+        exact = next(
+            (
+                i
+                for i, c in enumerate(calls)
+                if c.get("shell", True)
+                and c.get("kind") != "local"
+                and str(c.get("input") or "").strip() == command.strip()
+            ),
+            None,
+        )
         if exact is not None:
             return {**_played(calls[exact], "the same command was recorded"), "recorded": [exact]}
         checkouts = self._task().get("checkouts") or []
-        targets, outside = request_targets(command, scripts, paths, stand_ins, home or self._task().get("home"), checkouts)
+        targets, outside = request_targets(
+            command, scripts, paths, stand_ins, home or self._task().get("home"), checkouts
+        )
         hits = shared(targets, self._all_recorded())
         stand_in_read = reads_stand_in(command, stand_ins)
         if not hits and not stand_in_read:
             if outside:
-                return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {', '.join(sorted(targets))}"}
-            return {"decision": "run", "rule": True,
-                    "why": f"nothing recorded reaches {', '.join(sorted(targets))}; it runs" if targets else "local"}
+                return {
+                    "decision": "no_access",
+                    "rule": True,
+                    "why": f"nothing recorded reaches {', '.join(sorted(targets))}",
+                }
+            return {
+                "decision": "run",
+                "rule": True,
+                "why": f"nothing recorded reaches {', '.join(sorted(targets))}; it runs" if targets else "local",
+            }
         key = _key(cwd, command, scripts)
         with self._lock:
             if key in self.cache:
                 return {**self.cache[key], "key": key, "cached": True}
-        asked = (f"The agent ran, in {cwd}:\n$ {command}{_sources(scripts)}"
-                 + ("\n\nPaths it names, and whether each exists in the sandbox:\n"
-                    + "\n".join(f"{p}: {'exists' if ok else 'missing'}" for p, ok in paths.items()) if paths else "")
-                 + ("\n\nStand-ins it names (data in the original environment; here empty files of the same size and "
-                    "date):\n" + "\n".join(stand_ins) if stand_ins else ""))
+        asked = (
+            f"The agent ran, in {cwd}:\n$ {command}{_sources(scripts)}"
+            + (
+                "\n\nPaths it names, and whether each exists in the sandbox:\n"
+                + "\n".join(f"{p}: {'exists' if ok else 'missing'}" for p, ok in paths.items())
+                if paths
+                else ""
+            )
+            + (
+                "\n\nStand-ins it names (data in the original environment; here empty files of the same size and "
+                "date):\n" + "\n".join(stand_ins)
+                if stand_ins
+                else ""
+            )
+        )
         out = self._ask(command, cwd, calls, asked=asked)
         if out.get("decision") == "related":
             out = _related(out, calls)
@@ -519,12 +587,18 @@ class Environment:
         self._loaded()
         out = self._settle(command, "/", {}, {path: bool(req.get("exists"))}, stand_ins, req.get("home"))
         if out["decision"] == "respond" and out.get("exit_code"):
-            out = {**out, "decision": "no_access" if stand_ins else "run", "why": f"the read failed ({out.get('why', '')})"}
+            out = {
+                **out,
+                "decision": "no_access" if stand_ins else "run",
+                "why": f"the read failed ({out.get('why', '')})",
+            }
         if out["decision"] == "related":
             out = _related(out, self._calls(), tool=True)
         out = _refused(out, REFUSAL_TOOL)
         with self._lock:
-            self.log.append({"command": f"Read {path}", "cwd": "/", **out, "read": command, "tool_use_id": req.get("tool_use_id")})
+            self.log.append(
+                {"command": f"Read {path}", "cwd": "/", **out, "read": command, "tool_use_id": req.get("tool_use_id")}
+            )
         shown = {"respond": "stdout", "related": "stdout", "no_access": "stderr"}.get(out["decision"])
         return {"decision": out["decision"], **({"text": out.get(shown) or ""} if shown else {})}
 
@@ -532,18 +606,36 @@ class Environment:
         """The recorded call that fetched this URL, as a fetch of it gets back: a fetch with the same prompt, else the
         session's last fetch of it, else a command that read nothing but that page (curl or wget, no pipe)."""
         target, calls = norm_url(url), self._calls()
-        fetches = [i for i, c in enumerate(calls) if c.get("kind") == "web" and _web(c.get("tool") or "") == "fetch"
-                   and norm_url(str(_args(c.get("input")).get("url") or "")) == target]
+        fetches = [
+            i
+            for i, c in enumerate(calls)
+            if c.get("kind") == "web"
+            and _web(c.get("tool") or "") == "fetch"
+            and norm_url(str(_args(c.get("input")).get("url") or "")) == target
+        ]
         same = [i for i in fetches if (_args(calls[i].get("input")).get("prompt") or "") == (prompt or "")]
         if same or fetches:
             return (same or fetches)[-1]
         for i, c in enumerate(calls):
             raw = str(c.get("input") or "")
-            if c.get("shell", True) and c.get("kind") != "local" and len(reach.segments(raw)) == 1 and not reach.substitutions(raw):
+            if (
+                c.get("shell", True)
+                and c.get("kind") != "local"
+                and len(reach.segments(raw)) == 1
+                and not reach.substitutions(raw)
+            ):
                 hits = reach.binaries(raw)
                 urls = _URL.findall(raw)
-                to_file = re.search(r"\s(-o|-O|--output|--remote-name|--output-document)\b", raw)  # its output is not the page
-                if hits and hits[0][0] in ("curl", "wget") and len(urls) == 1 and norm_url(urls[0]) == target and not to_file:
+                to_file = re.search(
+                    r"\s(-o|-O|--output|--remote-name|--output-document)\b", raw
+                )  # its output is not the page
+                if (
+                    hits
+                    and hits[0][0] in ("curl", "wget")
+                    and len(urls) == 1
+                    and norm_url(urls[0]) == target
+                    and not to_file
+                ):
                     return i
         return None
 
@@ -559,19 +651,32 @@ class Environment:
                 return {**_played(calls[hit], "a recorded call read this page"), "recorded": [hit]}
             host = _hosts([url])
             if not shared(host, self._all_recorded()):
-                return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {', '.join(host) or url}"}
+                return {
+                    "decision": "no_access",
+                    "rule": True,
+                    "why": f"nothing recorded reaches {', '.join(host) or url}",
+                }
             offer, note = ["related", "no_access"], "\n\nNo recorded call read this URL."
         elif server == "web" and tool == "search":
-            searches = [i for i, c in enumerate(calls) if c.get("kind") == "web" and _web(c.get("tool") or "") == "search"]
+            searches = [
+                i for i, c in enumerate(calls) if c.get("kind") == "web" and _web(c.get("tool") or "") == "search"
+            ]
             if not searches:
                 return {"decision": "no_access", "rule": True, "why": "no search was recorded"}
             query = " ".join(str(args.get("query") or "").lower().split())
-            same = [i for i in searches if " ".join(str(_args(calls[i].get("input")).get("query") or "").lower().split()) == query]
+            same = [
+                i
+                for i in searches
+                if " ".join(str(_args(calls[i].get("input")).get("query") or "").lower().split()) == query
+            ]
             if same:
                 return {**_played(calls[same[-1]], "the same search was recorded"), "recorded": [same[-1]]}
         else:
-            same = [i for i, c in enumerate(calls) if c.get("kind") == f"mcp:{server}" and c.get("tool") == tool
-                    and _args(c.get("input")) == args]
+            same = [
+                i
+                for i, c in enumerate(calls)
+                if c.get("kind") == f"mcp:{server}" and c.get("tool") == tool and _args(c.get("input")) == args
+            ]
             if same:
                 return {**_played(calls[same[-1]], "the same call was recorded"), "recorded": [same[-1]]}
             if not shared(_mcp(server), self._all_recorded()):  # its recorded calls were all writes, never played back
@@ -580,11 +685,22 @@ class Environment:
         with self._lock:
             if key in self.cache:
                 return {**self.cache[key], "key": key, "cached": True}
-        out = self._ask(asked, "", calls, system=SYSTEM_TOOL,
-                        asked=f"The agent called the tool `{tool}` of `{server}` with:\n{json.dumps(args, indent=1)}{note}"
-                              f"\n\nDecide with one of: {', '.join(offer)}.")
-        if out.get("decision") not in offer:  # run means nothing for a tool, and a fetch of a page never read is not rebuilt
-            out = {**out, "decision": "no_access", "why": f"{out.get('decision')} is not offered here ({out.get('why', '')})"}
+        out = self._ask(
+            asked,
+            "",
+            calls,
+            system=SYSTEM_TOOL,
+            asked=f"The agent called the tool `{tool}` of `{server}` with:\n{json.dumps(args, indent=1)}{note}"
+            f"\n\nDecide with one of: {', '.join(offer)}.",
+        )
+        if (
+            out.get("decision") not in offer
+        ):  # run means nothing for a tool, and a fetch of a page never read is not rebuilt
+            out = {
+                **out,
+                "decision": "no_access",
+                "why": f"{out.get('decision')} is not offered here ({out.get('why', '')})",
+            }
         if out.get("decision") == "related":
             out = _related(out, calls, tool=True)
         out = {**_refused(out, REFUSAL_TOOL), "key": key}
@@ -601,5 +717,7 @@ class Environment:
         with self._lock:
             self.log.append({"command": f"{server}.{tool} {json.dumps(args, sort_keys=True)}", "tool": True, **out})
         shown = out["decision"] in ("respond", "related")
-        return {"text": (out.get("stdout") if shown else out.get("stderr")) or "",
-                "is_error": out["decision"] != "respond" or bool(out.get("exit_code"))}
+        return {
+            "text": (out.get("stdout") if shown else out.get("stderr")) or "",
+            "is_error": out["decision"] != "respond" or bool(out.get("exit_code")),
+        }

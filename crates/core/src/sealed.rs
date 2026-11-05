@@ -350,7 +350,7 @@ mod tests {
             // Each leg opens to what the control plane sealed. Keyed by the
             // Rust field name, so a leg the fixture forgot is a panic here
             // rather than a silently skipped assertion.
-            let mut check = |field: &str, sealed: &Sealed| {
+            let check = |field: &str, sealed: &Sealed| {
                 let expected = plaintext[field]
                     .as_str()
                     .unwrap_or_else(|| panic!("case {name}: no plaintext for `{field}`"));

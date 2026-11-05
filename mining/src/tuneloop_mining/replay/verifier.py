@@ -137,8 +137,13 @@ def run(sb: Sandbox, home: str, test_cmd: str | None) -> dict:
     env = {"TR_HOME": home, "TR_BASE": "start", **({"TR_TEST_CMD": test_cmd} if test_cmd else {})}
     ran = sb.exec("bash /tr/verify.sh", timeout=TIMEOUT_S, env=env)
     files = _files(sb.get_tar(OUT))
-    return {"exit": ran.code, "log": (ran.stdout + ran.stderr)[-2000:], "tests": bool(test_cmd),
-            "diffstat": files.get("agent.diffstat", b"").decode(errors="replace").strip(), "files": files}
+    return {
+        "exit": ran.code,
+        "log": (ran.stdout + ran.stderr)[-2000:],
+        "tests": bool(test_cmd),
+        "diffstat": files.get("agent.diffstat", b"").decode(errors="replace").strip(),
+        "files": files,
+    }
 
 
 def _files(tar: bytes) -> dict[str, bytes]:

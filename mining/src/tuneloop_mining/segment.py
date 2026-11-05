@@ -57,9 +57,12 @@ PROMPT_CHARS = 500
 
 # Injected user-role content that is the harness talking, not a person:
 # `crates/core/src/turn.rs`'s `is_synthetic`.
-_SYNTHETIC = re.compile(r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
-                        r"|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use"
-                        r"|^<environment_context>", re.I)
+_SYNTHETIC = re.compile(
+    r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
+    r"|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use"
+    r"|^<environment_context>",
+    re.I,
+)
 _CODEX_INTERNAL_CONTEXT = "<codex_internal_context"
 _USER_GOAL = ('<codex_internal_context source="user_goal">', "</codex_internal_context>")
 
@@ -137,20 +140,35 @@ def _runs(turns: list[_Turn]) -> list[list[_Turn]]:
 
 def _candidate(agent: str, task: list[_Turn], signals: dict[str, list[str]]) -> Candidate:
     names = sorted({name for turn in task for name in turn.labels or {}})
-    labels = {name: _majority([turn.labels[name] for turn in task if turn.labels and name in turn.labels],
-                              signals.get(name) or [])
-              for name in names}
-    return Candidate(agent, task[0].request, task[-1].request, len(task), labels.get(TASK_TYPE, ""), labels,
-                     _prompt_of(task[0].message))
+    labels = {
+        name: _majority(
+            [turn.labels[name] for turn in task if turn.labels and name in turn.labels], signals.get(name) or []
+        )
+        for name in names
+    }
+    return Candidate(
+        agent,
+        task[0].request,
+        task[-1].request,
+        len(task),
+        labels.get(TASK_TYPE, ""),
+        labels,
+        _prompt_of(task[0].message),
+    )
 
 
 def _majority(values: list[str], declared: list[str]) -> str:
     """The value most of a task's turns were given. A tie goes to the value
     the signal declares first, and among values it does not declare (a
     header's) to the one seen first."""
+
     def rank(value: str):
-        return (-values.count(value), declared.index(value) if value in declared else len(declared),
-                values.index(value))
+        return (
+            -values.count(value),
+            declared.index(value) if value in declared else len(declared),
+            values.index(value),
+        )
+
     return min(values, key=rank, default="")
 
 

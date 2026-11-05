@@ -25,13 +25,18 @@ class Usage:
     cache_write: int = 0
 
     def add(self, other: Usage) -> Usage:
-        return Usage(self.input + other.input, self.output + other.output, self.cache_read + other.cache_read,
-                     self.cache_write + other.cache_write)
+        return Usage(
+            self.input + other.input,
+            self.output + other.output,
+            self.cache_read + other.cache_read,
+            self.cache_write + other.cache_write,
+        )
 
 
 @dataclass
 class Reply:
     """One streamed reply, put back together."""
+
     blocks: list[dict]
     stop_reason: str | None
     usage: Usage
@@ -49,8 +54,12 @@ def read_stream(lines) -> Reply:
         kind = event.get("type")
         if kind == "message_start":
             u = event["message"].get("usage") or {}
-            usage = Usage(u.get("input_tokens") or 0, u.get("output_tokens") or 0,
-                          u.get("cache_read_input_tokens") or 0, u.get("cache_creation_input_tokens") or 0)
+            usage = Usage(
+                u.get("input_tokens") or 0,
+                u.get("output_tokens") or 0,
+                u.get("cache_read_input_tokens") or 0,
+                u.get("cache_creation_input_tokens") or 0,
+            )
         elif kind == "content_block_start":
             blocks[event["index"]] = dict(event["content_block"])
         elif kind == "content_block_delta":
@@ -70,9 +79,12 @@ def read_stream(lines) -> Reply:
             stop = event["delta"].get("stop_reason") or stop
             # The final count, as Anthropic reports it; a translated stream may restate the input too.
             u = event.get("usage") or {}
-            usage = Usage(u.get("input_tokens") or usage.input, u.get("output_tokens") or usage.output,
-                          u.get("cache_read_input_tokens") or usage.cache_read,
-                          u.get("cache_creation_input_tokens") or usage.cache_write)
+            usage = Usage(
+                u.get("input_tokens") or usage.input,
+                u.get("output_tokens") or usage.output,
+                u.get("cache_read_input_tokens") or usage.cache_read,
+                u.get("cache_creation_input_tokens") or usage.cache_write,
+            )
         elif kind == "error":
             raise ModelError(f"the stream ended in an error: {event['error'].get('message')}")
     # A tool call's input is read once the reply says why it stopped: one cut

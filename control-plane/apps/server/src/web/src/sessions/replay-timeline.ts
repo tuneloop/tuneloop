@@ -107,7 +107,11 @@ export function envBadges(log: EnvEntry[]): (tool: TranscriptTool) => string {
   const by = new Map<string, EnvEntry>()
   for (const e of log) if (e.command && e.decision && e.decision !== 'run' && !e.tool) by.set(e.command.trim(), e)
   return (tool) => {
-    const key = tool.command ? tool.command.trim() : tool.action === 'file_read' && tool.target ? `Read ${tool.target}` : ''
+    const key = tool.command
+      ? tool.command.trim()
+      : tool.action === 'file_read' && tool.target
+        ? `Read ${tool.target}`
+        : ''
     const e = key ? by.get(key) : undefined
     if (!e) return ''
     const label = ENV_LABEL[e.decision!] ?? e.decision!

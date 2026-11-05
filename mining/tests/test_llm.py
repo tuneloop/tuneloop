@@ -9,24 +9,53 @@ import pytest
 
 from tuneloop_mining.llm import Model, ModelError
 
-TOOL = {"name": "answer", "description": "d", "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}}}
+TOOL = {
+    "name": "answer",
+    "description": "d",
+    "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+}
 
 
 def stream(*blocks, stop="tool_use", usage=(100, 20, 60, 10)):
     """The gateway's stream of one reply: `blocks` are ("text", str), ("thinking", str) or ("tool", name, input)."""
     inp, out, read, wrote = usage
-    events = [("message_start", {"type": "message_start", "message": {
-        "id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": [], "stop_reason": None,
-        "usage": {"input_tokens": inp, "output_tokens": 1, "cache_read_input_tokens": read,
-                  "cache_creation_input_tokens": wrote}}}), ("ping", {"type": "ping"})]
+    events = [
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "m",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {
+                        "input_tokens": inp,
+                        "output_tokens": 1,
+                        "cache_read_input_tokens": read,
+                        "cache_creation_input_tokens": wrote,
+                    },
+                },
+            },
+        ),
+        ("ping", {"type": "ping"}),
+    ]
     for i, b in enumerate(blocks):
         if b[0] == "cut":  # a tool call the reply ran out of room in: its JSON stops part way
-            start, delta = {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}}, \
-                [{"type": "input_json_delta", "partial_json": b[2]}]
+            start, delta = (
+                {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}},
+                [{"type": "input_json_delta", "partial_json": b[2]}],
+            )
         elif b[0] == "tool":
-            start, delta = {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}}, \
-                [{"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[:5]},
-                 {"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[5:]}]
+            start, delta = (
+                {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}},
+                [
+                    {"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[:5]},
+                    {"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[5:]},
+                ],
+            )
         elif b[0] == "thinking":
             start, delta = {"type": "thinking", "thinking": ""}, [{"type": "thinking_delta", "thinking": b[1]}]
             if len(b) > 2:
@@ -36,8 +65,10 @@ def stream(*blocks, stop="tool_use", usage=(100, 20, 60, 10)):
         events.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": start}))
         events += [("content_block_delta", {"type": "content_block_delta", "index": i, "delta": d}) for d in delta]
         events.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
-    events += [("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": out}}),
-               ("message_stop", {"type": "message_stop"})]
+    events += [
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": out}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
     # Raw UTF-8, as a model's text arrives, under a bare `text/event-stream`.
     return 200, "".join(f"event: {e}\ndata: {json.dumps(d, ensure_ascii=False)}\n\n" for e, d in events)
 
@@ -86,6 +117,7 @@ def test_an_answer_is_the_tool_calls_input_asked_on_the_mining_key_for_the_datas
     assert req["path"] == "/v1/messages"
     assert req["headers"]["x-api-key"] == "tl_sk_mining"
     assert req["headers"]["x-tuneloop-dataset"] == "d1"
+    assert req["headers"]["x-tuneloop-synthetic"] == "mining", "mining's own sessions are no developer's"
     assert req["headers"]["anthropic-version"] == "2023-06-01"
     body = req["body"]
     assert body["model"] == "bedrock/claude-opus-5-5"
@@ -118,8 +150,10 @@ def test_a_reply_cut_off_at_its_limit_gets_twice_the_room(gateway):
 
 def test_a_tool_call_cut_off_at_the_limit_is_asked_again_with_twice_the_room(gateway):
     url, replies, sent = gateway
-    replies += [stream(("cut", "answer", '{"x": "a long refer'), stop="max_tokens"),
-                stream(("tool", "answer", {"x": "a long reference"}))]
+    replies += [
+        stream(("cut", "answer", '{"x": "a long refer'), stop="max_tokens"),
+        stream(("tool", "answer", {"x": "a long reference"})),
+    ]
     assert model(url).structured("sys", [], "p", TOOL, max_tokens=1000).data == {"x": "a long reference"}
     assert [r["body"]["max_tokens"] for r in sent] == [1000, 2000]
 
@@ -157,7 +191,9 @@ def test_an_overloaded_gateway_is_asked_again_and_a_bad_request_is_not(gateway):
 
 def test_an_error_inside_the_stream_is_an_error(gateway):
     url, replies, _ = gateway
-    replies.append((200, 'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "upstream died"}}\n\n'))
+    replies.append(
+        (200, 'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "upstream died"}}\n\n')
+    )
     with pytest.raises(ModelError, match="upstream died"):
         model(url).structured("sys", [], "p", TOOL)
 
@@ -167,6 +203,7 @@ def test_the_setup_check_asks_once_with_no_dataset(gateway):
     replies.append(stream(("text", "OK"), stop="end_turn"))
     model(url, dataset=None).ping()
     assert "x-tuneloop-dataset" not in sent[0]["headers"]
+    assert sent[0]["headers"]["x-tuneloop-synthetic"] == "mining"
     assert sent[0]["body"]["max_tokens"] <= 16
 
 
@@ -177,30 +214,44 @@ def test_text_beyond_ascii_comes_through_whole(gateway):
     assert model(url).structured("sys", [], "p", TOOL).data == {"x": said}
 
 
-BASH = {"name": "bash", "description": "d", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+BASH = {
+    "name": "bash",
+    "description": "d",
+    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+}
 
 
 def test_a_conversation_turn_comes_back_whole_to_be_sent_back(gateway):
     """An agent's loop passes each reply back as it came: thinking with its
     signature, or the next request is refused."""
     url, replies, sent = gateway
-    replies.append(stream(("thinking", "look first", "sig-1"), ("text", "checking"), ("tool", "bash", {"command": "ls"})))
+    replies.append(
+        stream(("thinking", "look first", "sig-1"), ("text", "checking"), ("tool", "bash", {"command": "ls"}))
+    )
     messages = [{"role": "user", "content": [{"type": "text", "text": "verify it"}]}]
     reply = model(url).converse("sys", messages, [BASH], effort="high", max_tokens=4000)
     assert reply.stop_reason == "tool_use"
-    assert reply.blocks == [{"type": "thinking", "thinking": "look first", "signature": "sig-1"},
-                            {"type": "text", "text": "checking"},
-                            {"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "ls"}}]
+    assert reply.blocks == [
+        {"type": "thinking", "thinking": "look first", "signature": "sig-1"},
+        {"type": "text", "text": "checking"},
+        {"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "ls"}},
+    ]
     body = sent[0]["body"]
-    assert (body["messages"], body["tools"], body["tool_choice"], body["output_config"]) == \
-        (messages, [BASH], {"type": "auto"}, {"effort": "high"})
+    assert (body["messages"], body["tools"], body["tool_choice"], body["output_config"]) == (
+        messages,
+        [BASH],
+        {"type": "auto"},
+        {"effort": "high"},
+    )
     assert sent[0]["headers"]["x-tuneloop-dataset"] == "d1"
 
 
 def test_a_conversation_turn_refused_or_without_effort_is_handled_as_a_structured_one(gateway):
     url, replies, sent = gateway
     replies += [refused("output_config.effort: not supported by this model"), stream(("text", "ok"), stop="end_turn")]
-    assert model(url).converse("sys", [{"role": "user", "content": "x"}], [BASH]).blocks == [{"type": "text", "text": "ok"}]
+    assert model(url).converse("sys", [{"role": "user", "content": "x"}], [BASH]).blocks == [
+        {"type": "text", "text": "ok"}
+    ]
     assert "output_config" not in sent[1]["body"]
     replies.append(stream(("text", "no"), stop="refusal"))
     with pytest.raises(ModelError, match="declined"):
@@ -210,9 +261,13 @@ def test_a_conversation_turn_refused_or_without_effort_is_handled_as_a_structure
 def test_a_replay_call_carries_its_own_headers_and_they_never_replace_the_key(gateway):
     url, replies, sent = gateway
     replies.append(stream(("tool", "answer", {"x": 1})))
-    m = Model(url, "tl_sk_mining", "bedrock/claude-opus-5-5", backoff=0,
-              headers={"x-tuneloop-synthetic": "replay", "x-tuneloop-replay-cell": "cell_1/grader",
-                       "x-api-key": "sneaky"})
+    m = Model(
+        url,
+        "tl_sk_mining",
+        "bedrock/claude-opus-5-5",
+        backoff=0,
+        headers={"x-tuneloop-synthetic": "replay", "x-tuneloop-replay-cell": "cell_1/grader", "x-api-key": "sneaky"},
+    )
     m.structured("sys", [], "p", TOOL)
     headers = sent[0]["headers"]
     assert headers["x-tuneloop-synthetic"] == "replay"
@@ -227,4 +282,9 @@ def test_a_call_can_say_which_context_blocks_end_cache_entries_and_which_live_an
     model(url).structured("sys", ["a", "b", "c", "d"], "p", TOOL, marks=[0, 2], hour=frozenset({0}))
     content = sent[0]["body"]["messages"][0]["content"]
     assert [b.get("cache_control") for b in content] == [
-        {"type": "ephemeral", "ttl": "1h"}, None, {"type": "ephemeral"}, None, None]
+        {"type": "ephemeral", "ttl": "1h"},
+        None,
+        {"type": "ephemeral"},
+        None,
+        None,
+    ]

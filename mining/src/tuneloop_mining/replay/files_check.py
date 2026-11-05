@@ -40,14 +40,18 @@ _IGNORE = re.compile(
     r"go\.sum|composer\.lock|\.gitignore)$"
     r"|^(?:dist|build|vendor|node_modules)/|/(?:dist|build|node_modules|__snapshots__)/"
     r"|\.(?:png|jpe?g|gif|svg|ico|pdf|woff2?|ttf|eot|zip|gz|map|snap|lock)$",
-    re.IGNORECASE)
+    re.IGNORECASE,
+)
 
 # Planning documents are the reference author's OWN bookkeeping. The W5/W6 ground truth
 # contains `docs/plans/detector-global-storage.md` because the human ticked off their
 # plan as they worked — no candidate was ever asked to do that, so requiring it is a
 # false penalty against every model.
-_PLANNING = re.compile(r"(?:^|/)(?:docs/plans?/|PLAN|TBD|CHANGELOG|README)"
-                       r"|(?:^|/)[A-Z0-9_]+\.md$", re.IGNORECASE)
+_PLANNING = re.compile(
+    r"(?:^|/)(?:docs/plans?/|PLAN|TBD|CHANGELOG|README)"
+    r"|(?:^|/)[A-Z0-9_]+\.md$",
+    re.IGNORECASE,
+)
 
 _TESTISH = re.compile(r"(\.|/)(test|spec)s?(\.|/)|(^|/)tests?/", re.IGNORECASE)
 
@@ -80,14 +84,19 @@ def compare(candidate_diff: str, reference_diff: str) -> dict:
         return len(s) - t, t
 
     return {
-        "required": len(req), "touched": len(got), "hit": len(hit),
+        "required": len(req),
+        "touched": len(got),
+        "hit": len(hit),
         # Recall is the signal; precision is recorded because it is free, and because
         # a day when it stops being 1.00 is a day worth noticing.
         "recall": round(len(hit) / len(req), 3) if req else None,
         "precision": round(len(hit) / len(got), 3) if got else None,
-        "missed": sorted(missed), "extra": sorted(extra),
-        "missed_src": split(missed)[0], "missed_test": split(missed)[1],
-        "required_src": split(req)[0], "required_test": split(req)[1],
+        "missed": sorted(missed),
+        "extra": sorted(extra),
+        "missed_src": split(missed)[0],
+        "missed_test": split(missed)[1],
+        "required_src": split(req)[0],
+        "required_test": split(req)[1],
     }
 
 
@@ -97,12 +106,14 @@ def detail(r: dict) -> str:
     else, which a bare 0.72 can never convey."""
     if r["required"] == 0:
         return "reference diff names no gradeable files — nothing to compare"
-    line = (f"touched {r['hit']} of {r['required']} required file(s) "
-            f"({r['required_src']} src, {r['required_test']} test)")
+    line = (
+        f"touched {r['hit']} of {r['required']} required file(s) ({r['required_src']} src, {r['required_test']} test)"
+    )
     if r["missed"]:
         shown = ", ".join(r["missed"][:4])
-        line += (f"; missed {r['missed_src']} src + {r['missed_test']} test: {shown}"
-                 + (f" (+{len(r['missed']) - 4} more)" if len(r["missed"]) > 4 else ""))
+        line += f"; missed {r['missed_src']} src + {r['missed_test']} test: {shown}" + (
+            f" (+{len(r['missed']) - 4} more)" if len(r["missed"]) > 4 else ""
+        )
     if r["extra"]:
         line += f"; {len(r['extra'])} file(s) outside the reference"
     return line

@@ -48,8 +48,7 @@ class MockBedrock(BaseHTTPRequestHandler):
     def do_POST(self):
         received["path"] = self.path
         received["headers"] = {k.lower(): v for k, v in self.headers.items()}
-        received["body"] = json.loads(
-            self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+        received["body"] = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
 
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -72,9 +71,11 @@ def run(credential_mode):
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-ct-")
-    credential = ("    bearer_token_env: MOCK_BEDROCK_TOKEN\n" if credential_mode == "api key"
-                  else "    access_key_env: MOCK_AWS_ACCESS_KEY\n"
-                       "    secret_key_env: MOCK_AWS_SECRET_KEY\n")
+    credential = (
+        "    bearer_token_env: MOCK_BEDROCK_TOKEN\n"
+        if credential_mode == "api key"
+        else "    access_key_env: MOCK_AWS_ACCESS_KEY\n    secret_key_env: MOCK_AWS_SECRET_KEY\n"
+    )
     config = f"""providers:
   - id: bedrock
     wire: anthropic_messages
@@ -87,14 +88,16 @@ def run(credential_mode):
 """
 
     env = dict(os.environ)
-    env.update({
-        "ROUTER_BIND": "127.0.0.1:4334",
-        "ROUTER_SPOOL_DIR": spool,
-        "MOCK_AWS_ACCESS_KEY": "AKIDEXAMPLE",
-        "MOCK_AWS_SECRET_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-        "MOCK_BEDROCK_TOKEN": "bedrock-api-key-value",
-        "RUST_LOG": "warn",
-    })
+    env.update(
+        {
+            "ROUTER_BIND": "127.0.0.1:4334",
+            "ROUTER_SPOOL_DIR": spool,
+            "MOCK_AWS_ACCESS_KEY": "AKIDEXAMPLE",
+            "MOCK_AWS_SECRET_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "MOCK_BEDROCK_TOKEN": "bedrock-api-key-value",
+            "RUST_LOG": "warn",
+        }
+    )
 
     org = gateway.org_id("ctcheck")
     key, env = gateway.provision(config, org, env)
@@ -121,96 +124,125 @@ def run(credential_mode):
 
         print("── what the gateway sent to Bedrock ────────────────")
         body, headers, path = received["body"], received["headers"], received["path"]
-        failures += [not check("hit the CountTokens endpoint, not InvokeModel",
-                               path == f"/model/{MODEL_ID}/count-tokens", path)]
-        failures += [not check("body wrapped in input.invokeModel envelope",
-                               "input" in body
-                               and "invokeModel" in body["input"]
-                               and "body" in body["input"]["invokeModel"])]
+        failures += [
+            not check("hit the CountTokens endpoint, not InvokeModel", path == f"/model/{MODEL_ID}/count-tokens", path)
+        ]
+        failures += [
+            not check(
+                "body wrapped in input.invokeModel envelope",
+                "input" in body and "invokeModel" in body["input"] and "body" in body["input"]["invokeModel"],
+            )
+        ]
         inner_str = body["input"]["invokeModel"]["body"]
-        failures += [not check("inner body is a JSON string",
-                               isinstance(inner_str, str))]
+        failures += [not check("inner body is a JSON string", isinstance(inner_str, str))]
         inner = json.loads(inner_str)
-        failures += [not check("model stripped from the inner body",
-                               "model" not in inner)]
-        failures += [not check("anthropic_version injected in the inner body",
-                               inner.get("anthropic_version") == "bedrock-2023-05-31")]
-        failures += [not check("inner messages preserved",
-                               len(inner.get("messages", [])) == 1
-                               and inner["messages"][0]["content"] == "how many tokens is this")]
-        failures += [not check("stream not relevant, never sent",
-                               "stream" not in inner)]
+        failures += [not check("model stripped from the inner body", "model" not in inner)]
+        failures += [
+            not check(
+                "anthropic_version injected in the inner body", inner.get("anthropic_version") == "bedrock-2023-05-31"
+            )
+        ]
+        failures += [
+            not check(
+                "inner messages preserved",
+                len(inner.get("messages", [])) == 1 and inner["messages"][0]["content"] == "how many tokens is this",
+            )
+        ]
+        failures += [not check("stream not relevant, never sent", "stream" not in inner)]
 
         # Bedrock API key is a bearer token: no signing at all.
         auth = headers.get("authorization", "")
         if credential_mode == "api key":
-            failures += [not check("bearer token sent, unsigned",
-                                   auth == "Bearer bedrock-api-key-value")]
-            failures += [not check("no SigV4 headers when none are needed",
-                                   "x-amz-date" not in headers
-                                   and "x-amz-content-sha256" not in headers)]
+            failures += [not check("bearer token sent, unsigned", auth == "Bearer bedrock-api-key-value")]
+            failures += [
+                not check(
+                    "no SigV4 headers when none are needed",
+                    "x-amz-date" not in headers and "x-amz-content-sha256" not in headers,
+                )
+            ]
         else:
-            failures += [not check("SigV4 authorization present",
-                                   auth.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"))]
-            failures += [not check("x-amz-date and content hash set",
-                                   "x-amz-date" in headers
-                                   and "x-amz-content-sha256" in headers)]
+            failures += [
+                not check("SigV4 authorization present", auth.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"))
+            ]
+            failures += [
+                not check(
+                    "x-amz-date and content hash set", "x-amz-date" in headers and "x-amz-content-sha256" in headers
+                )
+            ]
             signed = auth.split("SignedHeaders=")[1].split(",")[0] if "SignedHeaders=" in auth else ""
-            failures += [not check("signs only headers we control", signed ==
-                                   "content-type;host;x-amz-content-sha256;x-amz-date", signed)]
+            failures += [
+                not check(
+                    "signs only headers we control",
+                    signed == "content-type;host;x-amz-content-sha256;x-amz-date",
+                    signed,
+                )
+            ]
 
         print("── what the client received ───────────────────────")
         failures += [not check("status 200", client_response_status == 200)]
-        failures += [not check("response in Anthropic shape, not Bedrock",
-                               "input_tokens" in client_response_body
-                               and "inputTokens" not in client_response_body)]
-        failures += [not check("token count carried through",
-                               client_response_body.get("input_tokens") == INPUT_TOKENS,
-                               f"got {client_response_body}")]
+        failures += [
+            not check(
+                "response in Anthropic shape, not Bedrock",
+                "input_tokens" in client_response_body and "inputTokens" not in client_response_body,
+            )
+        ]
+        failures += [
+            not check(
+                "token count carried through",
+                client_response_body.get("input_tokens") == INPUT_TOKENS,
+                f"got {client_response_body}",
+            )
+        ]
 
         print("── what was captured ──────────────────────────────")
         time.sleep(1.0)
-        out = subprocess.run([os.path.join(ROOT, "target/debug/router"),
-                              "--spool", spool, "tail", "-n", "1", "--json"],
-                             capture_output=True, text=True, check=True)
+        out = subprocess.run(
+            [os.path.join(ROOT, "target/debug/router"), "--spool", spool, "tail", "-n", "1", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         lines = [ln for ln in out.stdout.strip().splitlines() if ln]
         if not lines:
             failures.append(True)
             print("[ FAIL ] no captured record found")
         else:
             record = json.loads(lines[-1])
-            failures += [not check("path recorded as count_tokens",
-                                   record["path"] == "/v1/messages/count_tokens",
-                                   record["path"])]
-            failures += [not check("status 200 recorded",
-                                   record["status"] == 200)]
-            failures += [not check("transport tagged as bedrock",
-                                   record["transport"] == "bedrock")]
-            failures += [not check("model upstream recorded",
-                                   record["model_upstream"] == MODEL_ID)]
-            failures += [not check("model requested recorded",
-                                   record.get("model_requested") == "claude-opus-5")]
-            failures += [not check("upstream URL points at CountTokens",
-                                   record["upstream_url"].endswith("/count-tokens"))]
-            failures += [not check("response bytes stored",
-                                   record["response_bytes"] > 0)]
+            failures += [
+                not check(
+                    "path recorded as count_tokens", record["path"] == "/v1/messages/count_tokens", record["path"]
+                )
+            ]
+            failures += [not check("status 200 recorded", record["status"] == 200)]
+            failures += [not check("transport tagged as bedrock", record["transport"] == "bedrock")]
+            failures += [not check("model upstream recorded", record["model_upstream"] == MODEL_ID)]
+            failures += [not check("model requested recorded", record.get("model_requested") == "claude-opus-5")]
+            failures += [
+                not check("upstream URL points at CountTokens", record["upstream_url"].endswith("/count-tokens"))
+            ]
+            failures += [not check("response bytes stored", record["response_bytes"] > 0)]
 
             # The request side of a trace must be the client's own bytes, not
             # the CountTokens envelope the gateway generated. Storing what we
             # wrote records our output as evidence, and every Shape measured
             # from it is measured from the wrong body.
-            shown = subprocess.run([os.path.join(ROOT, "target/debug/router"),
-                                    "--spool", spool, "show", record["id"],
-                                    "--request"],
-                                   capture_output=True, text=True, check=True)
+            shown = subprocess.run(
+                [os.path.join(ROOT, "target/debug/router"), "--spool", spool, "show", record["id"], "--request"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
             try:
                 captured_request = json.loads(shown.stdout)
             except json.JSONDecodeError:
                 captured_request = None
-            failures += [not check("captured request is the client's body",
-                                   captured_request == request_body,
-                                   "" if captured_request == request_body
-                                   else f"got {json.dumps(captured_request)[:90]}")]
+            failures += [
+                not check(
+                    "captured request is the client's body",
+                    captured_request == request_body,
+                    "" if captured_request == request_body else f"got {json.dumps(captured_request)[:90]}",
+                )
+            ]
     finally:
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=10)

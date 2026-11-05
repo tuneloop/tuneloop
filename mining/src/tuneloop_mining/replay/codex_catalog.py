@@ -28,9 +28,17 @@ def entry(bundled: dict | list, slug: str, window: int) -> dict:
     if reference is None:
         raise SystemExit(f"codex's bundled catalog has no `{REFERENCE}` entry")
     out = copy.deepcopy(reference)
-    out.update(slug=slug, display_name=slug, description="replay candidate", priority=0,
-               context_window=window, max_context_window=window,
-               additional_speed_tiers=[], service_tiers=[], upgrade=None)
+    out.update(
+        slug=slug,
+        display_name=slug,
+        description="replay candidate",
+        priority=0,
+        context_window=window,
+        max_context_window=window,
+        additional_speed_tiers=[],
+        service_tiers=[],
+        upgrade=None,
+    )
     return out
 
 

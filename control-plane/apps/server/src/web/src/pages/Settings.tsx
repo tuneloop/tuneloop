@@ -86,9 +86,7 @@ export function Settings() {
               <div className="mt-1 font-mono text-[14px]">{me.org.slug}</div>
             </div>
             <div>
-              <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">
-                Published configuration
-              </div>
+              <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Published configuration</div>
               <div className="mt-1">
                 {me.org.activeConfigVersion === null ? (
                   <Badge tone="warn">not published yet</Badge>
@@ -141,10 +139,7 @@ export function Settings() {
               event.preventDefault()
               const form = new FormData(event.currentTarget)
               void run('Password changed. Every other session was signed out.', () =>
-                account.password(
-                  String(form.get('currentPassword') ?? ''),
-                  String(form.get('newPassword') ?? ''),
-                ),
+                account.password(String(form.get('currentPassword') ?? ''), String(form.get('newPassword') ?? '')),
               )
               event.currentTarget.reset()
             }}

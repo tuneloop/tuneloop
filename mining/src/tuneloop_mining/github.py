@@ -14,9 +14,9 @@ from __future__ import annotations
 import base64
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Callable
 
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
@@ -73,7 +73,7 @@ def app_jwt(client_id: str, pem: str, now: int) -> str:
     # Written by hand so the claims keep the order the control plane writes
     # them in: the same key and time then sign the same token on both sides.
     claims = f'{{"iat":{iat},"exp":{iat + JWT_LIFETIME_S},"iss":{json.dumps(client_id)}}}'
-    signed = f'{_b64(b"{\"alg\":\"RS256\",\"typ\":\"JWT\"}")}.{_b64(claims.encode())}'
+    signed = f"{_b64(b'{"alg":"RS256","typ":"JWT"}')}.{_b64(claims.encode())}"
     signature = key.sign(signed.encode(), padding.PKCS1v15(), hashes.SHA256())
     return f"{signed}.{_b64(signature)}"
 
@@ -90,8 +90,12 @@ def send(method: str, url: str, headers: dict) -> dict:
 
 
 def _headers(bearer: str) -> dict:
-    return {"authorization": f"Bearer {bearer}", "accept": "application/vnd.github+json",
-            "x-github-api-version": VERSION, "user-agent": "tuneloop-mining"}
+    return {
+        "authorization": f"Bearer {bearer}",
+        "accept": "application/vnd.github+json",
+        "x-github-api-version": VERSION,
+        "user-agent": "tuneloop-mining",
+    }
 
 
 class App:
@@ -114,8 +118,9 @@ class App:
         """Every repo the installation reaches, archived ones included."""
         repos, page = [], 1
         while True:
-            answer = self.http("GET", f"{self.api}/installation/repositories?per_page={PER_PAGE}&page={page}",
-                               _headers(token.token))
+            answer = self.http(
+                "GET", f"{self.api}/installation/repositories?per_page={PER_PAGE}&page={page}", _headers(token.token)
+            )
             listed = answer.get("repositories")
             if not isinstance(listed, list):
                 raise GitHubError(f"GitHub answered with no repositories: {json.dumps(answer)[:300]}")
@@ -132,8 +137,9 @@ class App:
 def app_for(conn, key: ConfigKey | None, org_id: str, http: Http = send) -> App:
     """The organization's App (`org_github`), its key opened. Refused while
     it has none, or one not installed: there is nothing it can reach yet."""
-    row = conn.execute("select app_slug, client_id, installation_id, private_key from org_github where org_id = %s",
-                       (org_id,)).fetchone()
+    row = conn.execute(
+        "select app_slug, client_id, installation_id, private_key from org_github where org_id = %s", (org_id,)
+    ).fetchone()
     if row is None:
         raise GitHubError(f"{org_id} has not connected GitHub (Settings → GitHub)")
     slug, client_id, installation_id, sealed = row

@@ -26,9 +26,18 @@ pytestmark = pytest.mark.docker
 
 def sse(text: str) -> bytes:
     events = [
-        {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant",
-                                              "model": "bedrock/claude-sonnet-5-5", "content": [], "stop_reason": None,
-                                              "usage": {"input_tokens": 12, "output_tokens": 1}}},
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "bedrock/claude-sonnet-5-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 12, "output_tokens": 1},
+            },
+        },
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
         {"type": "content_block_stop", "index": 0},
@@ -41,12 +50,28 @@ def sse(text: str) -> bytes:
 def sse_tool(name: str, answer: dict) -> bytes:
     """A reply that calls `name` with `answer`: the grader's structured output."""
     events = [
-        {"type": "message_start", "message": {"id": "msg_2", "type": "message", "role": "assistant",
-                                              "model": "bedrock/grader", "content": [], "stop_reason": None,
-                                              "usage": {"input_tokens": 12, "output_tokens": 1}}},
-        {"type": "content_block_start", "index": 0,
-         "content_block": {"type": "tool_use", "id": "toolu_grade", "name": name, "input": {}}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps(answer)}},
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_2",
+                "type": "message",
+                "role": "assistant",
+                "model": "bedrock/grader",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 12, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_grade", "name": name, "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps(answer)},
+        },
         {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
         {"type": "message_stop"},
@@ -79,23 +104,49 @@ def gateway():
             self.wfile.write(body)
 
         def do_GET(self):
-            sent.append({"method": "GET", "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}})
-            self._send(200, "application/json", json.dumps({"data": [  # a 1M model, as the gateway lists one
-                {"id": "bedrock/claude-sonnet-5-5[1m]", "type": "model", "display_name": "Sonnet"},
-                *({"id": m, "type": "model", "display_name": m} for m in ("bedrock/sim", "bedrock/env", "bedrock/grader"))],
-                "has_more": False}).encode())
+            sent.append(
+                {"method": "GET", "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}}
+            )
+            self._send(
+                200,
+                "application/json",
+                json.dumps(
+                    {
+                        "data": [  # a 1M model, as the gateway lists one
+                            {"id": "bedrock/claude-sonnet-5-5[1m]", "type": "model", "display_name": "Sonnet"},
+                            *(
+                                {"id": m, "type": "model", "display_name": m}
+                                for m in ("bedrock/sim", "bedrock/env", "bedrock/grader")
+                            ),
+                        ],
+                        "has_more": False,
+                    }
+                ).encode(),
+            )
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("content-length") or 0))
-            sent.append({"method": "POST", "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
-                         "body": body})
+            sent.append(
+                {
+                    "method": "POST",
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                }
+            )
             if "count_tokens" in self.path:
                 return self._send(200, "application/json", b'{"input_tokens": 12}')
             req = json.loads(body or b"{}")
             if not req.get("stream"):
-                msg = {"id": "msg_1", "type": "message", "role": "assistant", "model": req.get("model"),
-                       "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
-                       "usage": {"input_tokens": 1, "output_tokens": 1}}
+                msg = {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": req.get("model"),
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
                 return self._send(200, "application/json", json.dumps(msg).encode())
             if self.headers.get("x-tuneloop-replay-cell", "").endswith("/grader"):
                 tools = [t.get("name") for t in req.get("tools") or []]
@@ -119,9 +170,12 @@ def task_image(provider) -> str:
     """A task snapshot: a checkout at the developer's own path, its `start` tagged, nothing of a harness."""
     sb = provider.start(IMAGE, limits=Limits(cpu=1, memory_mb=1024, timeout_s=900))
     try:
-        got = sb.exec("set -e; mkdir -p /Users/dev/app && cd /Users/dev/app && git init -q && "
-                      "git config user.email t@t && git config user.name t && echo 'x = 1' > a.py && "
-                      "git add -A && git commit -qm init && git tag start", timeout=120)
+        got = sb.exec(
+            "set -e; mkdir -p /Users/dev/app && cd /Users/dev/app && git init -q && "
+            "git config user.email t@t && git config user.name t && echo 'x = 1' > a.py && "
+            "git add -A && git commit -qm init && git tag start",
+            timeout=120,
+        )
         assert got.code == 0, got.stderr
         return sb.snapshot()
     finally:
@@ -155,9 +209,15 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
 
     t = Test()
     t.asked = asked
-    ctx = cell_mod.Context(conn=conn, blobs=blobs, gateway_url=url, provider_of=lambda setup: provider,
-                           mining_key_of=lambda setup: "tl_sk_mining", document_of=lambda org, sid: None,
-                           model_of=lambda u, k, m, headers: SimModel(t, headers))
+    ctx = cell_mod.Context(
+        conn=conn,
+        blobs=blobs,
+        gateway_url=url,
+        provider_of=lambda setup: provider,
+        mining_key_of=lambda setup: "tl_sk_mining",
+        document_of=lambda org, sid: None,
+        model_of=lambda u, k, m, headers: SimModel(t, headers),
+    )
     out = cell_mod.run(ctx, claimed)
     assert out.status == "ok", (out.error, out.detail.get("runs"))
     assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in.", "Done: the parser is in."]
@@ -175,8 +235,9 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
     models = {json.loads(s["body"]).get("model") for s in calls if not s["path"].endswith("count_tokens")}
     assert models == {"bedrock/claude-sonnet-5-5"}, "every model Claude Code picks is the candidate, `[1m]` stripped"
     graders = [s for s in every if s["headers"]["x-tuneloop-replay-cell"] == "cell_1/grader"]
-    assert {json.loads(s["body"]).get("model") for s in graders if not s["path"].endswith("count_tokens")} == \
-        {"bedrock/grader"}, "every model the grader's Claude Code picks is the grader's"
+    assert {json.loads(s["body"]).get("model") for s in graders if not s["path"].endswith("count_tokens")} == {
+        "bedrock/grader"
+    }, "every model the grader's Claude Code picks is the grader's"
     print("grader tools:", grading)
     assert out.detail["grade"]["ok"], out.detail["grade"]
     assert (out.score, out.verdict) == (0.0, "unresolved"), "the stub candidate changed nothing: the patch gate holds"

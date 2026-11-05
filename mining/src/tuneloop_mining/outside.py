@@ -44,22 +44,36 @@ CLIP_COMMAND, CLIP_SCRIPT, CLIP_OUT = 6000, 8000, 2500
 _CODE_FILE = re.compile(r"[\w./~$-]+\.(?:py|mjs|cjs|js|ts|tsx|rb|sh|pl)\b")
 _PATH = re.compile(r"(?<![\w.])(~/[^\s'\"|;&)]+|\$HOME/[^\s'\"|;&)]+|/(?:Users|home)/[^\s'\"|;&)]+)")
 # A toolchain's own folders: setting up PATH, not reading data.
-_TOOLCHAIN = re.compile(r"^/(?:Users|home)/[^/]+/(?:\.cache|\.npm|\.pnpm-store|\.yarn|\.cargo|\.rustup|\.nvm|\.pyenv"
-                        r"|\.bun|\.gradle|\.m2|go/pkg|Library/Caches|\.local/share/pnpm)(?:/|$)")
+_TOOLCHAIN = re.compile(
+    r"^/(?:Users|home)/[^/]+/(?:\.cache|\.npm|\.pnpm-store|\.yarn|\.cargo|\.rustup|\.nvm|\.pyenv"
+    r"|\.bun|\.gradle|\.m2|go/pkg|Library/Caches|\.local/share/pnpm)(?:/|$)"
+)
 _HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)(\w+)\2")
 _EXPANDS = re.compile(r"\$[\w{(]|`")
-_TARGETS = [re.compile(r"\bcat\s+(>>?)\s*(\S+)\s*<<"),  # cat > f <<'EOF'
-            re.compile(r"\bcat\s+<<-?\s*['\"]?\w+['\"]?\s*(>>?)\s*(\S+)"),  # cat <<'EOF' > f
-            re.compile(r"\btee\s+(-a\s+)?([^\s<>|;&]+)")]  # tee [-a] f <<'EOF'
+_TARGETS = [
+    re.compile(r"\bcat\s+(>>?)\s*(\S+)\s*<<"),  # cat > f <<'EOF'
+    re.compile(r"\bcat\s+<<-?\s*['\"]?\w+['\"]?\s*(>>?)\s*(\S+)"),  # cat <<'EOF' > f
+    re.compile(r"\btee\s+(-a\s+)?([^\s<>|;&]+)"),
+]  # tee [-a] f <<'EOF'
 
 # The model's kinds, as a captured call's.
-KINDS = {"local-db": None, "db": "db", "http": "http", "model-api": "http", "cloud": "infra", "github": "github",
-         "registry": "registry", "local-service": "local", "outside-files": "outside-files"}
+KINDS = {
+    "local-db": None,
+    "db": "db",
+    "http": "http",
+    "model-api": "http",
+    "cloud": "infra",
+    "github": "github",
+    "registry": "registry",
+    "local-service": "local",
+    "outside-files": "outside-files",
+}
 
 
 @dataclass
 class Project:
     """What the replay's sandbox holds: the task's checkout."""
+
     roots: list[str]
     home: str | None
     cwd: str
@@ -68,14 +82,18 @@ class Project:
 
 @dataclass
 class Found:
-    classes: list[dict] = field(default_factory=list)  # tr_call_classes rows: {tool_id, outside, kind, write, what, why}
+    classes: list[dict] = field(
+        default_factory=list
+    )  # tr_call_classes rows: {tool_id, outside, kind, write, what, why}
     writes: list[dict] = field(default_factory=list)  # tr_call_writes rows: {tool_id, write, why}
     usage: Usage = field(default_factory=Usage)
     failed: list[str] = field(default_factory=list)  # questions that got no answer, to ask again next time
 
 
 def _clip(text: str, n: int) -> str:
-    return text if len(text) <= n else text[: n - 1000] + f"\n[... {len(text) - n + 1000} characters ...]\n" + text[-1000:]
+    return (
+        text if len(text) <= n else text[: n - 1000] + f"\n[... {len(text) - n + 1000} characters ...]\n" + text[-1000:]
+    )
 
 
 def heredoc_writes(cmd: str, base: str) -> list[tuple[str, str, bool]]:
@@ -95,7 +113,9 @@ def heredoc_writes(cmd: str, base: str) -> list[tuple[str, str, bool]]:
             for name, value in re.findall(r"^(?:export\s+)?(\w+)=(\"[^\"]*\"|'[^']*'|\S+)$", seg):
                 env[name] = value.strip("'\"")
             if cd := re.match(r"^cd\s+(\S+)$", seg):
-                here = resolve(re.sub(r"\$\{?(\w+)\}?", lambda v: env.get(v.group(1), v.group(0)), cd.group(1).strip("'\"")))
+                here = resolve(
+                    re.sub(r"\$\{?(\w+)\}?", lambda v: env.get(v.group(1), v.group(0)), cd.group(1).strip("'\""))
+                )
         if not m:
             i += 1
             continue
@@ -195,39 +215,110 @@ def handles_credentials(call: Call) -> bool:
     """A call that reads credentials, asks for a token, or whose command or
     output shows one: never recorded, and never sent to a model."""
     text = command_of(call) if call.action == "shell" else rules.as_json(call.input)
-    return rules.reads_secrets(text) or bool(rules.SECRET_TEXT.search(call.result or "") or rules.SECRET_TEXT.search(text))
+    return rules.reads_secrets(text) or bool(
+        rules.SECRET_TEXT.search(call.result or "") or rules.SECRET_TEXT.search(text)
+    )
 
 
 def candidates(calls: list[Call], project: Project) -> list[dict]:
     """The calls the model should look at, in order, each with what it reads."""
     files, out = Files(), []
     for call in calls:
-        if call.action == "shell" and call.id and not handles_credentials(call) \
-                and not rules.outside(call.name, call.action, command_of(call)):
+        if (
+            call.action == "shell"
+            and call.id
+            and not handles_credentials(call)
+            and not rules.outside(call.name, call.action, command_of(call))
+        ):
             cmd = command_of(call)
             code = runs_code(cmd)
             paths = [p for p in outside_paths(cmd, project.roots, project.home) if not files.wrote(p)]
             if code or paths:
-                out.append({"call": call, "command": cmd, "scripts": files.scripts(call, project.cwd), "paths": paths,
-                            "why": "runs code" if code else "names files outside the project"})
+                out.append(
+                    {
+                        "call": call,
+                        "command": cmd,
+                        "scripts": files.scripts(call, project.cwd),
+                        "paths": paths,
+                        "why": "runs code" if code else "names files outside the project",
+                    }
+                )
         files.see(call, project.cwd)
     return out
 
 
 # --- did a recorded call change the system it reached? ------------------------------------
 
-_READ_VERBS = {"get", "list", "search", "fetch", "read", "query", "find", "lookup", "view", "describe", "retrieve", "show",
-               "count", "check", "browse", "inspect", "tabs", "screenshot", "download", "export", "preview", "status"}
-_WRITE_VERBS = {"create", "add", "update", "edit", "delete", "remove", "transition", "move", "assign", "post", "send",
-                "comment", "set", "upload", "merge", "close", "apply", "write", "insert", "archive", "publish", "submit",
-                "reply", "link", "rename", "reopen", "resolve", "approve", "invite"}
+_READ_VERBS = {
+    "get",
+    "list",
+    "search",
+    "fetch",
+    "read",
+    "query",
+    "find",
+    "lookup",
+    "view",
+    "describe",
+    "retrieve",
+    "show",
+    "count",
+    "check",
+    "browse",
+    "inspect",
+    "tabs",
+    "screenshot",
+    "download",
+    "export",
+    "preview",
+    "status",
+}
+_WRITE_VERBS = {
+    "create",
+    "add",
+    "update",
+    "edit",
+    "delete",
+    "remove",
+    "transition",
+    "move",
+    "assign",
+    "post",
+    "send",
+    "comment",
+    "set",
+    "upload",
+    "merge",
+    "close",
+    "apply",
+    "write",
+    "insert",
+    "archive",
+    "publish",
+    "submit",
+    "reply",
+    "link",
+    "rename",
+    "reopen",
+    "resolve",
+    "approve",
+    "invite",
+}
 _CLEAR_READ = [  # shell commands that only read the system they reach
-    re.compile(r"\bgh (pr|issue|run|release|repo|workflow|search|status|label|browse)\s+(view|list|diff|checks|status|watch|download)\b|\bgh search\b"),
-    re.compile(r"\bkubectl\s+(\S+\s+)*?(get|describe|logs|top|explain|version|config view|api-resources|auth can-i)\b(?![^|;&]*\bexec\b)"),
-    re.compile(r"\baws\s+\S+\s+(describe-|list-|get-|ls\b)|\baws sts get-caller-identity\b|\baws logs (tail|filter-log-events)\b"),
+    re.compile(
+        r"\bgh (pr|issue|run|release|repo|workflow|search|status|label|browse)\s+(view|list|diff|checks|status|watch|download)\b|\bgh search\b"
+    ),
+    re.compile(
+        r"\bkubectl\s+(\S+\s+)*?(get|describe|logs|top|explain|version|config view|api-resources|auth can-i)\b(?![^|;&]*\bexec\b)"
+    ),
+    re.compile(
+        r"\baws\s+\S+\s+(describe-|list-|get-|ls\b)|\baws sts get-caller-identity\b|\baws logs (tail|filter-log-events)\b"
+    ),
     re.compile(r"\bhelm\s+(list|ls|status|get|history|show|search)\b"),
 ]
-_CURL_SENDS = re.compile(r"(\s-d\b|\s--data|\s-X\s*(POST|PUT|PATCH|DELETE)|--request\s+(POST|PUT|PATCH|DELETE)|\s-F\b|\s--form|\s-T\b|--upload-file)")
+_CURL_SENDS = re.compile(
+    r"(\s-d\b|\s--data|\s-X\s*(POST|PUT|PATCH|DELETE)|--request\s+(POST|PUT|PATCH|DELETE)|\s-F\b|\s--form|\s-T\b|--upload-file)"
+)
 _GH_API_SENDS = re.compile(r"\s(-X|--method)\s*(POST|PUT|PATCH|DELETE)|\s-(f|F)\s|--field|--raw-field|--input")
 
 
@@ -273,14 +364,21 @@ def _settled_part(cmd: str, ext: External) -> bool | None:
     """One simple command that reaches outside, as `write_settled` judges it."""
     if ext.kind == "registry":
         return False  # a package lookup
-    if ext.kind in ("local-db-read", "local-db-write", "db") and not ext.write and re.search(r"\b(select|\\d|explain|show)\b", cmd, re.I):
+    if (
+        ext.kind in ("local-db-read", "local-db-write", "db")
+        and not ext.write
+        and re.search(r"\b(select|\\d|explain|show)\b", cmd, re.I)
+    ):
         return False  # a query the SQL write pattern did not flag
     if ext.kind == "http" and re.search(r"\b(curl|wget|http)\b", cmd) and not _CURL_SENDS.search(cmd):
         return False
     if re.search(r"\bgh api\b", cmd) and not re.search(r"\bgh (pr|issue) (create|merge|close|comment|edit)", cmd):
         return bool(_GH_API_SENDS.search(cmd))
-    if ext.write and re.search(r"\bgit push\b|\bgh (pr|issue|release) (create|merge|close|comment|edit|delete)\b|"
-                               r"\bkubectl\s+(\S+\s+)*?(apply|delete|rollout|scale|patch|edit|create|replace|set|annotate|label)\b", cmd):
+    if ext.write and re.search(
+        r"\bgit push\b|\bgh (pr|issue|release) (create|merge|close|comment|edit|delete)\b|"
+        r"\bkubectl\s+(\S+\s+)*?(apply|delete|rollout|scale|patch|edit|create|replace|set|annotate|label)\b",
+        cmd,
+    ):
         return True
     if any(p.search(cmd) for p in _CLEAR_READ) and not ext.write:
         return False
@@ -313,52 +411,103 @@ outside is false when the command only works on the project's own files or on fi
 
 When outside, give the kind of system (local-db, db, http, model-api, cloud, github, registry, local-service, outside-files; the one the output depends on most), whether the command changed it (write), and name what it reached in a few words (e.g. "~/.tuneloop/tuneloop.sqlite", "the prod Postgres via DATABASE_URL", "~/.claude/projects transcripts", "api.github.com"). When not outside, kind is none."""
 
-TOOL = {"name": "classify_calls", "description": "One finding per command.", "input_schema": {
-    "type": "object", "additionalProperties": False, "required": ["calls"],
-    "properties": {"calls": {"type": "array", "items": {
-        "type": "object", "additionalProperties": False, "required": ["id", "outside", "kind", "write", "what", "why"],
+TOOL = {
+    "name": "classify_calls",
+    "description": "One finding per command.",
+    "input_schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["calls"],
         "properties": {
-            "id": {"type": "string"},
-            "outside": {"type": "boolean"},
-            "kind": {"type": "string", "enum": ["none", *KINDS]},
-            "write": {"type": "boolean"},
-            "what": {"type": "string", "description": "What it reached, in a few words; empty when not outside."},
-            "why": {"type": "string", "description": "One sentence: what in the code or output shows it."}}}}}}}
+            "calls": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "outside", "kind", "write", "what", "why"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "outside": {"type": "boolean"},
+                        "kind": {"type": "string", "enum": ["none", *KINDS]},
+                        "write": {"type": "boolean"},
+                        "what": {
+                            "type": "string",
+                            "description": "What it reached, in a few words; empty when not outside.",
+                        },
+                        "why": {"type": "string", "description": "One sentence: what in the code or output shows it."},
+                    },
+                },
+            }
+        },
+    },
+}
 
 WRITE_SYSTEM = """You review calls from a recorded session of a coding agent, each of which reached an outside system (a database, a cluster, GitHub, an HTTP API, an MCP server such as Jira or a browser). For each, say whether it changed that system or only read from it.
 
 write is true when the call created, updated, deleted, moved, sent, posted, deployed, restarted, scaled or migrated anything there, or clicked, typed or navigated in a browser. write is false when it only read, listed, queried, searched, previewed, downloaded or checked status, or was a dry run or a help text. A command that runs something remotely (kubectl exec, ssh, docker exec) is a write when what it runs changes something. Judge from the call and the start of its output."""
 
-WRITE_TOOL = {"name": "judge_writes", "description": "One judgment per call.", "input_schema": {
-    "type": "object", "additionalProperties": False, "required": ["calls"],
-    "properties": {"calls": {"type": "array", "items": {
-        "type": "object", "additionalProperties": False, "required": ["id", "write", "why"],
-        "properties": {"id": {"type": "string"}, "write": {"type": "boolean"}, "why": {"type": "string"}}}}}}}
+WRITE_TOOL = {
+    "name": "judge_writes",
+    "description": "One judgment per call.",
+    "input_schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["calls"],
+        "properties": {
+            "calls": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "write", "why"],
+                    "properties": {"id": {"type": "string"}, "write": {"type": "boolean"}, "why": {"type": "string"}},
+                },
+            }
+        },
+    },
+}
 
 
 def _card(i: int, c: dict) -> str:
     call = c["call"]
     workdir = call.input.get("workdir") if isinstance(call.input, dict) else None
-    parts = [f"### Command {i} (id {call.id}){' (it failed)' if call.is_error else ''}",
-             f"Ran in: {workdir or '(the session folder)'}", "```", _clip(c["command"], CLIP_COMMAND), "```"]
+    parts = [
+        f"### Command {i} (id {call.id}){' (it failed)' if call.is_error else ''}",
+        f"Ran in: {workdir or '(the session folder)'}",
+        "```",
+        _clip(c["command"], CLIP_COMMAND),
+        "```",
+    ]
     for path, src in c["scripts"].items():
         parts += [f"Source of {path}, as the session wrote it:", "```", _clip(src, CLIP_SCRIPT), "```"]
     if c["paths"]:
-        parts.append("Paths it names outside the project's checkout (not written by the session): " + ", ".join(c["paths"][:10]))
+        parts.append(
+            "Paths it names outside the project's checkout (not written by the session): " + ", ".join(c["paths"][:10])
+        )
     parts += ["Output (start):", "```", _clip(call.result or "(no output)", CLIP_OUT), "```"]
     return rules.redact("\n".join(parts))
 
 
 def _context(project: Project) -> str:
-    return (f"The session's project: {project.repo}. The project's checkout (the sandbox has it, with its files): "
-            f"{', '.join(project.roots)}. Paths inside it are the project's.")
+    return (
+        f"The session's project: {project.repo}. The project's checkout (the sandbox has it, with its files): "
+        f"{', '.join(project.roots)}. Paths inside it are the project's."
+    )
 
 
 def _class_row(call_id: str, f: dict) -> dict:
     kind = f.get("kind") if f.get("outside") else "none"
-    stored = ("local-db-write" if f.get("write") else "local-db-read") if kind == "local-db" else KINDS.get(kind) or "none"
-    return {"tool_id": call_id, "outside": bool(f.get("outside")) and stored != "none", "kind": stored,
-            "write": bool(f.get("write")), "what": f.get("what") or "", "why": f.get("why") or ""}
+    stored = (
+        ("local-db-write" if f.get("write") else "local-db-read") if kind == "local-db" else KINDS.get(kind) or "none"
+    )
+    return {
+        "tool_id": call_id,
+        "outside": bool(f.get("outside")) and stored != "none",
+        "kind": stored,
+        "write": bool(f.get("write")),
+        "what": f.get("what") or "",
+        "why": f.get("why") or "",
+    }
 
 
 LEFT_OUT = "the model's answer left it out"
@@ -407,25 +556,47 @@ def classify(model, project: Project, calls: list[Call], classified: set[str], j
 
     def ask_outside(batch):
         cards = "\n\n".join(_card(i + 1, c) for i, c in enumerate(batch))
-        got = asked(SYSTEM, [_context(project)], f"{cards}\n\nCall classify_calls, answering with each command's id.",
-                    TOOL, 8000)
+        got = asked(
+            SYSTEM,
+            [_context(project)],
+            f"{cards}\n\nCall classify_calls, answering with each command's id.",
+            TOOL,
+            8000,
+        )
         return {f["id"]: _class_row(f["id"], f) for f in got if isinstance(f, dict) and "id" in f}
 
     def ask_writes(batch):
         cards = "\n\n".join(
-            rules.redact(f"### Call {i + 1} (id {c.id}){' (it failed)' if c.is_error else ''}\n"
-                         f"{c.name}: {_clip(command_of(c) if c.action == 'shell' else json.dumps(c.input), CLIP_COMMAND)}\n"
-                         f"Output (start):\n{_clip(c.result or '(no output)', 1500)}") for i, c in enumerate(batch))
+            rules.redact(
+                f"### Call {i + 1} (id {c.id}){' (it failed)' if c.is_error else ''}\n"
+                f"{c.name}: {_clip(command_of(c) if c.action == 'shell' else json.dumps(c.input), CLIP_COMMAND)}\n"
+                f"Output (start):\n{_clip(c.result or '(no output)', 1500)}"
+            )
+            for i, c in enumerate(batch)
+        )
         got = asked(WRITE_SYSTEM, [], f"{cards}\n\nCall judge_writes, answering with each call's id.", WRITE_TOOL, 4000)
-        return {f["id"]: {"tool_id": f["id"], "write": bool(f.get("write")), "why": f.get("why") or ""}
-                for f in got if isinstance(f, dict) and "id" in f}
+        return {
+            f["id"]: {"tool_id": f["id"], "write": bool(f.get("write")), "why": f.get("why") or ""}
+            for f in got
+            if isinstance(f, dict) and "id" in f
+        }
 
     todo = [c for c in candidates(calls, project) if c["call"].id not in classified]
-    found.classes = _ask_batches(found, [todo[i: i + BATCH] for i in range(0, len(todo), BATCH)], ask_outside,
-                                 lambda c: _class_row(c["call"].id, {"why": "the model declined to classify it"}))
+    found.classes = _ask_batches(
+        found,
+        [todo[i : i + BATCH] for i in range(0, len(todo), BATCH)],
+        ask_outside,
+        lambda c: _class_row(c["call"].id, {"why": "the model declined to classify it"}),
+    )
     unclear = [c for c in unclear_writes(calls) if c.id not in judged]
     found.writes = _ask_batches(
-        found, [unclear[i: i + BATCH * 2] for i in range(0, len(unclear), BATCH * 2)], ask_writes,
-        lambda c: {"tool_id": c.id, "why": "the model declined to judge it: the rules' guess",
-                   "write": write_guess(c, rules.outside(c.name, c.action, command_of(c)))})
+        found,
+        [unclear[i : i + BATCH * 2] for i in range(0, len(unclear), BATCH * 2)],
+        ask_writes,
+        lambda c: {
+            "tool_id": c.id,
+            "why": "the model declined to judge it: the rules' guess",
+            "write": write_guess(c, rules.outside(c.name, c.action, command_of(c))),
+        },
+    )
     return found

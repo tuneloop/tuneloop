@@ -24,6 +24,7 @@ from . import files_check, rubrics, tests_check
 @dataclass
 class Evidence:
     """What checks read, built once per cell."""
+
     task: dict  # {type, gt_git}: the task type, and whether its reference is a diff
     produced: str  # what the candidate told the user
     diff: str  # the candidate's patch from `start`
@@ -50,6 +51,7 @@ def register(name: str) -> Callable[[CheckFn], CheckFn]:
     def deco(fn: CheckFn) -> CheckFn:
         REGISTRY[name] = fn
         return fn
+
     return deco
 
 
@@ -63,13 +65,19 @@ def verdict_from_score(s: float) -> str:
 
 # ── checks ────────────────────────────────────────────────────────────────────
 
+
 @register("patch_nonempty")
 def check_patch_nonempty(ev: Evidence, args: dict) -> CheckResult:
     """The candidate actually changed code: a gate for code tasks."""
-    n = len([ln for ln in ev.diff.splitlines()
-             if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))])
-    return CheckResult("patch_nonempty", "deterministic", 1.0 if n else 0.0,
-                       float(args.get("weight", 1)), n > 0, f"{n} changed line(s)")
+    n = len([ln for ln in ev.diff.splitlines() if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))])
+    return CheckResult(
+        "patch_nonempty",
+        "deterministic",
+        1.0 if n else 0.0,
+        float(args.get("weight", 1)),
+        n > 0,
+        f"{n} changed line(s)",
+    )
 
 
 @register("output_present")
@@ -80,8 +88,7 @@ def check_output_present(ev: Evidence, args: dict) -> CheckResult:
     wrote_files = bool((ev.diff or "").strip())
     ok = words > 0 or wrote_files
     detail = f"{words} words" + ("; authored files" if wrote_files else "") + (" (empty)" if not ok else "")
-    return CheckResult("output_present", "deterministic", 1.0 if ok else 0.0,
-                       float(args.get("weight", 1)), ok, detail)
+    return CheckResult("output_present", "deterministic", 1.0 if ok else 0.0, float(args.get("weight", 1)), ok, detail)
 
 
 @register("grader")
@@ -98,8 +105,15 @@ def check_grader(ev: Evidence, args: dict) -> CheckResult:
         return CheckResult("grader", "judge", 0.0, weight, False, f"not graded: {ev.scratch['ungraded']}")
     c = rubrics.compose(doc["rubric"], doc["answer"])
     ev.scratch["analysis"] = c["analysis"]
-    ev.scratch["criteria"] = [{"name": r["name"], "weight": r["weight"], "score": r["score"],
-                               "note": f"{r['label']}: {r['note']}" if r["note"] else r["label"]} for r in c["criteria"]]
+    ev.scratch["criteria"] = [
+        {
+            "name": r["name"],
+            "weight": r["weight"],
+            "score": r["score"],
+            "note": f"{r['label']}: {r['note']}" if r["note"] else r["label"],
+        }
+        for r in c["criteria"]
+    ]
     if c["cap"]:
         ev.scratch["cap"] = c["cap"]
     if c["environment"]:
@@ -107,8 +121,14 @@ def check_grader(ev: Evidence, args: dict) -> CheckResult:
     if c["score"] is None:
         ev.scratch["ungraded"] = "no criterion of the rubric applies"
         return CheckResult(f"grader:{doc['rubric']}", "judge", 0.0, weight, False, ev.scratch["ungraded"])
-    return CheckResult(f"grader:{doc['rubric']}", "judge", c["score"], weight, c["score"] >= float(args.get("threshold", 0.4)),
-                       f"{doc['rubric']} rubric, graded in the sandbox ({doc.get('turns')} turns)")
+    return CheckResult(
+        f"grader:{doc['rubric']}",
+        "judge",
+        c["score"],
+        weight,
+        c["score"] >= float(args.get("threshold", 0.4)),
+        f"{doc['rubric']} rubric, graded in the sandbox ({doc.get('turns')} turns)",
+    )
 
 
 @register("files_touched")
@@ -122,7 +142,9 @@ def check_files_touched(ev: Evidence, args: dict) -> CheckResult:
     ev.scratch["files_touched"] = r
     recall = r["recall"] or 0.0
     floor = float(args.get("floor", 0.2))
-    return CheckResult("files_touched", "deterministic", round(recall, 3), weight, recall >= floor, files_check.detail(r))
+    return CheckResult(
+        "files_touched", "deterministic", round(recall, 3), weight, recall >= floor, files_check.detail(r)
+    )
 
 
 @register("tests_p2p")
@@ -131,12 +153,24 @@ def check_tests_p2p(ev: Evidence, args: dict) -> CheckResult:
     decides whether to score. An absent measurement passes: it must never be charged to the model."""
     trial = ev.scratch.get("trial_dir")
     if not trial:
-        return CheckResult("tests_p2p", "deterministic", 1.0, float(args.get("weight", 0)),
-                           True, "no trial dir available — gate not applied")
+        return CheckResult(
+            "tests_p2p",
+            "deterministic",
+            1.0,
+            float(args.get("weight", 0)),
+            True,
+            "no trial dir available — gate not applied",
+        )
     r = tests_check.evaluate_p2p(Path(trial))
     ev.scratch["p2p"] = r
-    return CheckResult("tests_p2p", "deterministic", 1.0 if r["passed"] else 0.0,
-                       float(args.get("weight", 0)), r["passed"], r["detail"])
+    return CheckResult(
+        "tests_p2p",
+        "deterministic",
+        1.0 if r["passed"] else 0.0,
+        float(args.get("weight", 0)),
+        r["passed"],
+        r["detail"],
+    )
 
 
 @register("tests_fail_on_base")
@@ -146,9 +180,14 @@ def check_tests_fail_on_base(ev: Evidence, args: dict) -> CheckResult:
     weight = float(args.get("weight", 1))
     if files_check.has_tests(ev.reference) and not files_check.has_tests(ev.diff):
         pen = float(args.get("no_test_penalty", 0.2))
-        return CheckResult("tests_fail_on_base:no_tests", "deterministic", pen, weight, False,
-                           "the reference added test(s) but the candidate wrote none — "
-                           "test-writing was part of this task")
+        return CheckResult(
+            "tests_fail_on_base:no_tests",
+            "deterministic",
+            pen,
+            weight,
+            False,
+            "the reference added test(s) but the candidate wrote none — test-writing was part of this task",
+        )
     trial = ev.scratch.get("trial_dir")
     if not trial:
         return CheckResult("tests_fail_on_base", "deterministic", 1.0, 0.0, True, "no trial dir — not applied")
@@ -157,8 +196,9 @@ def check_tests_fail_on_base(ev: Evidence, args: dict) -> CheckResult:
     if not r["applicable"]:
         # weight 0: an n/a neither helps nor hurts
         return CheckResult("tests_fail_on_base", "deterministic", 0.0, 0.0, True, r["detail"])
-    return CheckResult(f"tests_fail_on_base:{r['outcome']}", "deterministic",
-                       r["score"], weight, r["score"] >= 1.0, r["detail"])
+    return CheckResult(
+        f"tests_fail_on_base:{r['outcome']}", "deterministic", r["score"], weight, r["score"] >= 1.0, r["detail"]
+    )
 
 
 _JUDGED = ("grader",)
@@ -171,8 +211,9 @@ def _run_check(sc: dict, ev: Evidence) -> CheckResult:
     args.setdefault("weight", sc.get("weight", 1))
     kind = "judge" if sc.get("name") in _JUDGED else "deterministic"
     if not fn:
-        return CheckResult(sc.get("name", "?"), kind, 0.0, float(sc.get("weight", 1)),
-                           False, f"unknown check '{sc.get('name')}'")
+        return CheckResult(
+            sc.get("name", "?"), kind, 0.0, float(sc.get("weight", 1)), False, f"unknown check '{sc.get('name')}'"
+        )
     try:
         return fn(ev, args)
     except Exception as e:  # a check bug scores 0, never aborts grading
@@ -191,21 +232,28 @@ def _compose(mode: str, results: list[CheckResult]) -> float:
 
 # ── per-type specs ────────────────────────────────────────────────────────────
 
+
 def _graded(gate: str) -> dict:
-    return {"mode": "weighted", "checks": [
-        {"name": gate, "weight": 0},
-        {"name": "grader", "weight": 3, "requires": [gate]},
-    ]}
+    return {
+        "mode": "weighted",
+        "checks": [
+            {"name": gate, "weight": 0},
+            {"name": "grader", "weight": 3, "requires": [gate]},
+        ],
+    }
 
 
 GRADER_SPECS: dict[str, dict] = {
-    "implement": {"mode": "weighted", "checks": [
-        {"name": "patch_nonempty", "weight": 0},
-        {"name": "tests_p2p", "weight": 0, "requires": ["patch_nonempty"]},
-        {"name": "grader", "weight": 3, "requires": ["patch_nonempty", "tests_p2p"]},
-        {"name": "tests_fail_on_base", "weight": 1, "requires": ["patch_nonempty", "tests_p2p"]},
-        {"name": "files_touched", "weight": 0, "role": "diagnostic"},
-    ]},
+    "implement": {
+        "mode": "weighted",
+        "checks": [
+            {"name": "patch_nonempty", "weight": 0},
+            {"name": "tests_p2p", "weight": 0, "requires": ["patch_nonempty"]},
+            {"name": "grader", "weight": 3, "requires": ["patch_nonempty", "tests_p2p"]},
+            {"name": "tests_fail_on_base", "weight": 1, "requires": ["patch_nonempty", "tests_p2p"]},
+            {"name": "files_touched", "weight": 0, "role": "diagnostic"},
+        ],
+    },
     "code": _graded("patch_nonempty"),  # debug or testing whose reference is a fix or tests
     "text": _graded("output_present"),
 }
@@ -222,8 +270,10 @@ def _validate_specs() -> None:
                 continue
             missing = gates - set(c.get("requires") or ())
             if missing:
-                raise AssertionError(f"grader {name}: scoring check {c['name']!r} (weight {c['weight']}) does "
-                                     f"not require gate(s) {sorted(missing)} — it can score around them")
+                raise AssertionError(
+                    f"grader {name}: scoring check {c['name']!r} (weight {c['weight']}) does "
+                    f"not require gate(s) {sorted(missing)} — it can score around them"
+                )
 
 
 _validate_specs()
@@ -250,8 +300,16 @@ def evaluate(task: dict, produced: str, diff: str, reference: str, trial_dir: st
         unmet = [r for r in (sc.get("requires") or []) if r not in passed]
         if unmet:
             kind = "judge" if sc.get("name") in _JUDGED else "deterministic"
-            results.append(CheckResult(sc.get("name", "?"), kind, 0.0, float(sc.get("weight", 1)), False,
-                                       f"skipped: requires {', '.join(unmet)}"))
+            results.append(
+                CheckResult(
+                    sc.get("name", "?"),
+                    kind,
+                    0.0,
+                    float(sc.get("weight", 1)),
+                    False,
+                    f"skipped: requires {', '.join(unmet)}",
+                )
+            )
             continue
         r = _run_check(sc, ev)
         results.append(r)
@@ -263,35 +321,84 @@ def evaluate(task: dict, produced: str, diff: str, reference: str, trial_dir: st
     for c in ev.scratch.get("criteria", []):
         cs = c.get("score")
         if cs is None:  # n/a: shown, and already left out of the rubric's own weights
-            results.append(CheckResult(c["name"], "criterion", 0.0, float(c.get("weight", 1)), True,
-                                       c.get("note") or "n/a", informational=True))
+            results.append(
+                CheckResult(
+                    c["name"],
+                    "criterion",
+                    0.0,
+                    float(c.get("weight", 1)),
+                    True,
+                    c.get("note") or "n/a",
+                    informational=True,
+                )
+            )
             continue
-        results.append(CheckResult(c["name"], "criterion", _clamp01(float(cs)), float(c.get("weight", 1)),
-                                   float(cs) >= 0.4, c.get("note", ""), informational=True))
+        results.append(
+            CheckResult(
+                c["name"],
+                "criterion",
+                _clamp01(float(cs)),
+                float(c.get("weight", 1)),
+                float(cs) >= 0.4,
+                c.get("note", ""),
+                informational=True,
+            )
+        )
 
     env = ev.scratch.get("environment")
     if env:  # whether the synthetic environment affected the run: shown and filterable, never scored
         verdict = env.get("verdict") or ""
-        detail = f"{verdict}: " + "; ".join(env.get("gaps") or []) + (f" | {env['evidence']}" if env.get("evidence") else "")
+        detail = (
+            f"{verdict}: " + "; ".join(env.get("gaps") or []) + (f" | {env['evidence']}" if env.get("evidence") else "")
+        )
         if verdict == "blocked":
             detail += " | another path existed" if env.get("another_path") else " | no other path"
-        results.append(CheckResult("environment", "deterministic", {"no": 1.0, "worked_around": 0.5}.get(verdict, 0.0),
-                                   0.0, verdict != "blocked", detail[:2000], informational=True))
+        results.append(
+            CheckResult(
+                "environment",
+                "deterministic",
+                {"no": 1.0, "worked_around": 0.5}.get(verdict, 0.0),
+                0.0,
+                verdict != "blocked",
+                detail[:2000],
+                informational=True,
+            )
+        )
 
     reward = _compose(spec.get("mode", "weighted"), results)
     cap = ev.scratch.get("cap")
     if cap and reward > cap["value"]:  # a label bad enough that weighting alone would hide it
-        results.append(CheckResult("cap", "deterministic", cap["value"], 0.0, False,
-                                   f"score capped at {cap['value']}: {cap['reason']}", informational=True))
+        results.append(
+            CheckResult(
+                "cap",
+                "deterministic",
+                cap["value"],
+                0.0,
+                False,
+                f"score capped at {cap['value']}: {cap['reason']}",
+                informational=True,
+            )
+        )
         reward = cap["value"]
     reward = round(reward, 4)
     analysis = ev.scratch.get("analysis") or "; ".join(f"{r.name}: {r.detail}" for r in results)
-    ungraded = ev.scratch.get("ungraded") and any(r.name == "grader" or r.name.startswith("grader:") for r in results
-                                                  if not r.detail.startswith("skipped"))
+    ungraded = ev.scratch.get("ungraded") and any(
+        r.name == "grader" or r.name.startswith("grader:") for r in results if not r.detail.startswith("skipped")
+    )
     return {
         "score": None if ungraded else reward,
         "verdict": "ungraded" if ungraded else verdict_from_score(reward),
         "analysis": (f"Not graded: {ev.scratch['ungraded']}" if ungraded else analysis) or "No output produced.",
-        "checks": [{"name": r.name, "kind": r.kind, "score": round(r.score, 4), "weight": r.weight, "passed": r.passed,
-                    "detail": r.detail, "informational": r.informational} for r in results],
+        "checks": [
+            {
+                "name": r.name,
+                "kind": r.kind,
+                "score": round(r.score, 4),
+                "weight": r.weight,
+                "passed": r.passed,
+                "detail": r.detail,
+                "informational": r.informational,
+            }
+            for r in results
+        ],
     }

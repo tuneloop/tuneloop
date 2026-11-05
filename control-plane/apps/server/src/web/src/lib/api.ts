@@ -402,8 +402,7 @@ export const config = {
   vocabulary: () => api.get<Vocabulary>('/api/config/vocabulary'),
   /** `dryRun` writes, validates and rolls back, so the preview is produced by
    * the same path that would apply it rather than by a second one. */
-  import: (source: string, dryRun: boolean) =>
-    api.post<ImportResult>('/api/config/import', { source, dryRun }),
+  import: (source: string, dryRun: boolean) => api.post<ImportResult>('/api/config/import', { source, dryRun }),
   draft: () => api.get<Draft>('/api/config/draft'),
   validate: () => api.post<ValidateResult>('/api/config/validate'),
   publish: (label: string | null) =>
@@ -419,12 +418,8 @@ export const config = {
   deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
 
   setCredential: (id: string, body: CredentialBody) =>
-    api.post<{ credentialSet: true; credentialKind: CredentialKind }>(
-      `/api/providers/${id}/credential`,
-      body,
-    ),
-  clearCredential: (id: string) =>
-    api.post<{ credentialSet: false }>(`/api/providers/${id}/credential/delete`),
+    api.post<{ credentialSet: true; credentialKind: CredentialKind }>(`/api/providers/${id}/credential`, body),
+  clearCredential: (id: string) => api.post<{ credentialSet: false }>(`/api/providers/${id}/credential/delete`),
 
   enableRouting: () => api.post<{ created: boolean }>('/api/routing/enable'),
   disableRouting: () => api.post<{ ok: true }>('/api/routing/disable'),
@@ -597,9 +592,7 @@ export interface RequestCursor {
 
 export const usage = {
   report: (window: { from: string; to: string }) =>
-    api.get<UsageReport>(
-      `/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`,
-    ),
+    api.get<UsageReport>(`/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`),
   requests: (window: { from: string; to: string }, cursor?: RequestCursor | null) =>
     api.get<{ requests: UsageRequest[]; nextCursor: RequestCursor | null }>(
       `/api/usage/requests?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}` +
@@ -719,12 +712,21 @@ export const sessions = {
 
 export type DatasetStatus = 'queued' | 'running' | 'ready' | 'done' | 'failed'
 
+/** Each signal a dataset filters on, and the values a task's label for it must be one of. */
+export type DatasetFilters = Record<string, string[]>
+
 export interface DatasetListItem {
   id: string
   name: string
-  /** Tasks asked for. Mining stops once its sessions hold 2.5 times as many candidates. */
+  /** Tasks asked for: reused, and mined for the rest. */
   size: number
   status: DatasetStatus
+  /** What its tasks' labels must be; null for every task. */
+  filters: DatasetFilters | null
+  /** Its mining round: a dataset short once its tasks have all ended is mined again. */
+  round: number
+  /** Why it was done short of its size. */
+  shortReason: string | null
   error: string | null
   /** What labelling its sessions cost, on the organization's classifier. */
   spentUsd: number
@@ -733,8 +735,10 @@ export interface DatasetListItem {
   createdAt: string
   finishedAt: string | null
   createdBy: { id: string; name: string | null; email: string } | null
+  /** The range its sessions started in; null at either end is open. */
   since: string | null
   until: string | null
+  /** Whose sessions, for a dataset made before the builder dropped it. */
   owners: string[] | null
   sessions: number
   segmented: number
@@ -744,6 +748,8 @@ export interface DatasetListItem {
   drafted: number
   /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
   tasks: number
+  /** Those it reused, frozen for another dataset or before it was made. */
+  reused: number
   /** Those frozen tasks by type. */
   byType: Record<string, number>
   /** Its task replays: the sides with a graded cell on its tasks, what its runs spent, and its routing headline. */
@@ -771,14 +777,7 @@ export interface DatasetTask {
 export type TaskStage = 'snapshot' | 'draft' | 'verify' | 'fix' | 'freeze' | 'frozen'
 /** What came of it there. */
 export type TaskStatus =
-  | 'waiting'
-  | 'running'
-  | 'retrying'
-  | 'gave_up'
-  | 'dropped'
-  | 'out_of_rounds'
-  | 'unchanged'
-  | 'frozen'
+  'waiting' | 'running' | 'retrying' | 'gave_up' | 'dropped' | 'out_of_rounds' | 'unchanged' | 'frozen'
 
 /** One of a dataset's tasks in mining: a candidate, or a span a fix made of one, and where it stands. */
 export interface TaskProgress {
@@ -802,6 +801,8 @@ export interface TaskProgress {
   verdictSummary: string | null
   /** The frozen task, once this dataset holds it. */
   taskId: string | null
+  /** Reused: frozen for another dataset or before this one was made. */
+  reused: boolean
 }
 
 export interface DatasetDetail {
@@ -817,16 +818,49 @@ export interface DatasetDetail {
 export interface NewDataset {
   name: string
   size: number
-  /** Sessions started in the last this many days; all of them when absent. */
-  days?: number
-  /** Only sessions run on these people's keys; everyone's when absent. */
-  owners?: string[]
+  /** Sessions started at or after this instant (ISO); open when absent. */
+  since?: string
+  /** Sessions started before this instant (ISO); open when absent. */
+  until?: string
+  filters?: DatasetFilters
+  /** Frozen tasks to hold from the start, from its pool. */
+  tasks?: string[]
+}
+
+/** A frozen task a dataset being made could reuse. */
+export interface PoolTask {
+  id: string
+  title: string
+  taskType: string
+  labels: Record<string, string>
+  repo: string
+  sessionId: string
+  startedAt: string
+}
+
+/** A published signal a dataset can filter on: an `llm` one with its declared values. */
+export interface PoolSignal {
+  name: string
+  method: 'llm' | 'header'
+  values: string[]
+}
+
+/** What a dataset being made is built from (`GET /api/datasets/pool`). */
+export interface DatasetPool {
+  tasks: PoolTask[]
+  signals: PoolSignal[]
+  /** Sessions in the range mining could pick that no dataset has picked yet. */
+  unmined: number
 }
 
 export const datasets = {
   list: () => api.get<{ datasets: DatasetListItem[] }>('/api/datasets'),
   get: (id: string) => api.get<DatasetDetail>(`/api/datasets/${encodeURIComponent(id)}`),
   create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
+  pool: (range: { since?: string; until?: string } = {}) => {
+    const query = new URLSearchParams(Object.entries(range).filter((e): e is [string, string] => !!e[1]))
+    return api.get<DatasetPool>(`/api/datasets/pool${query.size ? `?${query}` : ''}`)
+  },
 }
 
 // ---- Task replay runs -----------------------------------------------------------
@@ -1015,7 +1049,9 @@ export const cells = {
   blob: (id: string, name: string) =>
     api.get<TaskBlob>(`/api/replay-cells/${encodeURIComponent(id)}/blob?name=${encodeURIComponent(name)}`),
   transcript: (id: string) =>
-    api.get<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>(`/api/replay-cells/${encodeURIComponent(id)}/transcript`),
+    api.get<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>(
+      `/api/replay-cells/${encodeURIComponent(id)}/transcript`,
+    ),
 }
 
 // ---- Frozen tasks -------------------------------------------------------------
@@ -1213,7 +1249,9 @@ export const github = {
   revokeLink: () => api.post<{ revoked: boolean }>('/api/github/links/revoke'),
   /** Public: what a setup link says. */
   previewLink: (link: string) =>
-    api.get<{ org: string; by: string; expiresAt: string }>(`/api/github/links/preview?link=${encodeURIComponent(link)}`),
+    api.get<{ org: string; by: string; expiresAt: string }>(
+      `/api/github/links/preview?link=${encodeURIComponent(link)}`,
+    ),
   /** Public: begin the manifest flow from a setup link. */
   setupFromLink: (link: string, githubOrg: string | null) =>
     api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/links/setup', { link, githubOrg }),

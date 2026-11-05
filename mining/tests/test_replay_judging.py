@@ -20,22 +20,44 @@ PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n
 
 
 def seed(conn, blobs, tasks=("tr-1", "tr-2"), judges=("bedrock/judge-a", "bedrock/judge-b")):
-    conn.execute("insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges) "
-                 "values ('o1', 'docker', 4, %s, '{\"sealed\": true}', 'u', %s)", (OPUS, list(judges)))
-    conn.execute("insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 2, 'done')")
-    doc = {"sessionId": "c", "events": [{"kind": "user", "text": "fix it", "requestId": "q", "blocks": []},
-                                        {"kind": "assistant", "blocks": [{"type": "text", "text": "Fixed."}]}],
-           "toolCalls": []}
-    kept = {"transcript": blobs.put(gzip.compress(json.dumps(doc).encode())), "verifier/agent.patch": blobs.put(PATCH.encode())}
+    conn.execute(
+        "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges) "
+        "values ('o1', 'docker', 4, %s, '{\"sealed\": true}', 'u', %s)",
+        (OPUS, list(judges)),
+    )
+    conn.execute(
+        "insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 2, 'done')"
+    )
+    doc = {
+        "sessionId": "c",
+        "events": [
+            {"kind": "user", "text": "fix it", "requestId": "q", "blocks": []},
+            {"kind": "assistant", "blocks": [{"type": "text", "text": "Fixed."}]},
+        ],
+        "toolCalls": [],
+    }
+    kept = {
+        "transcript": blobs.put(gzip.compress(json.dumps(doc).encode())),
+        "verifier/agent.patch": blobs.put(PATCH.encode()),
+    }
     for t in tasks:
-        sandbox = {"snapshot": {"provider": "docker", "ref": "img-task", "key": "sk"}, "input": "fix it",
-                   "task_type": "coding:implement", "cwd": "/Users/dev/app",
-                   "checkouts": [{"path": "/Users/dev/app", "repo": "acme/app", "base": "abc"}]}
-        host = {"reference": {"kind": "code", "data": {"patch_blob": kept["verifier/agent.patch"]}}, "captured_calls": []}
-        conn.execute("insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
-                     "repo, spec_version, sandbox, host, frozen_by) values ('o1', %s, %s, 1, 'h', 's', 'coding:implement', "
-                     "'{\"complexity\": \"routine\"}', 'acme/app', 1, %s, %s, 'freeze v2')",
-                     (t, t, json.dumps(sandbox), json.dumps(host)))
+        sandbox = {
+            "snapshot": {"provider": "docker", "ref": "img-task", "key": "sk"},
+            "input": "fix it",
+            "task_type": "coding:implement",
+            "cwd": "/Users/dev/app",
+            "checkouts": [{"path": "/Users/dev/app", "repo": "acme/app", "base": "abc"}],
+        }
+        host = {
+            "reference": {"kind": "code", "data": {"patch_blob": kept["verifier/agent.patch"]}},
+            "captured_calls": [],
+        }
+        conn.execute(
+            "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
+            "repo, spec_version, sandbox, host, frozen_by) values ('o1', %s, %s, 1, 'h', 's', 'coding:implement', "
+            "'{\"complexity\": \"routine\"}', 'acme/app', 1, %s, %s, 'freeze v2')",
+            (t, t, json.dumps(sandbox), json.dumps(host)),
+        )
         conn.execute("insert into dataset_tasks (org_id, dataset_id, task_id) values ('o1', 'd1', %s)", (t,))
     return kept
 
@@ -43,23 +65,38 @@ def seed(conn, blobs, tasks=("tr-1", "tr-2"), judges=("bedrock/judge-a", "bedroc
 def run_with(conn, run_id, models, tasks, kept, scores, status="running"):
     """A run whose cells have ended, graded as `scores` says: {(task, model): score | None (ungraded) | 'error'}."""
     settings = {"effort": None, "parallel": 4, "grader": OPUS, "simulator": OPUS, "environment": OPUS}
-    conn.execute("insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by, "
-                 "status) values ('o1', %s, 'd1', 'l', %s, %s, %s, %s, 'u', %s)",
-                 (run_id, CC, list(models), json.dumps(settings), len(models) * len(tasks), status))
+    conn.execute(
+        "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by, "
+        "status) values ('o1', %s, 'd1', 'l', %s, %s, %s, %s, 'u', %s)",
+        (run_id, CC, list(models), json.dumps(settings), len(models) * len(tasks), status),
+    )
     for t in tasks:
         for m in models:
             s = scores.get((t, m), 0.8)
-            conn.execute("insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, score, "
-                         "agent_cost_usd, detail, blobs, started_at, finished_at) values ('o1', %s, %s, %s, %s, %s, %s, %s, "
-                         "%s, %s, %s, now(), now())",
-                         (f"{run_id}-{t}-{m.split('-')[-3]}", run_id, t, m, CC, "error" if s == "error" else "ok",
-                          None if s == "error" else s, 1.0 if "opus" in m else 0.2,
-                          json.dumps({"runs": [{"message": "fix it", "reply": "Fixed."}]}), json.dumps(kept)))
+            conn.execute(
+                "insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, score, "
+                "agent_cost_usd, detail, blobs, started_at, finished_at) values ('o1', %s, %s, %s, %s, %s, %s, %s, "
+                "%s, %s, %s, now(), now())",
+                (
+                    f"{run_id}-{t}-{m.split('-')[-3]}",
+                    run_id,
+                    t,
+                    m,
+                    CC,
+                    "error" if s == "error" else "ok",
+                    None if s == "error" else s,
+                    1.0 if "opus" in m else 0.2,
+                    json.dumps({"runs": [{"message": "fix it", "reply": "Fixed."}]}),
+                    json.dumps(kept),
+                ),
+            )
 
 
 def comparisons(conn):
-    return conn.execute("select task_id, side_a, side_b, judge_model, status, run_id from replay_comparisons "
-                        "order by task_id, side_a, side_b").fetchall()
+    return conn.execute(
+        "select task_id, side_a, side_b, judge_model, status, run_id from replay_comparisons "
+        "order by task_id, side_a, side_b"
+    ).fetchall()
 
 
 def test_when_a_runs_cells_end_its_pairs_are_queued_and_it_is_judging(conn):  # noqa: F811
@@ -71,9 +108,12 @@ def test_when_a_runs_cells_end_its_pairs_are_queued_and_it_is_judging(conn):  # 
     got = comparisons(conn)
     pairs = {(t, frozenset((a, b))) for t, a, b, *_ in got}
     s = lambda m: pairwise.side_key(m, CC)  # noqa: E731
-    assert pairs == {("tr-1", frozenset((s(OPUS), s(SONNET)))), ("tr-1", frozenset((s(OPUS), s(HAIKU)))),
-                     ("tr-1", frozenset((s(SONNET), s(HAIKU)))), ("tr-2", frozenset((s(OPUS), s(SONNET))))}, \
-        "an ungraded cell is no side"
+    assert pairs == {
+        ("tr-1", frozenset((s(OPUS), s(SONNET)))),
+        ("tr-1", frozenset((s(OPUS), s(HAIKU)))),
+        ("tr-1", frozenset((s(SONNET), s(HAIKU)))),
+        ("tr-2", frozenset((s(OPUS), s(SONNET)))),
+    }, "an ungraded cell is no side"
     for t, a, b, judge, status, run in got:
         assert (a, b) == pairwise.assign(t, a, b), "A and B as drawn"
         assert judge == pairwise.judge_of(t, a, b, ["bedrock/judge-a", "bedrock/judge-b"]), "the judge from the panel"
@@ -90,8 +130,9 @@ def test_a_pair_judged_before_is_not_queued_again_and_a_cell_a_later_run_redid_r
     judging.close(conn)
     s = lambda m: pairwise.side_key(m, CC)  # noqa: E731
     new = [(frozenset((a, b)), run) for _, a, b, _, status, run in comparisons(conn) if status == "queued"]
-    assert sorted(new, key=str) == sorted([(frozenset((s(OPUS), s(HAIKU))), "run_2"),
-                                           (frozenset((s(SONNET), s(HAIKU))), "run_2")], key=str)
+    assert sorted(new, key=str) == sorted(
+        [(frozenset((s(OPUS), s(HAIKU))), "run_2"), (frozenset((s(SONNET), s(HAIKU))), "run_2")], key=str
+    )
     run_with(conn, "run_3", [SONNET], ["tr-1"], kept, {})  # sonnet again: its newer cell is the side now
     conn.execute("update replay_comparisons set status = 'ok', preference = 'tie' where status = 'queued'")
     judging.close(conn)
@@ -105,18 +146,28 @@ def test_with_no_comparison_left_the_pools_are_rated_and_the_run_is_done(conn): 
     kept = seed(conn, blobs, tasks=tasks)
     run_with(conn, "run_1", [OPUS, HAIKU], list(tasks), kept, {(t, HAIKU): 0.6 for t in tasks[:3]})
     judging.close(conn, boot=20)
-    conn.execute("update replay_comparisons set status = 'ok', preference = case when side_a like '%%opus%%' "
-                 "then 'A_slightly' else 'B_slightly' end")
+    conn.execute(
+        "update replay_comparisons set status = 'ok', preference = case when side_a like '%%opus%%' "
+        "then 'A_slightly' else 'B_slightly' end"
+    )
     assert judging.close(conn, boot=20) == {"judging": [], "done": [("o1", "run_1")]}
     assert conn.execute("select status from replay_runs").fetchone() == ("done",)
-    rows = conn.execute("select pool, metric, scope, ratings from replay_ratings order by pool, metric, scope").fetchall()
-    assert {(p, m) for p, m, _, _ in rows} >= {("dataset:d1", "combined"), ("dataset:d1", "pairwise"),
-                                              ("dataset:d1", "per-cell"), ("all", "combined")}
+    rows = conn.execute(
+        "select pool, metric, scope, ratings from replay_ratings order by pool, metric, scope"
+    ).fetchall()
+    assert {(p, m) for p, m, _, _ in rows} >= {
+        ("dataset:d1", "combined"),
+        ("dataset:d1", "pairwise"),
+        ("dataset:d1", "per-cell"),
+        ("all", "combined"),
+    }
     combined = next(r for p, m, sc, r in rows if (p, m, sc) == ("dataset:d1", "combined", "overall"))
     assert combined[pairwise.side_key(OPUS, CC)]["elo"] > combined[pairwise.side_key(HAIKU, CC)]["elo"]
     assert combined[pairwise.side_key(HAIKU, CC)]["score"] == pytest.approx(0.74)
-    routes = conn.execute("select pool, slice, baseline, candidate, tasks, cost from replay_routing "
-                          "where pool = 'dataset:d1' and slice = '{}'").fetchall()
+    routes = conn.execute(
+        "select pool, slice, baseline, candidate, tasks, cost from replay_routing "
+        "where pool = 'dataset:d1' and slice = '{}'"
+    ).fetchall()
     assert [(r[2], r[3], r[4]) for r in routes] == [(pairwise.side_key(OPUS, CC), pairwise.side_key(HAIKU, CC), 10)]
     assert routes[0][5]["savings"] == 0.8
 
@@ -133,10 +184,14 @@ class JudgeSandbox(Recorded):
             self.commands.append(command)
             self.envs.append(env)
             self.test.parts.append(self.test.relay.tag())
-            answer = {"criteria": {c: {"evidence": "e", "preference": "A"} for c, _ in pairwise.CRITERIA["implement"]},
-                      "overall": {"evidence": "e", "preference": "A_clearly"}, "analysis": "A fixed it at its cause."}
-            return Exec(0, json.dumps({"type": "result", "subtype": "success", "num_turns": 9,
-                                       "structured_output": answer}), "")
+            answer = {
+                "criteria": {c: {"evidence": "e", "preference": "A"} for c, _ in pairwise.CRITERIA["implement"]},
+                "overall": {"evidence": "e", "preference": "A_clearly"},
+                "analysis": "A fixed it at its cause.",
+            }
+            return Exec(
+                0, json.dumps({"type": "result", "subtype": "success", "num_turns": 9, "structured_output": answer}), ""
+            )
         return super().exec(command, timeout=timeout, env=env)
 
 
@@ -160,9 +215,17 @@ class Judge:
             return test.relay
 
         listed = {m: {"id": m} for m in (OPUS, "bedrock/judge-a", "bedrock/judge-b")}
-        return cell_mod.Context(conn=conn, blobs=blobs, gateway_url="http://gateway", provider_of=lambda s: Provider(),
-                                mining_key_of=lambda s: "tl_sk_mining", document_of=lambda o, s: None,
-                                open_relay=open_relay, listing_of=lambda u, k: listed, sleep=lambda s: None)
+        return cell_mod.Context(
+            conn=conn,
+            blobs=blobs,
+            gateway_url="http://gateway",
+            provider_of=lambda s: Provider(),
+            mining_key_of=lambda s: "tl_sk_mining",
+            document_of=lambda o, s: None,
+            open_relay=open_relay,
+            listing_of=lambda u, k: listed,
+            sleep=lambda s: None,
+        )
 
 
 def test_a_comparison_is_judged_by_claude_code_in_a_sandbox_and_written_with_its_cost(conn):  # noqa: F811
@@ -173,11 +236,13 @@ def test_a_comparison_is_judged_by_claude_code_in_a_sandbox_and_written_with_its
     claimed = db.claim_comparison(conn)
     assert claimed is not None
     j = Judge()
-    conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
-                 "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
-                 "cost_usd, record) values ('qj', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
-                 "'gateway', 1, 1, 0.4, %s)",
-                 (json.dumps({"request_headers": {"x-tuneloop-replay-cell": f"{claimed.id}/judge"}}),))
+    conn.execute(
+        "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+        "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+        "cost_usd, record) values ('qj', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
+        "'gateway', 1, 1, 0.4, %s)",
+        (json.dumps({"request_headers": {"x-tuneloop-replay-cell": f"{claimed.id}/judge"}}),),
+    )
     line = judging.judge_one(j.context(conn, blobs), claimed)
     assert "ok" in line, line
     image, network, labels, sb = j.started[-1]
@@ -188,8 +253,10 @@ def test_a_comparison_is_judged_by_claude_code_in_a_sandbox_and_written_with_its
     assert env["CLAUDE_CONFIG_DIR"] == "/judge/.claude"
     assert b"Comparing two replays" in sb.files["/judge/JUDGE.md"]
     assert "/judge/a/conversation.txt" in sb.files and "/tmp/a.patch" in sb.files
-    row = conn.execute("select status, preference, criteria, analysis, cost_usd, turns, blobs from replay_comparisons "
-                       "where id = %s", (claimed.id,)).fetchone()
+    row = conn.execute(
+        "select status, preference, criteria, analysis, cost_usd, turns, blobs from replay_comparisons where id = %s",
+        (claimed.id,),
+    ).fetchone()
     assert row[:2] == ("ok", "A_clearly")
     assert row[2]["correctness"] == {"preference": "A", "evidence": "e"}
     assert (row[3], float(row[4]), row[5]) == ("A fixed it at its cause.", 0.4, 9)

@@ -39,13 +39,19 @@ DOCKERFILE = textwrap.dedent("""\
 
 @pytest.fixture(scope="module")
 def base_image():
-    subprocess.run(["docker", "build", "-q", "-t", BASE, "-"], input=DOCKERFILE.encode(), check=True, capture_output=True)
+    subprocess.run(
+        ["docker", "build", "-q", "-t", BASE, "-"], input=DOCKERFILE.encode(), check=True, capture_output=True
+    )
     return BASE
 
 
 def git(d, *a):
-    env = {"GIT_AUTHOR_DATE": "1761700000 +0000", "GIT_COMMITTER_DATE": "1761700000 +0000", "HOME": str(d),
-           "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+    env = {
+        "GIT_AUTHOR_DATE": "1761700000 +0000",
+        "GIT_COMMITTER_DATE": "1761700000 +0000",
+        "HOME": str(d),
+        "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    }
     return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
@@ -66,22 +72,49 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
     (tmp_path / "m" / "o1" / "acme").mkdir(parents=True)
     git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
 
-    script = "python3 - <<'PY'\np = 'a.py'\ntext = open(p).read()\nopen(p, 'w').write(text.replace('x = 1', 'x = 10'))\nPY"
-    doc = Document({
-        "source": "claude-code", "sessionId": "s1", "startedAt": at(0), "project": {"cwd": "/home/dev/router"},
-        "git": {"start": {"source": "claude_code_git_status", "cwd": "/home/dev/router", "branch": "main",
-                          "commit": commit[:7]}},
-        "events": [{"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
-                   {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
-                   {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
-                   {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]}],
-        "toolCalls": [
-            {"id": "c1", "name": "Bash", "action": "shell",
-             "input": {"command": f"cd /home/dev/router && {script}\ngit commit -qam scripted"},
-             "result": {"raw": ""}, "ts": at(2)},
-            {"id": "c2", "name": "Edit", "action": "file_write",
-             "input": {"file_path": "/home/dev/router/a.py", "old_string": "x = 10", "new_string": "x = 11"},
-             "result": {"raw": "ok"}, "ts": at(11)}]})
+    script = (
+        "python3 - <<'PY'\np = 'a.py'\ntext = open(p).read()\nopen(p, 'w').write(text.replace('x = 1', 'x = 10'))\nPY"
+    )
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s1",
+            "startedAt": at(0),
+            "project": {"cwd": "/home/dev/router"},
+            "git": {
+                "start": {
+                    "source": "claude_code_git_status",
+                    "cwd": "/home/dev/router",
+                    "branch": "main",
+                    "commit": commit[:7],
+                }
+            },
+            "events": [
+                {"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
+                {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
+                {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
+                {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]},
+            ],
+            "toolCalls": [
+                {
+                    "id": "c1",
+                    "name": "Bash",
+                    "action": "shell",
+                    "input": {"command": f"cd /home/dev/router && {script}\ngit commit -qam scripted"},
+                    "result": {"raw": ""},
+                    "ts": at(2),
+                },
+                {
+                    "id": "c2",
+                    "name": "Edit",
+                    "action": "file_write",
+                    "input": {"file_path": "/home/dev/router/a.py", "old_string": "x = 10", "new_string": "x = 11"},
+                    "result": {"raw": "ok"},
+                    "ts": at(11),
+                },
+            ],
+        }
+    )
     span = doc.span("main", "r2", "r2", {"r1", "r2"})
     start = resolve(doc, Mirrors(tmp_path / "m", "o1"), started=1761730000)
     p = build_plan(doc, span, start)
@@ -94,9 +127,13 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
 
     box = provider.start(ran["ref"])
     try:
-        assert box.exec("cat /home/dev/router/a.py", timeout=30).stdout == "x = 10\n", "the script's edit, before the task's"
+        assert box.exec("cat /home/dev/router/a.py", timeout=30).stdout == "x = 10\n", (
+            "the script's edit, before the task's"
+        )
         head = box.exec("git -C /home/dev/router log -1 --format=%s", timeout=30)
-        assert head.stdout.strip() == "scripted", f"the session's own commit, made with no identity in the image: {head}"
+        assert head.stdout.strip() == "scripted", (
+            f"the session's own commit, made with no identity in the image: {head}"
+        )
         tagged = box.exec("cd /home/dev/router && git rev-parse -q --verify refs/tags/start", timeout=30)
         assert tagged.code == 0 and tagged.stdout.strip()
         assert box.exec("test -e /rerun", timeout=30).code != 0, "nothing of the replay's own"
@@ -121,21 +158,48 @@ def test_a_task_in_a_worktree_the_session_entered_has_its_reference_from_there(t
     git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
 
     wt = "/home/dev/router/.claude/worktrees/fix"
-    doc = Document({
-        "source": "claude-code", "sessionId": "s1", "startedAt": at(0), "project": {"cwd": "/home/dev/router"},
-        "git": {"start": {"source": "claude_code_git_status", "cwd": "/home/dev/router", "branch": "main",
-                          "commit": commit[:7]}},
-        "events": [{"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
-                   {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
-                   {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
-                   {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]}],
-        "toolCalls": [
-            {"id": "c1", "name": "EnterWorktree", "action": "other", "input": {"name": "fix"},
-             "result": {"raw": f"Created worktree at {wt} on branch worktree-fix. The session is now working in the worktree."},
-             "ts": at(2)},
-            {"id": "c2", "name": "Edit", "action": "file_write",
-             "input": {"file_path": f"{wt}/a.py", "old_string": "x = 1", "new_string": "x = 2"},
-             "result": {"raw": "ok"}, "ts": at(11)}]})
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s1",
+            "startedAt": at(0),
+            "project": {"cwd": "/home/dev/router"},
+            "git": {
+                "start": {
+                    "source": "claude_code_git_status",
+                    "cwd": "/home/dev/router",
+                    "branch": "main",
+                    "commit": commit[:7],
+                }
+            },
+            "events": [
+                {"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
+                {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
+                {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
+                {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]},
+            ],
+            "toolCalls": [
+                {
+                    "id": "c1",
+                    "name": "EnterWorktree",
+                    "action": "other",
+                    "input": {"name": "fix"},
+                    "result": {
+                        "raw": f"Created worktree at {wt} on branch worktree-fix. The session is now working in the worktree."
+                    },
+                    "ts": at(2),
+                },
+                {
+                    "id": "c2",
+                    "name": "Edit",
+                    "action": "file_write",
+                    "input": {"file_path": f"{wt}/a.py", "old_string": "x = 1", "new_string": "x = 2"},
+                    "result": {"raw": "ok"},
+                    "ts": at(11),
+                },
+            ],
+        }
+    )
     span = doc.span("main", "r2", "r2", {"r1", "r2"})
     start = resolve(doc, Mirrors(tmp_path / "m", "o1"), started=1761730000)
     p = build_plan(doc, span, start)

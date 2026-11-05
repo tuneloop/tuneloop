@@ -1,15 +1,38 @@
 import { describe, it, expect } from 'vitest'
 /** Enterprise's tests of its routing rules (`apps/server/src/shared/replay.test.ts`), with the datasets list's headline. */
-import { asGoodOrBetter, bound, broader, defaultBaseline, expectedScore, headline, recommend, sliceLabel, tasksToSettle, type RoutingEvidence, type Slice } from './replay-rules'
+import {
+  asGoodOrBetter,
+  bound,
+  broader,
+  defaultBaseline,
+  expectedScore,
+  headline,
+  recommend,
+  sliceLabel,
+  tasksToSettle,
+  type RoutingEvidence,
+  type Slice,
+} from './replay-rules'
 
-const row = (slice: Slice, candidate: string, gap: number, low: { q05?: number; q01?: number; q005?: number }, over: Partial<RoutingEvidence> = {}): RoutingEvidence => ({
+const row = (
+  slice: Slice,
+  candidate: string,
+  gap: number,
+  low: { q05?: number; q01?: number; q005?: number },
+  over: Partial<RoutingEvidence> = {},
+): RoutingEvidence => ({
   slice,
   baseline: 'opus',
   candidate,
   tasks: 20,
   gap,
   quantiles: { '0.005': low.q005 ?? gap - 60, '0.01': low.q01 ?? gap - 50, '0.05': low.q05 ?? gap - 30, '0.5': gap },
-  parts: { pairwise: gap, per_cell: gap, judge: { wins: 5, ties: 5, losses: 5 }, scores: { baseline: 0.9, candidate: 0.85 } },
+  parts: {
+    pairwise: gap,
+    per_cell: gap,
+    judge: { wins: 5, ties: 5, losses: 5 },
+    scores: { baseline: 0.9, candidate: 0.85 },
+  },
   cost: { baseline: 2, candidate: candidate === 'haiku' ? 0.3 : 1, savings: candidate === 'haiku' ? 0.85 : 0.5 },
   ...over,
 })
@@ -65,7 +88,10 @@ describe('recommend', () => {
       row({ complexity: 'routine' }, 'haiku', -60, { q05: -90 }), // past the margin
     ]
     const { routes } = recommend(rows, { baseline: 'opus' })
-    expect(routes.map((r) => `${sliceLabel(r.row.slice)} → ${r.row.candidate}`)).toEqual(['trivial → haiku', 'all tasks → sonnet'])
+    expect(routes.map((r) => `${sliceLabel(r.row.slice)} → ${r.row.candidate}`)).toEqual([
+      'trivial → haiku',
+      'all tasks → sonnet',
+    ])
   })
 
   it('returns close calls as inconclusive with the tasks it would take to settle them', () => {
@@ -79,7 +105,10 @@ describe('recommend', () => {
   })
 
   it('leaves out other baselines and candidates that save too little', () => {
-    const rows = [row({}, 'sonnet', 0, { q05: -10 }, { baseline: 'sonnet-high' }), row({}, 'sonnet', 0, { q05: -10 }, { cost: { baseline: 2, candidate: 1.8, savings: 0.1 } })]
+    const rows = [
+      row({}, 'sonnet', 0, { q05: -10 }, { baseline: 'sonnet-high' }),
+      row({}, 'sonnet', 0, { q05: -10 }, { cost: { baseline: 2, candidate: 1.8, savings: 0.1 } }),
+    ]
     expect(recommend(rows, { baseline: 'opus' }).routes).toEqual([])
   })
 })
@@ -98,9 +127,18 @@ describe('defaultBaseline', () => {
 describe('headline', () => {
   it('is the broadest rule at the default settings, else the closest call, else none', () => {
     expect(headline([row({}, 'haiku', -10, { q05: -20 })])).toEqual({
-      kind: 'route', slice: {}, baseline: 'opus', candidate: 'haiku', savings: 0.85, rules: 1,
+      kind: 'route',
+      slice: {},
+      baseline: 'opus',
+      candidate: 'haiku',
+      savings: 0.85,
+      rules: 1,
     })
-    expect(headline([row({}, 'haiku', -10, { q05: -80 })])).toMatchObject({ kind: 'close', candidate: 'haiku', closeCalls: 1 })
+    expect(headline([row({}, 'haiku', -10, { q05: -80 })])).toMatchObject({
+      kind: 'close',
+      candidate: 'haiku',
+      closeCalls: 1,
+    })
     expect(headline([row({}, 'haiku', -90, { q05: -150 })])).toEqual({ kind: 'none', baseline: 'opus' })
     expect(headline([])).toBeNull()
   })

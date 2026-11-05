@@ -36,7 +36,9 @@ const MARK_LABEL: Record<string, string> = {
 // ---- Helpers ----------------------------------------------------------------
 
 function clipLine(s: string | null | undefined, n: number): string {
-  const t = String(s || '').replace(/\s+/g, ' ').trim()
+  const t = String(s || '')
+    .replace(/\s+/g, ' ')
+    .trim()
   return t.length > n ? t.slice(0, n) + '…' : t
 }
 
@@ -94,7 +96,8 @@ function diffLines(a: string, b: string): Row[] {
   for (let i = 0; i <= n; i++) dp.push(new Array<number>(m + 1).fill(0))
   const cell = (i: number, j: number) => dp[i]![j]!
   for (let i = n - 1; i >= 0; i--)
-    for (let j = m - 1; j >= 0; j--) dp[i]![j] = A[i] === B[j] ? cell(i + 1, j + 1) + 1 : Math.max(cell(i + 1, j), cell(i, j + 1))
+    for (let j = m - 1; j >= 0; j--)
+      dp[i]![j] = A[i] === B[j] ? cell(i + 1, j + 1) + 1 : Math.max(cell(i + 1, j), cell(i, j + 1))
   const rows: Row[] = []
   let i = 0
   let j = 0
@@ -157,11 +160,15 @@ function diffHtml(rows: Row[]): string {
 
 /** The last two directories and the file name of a path, the name in bold. */
 function shortPathHtml(p: string): string {
-  const parts = String(p || '').split('/').filter(Boolean)
+  const parts = String(p || '')
+    .split('/')
+    .filter(Boolean)
   const base = parts.length ? parts.pop()! : String(p || '')
   const dirs = parts.slice(-2)
   const prefix = (parts.length > dirs.length ? '…/' : '') + (dirs.length ? dirs.join('/') + '/' : '')
-  return (prefix ? '<span class="fc-dir">' + esc(prefix) + '</span>' : '') + '<span class="fc-base">' + esc(base) + '</span>'
+  return (
+    (prefix ? '<span class="fc-dir">' + esc(prefix) + '</span>' : '') + '<span class="fc-base">' + esc(base) + '</span>'
+  )
 }
 
 type PreparedEdit = FileEdit & { _first: boolean; _rows: Row[]; _add: number; _del: number; _narr: string }
@@ -209,14 +216,31 @@ function groupBy<T>(items: T[], keyFn: (item: T) => string): Array<{ key: string
 
 function editHtml(e: PreparedEdit, showNarr: boolean): string {
   const verb =
-    e.op === 'write' ? (e._first ? 'Created' : 'Rewrote') : e.op === 'multiedit' ? 'Edited · ' + e.hunks.length + ' hunks' : 'Edited'
+    e.op === 'write'
+      ? e._first
+        ? 'Created'
+        : 'Rewrote'
+      : e.op === 'multiedit'
+        ? 'Edited · ' + e.hunks.length + ' hunks'
+        : 'Edited'
   const stat = ' (+' + e._add + (e._del ? ' −' + e._del : '') + ')'
   const narr =
     showNarr && e._narr
       ? '<div class="fc-narr" title="' + esc(clipLine(e._narr, 600)) + '">▸ ' + esc(clipLine(e._narr, 240)) + '</div>'
       : ''
-  const diff = e._rows.length ? diffHtml(e._rows) : '<div class="fc-noop">no textual change (or beyond the captured window)</div>'
-  return '<div class="fc-edit">' + narr + '<div class="fc-edit-h"><span class="fc-op">' + esc(verb) + stat + '</span></div>' + diff + '</div>'
+  const diff = e._rows.length
+    ? diffHtml(e._rows)
+    : '<div class="fc-noop">no textual change (or beyond the captured window)</div>'
+  return (
+    '<div class="fc-edit">' +
+    narr +
+    '<div class="fc-edit-h"><span class="fc-op">' +
+    esc(verb) +
+    stat +
+    '</span></div>' +
+    diff +
+    '</div>'
+  )
 }
 
 function fileCardHtml(path: string, edits: PreparedEdit[], bodyHtml: string): string {
@@ -267,7 +291,11 @@ function promptSegmentsHtml(edits: PreparedEdit[], transcript: TranscriptTurn[])
       const ut = parseInt(g.key, 10)
       const msg = ut >= 0 && transcript[ut] ? transcript[ut]!.text : ''
       const jump =
-        ut >= 0 ? '<button class="fc-jump" type="button" data-u="' + ut + '" title="Open this prompt in the transcript">→ transcript</button>' : ''
+        ut >= 0
+          ? '<button class="fc-jump" type="button" data-u="' +
+            ut +
+            '" title="Open this prompt in the transcript">→ transcript</button>'
+          : ''
       let lastNarr = ''
       const body = g.items
         .map((e) => {
@@ -276,7 +304,15 @@ function promptSegmentsHtml(edits: PreparedEdit[], transcript: TranscriptTurn[])
           return editHtml(e, show)
         })
         .join('')
-      return '<div class="fc-pseg"><div class="fc-pseg-h"><div class="fc-pseg-msg">' + msgPreviewHtml(msg) + '</div>' + jump + '</div>' + body + '</div>'
+      return (
+        '<div class="fc-pseg"><div class="fc-pseg-h"><div class="fc-pseg-msg">' +
+        msgPreviewHtml(msg) +
+        '</div>' +
+        jump +
+        '</div>' +
+        body +
+        '</div>'
+      )
     })
     .join('')
 }
@@ -364,10 +400,20 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
       toolBody =
         '<div class="tool-block-body"><div class="tool-file-diffs">' +
         tl.fileDiffs
-          .map((file) => '<section class="tool-file-diff"><div class="tool-file-diff-path">' + esc(file.path) + '</div>' + toolDiffHtml(file.hunks) + '</section>')
+          .map(
+            (file) =>
+              '<section class="tool-file-diff"><div class="tool-file-diff-path">' +
+              esc(file.path) +
+              '</div>' +
+              toolDiffHtml(file.hunks) +
+              '</section>',
+          )
           .join('') +
         '</div></div>'
-      toggle = '<button class="tool-out-toggle" type="button">diff' + (tl.fileDiffs.length > 1 ? ' · ' + tl.fileDiffs.length + ' files' : '') + '</button>'
+      toggle =
+        '<button class="tool-out-toggle" type="button">diff' +
+        (tl.fileDiffs.length > 1 ? ' · ' + tl.fileDiffs.length + ' files' : '') +
+        '</button>'
     } else if (tl.hunks && tl.hunks.length) {
       toolBody = '<div class="tool-block-body">' + toolDiffHtml(tl.hunks) + '</div>'
       toggle = '<button class="tool-out-toggle" type="button">diff</button>'
@@ -376,14 +422,30 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
       toolBody = '<div class="tool-block-body"><pre class="tool-output-pre">' + esc(tl.output) + '</pre></div>'
       toggle = '<button class="tool-out-toggle" type="button">output</button>'
     }
-    const row = '<div class="tool-block-row"' + attr + '><span class="tool-block-name">' + esc(tl.name) + '</span>' + errBadge + cmd + go + toggle + '</div>'
+    const row =
+      '<div class="tool-block-row"' +
+      attr +
+      '><span class="tool-block-name">' +
+      esc(tl.name) +
+      '</span>' +
+      errBadge +
+      cmd +
+      go +
+      toggle +
+      '</div>'
     let errPanel = ''
     if (!tl.ok && tl.error) {
       errSeq++
       const anchor = tl.idx != null ? String(tl.idx) : 's' + errSeq
       if (errSink) errSink.push(anchor)
       errPanel =
-        '<div class="tx-error" id="txerr-' + anchor + '"><div class="tx-error-h">⚠ ' + esc(tl.name) + '</div><div class="tx-error-b">' + esc(tl.error) + '</div></div>'
+        '<div class="tx-error" id="txerr-' +
+        anchor +
+        '"><div class="tx-error-h">⚠ ' +
+        esc(tl.name) +
+        '</div><div class="tx-error-b">' +
+        esc(tl.error) +
+        '</div></div>'
     }
     return (
       '<div class="tool-block' +
@@ -455,7 +517,11 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
    * of the turn count and the outline. The mark says where the branch went
    * back to.
    */
-  function renderScopeBlocks(items: Item[], isSub: boolean, marks: TurnMarks = {}): { blocksHtml: string; userTurns: UserTurn[] } {
+  function renderScopeBlocks(
+    items: Item[],
+    isSub: boolean,
+    marks: TurnMarks = {},
+  ): { blocksHtml: string; userTurns: UserTurn[] } {
     const blocks: string[] = []
     // An abandoned run being gathered, and how many prompts are in it.
     let left: string[] = []
@@ -491,7 +557,16 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
     const clsOf = (i: number) => (marks.cls ? ' ' + marks.cls(i) : '')
     const flushRun = () => {
       if (run.length)
-        put('<div class="turn asst toolrun' + runCls + '"><div class="role">Tool calls · ' + run.length + '</div>' + toolsHtml(run) + '</div>', runOff)
+        put(
+          '<div class="turn asst toolrun' +
+            runCls +
+            '"><div class="role">Tool calls · ' +
+            run.length +
+            '</div>' +
+            toolsHtml(run) +
+            '</div>',
+          runOff,
+        )
       run = []
     }
     const markHtml = (tt: TranscriptTurn) => {
@@ -500,7 +575,13 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
         for (let j = 0; j < userTurns.length; j++) if (userTurns[j]!.i <= tt.fork) k = j
         const to =
           k >= 0
-            ? '<button class="tx-mark-jump" type="button" data-k="' + k + '">#' + (k + 1) + ' · ' + esc(clipLine(userTurns[k]!.text, 80)) + '</button>'
+            ? '<button class="tx-mark-jump" type="button" data-k="' +
+              k +
+              '">#' +
+              (k + 1) +
+              ' · ' +
+              esc(clipLine(userTurns[k]!.text, 80)) +
+              '</button>'
             : 'the start'
         return '<div class="tx-mark">Rewound to ' + to + ' · what follows continues from there</div>'
       }
@@ -578,7 +659,6 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
     return { blocksHtml: blocks.join(''), userTurns }
   }
 
-
   return {
     scope(items: Item[], isSub: boolean, sink: string[] | null, marks?: TurnMarks) {
       errSink = sink
@@ -640,7 +720,8 @@ export function wireBlocks(root: HTMLElement, changed: () => void = () => {}): v
 export function renderSession(opts: DrawerOptions): () => void {
   const { drawer, body, detail: d } = opts
   const $ = <T extends Element = HTMLElement>(sel: string) => body.querySelector<T & Element>(sel) as T | null
-  const $$ = <T extends Element = HTMLElement>(sel: string) => Array.from(body.querySelectorAll<T & Element>(sel)) as T[]
+  const $$ = <T extends Element = HTMLElement>(sel: string) =>
+    Array.from(body.querySelectorAll<T & Element>(sel)) as T[]
   const byId = (id: string) => document.getElementById(id)
   const s = d.session
   const allTurns = d.transcript.turns
@@ -698,12 +779,28 @@ export function renderSession(opts: DrawerOptions): () => void {
     scopeOfTurn[i] = key
   })
 
-  type Scope = { key: string; agentType?: string; description?: string; toolUseId?: string; blocksHtml: string; userTurns: UserTurn[]; errIds: string[] }
+  type Scope = {
+    key: string
+    agentType?: string
+    description?: string
+    toolUseId?: string
+    blocksHtml: string
+    userTurns: UserTurn[]
+    errIds: string[]
+  }
   const scopes: Scope[] = scopeOrder.map((key) => {
     const errIds: string[] = []
     const r = blocks.scope(scopeItems[key]!, key !== 'main', errIds)
     const m: Partial<SubagentInfo> = key === 'main' ? {} : subMeta[key] || {}
-    return { key, agentType: m.agentType, description: m.description, toolUseId: m.toolUseId, blocksHtml: r.blocksHtml, userTurns: r.userTurns, errIds }
+    return {
+      key,
+      agentType: m.agentType,
+      description: m.description,
+      toolUseId: m.toolUseId,
+      blocksHtml: r.blocksHtml,
+      userTurns: r.userTurns,
+      errIds,
+    }
   })
   const scopeByKey: Record<string, Scope> = {}
   for (const sc of scopes) scopeByKey[sc.key] = sc
@@ -742,9 +839,21 @@ export function renderSession(opts: DrawerOptions): () => void {
   }
   const SCOPE_SHOWN = 3
   const scopeExtra = scopes.length - SCOPE_SHOWN
-  const moreBtn = scopeExtra > 0 ? '<button class="tx-scope-more" type="button" data-more="+' + scopeExtra + ' more">+' + scopeExtra + ' more</button>' : ''
+  const moreBtn =
+    scopeExtra > 0
+      ? '<button class="tx-scope-more" type="button" data-more="+' +
+        scopeExtra +
+        ' more">+' +
+        scopeExtra +
+        ' more</button>'
+      : ''
   const scopeBar = hasSub
-    ? '<div class="tx-scopes' + (scopeExtra > 0 ? ' collapsed' : '') + '">' + scopes.map((sc, i) => scopeBtnHtml(sc, i >= SCOPE_SHOWN)).join('') + moreBtn + '</div>'
+    ? '<div class="tx-scopes' +
+      (scopeExtra > 0 ? ' collapsed' : '') +
+      '">' +
+      scopes.map((sc, i) => scopeBtnHtml(sc, i >= SCOPE_SHOWN)).join('') +
+      moreBtn +
+      '</div>'
     : ''
 
   function outlineListHtml(uts: UserTurn[]): string {
@@ -768,7 +877,9 @@ export function renderSession(opts: DrawerOptions): () => void {
   const OUTLINE_SEARCH_MIN = 10
   function outlineHtml(uts: UserTurn[]): string {
     const search =
-      uts.length > OUTLINE_SEARCH_MIN ? '<div class="tx-ol-search"><input class="tx-ol-search-input" type="text" placeholder="Filter turns…" /></div>' : ''
+      uts.length > OUTLINE_SEARCH_MIN
+        ? '<div class="tx-ol-search"><input class="tx-ol-search-input" type="text" placeholder="Filter turns…" /></div>'
+        : ''
     return search + '<div class="tx-ol-list">' + outlineListHtml(uts) + '</div>'
   }
   function filterOutline(q: string) {
@@ -822,7 +933,9 @@ export function renderSession(opts: DrawerOptions): () => void {
 
   function subPaneHeader(sc: Scope): string {
     if (sc.key === 'main') return ''
-    const back = sc.toolUseId ? '<button class="tx-sub-back" type="button" data-agent="' + esc(sc.key) + '">↩ back to spawning call</button>' : ''
+    const back = sc.toolUseId
+      ? '<button class="tx-sub-back" type="button" data-agent="' + esc(sc.key) + '">↩ back to spawning call</button>'
+      : ''
     return (
       '<div class="tx-sub-head"><span class="tx-spawn-ico">🤖</span> <b>' +
       esc(sc.agentType || 'subagent') +
@@ -900,13 +1013,15 @@ export function renderSession(opts: DrawerOptions): () => void {
         pane.innerHTML =
           '<div class="fc-hint">Grouped by file · click a file to see its diff, where edits are headed by the prompt that drove them (▸ is the agent’s note) · → opens the transcript.</div>' +
           filesHtml(prepared, allTurns)
-        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-head'))) b.onclick = () => b.parentElement?.classList.toggle('collapsed')
+        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-head')))
+          b.onclick = () => b.parentElement?.classList.toggle('collapsed')
         for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-rows-more')))
           b.onclick = () => {
             b.previousElementSibling?.classList.add('on')
             b.style.display = 'none'
           }
-        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-jump'))) b.onclick = () => jumpToIntent(parseInt(b.getAttribute('data-u') || '-1', 10))
+        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-jump')))
+          b.onclick = () => jumpToIntent(parseInt(b.getAttribute('data-u') || '-1', 10))
         for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.msg-more')))
           b.onclick = () => {
             const on = b.previousElementSibling?.classList.toggle('on')
@@ -1265,7 +1380,9 @@ export function renderSession(opts: DrawerOptions): () => void {
   for (const b of $$('.tx-sub-back'))
     b.onclick = () => {
       const agent = b.getAttribute('data-agent') || ''
-      const call = $$('.tx-spawn, .tool-block.agent .tool-block-row').find((el) => el.getAttribute('data-agent') === agent)
+      const call = $$('.tx-spawn, .tool-block.agent .tool-block-row').find(
+        (el) => el.getAttribute('data-agent') === agent,
+      )
       switchScope(call?.closest('.tx-scope-pane')?.getAttribute('data-scope') || 'main')
       requestAnimationFrame(() => {
         if (!call) return

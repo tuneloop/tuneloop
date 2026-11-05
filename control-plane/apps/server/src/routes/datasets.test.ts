@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { publishSnapshot } from '@tuneloop/cp-store'
+import { publishSnapshot, replaceSignals } from '@tuneloop/cp-store'
 import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 let h: Harness
@@ -48,7 +48,12 @@ async function chooseSandbox(who: Session) {
   const res = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
-    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test', miningModel: 'bedrock/claude-opus-5-5' },
+    payload: {
+      provider: 'modal',
+      modalTokenId: 'ak-test',
+      modalTokenSecret: 'as-test',
+      miningModel: 'bedrock/claude-opus-5-5',
+    },
   })
   if (res.statusCode !== 200) throw new Error(`choosing a sandbox failed: ${res.statusCode} ${res.body}`)
 }
@@ -90,39 +95,252 @@ afterAll(async () => {
   await h?.close()
 })
 
+const DAY = 86_400_000
+const daysAgo = (n: number) => new Date(Date.now() - n * DAY).toISOString()
+
 describe('creating a dataset', () => {
-  it('queues it for mining, with its window and whose sessions', async () => {
-    const before = Date.now()
-    const res = await create(owner, { name: 'Explore vs implement', size: 30, days: 30, owners: [member.userId] })
+  it('queues it for mining, with the range its sessions started in', async () => {
+    const since = daysAgo(30)
+    const until = daysAgo(2)
+    const res = await create(owner, { name: 'Explore vs implement', size: 30, since, until })
     expect(res.statusCode).toBe(201)
     const { dataset } = res.json()
     expect(dataset).toMatchObject({
       name: 'Explore vs implement',
       size: 30,
       status: 'queued',
-      owners: [member.userId],
-      until: null,
+      since,
+      until,
+      filters: null,
+      round: 1,
+      shortReason: null,
+      reused: 0,
       sessions: 0,
       candidates: 0,
       createdBy: { id: owner.userId, email: 'owner@datasets.test' },
     })
-    const since = new Date(dataset.since).getTime()
-    expect(Math.abs(since - (before - 30 * 86_400_000))).toBeLessThan(60_000)
-
     const row = await h.db.get<{ org_id: string }>(`SELECT org_id FROM datasets WHERE id = $1`, [dataset.id])
     expect(row?.org_id).toBe(owner.orgId)
   })
 
-  it('takes everyone and all time when it names neither', async () => {
-    const res = await create(admin, { name: 'Everything', size: 60 })
+  it('takes all time when it names no range, and an open end when it names no until', async () => {
+    let res = await create(admin, { name: 'Everything', size: 60 })
     expect(res.statusCode).toBe(201)
-    expect(res.json().dataset).toMatchObject({ since: null, until: null, owners: null })
+    expect(res.json().dataset).toMatchObject({ since: null, until: null })
+    res = await create(admin, { name: 'Lately', size: 60, since: daysAgo(7) })
+    expect(res.json().dataset).toMatchObject({ until: null })
   })
 
-  it('refuses a person from outside the organization, and a size of nothing', async () => {
-    expect((await create(owner, { name: 'x', size: 30, owners: [rival.userId] })).statusCode).toBe(400)
+  it('refuses a size of nothing, no name, and a range that ends before it starts', async () => {
     expect((await create(owner, { name: 'x', size: 0 })).statusCode).toBe(400)
     expect((await create(owner, { name: '', size: 30 })).statusCode).toBe(400)
+    expect((await create(owner, { name: 'x', size: 30, since: daysAgo(1), until: daysAgo(3) })).statusCode).toBe(400)
+  })
+})
+
+/**
+ * A published configuration that serves the mining model `chooseSandbox`
+ * picked, with these signals; `signals` absent publishes none, which the
+ * gateway's compiler leaves out when they are its seed.
+ */
+async function publishSignals(who: Session, signals?: unknown[]) {
+  const credential = { kind: 'bedrock_bearer', token: { nonce: '00', ciphertext: '00', key_version: 1 } }
+  await publishSnapshot(h.db, {
+    orgId: who.orgId,
+    compiled: {
+      providers: [{ id: 'bedrock', type: 'bedrock', credential, models: ['claude-opus-5-5'] }],
+      ...(signals ? { signals } : {}),
+    },
+    publishedBy: who.userId,
+    label: null,
+  })
+}
+
+const SIGNALS = [
+  {
+    name: 'task_type',
+    method: 'llm',
+    description: '',
+    values: [{ name: 'coding:plan' }, { name: 'coding:implement' }, { name: 'coding:debug' }],
+  },
+  { name: 'complexity', method: 'llm', description: '', values: [{ name: 'routine' }, { name: 'substantial' }] },
+  { name: 'repo', method: 'header', description: '' },
+]
+
+/** A session as the rebuild leaves it, started `days` ago, its document written. */
+async function session(orgId: string, id: string, days: number) {
+  await h.db.run(
+    `INSERT INTO sessions (org_id, session_id, source, first_request_at, last_request_at, started_at)
+     VALUES ($1, $2, 'claude-code', now() - make_interval(days => $3), now() - make_interval(days => $3),
+             now() - make_interval(days => $3))`,
+    [orgId, id, days],
+  )
+  await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, '\\x1f8b'::bytea)`, [orgId, id])
+}
+
+/** A task frozen from `sessionId`, with these labels. */
+function frozenTask(orgId: string, id: string, sessionId: string, labels: Record<string, string>) {
+  return h.db.run(
+    `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
+                           spec_version, sandbox, host, frozen_by)
+     VALUES ($1, $2, $3, 1, 'h', $4, $5, $6, 'acme/api', 1, $7, '{}', 'freeze v1')`,
+    [
+      orgId,
+      id,
+      `key-${id}`,
+      sessionId,
+      labels.task_type,
+      JSON.stringify(labels),
+      JSON.stringify({ input: `${id}: make the plan\nand more` }),
+    ],
+  )
+}
+
+describe('filtering by signals', () => {
+  beforeAll(async () => {
+    await publishSignals(owner, SIGNALS)
+  })
+
+  it('keeps filters on published signals: declared values, and header values typed in full', async () => {
+    const filters = { task_type: ['coding:plan', 'coding:debug'], repo: ['acme/api'] }
+    const res = await create(owner, { name: 'Plans', size: 10, filters })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().dataset.filters).toEqual(filters)
+  })
+
+  it('trims a typed header value, as the gateway trims the header', async () => {
+    const res = await create(owner, { name: 'Trimmed', size: 10, filters: { repo: ['  acme/api '] } })
+    expect(res.json().dataset.filters).toEqual({ repo: ['acme/api'] })
+  })
+
+  it('refuses a signal not published, a value not declared, no values, and a header value never recorded', async () => {
+    for (const filters of [
+      { team: ['core'] },
+      { task_type: ['coding:review'] },
+      { task_type: [] },
+      { repo: ['x'.repeat(201)] },
+      { repo: ['acme/é'] },
+      { repo: ['   '] },
+    ]) {
+      const res = await create(owner, { name: 'Refused', size: 10, filters })
+      expect(res.statusCode, JSON.stringify(filters)).toBe(400)
+    }
+  })
+})
+
+describe('reusing frozen tasks', () => {
+  beforeAll(async () => {
+    await session(owner.orgId, 's_new', 1)
+    await session(owner.orgId, 's_old', 40)
+    await session(rival.orgId, 's_rival', 1)
+    await frozenTask(owner.orgId, 'tr-plan', 's_new', { task_type: 'coding:plan', complexity: 'routine' })
+    await frozenTask(owner.orgId, 'tr-impl', 's_new', { task_type: 'coding:implement', complexity: 'routine' })
+    await frozenTask(owner.orgId, 'tr-old', 's_old', { task_type: 'coding:plan', complexity: 'routine' })
+    await frozenTask(rival.orgId, 'tr-rival', 's_rival', { task_type: 'coding:plan', complexity: 'routine' })
+  })
+
+  const pool = (who: Session, query = '') => as(h.app, who, { method: 'GET', url: `/api/datasets/pool${query}` })
+  const datasetsOf = async (orgId: string) =>
+    Number((await h.db.get<{ n: string }>(`SELECT count(*) AS n FROM datasets WHERE org_id = $1`, [orgId]))!.n)
+
+  it("lists the frozen tasks whose sessions started in the range, and no other organization's", async () => {
+    const res = await pool(owner, `?since=${encodeURIComponent(daysAgo(30))}`)
+    expect(res.statusCode).toBe(200)
+    const { tasks } = res.json()
+    expect(tasks.map((t: { id: string }) => t.id).sort()).toEqual(['tr-impl', 'tr-plan'])
+    expect(tasks.find((t: { id: string }) => t.id === 'tr-plan')).toMatchObject({
+      title: 'tr-plan: make the plan',
+      taskType: 'coding:plan',
+      labels: { task_type: 'coding:plan', complexity: 'routine' },
+      repo: 'acme/api',
+      sessionId: 's_new',
+    })
+    expect(
+      (await pool(owner))
+        .json()
+        .tasks.map((t: { id: string }) => t.id)
+        .sort(),
+    ).toEqual(['tr-impl', 'tr-old', 'tr-plan'])
+  })
+
+  it('lists the published signals, each llm one with its declared values', async () => {
+    const { signals } = (await pool(owner)).json()
+    expect(signals).toEqual([
+      { name: 'task_type', method: 'llm', values: ['coding:plan', 'coding:implement', 'coding:debug'] },
+      { name: 'complexity', method: 'llm', values: ['routine', 'substantial'] },
+      { name: 'repo', method: 'header', values: [] },
+    ])
+  })
+
+  it('leaves out a synthetic session and the tasks frozen from it', async () => {
+    await session(owner.orgId, 's_replay', 1)
+    await h.db.run(`UPDATE sessions SET synthetic = 'replay' WHERE org_id = $1 AND session_id = 's_replay'`, [
+      owner.orgId,
+    ])
+    await frozenTask(owner.orgId, 'tr-replay', 's_replay', { task_type: 'coding:plan', complexity: 'routine' })
+    const body = (await pool(owner, `?since=${encodeURIComponent(daysAgo(30))}`)).json()
+    expect(body.tasks.map((t: { id: string }) => t.id)).not.toContain('tr-replay')
+    expect(body.unmined).toBe(1)
+    const res = await create(owner, { name: 'Replayed', size: 5, tasks: ['tr-replay'] })
+    expect(res.statusCode).toBe(400)
+  })
+
+  it('says how many sessions in the range no dataset has picked yet', async () => {
+    expect((await pool(owner, `?since=${encodeURIComponent(daysAgo(30))}`)).json().unmined).toBe(1)
+    expect((await pool(owner)).json().unmined).toBe(2)
+  })
+
+  it('is for owners and admins, as datasets are', async () => {
+    expect((await pool(member)).statusCode).toBe(403)
+  })
+
+  it('holds the reused tasks it was sent, and mines the rest', async () => {
+    const res = await create(owner, {
+      name: 'Plans, reused',
+      size: 5,
+      since: daysAgo(30),
+      filters: { task_type: ['coding:plan'] },
+      tasks: ['tr-plan'],
+    })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().dataset).toMatchObject({ status: 'queued', tasks: 1, reused: 1 })
+    const row = await h.db.get<{ round_started_with: number }>(
+      `SELECT round_started_with FROM datasets WHERE id = $1`,
+      [res.json().dataset.id],
+    )
+    expect(row?.round_started_with).toBe(1)
+  })
+
+  it('is done at once when the reused tasks fill it, needing neither GitHub nor sandboxes', async () => {
+    const pooled = await signup(h.app, { email: 'owner@pooled-datasets.test', orgName: 'Pooled Datasets Co' })
+    await session(pooled.orgId, 's_pooled', 1)
+    await frozenTask(pooled.orgId, 'tr-pooled', 's_pooled', { task_type: 'coding:plan', complexity: 'routine' })
+    const res = await create(pooled, { name: 'From the pool', size: 1, tasks: ['tr-pooled'] })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().dataset).toMatchObject({ status: 'done', tasks: 1, reused: 1 })
+    expect((await create(pooled, { name: 'Mined', size: 2, tasks: ['tr-pooled'] })).statusCode).toBe(409)
+  })
+
+  it("refuses a task its filters or range don't take, or another organization's, and creates nothing", async () => {
+    const before = await datasetsOf(owner.orgId)
+    const plans = { name: 'Refused', size: 5, since: daysAgo(30), filters: { task_type: ['coding:plan'] } }
+    for (const tasks of [['tr-impl'], ['tr-old'], ['tr-rival'], ['tr-nothing']]) {
+      const res = await create(owner, { ...plans, tasks })
+      expect(res.statusCode, tasks[0]).toBe(400)
+    }
+    expect((await create(owner, { name: 'Too many', size: 1, tasks: ['tr-plan', 'tr-impl'] })).statusCode).toBe(400)
+    expect(await datasetsOf(owner.orgId)).toBe(before)
+  })
+})
+
+describe("an organization's signals when its published configuration names none", () => {
+  it('are its own signal rows, the seed it published', async () => {
+    await replaceSignals(h.db, rival.orgId, [
+      { name: 'task_type', method: 'llm', description: '', values: [{ value: 'coding:plan', description: '' }] },
+    ])
+    await publishSignals(rival)
+    const { signals } = (await as(h.app, rival, { method: 'GET', url: '/api/datasets/pool' })).json()
+    expect(signals).toEqual([{ name: 'task_type', method: 'llm', values: ['coding:plan'] }])
   })
 })
 
@@ -189,7 +407,9 @@ describe('what a dataset needs first', () => {
 describe('reading a dataset', () => {
   it('shows how far mining got, and each candidate under the question it was labelled with', async () => {
     const id = (await create(owner, { name: 'Mined', size: 10 })).json().dataset.id
-    await h.db.run(`UPDATE datasets SET status = 'running', fingerprint = 'fp', segmenter_version = 1 WHERE id = $1`, [id])
+    await h.db.run(`UPDATE datasets SET status = 'running', fingerprint = 'fp', segmenter_version = 1 WHERE id = $1`, [
+      id,
+    ])
     await h.db.run(
       `INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at)
        VALUES ($1, $2, 's_done', now()), ($1, $2, 's_in_hand', NULL)`,
@@ -200,7 +420,14 @@ describe('reading a dataset', () => {
         `INSERT INTO tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns,
                                     task_type, labels, first_prompt, fingerprint, segmenter_version)
          VALUES ($1, $2, 'main', $3, $3, 2, $4, $5, 'add the endpoint', $6, 1)`,
-        [owner.orgId, session, first, taskType, JSON.stringify({ task_type: taskType, complexity: 'routine' }), fingerprint],
+        [
+          owner.orgId,
+          session,
+          first,
+          taskType,
+          JSON.stringify({ task_type: taskType, complexity: 'routine' }),
+          fingerprint,
+        ],
       )
     await candidate('s_done', 'r1', 'fp', 'coding:implement')
     await candidate('s_done', 'r2', 'fp', 'coding:explore')
@@ -212,7 +439,9 @@ describe('reading a dataset', () => {
     expect(res.statusCode).toBe(200)
     const body = res.json()
     expect(body.dataset).toMatchObject({ status: 'running', sessions: 2, segmented: 1, candidates: 2 })
-    expect(body.progress.map((c: { firstRequestId: string; taskType: string }) => [c.firstRequestId, c.taskType])).toEqual([
+    expect(
+      body.progress.map((c: { firstRequestId: string; taskType: string }) => [c.firstRequestId, c.taskType]),
+    ).toEqual([
       ['r1', 'coding:implement'],
       ['r2', 'coding:explore'],
     ])
@@ -331,7 +560,10 @@ describe('what mining made after candidates', () => {
 describe("a dataset's tasks", () => {
   it('lists the tasks frozen into it, with their titles, and counts them by type', async () => {
     const id = (await create(owner, { name: 'Held', size: 5 })).json().dataset.id
-    await h.db.run(`UPDATE datasets SET status = 'ready', fingerprint = 'fp_held', segmenter_version = 1 WHERE id = $1`, [id])
+    await h.db.run(
+      `UPDATE datasets SET status = 'ready', fingerprint = 'fp_held', segmenter_version = 1 WHERE id = $1`,
+      [id],
+    )
     const freeze = (task: string, first: string, type: string, input: string, verdict: string) =>
       h.db.run(
         `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
@@ -345,7 +577,13 @@ describe("a dataset's tasks", () => {
           JSON.stringify({ task_type: type, complexity: 'routine' }),
           JSON.stringify({ input, labels: { task_type: type, complexity: 'routine' }, harness: 'claude-code' }),
           JSON.stringify({
-            source: { session_id: 's_held', agent_id: 'main', first_request_id: first, last_request_id: first, turns: 3 },
+            source: {
+              session_id: 's_held',
+              agent_id: 'main',
+              first_request_id: first,
+              last_request_id: first,
+              turns: 3,
+            },
             verification: { verdict },
           }),
           task === 'tr-held-a' ? '2026-10-01T00:00:00Z' : '2026-10-02T00:00:00Z',
@@ -353,11 +591,16 @@ describe("a dataset's tasks", () => {
       )
     await freeze('tr-held-a', 'h1', 'coding:implement', '\n  Add the users endpoint\nwith paging', 'pass')
     await freeze('tr-held-b', 'h2', 'coding:explore', 'Where is auth checked?', 'pass')
-    await h.db.run(`INSERT INTO tr_task_titles (org_id, task_id, title, produced_by) VALUES ($1, 'tr-held-b', 'Find the auth check', 'titles v1')`, [
-      owner.orgId,
-    ])
+    await h.db.run(
+      `INSERT INTO tr_task_titles (org_id, task_id, title, produced_by) VALUES ($1, 'tr-held-b', 'Find the auth check', 'titles v1')`,
+      [owner.orgId],
+    )
     for (const task of ['tr-held-a', 'tr-held-b']) {
-      await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, $3)`, [owner.orgId, id, task])
+      await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, $3)`, [
+        owner.orgId,
+        id,
+        task,
+      ])
     }
 
     const body = (await as(h.app, owner, { method: 'GET', url: `/api/datasets/${id}` })).json()
@@ -385,11 +628,14 @@ describe("a dataset's tasks", () => {
 
   it('says where each candidate stands in mining, and why one stopped', async () => {
     const id = (await create(owner, { name: 'Standing', size: 5 })).json().dataset.id
-    await h.db.run(`UPDATE datasets SET status = 'ready', fingerprint = 'fp_stand', segmenter_version = 1 WHERE id = $1`, [id])
-    await h.db.run(`INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at) VALUES ($1, $2, 's_stand', now())`, [
-      owner.orgId,
-      id,
-    ])
+    await h.db.run(
+      `UPDATE datasets SET status = 'ready', fingerprint = 'fp_stand', segmenter_version = 1 WHERE id = $1`,
+      [id],
+    )
+    await h.db.run(
+      `INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at) VALUES ($1, $2, 's_stand', now())`,
+      [owner.orgId, id],
+    )
     for (const [first, type] of [
       ['p1', 'coding:implement'],
       ['p2', 'coding:explore'],
@@ -410,14 +656,19 @@ describe("a dataset's tasks", () => {
         [owner.orgId, snapshotKey('s_stand', first, first, type), first, type, status, JSON.stringify(reasons)],
       )
     await snapshot('p1', 'coding:implement', 'ok', [])
-    await snapshot('p2', 'coding:explore', 'dropped', ['the session recorded no start (rebuilt before parse version 4?)'])
+    await snapshot('p2', 'coding:explore', 'dropped', [
+      'the session recorded no start (rebuilt before parse version 4?)',
+    ])
     await h.db.run(
       `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
                              spec_version, sandbox, host, frozen_by)
        VALUES ($1, 'tr-stand', $2, 1, 'h', 's_stand', 'coding:implement', '{}', 'acme/api', 1, '{}', '{}', 'freeze v1')`,
       [owner.orgId, taskKeyOf('s_stand', 'p1', 'p1', 'coding:implement')],
     )
-    await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, 'tr-stand')`, [owner.orgId, id])
+    await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, 'tr-stand')`, [
+      owner.orgId,
+      id,
+    ])
 
     const body = (await as(h.app, admin, { method: 'GET', url: `/api/datasets/${id}` })).json()
     const stood = (first: string) => body.progress.find((p: { firstRequestId: string }) => p.firstRequestId === first)
@@ -440,6 +691,7 @@ describe("a dataset's tasks", () => {
       droppedBy: null,
       verdictSummary: null,
       taskId: null,
+      reused: false,
     })
     expect(stood('p3')).toMatchObject({ stage: 'snapshot', status: 'waiting', ended: false, reasons: [] })
     expect(body).not.toHaveProperty('candidates')
@@ -460,7 +712,13 @@ describe('what mining spent', () => {
                                response_bytes, record, cost_usd)
          VALUES ($1, $2, $3, 'user', now(), 'tl_sk_', 'bedrock', 'u', 'm', '/v1/messages', true, 200, 1, 'provider',
                  1, 1, $4, $5)`,
-        [`spent-${++n}`, owner.orgId, keyId, JSON.stringify({ request_headers: { 'x-tuneloop-dataset': dataset } }), cost],
+        [
+          `spent-${++n}`,
+          owner.orgId,
+          keyId,
+          JSON.stringify({ request_headers: { 'x-tuneloop-dataset': dataset } }),
+          cost,
+        ],
       )
     await called(mining, id, 0.25)
     await called(mining, id, 0.5)
