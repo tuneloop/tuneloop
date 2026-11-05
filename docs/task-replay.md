@@ -1023,12 +1023,6 @@ stub is used so the test spends no money.
   after this one.
 - **A history over the window is cut, not compacted, for now** (§12,
   step 2).
-- **Every harness hands its calls to `hook.py`** (§5.2), in Claude Code's
-  shape, rather than the opencode plugin and the pi extension each speaking
-  the environment agent's protocol: one implementation of playback, reads
-  and stand-ins.
-- **The task repo's own harness config reaches the candidate**, as a
-  developer's would, with the model pinned whatever it says (§5.2).
 
 **Proposed, for confirmation.** Each has a recommendation, and the plan above
 assumes it:
