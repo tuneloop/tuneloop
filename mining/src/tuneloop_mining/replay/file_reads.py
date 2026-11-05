@@ -3,7 +3,8 @@ Reads of one file outside the checkouts (docs/task-replay.md §5.3): what the re
 and what a read of it gets back.
 
 A recorded read places lines when they can be known by number: a Read (its result numbers them: Claude Code's and
-opencode's formats, `session.numbered_lines`), or a plain shell read whose lines follow from the command (`cat f`,
+opencode's formats, `session.numbered_lines`; pi's is the file's own text from its offset, `_pi_lines`), or a plain
+shell read whose lines follow from the command (`cat f`,
 `head -n N f`, `sed -n 'A,Bp' f`) and whose output its harness can't have cut. The end of a file is known only from a
 read that came back with fewer lines than it asked for. Every read the replay may play back shows the file as it was at
 the task's start (`draft.captured`), so their lines join.
@@ -30,6 +31,9 @@ READ_LIMIT = 2000  # lines a Read with no limit shows (Claude Code's and opencod
 SHELL_CLIP = 10_000  # characters: a shell read's output this long may have been cut by its harness
 _CUT = re.compile(r"truncated", re.I)  # what a harness's cut says, in any of its wordings
 _SED = re.compile(r"^(\d+)(?:,(\d+|\$))?p$")
+_PI_NOTE = re.compile(
+    r"\n\n\[(?:Showing lines \d+-\d+ of \d+[^\]\n]*|\d+ more lines in file)\. Use offset=\d+ to continue\.\]$"
+)
 _OPERATORS = set("|&;<>()")
 
 
@@ -78,6 +82,21 @@ def _expand(path: str, home: str | None) -> str:
     return os.path.normpath(path) if path.startswith("/") else path
 
 
+def _pi_lines(output: str, offset) -> tuple[dict[int, str], int | None] | None:
+    """The lines a pi read showed, and the file's last line when it reached the end. pi (1.5.0,
+    `dist/core/tools/read.js`) gives the file's lines as they are from `offset` (1-indexed), and after a blank line
+    a note only when it stopped early: its own cut (`[Showing lines A-B of T. …]`) or the limit asked
+    (`[R more lines in file. …]`). A line too long to show is a note alone, and places nothing."""
+    if output.startswith("[Line "):
+        return None
+    note = _PI_NOTE.search(output)
+    rows = (output[: note.start()] if note else output).split("\n")
+    if not note and rows[-1] == "":
+        rows.pop()  # the file's last newline
+    first = offset if isinstance(offset, int) and offset > 0 else 1
+    return {first + i: row for i, row in enumerate(rows)}, None if note else first + len(rows) - 1
+
+
 def recorded(call: dict, home: str | None) -> tuple[str, dict[int, str], int | None] | None:
     """(path, lines by number, its last line when the read reached the end) of a recorded call that read one file
     and placed its lines; None for any other call, a failed one, or one whose output may have been cut."""
@@ -93,13 +112,17 @@ def recorded(call: dict, home: str | None) -> tuple[str, dict[int, str], int | N
             return None
         args = args if isinstance(args, dict) else {}
         raw = next((args[k] for k in ("file_path", "filePath", "path") if isinstance(args.get(k), str)), None)
+        if not raw or not (path := _expand(raw, home)).startswith("/"):
+            return None
+        if "path" in args and not {"file_path", "filePath"} & set(args):  # pi's read: the file's own text
+            got = _pi_lines(output, args.get("offset"))
+            return (path, *got) if got else None
         shown, total = numbered_lines(output, "opencode" if "<type>file</type>" in output else "")
-        if not raw or not shown:
+        if not shown:
             return None
         asked = args.get("limit") if isinstance(args.get("limit"), int) and args["limit"] > 0 else READ_LIMIT
         end = total if total is not None else shown[-1][0] if len(shown) < asked else None
-        path = _expand(raw, home)
-        return (path, dict(shown), end) if path.startswith("/") else None
+        return path, dict(shown), end
     read = shell_read(str(call.get("input") or ""))
     if read is None or len(output) >= SHELL_CLIP or _CUT.search(output):
         return None

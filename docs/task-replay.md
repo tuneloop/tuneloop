@@ -427,9 +427,11 @@ Four things change:
 
   A file's end is known only from a read that came back short. Any other
   command over such a file goes to the model, which is told the lines known.
-  Only Claude Code's and opencode's Read formats are parsed. A Read in any
-  other format (pi's is unchecked) is recorded but places no lines, so the
-  model decides it as before.
+  Claude Code's and opencode's Read results number their lines. pi's is the
+  file's own text from its offset, followed by a note only when it stopped
+  early (pi 1.5.0's `read.js`; a prod read came back byte for byte the file).
+  A Read in any other format is recorded but places no lines, so the model
+  decides it as before.
 - It runs in the worker rather than in a sidecar, so several cells' agents
   share one process; each keeps its own state.
 - Its model is asked through the gateway (`llm.Model`, tagged as the cell's

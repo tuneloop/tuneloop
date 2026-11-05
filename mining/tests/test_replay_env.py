@@ -494,6 +494,22 @@ class OutsideFileReads(unittest.TestCase):
         self.task(rec({"filePath": f}, raw, kind="outside-files", tool="read", shell=False))
         self.assertEqual(self.read(f), {"decision": "respond", "text": "alpha\nbeta\n"})
 
+    def test_a_pi_read_is_the_files_own_text_and_a_note_says_where_it_stopped(self):
+        """pi 1.5.0's read (`dist/core/tools/read.js`): the lines as they are, from `offset` (1-indexed), and a note
+        after a blank line only when it stopped before the end. Seen whole on prod, byte for byte the file."""
+        f, g, h = f"{MEMORY}/whole.md", f"{MEMORY}/limited.md", f"{MEMORY}/offset.md"
+        pi = lambda args, out: rec(args, out, kind="outside-files", tool="read", shell=False)  # noqa: E731
+        self.task(
+            pi({"path": f}, "alpha\nbeta\n"),
+            pi({"path": g, "limit": 2}, "x\ny\n\n[3 more lines in file. Use offset=3 to continue.]"),
+            pi({"path": h, "offset": 5, "limit": 1}, "five\n\n[Showing lines 5-5 of 9. Use offset=6 to continue.]"),
+        )
+        self.assertEqual(self.read(f), {"decision": "respond", "text": "alpha\nbeta\n"})
+        self.assertEqual(self.read(g, limit=2), {"decision": "respond", "text": "x\ny\n"})
+        self.assertEqual(self.read(g)["decision"], "related", "it stopped early: more lines are there")
+        self.assertEqual(self.read(h, offset=5, limit=1), {"decision": "respond", "text": "five\n"})
+        self.assertEqual(self.asked, [])
+
     def test_a_command_the_rules_cannot_settle_is_told_which_lines_are_known(self):
         f, g, here = f"{MEMORY}/user.md", f"{MEMORY}/all.md", "/Users/dev/notes/staged.md"
         self.task(read_rec(f, ["a", "b"], limit=2), read_rec(g, ["c"]), read_rec(here, ["d"]))
