@@ -125,7 +125,7 @@ def test_a_fetch_is_taken_offline_wherever_it_is_on_the_line():
     chained = step(
         call("Bash", "shell", {"command": "cd /r && git fetch -q origin && git worktree add .claude/worktrees/x -b x"})
     )
-    assert chained["command"] == "cd /r && __tr_fetched && git worktree add .claude/worktrees/x -b x"
+    assert chained["command"] == "cd /r && __tr_fetched ; git worktree add .claude/worktrees/x -b x"
     assert chained["fetch"] is True
     piped = step(
         call("Bash", "shell", {"command": "git -C /r fetch origin main 2>&1 | tail -3; git log -1 origin/main"})
@@ -140,7 +140,7 @@ def test_only_the_part_of_a_line_that_goes_out_is_left_out():
     add …`, `gh pr view && git merge-base …`). That part becomes `true`, as it succeeded; a heredoc it read stays its
     input, never commands."""
     s = step(call("Bash", "shell", {"command": "gh pr view 94 --json state && git merge-base --is-ancestor a b"}))
-    assert s["command"] == "true && git merge-base --is-ancestor a b"
+    assert s["command"] == "true ; git merge-base --is-ancestor a b"
     body = step(
         call("Bash", "shell", {"command": "gh pr comment 9 --body-file - <<'EOF'\nrm -rf src\nEOF\npython3 fix.py"})
     )
@@ -149,6 +149,36 @@ def test_only_the_part_of_a_line_that_goes_out_is_left_out():
     assert step(call("Bash", "shell", {"command": "gh pr list | head -3"}))["kind"] == "skip", "the rest only reads"
     failed = step(call("Bash", "shell", {"command": "gh pr view 9 && git status"}, "boom", is_error=True))
     assert failed["kind"] == "skip", "a line that failed: which part did isn't known"
+
+
+def test_a_line_that_succeeded_runs_every_part_it_ran():
+    """Its recording succeeded, so each part of `a && b && c` ran: one that fails here (a command the sandbox
+    lacks) no longer stops the rest. A `cd` still does: the rest would run elsewhere."""
+    s = step(
+        call("Bash", "shell", {"command": "cd /r && git log -3 main && git worktree add x -b x origin/main && ls"})
+    )
+    assert s["command"] == "cd /r && git log -3 main ; git worktree add x -b x origin/main ; ls"
+    assert s["sequenced"] is True
+    for kept, why in (
+        ("make || true && ./run", "with `||`, success doesn't say which side ran"),
+        ("(a && b) ; c", "inside a subshell"),
+        ("echo 'a && b'", "quoted"),
+        ("cat <<EOF\na && b\nEOF\n", "a heredoc's body"),
+        ("pushd sub && make gen", "after a pushd"),
+    ):
+        got = step(call("Bash", "shell", {"command": kept}))
+        assert got["command"] == kept and "sequenced" not in got, why
+    nested = step(call("Bash", "shell", {"command": "x=$(a && b) && python3 c.py"}))
+    assert nested["command"] == "x=$(a && b) ; python3 c.py"
+    failed = step(call("Bash", "shell", {"command": "a && python3 b.py"}, "boom", is_error=True))
+    assert failed["command"] == "a && python3 b.py", "which part failed isn't known"
+
+
+def test_a_codex_line_whose_exit_wasnt_printed_keeps_its_ands():
+    s = step(codex_call("exec_command", "shell", {"cmd": "a && python3 b.py"}), CODEX)
+    assert s["command"] == "a && python3 b.py"
+    ran = step(codex_call("exec_command", "shell", {"cmd": "a && python3 b.py"}, "ok", exit_code=0), CODEX)
+    assert ran["command"] == "a ; python3 b.py"
 
 
 def test_a_line_ending_in_grep_may_exit_1_as_the_harness_counts_it():
@@ -188,7 +218,7 @@ def test_credentials_are_redacted_not_skipped_and_credential_stores_are_skipped(
 def test_checks_are_skipped_unless_asked_for_and_a_line_keeps_what_else_it_does():
     assert step(call("Bash", "shell", {"command": "cargo test -p core"}))["kind"] == "skip"
     assert step(call("Bash", "shell", {"command": "cargo test -p core"}), checks=True)["kind"] == "shell"
-    assert step(call("Bash", "shell", {"command": "chmod +x s.sh && cargo test"}))["command"] == "chmod +x s.sh && true"
+    assert step(call("Bash", "shell", {"command": "chmod +x s.sh && cargo test"}))["command"] == "chmod +x s.sh ; true"
     failed = call("Bash", "shell", {"command": "chmod +x s.sh && cargo test"}, "test failed", is_error=True)
     assert step(failed)["command"] == "chmod +x s.sh && cargo test"
 

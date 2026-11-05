@@ -274,6 +274,67 @@ def _offline(cmd: str) -> tuple[str, bool] | None:
     return (out, fetched) if kept else None
 
 
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+
+
+def _operators(cmd: str) -> list[tuple[int, str]]:
+    """The line's top-level operators (`&&`, `||`, `;`, `|`, newline) and where each is: outside quotes, heredoc
+    bodies, `(…)`, `{…}` and `$(…)`."""
+    out, quote, depth, pending, i, n = [], None, 0, [], 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            quote = None if ch == quote else quote
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "\\":
+            i += 2
+            continue
+        elif ch == "<" and (m := _HEREDOC.match(cmd, i)):
+            pending.append(m.group(2))
+            i = m.end()
+            continue
+        elif ch in "({":
+            depth += 1
+        elif ch in ")}":
+            depth = max(depth - 1, 0)
+        elif ch == "\n" and pending:
+            for word in pending:  # each body, up to its delimiter line
+                end = re.compile(rf"^[ \t]*{re.escape(word)}[ \t]*$", re.M).search(cmd, i + 1)
+                i = end.end() if end else n
+            pending = []
+            continue
+        elif depth == 0 and cmd[i : i + 2] in ("&&", "||"):
+            out.append((i, cmd[i : i + 2]))
+            i += 2
+            continue
+        elif depth == 0 and ch in ";|\n":
+            out.append((i, ch))
+        i += 1
+    return out
+
+
+def _sequenced(cmd: str) -> str:
+    """A line whose recording succeeded, as it ran: each part of `a && b && c` ran and succeeded, so each top-level
+    `&&` is `;`, and a part that fails here (a command or a network the sandbox lacks) no longer stops the rest. Not
+    after a `cd` or `pushd` (the rest would run somewhere else), nor in a line with a top-level `||` (success doesn't
+    say which side ran)."""
+    ops = _operators(cmd)
+    if any(op == "||" for _, op in ops):
+        return cmd
+    out = cmd
+    for at, op in reversed(ops):  # from the end, so earlier places hold
+        if op != "&&":
+            continue
+        before = max((p + len(o) for p, o in ops if p < at), default=0)
+        if rules.words(cmd[before:at])[:1] not in (["cd"], ["pushd"]):
+            out = out[:at] + ";" + out[at + 2 :]
+    return out
+
+
 def _shell(call: Call, ctx: Context) -> dict:
     cmd = command_of(call)
     if not cmd.strip():
@@ -303,9 +364,11 @@ def _shell(call: Call, ctx: Context) -> dict:
     timeout = min(int(ms / 1000 * 2) if isinstance(ms, (int, float)) and ms > 0 else 360, 1800)
     workdir = _workdir(call)
     command = f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd
+    succeeded = not call.is_error and not (call.parent and call.exit_code is None)
+    sequenced = _sequenced(command) if succeeded else command
     step = {
         "kind": "shell",
-        "command": command,
+        "command": sequenced,
         "error": call.is_error,
         "time": when(call.ts),
         "timeout": max(timeout, 120),
@@ -313,6 +376,8 @@ def _shell(call: Call, ctx: Context) -> dict:
     }
     if fetched:
         step["fetch"] = True  # build_plan names the tips (`fetch_tips`)
+    if sequenced != command:
+        step["sequenced"] = True
     last = rules.words((segments(cmd) or [""])[-1])
     if last and last[0] in _NO_MATCH_IS_OK:
         step["ok_codes"] = [0, 1]
