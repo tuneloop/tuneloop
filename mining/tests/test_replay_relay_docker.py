@@ -4,17 +4,17 @@ worker can reach, and the hook's call reaches the cell's environment agent in
 the worker (docs/task-replay.md §5.1, §13)."""
 
 import json
+import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from test_sandbox_fakes import docker_answers
+import sandbox_under_test as sut
 from tuneloop_mining.replay import relay
 from tuneloop_mining.sandbox.base import Limits
-from tuneloop_mining.sandbox.docker import DockerProvider
 
-IMAGE = "ghcr.io/tuneloop/sandbox:1"  # the base image: Python and curl, as a cell's sandbox has
 pytestmark = pytest.mark.docker
 
 
@@ -47,9 +47,7 @@ def gateway():
 
 @pytest.fixture
 def sandbox():
-    if not docker_answers():
-        pytest.skip("`docker version` did not answer within 5 seconds")
-    sb = DockerProvider().start(IMAGE, limits=Limits(cpu=1, memory_mb=1024, timeout_s=600))
+    sb = sut.provider().start(sut.IMAGE, limits=Limits(cpu=1, memory_mb=1024, timeout_s=600))
     yield sb
     sb.close()
 
@@ -84,3 +82,31 @@ def test_a_sandbox_with_no_network_reaches_the_gateway_and_its_environment_throu
         assert len(sent) == 1
     finally:
         r.close()
+
+
+@pytest.mark.skipif(not os.environ.get("TR_TEST_HOLD_S"), reason="TR_TEST_HOLD_S says how long to hold the relay")
+def test_the_relay_stays_up_as_long_as_a_cell_runs(gateway):
+    """A cell's relay is one stream into its sandbox for hours (an agent run alone may take 30 minutes): calls go
+    through it at its start and after each third of the hold, the quiet stretches between them as long as a slow
+    agent's."""
+    hold = int(os.environ["TR_TEST_HOLD_S"])
+    url, port, sent = gateway
+    sb = sut.provider().start(sut.IMAGE, limits=Limits(cpu=1, memory_mb=1024, timeout_s=hold + 900))
+    r = relay.open_in(sb, url, "tl_sk_mining", tag=lambda: "cell_9/agent-1", environment=lambda m, p, b: (200, {}))
+    start, when = time.monotonic(), []
+    try:
+        for k in range(4):
+            if k:
+                time.sleep(max(0.0, start + k * hold / 3 - time.monotonic()))
+            got = sb.exec(
+                f"curl -sS -N -X POST {relay.HARNESS_URL}/v1/messages -H 'content-type: application/json' "
+                '-d \'{"model": "m"}\'',
+                timeout=60,
+            )
+            when.append(round(time.monotonic() - start))
+            assert got.code == 0 and got.stdout == "event: message_start\ndata: {}\n\n", (when, got.stderr)
+        assert len(sent) == 4
+        print("calls through the relay at", when, "seconds")
+    finally:
+        r.close()
+        sb.close()

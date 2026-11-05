@@ -880,9 +880,14 @@ One PR each:
    - **Deploy order:** the gateway before the `replay` worker. Against an
      older gateway the listing carries no declared window, so a model that
      declares one would get 200,000 or a million instead.
-   - **Not yet run:** on Modal (loopback under `block_network`, an exec held
-     open for an hour), against a real gateway and model, or by the
-     `replay` Deployment, which comes with step 6.
+   - **Run on Modal (2026-11-05)**, with the CLI's login: the sandbox tests
+     (`-m docker`) take `TR_TEST_PROVIDER=modal` (`tests/sandbox_under_test.py`),
+     and the stubs stay on the host, reached through the relay as a deployed
+     worker reaches the gateway. Under `block_network` a sandbox has loopback,
+     so the harness reaches the relay, and reaches nothing else; the harness
+     layer installs, snapshots and starts again with no network; a cell in each
+     harness and the judge pass. **Not yet run:** against a real gateway and
+     model, or by the `replay` Deployment, which comes with step 6.
 3. **The grader and the result page.**
    - The grader, the rubrics and the scoring. *Built:* Claude Code grades
      each cell in its sandbox, and the row gets its score, verdict and
@@ -949,11 +954,11 @@ One PR each:
    offered, the repo's AGENTS.md read, the session continued by a second run,
    and only the candidate and the placeholder key on the wire. Left out of
    step 5, to come:
-   - **Not run on Linux or without network.** The three ran on macOS against
-     stubs, and the cell's Docker test per harness (§13)
-     is not written for them. Their installs are checked: the Claude Code cell's
-     Docker test builds its layer with all four, on linux/amd64 (2026-11-05),
-     which found ripgrep's package keeps `rg` in a package per platform.
+   - Since run (2026-11-05): a cell in each of Codex, opencode and pi, in a
+     sandbox with no network, through the relay to a stub gateway
+     (`test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_network`),
+     on Modal. Building the layer with all four on linux/amd64 found
+     ripgrep's package keeps `rg` in a package per platform.
    - Since built (2026-11-05): a run stopped at its time limit leaves nothing
      it started running, opencode's shell commands included (its bash tool
      starts each in a session of its own, which `timeout` misses). Every
@@ -962,9 +967,21 @@ One PR each:
      `test_replay_harness_docker.py`).
    - **Codex's `write_stdin`**, typing into a command still running, is not
      seen by any hook.
-   - **The transcript rebuilt from capture** is checked in a cell only for
-     Claude Code. Each harness compacts a long session its own way
-     (opencode's "What did we do so far?"), which the rebuild must recognise.
+   - **The transcript rebuilt from capture, across a compaction** (open, the
+     user's call). The rebuild (`session/assemble.rs`) marks a break wherever
+     a history keeps none of what came before, whichever harness sent it, so
+     two conversations are never read as one. What it names a compaction
+     (`compact_boundary`), and leaves out of the conversation, is the
+     summarising call the gateway recognises as the harness's own
+     (`harness_prompt_kind = conversation_summary`): Claude Code's and pi's
+     (`turn.rs`). Codex's and opencode's are not recognised, so their
+     summarising call shows in the transcript as one more turn before the
+     break. Recognising them is a change to the gateway's turn classifier,
+     which routing reads too: a summary turn there reads none of the
+     conversation's cache, which is true of pi's (its own system prompt over a
+     transcript) but not of Codex's (the whole history and a `CONTEXT
+     CHECKPOINT COMPACTION` message), so Codex's needs a kind of its own. The
+     Docker tests reach a stub, not the gateway, so they never check it.
 6. **Deploy.**
    - The `replay` Deployment, and notes in `deploy/k8s/MINING.md`.
    - Then a first real run, which is the user's call since it spends money:
@@ -1060,8 +1077,8 @@ assumes it:
 
 **To check first,** before relying on them:
 
-- Modal: that a sandbox under `block_network` still has loopback, so the
-  harness reaches the relay server; and that a binary exec held open for an
-  hour or more stays up.
-- That the pinned Codex, opencode and pi packages install and run in the
-  layer, on Linux (§12, step 5).
+- Modal: that a binary exec held open for an hour or more stays up
+  (`test_the_relay_stays_up_as_long_as_a_cell_runs`, `TR_TEST_HOLD_S`).
+  Checked 2026-11-05: loopback under `block_network`, and the pinned
+  harnesses installing and running in the layer, on Linux (§12, steps 2
+  and 5).

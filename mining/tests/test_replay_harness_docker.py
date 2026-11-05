@@ -5,21 +5,16 @@ a harness whose shell tool starts each command in a session of its own (opencode
 
 import pytest
 
-from test_sandbox_fakes import docker_answers
+import sandbox_under_test as sut
 from tuneloop_mining.replay import harness
 from tuneloop_mining.sandbox.base import Limits
-from tuneloop_mining.sandbox.docker import DockerProvider
-
-IMAGE = "ghcr.io/tuneloop/sandbox:1"
 
 pytestmark = pytest.mark.docker
 
 
 @pytest.fixture
 def sandbox():
-    if not docker_answers():
-        pytest.skip("`docker version` did not answer within 5 seconds")
-    sb = DockerProvider().start(IMAGE, limits=Limits(cpu=1, memory_mb=1024, timeout_s=600))
+    sb = sut.provider().start(sut.IMAGE, limits=Limits(cpu=1, memory_mb=1024, timeout_s=600))
     yield sb
     sb.close()
 

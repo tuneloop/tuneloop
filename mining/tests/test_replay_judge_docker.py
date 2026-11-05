@@ -10,16 +10,14 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import docker
 import pytest
 
+import sandbox_under_test as sut
 from test_replay_cell import URL, Blobs, conn  # noqa: F401  (conn: the schema fixture)
 from test_replay_cell_docker import sse, task_image
-from test_sandbox_fakes import docker_answers
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import db, judging, pairwise
 from tuneloop_mining.sandbox.base import Limits
-from tuneloop_mining.sandbox.docker import DockerProvider
 
 pytestmark = [pytest.mark.docker, pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")]
 OPUS, HAIKU, JUDGE = "bedrock/claude-opus-5-5", "bedrock/claude-haiku-5-5", "bedrock/judge"
@@ -168,15 +166,15 @@ def task_with_dependencies(provider) -> tuple[str, str]:
 
 def seed(conn, blobs, image):  # noqa: F811
     conn.execute(
-        "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges) "
-        "values ('o1', 'docker', 4, %s, '{\"sealed\": true}', 'u', %s)",
-        (OPUS, [JUDGE]),
+        "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges, "
+        "modal_token_id, modal_token_secret) values ('o1', %s, 4, %s, '{\"sealed\": true}', 'u', %s, %s, %s)",
+        (sut.NAME, OPUS, [JUDGE], *(("cli", '{"sealed": true}') if sut.NAME == "modal" else (None, None))),
     )
     conn.execute(
         "insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')"
     )
     sandbox = {
-        "snapshot": {"provider": "docker", "ref": image, "key": "sk"},
+        "snapshot": {"provider": sut.NAME, "ref": image, "key": "sk"},
         "input": "set x to 2",
         "task_type": "coding:implement",
         "cwd": HOME,
@@ -227,19 +225,12 @@ def seed(conn, blobs, image):  # noqa: F811
 
 
 def test_real_claude_code_judges_two_sides_in_their_worktrees_with_no_network(conn, gateway):  # noqa: F811
-    if not docker_answers():
-        pytest.skip("`docker version` did not answer within 5 seconds")
-    provider, blobs = DockerProvider(), Blobs()
+    provider, blobs = sut.provider(), Blobs()
     image, base = task_with_dependencies(provider)
     try:
         _judge(conn, gateway, provider, blobs, image)
     finally:  # the task image and its harness layer: snapshots are never deleted otherwise
-        layers = [r for (r,) in conn.execute("select ref from replay_images where ref is not null").fetchall()]
-        for ref in [*layers, image, base]:
-            try:
-                docker.from_env().images.remove(ref, force=True)
-            except docker.errors.DockerException:
-                pass
+        sut.remove([r for (r,) in conn.execute("select ref from replay_images where ref is not null")] + [image, base])
 
 
 def _judge(conn, gateway, provider, blobs, image):  # noqa: F811
