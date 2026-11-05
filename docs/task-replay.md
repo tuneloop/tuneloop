@@ -886,8 +886,9 @@ One PR each:
      worker reaches the gateway. Under `block_network` a sandbox has loopback,
      so the harness reaches the relay, and reaches nothing else; the harness
      layer installs, snapshots and starts again with no network; a cell in each
-     harness and the judge pass. **Not yet run:** against a real gateway and
-     model, or by the `replay` Deployment, which comes with step 6.
+     harness and the judge pass, and a relay stays up for 65 minutes.
+     **Not yet run:** against a real gateway and model, or by the `replay`
+     Deployment.
 3. **The grader and the result page.**
    - The grader, the rubrics and the scoring. *Built:* Claude Code grades
      each cell in its sandbox, and the row gets its score, verdict and
@@ -1081,8 +1082,8 @@ assumes it:
 
 **To check first,** before relying on them:
 
-- Modal: that a binary exec held open for an hour or more stays up
-  (`test_the_relay_stays_up_as_long_as_a_cell_runs`, `TR_TEST_HOLD_S`).
-  Checked 2026-11-05: loopback under `block_network`, and the pinned
-  harnesses installing and running in the layer, on Linux (§12, steps 2
-  and 5).
+- Checked 2026-11-05, on Modal: loopback under `block_network`; the pinned
+  harnesses installing and running in the layer, on Linux (§12, steps 2 and
+  5); and a relay held open for 65 minutes, with calls through it after
+  quiet stretches of about 21 (`test_the_relay_stays_up_as_long_as_a_cell_runs`,
+  `TR_TEST_HOLD_S=3900`).
