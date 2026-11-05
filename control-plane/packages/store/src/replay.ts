@@ -70,6 +70,8 @@ export interface ReplayRun {
   cells: number
   done: number
   failed: number
+  /** Its comparisons that failed or were cancelled: judged again if it is resumed. */
+  unjudged: number
   /** What its cells cost so far: the candidates', the grading's and the replay agents'. */
   spentUsd: number
   error: string | null
@@ -279,7 +281,11 @@ export async function startRuns(db: DB, orgId: string, datasetId: string, input:
 /** Why a run could not be cancelled or resumed. */
 export type RunUnchanged = 'missing' | 'not-live' | 'live' | 'nothing-left'
 
-/** Cancel a live run, and its cells not yet started. A running cell stops after its current agent run. */
+/**
+ * Cancel a live run, and its cells and comparisons not yet started. A running
+ * cell stops after its current agent run; a running comparison finishes, and
+ * the worker then rates the run's pools with what it judged.
+ */
 export async function cancelRun(db: DB, orgId: string, runId: string): Promise<ReplayRun | RunUnchanged> {
   return db.tx(async (tx) => {
     const done = await tx.run(
@@ -288,11 +294,12 @@ export async function cancelRun(db: DB, orgId: string, runId: string): Promise<R
       [orgId, runId, LIVE],
     )
     if (!done) return (await runExists(tx, orgId, runId)) ? 'not-live' : 'missing'
-    await tx.run(
-      `UPDATE replay_cells SET status = 'cancelled', finished_at = now()
-        WHERE org_id = $1 AND run_id = $2 AND status = 'queued'`,
-      [orgId, runId],
-    )
+    for (const table of ['replay_cells', 'replay_comparisons'])
+      await tx.run(
+        `UPDATE ${table} SET status = 'cancelled', finished_at = now()
+          WHERE org_id = $1 AND run_id = $2 AND status = 'queued'`,
+        [orgId, runId],
+      )
     return (await loadRun(tx, orgId, runId))!
   })
 }
@@ -300,7 +307,10 @@ export async function cancelRun(db: DB, orgId: string, runId: string): Promise<R
 /**
  * Queue again a run that ended with cells that didn't finish: those that
  * failed, were cancelled, or came out ungraded. A running cell is left to its
- * worker. Enterprise's `resumeRun`.
+ * worker. Enterprise's `resumeRun`. A run with every cell finished that ended
+ * while judging, or with judgments that failed, judges those again: its
+ * comparisons that were cancelled or failed go back in the queue. Either way
+ * it is rated again when it is done.
  */
 export async function resumeRun(db: DB, orgId: string, runId: string): Promise<ReplayRun | RunUnchanged> {
   return db.tx(async (tx) => {
@@ -317,10 +327,20 @@ export async function resumeRun(db: DB, orgId: string, runId: string): Promise<R
           AND (status IN ('error', 'cancelled') OR (status = 'ok' AND score IS NULL))`,
       [orgId, runId],
     )
-    if (!redone) return 'nothing-left'
+    // with cells to run, judging queues its pairs again once they end, those that failed or were cancelled included
+    const rejudged = redone
+      ? 0
+      : await tx.run(
+          `UPDATE replay_comparisons
+              SET status = 'queued', error = NULL, attempts = 0, claimed_at = NULL, finished_at = NULL
+            WHERE org_id = $1 AND run_id = $2 AND status IN ('error', 'cancelled')`,
+          [orgId, runId],
+        )
+    if (!redone && !rejudged) return 'nothing-left'
     await tx.run(
-      `UPDATE replay_runs SET status = 'queued', error = NULL, finished_at = NULL WHERE org_id = $1 AND id = $2`,
-      [orgId, runId],
+      `UPDATE replay_runs SET status = $3, error = NULL, finished_at = NULL, rated_at = NULL
+        WHERE org_id = $1 AND id = $2`,
+      [orgId, runId, redone ? 'queued' : 'judging'],
     )
     return (await loadRun(tx, orgId, runId))!
   })
@@ -341,6 +361,7 @@ interface RunRow {
   cells: number
   done: number
   failed: number
+  unjudged: number
   spentUsd: string | number
   error: string | null
   createdAt: Date
@@ -359,6 +380,8 @@ const RUN_SPENT = `((SELECT coalesce(sum(coalesce(c.agent_cost_usd, 0) + coalesc
 const RUN_COLUMNS = `r.id, r.label, r.status, r.harness, r.models, r.settings, r.force, r.cells,
   (SELECT count(*) FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.status = 'ok')::int AS done,
   (SELECT count(*) FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.status = 'error')::int AS failed,
+  (SELECT count(*) FROM replay_comparisons j WHERE j.org_id = r.org_id AND j.run_id = r.id
+     AND j.status IN ('error', 'cancelled'))::int AS unjudged,
   ${RUN_SPENT} AS "spentUsd",
   r.error, r.created_at AS "createdAt", r.started_at AS "startedAt", r.finished_at AS "finishedAt",
   u.id AS "creatorId", u.name AS "creatorName", u.email AS "creatorEmail"`
@@ -378,6 +401,7 @@ function shownRun(row: RunRow, failures: RunFailure[]): ReplayRun {
     cells: row.cells,
     done: row.done,
     failed: row.failed,
+    unjudged: row.unjudged,
     spentUsd: Number(row.spentUsd),
     error: row.error,
     createdAt: new Date(row.createdAt).toISOString(),

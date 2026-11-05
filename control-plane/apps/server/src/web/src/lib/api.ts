@@ -894,6 +894,8 @@ export interface ReplayRun {
   cells: number
   done: number
   failed: number
+  /** Its comparisons that failed or were cancelled: judged again if it is resumed. */
+  unjudged: number
   spentUsd: number
   error: string | null
   createdAt: string

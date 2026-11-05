@@ -103,7 +103,7 @@ def test_when_a_runs_cells_end_its_pairs_are_queued_and_it_is_judging(conn):  # 
     blobs = Blobs()
     kept = seed(conn, blobs)
     run_with(conn, "run_1", [OPUS, SONNET, HAIKU], ["tr-1", "tr-2"], kept, {("tr-2", HAIKU): None})
-    assert judging.close(conn) == {"judging": [("o1", "run_1")], "done": []}
+    assert judging.close(conn) == {"judging": [("o1", "run_1")], "done": [], "rated": []}
     assert conn.execute("select status from replay_runs").fetchone() == ("judging",)
     got = comparisons(conn)
     pairs = {(t, frozenset((a, b))) for t, a, b, *_ in got}
@@ -150,7 +150,7 @@ def test_with_no_comparison_left_the_pools_are_rated_and_the_run_is_done(conn): 
         "update replay_comparisons set status = 'ok', preference = case when side_a like '%%opus%%' "
         "then 'A_slightly' else 'B_slightly' end"
     )
-    assert judging.close(conn, boot=20) == {"judging": [], "done": [("o1", "run_1")]}
+    assert judging.close(conn, boot=20) == {"judging": [], "done": [("o1", "run_1")], "rated": []}
     assert conn.execute("select status from replay_runs").fetchone() == ("done",)
     rows = conn.execute(
         "select pool, metric, scope, ratings from replay_ratings order by pool, metric, scope"
@@ -170,6 +170,48 @@ def test_with_no_comparison_left_the_pools_are_rated_and_the_run_is_done(conn): 
     ).fetchall()
     assert [(r[2], r[3], r[4]) for r in routes] == [(pairwise.side_key(OPUS, CC), pairwise.side_key(HAIKU, CC), 10)]
     assert routes[0][5]["savings"] == 0.8
+
+
+def test_a_run_cancelled_while_judging_is_rated_with_what_it_judged_once_its_running_comparisons_end(conn):  # noqa: F811
+    blobs = Blobs()
+    tasks = tuple(f"tr-{i}" for i in range(4))
+    kept = seed(conn, blobs, tasks=tasks)
+    run_with(conn, "run_1", [OPUS, HAIKU], list(tasks), kept, {})
+    judging.close(conn, boot=20)
+    ids = [r[0] for r in conn.execute("select id from replay_comparisons order by task_id").fetchall()]
+    conn.execute(
+        "update replay_comparisons set status = 'ok', preference = 'A_slightly' where id = any(%s)", (ids[:2],)
+    )
+    conn.execute(
+        "update replay_comparisons set status = 'running', claimed_at = now(), attempts = 1 where id = %s", (ids[2],)
+    )
+    # the control plane's cancel: the run, and its comparisons not yet started
+    conn.execute("update replay_runs set status = 'cancelled', finished_at = now()")
+    conn.execute("update replay_comparisons set status = 'cancelled', finished_at = now() where status = 'queued'")
+
+    assert judging.close(conn, boot=20)["rated"] == [], "a judgment still coming is waited for"
+    conn.execute("update replay_comparisons set status = 'ok', preference = 'B_slightly' where id = %s", (ids[2],))
+    assert judging.close(conn, boot=20)["rated"] == [("o1", "run_1")]
+    assert conn.execute("select count(*) from replay_ratings where pool = 'dataset:d1'").fetchone()[0] > 0
+    assert judging.close(conn, boot=20)["rated"] == [], "and rated once"
+    assert conn.execute("select status from replay_runs").fetchone() == ("cancelled",)
+
+
+def test_a_cancelled_runs_comparison_whose_worker_stopped_answering_ends_and_does_not_hold_its_rating(conn):  # noqa: F811
+    blobs = Blobs()
+    kept = seed(conn, blobs, tasks=("tr-1",))
+    run_with(conn, "run_1", [OPUS, HAIKU], ["tr-1"], kept, {})
+    judging.close(conn, boot=20)
+    conn.execute(
+        "update replay_comparisons set status = 'running', attempts = 1, "
+        "claimed_at = now() - make_interval(secs => %s)",
+        (db.JUDGE_LEASE_S + 60,),
+    )
+    conn.execute("update replay_runs set status = 'cancelled', finished_at = now()")
+    judging.close(conn, boot=20)
+    assert conn.execute("select status from replay_comparisons").fetchone() == ("cancelled",), (
+        "nothing claims a cancelled run's comparison again"
+    )
 
 
 class JudgeSandbox(Recorded):

@@ -340,6 +340,89 @@ describe('cancelling and resuming', () => {
     expect(r3).toEqual({ error: null, attempts: 0 })
   })
 
+  /** A run whose cells are all graded, judging these comparisons: [id, status]. */
+  async function judgingWith(tasks: string[], comparisons: Array<[string, string]>) {
+    const ds = await datasetWith(owner, tasks)
+    const run = (await start(owner, ds, { harness: 'claude-code', models: [OPUS] })).json().runs[0]
+    await h.db.run(`UPDATE replay_runs SET status = 'judging', started_at = now() WHERE id = $1`, [run.id])
+    await h.db.run(`UPDATE replay_cells SET status = 'ok', score = 0.5 WHERE run_id = $1`, [run.id])
+    for (const [id, status] of comparisons)
+      await h.db.run(
+        `INSERT INTO replay_comparisons (org_id, id, run_id, task_id, cell_a, cell_b, side_a, side_b, judge_model,
+                                         judge_version, status, attempts, claimed_at, error)
+         VALUES ($1, $2, $3, $4, $2 || '-a', $2 || '-b', 'a', 'b', $5, 'v1', $6, $7, $8, $9)`,
+        [
+          owner.orgId,
+          id,
+          run.id,
+          tasks[0],
+          OPUS,
+          status,
+          status === 'queued' ? 0 : 1,
+          status === 'running' ? new Date() : null,
+          status === 'error' ? 'the judge gave no answer' : null,
+        ],
+      )
+    return run.id as string
+  }
+  const comparisonsOf = (run: string) =>
+    h.db.all<{ id: string; status: string }>(
+      `SELECT id, status FROM replay_comparisons WHERE run_id = $1 ORDER BY id`,
+      [run],
+    )
+
+  it('cancels a run while it judges: its comparisons not yet started too, and leaves one judging to finish', async () => {
+    const run = await judgingWith(
+      ['tr-j1'],
+      [
+        ['cmp_j1', 'ok'],
+        ['cmp_j2', 'running'],
+        ['cmp_j3', 'queued'],
+      ],
+    )
+    const res = await as(h.app, owner, { method: 'POST', url: `/api/replay-runs/${run}/cancel` })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().run).toMatchObject({ status: 'cancelled', unjudged: 1 })
+    expect(await comparisonsOf(run)).toEqual([
+      { id: 'cmp_j1', status: 'ok' },
+      { id: 'cmp_j2', status: 'running' },
+      { id: 'cmp_j3', status: 'cancelled' },
+    ])
+  })
+
+  it('resumes a run cancelled while it judged: with its cells all graded, it judges what it did not finish', async () => {
+    const run = await judgingWith(
+      ['tr-j2'],
+      [
+        ['cmp_k1', 'ok'],
+        ['cmp_k2', 'error'],
+        ['cmp_k3', 'cancelled'],
+      ],
+    )
+    await h.db.run(`UPDATE replay_runs SET status = 'cancelled', finished_at = now(), rated_at = now() WHERE id = $1`, [
+      run,
+    ])
+    const res = await as(h.app, owner, { method: 'POST', url: `/api/replay-runs/${run}/resume` })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().run).toMatchObject({ status: 'judging' })
+    expect(await comparisonsOf(run)).toEqual([
+      { id: 'cmp_k1', status: 'ok' },
+      { id: 'cmp_k2', status: 'queued' },
+      { id: 'cmp_k3', status: 'queued' },
+    ])
+    const after = await h.db.get<{
+      rated_at: Date | null
+      finished_at: Date | null
+      attempts: number
+      error: string | null
+    }>(
+      `SELECT r.rated_at, r.finished_at, c.attempts, c.error FROM replay_runs r
+         JOIN replay_comparisons c ON c.run_id = r.id WHERE r.id = $1 AND c.id = 'cmp_k2'`,
+      [run],
+    )
+    expect(after).toEqual({ rated_at: null, finished_at: null, attempts: 0, error: null })
+  })
+
   it('refuses to resume a live run, or one with nothing left to run', async () => {
     const ds = await datasetWith(owner, ['tr-x1'])
     const run = (await start(owner, ds, { harness: 'claude-code', models: [OPUS] })).json().runs[0]

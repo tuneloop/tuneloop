@@ -38,9 +38,15 @@ create table if not exists replay_runs (
     created_at  timestamptz not null default now(),
     started_at  timestamptz,
     finished_at timestamptz,
+    -- When what it judged was last put into its pools' ratings: when it was
+    -- done, or, cancelled while judging, once its last judgment came in. A
+    -- resumed run is rated again.
+    rated_at    timestamptz,
     primary key (org_id, id),
     foreign key (org_id, dataset_id) references datasets (org_id, id) on delete cascade
 );
+-- For a database that ran this file before it had the column.
+alter table replay_runs add column if not exists rated_at timestamptz;
 create index if not exists replay_runs_dataset on replay_runs (org_id, dataset_id, created_at desc);
 
 -- One task run by one model in one harness, and what came of it. The latest

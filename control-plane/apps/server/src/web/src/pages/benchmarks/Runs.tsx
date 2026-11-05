@@ -11,7 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
 import { HARNESS_NAMES } from './RunDialog'
-import { Pill, TableCard, day, money, td, th } from './parts'
+import { Pill, TableCard, day, money, plural, td, th } from './parts'
 
 const TONE: Record<RunStatus, 'good' | 'mid' | 'bad' | 'none'> = {
   queued: 'none',
@@ -23,8 +23,8 @@ const TONE: Record<RunStatus, 'good' | 'mid' | 'bad' | 'none'> = {
 }
 
 export const liveRun = (r: ReplayRun) => r.status === 'queued' || r.status === 'running' || r.status === 'judging'
-/** Whether resuming would run anything: it isn't live, and not every cell came out ok. */
-const resumable = (r: ReplayRun) => !liveRun(r) && r.done < r.cells
+/** Whether resuming would run anything: it isn't live, and not every cell came out ok, or not every pair was judged. */
+const resumable = (r: ReplayRun) => !liveRun(r) && (r.done < r.cells || r.unjudged > 0)
 
 export function RunsTable({
   runs,
@@ -76,6 +76,11 @@ export function RunsTable({
                 <td className={cn(td, 'max-w-[220px]')}>
                   <div className="font-medium">{r.label}</div>
                   {r.error ? <div className="mt-0.5 text-[12px] text-danger">{r.error}</div> : null}
+                  {r.unjudged && !liveRun(r) ? (
+                    <div className="mt-0.5 text-[12px] text-muted-fg">
+                      {plural(r.unjudged, 'comparison')} not judged
+                    </div>
+                  ) : null}
                   {r.failures.length ? (
                     <details className="mt-1 text-[12px]">
                       <summary className="cursor-pointer text-danger">{r.failures.length} failed</summary>

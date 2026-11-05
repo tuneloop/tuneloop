@@ -98,16 +98,20 @@ def rate(conn, run: db.Run, boot: int = routing.BOOT) -> list[str]:
 
 
 def close(conn, boot: int = routing.BOOT) -> dict[str, list[tuple[str, str]]]:
-    """Move runs along: those whose cells have all ended to judging (their comparisons queued), and those judging
-    with none left to done (their pools rated). Each move is claimed by the update that makes it, so the worker's
-    threads never queue or rate a run twice. {judging: [(org, run)], done: [(org, run)]}."""
-    moved: dict[str, list[tuple[str, str]]] = {"judging": [], "done": []}
+    """Move runs along: those whose cells have all ended to judging (their comparisons queued), those judging with
+    none left to done (their pools rated), and those cancelled while judging, once what they had running has come
+    in, rated with what they judged. Each move is claimed by the update that makes it, so the worker's threads
+    never queue or rate a run twice. {judging: [(org, run)], done: [(org, run)], rated: [(org, run)]}."""
+    moved: dict[str, list[tuple[str, str]]] = {"judging": [], "done": [], "rated": []}
     for run in db.start_judging(conn):
         queue(conn, run)
         moved["judging"].append((run.org_id, run.id))
     for run in db.finish_judging(conn):  # done first, then rated: a worker that dies between leaves the last ratings
         rate(conn, run, boot=boot)
         moved["done"].append((run.org_id, run.id))
+    for run in db.rate_cancelled(conn):
+        rate(conn, run, boot=boot)
+        moved["rated"].append((run.org_id, run.id))
     return moved
 
 

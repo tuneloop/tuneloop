@@ -924,8 +924,11 @@ One PR each:
    - **The Run models dialog's cost tiles** still show Cells and Cost; the
      Agents, Grading and Judging split (enterprise's `estimate`) is not
      ported.
-   - **A run cancelled while judging** keeps its queued comparisons, unjudged,
-     and its pools are not rated again until another run ends.
+   - Since built (2026-11-05): **a run cancelled while judging** cancels its
+     queued comparisons and lets a running one finish; once nothing of it is
+     judging, its pools are rated with what it judged (`replay_runs.rated_at`
+     claims that once). Resuming it with every cell finished judges again
+     what failed or was cancelled.
 5. **Codex, opencode and pi.** *Built.* Their adapters (`replay/harness.py`),
    the opencode plugin, the pi extension and Codex's catalog
    (`opencode_plugin.ts`, `pi_extension.ts`, `codex_catalog.py`), all four in

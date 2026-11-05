@@ -214,9 +214,31 @@ def finish_judging(conn) -> list[Run]:
         (JUDGE_LEASE_S, MAX_ATTEMPTS),
     )
     rows = conn.execute(
-        "update replay_runs r set status = 'done', finished_at = now() "
+        "update replay_runs r set status = 'done', finished_at = now(), rated_at = now() "
         "where r.status = 'judging' and not exists (select 1 from replay_comparisons j "
         "where j.org_id = r.org_id and j.run_id = r.id and j.status in ('queued', 'running')) "
+        "returning r.org_id, r.id, r.dataset_id, r.settings"
+    ).fetchall()
+    return sorted((Run(*r) for r in rows), key=lambda r: (r.org_id, r.id))
+
+
+def rate_cancelled(conn) -> list[Run]:
+    """Runs cancelled while judging, to be rated with what they judged: once their running comparisons have come
+    in, and once. The update is the claim. Cancelling ends a run's queued comparisons and leaves its running ones to
+    finish; one whose worker stopped answering ends too, as nothing claims a cancelled run's comparisons again."""
+    conn.execute(
+        "update replay_comparisons j set status = 'cancelled', finished_at = now(), claimed_at = null "
+        "from replay_runs r where r.org_id = j.org_id and r.id = j.run_id and r.status = 'cancelled' "
+        "and j.status = 'running' and j.claimed_at <= now() - make_interval(secs => %s)",
+        (JUDGE_LEASE_S,),
+    )
+    rows = conn.execute(
+        "update replay_runs r set rated_at = now() "
+        "where r.status = 'cancelled' and r.rated_at is null "
+        "and exists (select 1 from replay_comparisons j where j.org_id = r.org_id and j.run_id = r.id "
+        "and j.status = 'ok') "
+        "and not exists (select 1 from replay_comparisons j where j.org_id = r.org_id and j.run_id = r.id "
+        "and j.status in ('queued', 'running')) "
         "returning r.org_id, r.id, r.dataset_id, r.settings"
     ).fetchall()
     return sorted((Run(*r) for r in rows), key=lambda r: (r.org_id, r.id))
