@@ -32,7 +32,10 @@ from .shims import SHIMS
 
 VERSION = 2  # 2: the task's changed files are kept as they ended (`ended`)
 HERE = Path(__file__).parent
-CODE_TYPES = {"coding:implement", "coding:debug", "coding:testing"}
+# The types whose reference is the patch the task's own calls made. Not debug:
+# it delivers why something is broken and how to fix it, and the fix is an
+# implement task of its own, so it is curated into claims (`curate.reference_kind`).
+CODE_TYPES = {"coding:implement", "coding:testing"}
 LANDING_DAYS = 14
 MIN_KEPT = 0.7  # the share of a reference's changed lines a commit must also hold
 MIN_LINES = 10  # below this many changed lines, one line moves the share too far to judge by

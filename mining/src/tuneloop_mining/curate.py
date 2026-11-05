@@ -9,9 +9,9 @@ reference should hold, not just the agent's last message. Per task it also
 gets the task's span and type and the files the task changed as they ended
 (the snapshot's `ended`, and what it wrote outside its checkout).
 
-  explore  -> claims with citations, the central ones marked, and a short answer
-  review   -> the findings the developer acted on or accepted, and a write-up
-  other    -> a clean document of the accepted deliverable
+  explore, debug -> claims with citations, the central ones marked, and a short answer
+  review         -> the findings the developer acted on or accepted, and a write-up
+  other          -> a clean document of the accepted deliverable
 
 It also records problems that make a task unfit (rejected, superseded, needs
 what the replay can't provide, underspecified, not a task) for the verifier;
@@ -29,7 +29,7 @@ from .llm import Usage
 from .session import Call, Document, Run, Turn, command_of
 from .spec import Reference, TaskSpec
 
-CURATE_VERSION = 1
+CURATE_VERSION = 2  # 2: debug is curated into claims
 USER_CLIP, AGENT_CLIP, TOOL_LINES, FILE_CLIP = 6000, 5000, 25, 40000
 SMALL = (2000, 1500, 8)  # for sessions whose full rendering is too long to send
 MAX_RENDER = 500_000
@@ -91,7 +91,7 @@ TOOLS = {
     },
     "claims": {
         "name": "write_reference",
-        "description": "Record the reference answer for an exploration task as checkable claims.",
+        "description": "Record the reference answer for an exploration or diagnosis task as checkable claims.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -168,7 +168,8 @@ _ASK = {
     "claims": "Express the reference as claims: one checkable statement each about how the code or system works, "
     "with the citations the session's evidence supports. Mark as central only the facts any correct answer "
     "must contain, stated at the level of what is true or what must happen; specific commands or steps "
-    "that another approach could replace are not central. Also write the answer as a short document.",
+    "that another approach could replace are not central. A diagnosis's central claims are the cause and what "
+    "fixing it takes. Also write the answer as a short document.",
     "review": "Express the reference as findings: the review comments the user acted on (fixed in later edits or "
     "commits) or accepted, each with its location and severity. Leave out findings the user dismissed. "
     "Also write the review as a short document.",
@@ -177,7 +178,7 @@ _ASK = {
 
 
 def reference_kind(task_type: str) -> str:
-    return {"coding:explore": "claims", "coding:review": "review"}.get(task_type, "text")
+    return {"coding:explore": "claims", "coding:debug": "claims", "coding:review": "review"}.get(task_type, "text")
 
 
 def tool_line(call: Call) -> str | None:

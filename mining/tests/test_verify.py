@@ -57,6 +57,16 @@ def test_a_code_task_whose_own_calls_changed_nothing_is_dropped():
     assert "reference_has_patch" not in failed(cs)
 
 
+def test_a_diagnosis_is_judged_on_its_claims_not_on_a_patch():
+    """Debug delivers why something is broken and how to fix it; the fix is an implement task of its own."""
+    ask = Input("why does auth reject my key?", [])
+    cs = verify.checks(spec(task_type="coding:debug", reference=curated(), input=ask), facts())
+    assert failed(cs) == {}
+    assert "reference_has_patch" not in {c.name for c in cs}
+    assert "has_central_claims" in {c.name for c in cs}
+    assert verify.verdict(cs) == "pending"
+
+
 def test_a_code_reference_with_lines_no_commit_holds_is_for_the_verifier():
     code = Reference(
         "code",
