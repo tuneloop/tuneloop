@@ -595,16 +595,25 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
     assert "whole" in planned(("e1", "exec", "other", "text(...)"))["drop"], "a program the rebuild left whole"
     typed = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "echo new > a.txt\n"}))
     assert "input" in typed["drop"], "what it typed into a running command is not replayed"
-    # A skill's SKILL.md read: the rebuild names the call after the skill.
+    # A Ctrl-C to a running command (prod, 2026-11-05: a `cargo test`): the driver ends each command with its step.
+    interrupted = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "\u0003"}))
+    assert "drop" not in interrupted
+    assert interrupted["task"][0]["kind"] == "skip"
+    # A skill's SKILL.md read: the rebuild names the call after the skill. It runs as the command it is, so what
+    # else that command did runs too (prod: `git status --short\ngit worktree list\ncat …/SKILL.md`).
     skill = planned(
         ("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md"}),
         ("e1:1", "write_stdin", "other", {"session_id": 42, "chars": ""}),
     )
     assert "drop" not in skill
     chained = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md; printf new > a.py"}))
-    assert "skill" in chained["drop"], "what it did after the read would be skipped with it"
+    assert "drop" not in chained
+    assert (chained["task"][0]["kind"], chained["task"][0]["command"]) == (
+        "shell",
+        "cat /h/.agents/skills/tdd/SKILL.md; printf new > a.py",
+    )
     redirected = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md > notes.md"}))
-    assert "skill" in redirected["drop"]
+    assert redirected["task"][0]["kind"] == "shell"
     # What the replay takes without writing: a spawn (its subagent's calls are replayed), and the like.
     spawned = planned(("e1:0", "spawn_agent", "task_spawn", {"task_name": "audit", "prompt": "Audit it."}))
     assert "drop" not in spawned

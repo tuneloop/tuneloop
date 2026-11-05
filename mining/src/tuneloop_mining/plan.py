@@ -171,8 +171,12 @@ def _step_of(call: Call, ctx: Context) -> dict:
         return _edit(call, ctx)
     if call.action == "file_read":
         return _read(call, ctx)
-    if call.action == "shell":
+    # A Codex skill is the command that read its SKILL.md (outside the checkout, so that part misses): run, with
+    # whatever else it did.
+    if call.action == "shell" or (call.action == "skill" and command_of(call)):
         return _shell(call, ctx)
+    if call.name == "write_stdin" and isinstance(call.input, dict) and call.input.get("chars") == _INTERRUPT:
+        return {"kind": "skip", "why": "a Ctrl-C: the driver ends each command when its step does"}
     if (
         call.name in _NO_FILES
         or call.action in ("search", "task_spawn", "web", "todo", "mcp_call")
@@ -351,7 +355,7 @@ def _shell(call: Call, ctx: Context) -> dict:
             "result": call.result[-2000:],
             "fast_forward": updating.group(2),
         }
-    ext, fetched = rules.outside(call.name, call.action, cmd), False
+    ext, fetched = rules.outside(call.name, "shell", cmd), False  # a Codex skill is a shell command too
     if ext or _FETCH.search(cmd):  # reach.py names `git fetch`, not `git -C <dir> fetch`
         local = None if call.is_error else _offline(cmd)  # a line that failed: which part failed isn't known
         if local is None and ext:
@@ -567,22 +571,28 @@ def _unread(call: Call) -> str | None:
     whole, or a call in one that may write and that it can't read."""
     if not call.parent:
         return "a Codex exec program the rebuild left whole" if call.name == "exec" else None
-    # A skill is an `exec_command` reading its SKILL.md, named for the skill.
-    # The replay skips it, and so anything else its command did.
-    if call.action == "skill":
-        cmd = command_of(call)
-        if len(segments(cmd)) > 1 or ">" in cmd:
-            return "a skill's SKILL.md read in a Codex exec program, chained to commands the replay would skip with it"
+    # A skill is an `exec_command` reading its SKILL.md, named for the skill: it runs as that command.
+    if call.action == "skill" or call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES:
         return None
-    if call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES or call.action in _NO_WRITES:
+    if call.action in _NO_WRITES:
         return None
     if call.name not in _CODEX_TOOLS:
         return f"a call to {call.name} in a Codex exec program, which the replay doesn't know"
     if isinstance(call.input, dict) and "_raw" in call.input:
         return f"a {call.name} in a Codex exec program that computes its input or may run more than once"
-    if call.name == "write_stdin" and isinstance(call.input, dict) and call.input.get("chars"):
+    if _typed(call):
         return "a write_stdin that sends input to a running command, which the replay doesn't"
     return None
+
+
+_INTERRUPT = "\u0003"  # Ctrl-C
+
+
+def _typed(call: Call) -> bool:
+    """A `write_stdin` that types into a running command: more than a poll (no chars) or a Ctrl-C, which the
+    driver's own end of each command does for it."""
+    chars = call.input.get("chars") if call.name == "write_stdin" and isinstance(call.input, dict) else None
+    return bool(chars) and chars != _INTERRUPT
 
 
 def build_plan(doc, span, start, checks: bool = False) -> dict:
