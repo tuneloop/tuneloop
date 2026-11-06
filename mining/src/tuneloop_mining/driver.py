@@ -82,8 +82,8 @@ redacted. Per kind:
                  commit); checks_removed (recorded, optional: the planner made the line's checks `true`);
                  fetch_tips (optional: {branch: commit}; the planner made the line's `git [-C dir] fetch`
                  `__tr_fetched [-C dir]`, which moves origin's branches there and succeeds: the sandbox has no
-                 network); fetch (recorded: the line fetched); sequenced (recorded: its recording succeeded, so
-                 the planner made its top-level `&&`s `;`, but after a `cd`); refs (optional: {ref: commit}, the
+                 network); fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
+                 planner made the `&&`s of its last chain `;`, but after a `cd`); refs (optional: {ref: commit}, the
                  branches the command names that the session's output showed: each made first, in each checkout's
                  repo that lacks it and holds the commit, as GitHub may have deleted it since); shows (recorded:
                  {ref: commit}, what the command's own output showed)
@@ -639,6 +639,10 @@ def program_call(tool, arg, want, home, state, faketime, deadline):
             rec.update(command=clip(cmd, 300), out=clip(output, 600))
         return {"output": output, "exit_code": rc, "wall_time_seconds": secs}, rec
     if tool == "apply_patch":
+        if want and want.get("error"):  # as a failed or refused edit is skipped outside a program: the program is
+            # told it failed, as it was then, and nothing is applied
+            why = "the patch failed or was refused in the recording"
+            return {"output": f"Failed: {why}", "exit_code": 1}, {"tool": tool, "status": "skipped", "why": why}
         text = arg.get("input") or arg.get("patch") or ""
         status, why = patch({"text": text, "cwd": arg.get("workdir") or home}) if text else ("diverged", "no patch")
         files = re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", text, re.M)

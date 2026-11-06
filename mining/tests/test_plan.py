@@ -174,6 +174,25 @@ def test_a_line_that_succeeded_runs_every_part_it_ran():
     assert failed["command"] == "a && python3 b.py", "which part failed isn't known"
 
 
+def test_only_the_lines_last_chain_is_known_to_have_run_whole():
+    """A line's exit is its last chain's: in `false && printf wrong > file; true` the printf never ran, though the
+    line succeeded (PR #124 review). Earlier chains keep their `&&`; so does a line whose success may be a grep's
+    exit 1, which an earlier part could have given."""
+    for kept, why in (
+        ("false && printf wrong > file; true", "an earlier chain, before `;`"),
+        ("test -f a && rm a\npython3 b.py", "an earlier chain, before a newline"),
+        ("make gen && grep -n foo y.rs", "a grep's exit 1 counts as success, and `make` may have given it"),
+    ):
+        got = step(call("Bash", "shell", {"command": kept}))
+        assert got["command"] == kept and "sequenced" not in got, why
+    last = step(call("Bash", "shell", {"command": "test -f a && rm a; cd /r && git log main && python3 b.py"}))
+    assert last["command"] == "test -f a && rm a; cd /r && git log main ; python3 b.py"
+    background = step(call("Bash", "shell", {"command": "a && npm run dev & python3 b.py && python3 c.py"}))
+    assert background["command"] == "a && npm run dev & python3 b.py ; python3 c.py", "`&` ends a chain too"
+    redirected = step(call("Bash", "shell", {"command": "git log main 2>&1 && python3 b.py"}))
+    assert redirected["command"] == "git log main 2>&1 ; python3 b.py", "`2>&1` is a redirection, not an `&`"
+
+
 def test_a_codex_line_whose_exit_wasnt_printed_keeps_its_ands():
     s = step(codex_call("exec_command", "shell", {"cmd": "a && python3 b.py"}), CODEX)
     assert s["command"] == "a && python3 b.py"
@@ -763,3 +782,43 @@ def test_a_codex_program_the_reader_cant_read_is_run_whole(tmp_path):
     run = p["task"][0]
     assert (run["source"], run["tool"], run["cwd"], run["cwd_after"]) == (program, "exec", "/r", "/r")
     assert [c["tool"] for c in run["calls"]] == ["apply_patch", "exec_command"], "what it recorded, in order"
+
+
+def test_a_codex_program_run_whole_that_types_into_a_command_is_still_dropped(tmp_path):
+    """A program run whole skipped the planner's refusals, and the driver types nothing into a running command: what
+    it typed was lost without a trace (PR #124 review). A poll (no input) and a Ctrl-C still run."""
+    repo, commits = tiny_repo(tmp_path)
+
+    def planned(*children, whole=None):
+        made = [{**raw_call(id, name, action, inp, "", 2), "parentId": "e1"} for id, name, action, inp in children]
+        if whole:
+            made.append(raw_call("e2", "exec", "other", whole, "", 3))
+        source = "text(await tools.exec_command({cmd: x}))"
+        events = [
+            user("r1", 1),
+            {
+                "kind": "assistant",
+                "ts": at(2),
+                "blocks": [{"type": "tool_use", "id": "e1", "name": "exec", "input": source}],
+            },
+            said("e2", 3),
+        ]
+        doc = session(made, events, source="codex")
+        return plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
+
+    opaque = ("e1:0", "exec_command", "shell", {"_raw": "{cmd: x}"})
+    typed = planned(opaque, ("e1:1", "write_stdin", "other", {"session_id": 4, "chars": "y\n"}))
+    assert "input" in typed["drop"]
+    computed = planned(opaque, ("e1:1", "write_stdin", "other", {"_raw": "{session_id: r.session_id, chars: answer}"}))
+    assert "input" in computed["drop"], "what it types is computed: it may type anything"
+    for poll in (
+        '{session_id: r.session_id, chars: ""}',
+        "{session_id: r.session_id}",
+        '{session_id: s, chars: "\\u0003"}',
+    ):
+        assert "drop" not in planned(opaque, ("e1:1", "write_stdin", "other", {"_raw": poll})), poll
+    whole = planned(
+        whole='await tools.exec_command({cmd: "python3 -i"})\nawait tools.write_stdin({session_id: 1, chars: "quit()\\n"})'
+    )
+    assert "input" in whole["drop"], "a program left whole: its source says what it types"
+    assert "drop" not in planned(whole='await tools.write_stdin({session_id: 1, chars: ""})')

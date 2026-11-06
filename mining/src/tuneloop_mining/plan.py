@@ -319,23 +319,28 @@ def _operators(cmd: str) -> list[tuple[int, str]]:
             continue
         elif depth == 0 and ch in ";|\n":
             out.append((i, ch))
+        elif depth == 0 and ch == "&" and (i == 0 or cmd[i - 1] not in "<>|") and cmd[i + 1 : i + 2] != ">":
+            out.append((i, ch))  # a background `&` ends a chain; `2>&1`, `&>f` and `|&` are redirections
         i += 1
     return out
 
 
 def _sequenced(cmd: str) -> str:
-    """A line whose recording succeeded, as it ran: each part of `a && b && c` ran and succeeded, so each top-level
-    `&&` is `;`, and a part that fails here (a command or a network the sandbox lacks) no longer stops the rest. Not
-    after a `cd` or `pushd` (the rest would run somewhere else), nor in a line with a top-level `||` (success doesn't
-    say which side ran)."""
+    """A line whose recording exited 0, as it ran. The line's exit is its last chain's (after the last top-level
+    `;`, newline or `&`), so each part of that chain ran and succeeded: its `&&`s are `;`, and a part that fails here
+    (a command or a network the sandbox lacks) no longer stops the rest. Earlier chains keep theirs: `false && x;
+    true` succeeded without running x. Not after a `cd` or `pushd` (the rest would run somewhere else), nor in a
+    last chain with a `||` (success doesn't say which side ran)."""
     ops = _operators(cmd)
+    begins = max((p for p, o in ops if o in (";", "\n", "&")), default=-1)
+    ops = [(p, o) for p, o in ops if p > begins]
     if any(op == "||" for _, op in ops):
         return cmd
     out = cmd
     for at, op in reversed(ops):  # from the end, so earlier places hold
         if op != "&&":
             continue
-        before = max((p + len(o) for p, o in ops if p < at), default=0)
+        before = max((p + len(o) for p, o in ops if p < at), default=begins + 1)
         if rules.words(cmd[before:at])[:1] not in (["cd"], ["pushd"]):
             out = out[:at] + ";" + out[at + 2 :]
     return out
@@ -370,8 +375,11 @@ def _shell(call: Call, ctx: Context) -> dict:
     timeout = min(int(ms / 1000 * 2) if isinstance(ms, (int, float)) and ms > 0 else 360, 1800)
     workdir = _workdir(call)
     command = f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd
-    succeeded = not call.is_error and not (call.parent and call.exit_code is None)
-    sequenced = _sequenced(command) if succeeded else command
+    last = rules.words((segments(cmd) or [""])[-1])
+    no_match_ok = bool(last) and last[0] in _NO_MATCH_IS_OK
+    # It exited 0: a Codex call in a program says so; a line that didn't fail may also have ended in a grep's 1.
+    exited_0 = call.exit_code == 0 if call.parent else not call.is_error and not no_match_ok
+    sequenced = _sequenced(command) if exited_0 else command
     step = {
         "kind": "shell",
         "command": sequenced,
@@ -384,8 +392,7 @@ def _shell(call: Call, ctx: Context) -> dict:
         step["fetch"] = True  # build_plan names the tips (`fetch_tips`)
     if sequenced != command:
         step["sequenced"] = True
-    last = rules.words((segments(cmd) or [""])[-1])
-    if last and last[0] in _NO_MATCH_IS_OK:
+    if no_match_ok:
         step["ok_codes"] = [0, 1]
     if call.parent and call.exit_code is None and not call.is_error:
         step["exit_unknown"] = True  # what the program printed for it holds no exit code, nor a failure
@@ -786,8 +793,60 @@ def _unread(call: Call) -> str | None:
     if isinstance(call.input, dict) and "_raw" in call.input:
         return f"a {call.name} in a Codex exec program that computes its input or may run more than once"
     if _typed(call):
-        return "a write_stdin that sends input to a running command, which the replay doesn't"
+        return _TYPED_WHY
     return None
+
+
+_TYPED_WHY = "a write_stdin that sends input to a running command, which the replay doesn't"
+# A write_stdin's `chars` as a program writes them, and the values that type nothing: empty, or a Ctrl-C.
+_STDIN_CHARS = re.compile(r"""\bchars\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`$]*`|[^,}\s]+)""")
+_TYPES_NOTHING = {'""', "''", "``"} | {q + c + q for q in "\"'`" for c in ("\\u0003", "\\x03", "\x03")}
+
+
+def _types_input(arg: str) -> bool:
+    """A write_stdin's argument, as a program wrote it, types into a running command: `chars` neither empty nor a
+    Ctrl-C, one the program computes, or an argument that is a name (the whole object computed). No `chars` in an
+    object written out is a poll."""
+    if m := _STDIN_CHARS.search(arg):
+        return m.group(1) not in _TYPES_NOTHING
+    return not arg.strip().startswith("{")
+
+
+def _call_args(source: str, tool: str) -> list[str]:
+    """The argument of each `tools.<tool>(…)` in a program, as written (to its closing parenthesis, outside quotes)."""
+    out = []
+    for m in re.finditer(rf"\btools\.{re.escape(tool)}\(", source):
+        depth, quote, i = 1, None, m.end()
+        while i < len(source) and depth:
+            ch = source[i]
+            if quote:
+                if ch == "\\":
+                    i += 1
+                elif ch == quote:
+                    quote = None
+            elif ch in "\"'`":
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            i += 1
+        out.append(source[m.end() : i - 1])
+    return out
+
+
+def _types_in_program(call: Call) -> bool:
+    """A call of a program the driver runs whole types into a running command, which the driver can't (it ends each
+    command when it returns): refused as it is call by call. A program left whole, by its source; a call in one, by
+    its input, or as written when the program computes it."""
+    if not call.parent:
+        source = call.input if isinstance(call.input, str) else ""
+        return any(_types_input(a) for a in _call_args(source, "write_stdin"))
+    if call.name != "write_stdin":
+        return False
+    if isinstance(call.input, dict) and "_raw" in call.input:
+        return _types_input(str(call.input["_raw"]))
+    return _typed(call)
 
 
 def _runnable(doc, calls: list[Call]) -> set[str]:
@@ -850,7 +909,10 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
         calls = [c for c in span.before if c.agent not in isolated] + span.task
         run = _runnable(doc, calls)
         for c in calls:
-            if (c.parent or c.id) not in run and (why := _unread(c)):
+            if (c.parent or c.id) in run:  # run whole, in node: only what the driver can't do there refuses it
+                if _types_in_program(c):
+                    return {"drop": _TYPED_WHY}
+            elif why := _unread(c):
                 return {"drop": why}
     ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
     openings = sorted(
