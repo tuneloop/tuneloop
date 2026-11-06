@@ -511,6 +511,19 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
     )
   }
 
+  /** A reply's thinking, folded to a line; the toggle opens it as Markdown. */
+  function thinkingHtml(text: string | undefined): string {
+    if (!text) return ''
+    return (
+      '<div class="tx-thinking"><button class="tx-thinking-toggle" type="button">' +
+      '<span class="tx-thinking-lbl">Thinking</span><span class="tx-thinking-prev">' +
+      esc(clipLine(text, 240)) +
+      '</span></button><div class="tx-thinking-body text md">' +
+      renderMd(text) +
+      '</div></div>'
+    )
+  }
+
   /**
    * One thread's turns. What a rewind left -- `abandoned`, which the server
    * decides from the conversation's ancestry -- is folded away and kept out
@@ -549,8 +562,11 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
       }
     }
     // Consecutive tool-only turns, shown as one run of calls; never across a
-    // mark, or between turns the marks class differently.
+    // mark, or between turns the marks class differently. A turn with thinking
+    // starts a run, its thinking at the head: the reason the calls changed
+    // course, where nothing else says so.
     let run: TranscriptTool[] = []
+    let runThinking = ''
     let runOff = false
     let runCls = ''
     const userTurns: UserTurn[] = []
@@ -563,11 +579,13 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
             '"><div class="role">Tool calls · ' +
             run.length +
             '</div>' +
+            thinkingHtml(runThinking) +
             toolsHtml(run) +
             '</div>',
           runOff,
         )
       run = []
+      runThinking = ''
     }
     const markHtml = (tt: TranscriptTurn) => {
       if (tt.mark === 'history_branch' && tt.fork != null) {
@@ -636,22 +654,25 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
             '"><div class="role">' +
             (isSub ? 'Subagent' : 'Assistant') +
             '</div>' +
+            thinkingHtml(tt.thinking) +
             textBlock(tt.text, true) +
             (tools.length ? toolsHtml(tools) : '') +
             '</div>',
           off,
         )
       } else if (tools.length) {
-        // A spawning call is its own banner; the rest fold into the run.
+        // A spawning call is its own banner, after the turn's thinking; the
+        // rest fold into the run.
         const spawns = tools.filter((x) => x.agentId && subMeta[x.agentId])
+        const keep = tools.filter((x) => !(x.agentId && subMeta[x.agentId]))
+        if (spawns.length || tt.thinking) flushRun()
         if (spawns.length) {
-          flushRun()
+          if (tt.thinking) put('<div class="turn asst toolrun' + cls + '">' + thinkingHtml(tt.thinking) + '</div>', off)
           for (const sp of spawns) put(spawnBlockHtml(sp), off)
-          const keep = tools.filter((x) => !(x.agentId && subMeta[x.agentId]))
-          if (keep.length) run = run.concat(keep)
-        } else {
-          run = run.concat(tools)
+        } else if (tt.thinking) {
+          runThinking = tt.thinking
         }
+        run = run.concat(keep)
       }
     }
     flushRun()
@@ -713,6 +734,11 @@ export function wireBlocks(root: HTMLElement, changed: () => void = () => {}): v
     b.onclick = () => {
       const on = b.previousElementSibling?.classList.toggle('on')
       b.textContent = on ? 'Show less ↑' : 'Show more ↓'
+      changed()
+    }
+  for (const b of all('.tx-thinking-toggle'))
+    b.onclick = () => {
+      b.parentElement?.classList.toggle('on')
       changed()
     }
 }
@@ -1217,7 +1243,7 @@ export function renderSession(opts: DrawerOptions): () => void {
       tb.classList.add('on')
       tb.parentElement?.querySelector('.tool-out-toggle')?.classList.add('on')
     }
-    for (const sel of ['.msg', '.tool-rest', '.dl-rest', '.tool-block-cmd.collapsible']) {
+    for (const sel of ['.msg', '.tx-thinking', '.tool-rest', '.dl-rest', '.tool-block-cmd.collapsible']) {
       const anc = el.closest(sel)
       if (anc && !anc.classList.contains('on')) anc.classList.add('on')
     }
@@ -1250,8 +1276,8 @@ export function renderSession(opts: DrawerOptions): () => void {
       acceptNode(n) {
         const el = n.parentElement
         if (!el) return NodeFilter.FILTER_ACCEPT
-        // Search the full text of a long message or command, never its preview.
-        if (el.closest('.msg-prev')) return NodeFilter.FILTER_REJECT
+        // Search the full text of a long message, a thinking or a command, never its preview.
+        if (el.closest('.msg-prev, .tx-thinking-prev')) return NodeFilter.FILTER_REJECT
         if (el.closest('.tool-cmd-pre')) {
           const cmdWrap = el.closest('.tool-block-cmd.collapsible')
           if (cmdWrap && cmdWrap.querySelector('.tool-cmd-full')) return NodeFilter.FILTER_REJECT

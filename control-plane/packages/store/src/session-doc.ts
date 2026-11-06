@@ -115,6 +115,12 @@ export interface TranscriptTurn {
   sidechain: boolean
   agentId?: string
   text: string
+  /**
+   * An assistant turn's thinking, where the recording has its text: often the
+   * only word of why a reply of nothing but tool calls went the way it did.
+   * Absent when the reply had none, or only empty blocks (redacted, omitted).
+   */
+  thinking?: string
   tools: TranscriptTool[]
   /** On a `system` turn: where the history was rewound, compacted or broken. */
   mark?: string
@@ -269,11 +275,14 @@ function buildTranscriptCore(session: SessionDoc): {
   function place(ev: SessionEvent): void {
     if (ev.kind === 'assistant') {
       let text = ''
+      const thoughts: string[] = []
       const tools: TranscriptTool[] = []
       const ids: string[] = []
       for (const b of ev.blocks) {
         if (b.type === 'text') text += (text ? '\n' : '') + b.text
-        else if (b.type === 'tool_use') {
+        else if (b.type === 'thinking') {
+          if (b.text.trim()) thoughts.push(b.text.trim())
+        } else if (b.type === 'tool_use') {
           const direct = tcById.get(b.id)
           const children = childrenByParent.get(b.id) ?? []
           const candidates: Array<{ tc?: ToolCall; name: string; input: unknown; semantic?: boolean }> = direct
@@ -336,14 +345,16 @@ function buildTranscriptCore(session: SessionDoc): {
       if (!text && tools.length === 0) return
       const idx = turns.length
       for (const id of ids) toolTurn.set(id, { turn: idx, userTurn: lastUserIdx })
-      emit({
+      const turn: TranscriptTurn = {
         role: 'assistant',
         ts: ev.ts,
         sidechain: ev.isSidechain,
         agentId: ev.agentId,
         text: clip(text, 20000),
         tools,
-      })
+      }
+      if (thoughts.length) turn.thinking = clip(thoughts.join('\n\n'), 20000)
+      emit(turn)
     } else if (ev.kind === 'user') {
       const text = ev.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim()
       if (!text) return

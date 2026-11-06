@@ -114,6 +114,49 @@ describe('turns', () => {
     ])
   })
 
+  it("a reply's thinking goes with its turn, where the recording has its text", () => {
+    const t = buildTranscript(
+      doc([
+        user('add the test', 0),
+        // A tool-only reply: the thinking is the only word of why.
+        assistant(
+          [
+            { type: 'thinking', text: 'Verify which models hit this path.' },
+            { type: 'tool_use', id: 'tu_1', name: 'Grep', input: { pattern: 'portable' } },
+          ],
+          1,
+        ),
+        results(['tu_1'], 2),
+        // Recorded without its text (a redacted or omitted thinking block).
+        assistant(
+          [
+            { type: 'thinking', text: ' \n' },
+            { type: 'tool_use', id: 'tu_2', name: 'Read', input: { file_path: 'a.rs' } },
+          ],
+          3,
+        ),
+        results(['tu_2'], 4),
+        assistant(
+          [
+            { type: 'thinking', text: 'No coverage yet.' },
+            { type: 'thinking', text: '' },
+            { type: 'thinking', text: 'Add one and watch it fail.' },
+            { type: 'text', text: 'Red for the expected reason.' },
+          ],
+          5,
+        ),
+      ]),
+    )
+    expect(t.turns.map((x) => x.thinking)).toEqual([
+      undefined,
+      'Verify which models hit this path.',
+      undefined,
+      'No coverage yet.\n\nAdd one and watch it fail.',
+    ])
+    // An empty one adds nothing to the turn, which reads as it did before.
+    expect(t.turns[2]).not.toHaveProperty('thinking')
+  })
+
   it('a prompt says which request first carried it, so a task found by its requests can be placed', () => {
     const t = buildTranscript(
       doc([
