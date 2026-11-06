@@ -117,6 +117,9 @@ def test_a_sound_task_is_verified_in_its_own_sandbox_frozen_and_fills_its_datase
     assert "pass" in line, line
     assert provider.started == [("task-img", False)] and box.closed, "the task's own snapshot, offline, and let go"
     assert "/tr/verify/TASK.md" in box.files and "cd /tr/verify && cat TASK.md" in box.commands
+    assert box.envs[box.commands.index("cd /tr/verify && cat TASK.md")] == {"HOME": "/Users/b"}, (
+        "the verifier's commands run in the developer's home, as the session's install did"
+    )
     assert b"PR #3 adds the key check" in box.files["/tr/verify/recorded/001-github.txt"], "what the PR said, recorded"
     status, verdict, checks, findings, session = conn.execute(
         "select status, verdict, checks, findings, session from tr_verifications"

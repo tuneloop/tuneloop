@@ -227,7 +227,7 @@ def _replay(
     made = db.prep(conn, cell.org_id, task.id, PREP_VERSION)
     if made is None:
         test_cmd = prep.read_test_command(sb, home) if home else None
-        made = (test_cmd, prep.baseline(sb, home, test_cmd) if home else None)
+        made = (test_cmd, prep.baseline(sb, home, test_cmd, dev_home) if home else None)
         db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, test_cmd=made[0], baseline=made[1])
     test_cmd, baseline = made
     out.detail["settings"] = {
@@ -268,7 +268,7 @@ def _replay(
     try:
         _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part)
         if out.status == "ok":
-            found = verifier.run(sb, home or cwd, test_cmd)
+            found = verifier.run(sb, home or cwd, test_cmd, dev_home)
             out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat")}
             for name, data in found["files"].items():
                 out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)

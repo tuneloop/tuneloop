@@ -363,6 +363,10 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     assert claude_env["HOME"] == "/Users/dev" and claude_env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8081"
     assert f"{harness.CLAUDE_CONFIG}/settings.json" in sb.files and "/tr/hook.py" in sb.files
     assert any(c.startswith("bash /tr/verify.sh") for c in sb.commands), "the verifier phase ran"
+    tests_run = [e for c, e in zip(sb.commands, sb.envs) if "tr-start-copy" in c or c.startswith("bash /tr/verify.sh")]
+    assert [(e or {}).get("HOME") for e in tests_run] == ["/Users/dev"] * 2, (
+        "the baseline and the verifier phase run the tests in the developer's home, as the candidate works"
+    )
     assert h.relay.closed and layer_sb.closed and sb.closed
 
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
