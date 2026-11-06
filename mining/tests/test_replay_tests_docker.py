@@ -80,12 +80,13 @@ def test_two_projects_each_run_their_own_suite_and_are_gated_on_their_own_baseli
         ("b", True, ["tests/test_g.py::t"]),
     ]
     assert _must(box, f"cd {HOME} && git status --porcelain") == "", "the baseline ran in a copy"
+    stood = verifier.record(box, HOME)  # as the cell does, once prep is done
 
     # the candidate: a new function in a with a test of it, and a change in b that breaks b's test
     box.put(f"{HOME}/a/lib.py", b"def f():\n    return 1\n\n\ndef h():\n    return 3\n")
     box.put(f"{HOME}/a/tests/test_h.py", b"from lib import h\nassert h() == 3\n")
     box.put(f"{HOME}/b/util.py", b"def g():\n    return 5\n")
-    found = verifier.run(box, HOME, TESTS)
+    found = verifier.run(box, HOME, TESTS, stood=stood)
     with tempfile.TemporaryDirectory() as d:
         trial = Path(d)
         (trial / "baseline.json").write_text(json.dumps(doc))

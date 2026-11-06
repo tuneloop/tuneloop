@@ -461,12 +461,34 @@ prep and cached per task.
 
 `gen.VERIFIER_SH` becomes a script the cell writes. It:
 
-- takes the patch from `start` across every checkout and worktree;
+- takes the candidate's own patch (`changes.py`, below);
 - runs the repo's tests, one command per project, each in its own folder of
   the checkout, stopped at 10 minutes (`/logs/verifier/tests/<n>/`);
-- runs fail-on-base: each new test file is re-run, against the base source,
-  by the command whose folder holds it;
+- runs fail-on-base: each new test file is re-run, against the base source
+  (the base the candidate's patch is from), by the command whose folder
+  holds it;
 - puts the candidate's tree back afterwards.
+
+Enterprise kept the largest diff from `start` in any worktree or branch. That
+credits the candidate with whatever else the sandbox holds: a worktree made
+from `origin/main` read as every difference between `origin/main` and the
+session's branch, and a candidate that changed nothing got a branch an
+earlier step left. So before the first agent run the cell records each
+worktree of the task's repo (its tree, as git would commit it) and each
+branch's tip. Afterwards only what is new or moved counts, each from where it
+stood:
+
+- a worktree that was there: from its tree then;
+- a new worktree: from the commit it was made at (its HEAD's oldest reflog
+  entry, as mining's driver diffs one);
+- a moved branch: from its old tip;
+- a new branch: from the commit it was made at.
+
+Of those the verifier keeps the one with the most files changed. On a tie a
+worktree beats a branch, and a deeper worktree beats a shallower one, as the
+driver picks the reference's checkout. A worktree's tree leaves out the
+worktrees inside it (`.claude/worktrees/…`), which `git add -A` would take as
+embedded repositories.
 
 `tests_check.evaluate_p2p`, `evaluate_fail_on_base` and `files_check` come
 with it. Each command is gated on its own baseline: a regression in any
@@ -673,7 +695,7 @@ enterprise's `eval/taskreplay/`.
 | `grader.py`, `rubrics.py` | the same | `claude -p` in the sandbox through the relay, never Codex; inputs rendered from the rebuilt session; `codex_mount` and `hide_codex` dropped |
 | `score.py` | the v2 path of `verify.py`, and `judge._verdict_from_score` | The judge checks of older replays dropped |
 | `tests_check.py`, `files_check.py` | the same | v1 halves dropped |
-| `verifier.sh` | `gen.VERIFIER_SH` | |
+| `verifier.sh`, `changes.py` | `gen.VERIFIER_SH` | The candidate's own patch, from what stood before its first run, not the largest diff from `start` |
 | `pairwise.py` | the same | Comparisons claimed; sides are model and harness |
 | `routing.py` | the same | Pools per organization |
 | `../toolchain.py` | `toolchain.py`'s test half | |

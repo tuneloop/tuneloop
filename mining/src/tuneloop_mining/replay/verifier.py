@@ -1,21 +1,34 @@
 """The verifier phase (docs/task-replay.md §5.5): after a cell's last agent
-run, in its sandbox, the candidate's patch from `start` across every checkout
-and worktree, the repo's tests, and fail-on-base, which puts the candidate's
-tree back afterwards for the grader. Enterprise's `gen.VERIFIER_SH`, with a
-test command per project (prep's, `tests_check` reads what each left) where it
-had one.
+run, in its sandbox, the candidate's own patch (`changes.py`: what is new or
+moved since the cell started, from where it stood then), the repo's tests, and
+fail-on-base, which puts the candidate's tree back afterwards for the grader.
+Enterprise's `gen.VERIFIER_SH`, with a test command per project (prep's,
+`tests_check` reads what each left) where it had one, and but for how the patch
+is found: enterprise kept the largest diff from `start` in any worktree or
+branch, whoever made it.
 """
 
 from __future__ import annotations
 
 import io
+import json
+import shlex
 import tarfile
+from pathlib import Path
 
 from ..sandbox import Sandbox
 from . import tests_check
 
 TIMEOUT_S = 600  # the patch's capture, on top of the test runs
+RECORD_S = 600  # a tree per worktree, each file hashed once
 OUT = "/logs/verifier"
+CHANGES = "/tr/changes.py"
+STOOD = "/tr/stood.json"
+_SCRIPT = (Path(__file__).resolve().parent / "changes.py").read_bytes()
+
+
+class RecordError(RuntimeError):
+    """What stood before the candidate's first run could not be read: its work could not be told from the rest."""
 
 
 VERIFIER_SH = r"""#!/usr/bin/env bash
@@ -25,50 +38,24 @@ OUT=/logs/verifier/agent.patch
 : > "$OUT"
 # The tree the test stages operate on. Capture may find the work in a WORKTREE
 # rather than /app, and tests must then run where the work actually is.
-# TR_HOME/TR_BASE: the checkout and the ref the candidate's work is diffed from
-# (v2 replay: the task's checkout at its original path, and `start`, base + overlay).
+# TR_HOME: the checkout whose repo the candidate's work is found in (v2 replay: the
+# task's checkout at its original path).
 # TR_SOURCE: the checkout a home the task makes (a worktree it adds) is added from,
 # for when the candidate added its worktree somewhere else; it lists that worktree.
 HOME_DIR=${TR_HOME:-/app}
 if [ -n "${TR_SOURCE:-}" ] && ! git -C "$HOME_DIR" rev-parse --git-dir >/dev/null 2>&1; then HOME_DIR=$TR_SOURCE; fi
-BASE=${TR_BASE:-base}
-BEST_DIR="$HOME_DIR"
 
-# Worktree-aware diff capture (B3). The mined workflow often runs `git worktree add
-# /tmp/... -b <branch>` and does the work OUTSIDE /app, so a plain `git diff base` in
-# /app comes up empty and the change is lost (scored 0). Worktrees and branches share
-# /app's object store and the `base` tag, so we can recover the work from any of them:
-#   1) stage + diff `base` in EVERY worktree (including /app);
-#   2) diff `base` against every non-base branch tip (catches committed work whose
-#      worktree was removed);
-# and keep the largest non-empty diff. Still a clean, GT-comparable git diff.
-if git -C "$HOME_DIR" rev-parse --git-dir >/dev/null 2>&1; then
-  tmpd=$(mktemp -d)
-  best=0
-  consider() {  # $1 = candidate patch file, $2 = the dir it came from ("" = a branch)
-    local n; n=$(grep -cE '^[+-]' "$1" 2>/dev/null || true)
-    if [ "${n:-0}" -gt "$best" ]; then
-      best="$n"; cp "$1" "$OUT"
-      [ -n "${2:-}" ] && BEST_DIR="$2"
-    fi
-  }
-  while read -r kind path _rest; do
-    [ "$kind" = "worktree" ] && [ -d "$path" ] || continue
-    git -C "$path" add -A 2>/dev/null || true
-    git -C "$path" diff --cached "$BASE" > "$tmpd/c" 2>/dev/null || true
-    consider "$tmpd/c" "$path"
-  done < <(git -C "$HOME_DIR" worktree list --porcelain 2>/dev/null)
-  # a branch some worktree has checked out is covered above; one whose tip the start
-  # already contains holds no work (diffing to it would read as undoing the start)
-  checked_out=$(git -C "$HOME_DIR" worktree list --porcelain 2>/dev/null | sed -n 's#^branch refs/heads/##p')
-  while read -r br; do
-    [ -n "$br" ] || continue
-    printf '%s\n' "$checked_out" | grep -qxF "$br" && continue
-    git -C "$HOME_DIR" merge-base --is-ancestor "$br" "$BASE" 2>/dev/null && continue
-    git -C "$HOME_DIR" diff "$BASE" "$br" > "$tmpd/c" 2>/dev/null || true
-    consider "$tmpd/c" ""
-  done < <(git -C "$HOME_DIR" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)
-fi
+# The candidate's own change (changes.py, against /tr/stood.json, what stood before its
+# first run): each worktree and branch that is new or moved, diffed from where it stood,
+# and of those the one with the most files changed. The mined workflow often does the
+# work in a worktree (`git worktree add`, EnterWorktree from origin/main), so the
+# change can be anywhere in the repo; diffing from `start` instead would credit the
+# candidate with a worktree's base and with branches already in the sandbox. It writes
+# agent.patch and work_dir, and prints the tree the patch is from, which fail-on-base
+# reverts the candidate's source to.
+FROM=$(python3 /tr/changes.py pick "$HOME_DIR" /tr/stood.json /logs/verifier)
+BEST_DIR=$(cat /logs/verifier/work_dir 2>/dev/null)
+BEST_DIR=${BEST_DIR:-$HOME_DIR}
 echo "$BEST_DIR" > /logs/verifier/work_dir
 
 # shortstat derived from the chosen patch (+++/--- headers excluded), one awk pass
@@ -142,9 +129,10 @@ if [ -d "$T" ] && [ -s "$OUT" ]; then
     SNAP=$(git stash create 2>/dev/null); SNAP=${SNAP:-HEAD}
     # base SOURCE + candidate TESTS, one file at a time: one `git checkout base -- a b c` with a path absent at base
     # reverts nothing at all. A source file the candidate ADDED goes (it is not in base), or the tests would still
-    # run against the candidate's own code and read as decorative.
+    # run against the candidate's own code and read as decorative. Base is the patch's own (FROM): a worktree made
+    # from origin/main goes back to origin/main's source, not the session branch's.
     while IFS= read -r f; do
-      if git cat-file -e "$BASE:$f" 2>/dev/null; then git checkout "$BASE" -- "$f" 2>/dev/null || true; else rm -f -- "$f"; fi
+      if git cat-file -e "$FROM:$f" 2>/dev/null; then git checkout "$FROM" -- "$f" 2>/dev/null || true; else rm -f -- "$f"; fi
     done < /logs/verifier/new_src.txt
     for o in "$T"/*/; do
       [ -s "$o/new_tests.txt" ] || continue
@@ -167,16 +155,39 @@ echo "task-replay verifier: captured agent.patch (worktree-aware) + tests when c
 """
 
 
-def run(sb: Sandbox, home: str, tests: list[dict], user_home: str | None = None) -> dict:
+def record(sb: Sandbox, home: str, user_home: str | None = None) -> dict:
+    """What stood in the repo of `home`, the task's checkout, before the candidate's first run (`changes.py
+    record`): the phase finds the candidate's work against it. Read in `user_home`, as the phase is: the
+    developer's git config (a global excludes file) decides what a tree holds."""
+    sb.put(CHANGES, _SCRIPT, mode=0o755)
+    got = sb.exec(
+        f"python3 {CHANGES} record {shlex.quote(home)}",
+        timeout=RECORD_S,
+        env={"HOME": user_home} if user_home else None,
+    )
+    try:
+        stood = json.loads(got.stdout) if got.code == 0 else None
+    except ValueError:
+        stood = None
+    if not isinstance(stood, dict):
+        raise RecordError(
+            f"could not record the repo before the candidate ran: {(got.stderr or got.stdout).strip()[-300:]}"
+        )
+    return stood
+
+
+def run(sb: Sandbox, home: str, tests: list[dict], user_home: str | None = None, *, stood: dict) -> dict:
     """{exit, log, tests, diffstat, files: {name: bytes}}: what the phase left in /logs/verifier. `home` is the
     task's checkout; `tests` its test commands ([{workdir, command}], prep's); `user_home` the developer's, where the
     session snapshot's install left the tools' caches under `~` (corepack's pnpm): the tests run there, as the
-    candidate's runs did."""
+    candidate's runs did; `stood`, `record`'s."""
     sb.put("/tr/verify.sh", VERIFIER_SH.encode(), mode=0o755)
+    sb.put(CHANGES, _SCRIPT, mode=0o755)
+    sb.put(STOOD, json.dumps(stood).encode())
     for n, t in enumerate(tests):
         sb.put(f"/tr/tests/{n}/workdir", (t.get("workdir") or "").encode())
         sb.put(f"/tr/tests/{n}/command", t["command"].encode())
-    env = {"TR_HOME": home, "TR_BASE": "start", **({"HOME": user_home} if user_home else {})}
+    env = {"TR_HOME": home, **({"HOME": user_home} if user_home else {})}
     # each command runs twice at most (its suite, then fail-on-base), each stopped at TEST_S
     ran = sb.exec("bash /tr/verify.sh", timeout=TIMEOUT_S + len(tests) * 2 * (tests_check.TEST_S + 15), env=env)
     files = _files(sb.get_tar(OUT))
