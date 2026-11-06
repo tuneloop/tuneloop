@@ -333,7 +333,7 @@ def captured(
                 write=write,
                 state_dependent=withheld.startswith("after"),
                 error=call.is_error,
-                call=rules.redact((cmd or rules.as_json(call.input))[:300]),
+                call=rules.redact((command_of(call) or rules.as_json(call.input))[:300]),
                 result_chars=len(call.result or ""),
                 withheld=withheld,
             )

@@ -274,6 +274,12 @@ def test_a_write_the_rules_settle_is_a_write_in_the_playback_windows():
     assert captured(calls, {}, {"w": False}, SNAP)[1].withheld == ""
 
 
+def test_each_captured_call_shows_its_own_command():
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "{}", False, 1.0, None, 0)
+    calls = [(1, True, shell_call("a", "gh issue view 1")), (1, True, shell_call("b", "gh pr view 2"))]
+    assert [c.call for c in captured(calls, {}, {}, SNAP)] == ["gh issue view 1", "gh pr view 2"]
+
+
 def test_a_task_opened_by_a_request_that_placed_two_messages_starts_with_both():
     d = document()
     at = next(i for i, e in enumerate(d["events"]) if e.get("requestId") == "r2")
