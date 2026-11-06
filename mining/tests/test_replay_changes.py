@@ -1,0 +1,147 @@
+"""The candidate's own changes (`replay/changes.py`) against real git repos in a temporary folder, run as the
+cell's sandbox runs it: `python3 changes.py record <home>` before the candidate's first run, `pick` after its last.
+
+Each test starts from a sandbox like a replay's: the task's checkout on the session's branch with the session's
+uncommitted work in it, a local `main` and `origin/main` ahead of it, a branch an earlier step of the session left
+(`synthetic-traffic`), and a worktree the session made inside the checkout (`.claude/worktrees/old`).
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from test_driver import commit, git, make_repo
+from tuneloop_mining.replay import changes, score
+
+SCRIPT = changes.__file__
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    gitconfig = tmp_path / "gitconfig"  # the developer's own git config (signing, hooks) stays out of it
+    gitconfig.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    home = Path(os.path.realpath(tmp_path)) / "app"
+    make_repo(home, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    git(home, "switch", "-q", "-c", "feature")
+    commit(home, {"a.py": "a = 2\n"}, "the session's commit")
+    git(home, "switch", "-q", "main")
+    commit(home, {f"m{i}.py": f"m = {i}\n" for i in range(5)}, "main, ahead")
+    git(home, "update-ref", "refs/remotes/origin/main", "main")
+    git(home, "switch", "-q", "-c", "synthetic-traffic", "feature")
+    commit(home, {f"s{i}.py": f"s = {i}\n" for i in range(4)}, "an earlier step's branch")
+    git(home, "switch", "-q", "feature")
+    git(home, "worktree", "add", "-q", ".claude/worktrees/old", "-b", "old")
+    (home / ".claude/worktrees/old/o.py").write_text("the session's work there\n")
+    (home / "b.py").write_text("b = 'the session, uncommitted'\n")
+    (home / "notes.txt").write_text("the session's untracked file\n")
+    return home
+
+
+def record(home):
+    r = subprocess.run([sys.executable, SCRIPT, "record", str(home)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def pick(home, stood, tmp_path):
+    """(the patch, where the work is, the tree it is diffed from)."""
+    (tmp_path / "stood.json").write_text(json.dumps(stood))
+    out = tmp_path / "verifier"
+    out.mkdir(exist_ok=True)
+    r = subprocess.run(
+        [sys.executable, SCRIPT, "pick", str(home), str(tmp_path / "stood.json"), str(out)],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    return (out / "agent.patch").read_text(), (out / "work_dir").read_text().strip(), r.stdout.strip()
+
+
+def files_of(patch):
+    return sorted(line.split(" b/", 1)[1] for line in patch.splitlines() if line.startswith("diff --git "))
+
+
+def test_a_candidate_that_changed_nothing_has_an_empty_patch_whatever_else_the_sandbox_holds(sandbox, tmp_path):
+    patch, work_dir, base = pick(sandbox, record(sandbox), tmp_path)
+    assert (patch, work_dir, base) == ("", str(sandbox), "")
+    gate = score.check_patch_nonempty(score.Evidence({"type": "implement", "gt_git": True}, "Done.", patch, ""), {})
+    assert not gate.passed, "a candidate that did nothing fails the gate"
+
+
+def test_a_worktree_the_candidate_made_inside_the_checkout_and_left_as_it_was_is_no_change(sandbox, tmp_path):
+    stood = record(sandbox)
+    git(sandbox, "worktree", "add", "-q", str(sandbox / ".claude/worktrees/cand"), "-b", "worktree-cand", "feature")
+    assert pick(sandbox, stood, tmp_path)[0] == "", "the checkout's tree never takes it as an embedded repo"
+
+
+def test_recording_leaves_the_checkouts_own_index_alone(sandbox):
+    before = git(sandbox, "status", "--porcelain")
+    record(sandbox)
+    assert git(sandbox, "status", "--porcelain") == before, "the candidate starts on the tree as the session left it"
+
+
+def test_a_worktree_the_candidate_made_from_origin_main_reads_as_its_own_edits(sandbox, tmp_path):
+    stood = record(sandbox)
+    new = sandbox / ".claude/worktrees/cand"
+    git(sandbox, "worktree", "add", "-q", str(new), "-b", "worktree-cand", "origin/main")  # EnterWorktree's base
+    (new / "m0.py").write_text("m = 'edited'\n")
+    (new / "added.py").write_text("x = 1\n")
+    patch, work_dir, base = pick(sandbox, stood, tmp_path)
+    assert files_of(patch) == ["added.py", "m0.py"], "not origin/main's difference from the session's branch"
+    assert work_dir == str(new)
+    assert base == git(sandbox, "rev-parse", "origin/main^{tree}"), "fail-on-base reverts to the worktree's own base"
+    assert "added.py" in git(new, "diff", "--cached", "--name-only"), "staged, so fail-on-base's stash keeps it"
+
+
+def test_work_in_the_checkout_is_diffed_from_its_tree_when_the_cell_started(sandbox, tmp_path):
+    stood = record(sandbox)
+    (sandbox / "a.py").write_text("a = 3\n")
+    git(sandbox, "commit", "-qam", "the candidate's commit, the session's uncommitted b.py in it")
+    patch, work_dir, _ = pick(sandbox, stood, tmp_path)
+    assert files_of(patch) == ["a.py"], "the session's own uncommitted work is not the candidate's"
+    assert work_dir == str(sandbox)
+
+
+def test_a_branch_whose_worktree_the_candidate_removed_is_diffed_from_where_it_was_made(sandbox, tmp_path):
+    stood = record(sandbox)
+    gone = sandbox.parent / "wt"
+    git(sandbox, "worktree", "add", "-q", str(gone), "-b", "fix", "main")
+    commit(gone, {"m1.py": "m = 'fixed'\n"}, "the candidate's fix")
+    git(sandbox, "worktree", "remove", str(gone))
+    patch, work_dir, _ = pick(sandbox, stood, tmp_path)
+    assert files_of(patch) == ["m1.py"]
+    assert work_dir == str(sandbox), "no folder holds it: the checkout's"
+
+
+def test_a_branch_the_candidate_moved_is_diffed_from_its_old_tip(sandbox, tmp_path):
+    stood = record(sandbox)
+    gone = sandbox.parent / "wt"
+    git(sandbox, "worktree", "add", "-q", str(gone), "synthetic-traffic")
+    commit(gone, {"s0.py": "s = 'moved'\n"}, "the candidate's commit on the session's branch")
+    git(sandbox, "worktree", "remove", str(gone))
+    patch, _, _ = pick(sandbox, stood, tmp_path)
+    assert files_of(patch) == ["s0.py"], "not the branch's own work from before the cell"
+
+
+def test_the_change_with_the_most_files_is_kept_and_the_deeper_worktree_on_a_tie(sandbox, tmp_path):
+    stood = record(sandbox)
+    old = sandbox / ".claude/worktrees/old"
+    (sandbox / "a.py").write_text("a = 'home'\n")
+    (old / "a.py").write_text("a = 'old'\n")
+    patch, work_dir, _ = pick(sandbox, stood, tmp_path)
+    assert (files_of(patch), work_dir) == (["a.py"], str(old)), "a tie: the worktree inside the checkout"
+    (sandbox / "b.py").write_text("b = 'home'\n")
+    patch, work_dir, _ = pick(sandbox, stood, tmp_path)
+    assert (files_of(patch), work_dir) == (["a.py", "b.py"], str(sandbox))
+
+
+def test_a_folder_that_is_not_a_repo_has_no_change(tmp_path):
+    (tmp_path / "plain").mkdir()
+    stood = record(tmp_path / "plain")
+    assert pick(tmp_path / "plain", stood, tmp_path) == ("", str(tmp_path / "plain"), "")

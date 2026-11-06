@@ -64,6 +64,7 @@ def result_stream(session: str, reply: str) -> str:
 
 
 PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+STOOD = {"worktrees": {"/Users/dev/app": "4b825dc6"}, "branches": {"refs/heads/main": "a1b2c3"}}
 
 
 def verifier_tar() -> bytes:
@@ -117,6 +118,7 @@ class Provider:
             else CellSandbox(
                 self.test,
                 answers=[
+                    ("changes.py record", Exec(0, json.dumps(STOOD), "")),
                     (
                         "ls -1A",
                         Exec(
@@ -124,7 +126,7 @@ class Provider:
                             'package-lock.json\npackage.json\n---TR-PACKAGE-JSON---\n{"scripts": {"test": "jest"}}',
                             "",
                         ),
-                    )
+                    ),
                 ],
             )
         )
@@ -363,6 +365,11 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     assert claude_env["HOME"] == "/Users/dev" and claude_env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8081"
     assert f"{harness.CLAUDE_CONFIG}/settings.json" in sb.files and "/tr/hook.py" in sb.files
     assert any(c.startswith("bash /tr/verify.sh") for c in sb.commands), "the verifier phase ran"
+    recorded = next(i for i, c in enumerate(sb.commands) if "changes.py record" in c)
+    baseline_at = next(i for i, c in enumerate(sb.commands) if "tr-start-copy" in c)
+    assert baseline_at < recorded < sb.commands.index(runs[0]), "what stood once prep is done, before the candidate"
+    assert sb.envs[recorded] == {"HOME": "/Users/dev"}, "read in the developer's home, as the verifier phase is"
+    assert json.loads(sb.files["/tr/stood.json"]) == STOOD, "the verifier phase diffs from that record"
     tests_run = [e for c, e in zip(sb.commands, sb.envs) if "tr-start-copy" in c or c.startswith("bash /tr/verify.sh")]
     assert [(e or {}).get("HOME") for e in tests_run] == ["/Users/dev"] * 2, (
         "the baseline and the verifier phase run the tests in the developer's home, as the candidate works"
@@ -491,6 +498,24 @@ def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):
     out = cell_mod.run(h.context(), claimed)
     assert (out.status, out.stopped_reason) == ("cancelled", "the run was cancelled")
     assert len(out.detail["runs"]) == 1
+
+
+def test_a_cell_whose_start_cannot_be_recorded_is_an_error_and_the_candidate_never_runs(conn):
+    """Without it the candidate's work could not be told from what the sandbox already held."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    start = h.provider.start
+
+    def unrecordable(image, **kw):
+        sb = start(image, **kw)
+        sb.answers.insert(0, ("changes.py record", Exec(127, "", "python3: not found")))
+        return sb
+
+    h.provider.start = unrecordable
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "error" and "python3: not found" in out.error
+    assert not [c for c in h.provider.started[-1][2].commands if "claude -p" in c]
 
 
 def test_every_harness_a_run_may_name_has_an_adapter():

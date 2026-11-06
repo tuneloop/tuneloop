@@ -8,7 +8,7 @@ harness, in a sandbox started from the task's harness layer. Enterprise's
   files      the hook, the MCP stub and the harness's own config
   runs       up to MAX_RUNS agent runs, one per message: the first is the task's first message with the
              session before it as text above it; after each, the simulated user decides what comes next
-  verifier   the patch from `start`, the repo's tests, fail-on-base
+  verifier   the candidate's own patch (from what stood before its first run), the repo's tests, fail-on-base
   grader     Claude Code on the run's grader model, in the same sandbox, then the score (`grader.py`, `score.py`)
   outputs    blobs: the patch, the candidate's rebuilt session, the environment's log, each run's own output,
              the grader's; the cell's row: what came of it, its score, its costs as the gateway priced them
@@ -197,7 +197,7 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
     seen: dict = {}  # the candidate's rebuilt session, once the grader has read it
     try:
         _replay(ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen)
-    except (SandboxError, relay.RelayError, OSError) as e:
+    except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
         sb.close()
@@ -264,11 +264,13 @@ def _replay(
     def set_part(k: int) -> None:
         part[0] = f"agent-{k}"
 
+    # What the candidate starts on, once prep and the files above are in place: its work is what changes from here.
+    stood = verifier.record(sb, home or cwd, dev_home)
     link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
     try:
         _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part)
         if out.status == "ok":
-            found = verifier.run(sb, home or cwd, test_cmd, dev_home)
+            found = verifier.run(sb, home or cwd, test_cmd, dev_home, stood=stood)
             out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat")}
             for name, data in found["files"].items():
                 out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)

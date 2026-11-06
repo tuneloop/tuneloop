@@ -4,6 +4,7 @@ baseline at `start`; and the verifier phase every cell ends on. The baseline's
 rule is enterprise's (`tests_check.baseline_doc`), ported with its test."""
 
 import io
+import json
 import tarfile
 import tempfile
 import unittest
@@ -111,23 +112,41 @@ class Prepare(unittest.TestCase):
         self.assertEqual(sb.envs, [{"HOME": "/Users/dev"}])
 
 
+STOOD = {"worktrees": {"/Users/dev/app": "4b825dc6"}, "branches": {"refs/heads/main": "a1b2c3"}}
+CHANGES = (Path(verifier.__file__).parent / "changes.py").read_bytes()
+
+
 class Verifier(unittest.TestCase):
-    def test_the_phase_runs_enterprises_script_on_the_tasks_checkout_from_start(self):
+    def test_the_phase_runs_enterprises_script_on_the_tasks_checkout_from_where_it_stood(self):
         sb = Recorded(answers=[("bash /tr/verify.sh", Exec(0, "ran: …", ""))])
         sb.files["/logs/verifier/<tar>"] = tar_of(
             {"./agent.patch": b"diff --git a/x b/x\n+1\n", "./agent.diffstat": b" 1 file(s) changed, 1 insertion(+)\n"}
         )
-        out = verifier.run(sb, "/Users/dev/app", "npm test --silent")
+        out = verifier.run(sb, "/Users/dev/app", "npm test --silent", stood=STOOD)
         self.assertEqual(sb.files["/tr/verify.sh"], verifier.VERIFIER_SH.encode())
+        self.assertEqual(sb.files["/tr/changes.py"], CHANGES)
+        self.assertEqual(json.loads(sb.files["/tr/stood.json"]), STOOD, "the record the cell took before its runs")
+        self.assertIn("python3 /tr/changes.py pick", verifier.VERIFIER_SH)
         self.assertIn("bash /tr/verify.sh", sb.commands[0])
-        self.assertEqual(
-            sb.envs[0], {"TR_HOME": "/Users/dev/app", "TR_BASE": "start", "TR_TEST_CMD": "npm test --silent"}
-        )
+        self.assertEqual(sb.envs[0], {"TR_HOME": "/Users/dev/app", "TR_TEST_CMD": "npm test --silent"})
         self.assertEqual(out["files"]["agent.patch"], b"diff --git a/x b/x\n+1\n")
         self.assertEqual(out["diffstat"], "1 file(s) changed, 1 insertion(+)")
         self.assertTrue(out["tests"])
 
     def test_the_phase_runs_the_tests_in_the_developers_home(self):
         sb = Recorded()
-        verifier.run(sb, "/Users/dev/app", "npm test --silent", user_home="/Users/dev")
+        verifier.run(sb, "/Users/dev/app", "npm test --silent", user_home="/Users/dev", stood=STOOD)
         self.assertEqual(sb.envs[0]["HOME"], "/Users/dev")
+
+    def test_the_record_is_what_stood_in_the_checkouts_repo_read_in_the_developers_home(self):
+        """The developer's git config (a global excludes file) decides what a tree holds, before and after alike."""
+        sb = Recorded(answers=[("changes.py record", Exec(0, json.dumps(STOOD), ""))])
+        self.assertEqual(verifier.record(sb, "/Users/dev/my app", user_home="/Users/dev"), STOOD)
+        self.assertEqual(sb.files["/tr/changes.py"], CHANGES)
+        self.assertEqual(sb.commands, ["python3 /tr/changes.py record '/Users/dev/my app'"])
+        self.assertEqual(sb.envs, [{"HOME": "/Users/dev"}])
+
+    def test_a_record_that_fails_says_why(self):
+        sb = Recorded(answers=[("changes.py record", Exec(127, "", "python3: not found"))])
+        with self.assertRaisesRegex(verifier.RecordError, "python3: not found"):
+            verifier.record(sb, "/Users/dev/app")
