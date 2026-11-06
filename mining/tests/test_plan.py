@@ -357,6 +357,64 @@ def test_files_the_session_wrote_or_a_command_named_are_no_evidence():
     assert plan.probes(steps, "/r", ["/r"]) == []
 
 
+def test_a_commands_own_output_shows_where_the_branches_it_names_stood(tmp_path):
+    """A branch GitHub deleted after the session is in no mirror's listing, but the session's output often says where
+    it stood: what a worktree add checked out, a rev-parse, a log's first line, `git branch -v`, `git worktree list`."""
+    repo, (a, b, c) = tiny_repo(tmp_path)
+    shown = lambda cmd, out: plan.shown_refs(cmd, out, repo)
+    made = f"Preparing worktree (checking out 'fix')\nHEAD is now at {b[:7]} v2\n"
+    assert shown("cd /r && git worktree add .claude/worktrees/fix fix", made) == {"refs/heads/fix": b}
+    tracked = f"Preparing worktree (new branch 'fix')\nbranch 'fix' set up to track 'origin/fix'.\nHEAD is now at {b[:7]} v2\n"
+    assert shown("git worktree add ../wt fix", tracked) == {"refs/remotes/origin/fix": b}, "git made it from origin's"
+    assert shown("git worktree add wt fix 2>&1 | tail -1", f"HEAD is now at {b[:7]} v2\n") == {"refs/heads/fix": b}
+    assert shown("git worktree add -B fix wt origin/fix", f"HEAD is now at {c[:7]} v3\n") == {
+        "refs/remotes/origin/fix": c
+    }, "where it was made from"
+    assert shown("git log --oneline -2 fix; git rev-parse fix origin/fix", f"{b[:7]} v2\n{a[:7]} v1\n{b}\n{c}\n") == {
+        "refs/heads/fix": b,
+        "refs/remotes/origin/fix": c,
+    }
+    fetched = f'{{"number":7}}\n{c[:7]} v3\n{b[:7]} v2\n\n{a[:7]} v1\n'
+    assert shown("git fetch -q && gh pr list; git log --oneline origin/fix -12; echo; git log -1 main", fetched) == {
+        "refs/remotes/origin/fix": c
+    }, "the first git command on the line that prints commits is the log's"
+    assert shown("git log -1 --format=%H fix 2>/dev/null", f"{b}\n") == {"refs/heads/fix": b}
+    assert shown("git branch -a | grep fix; git log --oneline origin/fix -2", f"  fix\n{c[:7]} v3\n{b[:7]} v2\n") == {
+        "refs/remotes/origin/fix": c
+    }, "a branch listing without -v prints no commits"
+    branches = (
+        f"* main {a[:7]} v1\n  fix  {b[:7]} v2\n  remotes/origin/fix {c[:7]} v3\n  remotes/origin/HEAD -> origin/main\n"
+    )
+    assert shown("git branch -av", branches) == {
+        "refs/heads/main": a,
+        "refs/heads/fix": b,
+        "refs/remotes/origin/fix": c,
+    }
+    listed = f"/r                        {a[:7]} [main]\n/r/.claude/worktrees/fix  {b[:7]} [fix]\n/r/x  {c[:7]} (detached HEAD)\n"
+    assert shown("git worktree list", listed) == {"refs/heads/main": a, "refs/heads/fix": b}
+
+
+def test_output_that_doesnt_say_whose_commit_it_shows_is_no_evidence(tmp_path):
+    repo, (a, b, c) = tiny_repo(tmp_path)
+    shown = lambda cmd, out: plan.shown_refs(cmd, out, repo)
+    assert shown("git log --oneline fix | tail -1", f"{a[:7]} v1\n") == {}, "the oldest, not the tip"
+    assert shown("git log --oneline --author=t -1 fix", f"{a[:7]} v1\n") == {}, "a filter: not the tip"
+    assert shown("git log --oneline main..fix", f"{b[:7]} v2\n") == {}, "a range"
+    assert shown("git show -s HEAD; git log --oneline -1 fix", f"commit {a}\n\n    v1\n{b[:7]} v2\n") == {}, (
+        "an earlier command printed a commit first"
+    )
+    assert shown("git log --oneline -1 fix > log.txt", "") == {}
+    assert shown("git rev-parse fix origin/fix", f"{b}\nfatal: ambiguous argument 'origin/fix'\n") == {}, (
+        "a name that didn't resolve: which line is whose"
+    )
+    assert shown("git rev-parse --abbrev-ref HEAD", "main\n") == {}
+    assert shown("git log --oneline -1 fix", "0123456 not a commit here\n") == {}, "a commit the mirror lacks"
+    assert shown("git worktree add -q wt fix && git reset --hard HEAD~1", f"HEAD is now at {a[:7]} v1\n") == {}, (
+        "the reset's"
+    )
+    assert shown("git branch -a", "  fix\n  remotes/origin/fix\n") == {}, "no commits"
+
+
 def test_a_commit_the_session_made_carries_the_tree_to_check(tmp_path):
     repo, commits = tiny_repo(tmp_path)
     ctx = plan.Context(source="claude-code", cwd="/r", repo=repo)
@@ -508,6 +566,57 @@ def test_a_fetch_brings_origin_where_it_stood_then_and_never_past_the_tasks_star
     assert p["before"][0]["fetch_tips"] == {"main": commits[1]}
     assert p["task"][0]["fetch_tips"] == {"main": commits[1]}, "day 5's commit came after the task began"
     assert commits[1] in p["needs"] and commits[2] not in p["needs"]
+
+
+def test_a_branch_deleted_since_is_made_where_the_sessions_output_showed_it(tmp_path):
+    """GitHub deleted `fix` after its pull request merged, so the mirror lists no such branch, but the session's own
+    output said where it stood: its origin/fix moves there with the fetch the output came after; a ref shown before
+    any fetch goes on each command that names the branch, for the driver to make where the sandbox lacks it. Never
+    a commit dated after the task began."""
+    repo, (a, b, c) = tiny_repo(tmp_path)  # main at days 1, 3 and 5; no `fix` in the mirror
+    when = lambda day: datetime.fromtimestamp(DAY(day), UTC).isoformat().replace("+00:00", "Z")
+    bash = lambda id, day, command, out: {
+        "id": id,
+        "name": "Bash",
+        "action": "shell",
+        "input": {"command": command},
+        "result": {"raw": out},
+        "ts": when(day),
+    }
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": when(2),
+            "git": {},
+            "project": {},
+            "events": [],
+            "toolCalls": [
+                bash("c0", 2.1, "git rev-parse origin/fix", f"{a}\n"),
+                bash("c1", 3.5, "git fetch -q origin && git log --oneline origin/fix -3", f"{b[:7]} v2\n{a[:7]} v1\n"),
+                bash("c2", 3.6, "cd .claude/worktrees/fix && ls", "a.py\n"),
+                bash(
+                    "c3",
+                    3.7,
+                    "git worktree add .claude/worktrees/fix fix",
+                    f"Preparing worktree (checking out 'fix')\nHEAD is now at {b[:7]} v2\n",
+                ),
+                bash("c4", 4.6, "git -C .claude/worktrees/fix log --oneline -1 fix", f"{c[:7]} v3\n"),
+                bash("c5", 4.7, "git log --oneline -1 fix", f"{c[:7]} v3\n"),
+            ],
+        }
+    )
+    doc.events = [{**user("r1", 0), "ts": when(2)}, {**user("r2", 0), "ts": when(4.5)}]
+    p = plan.build_plan(doc, doc.span("main", "r2", "r2", {"r1", "r2"}), checkout(repo, a))
+    c0, c1, c2, c3 = p["before"]
+    assert c0["refs"] == {"refs/remotes/origin/fix": a}, "before any fetch: made if the sandbox lacks it"
+    assert c1["fetch_tips"] == {"main": b, "fix": b}, "the fetch brought it there"
+    assert "refs" not in c2, "no git command on the line names it, only a path"
+    assert c3["refs"] == {"refs/remotes/origin/fix": b, "refs/heads/fix": b}, "where the latest output had them"
+    assert [t.get("refs") for t in p["task"]] == [{"refs/remotes/origin/fix": b, "refs/heads/fix": b}] * 2, (
+        "day 5's commit came after the task began"
+    )
+    assert {a, b} <= set(p["needs"]) and c not in p["needs"]
 
 
 def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):

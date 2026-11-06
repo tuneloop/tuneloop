@@ -30,7 +30,9 @@ from .mirror import Mirror
 from .sandbox.base import Limits, Provider
 from .start import Checkout
 
-RECIPE_VERSION = 3  # 3: the checkout has `origin` as a remote, its HEAD, and the default branch locally
+# 3: the checkout has `origin` as a remote, its HEAD, and the default branch locally; origin's branches include
+# those GitHub deleted since, where the mirror last saw them
+RECIPE_VERSION = 3
 INSTALL_TIMEOUT = 3600
 
 # Written first, into the session's snapshot, so every sandbox made from it has

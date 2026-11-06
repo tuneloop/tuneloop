@@ -402,6 +402,31 @@ def test_an_offline_fetch_moves_origin_where_the_plan_says_and_succeeds(drv, tmp
     assert (sub / "got2.txt").read_text().strip() == later, "a fetch that brought nothing new leaves origin be"
 
 
+def test_a_branch_the_session_showed_is_made_before_the_command_that_names_it_where_the_sandbox_lacks_it(
+    drv, tmp_path, shell
+):
+    """GitHub deleted the branch after the session, so the sandbox's checkout never had it, and `git worktree add
+    <path> <branch>` exited 128 (prod, 2026-11-02). The planner names it at the commit the session's output showed;
+    a ref the sandbox has is left as it is, and one whose commit isn't here isn't made."""
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    later = commit(app, {"a.py": "x = 2\n"}, "on the branch")
+    git(app, "reset", "-q", "--hard", first)
+    git(app, "branch", "kept", first)
+    refs = {
+        "refs/heads/fix": later,
+        "refs/remotes/origin/fix": later,
+        "refs/heads/kept": later,
+        "refs/heads/ghost": "1" * 40,
+    }
+    recs, _ = run(drv, [sh(f"git worktree add {wt} fix", refs=refs)], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok", recs
+    assert git(wt, "rev-parse", "HEAD") == later
+    assert git(app, "rev-parse", "refs/remotes/origin/fix") == later
+    assert git(app, "rev-parse", "kept") == first, "the sandbox's own is left as it is"
+    assert recs[0]["made_refs"] == ["refs/heads/fix", "refs/remotes/origin/fix"]
+
+
 def test_package_managers_take_their_caches_and_never_wait_on_the_network(drv, tmp_path, shell):
     """The sandbox has no network, and npm, pnpm and npx retry a download for over a minute before they fail: each
     then ran to its step's timeout (`pnpm dlx`, `pnpm add`, `npx eslint`, 2026-11-05). Offline, each takes what its

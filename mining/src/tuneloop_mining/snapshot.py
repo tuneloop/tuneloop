@@ -31,7 +31,8 @@ from .sandbox.base import Exec, Limits, Provider
 from .shims import SHIMS
 
 # 2: the task's changed files are kept as they ended (`ended`). 3: EnterWorktree as Claude Code prints it, git
-# fetch offline, every part of a line that succeeded run, Codex skills and unread programs run.
+# fetch offline, every part of a line that succeeded run, Codex skills and unread programs run; package managers
+# offline; branches GitHub deleted since, made where the session's output showed them.
 VERSION = 3
 HERE = Path(__file__).parent
 # The types whose reference is the patch the task's own calls made. Not debug:
