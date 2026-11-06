@@ -13,6 +13,7 @@ from test_verify_agent import VERDICT, Talking, reply
 from test_worker import KEY_HEX, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
 from tuneloop_mining import db, snapshot, worker
 from tuneloop_mining.blobs import LocalBlobs
+from tuneloop_mining.replay import task
 from tuneloop_mining.sandbox.base import Exec, Recorded
 from tuneloop_mining.sealed import ConfigKey
 
@@ -274,3 +275,28 @@ def test_a_task_that_did_not_pass_runs_no_tests(conn, mirrors, tmp_path):  # noq
     line = _verified(conn, mirrors, tmp_path, {**VERDICT, "criteria": criteria, "verdict": "drop", "tests": TESTS}, box)
     assert "drop" in line, line
     assert not any("tr-tests-copy" in c for c in box.commands), "it is not frozen: nothing reads them"
+
+
+def test_a_task_that_starts_in_a_worktree_has_its_tests_run_there(conn, mirrors, tmp_path):  # noqa: F811
+    """Replay runs a task's tests in the checkout holding its start folder (`ReplayTask.home`): a worktree the session
+    moved into, not the session's first checkout."""
+    from test_replay_prep import tar_of
+
+    root, commit = mirrors
+    ready_session(conn, commit)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
+    snapshotted(conn, commit, "s1-r2", "coding:explore")
+    with_mining_model(conn, minutes_ago=2)
+    model = Mining(turns=[reply(("verdict", {**VERDICT, "tests": TESTS[:1]}))], answers=[CLAIMS, {"title": "auth"}])
+    run(conn, model, None, tmp_path, root, "draft")
+    worktree = f"{ROOT}/.claude/worktrees/auth"
+    checkout = {"files": {}, "deleted": [], "base": commit}
+    state = {"checkouts": {ROOT: checkout, worktree: checkout}, "outside": {}, "cwd": f"{worktree}/src"}
+    conn.execute("update tr_snapshots set state = %s", (json.dumps(state),))
+    box = Recorded(answers=[("ls-files", Exec(0, "src/api.ts\n", "")), ("src/api.ts", Exec(0, "check(key)\n", ""))])
+    box.files["/tr/tests-run/0/<tar>"] = tar_of({"./exit-0": b"0\n", "./seconds": b"4\n", "./log": b""})
+    assert "pass" in run(conn, model, Provider(box), tmp_path, root, "verify")
+    (ran,) = [c for c in box.commands if "tr-tests-copy" in c]
+    assert f"cp -a {worktree} /tmp/tr-tests-copy" in ran, ran
+    sandbox = conn.execute("select sandbox from tr_tasks").fetchone()[0]
+    assert task.ReplayTask("t", sandbox, {}).home == worktree, "where replay will run them"

@@ -168,7 +168,8 @@ mining. It ships in the same image, in a Deployment of its own. Each pass:
      over snapshots, verifications, harness layers, cells and judgings);
    - the run's running cells stay under its parallel setting.
 
-   The lease is 45 minutes, renewed after every agent run and grader turn.
+   The lease is 3 hours, the sandbox's life, renewed after every agent run and grader turn:
+   the test stages (the baseline, the verifier phase) run without a renewal.
 2. **Runs it** (§5) and writes the result.
 3. **Claims a comparison** to judge (§6).
 4. **Closes runs:**

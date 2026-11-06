@@ -18,7 +18,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-LEASE_S = 45 * 60  # renewed after every agent run and grader turn
+# Renewed after every agent run and grader turn. As long as a cell's sandbox lives (`cell.SANDBOX_S`): its test stages
+# run without a renewal (the baseline, every test command twice, before its first agent run; the verifier phase after
+# its last), and a lease that long can't lapse under a live cell however many commands it has.
+LEASE_S = 3 * 3600
 JUDGE_LEASE_S = 3600  # a judgment is one Claude Code run of at most `pairwise.TIMEOUT_S`
 LAYER_LEASE_S = 3600
 MAX_ATTEMPTS = 2  # a cell whose worker died this often is an error

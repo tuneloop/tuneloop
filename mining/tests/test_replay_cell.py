@@ -611,3 +611,10 @@ def test_a_cell_waiting_on_its_layer_is_handed_back_and_one_that_crashed_is_an_e
 
     loop.replay_one(Harness(conn, blobs).context(), again, runner=crash)
     assert conn.execute("select status, error from replay_cells").fetchone() == ("error", "RuntimeError: boom")
+
+
+def test_a_cells_lease_outlives_its_sandbox():
+    """A cell's test stages run without a renewal: the baseline (every test command twice) before its first agent
+    run, the verifier phase after its last. A lease as long as the sandbox lives can't lapse under a live cell, however
+    many commands it has."""
+    assert db.LEASE_S >= cell_mod.SANDBOX_S
