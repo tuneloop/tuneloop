@@ -436,6 +436,13 @@ def shell(step, state, faketime):
         "RUSTUP_MAX_RETRIES": "0",
         "CARGO_NET_OFFLINE": "true",
         "CARGO_NET_RETRY": "0",
+        # and the package managers take what their caches hold, or fail at once: npm and pnpm (npx, `pnpm dlx`)
+        # otherwise retry a download for over a minute, corepack fetches the pnpm or yarn a repo pins
+        "npm_config_offline": "true",
+        "COREPACK_ENABLE_NETWORK": "0",
+        "UV_OFFLINE": "1",
+        "PIP_NO_INDEX": "1",
+        "YARN_ENABLE_OFFLINE_MODE": "1",
     }
     if faketime and FAKETIME_LIB and step.get("time"):
         env.update({"LD_PRELOAD": FAKETIME_LIB, "FAKETIME": "@" + step["time"], "FAKETIME_DONT_FAKE_MONOTONIC": "1"})
