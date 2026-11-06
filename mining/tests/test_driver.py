@@ -966,3 +966,20 @@ def test_a_codex_program_that_hangs_between_its_calls_is_ended_at_its_timeout(dr
     t0 = time.time()
     recs, _ = run(drv, [{**program("await new Promise(() => {})"), "timeout": 2}], app, checkouts=[checkout(app)])
     assert recs[0]["status"] == "diverged" and time.time() - t0 < 15
+
+
+@needs_node
+def test_a_codex_programs_patch_that_failed_in_the_recording_is_not_applied(drv, tmp_path):
+    """As a failed or refused edit is skipped outside a program (PR #124 review): a refused deletion must not delete
+    the file. The program is told it failed, as it was then."""
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    source = (
+        'const r = await tools.apply_patch("*** Begin Patch\\n*** Delete File: a.py\\n*** End Patch")\n'
+        'if (r.exit_code !== 0) await tools.exec_command({cmd: "echo failed > seen.txt"})\n'
+    )
+    recorded = [{"tool": "apply_patch", "exit_code": None, "error": True}, {"tool": "exec_command", "exit_code": 0}]
+    recs, _ = run(drv, [program(source, recorded)], app, checkouts=[checkout(app)])
+    assert (app / "a.py").read_text() == "x = 1\n"
+    assert (app / "seen.txt").read_text() == "failed\n", "the program took the branch it took in the recording"
+    assert recs[0]["status"] == "ok" and recs[0]["calls"][0]["status"] == "skipped"
