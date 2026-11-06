@@ -20,10 +20,11 @@ from ..session import strip_reminders
 
 # A user message the harness wrote, not the developer (enterprise's `mine/transcript._SYNTHETIC`). Each marker
 # opens the message: a text-history replay's first message quotes the whole earlier session, slash commands and
-# rejected calls included, and is still the message the cell sent.
+# rejected calls included, and is still the message the cell sent. "Tool loaded." is Claude Code's whole text
+# beside a ToolSearch result.
 _SYNTHETIC = re.compile(
     r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
-    r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use",
+    r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$",
     re.I,
 )
 

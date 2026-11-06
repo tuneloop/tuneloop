@@ -96,6 +96,31 @@ class GraderInputs(unittest.TestCase):
             "[user]\n[Current time: Mon]\n\nnow the date bug\n\n[candidate]\nFixed it.\n",
         )
 
+    def test_a_tool_search_result_is_inside_the_run_not_the_user_speaking(self):
+        # Claude Code writes "Tool loaded." as a text block beside a ToolSearch result
+        loaded = {
+            "kind": "user",
+            "text": "Tool loaded.",
+            "blocks": [
+                {
+                    "type": "tool_result",
+                    "toolUseId": "s",
+                    "content": [{"type": "tool_reference", "tool_name": "Monitor"}],
+                },
+                {"type": "text", "text": "Tool loaded."},
+            ],
+        }
+        doc = {
+            "events": [
+                user("[Current time: Mon]\n\nfix it", "q1"),
+                said(use("s", "ToolSearch")),
+                loaded,
+                said(text("Fixed.")),
+            ],
+            "toolCalls": [],
+        }
+        self.assertEqual(grader.conversation(doc, ["fix it"]), "[user]\nfix it\n\n[candidate]\nFixed.\n")
+
     def test_findings_reported_to_the_user_are_part_of_the_conversation_once_the_call_went_through(self):
         finding = {
             "file": "a.rs",

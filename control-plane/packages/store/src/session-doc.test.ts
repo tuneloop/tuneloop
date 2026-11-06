@@ -441,6 +441,36 @@ describe('edits', () => {
     ])
   })
 
+  it('an edit after a ToolSearch links back to the prompt, not to Claude Code\'s "Tool loaded."', () => {
+    const loaded: SessionEvent = {
+      kind: 'user',
+      ts: at(2),
+      isSidechain: false,
+      text: 'Tool loaded.',
+      blocks: [
+        {
+          type: 'tool_result',
+          toolUseId: 'ts',
+          isError: false,
+          content: [{ type: 'tool_reference', tool_name: 'Monitor' }],
+        },
+        { type: 'text', text: 'Tool loaded.' },
+      ],
+    }
+    const edits = fileChanges(
+      doc(
+        [
+          user('bump x', 0),
+          assistant([{ type: 'tool_use', id: 'ts', name: 'ToolSearch', input: {} }], 1),
+          loaded,
+          assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 3),
+        ],
+        [edit],
+      ),
+    )
+    expect(edits.map((e) => e.userTurn)).toEqual([0])
+  })
+
   it('an edit links back to a prompt that quotes Claude Code machinery: only its opening says whose it is', () => {
     const edits = fileChanges(
       doc(

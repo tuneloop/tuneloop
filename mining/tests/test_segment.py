@@ -311,6 +311,22 @@ def test_a_first_prompt_that_quotes_machinery_is_still_the_developers():
     assert got[0].first_prompt == asked
 
 
+def test_a_tool_search_result_is_not_a_mid_turn_note_but_a_message_sent_mid_turn_is():
+    """Claude Code writes "Tool loaded." beside a ToolSearch result, and wraps what the developer types while the
+    agent works beside a tool result too: only the second is the developer's."""
+    loaded = says("Tool loaded.", "c1")
+    loaded["blocks"].insert(0, {"type": "tool_result", "toolUseId": "s", "content": [{"type": "tool_reference"}]})
+    typed = "The user sent a new message while you were working:\nbranch off from main please"
+    mid = says(typed, "c2")
+    mid["blocks"].insert(0, {"type": "tool_result", "toolUseId": "b", "content": "ok"})
+    model = Cutter([(0, "coding:implement")])
+    s = session(says("add the endpoint", "r1"), did(("ToolSearch", {})), loaded, mid, says("and its test", "r2"))
+    cut(s, {"r1": labelled("coding:implement"), "r2": None}, model)
+    _, thread = model.asked[0]["context"]
+    assert "Tool loaded." not in thread
+    assert "(developer, mid-turn) The user sent a new message while you were working:\nbranch off" in thread
+
+
 def test_codex_machinery_is_not_a_prompt_but_a_goal_the_developer_set_is():
     goal = '<codex_internal_context source="user_goal">User set the goal: "ship it"</codex_internal_context>'
     s = session(

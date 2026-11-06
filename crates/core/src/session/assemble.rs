@@ -878,13 +878,14 @@ fn first_prompt(events: &[Event]) -> Option<String> {
 /// command's echo, arguments or output, the local-command caveat, a skill's
 /// preamble, an interrupt, a refused tool. Enterprise's `SYNTHETIC_USER_RE`,
 /// with every marker held to the block's start, as `turn::is_synthetic` does:
-/// a prompt that quotes one is still the developer's.
+/// a prompt that quotes one is still the developer's. "Tool loaded." is Claude
+/// Code's whole text beside a ToolSearch result.
 fn is_machinery(text: &str) -> bool {
     static MACHINERY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     MACHINERY
         .get_or_init(|| {
             regex::Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$",
             )
             .expect("literal pattern")
         })
@@ -3273,6 +3274,28 @@ mod tests {
             let stored = rebuilt(crate::session::outcome_of("claude-code", "s1", &turns));
             assert_eq!(stored.first_prompt.as_deref(), Some(asked));
         }
+    }
+
+    /// A session opened with a skill's slash command has no typed prompt, and
+    /// the "Tool loaded." Claude Code writes beside a ToolSearch result is not
+    /// one either.
+    #[test]
+    fn a_tool_search_result_is_not_a_first_prompt() {
+        let echo = json!({"role": "user", "content": "<command-message>pr is running…</command-message>\n<command-name>/pr</command-name>"});
+        let search = json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {"query": "select:Monitor"}}
+        ]});
+        let loaded = json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "tool_reference", "tool_name": "Monitor"}]},
+            {"type": "text", "text": "Tool loaded."}
+        ]});
+        let turns = vec![turn(
+            0,
+            json!([echo, search, loaded]),
+            &reply(json!([{"type": "text", "text": "Done."}])),
+        )];
+        let stored = rebuilt(crate::session::outcome_of("claude-code", "s1", &turns));
+        assert_eq!(stored.first_prompt, None);
     }
 
     /// Claude Code: where it started is its git status block, with the

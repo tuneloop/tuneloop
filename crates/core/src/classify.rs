@@ -2685,6 +2685,13 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_search_results_tool_loaded_is_the_harness_only_as_the_whole_block() {
+        // Claude Code's text block beside a ToolSearch result.
+        assert!(is_synthetic("Tool loaded."));
+        assert!(!is_synthetic("Tool loaded. Now wire it into the router"));
+    }
+
+    #[test]
     fn a_new_command_tag_variant_does_not_leak_through() {
         // The generic `<...command-*>` match is why this is a port rather than
         // a list of the tags we happen to have seen.

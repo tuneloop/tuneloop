@@ -102,11 +102,12 @@ EFFORT = "medium"
 
 # Injected user-role content that is the harness talking, not a person:
 # `crates/core/src/turn.rs`'s `is_synthetic`. Each marker opens the block: a
-# prompt that quotes one is still the developer's.
+# prompt that quotes one is still the developer's. "Tool loaded." is Claude
+# Code's whole text beside a ToolSearch result.
 _SYNTHETIC = re.compile(
     r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
     r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use"
-    r"|^<environment_context>",
+    r"|^<environment_context>|^Tool loaded\.$",
     re.I,
 )
 _CODEX_INTERNAL_CONTEXT = "<codex_internal_context"

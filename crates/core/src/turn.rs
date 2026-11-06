@@ -368,7 +368,8 @@ pub fn strip_reminders(text: &str) -> String {
 /// reminders stripped. The harness's own blocks always start with theirs. The
 /// port matched a command tag or a refused tool's text anywhere, so a
 /// developer who pasted a transcript, or asked about one of the markers, had
-/// their ask dropped as machinery.
+/// their ask dropped as machinery. "Tool loaded." is Claude Code's whole text
+/// beside a ToolSearch result, so it must be the whole block.
 ///
 /// This is the complement of the harness list in turn detection, not a
 /// duplicate of it: that one drops whole API calls that are not turns, this one
@@ -384,7 +385,7 @@ pub fn is_synthetic(text: &str) -> bool {
     SYNTHETIC
         .get_or_init(|| {
             Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$",
             )
             .expect("literal pattern")
         })
