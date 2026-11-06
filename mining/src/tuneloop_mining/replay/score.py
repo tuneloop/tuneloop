@@ -6,8 +6,9 @@ A check may `requires` others; a dependent whose prerequisite didn't pass is ski
 weight 0: it decides whether to score, never adds to the score.
 
 `evaluate` reads the cell's files from a folder laid out as enterprise's cell folder was:
-  baseline.json        the suite at the task's start
-  verifier/            what the verifier phase left (junit.xml, new_tests.txt, tests-onbase.exit, ...)
+  baseline.json        each test command's suite at the task's start ({"tests": [...]})
+  verifier/            what the verifier phase left (agent.patch, new_tests.txt, and tests/<n>/ per command:
+                       exit, junit.xml, new_tests.txt, onbase.exit, ...)
   grader/grade.json    the grader's answer (`grader.py`)
 """
 

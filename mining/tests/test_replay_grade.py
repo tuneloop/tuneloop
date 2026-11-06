@@ -149,12 +149,13 @@ class Baseline(unittest.TestCase):
                 (doc["outcome"]["passing"], doc["flaky_excluded"], doc["usable"]),
                 (["t.py::a", "t.py::b"], ["t.py::flaky"], True),
             )
-            (cell / "baseline.json").write_text(json.dumps(doc))
-            _junit(cell / "verifier" / "junit.xml", {"a": True, "b": False, "flaky": False, "broken": False})
+            (cell / "baseline.json").write_text(json.dumps({"tests": [doc]}))
+            v = cell / "verifier" / "tests" / "0"
+            _junit(v / "junit.xml", {"a": True, "b": False, "flaky": False, "broken": False})
             got = tests_check.evaluate_p2p(cell)
             self.assertFalse(got["passed"])  # b passed at start and now fails; flaky and broken are not counted
             self.assertIn("1 test(s) that passed at base now FAIL", got["detail"])
-            _junit(cell / "verifier" / "junit.xml", {"a": True, "b": True, "flaky": False, "broken": False})
+            _junit(v / "junit.xml", {"a": True, "b": True, "flaky": False, "broken": False})
             self.assertTrue(tests_check.evaluate_p2p(cell)["passed"])
 
     def test_with_no_baseline_the_gate_is_not_applied(self):
@@ -165,16 +166,14 @@ class Baseline(unittest.TestCase):
     def test_new_tests_in_a_file_that_could_not_load_at_the_start_do_not_turn_the_suite_red(self):
         with tempfile.TemporaryDirectory() as d:
             cell = Path(d)
-            (cell / "baseline.json").write_text(
-                json.dumps(
-                    {"usable": True, "outcome": {"passing": ["t.py::a"], "failing": ["src/x.test.ts::src/x.test.ts"]}}
-                )
-            )
-            (cell / "verifier").mkdir()
-            (cell / "verifier" / "new_tests.txt").write_text("src/x.test.ts\nsrc/y.test.ts\n")
+            doc = {"usable": True, "outcome": {"passing": ["t.py::a"], "failing": ["src/x.test.ts::src/x.test.ts"]}}
+            (cell / "baseline.json").write_text(json.dumps({"tests": [doc]}))
+            v = cell / "verifier" / "tests" / "0"
+            v.mkdir(parents=True)
+            (v / "new_tests.txt").write_text("src/x.test.ts\nsrc/y.test.ts\n")
 
             def run(y_ok: bool) -> dict:
-                (cell / "verifier" / "junit.xml").write_text(
+                (v / "junit.xml").write_text(
                     '<testsuites><testsuite name="s" tests="3"><testcase classname="t.py" name="a"/>'
                     '<testcase classname="src/x.test.ts" name="new in x"><failure/></testcase>'
                     f'<testcase classname="src/y.test.ts" name="new in y">{"" if y_ok else "<failure/>"}</testcase>'
@@ -190,13 +189,14 @@ class Baseline(unittest.TestCase):
     def test_fail_on_base_reads_only_the_test_files_that_loaded_at_the_start(self):
         with tempfile.TemporaryDirectory() as d:
             cell = Path(d)
-            (cell / "baseline.json").write_text(
-                json.dumps({"usable": True, "outcome": {"passing": [], "failing": ["src/x.test.ts::src/x.test.ts"]}})
-            )
-            v = cell / "verifier"
-            v.mkdir()
+            doc = {"usable": True, "outcome": {"passing": [], "failing": ["src/x.test.ts::src/x.test.ts"]}}
+            (cell / "baseline.json").write_text(json.dumps({"tests": [doc]}))
+            (cell / "verifier").mkdir()
+            (cell / "verifier" / "new_tests.txt").write_text("src/x.test.ts\nsrc/y.test.ts\n")
+            v = cell / "verifier" / "tests" / "0"
+            v.mkdir(parents=True)
             (v / "new_tests.txt").write_text("src/x.test.ts\nsrc/y.test.ts\n")
-            (v / "tests-onbase.exit").write_text("1\n")  # x cannot load anywhere: the exit says nothing about y
+            (v / "onbase.exit").write_text("1\n")  # x cannot load anywhere: the exit says nothing about y
             case = lambda cls, ok: f'<testcase classname="{cls}" name="t">{"" if ok else "<failure/>"}</testcase>'  # noqa: E731
             wrap = lambda body: f'<testsuites><testsuite name="s">{body}</testsuite></testsuites>'  # noqa: E731
             (v / "junit.xml").write_text(wrap(case("src/x.test.ts", False) + case("src/y.test.ts", True)))
@@ -206,6 +206,106 @@ class Baseline(unittest.TestCase):
             )  # y passes without the change
             (v / "junit-onbase.xml").write_text(wrap(case("src/x.test.ts", False) + case("src/y.test.ts", False)))
             self.assertEqual(tests_check.evaluate_fail_on_base(cell)["outcome"], "real")
+
+
+def _suites(cell: Path, suites: list[dict]) -> None:
+    """A cell's files as prep and the verifier phase leave them for several test commands: one baseline per command
+    in baseline.json, and `verifier/tests/<n>/` per command. Each suite: workdir, baseline (passing, failing,
+    usable), now ({test: ok}), and optionally new_tests (the command's own, relative to its folder), onbase_exit."""
+    docs = []
+    for n, s in enumerate(suites):
+        b = s.get("baseline") or {}
+        docs.append(
+            {
+                "workdir": s["workdir"],
+                "command": f"run {n}",
+                "usable": b.get("usable", True),
+                "outcome": {"passing": b.get("passing", []), "failing": b.get("failing", []), "source": "junit"},
+            }
+        )
+        v = cell / "verifier" / "tests" / str(n)
+        v.mkdir(parents=True)
+        (v / "workdir").write_text(s["workdir"])
+        (v / "command").write_text(f"run {n}")
+        if "now" in s:
+            _junit(v / "junit.xml", s["now"])
+        (v / "exit").write_text("0\n" if all((s.get("now") or {}).values()) else "1\n")
+        if s.get("new_tests"):
+            (v / "new_tests.txt").write_text("".join(f"{t}\n" for t in s["new_tests"]))
+        if "onbase_exit" in s:
+            (v / "onbase.exit").write_text(f"{s['onbase_exit']}\n")
+    (cell / "baseline.json").write_text(json.dumps({"tests": docs}))
+
+
+class SeveralCommands(unittest.TestCase):
+    """A task's tests are one command per project it changes: each is gated against its own baseline, and the gate
+    says which project it read."""
+
+    def test_a_regression_in_any_project_fails_the_gate_and_says_where(self):
+        with tempfile.TemporaryDirectory() as d:
+            cell = Path(d)
+            _suites(
+                cell,
+                [
+                    {"workdir": "control-plane", "baseline": {"passing": ["t.py::a"]}, "now": {"a": True}},
+                    {"workdir": "mining", "baseline": {"passing": ["t.py::b"]}, "now": {"b": False}},
+                ],
+            )
+            got = tests_check.evaluate_p2p(cell)
+            self.assertEqual((got["passed"], got["applicable"]), (False, True))
+            self.assertIn("mining: 1 test(s) that passed at base now FAIL", got["detail"])
+            self.assertIn("control-plane: no regressions", got["detail"])
+            _junit(cell / "verifier" / "tests" / "1" / "junit.xml", {"b": True})
+            self.assertTrue(tests_check.evaluate_p2p(cell)["passed"])
+
+    def test_a_command_that_measured_nothing_does_not_read_as_an_unapplied_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            cell = Path(d)
+            _suites(
+                cell,
+                [
+                    {"workdir": "", "baseline": {"passing": ["t.py::a"]}, "now": {"a": True}},
+                    {"workdir": "mining", "baseline": {"usable": False}},
+                ],
+            )
+            got = tests_check.evaluate_p2p(cell)
+            self.assertEqual((got["passed"], got["applicable"]), (True, True))
+            self.assertNotIn("not applied", got["detail"], "the Benchmark page reads that phrase as nothing checked")
+            self.assertIn("1 other command measured nothing", got["detail"])
+
+    def test_new_tests_are_checked_against_their_own_projects_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            cell = Path(d)
+            (cell / "verifier").mkdir()
+            (cell / "verifier" / "new_tests.txt").write_text("control-plane/src/x.test.ts\nmining/tests/test_y.py\n")
+            ok = lambda cls: f'<testcase classname="{cls}" name="t"/>'  # noqa: E731
+            _suites(
+                cell,
+                [
+                    {"workdir": "control-plane", "new_tests": ["src/x.test.ts"], "onbase_exit": 1},
+                    {"workdir": "mining", "new_tests": ["tests/test_y.py"], "onbase_exit": 0},
+                ],
+            )
+            for n, cls in ((0, "src/x.test.ts"), (1, "tests/test_y.py")):
+                (cell / "verifier" / "tests" / str(n) / "junit.xml").write_text(
+                    f'<testsuites><testsuite name="s">{ok(cls)}</testsuite></testsuites>'
+                )
+            got = tests_check.evaluate_fail_on_base(cell)
+            self.assertEqual((got["applicable"], got["outcome"], got["score"]), (True, "mixed", 0.5))
+            self.assertIn("mining: 1 test file(s) pass WITHOUT the change", got["detail"])
+            (cell / "verifier" / "tests" / "1" / "onbase.exit").write_text("1\n")
+            got = tests_check.evaluate_fail_on_base(cell)
+            self.assertEqual((got["outcome"], got["score"]), ("real", 1.0))
+
+    def test_test_files_in_no_tested_project_are_nothing_to_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            cell = Path(d)
+            (cell / "verifier").mkdir()
+            (cell / "verifier" / "new_tests.txt").write_text("docs/tests/test_x.py\n")
+            _suites(cell, [{"workdir": "mining", "baseline": {"passing": ["t.py::a"]}, "now": {"a": True}}])
+            got = tests_check.evaluate_fail_on_base(cell)
+            self.assertEqual((got["applicable"], got["outcome"]), (False, "n/a"))
+            self.assertIn("in no project a test command covers", got["detail"])
 
 
 class HostGrading(unittest.TestCase):

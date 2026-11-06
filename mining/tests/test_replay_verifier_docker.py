@@ -42,7 +42,7 @@ def test_the_phase_captures_the_candidates_own_change_and_reverts_it_to_its_own_
         stood = verifier.record(sb, HOME)
 
         # nothing done: nothing captured, however far `main` and the earlier branch are from the session's
-        found = verifier.run(sb, HOME, None, stood=stood)
+        found = verifier.run(sb, HOME, [], stood=stood)
         assert found["exit"] == 0, found["log"]
         assert (found["files"]["agent.patch"], found["files"]["work_dir"]) == (b"", f"{HOME}\n".encode())
         evidence = score.Evidence({"type": "implement", "gt_git": True}, "Done.", "", "")
@@ -57,12 +57,12 @@ def test_the_phase_captures_the_candidates_own_change_and_reverts_it_to_its_own_
         sb.put("/tmp/work.sh", work.encode())
         assert sb.exec("bash /tmp/work.sh", timeout=60).code == 0
         sb.put("/tr/t.sh", TEST)
-        found = verifier.run(sb, HOME, "sh /tr/t.sh", stood=stood)
+        found = verifier.run(sb, HOME, [{"workdir": "", "command": "sh /tr/t.sh"}], stood=stood)
         files = found["files"]
         assert found["exit"] == 0, found["log"]
         assert files_of(files["agent.patch"]) == ["a.py", "tests/test_a.py"], files["agent.patch"].decode()
         assert files["work_dir"] == f"{cand}\n".encode()
-        assert (files["tests.exit"], files["tests-onbase.exit"]) == (b"0\n", b"1\n")
+        assert (files["tests/0/exit"], files["tests/0/onbase.exit"]) == (b"0\n", b"1\n")
         assert files["seen-a.txt"] == b"a = 'cand'\na = 1\n", "origin/main's a.py on base, not the session's a = 2"
         assert sb.exec(f"cat {cand}/a.py", timeout=30).stdout == "a = 'cand'\n", "the candidate's source put back"
     finally:

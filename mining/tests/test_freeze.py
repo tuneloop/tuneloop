@@ -169,6 +169,23 @@ def test_the_two_halves_keep_the_answer_away_from_the_sandbox(tmp_path):
     assert host["reference"]["data"] == s.reference.data and host["replay"][0]["user"] == "and the keys?"
     assert host["verification"]["criteria"] == {"no_leakage": "pass"} and host["draft_version"] == 3
     assert host["verification"]["snapshot_ref"] == "img1"
+    assert "tests" not in sandbox, "verified before the verifier picked tests: replay guesses them from the checkout"
+
+
+def test_the_tests_the_verifier_ran_go_to_the_sandbox_half_and_the_ones_it_dropped_to_the_host(tmp_path):
+    blobs = LocalBlobs(tmp_path)
+    s = spec(source=spec().source.__class__("s1", "main", "r2", "r2", 1, {"task_type": "coding:explore"}, "snap1"))
+    row = {"provider": "docker", "ref": "img1", "state": {}, "summary": {"start": {"path": "/r"}}}
+    kept = {"workdir": "web", "command": "npm test", "why": "package.json", "run": {"exit": 0, "seconds": 4}}
+    gone = {"workdir": "api", "command": "pytest", "why": "ci", "reason": "it exited 1", "log": "refused", "run": {}}
+    findings = {"tests": [kept], "tests_dropped": [gone]}
+    verification = {"verdict": "pass", "findings": findings, "model": "m", "verify_version": 2}
+    sandbox, host = freeze.halves(s, 3, document(), {"r1", "r2", "r3"}, row, verification, blobs)
+    assert sandbox["tests"] == [{"workdir": "web", "command": "npm test", "why": "package.json"}]
+    assert host["verification"]["tests_dropped"] == [{"workdir": "api", "command": "pytest", "reason": "it exited 1"}]
+    findings["tests"] = []
+    sandbox, _ = freeze.halves(s, 3, document(), {"r1", "r2", "r3"}, row, verification, blobs)
+    assert sandbox["tests"] == [], "none ran here: replay runs none, rather than guessing one"
 
 
 def background():

@@ -31,12 +31,19 @@ class ReplayTask:
 
     @property
     def home(self) -> str | None:
-        """The checkout the task works in: the one its start folder is in, which is the one the driver tagged
-        `start` on last (`driver.mark_start`); else the session's own, which freeze lists first."""
-        checkouts = [c["path"] for c in self.sandbox.get("checkouts") or [] if c.get("path")]
-        cwd = (self.sandbox.get("cwd") or "").rstrip("/")
-        holding = [p for p in checkouts if cwd == p.rstrip("/") or cwd.startswith(p.rstrip("/") + "/")]
-        return max(holding, key=len) if holding else (checkouts[0] if checkouts else None)
+        """The checkout the task works in (`checkout_holding`)."""
+        return checkout_holding(
+            self.sandbox.get("cwd"), [c["path"] for c in self.sandbox.get("checkouts") or [] if c.get("path")]
+        )
+
+
+def checkout_holding(cwd: str | None, checkouts: list[str]) -> str | None:
+    """The checkout a task works in: the one its start folder is in, which is the one the driver tagged `start` on
+    last (`driver.mark_start`); else the session's own, which freeze lists first. The mining verifier runs a task's
+    test commands where this says, as replay does."""
+    at = (cwd or "").rstrip("/")
+    holding = [p for p in checkouts if at == p.rstrip("/") or at.startswith(p.rstrip("/") + "/")]
+    return max(holding, key=len) if holding else (checkouts[0] if checkouts else None)
 
 
 def load(conn, org_id: str, task_id: str) -> ReplayTask:

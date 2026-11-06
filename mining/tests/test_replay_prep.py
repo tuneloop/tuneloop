@@ -1,7 +1,8 @@
 """What a task needs before its first cell (docs/task-replay.md §5, §9): its
-test command, read from its own checkout in the sandbox, and the test
-baseline at `start`; and the verifier phase every cell ends on. The baseline's
-rule is enterprise's (`tests_check.baseline_doc`), ported with its test."""
+test commands, as the verifier froze them into the task (read from its own
+checkout in the sandbox for a task frozen before), and the test baseline at
+`start`; and the verifier phase every cell ends on. The baseline's rule is
+enterprise's (`tests_check.baseline_doc`), ported with its test."""
 
 import io
 import json
@@ -38,14 +39,15 @@ class Baseline(unittest.TestCase):
 
 
 class TestCommand(unittest.TestCase):
-    """The test half of enterprise's `toolchain.detect`: the first marker that matches decides, and a runner that
-    writes JUnit writes it where the verifier phase reads it."""
+    """The fallback, for a task frozen before the verifier picked its tests: the test half of enterprise's
+    `toolchain.detect`, where the first marker at the checkout's root decides, and a runner that writes JUnit writes
+    it to `$TR_JUNIT`, the run's own."""
 
-    def test_the_first_marker_decides_and_junit_goes_where_the_verifier_reads_it(self):
+    def test_the_first_marker_decides_and_junit_goes_to_the_runs_own_path(self):
         vitest = {"scripts": {"test": "vitest run"}}
         self.assertEqual(
             prep.test_command({"pnpm-lock.yaml", "package.json", "Makefile"}, vitest),
-            "npx vitest run --reporter=junit --outputFile=/logs/verifier/junit.xml",
+            'npx vitest run --reporter=junit --outputFile="$TR_JUNIT"',
         )
         self.assertEqual(
             prep.test_command({"package-lock.json", "package.json"}, {"scripts": {"test": "jest"}}), "npm test --silent"
@@ -53,7 +55,7 @@ class TestCommand(unittest.TestCase):
         self.assertIsNone(prep.test_command({"package.json"}, {"scripts": {}}), "no test script: no test check")
         self.assertEqual(
             prep.test_command({"uv.lock", "pyproject.toml"}, {}),
-            "uv run --frozen python -m pytest -q --junitxml=/logs/verifier/junit.xml",
+            'uv run --frozen python -m pytest -q --junitxml="$TR_JUNIT"',
         )
         self.assertEqual(prep.test_command({"Cargo.toml"}, {}), "cargo test")
         self.assertEqual(prep.test_command({"go.mod"}, {}), "go test ./...")
@@ -77,38 +79,67 @@ def junit_bytes(cases: dict[str, bool]) -> bytes:
     return f'<testsuites><testsuite name="s">{body}</testsuite></testsuites>'.encode()
 
 
-class Prepare(unittest.TestCase):
-    def test_the_command_is_read_from_the_tasks_own_checkout_in_the_sandbox(self):
+FROZEN = [
+    {"workdir": "control-plane", "command": "pnpm vitest run --reporter=junit --outputFile=$TR_JUNIT", "why": "ci"},
+    {"workdir": "", "command": "cargo test", "why": "ci"},
+]
+
+
+class Tests(unittest.TestCase):
+    def test_a_task_runs_the_tests_the_verifier_froze_into_it(self):
+        sb = Recorded()
+        self.assertEqual(prep.tests_of(sb, {"tests": FROZEN}, "/Users/dev/app"), FROZEN)
+        self.assertEqual(sb.commands, [], "nothing is guessed from the checkout")
+
+    def test_a_frozen_empty_list_is_no_tests_not_a_guess(self):
+        """The verifier found none that run here (each one it named needed a service, say): root markers would only
+        guess a command it dropped."""
+        sb = Recorded(answers=[("ls -1A", Exec(0, "Cargo.toml\n", ""))])
+        self.assertEqual(prep.tests_of(sb, {"tests": []}, "/Users/dev/app"), [])
+        self.assertEqual(sb.commands, [])
+
+    def test_a_task_frozen_before_the_verifier_picked_tests_falls_back_to_root_markers(self):
         sb = Recorded(answers=[("ls -1A", Exec(0, "uv.lock\npyproject.toml\nsrc\n", ""))])
+        got = prep.tests_of(sb, {"cwd": "/Users/dev/app"}, "/Users/dev/app")
         self.assertEqual(
-            prep.read_test_command(sb, "/Users/dev/app"),
-            "uv run --frozen python -m pytest -q --junitxml=/logs/verifier/junit.xml",
+            [(t["workdir"], t["command"]) for t in got],
+            [("", 'uv run --frozen python -m pytest -q --junitxml="$TR_JUNIT"')],
         )
         self.assertIn("cd /Users/dev/app", sb.commands[0])
+        self.assertEqual(prep.tests_of(Recorded(), {}, "/Users/dev/app"), [], "no marker: no tests")
 
-    def test_the_baseline_runs_twice_in_a_copy_and_keeps_what_passed_both_times(self):
+
+class Prepare(unittest.TestCase):
+    def test_each_command_runs_twice_in_its_folder_of_a_copy_and_keeps_what_passed_both_times(self):
         sb = Recorded()
         sb.files["/logs/baseline/<tar>"] = tar_of(
             {
-                "./junit-0.xml": junit_bytes({"a": True, "flaky": True}),
-                "./exit-0": b"0\n",
-                "./junit-1.xml": junit_bytes({"a": True, "flaky": False}),
-                "./exit-1": b"1\n",
+                "./0/junit-0.xml": junit_bytes({"a": True, "flaky": True}),
+                "./0/exit-0": b"0\n",
+                "./0/junit-1.xml": junit_bytes({"a": True, "flaky": False}),
+                "./0/exit-1": b"1\n",
+                "./1/exit-0": b"0\n",
+                "./1/exit-1": b"0\n",
             }
         )
-        doc = prep.baseline(sb, "/Users/dev/app", "python -m pytest -q --junitxml=/logs/verifier/junit.xml")
-        self.assertEqual((doc["outcome"]["passing"], doc["flaky_excluded"]), (["t.py::a"], ["t.py::flaky"]))
+        doc = prep.baseline(sb, "/Users/dev/app", FROZEN)
+        cp, root = doc["tests"]
+        self.assertEqual((cp["workdir"], cp["command"]), ("control-plane", FROZEN[0]["command"]))
+        self.assertEqual((cp["outcome"]["passing"], cp["flaky_excluded"]), (["t.py::a"], ["t.py::flaky"]))
+        self.assertEqual((root["workdir"], root["outcome"]["source"], root["usable"]), ("", "exit-code", True))
         run = sb.commands[0]
         self.assertIn("cp -a /Users/dev/app /tmp/tr-start-copy", run, "nothing the tests write reaches the tree")
-        self.assertIn("/logs/baseline/junit-0.xml", run)
-        self.assertIn("/logs/baseline/junit-1.xml", run)
-        self.assertNotIn("/logs/verifier/junit.xml", run)
-        self.assertIsNone(prep.baseline(Recorded(), "/x", None), "no test command: no baseline")
+        self.assertIn("cd /tmp/tr-start-copy/control-plane", run)
+        for n in range(2):
+            for i in range(2):
+                self.assertIn(f"TR_JUNIT=/logs/baseline/{n}/junit-{i}.xml", run)
+        self.assertIn(f"timeout -k 10 {tests_check.TEST_S} bash -c", run, "a run is stopped at ten minutes")
+        self.assertIsNone(prep.baseline(Recorded(), "/x", []), "no test command: no baseline")
 
     def test_the_baseline_runs_in_the_developers_home(self):
         """Where the session snapshot's install left a tool's cache (corepack's pnpm, uv's): root's home lacks it."""
         sb = Recorded()
-        prep.baseline(sb, "/Users/dev/app", "npm test --silent", user_home="/Users/dev")
+        prep.baseline(sb, "/Users/dev/app", FROZEN[1:], user_home="/Users/dev")
         self.assertEqual(sb.envs, [{"HOME": "/Users/dev"}])
 
 
@@ -122,20 +153,25 @@ class Verifier(unittest.TestCase):
         sb.files["/logs/verifier/<tar>"] = tar_of(
             {"./agent.patch": b"diff --git a/x b/x\n+1\n", "./agent.diffstat": b" 1 file(s) changed, 1 insertion(+)\n"}
         )
-        out = verifier.run(sb, "/Users/dev/app", "npm test --silent", stood=STOOD)
+        out = verifier.run(sb, "/Users/dev/app", FROZEN, stood=STOOD)
         self.assertEqual(sb.files["/tr/verify.sh"], verifier.VERIFIER_SH.encode())
         self.assertEqual(sb.files["/tr/changes.py"], CHANGES)
         self.assertEqual(json.loads(sb.files["/tr/stood.json"]), STOOD, "the record the cell took before its runs")
         self.assertIn("python3 /tr/changes.py pick", verifier.VERIFIER_SH)
         self.assertIn("bash /tr/verify.sh", sb.commands[0])
-        self.assertEqual(sb.envs[0], {"TR_HOME": "/Users/dev/app", "TR_TEST_CMD": "npm test --silent"})
+        self.assertEqual(sb.envs[0], {"TR_HOME": "/Users/dev/app"})
+        self.assertEqual(
+            [sb.files[f"/tr/tests/{n}/{f}"].decode() for n in range(2) for f in ("workdir", "command")],
+            ["control-plane", FROZEN[0]["command"], "", "cargo test"],
+            "each command, and the folder it runs in, as a file the script reads",
+        )
         self.assertEqual(out["files"]["agent.patch"], b"diff --git a/x b/x\n+1\n")
         self.assertEqual(out["diffstat"], "1 file(s) changed, 1 insertion(+)")
         self.assertTrue(out["tests"])
 
     def test_the_phase_runs_the_tests_in_the_developers_home(self):
         sb = Recorded()
-        verifier.run(sb, "/Users/dev/app", "npm test --silent", user_home="/Users/dev", stood=STOOD)
+        verifier.run(sb, "/Users/dev/app", FROZEN, user_home="/Users/dev", stood=STOOD)
         self.assertEqual(sb.envs[0]["HOME"], "/Users/dev")
 
     def test_the_record_is_what_stood_in_the_checkouts_repo_read_in_the_developers_home(self):

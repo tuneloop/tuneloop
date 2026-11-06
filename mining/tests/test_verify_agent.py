@@ -342,3 +342,78 @@ def test_each_recorded_call_goes_in_with_what_it_returned():
     card = box.files["/tr/verify/TASK.md"].decode()
     assert "gh pr view 3 -> recorded/001-github.txt" in card
     assert "recorded/" in verify_agent.SYSTEM
+
+
+# --- the task's tests ------------------------------------------------------------------------
+
+NAMED = [
+    {"workdir": "control-plane", "command": 'pnpm vitest run --reporter=junit --outputFile="$TR_JUNIT"', "why": "ci"},
+    {"workdir": "mining", "command": "uv run pytest -q", "why": "ci"},
+]
+
+
+def test_the_verdict_names_a_test_command_per_project():
+    assert verify_agent.problem({**VERDICT, "tests": NAMED}, verify_agent.SCHEMA) is None
+    assert verify_agent.problem({**VERDICT, "tests": [{"workdir": "", "why": "x"}]}, verify_agent.SCHEMA) == (
+        "tests[0]: command is missing"
+    )
+    assert "$TR_JUNIT" in verify_agent.SYSTEM and "10 minutes" in verify_agent.SYSTEM
+
+
+def _ran(box, n: int, *, code: int, seconds: int = 3, junit: bytes | None = None, log: bytes = b"") -> None:
+    """What one run left in its folder, as `run_tests` reads it back."""
+    from test_replay_prep import tar_of
+
+    files = {"./exit-0": f"{code}\n".encode(), "./seconds": f"{seconds}\n".encode(), "./log": log}
+    if junit is not None:
+        files["./junit-0.xml"] = junit
+    box.files[f"/tr/tests-run/{n}/<tar>"] = tar_of(files)
+
+
+def _cases(**cases: bool) -> bytes:
+    body = "".join(
+        f'<testcase classname="t" name="{k}">{"" if ok else "<error/>"}</testcase>' for k, ok in cases.items()
+    )
+    return f"<testsuites><testsuite>{body}</testsuite></testsuites>".encode()
+
+
+def test_each_named_command_runs_once_at_the_start_and_one_with_nothing_to_gate_on_is_dropped():
+    box = Recorded()
+    named = [
+        *NAMED,
+        {"workdir": f"{ROOT}/docs", "command": "make test", "why": "Makefile"},  # absolute, in the checkout
+        {"workdir": "web", "command": "npm test", "why": "package.json"},
+        {"workdir": "../other", "command": "npm test", "why": "x"},
+        {**NAMED[0]},  # named twice: run once
+    ]
+    _ran(box, 0, code=1, junit=_cases(a=True, b=False))  # a test failing at the start: the rest still gate
+    _ran(box, 1, code=1, log=b"psycopg.OperationalError: connection refused (127.0.0.1:5432)\n")
+    _ran(box, 2, code=124, seconds=600)
+    _ran(box, 3, code=0, junit=_cases())
+    kept, dropped = verify_agent.run_tests(box, named, ROOT, home="/Users/b")
+    assert [(t["workdir"], t["command"]) for t in kept] == [("control-plane", NAMED[0]["command"])]
+    assert kept[0]["run"] == {"exit": 1, "seconds": 3, "source": "junit", "ran": 2, "passed": 1, "failed": 1}
+    assert [(t["workdir"], t["reason"]) for t in dropped] == [
+        ("mining", "it exited 1 at the task's start, with no per-test report"),
+        ("docs", "it took longer than 10 minutes"),
+        ("web", "it ran no tests at the task's start"),
+        ("../other", "its folder is not in the checkout"),
+    ]
+    assert "connection refused" in dropped[0]["log"], "what it printed is kept, to say why"
+    assert len(box.commands) == 4, "one run each, and none for a folder outside the checkout"
+    first = box.commands[0]
+    assert f"cp -a {ROOT} /tmp/tr-tests-copy" in first, "in a copy: as the replay's baseline runs it"
+    assert "cd /tmp/tr-tests-copy/control-plane" in first and "TR_JUNIT=/tr/tests-run/0/junit-0.xml" in first
+    assert "timeout -k 10 600 bash -c" in first
+    assert "cd /tmp/tr-tests-copy/docs" in box.commands[2]
+    assert box.envs == [{"HOME": "/Users/b"}] * 4
+
+
+def test_no_more_than_a_handful_of_commands_are_run():
+    box = Recorded()
+    named = [{"workdir": f"p{i}", "command": "make test", "why": "x"} for i in range(verify_agent.MAX_TESTS + 2)]
+    for n in range(verify_agent.MAX_TESTS):
+        _ran(box, n, code=0)
+    kept, dropped = verify_agent.run_tests(box, named, ROOT)
+    assert len(kept) == verify_agent.MAX_TESTS and len(box.commands) == verify_agent.MAX_TESTS
+    assert [t["reason"] for t in dropped] == [f"more than {verify_agent.MAX_TESTS} test commands"] * 2
