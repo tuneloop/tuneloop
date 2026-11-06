@@ -31,7 +31,8 @@ read as another type).
 - **A turn opens at a developer's message**: a user message whose `requestId`
   is a request the router read as a turn of its own (`turn_kind` user, or
   subagent for a subagent's brief), the router's definition just as the labels
-  are its. A message of tool results is not one. What a rewind left
+  are its. A message of tool results is one only when the developer's text
+  came with the results (typed while the agent worked). What a rewind left
   (`abandoned` on the document) is not read.
 - **`not-enough-data` is not labelled yet**, never a value of its own
   (docs/classifier-not-enough-data.md §5): it counts toward no majority.
@@ -51,8 +52,10 @@ from .session import strip_reminders, unwrap_mid_turn
 # Bumped whenever the same session and labels would segment differently.
 # Candidates record it, so a dataset reads only those this version cut. 1 is
 # `crates/core/src/mine.rs`'s, which this is a port of; 2 reads
-# `not-enough-data` as no label; 3 is the mining model's cuts.
-SEGMENTER_VERSION = 3
+# `not-enough-data` as no label; 3 is the mining model's cuts; 4 reads a
+# message by content (markers at a block's start, "Tool loaded.", Claude
+# Code's mid-turn wrapper stripped).
+SEGMENTER_VERSION = 4
 
 # The signal tasks are typed by.
 TASK_TYPE = "task_type"

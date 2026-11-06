@@ -333,7 +333,14 @@ class Document:
             if e.get("agentId") or e.get("abandoned"):
                 continue
             if e.get("kind") == "user" and e.get("requestId") in openings:
-                text = unwrap_mid_turn(strip_reminders(text_of(e)))
+                # each block unwrapped on its own: a joined text would end at the first wrapper's closing sentence
+                text = "\n".join(
+                    t
+                    for b in e.get("blocks") or []
+                    if b.get("type") == "text"
+                    for t in [unwrap_mid_turn(strip_reminders(b.get("text") or ""))]
+                    if t
+                )
                 if out and out[-1].request_id == e["requestId"]:
                     out[-1].user = "\n\n".join(t for t in (out[-1].user, text) if t)
                 elif all(t.request_id != e["requestId"] for t in out):

@@ -193,6 +193,19 @@ def test_a_turn_opened_mid_turn_reads_what_the_developer_typed_without_claude_co
     assert Document(d).turns(OPENINGS)[0].user == "fix the docs too"
 
 
+def test_each_block_of_a_turns_message_is_unwrapped_before_they_are_joined():
+    # A wrapped message with another block after it keeps both, and a wrapped one after another block loses its
+    # wrapper too.
+    d = document()
+    d["events"][0]["blocks"] = [
+        {"type": "tool_result", "toolUseId": "x", "isError": False, "content": "ok"},
+        {"type": "text", "text": MID_TURN},
+        {"type": "text", "text": "and the tests"},
+        {"type": "text", "text": MID_TURN.replace("fix the docs too", "and the changelog")},
+    ]
+    assert Document(d).turns(OPENINGS)[0].user == "fix the docs too\nand the tests\nand the changelog"
+
+
 def test_a_message_that_opens_no_turn_or_that_a_rewind_left_is_not_a_turn():
     d = document()
     d["events"][2]["abandoned"] = True
