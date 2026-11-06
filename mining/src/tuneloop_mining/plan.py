@@ -10,7 +10,9 @@ rather than from a transcript:
   edit     old and new text as each agent names them; the wire carries no
            original file and no hunks
   shell    run at its recorded time, its exit status to match; checks,
-           outside systems, background commands and credential reads skipped
+           background commands and credential reads skipped. A part that
+           goes outside (`gh`, `git push`) is `true` and the rest runs; a
+           `git fetch` (or `git pull`) is taken offline, from the mirror
   worktree Claude Code's EnterWorktree and ExitWorktree
 
 Anchors are enterprise's too: the commit a checkout stood on is the one whose
@@ -29,7 +31,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from . import rules
+from . import reach, rules
 from .mirror import Mirror
 from .reach import segments
 from .session import Call, command_of, edit_pairs, numbered_lines, unix
@@ -37,8 +39,18 @@ from .session import Call, command_of, edit_pairs, numbered_lines, unix
 _COMMIT_LINE = re.compile(r"^\[([^\]\s]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\]", re.M)
 _PULL = re.compile(r"^\s*(?:cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*&&\s*)?git\s+pull\b[^;&|\n]*$")
 _UPDATING = re.compile(r"^Updating ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})$", re.M)
+# `git [-C dir] fetch …` at the start of a part of a line, with its arguments: not a redirection, nor what follows.
+_FETCH = re.compile(
+    r"""git(\s+-C\s+("[^"]+"|'[^']+'|[^\s;&|<>]+))?\s+fetch(?![\w-])(?:\s+(?![0-9]*[<>])[^\s;&|<>()]+)*"""
+)
+# The driver's offline fetch (driver.py): origin's branches moved to where they stood then, success.
+OFFLINE_FETCH = "__tr_fetched"
 _CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
-_CREATED = re.compile(r"Created worktree at (\S+?) on branch (\S+?)\.(?:\s|$)")
+# Claude Code quotes both, curly (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
+_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
+# Where Claude Code's EnterWorktree branches from, by its default `worktree.baseRef: fresh`: origin/<default
+# branch>. The setting isn't on the wire; `head` (the local HEAD) is the driver's fallback when the ref is missing.
+_WORKTREE_BASE = "origin/HEAD"
 # The harness does not call a line failed when it ends in one of these with exit 1 (no match, a difference, false).
 _NO_MATCH_IS_OK = {"grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "test", "["}
 _NO_FILES = {
@@ -140,9 +152,14 @@ def _step_of(call: Call, ctx: Context) -> dict:
     if rules.reads_secrets(text, _path(call) or ""):
         return {"kind": "skip", "why": "reads credentials"}
     if call.name == "EnterWorktree":
-        m = _CREATED.search(call.result) if not call.is_error else None
+        if call.is_error:
+            return {"kind": "skip", "why": "failed"}
+        entered = call.input.get("path") if isinstance(call.input, dict) else None
+        if isinstance(entered, str) and entered:  # one that exists (a `git worktree add` made it): moved into
+            return {"kind": "worktree", "path": _abs(entered, ctx, call), "created": False}
+        m = _CREATED.search(call.result)
         return (
-            {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True}
+            {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True, "base": _WORKTREE_BASE}
             if m
             else {"kind": "skip", "why": "failed"}
         )
@@ -154,8 +171,12 @@ def _step_of(call: Call, ctx: Context) -> dict:
         return _edit(call, ctx)
     if call.action == "file_read":
         return _read(call, ctx)
-    if call.action == "shell":
+    # A Codex skill is the command that read its SKILL.md (outside the checkout, so that part misses): run, with
+    # whatever else it did.
+    if call.action == "shell" or (call.action == "skill" and command_of(call)):
         return _shell(call, ctx)
+    if call.name == "write_stdin" and isinstance(call.input, dict) and call.input.get("chars") == _INTERRUPT:
+        return {"kind": "skip", "why": "a Ctrl-C: the driver ends each command when its step does"}
     if (
         call.name in _NO_FILES
         or call.action in ("search", "task_spawn", "web", "todo", "mcp_call")
@@ -212,6 +233,117 @@ def _read(call: Call, ctx: Context) -> dict:
     return step
 
 
+def _redirected_at(part: str) -> int:
+    """Where a part's first redirection (`>`, `<`, `<<`, `2>&1`) outside quotes begins, or its length."""
+    quote, i = None, 0
+    while i < len(part):
+        ch = part[i]
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            i += 1
+        elif ch in "<>" and (i == 0 or part[i - 1].isspace() or part[i - 1].isdigit()):
+            j = i
+            while j > 0 and part[j - 1].isdigit():
+                j -= 1
+            return j
+        i += 1
+    return len(part)
+
+
+def _offline(cmd: str) -> tuple[str, bool] | None:
+    """The line with what reaches outside made local, so the rest of it runs: a `git fetch` the driver's offline
+    fetch, any other part that goes out (`gh`, `git push`, the web) `true`, its redirections kept (a heredoc's body
+    stays its input). (line, whether it fetched); None when what is left only reads, which changes nothing: the
+    line is skipped whole, as before. A `cd` counts: the next command may run where it went."""
+    out, cur, fetched, kept = cmd, 0, False, False
+    for seg in segments(cmd):
+        part = seg.strip()
+        at = out.find(part, cur) if part else -1
+        if at < 0:
+            continue
+        if m := _FETCH.match(part):
+            new = OFFLINE_FETCH + (f" -C {m.group(2)}" if m.group(2) else "") + part[m.end() :]
+            fetched = kept = True
+        elif reach.shell(part):
+            rest = part[_redirected_at(part) :].strip()
+            new = "true" + (" " + rest if rest else "")
+        else:
+            new = part
+            kept = kept or rules.may_write(part) or rules.words(part)[:1] == ["cd"]
+        out = out[:at] + new + out[at + len(part) :]
+        cur = at + len(new)
+    return (out, fetched) if kept else None
+
+
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+
+
+def _operators(cmd: str) -> list[tuple[int, str]]:
+    """The line's top-level operators (`&&`, `||`, `;`, `|`, newline) and where each is: outside quotes, heredoc
+    bodies, `(…)`, `{…}` and `$(…)`."""
+    out, quote, depth, pending, i, n = [], None, 0, [], 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            quote = None if ch == quote else quote
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "\\":
+            i += 2
+            continue
+        elif ch == "<" and (m := _HEREDOC.match(cmd, i)):
+            pending.append(m.group(2))
+            i = m.end()
+            continue
+        elif ch in "({":
+            depth += 1
+        elif ch in ")}":
+            depth = max(depth - 1, 0)
+        elif ch == "\n" and pending:
+            for word in pending:  # each body, up to its delimiter line
+                end = re.compile(rf"^[ \t]*{re.escape(word)}[ \t]*$", re.M).search(cmd, i + 1)
+                i = end.end() if end else n
+            pending = []
+            continue
+        elif depth == 0 and cmd[i : i + 2] in ("&&", "||"):
+            out.append((i, cmd[i : i + 2]))
+            i += 2
+            continue
+        elif depth == 0 and ch in ";|\n":
+            out.append((i, ch))
+        elif depth == 0 and ch == "&" and (i == 0 or cmd[i - 1] not in "<>|") and cmd[i + 1 : i + 2] != ">":
+            out.append((i, ch))  # a background `&` ends a chain; `2>&1`, `&>f` and `|&` are redirections
+        i += 1
+    return out
+
+
+def _sequenced(cmd: str) -> str:
+    """A line whose recording exited 0, as it ran. The line's exit is its last chain's (after the last top-level
+    `;`, newline or `&`), so each part of that chain ran and succeeded: its `&&`s are `;`, and a part that fails here
+    (a command or a network the sandbox lacks) no longer stops the rest. Earlier chains keep theirs: `false && x;
+    true` succeeded without running x. Not after a `cd` or `pushd` (the rest would run somewhere else), nor in a
+    last chain with a `||` (success doesn't say which side ran)."""
+    ops = _operators(cmd)
+    begins = max((p for p, o in ops if o in (";", "\n", "&")), default=-1)
+    ops = [(p, o) for p, o in ops if p > begins]
+    if any(op == "||" for _, op in ops):
+        return cmd
+    out = cmd
+    for at, op in reversed(ops):  # from the end, so earlier places hold
+        if op != "&&":
+            continue
+        before = max((p + len(o) for p, o in ops if p < at), default=begins + 1)
+        if rules.words(cmd[before:at])[:1] not in (["cd"], ["pushd"]):
+            out = out[:at] + ";" + out[at + 2 :]
+    return out
+
+
 def _shell(call: Call, ctx: Context) -> dict:
     cmd = command_of(call)
     if not cmd.strip():
@@ -228,25 +360,37 @@ def _shell(call: Call, ctx: Context) -> dict:
             "result": call.result[-2000:],
             "fast_forward": updating.group(2),
         }
-    ext = rules.outside(call.name, call.action, cmd)
-    if ext:
-        return {"kind": "skip", "why": f"outside: {ext.kind}"}
+    ext, fetched = rules.outside(call.name, "shell", cmd), False  # a Codex skill is a shell command too
+    if ext or _FETCH.search(cmd):  # reach.py names `git fetch`, not `git -C <dir> fetch`
+        local = None if call.is_error else _offline(cmd)  # a line that failed: which part failed isn't known
+        if local is None and ext:
+            return {"kind": "skip", "why": f"outside: {ext.kind}"}
+        if local is not None:
+            cmd, fetched = local
     if _background(call):
         return {"kind": "skip", "why": "left running in the background"}
     ms = call.input.get("timeout") if isinstance(call.input, dict) else None
     timeout = min(int(ms / 1000 * 2) if isinstance(ms, (int, float)) and ms > 0 else 360, 1800)
     workdir = _workdir(call)
     command = f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd
+    last = rules.words((segments(cmd) or [""])[-1])
+    no_match_ok = bool(last) and last[0] in _NO_MATCH_IS_OK
+    # It exited 0: a Codex call in a program says so; a line that didn't fail may also have ended in a grep's 1.
+    exited_0 = call.exit_code == 0 if call.parent else not call.is_error and not no_match_ok
+    sequenced = _sequenced(command) if exited_0 else command
     step = {
         "kind": "shell",
-        "command": command,
+        "command": sequenced,
         "error": call.is_error,
         "time": when(call.ts),
         "timeout": max(timeout, 120),
         "result": (call.result or "")[-2000:],
     }
-    last = rules.words((segments(cmd) or [""])[-1])
-    if last and last[0] in _NO_MATCH_IS_OK:
+    if fetched:
+        step["fetch"] = True  # build_plan names the tips (`fetch_tips`)
+    if sequenced != command:
+        step["sequenced"] = True
+    if no_match_ok:
         step["ok_codes"] = [0, 1]
     if call.parent and call.exit_code is None and not call.is_error:
         step["exit_unknown"] = True  # what the program printed for it holds no exit code, nor a failure
@@ -263,6 +407,26 @@ def _shell(call: Call, ctx: Context) -> dict:
     return step
 
 
+def _fetch_tips(steps: list[dict], mirror: Mirror | None, task_start: float | None) -> set[str]:
+    """Each offline fetch's `fetch_tips`: origin's branches where they stood when it ran, and never past the task's
+    start, since the candidate starts from the snapshot and must not find its own future there. The commits, for
+    `needs`."""
+    from .image import tips_at  # image reads plans' neighbours (start), not plans
+
+    seen: dict[int, dict[str, str]] = {}
+    for st in steps:
+        if not st.get("fetch"):
+            continue
+        at = min(t for t in (unix_of(st.get("time")), task_start) if t is not None) if st.get("time") else task_start
+        if mirror is None or at is None:
+            st["fetch_tips"] = {}
+            continue
+        if int(at) not in seen:
+            seen[int(at)] = tips_at(mirror, at)
+        st["fetch_tips"] = seen[int(at)]
+    return {sha for tips in seen.values() for sha in tips.values()}
+
+
 def cap_timeouts(steps: list[dict]) -> None:
     """A shell step's timeout from how long it took when recorded: at most 3x
     (plus 30s, at least 60s) the time to its agent's next later call. A command
@@ -276,7 +440,7 @@ def cap_timeouts(steps: list[dict]) -> None:
     for st in steps:
         t = unix_of(st.get("time"))
         later = [x for x in times.get(st.get("agent"), []) if t is not None and x > t]
-        if st.get("kind") == "shell" and later and not st.get("polled"):
+        if st.get("kind") in ("shell", "program") and later and not st.get("polled"):
             st["timeout"] = min(st["timeout"], max(60, 3 * (min(later) - t) + 30))
 
 
@@ -414,22 +578,111 @@ def _unread(call: Call) -> str | None:
     whole, or a call in one that may write and that it can't read."""
     if not call.parent:
         return "a Codex exec program the rebuild left whole" if call.name == "exec" else None
-    # A skill is an `exec_command` reading its SKILL.md, named for the skill.
-    # The replay skips it, and so anything else its command did.
-    if call.action == "skill":
-        cmd = command_of(call)
-        if len(segments(cmd)) > 1 or ">" in cmd:
-            return "a skill's SKILL.md read in a Codex exec program, chained to commands the replay would skip with it"
+    # A skill is an `exec_command` reading its SKILL.md, named for the skill: it runs as that command.
+    if call.action == "skill" or call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES:
         return None
-    if call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES or call.action in _NO_WRITES:
+    if call.action in _NO_WRITES:
         return None
     if call.name not in _CODEX_TOOLS:
         return f"a call to {call.name} in a Codex exec program, which the replay doesn't know"
     if isinstance(call.input, dict) and "_raw" in call.input:
         return f"a {call.name} in a Codex exec program that computes its input or may run more than once"
-    if call.name == "write_stdin" and isinstance(call.input, dict) and call.input.get("chars"):
-        return "a write_stdin that sends input to a running command, which the replay doesn't"
+    if _typed(call):
+        return _TYPED_WHY
     return None
+
+
+_TYPED_WHY = "a write_stdin that sends input to a running command, which the replay doesn't"
+# A write_stdin's `chars` as a program writes them, and the values that type nothing: empty, or a Ctrl-C.
+_STDIN_CHARS = re.compile(r"""\bchars\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`$]*`|[^,}\s]+)""")
+_TYPES_NOTHING = {'""', "''", "``"} | {q + c + q for q in "\"'`" for c in ("\\u0003", "\\x03", "\x03")}
+
+
+def _types_input(arg: str) -> bool:
+    """A write_stdin's argument, as a program wrote it, types into a running command: `chars` neither empty nor a
+    Ctrl-C, one the program computes, or an argument that is a name (the whole object computed). No `chars` in an
+    object written out is a poll."""
+    if m := _STDIN_CHARS.search(arg):
+        return m.group(1) not in _TYPES_NOTHING
+    return not arg.strip().startswith("{")
+
+
+def _call_args(source: str, tool: str) -> list[str]:
+    """The argument of each `tools.<tool>(…)` in a program, as written (to its closing parenthesis, outside quotes)."""
+    out = []
+    for m in re.finditer(rf"\btools\.{re.escape(tool)}\(", source):
+        depth, quote, i = 1, None, m.end()
+        while i < len(source) and depth:
+            ch = source[i]
+            if quote:
+                if ch == "\\":
+                    i += 1
+                elif ch == quote:
+                    quote = None
+            elif ch in "\"'`":
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            i += 1
+        out.append(source[m.end() : i - 1])
+    return out
+
+
+def _types_in_program(call: Call) -> bool:
+    """A call of a program the driver runs whole types into a running command, which the driver can't (it ends each
+    command when it returns): refused as it is call by call. A program left whole, by its source; a call in one, by
+    its input, or as written when the program computes it."""
+    if not call.parent:
+        source = call.input if isinstance(call.input, str) else ""
+        return any(_types_input(a) for a in _call_args(source, "write_stdin"))
+    if call.name != "write_stdin":
+        return False
+    if isinstance(call.input, dict) and "_raw" in call.input:
+        return _types_input(str(call.input["_raw"]))
+    return _typed(call)
+
+
+def _runnable(doc, calls: list[Call]) -> set[str]:
+    """The Codex `exec` programs (their call ids) the driver runs whole, in node, rather than call by call: one
+    the rebuild left whole, and one with a call it could only keep as written (an input the program computes, a
+    call in a loop or a branch), when its program is in the session."""
+    whole = {c.id for c in calls if not c.parent and c.name == "exec" and isinstance(c.input, str)}
+    kept = {c.parent for c in calls if c.parent and isinstance(c.input, dict) and "_raw" in c.input}
+    return whole | {p for p in kept if p in doc.programs}
+
+
+def _program(doc, key: str, ctx: Context) -> dict:
+    """A program `_runnable` named, as the driver's `program` step: its source, and its recorded calls in order,
+    which the driver checks each call at that place against."""
+    whole = next((c for c in doc.calls if c.id == key and not c.parent), None)
+    step = {
+        "kind": "program",
+        "tool": "exec",
+        "source": whole.input if whole else doc.programs[key],
+        "calls": [
+            {"tool": c.name, "exit_code": c.exit_code, "error": c.is_error} for c in doc.calls if c.parent == key
+        ],
+        "error": bool(whole and whole.is_error),
+        "timeout": 600,
+        "cwd": ctx.cwd,  # Codex runs each command in its workdir, else here, and keeps no `cd`
+        "cwd_after": ctx.cwd,
+    }
+    out = rules.redact(step)
+    if out != step:
+        out["redacted"] = True
+    return out
+
+
+_INTERRUPT = "\u0003"  # Ctrl-C
+
+
+def _typed(call: Call) -> bool:
+    """A `write_stdin` that types into a running command: more than a poll (no chars) or a Ctrl-C, which the
+    driver's own end of each command does for it."""
+    chars = call.input.get("chars") if call.name == "write_stdin" and isinstance(call.input, dict) else None
+    return bool(chars) and chars != _INTERRUPT
 
 
 def build_plan(doc, span, start, checks: bool = False) -> dict:
@@ -446,9 +699,15 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
         for c in doc.calls
         if c.id == s.get("toolUseId") and isinstance(c.input, dict) and c.input.get("isolation") == "worktree"
     }
+    run: set[str] = set()
     if doc.source == "codex":
-        for c in [c for c in span.before if c.agent not in isolated] + span.task:
-            if why := _unread(c):
+        calls = [c for c in span.before if c.agent not in isolated] + span.task
+        run = _runnable(doc, calls)
+        for c in calls:
+            if (c.parent or c.id) in run:  # run whole, in node: only what the driver can't do there refuses it
+                if _types_in_program(c):
+                    return {"drop": _TYPED_WHY}
+            elif why := _unread(c):
                 return {"drop": why}
     ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
     openings = sorted(
@@ -461,18 +720,22 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
     )
     turn = lambda ts: sum(1 for t in openings if ts is not None and t <= ts)
 
+    taken: set[str] = set()
+
     def steps(calls, first):
-        return [
-            {
-                "n": first + i,
-                "turn": turn(c.ts),
-                "agent": c.agent or "main",
-                "tool": c.name,
-                "time": when(c.ts),
-                **step_of(c, ctx, checks),
-            }
-            for i, c in enumerate(calls)
-        ]
+        out = []
+        for i, c in enumerate(calls):
+            program = (c.parent or c.id) if (c.parent or c.id) in run else None
+            if program in taken:
+                continue  # the program's step stands for all its calls
+            if program:
+                taken.add(program)
+            body = _program(doc, program, ctx) if program else step_of(c, ctx, checks)
+            out.append(
+                {"n": first + i, "turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "time": when(c.ts)}
+                | body
+            )
+        return out
 
     before = steps([c for c in span.before if c.agent not in isolated], 0)
     task = steps(span.task, len(before))
@@ -503,6 +766,7 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
     for st in before:
         if st.get("fast_forward") and start.mirror and (full := start.mirror.full_sha(st["fast_forward"])):
             needs.add(full)
+    needs |= _fetch_tips(before + task, start.mirror, span.start)
     return {
         "checkouts": [entry],
         "before": before,

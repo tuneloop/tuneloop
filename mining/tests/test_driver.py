@@ -386,6 +386,46 @@ def test_a_worktree_the_harness_made_is_made_at_head_and_the_shell_works_there_u
     assert (app / "here.txt").read_text() == f"{app}\n"
 
 
+def test_an_offline_fetch_moves_origin_where_the_plan_says_and_succeeds(drv, tmp_path, shell):
+    app, sub = tmp_path / "app", tmp_path / "app" / "sub"
+    first = make_repo(app, {"a.py": "x = 1\n", "sub/b.py": "y\n"})
+    later = commit(app, {"a.py": "x = 2\n"}, "on origin")
+    git(app, "reset", "-q", "--hard", first)
+    git(app, "update-ref", "refs/remotes/origin/main", first)
+    steps = [
+        sh("__tr_fetched && git rev-parse origin/main > got.txt", fetch_tips={"main": later, "gone": "0" * 40}),
+        sh(f"cd {sub} && __tr_fetched -C {app} 2>&1 | tail -1; git rev-parse origin/main > got2.txt", fetch_tips={}),
+    ]
+    recs, _ = run(drv, steps, app, checkouts=[checkout(app)], shell=shell)
+    assert [r["status"] for r in recs] == ["ok", "ok"], recs
+    assert (app / "got.txt").read_text().strip() == later
+    assert (sub / "got2.txt").read_text().strip() == later, "a fetch that brought nothing new leaves origin be"
+
+
+def test_a_worktree_the_harness_made_from_origin_is_made_where_origin_head_points(drv, tmp_path, shell):
+    """Claude Code's default (`worktree.baseRef: fresh`) branches from origin/<default branch>, not the session's own
+    branch: prod's sessions sat on a feature branch and their worktrees began at origin/main (2026-10-26)."""
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    later = commit(app, {"a.py": "x = 2\n"}, "on main")
+    git(app, "update-ref", "refs/remotes/origin/main", later)
+    git(app, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git(app, "checkout", "-q", "-b", "session", first)
+    step = {"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "wt", "created": True}
+    recs, _ = run(drv, [{**step, "base": "origin/HEAD"}], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok"
+    assert git(wt, "rev-parse", "HEAD") == later
+
+
+def test_a_worktree_made_from_a_base_the_checkout_lacks_is_made_at_head(drv, tmp_path, shell):
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    step = {"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "wt", "created": True}
+    recs, _ = run(drv, [{**step, "base": "origin/HEAD"}], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok"
+    assert git(wt, "rev-parse", "HEAD") == first
+
+
 def move(app, to):
     return {"kind": "move", "agent": "snapshot", "tool": "move", "checkout": str(app), "to": to}
 
@@ -862,3 +902,84 @@ def test_a_branch_the_image_already_holds_is_made_again_wherever_worktree_adds_b
 def test_a_command_whose_recording_kept_no_exit_takes_any(drv, tmp_path, shell):
     recs, _ = run(drv, [sh("exit 3", exit_unknown=True), sh("exit 3")], tmp_path, shell=shell)
     assert [(r["status"], r["rc"]) for r in recs] == [("ok", 3), ("diverged", 3)]
+
+
+# --- Codex programs the planner can't read -------------------------------------------------------
+
+
+def program(source, calls=(), cwd=None, **more):
+    return {"kind": "program", "tool": "exec", "source": source, "calls": list(calls), "timeout": 60, **more}
+
+
+needs_node = pytest.mark.skipif(not shutil.which("node"), reason="needs node, as the sandbox image has it")
+
+
+@needs_node
+def test_a_codex_program_runs_in_node_with_each_tool_taken_here(drv, tmp_path):
+    """A patch built in code and a loop over what a command printed (prod, 2026-11-05) run as they ran in Codex:
+    the program runs, and each `tools.<name>(arg)` is the driver's own step."""
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    source = (
+        'const content = ["x = 2"].join("\\n")\n'
+        'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: a.py\\n@@\\n-x = 1\\n+" + content'
+        ' + "\\n*** End Patch"))\n'
+        'const r = await tools.exec_command({cmd: "cat a.py"})\n'
+        'for (const f of ["one", "two"]) if (r.output.includes("x = 2")) await tools.exec_command({cmd: `echo ${f} >> done.txt`})\n'
+        "await tools.update_plan({plan: []})\n"
+        'console.log("the program\'s own output")\n'
+    )
+    recorded = [{"tool": "apply_patch", "exit_code": None, "error": False}, {"tool": "exec_command", "exit_code": 0}]
+    recs, state = run(drv, [program(source, recorded, cwd_after=str(app))], app, checkouts=[checkout(app)])
+    rec = recs[0]
+    assert rec["status"] == "ok", rec
+    assert (app / "a.py").read_text() == "x = 2\n"
+    assert (app / "done.txt").read_text() == "one\ntwo\n"
+    assert [c["tool"] for c in rec["calls"]] == [
+        "apply_patch",
+        "exec_command",
+        "exec_command",
+        "exec_command",
+        "update_plan",
+    ]
+    assert [c["status"] for c in rec["calls"]] == ["ok", "ok", "ok", "ok", "skipped"]
+    assert rec["changed"], "what it changed in the checkout is logged, as a command's is"
+    assert state["cwd"] == str(app)
+
+
+@needs_node
+def test_a_codex_program_whose_call_exits_unlike_the_recording_or_that_throws_diverges(drv, tmp_path):
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    exits = program('await tools.exec_command({cmd: "exit 3"})', [{"tool": "exec_command", "exit_code": 0}])
+    throws = program('await tools.exec_command({cmd: "true"})\nthrow new Error("boom")')
+    recs, _ = run(drv, [exits, throws], app, checkouts=[checkout(app)])
+    assert [r["status"] for r in recs] == ["diverged", "diverged"]
+    assert "exit 3" in recs[0]["calls"][0]["why"]
+    assert "boom" in recs[1]["why"]
+
+
+@needs_node
+def test_a_codex_program_that_hangs_between_its_calls_is_ended_at_its_timeout(drv, tmp_path):
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    t0 = time.time()
+    recs, _ = run(drv, [{**program("await new Promise(() => {})"), "timeout": 2}], app, checkouts=[checkout(app)])
+    assert recs[0]["status"] == "diverged" and time.time() - t0 < 15
+
+
+@needs_node
+def test_a_codex_programs_patch_that_failed_in_the_recording_is_not_applied(drv, tmp_path):
+    """As a failed or refused edit is skipped outside a program (PR #124 review): a refused deletion must not delete
+    the file. The program is told it failed, as it was then."""
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    source = (
+        'const r = await tools.apply_patch("*** Begin Patch\\n*** Delete File: a.py\\n*** End Patch")\n'
+        'if (r.exit_code !== 0) await tools.exec_command({cmd: "echo failed > seen.txt"})\n'
+    )
+    recorded = [{"tool": "apply_patch", "exit_code": None, "error": True}, {"tool": "exec_command", "exit_code": 0}]
+    recs, _ = run(drv, [program(source, recorded)], app, checkouts=[checkout(app)])
+    assert (app / "a.py").read_text() == "x = 1\n"
+    assert (app / "seen.txt").read_text() == "failed\n", "the program took the branch it took in the recording"
+    assert recs[0]["status"] == "ok" and recs[0]["calls"][0]["status"] == "skipped"

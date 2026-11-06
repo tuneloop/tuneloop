@@ -118,6 +118,88 @@ def test_a_pull_is_the_fast_forward_its_output_showed():
     assert s["command"] == "cd /r && git merge -q --ff-only 5d6e7f8"
 
 
+def test_a_fetch_is_taken_offline_wherever_it_is_on_the_line():
+    """The sandbox has no network, so `git fetch` exits 128 and what is chained after it never runs (prod,
+    2026-11-05: `git fetch -q origin && git worktree add …` lost the worktree). It becomes the driver's offline
+    fetch, which moves origin's branches to where they stood then."""
+    chained = step(
+        call("Bash", "shell", {"command": "cd /r && git fetch -q origin && git worktree add .claude/worktrees/x -b x"})
+    )
+    assert chained["command"] == "cd /r && __tr_fetched ; git worktree add .claude/worktrees/x -b x"
+    assert chained["fetch"] is True
+    piped = step(
+        call("Bash", "shell", {"command": "git -C /r fetch origin main 2>&1 | tail -3; git log -1 origin/main"})
+    )
+    assert piped["command"] == "__tr_fetched -C /r 2>&1 | tail -3; git log -1 origin/main"
+    for other in ("git fetch-pack x", "echo 'git fetch origin'", "git log --grep fetch"):
+        assert "fetch" not in step(call("Bash", "shell", {"command": other})), other
+
+
+def test_only_the_part_of_a_line_that_goes_out_is_left_out():
+    """A line skipped whole for one part that reaches GitHub took the rest with it (prod: `git fetch && git worktree
+    add …`, `gh pr view && git merge-base …`). That part becomes `true`, as it succeeded; a heredoc it read stays its
+    input, never commands."""
+    s = step(call("Bash", "shell", {"command": "gh pr view 94 --json state && git merge-base --is-ancestor a b"}))
+    assert s["command"] == "true ; git merge-base --is-ancestor a b"
+    body = step(
+        call("Bash", "shell", {"command": "gh pr comment 9 --body-file - <<'EOF'\nrm -rf src\nEOF\npython3 fix.py"})
+    )
+    assert body["command"] == "true <<'EOF'\nrm -rf src\nEOF\npython3 fix.py"
+    assert step(call("Bash", "shell", {"command": "cd /r && gh pr list"}))["command"] == "cd /r && true"
+    assert step(call("Bash", "shell", {"command": "gh pr list | head -3"}))["kind"] == "skip", "the rest only reads"
+    failed = step(call("Bash", "shell", {"command": "gh pr view 9 && git status"}, "boom", is_error=True))
+    assert failed["kind"] == "skip", "a line that failed: which part did isn't known"
+
+
+def test_a_line_that_succeeded_runs_every_part_it_ran():
+    """Its recording succeeded, so each part of `a && b && c` ran: one that fails here (a command the sandbox
+    lacks) no longer stops the rest. A `cd` still does: the rest would run elsewhere."""
+    s = step(
+        call("Bash", "shell", {"command": "cd /r && git log -3 main && git worktree add x -b x origin/main && ls"})
+    )
+    assert s["command"] == "cd /r && git log -3 main ; git worktree add x -b x origin/main ; ls"
+    assert s["sequenced"] is True
+    for kept, why in (
+        ("make || true && ./run", "with `||`, success doesn't say which side ran"),
+        ("(a && b) ; c", "inside a subshell"),
+        ("echo 'a && b'", "quoted"),
+        ("cat <<EOF\na && b\nEOF\n", "a heredoc's body"),
+        ("pushd sub && make gen", "after a pushd"),
+    ):
+        got = step(call("Bash", "shell", {"command": kept}))
+        assert got["command"] == kept and "sequenced" not in got, why
+    nested = step(call("Bash", "shell", {"command": "x=$(a && b) && python3 c.py"}))
+    assert nested["command"] == "x=$(a && b) ; python3 c.py"
+    failed = step(call("Bash", "shell", {"command": "a && python3 b.py"}, "boom", is_error=True))
+    assert failed["command"] == "a && python3 b.py", "which part failed isn't known"
+
+
+def test_only_the_lines_last_chain_is_known_to_have_run_whole():
+    """A line's exit is its last chain's: in `false && printf wrong > file; true` the printf never ran, though the
+    line succeeded (PR #124 review). Earlier chains keep their `&&`; so does a line whose success may be a grep's
+    exit 1, which an earlier part could have given."""
+    for kept, why in (
+        ("false && printf wrong > file; true", "an earlier chain, before `;`"),
+        ("test -f a && rm a\npython3 b.py", "an earlier chain, before a newline"),
+        ("make gen && grep -n foo y.rs", "a grep's exit 1 counts as success, and `make` may have given it"),
+    ):
+        got = step(call("Bash", "shell", {"command": kept}))
+        assert got["command"] == kept and "sequenced" not in got, why
+    last = step(call("Bash", "shell", {"command": "test -f a && rm a; cd /r && git log main && python3 b.py"}))
+    assert last["command"] == "test -f a && rm a; cd /r && git log main ; python3 b.py"
+    background = step(call("Bash", "shell", {"command": "a && npm run dev & python3 b.py && python3 c.py"}))
+    assert background["command"] == "a && npm run dev & python3 b.py ; python3 c.py", "`&` ends a chain too"
+    redirected = step(call("Bash", "shell", {"command": "git log main 2>&1 && python3 b.py"}))
+    assert redirected["command"] == "git log main 2>&1 ; python3 b.py", "`2>&1` is a redirection, not an `&`"
+
+
+def test_a_codex_line_whose_exit_wasnt_printed_keeps_its_ands():
+    s = step(codex_call("exec_command", "shell", {"cmd": "a && python3 b.py"}), CODEX)
+    assert s["command"] == "a && python3 b.py"
+    ran = step(codex_call("exec_command", "shell", {"cmd": "a && python3 b.py"}, "ok", exit_code=0), CODEX)
+    assert ran["command"] == "a ; python3 b.py"
+
+
 def test_a_line_ending_in_grep_may_exit_1_as_the_harness_counts_it():
     assert step(call("Bash", "shell", {"command": "cat x && grep -n foo y.rs"}))["ok_codes"] == [0, 1]
     assert "ok_codes" not in step(call("Bash", "shell", {"command": "grep foo y.rs | wc -l"}))
@@ -155,7 +237,7 @@ def test_credentials_are_redacted_not_skipped_and_credential_stores_are_skipped(
 def test_checks_are_skipped_unless_asked_for_and_a_line_keeps_what_else_it_does():
     assert step(call("Bash", "shell", {"command": "cargo test -p core"}))["kind"] == "skip"
     assert step(call("Bash", "shell", {"command": "cargo test -p core"}), checks=True)["kind"] == "shell"
-    assert step(call("Bash", "shell", {"command": "chmod +x s.sh && cargo test"}))["command"] == "chmod +x s.sh && true"
+    assert step(call("Bash", "shell", {"command": "chmod +x s.sh && cargo test"}))["command"] == "chmod +x s.sh ; true"
     failed = call("Bash", "shell", {"command": "chmod +x s.sh && cargo test"}, "test failed", is_error=True)
     assert step(failed)["command"] == "chmod +x s.sh && cargo test"
 
@@ -169,10 +251,36 @@ def test_claude_codes_worktree_tools_make_and_leave_a_worktree():
             "Created worktree at /r/.claude/worktrees/fix on branch worktree-fix. The session is now working in the worktree.",
         )
     )
-    assert made == {"kind": "worktree", "path": "/r/.claude/worktrees/fix", "branch": "worktree-fix", "created": True}
+    assert made == {
+        "kind": "worktree",
+        "path": "/r/.claude/worktrees/fix",
+        "branch": "worktree-fix",
+        "created": True,
+        "base": "origin/HEAD",
+    }
     assert step(
         call("ExitWorktree", "other", {"action": "remove"}, "Exited and removed worktree at /r/.claude/worktrees/fix.")
     )["remove"]
+
+
+def test_enter_worktree_as_claude_code_prints_it_quotes_the_path_and_branch():
+    """Prod, 2026-10-26: Claude Code puts curly quotes around both; a path taken with them is a folder nobody reads."""
+    made = step(
+        call(
+            "EnterWorktree",
+            "other",
+            {"name": "deepseek-provider"},
+            "Created worktree at “/r/.claude/worktrees/deepseek-provider” on branch “worktree-deepseek-provider”. "
+            "The session is now working in the worktree. Use ExitWorktree to leave mid-session.",
+        )
+    )
+    assert (made["path"], made["branch"]) == ("/r/.claude/worktrees/deepseek-provider", "worktree-deepseek-provider")
+
+
+def test_enter_worktree_by_path_moves_into_one_that_exists():
+    """EnterWorktree's `path`: a worktree already made (by `git worktree add`), entered, not made."""
+    entered = step(call("EnterWorktree", "other", {"path": ".claude/worktrees/fix"}, "Switched to the worktree."))
+    assert entered == {"kind": "worktree", "path": "/r/.claude/worktrees/fix", "created": False}
 
 
 def test_tools_that_touch_no_files_are_skipped():
@@ -390,6 +498,37 @@ def test_a_read_that_fits_a_later_commit_is_where_the_tree_moved(tmp_path):
     assert set(p["needs"]) == {commits[1], commits[2]}
 
 
+def test_a_fetch_brings_origin_where_it_stood_then_and_never_past_the_tasks_start(tmp_path):
+    """Commits a fetch brought go in for the replay (`needs`); one in the task brings nothing from after the task
+    began: the candidate starts from the snapshot, and must not find its own future there."""
+    repo, commits = tiny_repo(tmp_path)  # main at days 1, 3 and 5
+    when = lambda day: datetime.fromtimestamp(DAY(day), UTC).isoformat().replace("+00:00", "Z")
+    fetch = lambda id, day: {
+        "id": id,
+        "name": "Bash",
+        "action": "shell",
+        "input": {"command": "git fetch -q origin && git log -1 origin/main"},
+        "result": {"raw": "abc"},
+        "ts": when(day),
+    }
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": when(2),
+            "git": {},
+            "project": {},
+            "events": [],
+            "toolCalls": [fetch("c1", 4), fetch("c2", 6)],
+        }
+    )
+    doc.events = [{**user("r1", 0), "ts": when(2)}, {**user("r2", 0), "ts": when(4.5)}]
+    p = plan.build_plan(doc, doc.span("main", "r2", "r2", {"r1", "r2"}), checkout(repo, commits[0]))
+    assert p["before"][0]["fetch_tips"] == {"main": commits[1]}
+    assert p["task"][0]["fetch_tips"] == {"main": commits[1]}, "day 5's commit came after the task began"
+    assert commits[1] in p["needs"] and commits[2] not in p["needs"]
+
+
 def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):
     repo, commits = tiny_repo(tmp_path)
     isolated = session(
@@ -469,25 +608,108 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
         return plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
 
     opaque = {"_raw": "{cmd}"}
-    for name in ("exec_command", "apply_patch", "write_stdin"):
+    for name in ("exec_command", "apply_patch", "write_stdin"):  # its program isn't in the events: nothing to run
         assert name in planned(("e1:0", name, "other", opaque))["drop"], name
     assert "frobnicate" in planned(("e1:0", "frobnicate", "other", {"x": 1}))["drop"], "a tool the replay doesn't know"
-    assert "whole" in planned(("e1", "exec", "other", "text(...)"))["drop"], "a program the rebuild left whole"
+    whole = planned(("e1", "exec", "other", "text(await tools.exec_command({cmd: `make ${x}`}))"))
+    assert "drop" not in whole, "a program the rebuild left whole is run whole"
+    assert whole["task"][0]["kind"] == "program"
     typed = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "echo new > a.txt\n"}))
     assert "input" in typed["drop"], "what it typed into a running command is not replayed"
-    # A skill's SKILL.md read: the rebuild names the call after the skill.
+    # A Ctrl-C to a running command (prod, 2026-11-05: a `cargo test`): the driver ends each command with its step.
+    interrupted = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "\u0003"}))
+    assert "drop" not in interrupted
+    assert interrupted["task"][0]["kind"] == "skip"
+    # A skill's SKILL.md read: the rebuild names the call after the skill. It runs as the command it is, so what
+    # else that command did runs too (prod: `git status --short\ngit worktree list\ncat …/SKILL.md`).
     skill = planned(
         ("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md"}),
         ("e1:1", "write_stdin", "other", {"session_id": 42, "chars": ""}),
     )
     assert "drop" not in skill
     chained = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md; printf new > a.py"}))
-    assert "skill" in chained["drop"], "what it did after the read would be skipped with it"
+    assert "drop" not in chained
+    assert (chained["task"][0]["kind"], chained["task"][0]["command"]) == (
+        "shell",
+        "cat /h/.agents/skills/tdd/SKILL.md; printf new > a.py",
+    )
     redirected = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md > notes.md"}))
-    assert "skill" in redirected["drop"]
+    assert redirected["task"][0]["kind"] == "shell"
     # What the replay takes without writing: a spawn (its subagent's calls are replayed), and the like.
     spawned = planned(("e1:0", "spawn_agent", "task_spawn", {"task_name": "audit", "prompt": "Audit it."}))
     assert "drop" not in spawned
     kept = planned(("e1:0", "mcp__docs__search", "mcp_call", opaque), ("e1:1", "exec_command", "shell", {"cmd": "ls"}))
     assert "drop" not in kept
     assert [s["kind"] for s in kept["task"]] == ["skip", "shell"]
+
+
+def test_a_codex_program_the_reader_cant_read_is_run_whole(tmp_path):
+    """Prod, 2026-11-05: a review payload built in code and written with apply_patch (`content.split(…)`), which
+    the rebuild can only keep as written. The driver runs such a program in node and takes its tools one by one."""
+    repo, commits = tiny_repo(tmp_path)
+    program = (
+        "const content = JSON.stringify({a: 1})\n"
+        'text(await tools.apply_patch("*** Begin Patch\\n*** Add File: /tmp/p.json\\n+" + content + "\\n*** End Patch"))\n'
+        'text(await tools.exec_command({cmd: "ls"}))\n'
+    )
+    made = [
+        {**raw_call("e1:0", "apply_patch", "other", {"_raw": '"*** Begin Patch" + content'}, "", 2), "parentId": "e1"},
+        {**raw_call("e1:1", "exec_command", "shell", {"cmd": "ls"}, "", 2), "parentId": "e1"},
+        raw_call("e2", "exec_command", "shell", {"cmd": "ls"}, "", 3),
+    ]
+    events = [
+        user("r1", 1),
+        {
+            "kind": "assistant",
+            "ts": at(2),
+            "blocks": [{"type": "tool_use", "id": "e1", "name": "exec", "input": program}],
+        },
+        said("e2", 3),
+    ]
+    doc = session(made, events, source="codex")
+    p = plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
+    assert "drop" not in p
+    assert [s["kind"] for s in p["task"]] == ["program", "shell"], "the program's calls are one step"
+    run = p["task"][0]
+    assert (run["source"], run["tool"], run["cwd"], run["cwd_after"]) == (program, "exec", "/r", "/r")
+    assert [c["tool"] for c in run["calls"]] == ["apply_patch", "exec_command"], "what it recorded, in order"
+
+
+def test_a_codex_program_run_whole_that_types_into_a_command_is_still_dropped(tmp_path):
+    """A program run whole skipped the planner's refusals, and the driver types nothing into a running command: what
+    it typed was lost without a trace (PR #124 review). A poll (no input) and a Ctrl-C still run."""
+    repo, commits = tiny_repo(tmp_path)
+
+    def planned(*children, whole=None):
+        made = [{**raw_call(id, name, action, inp, "", 2), "parentId": "e1"} for id, name, action, inp in children]
+        if whole:
+            made.append(raw_call("e2", "exec", "other", whole, "", 3))
+        source = "text(await tools.exec_command({cmd: x}))"
+        events = [
+            user("r1", 1),
+            {
+                "kind": "assistant",
+                "ts": at(2),
+                "blocks": [{"type": "tool_use", "id": "e1", "name": "exec", "input": source}],
+            },
+            said("e2", 3),
+        ]
+        doc = session(made, events, source="codex")
+        return plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
+
+    opaque = ("e1:0", "exec_command", "shell", {"_raw": "{cmd: x}"})
+    typed = planned(opaque, ("e1:1", "write_stdin", "other", {"session_id": 4, "chars": "y\n"}))
+    assert "input" in typed["drop"]
+    computed = planned(opaque, ("e1:1", "write_stdin", "other", {"_raw": "{session_id: r.session_id, chars: answer}"}))
+    assert "input" in computed["drop"], "what it types is computed: it may type anything"
+    for poll in (
+        '{session_id: r.session_id, chars: ""}',
+        "{session_id: r.session_id}",
+        '{session_id: s, chars: "\\u0003"}',
+    ):
+        assert "drop" not in planned(opaque, ("e1:1", "write_stdin", "other", {"_raw": poll})), poll
+    whole = planned(
+        whole='await tools.exec_command({cmd: "python3 -i"})\nawait tools.write_stdin({session_id: 1, chars: "quit()\\n"})'
+    )
+    assert "input" in whole["drop"], "a program left whole: its source says what it types"
+    assert "drop" not in planned(whole='await tools.write_stdin({session_id: 1, chars: ""})')

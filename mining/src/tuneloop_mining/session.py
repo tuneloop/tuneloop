@@ -254,11 +254,15 @@ class Document:
         # the first to. A forked thread's history copies its parent's calls,
         # which the rebuild counts where they were first made.
         agent_of: dict = {}
+        # Each Codex `exec` call's program, by the call's id: what a program the rebuild couldn't read runs from.
+        self.programs: dict[str, str] = {}
         for e in self.events:
             if e.get("kind") == "assistant":
                 for b in e.get("blocks") or []:
                     if b.get("type") == "tool_use":
                         agent_of.setdefault(b.get("id"), e.get("agentId"))
+                        if b.get("name") == "exec" and isinstance(b.get("input"), str):
+                            self.programs.setdefault(b.get("id"), b["input"])
         calls = []
         for i, tc in enumerate(doc.get("toolCalls") or []):
             result = tc.get("result") or {}

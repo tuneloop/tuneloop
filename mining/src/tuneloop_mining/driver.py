@@ -79,11 +79,21 @@ redacted. Per kind:
                  exit_unknown (optional: the recording kept no exit status, so any exit is taken);
                  cwd_after (optional: where the harness put the shell back after it); expect_tree (optional: the tree
                  of the commit the command made, checked against HEAD's); expect_commit (recorded, optional: that
-                 commit); checks_removed (recorded, optional: the planner made the line's checks `true`)
+                 commit); checks_removed (recorded, optional: the planner made the line's checks `true`);
+                 fetch_tips (optional: {branch: commit}; the planner made the line's `git [-C dir] fetch`
+                 `__tr_fetched [-C dir]`, which moves origin's branches there and succeeds: the sandbox has no
+                 network); fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
+                 planner made the `&&`s of its last chain `;`, but after a `cd`)
   worktree       path; branch (defaults to the path's last part); created (true: the harness made it, so it is made
-                 from HEAD if missing). The shell moves there
+                 if missing, from base, else from HEAD); base (optional: the ref it was made from, e.g. origin/HEAD;
+                 HEAD when the checkout lacks it). The shell moves there
   exit_worktree  remove (true: the worktree is removed). The shell goes back to home
   move           checkout; to: the checkout put on commit `to`, with its uncommitted work carried on top
+  program        source: a Codex `exec` program the planner couldn't read call by call (an input it computes, a
+                 call in a loop or a branch), run in node with each `tools.<name>(arg)` taken here: exec_command a
+                 shell command (in its workdir, else cwd), apply_patch a patch, the rest nothing; calls: the
+                 recorded calls in order ({tool, exit_code, error}), each checked against the call at its place
+                 when the tool is the same; cwd; cwd_after; error (the recorded program failed); timeout
   skip           why: not taken (an outside system, a background command, a credential read, a check)
 """
 
@@ -95,6 +105,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 WORK = os.environ.get("TUNELOOP_DRIVER_ROOT") or "/rerun"  # the driver's own files (patches it carries); tests move it
@@ -388,13 +399,27 @@ def new_branches(command):
     return re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+worktree\s+add\b(?:\s+(?!-b\b)[^\s;&|]+)*?)\s+-b\b", r"\1 -B", command)
 
 
+OFFLINE_FETCH = "__tr_fetched"  # plan.OFFLINE_FETCH: what the planner put where the line ran `git fetch`
+
+
+def offline_fetch(tips):
+    """The shell function a line's `git [-C dir] fetch` became: origin's branches moved to `tips` ({branch: commit},
+    where they stood when it ran) in the repo it would have fetched into, and success, as the fetch had."""
+    moves = "".join(
+        f'git -C "$__d" update-ref {shlex.quote("refs/remotes/origin/" + b)} {shlex.quote(sha)} 2>/dev/null; '
+        for b, sha in sorted((tips or {}).items())
+    )
+    return f'{OFFLINE_FETCH}() {{ __d=.; [ "$1" = -C ] && __d=$2; {moves}return 0; }}\n'
+
+
 def shell(step, state, faketime):
     cwd = state["cwd"] if os.path.isdir(state["cwd"]) else existing(state["home"])
     command = step["command"] if step.get("error") else new_branches(step["command"])
     with open(SCRIPT, "w") as f:
         f.write(
             f"[ -n \"$ZSH_VERSION\" ] && setopt nonomatch noextendedglob nobareglobqual\ntrap 'pwd -P > {CWD_FILE}' EXIT\n"
-            f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
+            + (offline_fetch(step.get("fetch_tips")) if OFFLINE_FETCH in command else "")
+            + f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
         )
     env = {
         **os.environ,
@@ -453,11 +478,161 @@ def shell(step, state, faketime):
     return "ok", "", rc, output, secs
 
 
+# --- Codex programs --------------------------------------------------------------------------
+
+PROGRAM = os.path.join(WORK, "program.js")
+PROGRAM_HOST = os.path.join(WORK, "program-host.mjs")
+PROGRAM_ERR = os.path.join(WORK, "program.err")
+
+# Codex's `exec` runtime, as far as a program needs it: `tools.<name>(arg)` for each of its tools, asked of the
+# driver over stdout and answered on stdin, one JSON line each; `text(v)` what it prints. Its own console output
+# goes to stderr, never into the conversation with the driver.
+PROGRAM_HOST_JS = r"""
+import { createInterface } from 'node:readline'
+import { readFileSync } from 'node:fs'
+const say = (m) => process.stdout.write(JSON.stringify(m) + '\n')
+const waiting = new Map()
+let next = 0
+const lines = createInterface({ input: process.stdin })
+lines.on('line', (line) => {
+  const m = JSON.parse(line)
+  const w = waiting.get(m.id)
+  if (w) { waiting.delete(m.id); w(m.result) }
+})
+const ask = (tool, arg) => new Promise((resolve) => { const id = next++; waiting.set(id, resolve); say({ id, tool, arg }) })
+const tools = new Proxy({}, { get: (_, name) => (arg) => ask(String(name), arg) })
+const printed = []
+const text = (v) => { printed.push(typeof v === 'string' ? v : JSON.stringify(v)) }
+for (const k of ['log', 'info', 'warn', 'debug']) console[k] = (...a) => process.stderr.write(a.join(' ') + '\n')
+const AsyncFunction = (async () => {}).constructor
+try {
+  await new AsyncFunction('tools', 'text', 'image', readFileSync(process.argv[2], 'utf8'))(tools, text, () => {})
+  say({ done: true, printed })
+} catch (e) {
+  say({ done: false, error: String((e && e.stack) || e), printed })
+}
+lines.close()
+"""
+
+
+def program(step, state, faketime):
+    """A Codex `exec` program the planner couldn't read (a call whose input it computes, one in a loop or a branch):
+    run in node, each tool it calls taken here as the step it would be. (status, why, [a record per call]).
+
+    A call is checked against the recorded one at its place (`calls`) when they are the same tool: a loop makes more
+    calls than the program has places, and those take any exit."""
+    node = shutil.which("node")
+    if not node:
+        return "diverged", "no node in the sandbox to run the program with", []
+    write(PROGRAM_HOST, PROGRAM_HOST_JS)
+    write(PROGRAM, step["source"])
+    home = step.get("cwd") or state["cwd"]
+    recorded = step.get("calls") or []
+    deadline = time.time() + (step.get("timeout") or 600)
+    calls, end = [], None
+    with open(PROGRAM_ERR, "w") as err:
+        p = subprocess.Popen(
+            [node, PROGRAM_HOST, PROGRAM],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=err,
+            text=True,
+            cwd=home if os.path.isdir(home) else existing(home),
+            start_new_session=True,
+        )
+        # a program that hangs between its calls (a loop, a promise never settled) asks nothing: ended at the deadline
+        watchdog = threading.Timer(max(deadline - time.time(), 1), lambda: kill_group(p.pid))
+        watchdog.daemon = True
+        watchdog.start()
+        for line in p.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "done" in msg:
+                end = msg
+                break
+            if time.time() > deadline:
+                break
+            want = recorded[len(calls)] if len(calls) < len(recorded) else None
+            want = want if want and want.get("tool") == msg.get("tool") else None
+            state["cwd"] = home  # Codex runs each command in its workdir, else the session's folder
+            result, rec = program_call(msg.get("tool"), msg.get("arg"), want, home, state, faketime, deadline)
+            calls.append(rec)
+            p.stdin.write(json.dumps({"id": msg.get("id"), "result": result}) + "\n")
+            p.stdin.flush()
+        watchdog.cancel()
+        try:
+            p.stdin.close()
+            p.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        kill_group(p.pid)
+    if step.get("cwd_after"):
+        state["cwd"] = step["cwd_after"]
+    off = [c for c in calls if c["status"] == "diverged"]
+    if end is None:
+        why = (
+            "timed out"
+            if time.time() > deadline
+            else "the program ended without saying how: " + clip(read(PROGRAM_ERR), 300)
+        )
+        return "diverged", why, calls
+    if not end.get("done") and not step.get("error"):
+        return "diverged", "the program failed: " + clip(end.get("error"), 300), calls
+    if off:
+        return "diverged", f"{len(off)} of its {len(calls)} calls diverged", calls
+    return "ok", "", calls
+
+
+def kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def program_call(tool, arg, want, home, state, faketime, deadline):
+    """One `tools.<name>(arg)` of a running program: (what the program gets back, its record)."""
+    arg = arg if isinstance(arg, dict) else {"input": arg} if isinstance(arg, str) else {}
+    left = max(int(deadline - time.time()), 1)
+    if tool == "exec_command":
+        cmd = arg.get("cmd") if isinstance(arg.get("cmd"), str) else ""
+        workdir = arg.get("workdir") if isinstance(arg.get("workdir"), str) else None
+        sub = {
+            "command": f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd,
+            "error": bool(want and want.get("error")),
+            "exit_unknown": want is None or want.get("exit_code") is None,
+            "time": None,
+            "timeout": min(left, 600),
+        }
+        status, why, rc, output, secs = shell(sub, state, faketime)
+        rec = {"tool": tool, "status": status, "why": why, "rc": rc, "secs": secs}
+        if status != "ok":
+            rec.update(command=clip(cmd, 300), out=clip(output, 600))
+        return {"output": output, "exit_code": rc, "wall_time_seconds": secs}, rec
+    if tool == "apply_patch":
+        if want and want.get("error"):  # as a failed or refused edit is skipped outside a program: the program is
+            # told it failed, as it was then, and nothing is applied
+            why = "the patch failed or was refused in the recording"
+            return {"output": f"Failed: {why}", "exit_code": 1}, {"tool": tool, "status": "skipped", "why": why}
+        text = arg.get("input") or arg.get("patch") or ""
+        status, why = patch({"text": text, "cwd": arg.get("workdir") or home}) if text else ("diverged", "no patch")
+        files = re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", text, re.M)
+        out = "Success. Updated the following files:\n" + "\n".join(files) if status == "ok" else f"Failed: {why}"
+        return {"output": out, "exit_code": 0 if status == "ok" else 1}, {"tool": tool, "status": status, "why": why}
+    # write_stdin (a command the driver already ran to its end), the plan, the web, MCP: nothing to take
+    return {"output": "", "exit_code": None}, {"tool": tool, "status": "skipped", "why": "nothing here to take"}
+
+
 def worktree(step, state):
     path = step["path"]
     if step.get("created") and not os.path.isdir(path):
         repo = git(state["cwd"], "rev-parse", "--show-toplevel").stdout.strip() or state["home"]
-        r = git(repo, "worktree", "add", "-B", step.get("branch") or os.path.basename(path), path, "HEAD")
+        base = step.get("base")
+        if not base or git(repo, "rev-parse", "-q", "--verify", base + "^{commit}").returncode:
+            base = "HEAD"
+        r = git(repo, "worktree", "add", "-B", step.get("branch") or os.path.basename(path), path, base)
         if r.returncode:
             return "diverged", "could not make the worktree: " + clip(r.stderr, 300)
     state["cwd"] = path
@@ -718,6 +893,16 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                         out=clip(output, 1500),
                         recorded=clip(step.get("result"), 1500),
                     )
+            elif kind == "program":
+                trees.roots = [r for r in {*trees.roots, *[c["path"] for c in plan["checkouts"]]} if os.path.isdir(r)]
+                trees.changed()
+                status, why, calls = program(step, state, faketime)
+                rec.update(status=status, why=why, calls=calls, cwd=state["cwd"])
+                trees.discover()
+                if changed := trees.changed():
+                    rec["changed"] = changed
+                if status != "ok":
+                    rec["source"] = clip(step["source"], 1500)
             else:
                 rec.update(status="skipped", why=f"unknown step {kind}")
         except Exception as e:  # a step the driver could not take is a divergence, not the end of the run

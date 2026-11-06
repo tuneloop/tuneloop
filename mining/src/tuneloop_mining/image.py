@@ -30,7 +30,7 @@ from .mirror import Mirror
 from .sandbox.base import Limits, Provider
 from .start import Checkout
 
-RECIPE_VERSION = 2
+RECIPE_VERSION = 3  # 3: the checkout has `origin` as a remote, its HEAD, and the default branch locally
 INSTALL_TIMEOUT = 3600
 
 # Written first, into the session's snapshot, so every sandbox made from it has
@@ -96,10 +96,18 @@ def fill_mirror(mirror: Mirror, revs: list[str]) -> int:
 
 def build_checkout(start: Checkout, started: float, into: Path) -> dict[str, str]:
     """The checkout at `into`: the start commit checked out on its branch,
-    `base` tagged there, the other branches as they stood. Returns the tips."""
+    `base` tagged there, the other branches as they stood. Returns the tips.
+
+    It is a clone as a developer's is: `origin` a remote (at GitHub, never
+    reached: the sandbox has no network) with its HEAD on the default
+    branch, and that branch a local one too. Without the remote, git won't
+    make a local branch from origin's (`git worktree add <path> <branch>`,
+    `git checkout <branch>`); without the local default branch, `git log
+    main` exits 128 and whatever was chained after it never runs."""
     mirror = start.mirror
     tips = tips_at(mirror, started)
-    branch = start.branch or mirror.git("symbolic-ref", "--short", "HEAD").strip() or "main"
+    default = mirror.default_branch() or "main"
+    branch = start.branch or default
     into.mkdir(parents=True, exist_ok=True)
     _git(into, "init", "-q", "-b", branch)
     fill_mirror(mirror, [start.commit, *sorted(set(tips.values()))])
@@ -118,7 +126,12 @@ def build_checkout(start: Checkout, started: float, into: Path) -> dict[str, str
     )
     for name, tip in tips.items():
         _git(into, "update-ref", f"refs/remotes/origin/{name}", tip)
+    _git(into, "remote", "add", "origin", f"https://github.com/{start.repo}.git")
+    if default in tips:
+        _git(into, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{default}")
     _git(into, "checkout", "-q", "-B", branch, start.commit)
+    if default in tips and default != branch:
+        _git(into, "branch", "-q", "--track", default, f"origin/{default}")
     _git(into, "tag", "-f", "base", start.commit)
     return tips
 

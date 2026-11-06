@@ -1,5 +1,6 @@
 """A session's snapshot: its repo at the start commit, history as of then, dependencies installed."""
 
+import dataclasses
 import io
 import json
 import os
@@ -85,6 +86,24 @@ def test_the_checkout_is_the_start_commit_with_history_only_as_of_the_session(tm
     )
     assert (repo / "m1.txt").read_text() == "m1" and not (repo / "f1.txt").exists()
     assert not git(repo, "status", "--porcelain"), "a clean tree at the commit"
+
+
+def test_the_checkout_has_an_origin_and_its_default_branch_as_a_developers_clone_does(tmp_path):
+    """A clone's commands lean on both: `git log main`, `git worktree add <path> <branch>` (git makes the local
+    branch from origin/<branch> only when origin is a remote) and EnterWorktree's origin/HEAD. Prod, 2026-11-05:
+    without them each exited 128, and the worktree a task worked in was never made."""
+    m, c = mirror(tmp_path)
+    git(m.path, "symbolic-ref", "HEAD", "refs/heads/main")  # the fixture's clone was left on fix; GitHub's is main
+    untar(image.checkout_tar(dataclasses.replace(start(m, c["f1"]), branch="fix"), started=DAY(3)), tmp_path / "out")
+    repo = tmp_path / "out"
+    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "fix"
+    assert git(repo, "remote") == "origin"
+    assert git(repo, "remote", "get-url", "origin") == "https://github.com/acme/r.git"
+    assert git(repo, "symbolic-ref", "refs/remotes/origin/HEAD") == "refs/remotes/origin/main"
+    assert git(repo, "rev-parse", "refs/heads/main") == c["m1"], "the default branch where origin had it then"
+    git(repo, "branch", "-q", "-D", "main")
+    git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "main")
+    assert git(tmp_path / "wt", "rev-parse", "HEAD") == c["m1"], "git makes the branch from origin's"
 
 
 def test_a_partial_mirror_fetches_the_contents_the_checkout_needs(tmp_path):
