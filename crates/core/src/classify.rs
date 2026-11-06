@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use crate::config::{Credential, Transport, Wire};
 use crate::registry::Resolved;
 use crate::signal::{Labels, Signal, Signals};
-use crate::turn::{codex_user_goal, is_synthetic, strip_reminders};
+use crate::turn::{codex_user_goal, is_synthetic, strip_reminders, unwrap_mid_turn};
 
 /// One turn: what was asked, and what the agent did about it.
 ///
@@ -219,6 +219,8 @@ fn asks_in(message: &Value) -> Vec<String> {
         .filter(|text| !text.is_empty() && !is_synthetic(text))
         // A Codex `/goal`, as the rebuilt session has it.
         .map(|text| codex_user_goal(&text).map_or(text.clone(), str::to_string))
+        // What was typed mid-turn, without Claude Code's sentences around it.
+        .map(|text| unwrap_mid_turn(&text).to_string())
         .collect()
 }
 
@@ -489,7 +491,9 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
             Some("user") => {
                 // A tool result is the harness answering the model, not a
                 // person asking for something. What it answered is the open
-                // turn's, for a re-run to read.
+                // turn's, for a re-run to read. Text beside the results that
+                // `asks_in` keeps is what the developer typed while the agent
+                // worked, and opens a turn as `turn::trailing_ask` reads it.
                 if has_tool_result(message) {
                     pieces.extend(
                         blocks_of(message)
@@ -498,7 +502,6 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
                             })
                             .map(|b| Piece::Result(result_text(b.get("content")))),
                     );
-                    continue;
                 }
                 for ask in asks_in(message) {
                     mentioned.extend(mentions_in(&ask).into_iter().map(str::to_string));
@@ -533,8 +536,9 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
             }
         }
     }
-    // Plan mode's handoff, which the `user` arm above has just skipped as a
-    // tool result -- correctly, since that is what it is on the wire. It is
+    // Plan mode's handoff, which the `user` arm above has just read as a tool
+    // result -- correctly, since that is what it is on the wire, and the plan
+    // is in the result rather than in a text block. It is
     // appended rather than matched in the loop because only the *trailing*
     // approval is an ask: every turn after the handoff still carries this
     // message in its history, and reading it wherever it appears would
@@ -2081,6 +2085,48 @@ mod tests {
         assert_eq!(ask(&anthropic_of(&body).unwrap()), "fix the build");
     }
 
+    /// Claude Code's wrapper around what the developer typed while the agent
+    /// worked, as captured in October.
+    const MID_TURN: &str = "The user sent a new message while you were working:\nbranch off from main please\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.";
+
+    #[test]
+    fn a_message_typed_mid_turn_is_an_ask_in_the_developers_words() {
+        // Delivered beside the next tool results, by any client. Claude Code's
+        // sentences around it are not the developer's.
+        for (typed, asked) in [
+            (MID_TURN, "branch off from main please"),
+            ("also update the docs", "also update the docs"),
+        ] {
+            let body = json!({ "messages": [
+                user("fix the build"),
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "t1", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "t1", "content": "ok" },
+                    { "type": "text", "text": typed }] },
+            ]});
+            let context = anthropic_of(&body).unwrap();
+            assert_eq!(ask(&context), asked);
+            assert_eq!(context.turns.len(), 2);
+        }
+    }
+
+    #[test]
+    fn harness_text_beside_tool_results_is_not_an_ask() {
+        let body = json!({ "messages": [
+            user("fix the build"),
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {} }] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": [
+                    { "type": "tool_reference", "tool_name": "Monitor" }] },
+                { "type": "text", "text": "Tool loaded." }] },
+        ]});
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(ask(&context), "fix the build");
+        assert_eq!(context.turns.len(), 1);
+    }
+
     /// A `role: "system"` message carrying an `@`-mention expansion, shaped as
     /// Claude Code writes one.
     fn read_result(path: &str, contents: &str) -> Value {
@@ -2668,6 +2714,27 @@ mod tests {
             assert!(is_synthetic(injected), "{injected} should be synthetic");
         }
         assert!(!is_synthetic("fix the flaky test in writer.rs"));
+    }
+
+    #[test]
+    fn an_ask_that_quotes_harness_text_is_still_the_developers() {
+        // Only a block that opens with the harness's text is the harness's: a
+        // developer who pastes a transcript or asks about a marker still asked.
+        for asked in [
+            "why does `<command-name>` in my message hide it?",
+            "it said \"The user doesn't want to proceed with this tool use\" after I said yes",
+        ] {
+            let body = json!({ "messages": [user(asked)] });
+            let got = anthropic_of(&body).map(|context| ask(&context).to_string());
+            assert_eq!(got.as_deref(), Some(asked));
+        }
+    }
+
+    #[test]
+    fn a_tool_search_results_tool_loaded_is_the_harness_only_as_the_whole_block() {
+        // Claude Code's text block beside a ToolSearch result.
+        assert!(is_synthetic("Tool loaded."));
+        assert!(!is_synthetic("Tool loaded. Now wire it into the router"));
     }
 
     #[test]

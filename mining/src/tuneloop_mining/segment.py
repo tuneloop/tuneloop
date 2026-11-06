@@ -31,7 +31,8 @@ read as another type).
 - **A turn opens at a developer's message**: a user message whose `requestId`
   is a request the router read as a turn of its own (`turn_kind` user, or
   subagent for a subagent's brief), the router's definition just as the labels
-  are its. A message of tool results is not one. What a rewind left
+  are its. A message of tool results is one only when the developer's text
+  came with the results (typed while the agent worked). What a rewind left
   (`abandoned` on the document) is not read.
 - **`not-enough-data` is not labelled yet**, never a value of its own
   (docs/classifier-not-enough-data.md §5): it counts toward no majority.
@@ -46,13 +47,15 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
-from .session import strip_reminders
+from .session import strip_reminders, unwrap_mid_turn
 
 # Bumped whenever the same session and labels would segment differently.
 # Candidates record it, so a dataset reads only those this version cut. 1 is
 # `crates/core/src/mine.rs`'s, which this is a port of; 2 reads
-# `not-enough-data` as no label; 3 is the mining model's cuts.
-SEGMENTER_VERSION = 3
+# `not-enough-data` as no label; 3 is the mining model's cuts; 4 reads a
+# message by content (markers at a block's start, "Tool loaded.", Claude
+# Code's mid-turn wrapper stripped).
+SEGMENTER_VERSION = 4
 
 # The signal tasks are typed by.
 TASK_TYPE = "task_type"
@@ -101,11 +104,13 @@ SIGNALS_HEADER = "Signals. Label each task with one value of each, by these defi
 EFFORT = "medium"
 
 # Injected user-role content that is the harness talking, not a person:
-# `crates/core/src/turn.rs`'s `is_synthetic`.
+# `crates/core/src/turn.rs`'s `is_synthetic`. Each marker opens the block: a
+# prompt that quotes one is still the developer's. "Tool loaded." is Claude
+# Code's whole text beside a ToolSearch result.
 _SYNTHETIC = re.compile(
     r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
-    r"|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use"
-    r"|^<environment_context>",
+    r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use"
+    r"|^<environment_context>|^Tool loaded\.$",
     re.I,
 )
 _CODEX_INTERNAL_CONTEXT = "<codex_internal_context"
@@ -370,7 +375,7 @@ def _text_of(message: dict, limit: int) -> str:
 
 def _said(block: dict) -> str:
     text = strip_reminders(block.get("text") or "")
-    return "" if not text or is_synthetic(text) else text
+    return "" if not text or is_synthetic(text) else unwrap_mid_turn(text)
 
 
 def _candidate(agent: str, task: list[_Turn], task_type: str, signals: dict[str, list[str]]) -> Candidate:

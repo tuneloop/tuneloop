@@ -364,6 +364,13 @@ pub fn strip_reminders(text: &str) -> String {
 /// its generic `<…command-*>` match so a new tag variant does not leak through
 /// as a real prompt.
 ///
+/// Every marker must open the text, which callers pass one block at a time with
+/// reminders stripped. The harness's own blocks always start with theirs. The
+/// port matched a command tag or a refused tool's text anywhere, so a
+/// developer who pasted a transcript, or asked about one of the markers, had
+/// their ask dropped as machinery. "Tool loaded." is Claude Code's whole text
+/// beside a ToolSearch result, so it must be the whole block.
+///
 /// This is the complement of the harness list in turn detection, not a
 /// duplicate of it: that one drops whole API calls that are not turns, this one
 /// drops injected content *inside* a turn that is otherwise real. They overlap
@@ -378,7 +385,7 @@ pub fn is_synthetic(text: &str) -> bool {
     SYNTHETIC
         .get_or_init(|| {
             Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use|^<environment_context>",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$",
             )
             .expect("literal pattern")
         })
@@ -387,6 +394,21 @@ pub fn is_synthetic(text: &str) -> bool {
 }
 
 const CODEX_INTERNAL_CONTEXT: &str = "<codex_internal_context";
+
+/// Claude Code's wrapper around what the developer typed while the agent
+/// worked, which it delivers as a text block beside the next tool results.
+const MID_TURN_OPENING: &str = "The user sent a new message while you were working:";
+const MID_TURN_CLOSING: &str =
+    "\n\nThis is how Claude Code surfaces messages the user sends mid-turn";
+
+/// What the developer typed mid-turn, without the sentences Claude Code wraps
+/// it in; any other text as it is. Takes a block with reminders stripped.
+pub fn unwrap_mid_turn(text: &str) -> &str {
+    match text.strip_prefix(MID_TURN_OPENING) {
+        Some(rest) => rest.split(MID_TURN_CLOSING).next().unwrap_or(rest).trim(),
+        None => text,
+    }
+}
 
 /// What the developer did with Codex's `/goal`, which sends no message of its
 /// own: the lines of the `user_goal` block Codex declares it in -- `User set
@@ -479,9 +501,12 @@ fn read_anthropic(value: &serde_json::Value) -> TurnRead {
 /// largest error available on this path, and silent.
 ///
 /// The second is that a tool result arrives as a `user`-role message. The role
-/// alone therefore says nothing; what separates a developer ask from the agent
-/// handing itself a tool's output is whether the content carries a
-/// `tool_result` block.
+/// alone therefore says nothing. A message of tool results is the agent handing
+/// itself a tool's output, and the turn goes on, unless text beside the results
+/// survives reminders and the harness's own blocks ([`is_synthetic`]). That
+/// text is what the developer typed while the agent worked, which a client
+/// delivers with the next results (Claude Code wraps it: [`unwrap_mid_turn`]).
+/// The developer asked, so the turn starts there.
 fn trailing_ask(value: &serde_json::Value) -> Option<String> {
     let messages = value.get("messages")?.as_array()?;
     let last = messages
@@ -496,7 +521,15 @@ fn trailing_ask(value: &serde_json::Value) -> Option<String> {
         Some(serde_json::Value::String(text)) => Some(text.clone()),
         Some(serde_json::Value::Array(blocks)) => {
             if blocks.iter().any(|b| block_type(b) == Some("tool_result")) {
-                return trailing_approved_plan(value);
+                if let Some(plan) = trailing_approved_plan(value) {
+                    return Some(plan);
+                }
+                let typed: Vec<String> = message_blocks(last)
+                    .into_iter()
+                    .filter(|text| !text.is_empty() && !is_synthetic(text))
+                    .map(|text| unwrap_mid_turn(&text).to_string())
+                    .collect();
+                return (!typed.is_empty()).then(|| typed.join("\n"));
             }
             Some(
                 blocks
@@ -1119,6 +1152,48 @@ mod tests {
         );
         assert_eq!(got.turn, Turn::Continuation);
         assert!(!got.turn.decides());
+    }
+
+    /// A client delivers what the developer typed while the agent worked
+    /// beside the next tool results (Claude Code's mid-turn messages). It is
+    /// the developer asking, so the request starts a turn, whatever the client.
+    #[test]
+    fn a_message_typed_beside_tool_results_starts_a_turn() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":"fix the build"},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},
+                                           {"type":"text","text":"also update the docs"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+        assert!(got.turn.decides());
+    }
+
+    /// Only text that survives reminders and the harness's own blocks counts:
+    /// what a client writes beside tool results is still the turn going on.
+    #[test]
+    fn harness_text_beside_tool_results_continues_the_turn() {
+        for text in [
+            "Tool loaded.",
+            "<system-reminder>The task list changed.</system-reminder>",
+            "[Request interrupted by user for tool use]",
+            "Base directory for this skill: /x/pr",
+        ] {
+            let body = serde_json::json!({"messages": [
+                {"role": "user", "content": "fix the build"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                    {"type": "text", "text": text}
+                ]}
+            ]});
+            assert_eq!(
+                anthropic(&body.to_string()).turn,
+                Turn::Continuation,
+                "{text}"
+            );
+        }
     }
 
     /// A suggestion that ran a tool gets the tool's result back in a second

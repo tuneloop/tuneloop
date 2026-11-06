@@ -78,6 +78,58 @@ class TextHistory(unittest.TestCase):
         self.assertTrue(text.endswith("[you]\nDone: both fixed."))
         self.assertEqual((stats["results_cut"], stats["items_left_out"]), (0, 0))
 
+    def test_each_block_of_a_message_is_judged_on_its_own(self):
+        # Claude Code batches its own blocks with what the developer typed: a `!` command's caveat, input and output
+        # with the next ask, or a slash command's echo after one. The developer's blocks are still theirs.
+        def said(*texts):
+            return {"kind": "user", "text": "\n".join(texts), "blocks": [{"type": "text", "text": t} for t in texts]}
+
+        shell = said(
+            "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request."
+            "</local-command-caveat>",
+            "<bash-input>make test</bash-input>",
+            "<bash-stdout>2 failed</bash-stdout>",
+            "Round 2 review. Are these worth fixing?",
+        )
+        echo = said(
+            "and switch to opus for this", "<command-name>/model</command-name>\n<command-args>opus</command-args>"
+        )
+        text, _ = history.text_history(
+            {"events": [shell, _agent({"type": "text", "text": "Looking."}), echo]}, budget=100_000
+        )
+        self.assertIn(
+            "[the user ran in the shell]\nmake test\n\n[shell output]\n2 failed\n\n"
+            "[user]\nRound 2 review. Are these worth fixing?",
+            text,
+        )
+        self.assertIn("[user]\nand switch to opus for this\n\n[the user ran /model opus]", text)
+        self.assertNotIn("local-command-caveat", text)
+
+    def test_a_message_typed_mid_turn_reads_as_the_developer_typed_it(self):
+        wrapped = (
+            "The user sent a new message while you were working:\nbranch off from main please\n\nThis is how Claude "
+            "Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool "
+            "result, rather than as a separate conversation turn. Address the message above as you continue this turn."
+        )
+        prefix = {
+            "events": [
+                _user("fix the build"),
+                _agent({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}),
+                {
+                    "kind": "user",
+                    "text": wrapped,
+                    "blocks": [
+                        {"type": "tool_result", "toolUseId": "t1", "isError": False, "content": "ok"},
+                        {"type": "text", "text": wrapped},
+                    ],
+                },
+                _agent({"type": "text", "text": "Branched."}),
+            ]
+        }
+        text, _ = history.text_history(prefix, budget=100_000)
+        self.assertIn("[user]\nbranch off from main please\n\n[you]\nBranched.", text)
+        self.assertNotIn("while you were working", text)
+
     def test_over_budget_the_oldest_results_are_cut_first_and_the_last_turn_stays_whole(self):
         big = lambda i: _results({"type": "tool_result", "toolUseId": f"b{i}", "content": f"{i}" * 20_000})
         call = lambda i: _agent({"type": "tool_use", "id": f"b{i}", "name": "Bash", "input": {"command": f"cat {i}"}})

@@ -304,6 +304,34 @@ def test_a_tasks_first_prompt_leaves_out_reminders_and_machinery():
     assert got[0].first_prompt == "fix the flaky test"
 
 
+def test_a_first_prompt_that_quotes_machinery_is_still_the_developers():
+    """Only a block that opens with the harness's text is the harness's."""
+    asked = 'why does `<command-name>` or "The user doesn\'t want to proceed with this tool use" hide my prompt?'
+    got = cut(session(says(asked, "r1")), {"r1": labelled("coding:debug")})
+    assert got[0].first_prompt == asked
+
+
+def test_a_tool_search_result_is_not_a_mid_turn_note_but_a_message_sent_mid_turn_is():
+    """Claude Code writes "Tool loaded." beside a ToolSearch result, and wraps what the developer types while the
+    agent works beside a tool result too: only the second is the developer's."""
+    loaded = says("Tool loaded.", "c1")
+    loaded["blocks"].insert(0, {"type": "tool_result", "toolUseId": "s", "content": [{"type": "tool_reference"}]})
+    typed = (
+        "The user sent a new message while you were working:\nbranch off from main please\n\nThis is how Claude Code "
+        "surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, "
+        "rather than as a separate conversation turn. Address the message above as you continue this turn."
+    )
+    mid = says(typed, "c2")
+    mid["blocks"].insert(0, {"type": "tool_result", "toolUseId": "b", "content": "ok"})
+    model = Cutter([(0, "coding:implement")])
+    s = session(says("add the endpoint", "r1"), did(("ToolSearch", {})), loaded, mid, says("and its test", "r2"))
+    cut(s, {"r1": labelled("coding:implement"), "r2": None}, model)
+    _, thread = model.asked[0]["context"]
+    assert "Tool loaded." not in thread
+    assert "(developer, mid-turn) branch off from main please" in thread
+    assert "while you were working" not in thread, "Claude Code's wrapper is not the developer's"
+
+
 def test_codex_machinery_is_not_a_prompt_but_a_goal_the_developer_set_is():
     goal = '<codex_internal_context source="user_goal">User set the goal: "ship it"</codex_internal_context>'
     s = session(

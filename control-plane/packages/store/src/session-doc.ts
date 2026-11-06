@@ -359,7 +359,7 @@ function buildTranscriptCore(session: SessionDoc): {
       const text = ev.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim()
       if (!text) return
       // Only a real prompt is the intent an edit links back to.
-      if (!isSyntheticUser(text)) lastUserIdx = turns.length
+      if (hasPrompt(ev)) lastUserIdx = turns.length
       const turn: TranscriptTurn = {
         role: 'user',
         ts: ev.ts,
@@ -388,12 +388,22 @@ function buildTranscriptCore(session: SessionDoc): {
 
 // Claude Code's own "user" messages: slash-command echoes and output, the
 // local-command caveat, skill preambles, interrupts, refused tools.
-// Enterprise's SYNTHETIC_USER_RE (core/turns.ts).
+// Enterprise's SYNTHETIC_USER_RE (core/turns.ts), with every marker held to the
+// start: a prompt that quotes one is still the developer's. "Tool loaded." is
+// Claude Code's whole text beside a ToolSearch result.
 const SYNTHETIC_USER_RE =
-  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|<\/?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use/i
+  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$/i
 
-function isSyntheticUser(text: string): boolean {
-  return SYNTHETIC_USER_RE.test(text)
+/**
+ * Whether one of a user message's text blocks is the developer's. Each is
+ * judged on its own: Claude Code sends its own blocks (a command's echo, a
+ * caveat) in one message with what was typed.
+ */
+function hasPrompt(ev: Extract<SessionEvent, { kind: 'user' }>): boolean {
+  const texts = ev.blocks.flatMap((b) => (b.type === 'text' ? [b.text] : []))
+  return (texts.length ? texts : [ev.text])
+    .map((t) => t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim())
+    .some((t) => t !== '' && !SYNTHETIC_USER_RE.test(t))
 }
 
 /** A tool's output as text, unwrapping a file read's content. */

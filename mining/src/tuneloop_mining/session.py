@@ -99,6 +99,20 @@ def strip_reminders(text: str) -> str:
     return _TRAILING.sub("\n", _REMINDER.sub(" ", text)).strip()
 
 
+# Claude Code's wrapper around what the developer typed while the agent worked, delivered as a text block beside
+# the next tool results.
+_MID_TURN_OPENING = "The user sent a new message while you were working:"
+_MID_TURN_CLOSING = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn"
+
+
+def unwrap_mid_turn(text: str) -> str:
+    """`crates/core/src/turn.rs`'s: what the developer typed mid-turn, without the sentences Claude Code wraps it
+    in; any other text as it is. Takes text with reminders stripped."""
+    if not text.startswith(_MID_TURN_OPENING):
+        return text
+    return text[len(_MID_TURN_OPENING) :].split(_MID_TURN_CLOSING, 1)[0].strip()
+
+
 def text_of(event: dict) -> str:
     """An event's text blocks, as the rebuild joins them."""
     return "\n".join(b.get("text") or "" for b in event.get("blocks") or [] if b.get("type") == "text")
@@ -319,7 +333,14 @@ class Document:
             if e.get("agentId") or e.get("abandoned"):
                 continue
             if e.get("kind") == "user" and e.get("requestId") in openings:
-                text = strip_reminders(text_of(e))
+                # each block unwrapped on its own: a joined text would end at the first wrapper's closing sentence
+                text = "\n".join(
+                    t
+                    for b in e.get("blocks") or []
+                    if b.get("type") == "text"
+                    for t in [unwrap_mid_turn(strip_reminders(b.get("text") or ""))]
+                    if t
+                )
                 if out and out[-1].request_id == e["requestId"]:
                     out[-1].user = "\n\n".join(t for t in (out[-1].user, text) if t)
                 elif all(t.request_id != e["requestId"] for t in out):
