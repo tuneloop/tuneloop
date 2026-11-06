@@ -256,6 +256,7 @@ const GATE: Record<string, string> = {
   tests_fail_on_base: 'new tests fail before the change',
   'tests_fail_on_base:real': 'new tests fail before the change',
   'tests_fail_on_base:decorative': 'new tests also pass without the change',
+  'tests_fail_on_base:mixed': 'some new tests also pass without the change',
   'tests_fail_on_base:no_tests': 'wrote no tests where the reference has some',
 }
 
@@ -710,7 +711,11 @@ function Settings({ cell }: { cell: CellResult }) {
     ['Effort', str(s.effort) || 'default'],
     ['History', !Object.keys(hist).length ? 'none' : cut ? 'text, cut to fit' : 'text, whole'],
     ['Test baseline', s.baseline ? 'yes' : 'no'],
+    // a test command per project (`workdir` empty for the root); a cell from before had one, `test_cmd`
     ...(str(s.test_cmd) ? ([['Tests', str(s.test_cmd)]] as Array<[string, string]>) : []),
+    ...arr(s.tests).map(
+      (t) => ['Tests', str(t.workdir) ? `${str(t.workdir)}: ${str(t.command)}` : str(t.command)] as [string, string],
+    ),
     ...Object.entries(obj(s.support_models)).map(([k, v]) => [words(k), String(v)] as [string, string]),
   ]
   return (

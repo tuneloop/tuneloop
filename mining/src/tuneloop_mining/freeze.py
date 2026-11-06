@@ -8,7 +8,8 @@ A frozen task has two halves:
   sandbox  what the replaying agent gets: the snapshot its sandbox starts from
            (the provider's own reference: a task frozen on one provider
            replays on it), the first message, the history before the task, the
-           folder it starts in, its labels
+           folder it starts in, its labels, and the test commands its work is
+           run against (the verifier's, each run once at the task's start)
   host     what never reaches it: the replay script and the session through
            the task for the user simulator, the recorded outside calls with
            their whole inputs and outputs for the environment agent, the
@@ -37,7 +38,7 @@ from .outside import script_sources
 from .session import Document, unix
 from .spec import SPEC_VERSION, CapturedCall, TaskSpec
 
-VERSION = 2  # 2: a recorded call keeps the sources of the scripts it ran
+VERSION = 3  # 2: a recorded call keeps the sources of the scripts it ran; 3: the tests the verifier ran
 INLINE = 4000  # a call's input up to this many characters stays in the row; a longer one is a blob
 _KEPT = ("sessionId", "source", "project", "startedAt", "git")  # what the document says that isn't a sum of it
 
@@ -189,6 +190,11 @@ def halves(
         "started": summary.get("started"),  # the checkouts' history stops here
     }
     findings = verification.get("findings") or {}
+    if "tests" in findings:  # the ones the verifier picked and ran (`verify_agent.run_tests`); none is none
+        sandbox["tests"] = [
+            {"workdir": t.get("workdir") or "", "command": t["command"], "why": t.get("why") or ""}
+            for t in findings["tests"]
+        ]
     host = {
         "source": asdict(s),
         "draft_version": version,
@@ -210,6 +216,10 @@ def halves(
             "criteria": {k: v.get("verdict") for k, v in (findings.get("criteria") or {}).items()},
             "complexity": findings.get("complexity"),
             "task_type": findings.get("task_type"),
+            "tests_dropped": [
+                {"workdir": t.get("workdir") or "", "command": t.get("command") or "", "reason": t.get("reason")}
+                for t in findings.get("tests_dropped") or []
+            ],
         },
         "frozen_by": f"freeze v{VERSION}",
     }

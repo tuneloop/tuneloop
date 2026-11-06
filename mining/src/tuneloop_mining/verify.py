@@ -34,7 +34,8 @@ from .session import Turn
 from .snapshot import CODE_TYPES
 from .spec import TaskSpec
 
-VERSION = 1  # the checks' and the verifier's (`verify_agent.py`): a change to either judges unfrozen tasks again
+VERSION = 2  # the checks' and the verifier's (`verify_agent.py`): a change to either judges unfrozen tasks again
+# 2: the verifier names the task's test commands, and a passed task's are run once and frozen into it
 N = 8  # words per shingle in the leakage scan
 
 

@@ -27,14 +27,21 @@ never applied: the router's labels are the task's slice.
 
 from __future__ import annotations
 
+import io
 import json
+import posixpath
 import re
+import shlex
+import tarfile
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import rules
 from .curate import _clip, tool_line
 from .draft import Snapshot
 from .llm import ModelError, Usage
+from .replay import prep, tests_check
 from .session import Call, Run, Turn
 from .spec import CapturedCall, TaskSpec
 from .verify import Check
@@ -42,6 +49,11 @@ from .verify import Check
 HOME = "/tr/verify"
 MAX_TURNS = 60  # model turns, each with as many commands as it asks for
 COMMAND_S = 120
+# The test commands it names, run after a pass verdict: at most this many, each up to TEST_S, inside the verify lease.
+MAX_TESTS = 6
+TESTS_RUN = "/tr/tests-run"
+TESTS_COPY = "/tmp/tr-tests-copy"
+TEST_LOG_CLIP = 2000
 OUTPUT_CLIP = 20_000
 RECORDED_CLIP = 100_000  # a recorded output kept for the verifier, at most
 CRITERIA = ["well_specified", "reference_sound", "environment_sufficient", "no_leakage", "type_and_span"]
@@ -73,6 +85,8 @@ Judge five criteria. Each is pass, fix (a fix from the list below makes it sound
 5. type_and_span. It is one task: one ask, or a set the user asked for in one message. The span starts at the ask and ends when the result was delivered, without trailing housekeeping or leading questions the user later corrected. Fixes: trim_span, split_span (keep the one task the fix describes), merge_span (with a neighbouring span that is the same task). A subagent's run is one run: its span is not changed. Drop when it is not a task: chit-chat, or a question with nothing the sandbox lets anyone check.
 
 Also say what type of task you find it to be and rate its complexity from the work itself: trivial (a lookup or one-line change), routine (a contained change or answer touching a few files), substantial (multi-file work, or analysis that needs real investigation), open-ended (a design or research problem without a single answer). Both are recorded beside the task's own labels and change nothing.
+
+Also name the tests a replay runs on the candidate's work (tests). When the reference is a code change, give one entry per project that holds a file the reference changes: workdir, that project's folder relative to the checkout's root ("" for the root); command, how the repo itself runs that project's tests (its CI workflows, package scripts, Makefile or README), scoped to that project; why, where you found it. A replay runs each in its folder with no network, in the sandbox as it is (nothing installed beyond what is there), and stops it at 10 minutes. Where the runner can write a JUnit report, have it write one to "$TR_JUNIT" (pytest --junitxml="$TR_JUNIT"; vitest run --reporter=junit --outputFile="$TR_JUNIT"); otherwise its exit code is what is read. You need not run them: after your verdict each is run once at the task's start, and one that cannot run here (it needs a database or a service the sandbox lacks, say) is dropped, with what it printed. For a reference that is not a code change, give none.
 
 Rules:
 - Base every finding on evidence you checked, citing turns ("turn 12") and sandbox paths. Read the task's turns and what follows them in SESSION.md, and look in the sandbox; do not stop at the cards.
@@ -117,10 +131,26 @@ _CRITERION = {
         "fixes": {"type": "array", "items": _FIX},
     },
 }
+_TEST = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["workdir", "command", "why"],
+    "properties": {
+        "workdir": {
+            "type": "string",
+            "description": "The project's folder, relative to the checkout's root; empty for the root.",
+        },
+        "command": {
+            "type": "string",
+            "description": 'Runs that project\'s tests offline, in its folder, writing JUnit to "$TR_JUNIT" if it can.',
+        },
+        "why": {"type": "string", "description": "Where the repo runs its tests so: a CI workflow, a script, a doc."},
+    },
+}
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["criteria", "complexity", "task_type", "verdict", "summary"],
+    "required": ["criteria", "complexity", "task_type", "tests", "verdict", "summary"],
     "properties": {
         "criteria": {
             "type": "object",
@@ -139,6 +169,11 @@ SCHEMA = {
             "additionalProperties": False,
             "required": ["type", "why"],
             "properties": {"type": {"type": "string"}, "why": {"type": "string"}},
+        },
+        "tests": {
+            "type": "array",
+            "items": _TEST,
+            "description": "One per project the reference changes; none for a reference that is not code.",
         },
         "verdict": {"type": "string", "enum": ["pass", "fix", "drop"]},
         "summary": {"type": "string", "description": "Two or three sentences: the verdict and the main reason."},
@@ -563,3 +598,106 @@ def verdict_of(result: dict) -> str:
     """The worst of the verdict it wrote and its criteria's."""
     found = [result.get("verdict")] + [c.get("verdict") for c in (result.get("criteria") or {}).values()]
     return max((v for v in found if v in _WORST), key=_WORST.get, default="drop")
+
+
+# --- the task's tests ----------------------------------------------------------------------
+
+
+def _folder(raw: str, root: str) -> str | None:
+    """A named folder relative to the checkout's root ("" for the root); one given whole, inside the checkout, is
+    taken relative to it. None when it is outside the checkout."""
+    named, top = raw.strip(), root.rstrip("/")
+    if named == top or named.startswith(top + "/"):
+        named = named[len(top) :].lstrip("/")
+    named = posixpath.normpath(named) if named else ""
+    if named in (".", ""):
+        return ""
+    return None if named.startswith("/") or named == ".." or named.startswith("../") else named
+
+
+def _limit(seconds: int) -> str:
+    return f"{seconds // 60} minutes" if seconds >= 60 and seconds % 60 == 0 else f"{seconds} seconds"
+
+
+def _run_test(box, n: int, workdir: str, command: str, root: str, home: str | None, test_s: int) -> dict:
+    """One run of one command at the task's start, in a fresh copy of the checkout, as the replay's baseline runs it
+    (`replay.prep.run_line`): {doc (`tests_check.baseline_doc`'s), seconds, log}."""
+    out = f"{TESTS_RUN}/{n}"
+    line = prep.run_line(
+        f"{TESTS_COPY}/{workdir}".rstrip("/"), command, f"{out}/junit-0.xml", f"{out}/log", f"{out}/exit-0", test_s
+    )
+    box.exec(
+        f"rm -rf {TESTS_COPY} {out} && mkdir -p {out} && cp -a {shlex.quote(root)} {TESTS_COPY} && "
+        f"s=$(date +%s); {line}echo $(( $(date +%s) - s )) > {out}/seconds; rm -rf {TESTS_COPY}",
+        timeout=prep.COPY_S + test_s + 15,
+        env={"HOME": home} if home else None,
+    )
+    with tempfile.TemporaryDirectory(prefix="tr-tests-") as tmp:
+        tar = box.get_tar(out)
+        if tar:
+            with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+                t.extractall(tmp, filter="data")
+        seconds = (Path(tmp) / "seconds").read_text().strip() if (Path(tmp) / "seconds").exists() else ""
+        log = (Path(tmp) / "log").read_text(errors="replace") if (Path(tmp) / "log").exists() else ""
+        return {
+            "doc": tests_check.baseline_doc(Path(tmp), repeats=1, note="the verifier's sandbox at the task's start"),
+            "seconds": int(seconds) if seconds.isdigit() else None,
+            "log": rules.redact(log[-TEST_LOG_CLIP:]),
+        }
+
+
+def _unfit(got: dict, test_s: int) -> str | None:
+    """Why a run gives a replay nothing to gate on, or None when it does."""
+    if got["seconds"] is not None and got["seconds"] >= test_s:
+        return f"it took longer than {_limit(test_s)}"
+    doc, o = got["doc"], got["doc"]["outcome"]
+    if doc["usable"]:
+        return None
+    if o is None:
+        return "it left no result"
+    if o["source"] == "junit":
+        if not o["ran"]:
+            return "it ran no tests at the task's start"
+        return f"no test passed at the task's start ({o['ran']} ran, {o['failed']} failed)"
+    if o["exit_code"] is None:
+        return "it did not finish"
+    return f"it exited {o['exit_code']} at the task's start, with no per-test report"
+
+
+def run_tests(
+    box, named: list[dict], root: str, home: str | None = None, test_s: int = tests_check.TEST_S
+) -> tuple[list[dict], list[dict]]:
+    """The test commands the verifier named, each run once at the task's start, split into (kept, dropped). One is
+    dropped when it ran longer than `test_s`, or left nothing a replay's gates can read (no exit 0, and no test
+    passing in a JUnit report): its reason and what it printed are kept. A suite of which only some tests need what
+    the sandbox lacks is kept, since the tests that pass at the start still gate. `home`: the developer's, where the
+    session snapshot's install left the tools' caches, as the replay runs them."""
+    kept, dropped, seen, runs = [], [], set(), 0
+    for t in named:
+        command, raw = (t.get("command") or "").strip(), t.get("workdir") or ""
+        workdir = _folder(raw, root)
+        entry = {"workdir": raw if workdir is None else workdir, "command": command, "why": t.get("why") or ""}
+        if not command or (entry["workdir"], command) in seen:
+            continue
+        seen.add((entry["workdir"], command))
+        if workdir is None:
+            dropped.append({**entry, "reason": "its folder is not in the checkout"})
+            continue
+        if runs >= MAX_TESTS:
+            dropped.append({**entry, "reason": f"more than {MAX_TESTS} test commands"})
+            continue
+        got = _run_test(box, runs, workdir, command, root, home, test_s)
+        runs += 1
+        o = got["doc"]["outcome"] or {}
+        entry["run"] = {
+            "exit": o.get("exit_code"),
+            "seconds": got["seconds"],
+            "source": o.get("source"),
+            **({k: o.get(k) for k in ("ran", "passed", "failed")} if o.get("source") == "junit" else {}),
+        }
+        reason = _unfit(got, test_s)
+        if reason:
+            dropped.append({**entry, "reason": reason, "log": got["log"]})
+        else:
+            kept.append(entry)
+    return kept, dropped

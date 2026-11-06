@@ -637,8 +637,9 @@ def grade_md(
     out.append(
         f"- The verifier captured its diff in `/logs/verifier/agent.patch` (from `{work_dir}`)"
         + (
-            ", ran the repo's tests (`/logs/verifier/tests.log`, `tests.exit`, `junit.xml`) and re-ran the "
-            "candidate's own new tests with its source changes reverted (`/logs/verifier/tests/`)"
+            ", ran the repo's tests, a command per project, each in `/logs/verifier/tests/<n>/` (`command`, "
+            "`workdir`, `log`, `exit`, `junit.xml`), and re-ran the candidate's own new tests with its source "
+            "changes reverted (`onbase.log`, `onbase.exit`, `junit-onbase.xml` there)"
             if has_tests
             else "; the repo has no test command"
         )
