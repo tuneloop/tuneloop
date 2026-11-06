@@ -4,6 +4,12 @@ against, and the gates that read a cell against it (`evaluate_p2p`,
 `evaluate_fail_on_base`). Enterprise's `eval/taskreplay/tests_check.py`, its
 v2 half: a replay cell is graded against the baseline measured at its task's
 `start`, never one captured per commit.
+
+A task has a test command per project its reference changes. Each is gated on
+its own: its baseline is `baseline.json`'s `tests[n]`, and what the verifier
+phase left of it is in `verifier/tests/<n>/` (`workdir`, `command`, `exit`,
+`junit.xml`, `new_tests.txt`, and the fail-on-base run's `onbase.exit`,
+`junit-onbase.xml`). The gate is the sum of them: any regression fails it.
 """
 
 from __future__ import annotations
@@ -12,6 +18,8 @@ import json
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+TEST_S = 600  # one run of one test command, at most: the verifier drops a slower one, and replay stops one here
 
 
 @dataclass
@@ -66,24 +74,56 @@ def parse_junit(path: Path) -> TestOutcome | None:
     )
 
 
-def read_trial(trial_dir: Path) -> TestOutcome | None:
-    """What the in-sandbox verifier phase left behind for this cell."""
-    out = parse_junit(trial_dir / "verifier" / "junit.xml")
+def read_suite(vdir: Path) -> TestOutcome | None:
+    """What the in-sandbox verifier phase left behind for one test command (`verifier/tests/<n>/`)."""
+    out = parse_junit(vdir / "junit.xml")
     if out:
-        code = trial_dir / "verifier" / "tests.exit"
+        code = vdir / "exit"
         if code.exists():
             try:
                 out.exit_code = int(code.read_text().strip())
             except ValueError:
                 pass
         return out
-    code = trial_dir / "verifier" / "tests.exit"
+    code = vdir / "exit"
     if code.exists():
         try:
             return TestOutcome(0, 0, 0, 0, int(code.read_text().strip()), "exit-code")
         except ValueError:
             return None
     return None
+
+
+def suites(trial_dir: Path) -> list[tuple[str, dict | None, Path]]:
+    """(workdir, baseline, folder) of each test command the verifier phase ran, in order: its folder in the
+    checkout, its baseline at the start (None when none was measured), and what the phase left of it."""
+    root = Path(trial_dir) / "verifier" / "tests"
+    if not root.is_dir():
+        return []
+    f = Path(trial_dir) / "baseline.json"
+    docs = (json.loads(f.read_text()).get("tests") or []) if f.exists() else []
+    out = []
+    for v in sorted((p for p in root.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: int(p.name)):
+        n = int(v.name)
+        workdir = (v / "workdir").read_text().strip() if (v / "workdir").exists() else ""
+        out.append((workdir, docs[n] if n < len(docs) else None, v))
+    return out
+
+
+def _where(workdir: str) -> str:
+    return workdir or "the repo's root"
+
+
+def _combined(per: list[tuple[str, dict]]) -> str:
+    """One detail for several commands' results: each that measured something, by its folder, then a count of the
+    rest. Never a phrase the Benchmark page reads as nothing checked when something was."""
+    measured = [(w, r) for w, r in per if r["applicable"]]
+    if not measured:
+        return "; ".join(f"{_where(w)}: {r['detail']}" for w, r in per)
+    rest = len(per) - len(measured)
+    return "; ".join(f"{_where(w)}: {r['detail']}" for w, r in measured) + (
+        f"; {rest} other command{'s' if rest > 1 else ''} measured nothing" if rest else ""
+    )
 
 
 def baseline_doc(folder: Path, repeats: int, note: str) -> dict:
@@ -125,14 +165,35 @@ def evaluate_p2p(trial_dir: Path) -> dict:
     ABSENCE of a measurement is a non-applicable pass. A replay cell starts from
     `start` (its base plus the session's uncommitted edits), not from a commit:
     its baseline is the one the task's first cell measured there (baseline.json).
+    Each test command is gated on its own baseline; any one's regression fails it.
     """
-    f = Path(trial_dir) / "baseline.json"
-    doc = json.loads(f.read_text()) if f.exists() else None
-    if doc is None:
+    if not (Path(trial_dir) / "baseline.json").exists():
         return {
             "passed": True,
             "applicable": False,
             "detail": "no baseline measured at the task's start (no test command) — gate not applied",
+        }
+    runs = suites(Path(trial_dir))
+    if not runs:
+        return {"passed": True, "applicable": False, "detail": "no test report from the sandbox — gate not applied"}
+    per = [(w, _p2p(doc, v)) for w, doc, v in runs]
+    if len(per) == 1:
+        return per[0][1]
+    return {
+        "passed": all(r["passed"] for _, r in per),
+        "applicable": any(r["applicable"] for _, r in per),
+        "vanished": [t for _, r in per for t in r.get("vanished") or []],
+        "detail": _combined(per),
+    }
+
+
+def _p2p(doc: dict | None, vdir: Path) -> dict:
+    """The pass-to-pass gate for one test command: its baseline, and its folder of the verifier phase's results."""
+    if doc is None:
+        return {
+            "passed": True,
+            "applicable": False,
+            "detail": "no baseline measured at the task's start — gate not applied",
         }
     if not doc.get("usable"):
         return {
@@ -141,7 +202,7 @@ def evaluate_p2p(trial_dir: Path) -> dict:
             "detail": "baseline has no per-test detail and is not green — gate not applied",
         }
 
-    got = read_trial(Path(trial_dir))
+    got = read_suite(vdir)
     if got is None:
         return {"passed": True, "applicable": False, "detail": "no test report from the sandbox — gate not applied"}
 
@@ -172,7 +233,7 @@ def evaluate_p2p(trial_dir: Path) -> dict:
         # A brand-new test that fails leaves the suite red when the candidate is done: a broken deliverable,
         # unless its file could not load at the start at all (the baseline shows the whole file failing).
         unloadable = _unloadable(b)
-        own_red = _own_tests_failing(Path(trial_dir) / "verifier", skip=unloadable)
+        own_red = _own_tests_failing(vdir, skip=unloadable)
         if own_red:
             return {
                 "passed": False,
@@ -182,7 +243,7 @@ def evaluate_p2p(trial_dir: Path) -> dict:
                     f"({', '.join(own_red[:3])}) — the suite is left red"
                 ),
             }
-        stuck = _own_tests_failing(Path(trial_dir) / "verifier") if unloadable else []
+        stuck = _own_tests_failing(vdir) if unloadable else []
         gained = len(set(got.passing) - base_passing)
         kept = len(base_passing) - len(vanished)
         return {
@@ -299,20 +360,50 @@ def evaluate_fail_on_base(trial_dir: Path) -> dict:
       decorative  passed on its tree, ALSO on base     -> they assert nothing about it
       broken      failed on its own tree
       n/a         wrote no tests                       -> NOT a failure
+    Each test command checks the new test files in its own project; with several, the score is the share of
+    those that test their change (`mixed` when some do and some don't).
     """
-    d = Path(trial_dir) / "verifier"
-    files = d / "new_tests.txt"
-    names = [line for line in files.read_text().splitlines() if line.strip()] if files.exists() else []
-    if not names:
+    files = Path(trial_dir) / "verifier" / "new_tests.txt"
+    wrote = [line for line in files.read_text().splitlines() if line.strip()] if files.exists() else []
+    if not wrote:
         return {
             "applicable": False,
             "score": None,
             "outcome": "n/a",
             "detail": "candidate wrote no test files — nothing to check",
         }
+    per = [(w, r) for w, doc, v in suites(Path(trial_dir)) if (r := _fail_on_base(doc, v)) is not None]
+    if not per:
+        return {
+            "applicable": False,
+            "score": None,
+            "outcome": "n/a",
+            "detail": f"its {len(wrote)} test file(s) are in no project a test command covers — nothing to check",
+        }
+    if len(per) == 1:
+        return per[0][1]
+    scored = [r for _, r in per if r["applicable"]]
+    if not scored:
+        broken = any(r["outcome"] == "broken" for _, r in per)
+        return {"applicable": False, "score": None, "outcome": "broken" if broken else "n/a", "detail": _combined(per)}
+    share = round(sum(r["score"] for r in scored) / len(scored), 4)
+    return {
+        "applicable": True,
+        "score": share,
+        "outcome": "real" if share == 1 else "decorative" if share == 0 else "mixed",
+        "detail": _combined(per),
+    }
+
+
+def _fail_on_base(doc: dict | None, d: Path) -> dict | None:
+    """Fail-on-base for one test command: the candidate's new test files in its project (`new_tests.txt`, relative
+    to its folder), on its tree and on the base source. None when the candidate wrote none there."""
+    files = d / "new_tests.txt"
+    names = [line for line in files.read_text().splitlines() if line.strip()] if files.exists() else []
+    if not names:
+        return None
     # the cell measured the suite at its start: a test file that could not load there tells nothing
-    start = Path(trial_dir) / "baseline.json"
-    unloadable = _unloadable(json.loads(start.read_text()).get("outcome") or {}) if start.exists() else set()
+    unloadable = _unloadable((doc or {}).get("outcome") or {})
     dropped = [n for n in names if n in unloadable or Path(n).name in unloadable]
     names = [n for n in names if n not in dropped]
     if not names:
@@ -323,7 +414,7 @@ def evaluate_fail_on_base(trial_dir: Path) -> dict:
             "detail": f"its test files could not load at the start ({', '.join(dropped[:3])}) — nothing to check",
         }
 
-    onbase = d / "tests-onbase.exit"
+    onbase = d / "onbase.exit"
     if not onbase.exists():
         return {
             "applicable": False,
@@ -333,7 +424,7 @@ def evaluate_fail_on_base(trial_dir: Path) -> dict:
         }
 
     # Only the candidate's OWN test files count here: the whole suite's verdict is tests_p2p's.
-    own_ok, own_seen = _own_tests_pass(Path(trial_dir) / "verifier" / "junit.xml", names)
+    own_ok, own_seen = _own_tests_pass(d / "junit.xml", names)
     if not own_seen:
         return {
             "applicable": False,

@@ -531,10 +531,13 @@ def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, ou
             box, spec, snap, turns, run, doc.source, checks, fixed, patch, verify_agent.recordings(spec, doc.calls)
         )
         judged = verify_agent.judge(model, box, home=home_of(snap.cwd))  # the session snapshot installed there
+        out["findings"] = {**judged.result, "verify_version": VERIFY_VERSION}
+        out["verdict"] = verify_agent.verdict_of(judged.result)
+        if out["verdict"] == "pass":  # only a task that freezes needs them: each named one, run once at the start
+            kept, dropped = verify_agent.run_tests(box, judged.result.get("tests") or [], snap.root, home_of(snap.cwd))
+            out["findings"].update(tests=kept, tests_dropped=dropped)
     finally:
         box.close()
-    out["findings"] = {**judged.result, "verify_version": VERIFY_VERSION}
-    out["verdict"] = verify_agent.verdict_of(judged.result)
     out["session"] = {
         "blob": blobs.put(json.dumps(judged.messages).encode()),
         "turns": judged.turns,

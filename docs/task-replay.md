@@ -205,7 +205,7 @@ A port of `cell.run` (`replay/cell.py:353-538`), run in the worker:
 | Step | Enterprise | Here |
 |---|---|---|
 | Load | `task.load`: `tr_tasks.sandbox` and `host` | The same, plus the task snapshot's state, for the task's own checkout (§9). |
-| Per-task prep | Baseline in `tr_start_baselines`; `test_cmd` frozen into the task | `replay_task_prep`, made by the first cell of a task: the test command, the test baseline, the simulator's renderings, the stand-ins and the MCP tools (§9). |
+| Per-task prep | Baseline in `tr_start_baselines`; `test_cmd` frozen into the task | `replay_task_prep`, made by the first cell of a task: the test commands (one per project, frozen into the task by the verifier, §5.5), their baselines, the simulator's renderings, the stand-ins and the MCP tools (§9). |
 | Image | The task's snapshot, with the harness in it | The task's harness layer (§5.2) |
 | Sandbox | `Sandbox.create(image_id, allowlist = Bedrock + gateway)`, plus the `env` sidecar | `provider.start(layer)` with no network; the relay server held open in it on a stream |
 | Files | `hook.py` and `mcp_stub.py` written over the image's; `mcp.json` and `placeholders.json` from the image; `settings.json` | All written by the cell: the harness's interceptor and config, the MCP stub, stand-ins |
@@ -461,14 +461,31 @@ prep and cached per task.
 `gen.VERIFIER_SH` becomes a script the cell writes. It:
 
 - takes the patch from `start` across every checkout and worktree;
-- runs the repo's tests;
-- runs fail-on-base;
+- runs the repo's tests, one command per project, each in its own folder of
+  the checkout, stopped at 10 minutes (`/logs/verifier/tests/<n>/`);
+- runs fail-on-base: each new test file is re-run, against the base source,
+  by the command whose folder holds it;
 - puts the candidate's tree back afterwards.
 
 `tests_check.evaluate_p2p`, `evaluate_fail_on_base` and `files_check` come
-with it. The test command and the baseline come from prep. Our `toolchain.py`
-ported only the install half of enterprise's, so its test and JUnit half is
-ported now.
+with it. Each command is gated on its own baseline: a regression in any
+project fails pass-to-pass, and fail-on-base scores the share of projects
+whose new tests test the change.
+
+The test commands are frozen into the task (`sandbox.tests`:
+`[{workdir, command, why}]`). The mining verifier names one per project
+holding a file the reference changes, the way the repo itself runs that
+project's tests (CI, package scripts, Makefile, README), writing JUnit to
+`$TR_JUNIT` where the runner can. After a pass verdict, the worker runs each
+once at the task's start, in a copy of the checkout, and drops one that takes
+longer than 10 minutes or leaves nothing a gate can read: no exit 0 and no
+test passing in a JUnit report (a suite that needs a database the sandbox
+lacks, say). The dropped ones and why are kept in the verification. A task
+frozen before this has no list: prep guesses one command from the files at
+its checkout's root, the test half of enterprise's `toolchain.detect` (our
+`toolchain.py` ported only its install half). An empty list is none that run,
+and nothing is guessed. Per-test results for Rust (`cargo test` reports only
+its exit) are not read yet.
 
 ### 5.6 The transcript
 
@@ -690,7 +707,7 @@ to be deleted rather than replayed without them.
 | `sandbox.image_id` | `sandbox.snapshot.ref`, with `snapshot.provider` | Read the ref. A task replays on the provider it was frozen on. |
 | `sandbox.prefix.blob` | `sandbox.history.blob` | The same document slice. |
 | `sandbox.history` (native JSONL) | Nothing | Text history. |
-| `sandbox.test_cmd` | Nothing | Prep: toolchain's test half, run against the checkout in the sandbox. |
+| `sandbox.test_cmd` | `sandbox.tests`, one per project, since freeze v3 | Prep runs them; a task frozen before gets toolchain's test half, run against the checkout in the sandbox (§5.5). |
 | `sandbox.checkouts[]` with `task_checkout`, `commit`, `kind`, `created_by_task` | `{path, repo, base}` | The task's own checkout comes from the task snapshot's state (the driver's `task_checkout`). |
 | `host.simulator` (rendered blobs) | `host.session.blob` | Rendered at prep and cached. |
 | `host.captured_calls[].scripts` | The same, since freeze v2 | Freeze saves them from the session's own writes (§5.3). |
@@ -750,8 +767,10 @@ The migration must also be listed in `store.rs`'s `MIGRATIONS`.
 - **`replay_env_cache`:** `org_id`, `task_id`, `key`, `decision`.
 - **`replay_task_prep`:**
   - `org_id`, `task_id`, `version`;
-  - `test_cmd`, `baseline`, `simulator`, `placeholders`, `mcp`,
-    `created_at`.
+  - `tests` (prep version 3: the commands, `[{workdir, command, why}]`),
+    `baseline` (`{tests: [...]}`, one per command), `simulator`,
+    `placeholders`, `mcp`, `created_at`; `test_cmd` is the older
+    versions'.
 - **`org_sandbox.judges text[]`:** the judge panel. Absent means the mining
   model alone.
 

@@ -4,7 +4,7 @@ harness, in a sandbox started from the task's harness layer. Enterprise's
 
   setup      the organization's sandbox setup, the frozen task, its harness layer
   sandbox    started from the layer with no network; the relay held open in it
-  prep       the task's test command and test baseline, made by its first cell
+  prep       the task's test commands and their baseline, made by its first cell
   files      the hook, the MCP stub and the harness's own config
   runs       up to MAX_RUNS agent runs, one per message: the first is the task's first message with the
              session before it as text above it; after each, the simulated user decides what comes next
@@ -41,7 +41,7 @@ from ..session import unix
 from . import db, env_agent, grader, harness, history, layer, prep, relay, score, simulator, stand_ins, verifier
 from . import task as task_mod
 
-PREP_VERSION = 2  # 2: the baseline runs with the stand-ins there
+PREP_VERSION = 3  # 2: the baseline runs with the stand-ins there; 3: a test command per project, as frozen
 MAX_RUNS = 8  # agent runs per cell, one per message the simulated user sends
 RUN_TIMEOUT_S = 30 * 60  # one agent run: one cut off ends its cell, graded on what it did
 SANDBOX_S = 3 * 3600
@@ -226,10 +226,10 @@ def _replay(
     # What a task's cells share, made by its first.
     made = db.prep(conn, cell.org_id, task.id, PREP_VERSION)
     if made is None:
-        test_cmd = prep.read_test_command(sb, home) if home else None
-        made = (test_cmd, prep.baseline(sb, home, test_cmd, dev_home) if home else None)
-        db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, test_cmd=made[0], baseline=made[1])
-    test_cmd, baseline = made
+        tests = prep.tests_of(sb, task.sandbox, home) if home else []
+        made = (tests, prep.baseline(sb, home, tests, dev_home) if home else None)
+        db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, tests=made[0], baseline=made[1])
+    tests, baseline = made
     out.detail["settings"] = {
         "harness": cell.harness,
         "effort": settings.get("effort"),
@@ -238,7 +238,7 @@ def _replay(
         "window": candidate.window,
         "support_models": {r: settings.get(r) for r in ("simulator", "environment", "grader")},
         "baseline": baseline is not None,
-        "test_cmd": test_cmd,
+        "tests": [{"workdir": t.get("workdir") or "", "command": t["command"]} for t in tests],
     }
     if baseline is not None:
         out.blobs["baseline"] = ctx.blobs.put(json.dumps(baseline).encode())
@@ -268,7 +268,7 @@ def _replay(
     try:
         _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part)
         if out.status == "ok":
-            found = verifier.run(sb, home or cwd, test_cmd, dev_home)
+            found = verifier.run(sb, home or cwd, tests, dev_home)
             out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat")}
             for name, data in found["files"].items():
                 out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)
@@ -353,7 +353,7 @@ def _grade(
         [r.get("reply") or "" for r in runs],
         entries,
         work_dir=(files.get("work_dir") or b"").decode(errors="replace").strip() or work,
-        has_tests="tests.exit" in files,
+        has_tests=any(re.fullmatch(r"tests/\d+/exit", name) for name in files),
         baseline=baseline,
         notes=notes,
     )

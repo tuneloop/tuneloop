@@ -243,7 +243,7 @@ class Harness:
         )
 
 
-def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task", calls=()):
+def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task", calls=(), tests=None):
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
         "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')"
@@ -281,6 +281,7 @@ def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-ta
         "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}],
         "started": 1790000000,
         "history": {"blob": blobs.put(json.dumps(history).encode())},
+        **({"tests": tests} if tests is not None else {}),  # the verifier's, frozen into the task
     }
     host = {
         "source": {"first_request_id": "r1", "last_request_id": "r2"},
@@ -375,7 +376,32 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     assert out.detail["candidate_sessions"] == ["cand-sess"]
     assert json.loads(gzip.decompress(blobs.get(out.blobs["transcript"])))["sessionId"] == "cand-sess"
     assert b"set up the project" in blobs.get(out.blobs["history"])
-    assert conn.execute("select test_cmd from replay_task_prep").fetchone() == ("npm test --silent",)
+    (tests,) = conn.execute("select tests from replay_task_prep").fetchone()
+    assert [(t["workdir"], t["command"]) for t in tests] == [("", "npm test --silent")], (
+        "a task frozen before the verifier picked its tests: the root markers' guess"
+    )
+
+
+def test_a_cell_runs_the_tests_the_verifier_froze_into_its_task(conn):
+    blobs = Blobs()
+    frozen = [
+        {"workdir": "control-plane", "command": "pnpm vitest run", "why": "ci.yml runs it"},
+        {"workdir": "mining", "command": "uv run pytest -q", "why": "ci.yml runs it"},
+    ]
+    claimed = seed(conn, blobs, tests=frozen)
+    h = Harness(conn, blobs)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    sb = h.provider.started[-1][2]
+    assert not any("ls -1A" in c for c in sb.commands), "nothing is guessed from the checkout"
+    assert [sb.files[f"/tr/tests/{n}/command"] for n in range(2)] == [b"pnpm vitest run", b"uv run pytest -q"]
+    baseline = next(c for c in sb.commands if "tr-start-copy" in c)
+    assert "cd /tmp/tr-start-copy/control-plane" in baseline and "cd /tmp/tr-start-copy/mining" in baseline
+    assert out.detail["settings"]["tests"] == [
+        {"workdir": "control-plane", "command": "pnpm vitest run"},
+        {"workdir": "mining", "command": "uv run pytest -q"},
+    ]
+    assert conn.execute("select tests from replay_task_prep").fetchone() == (frozen,)
 
 
 def test_the_first_message_carries_the_history_above_the_tasks_own(conn):

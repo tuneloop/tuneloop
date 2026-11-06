@@ -155,8 +155,11 @@ def test_a_harness_layer_is_made_once_and_waited_for_meanwhile(conn):
 
 def test_a_tasks_prep_and_its_environment_decisions_are_kept_for_its_next_cells(conn):
     assert db.prep(conn, "o1", "tr-1", 1) is None
-    db.keep_prep(conn, "o1", "tr-1", 1, test_cmd="npm test", baseline={"usable": True})
-    assert db.prep(conn, "o1", "tr-1", 1) == ("npm test", {"usable": True})
+    tests = [{"workdir": "web", "command": "npm test", "why": "package.json"}]
+    db.keep_prep(conn, "o1", "tr-1", 1, tests=tests, baseline={"tests": [{"usable": True}]})
+    assert db.prep(conn, "o1", "tr-1", 1) == (tests, {"tests": [{"usable": True}]})
+    db.keep_prep(conn, "o1", "tr-3", 1, tests=[], baseline=None)
+    assert db.prep(conn, "o1", "tr-3", 1) == ([], None), "none is kept as none, and not made again"
     assert db.prep(conn, "o1", "tr-1", 2) is None
     assert db.prep(conn, "o2", "tr-1", 1) is None
     db.keep_decisions(conn, "o1", "tr-1", {"k1": {"decision": "run"}})
