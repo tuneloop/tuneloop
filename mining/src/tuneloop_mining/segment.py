@@ -46,7 +46,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
-from .session import strip_reminders
+from .session import strip_reminders, unwrap_mid_turn
 
 # Bumped whenever the same session and labels would segment differently.
 # Candidates record it, so a dataset reads only those this version cut. 1 is
@@ -372,7 +372,7 @@ def _text_of(message: dict, limit: int) -> str:
 
 def _said(block: dict) -> str:
     text = strip_reminders(block.get("text") or "")
-    return "" if not text or is_synthetic(text) else text
+    return "" if not text or is_synthetic(text) else unwrap_mid_turn(text)
 
 
 def _candidate(agent: str, task: list[_Turn], task_type: str, signals: dict[str, list[str]]) -> Candidate:

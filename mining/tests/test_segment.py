@@ -316,7 +316,11 @@ def test_a_tool_search_result_is_not_a_mid_turn_note_but_a_message_sent_mid_turn
     agent works beside a tool result too: only the second is the developer's."""
     loaded = says("Tool loaded.", "c1")
     loaded["blocks"].insert(0, {"type": "tool_result", "toolUseId": "s", "content": [{"type": "tool_reference"}]})
-    typed = "The user sent a new message while you were working:\nbranch off from main please"
+    typed = (
+        "The user sent a new message while you were working:\nbranch off from main please\n\nThis is how Claude Code "
+        "surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, "
+        "rather than as a separate conversation turn. Address the message above as you continue this turn."
+    )
     mid = says(typed, "c2")
     mid["blocks"].insert(0, {"type": "tool_result", "toolUseId": "b", "content": "ok"})
     model = Cutter([(0, "coding:implement")])
@@ -324,7 +328,8 @@ def test_a_tool_search_result_is_not_a_mid_turn_note_but_a_message_sent_mid_turn
     cut(s, {"r1": labelled("coding:implement"), "r2": None}, model)
     _, thread = model.asked[0]["context"]
     assert "Tool loaded." not in thread
-    assert "(developer, mid-turn) The user sent a new message while you were working:\nbranch off" in thread
+    assert "(developer, mid-turn) branch off from main please" in thread
+    assert "while you were working" not in thread, "Claude Code's wrapper is not the developer's"
 
 
 def test_codex_machinery_is_not_a_prompt_but_a_goal_the_developer_set_is():

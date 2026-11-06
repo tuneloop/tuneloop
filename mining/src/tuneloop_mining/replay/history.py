@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 
-from ..session import strip_reminders
+from ..session import strip_reminders, unwrap_mid_turn
 
 # A user message the harness wrote, not the developer (enterprise's `mine/transcript._SYNTHETIC`). Each marker
 # opens the message: a text-history replay's first message quotes the whole earlier session, slash commands and
@@ -124,7 +124,7 @@ def _items(prefix: dict) -> list[dict]:
         kind = e.get("kind")
         if kind == "user":
             raw = e.get("text") or ""
-            text = strip_reminders(raw)
+            text = unwrap_mid_turn(strip_reminders(raw))  # what was typed mid-turn, without Claude Code's sentences
             if is_real_user_event(e):
                 turn += 1
                 if text.startswith("This session is being continued from a previous conversation"):

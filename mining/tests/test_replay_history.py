@@ -78,6 +78,31 @@ class TextHistory(unittest.TestCase):
         self.assertTrue(text.endswith("[you]\nDone: both fixed."))
         self.assertEqual((stats["results_cut"], stats["items_left_out"]), (0, 0))
 
+    def test_a_message_typed_mid_turn_reads_as_the_developer_typed_it(self):
+        wrapped = (
+            "The user sent a new message while you were working:\nbranch off from main please\n\nThis is how Claude "
+            "Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool "
+            "result, rather than as a separate conversation turn. Address the message above as you continue this turn."
+        )
+        prefix = {
+            "events": [
+                _user("fix the build"),
+                _agent({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}),
+                {
+                    "kind": "user",
+                    "text": wrapped,
+                    "blocks": [
+                        {"type": "tool_result", "toolUseId": "t1", "isError": False, "content": "ok"},
+                        {"type": "text", "text": wrapped},
+                    ],
+                },
+                _agent({"type": "text", "text": "Branched."}),
+            ]
+        }
+        text, _ = history.text_history(prefix, budget=100_000)
+        self.assertIn("[user]\nbranch off from main please\n\n[you]\nBranched.", text)
+        self.assertNotIn("while you were working", text)
+
     def test_over_budget_the_oldest_results_are_cut_first_and_the_last_turn_stays_whole(self):
         big = lambda i: _results({"type": "tool_result", "toolUseId": f"b{i}", "content": f"{i}" * 20_000})
         call = lambda i: _agent({"type": "tool_use", "id": f"b{i}", "name": "Bash", "input": {"command": f"cat {i}"}})
