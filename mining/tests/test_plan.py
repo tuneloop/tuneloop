@@ -673,3 +673,43 @@ def test_a_codex_program_the_reader_cant_read_is_run_whole(tmp_path):
     run = p["task"][0]
     assert (run["source"], run["tool"], run["cwd"], run["cwd_after"]) == (program, "exec", "/r", "/r")
     assert [c["tool"] for c in run["calls"]] == ["apply_patch", "exec_command"], "what it recorded, in order"
+
+
+def test_a_codex_program_run_whole_that_types_into_a_command_is_still_dropped(tmp_path):
+    """A program run whole skipped the planner's refusals, and the driver types nothing into a running command: what
+    it typed was lost without a trace (PR #124 review). A poll (no input) and a Ctrl-C still run."""
+    repo, commits = tiny_repo(tmp_path)
+
+    def planned(*children, whole=None):
+        made = [{**raw_call(id, name, action, inp, "", 2), "parentId": "e1"} for id, name, action, inp in children]
+        if whole:
+            made.append(raw_call("e2", "exec", "other", whole, "", 3))
+        source = "text(await tools.exec_command({cmd: x}))"
+        events = [
+            user("r1", 1),
+            {
+                "kind": "assistant",
+                "ts": at(2),
+                "blocks": [{"type": "tool_use", "id": "e1", "name": "exec", "input": source}],
+            },
+            said("e2", 3),
+        ]
+        doc = session(made, events, source="codex")
+        return plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
+
+    opaque = ("e1:0", "exec_command", "shell", {"_raw": "{cmd: x}"})
+    typed = planned(opaque, ("e1:1", "write_stdin", "other", {"session_id": 4, "chars": "y\n"}))
+    assert "input" in typed["drop"]
+    computed = planned(opaque, ("e1:1", "write_stdin", "other", {"_raw": "{session_id: r.session_id, chars: answer}"}))
+    assert "input" in computed["drop"], "what it types is computed: it may type anything"
+    for poll in (
+        '{session_id: r.session_id, chars: ""}',
+        "{session_id: r.session_id}",
+        '{session_id: s, chars: "\\u0003"}',
+    ):
+        assert "drop" not in planned(opaque, ("e1:1", "write_stdin", "other", {"_raw": poll})), poll
+    whole = planned(
+        whole='await tools.exec_command({cmd: "python3 -i"})\nawait tools.write_stdin({session_id: 1, chars: "quit()\\n"})'
+    )
+    assert "input" in whole["drop"], "a program left whole: its source says what it types"
+    assert "drop" not in planned(whole='await tools.write_stdin({session_id: 1, chars: ""})')
