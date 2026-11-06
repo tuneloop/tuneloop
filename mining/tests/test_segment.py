@@ -304,6 +304,13 @@ def test_a_tasks_first_prompt_leaves_out_reminders_and_machinery():
     assert got[0].first_prompt == "fix the flaky test"
 
 
+def test_a_first_prompt_that_quotes_machinery_is_still_the_developers():
+    """Only a block that opens with the harness's text is the harness's."""
+    asked = 'why does `<command-name>` or "The user doesn\'t want to proceed with this tool use" hide my prompt?'
+    got = cut(session(says(asked, "r1")), {"r1": labelled("coding:debug")})
+    assert got[0].first_prompt == asked
+
+
 def test_codex_machinery_is_not_a_prompt_but_a_goal_the_developer_set_is():
     goal = '<codex_internal_context source="user_goal">User set the goal: "ship it"</codex_internal_context>'
     s = session(

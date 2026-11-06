@@ -876,13 +876,15 @@ fn first_prompt(events: &[Event]) -> Option<String> {
 
 /// A user message Claude Code wrote rather than the developer: a slash
 /// command's echo, arguments or output, the local-command caveat, a skill's
-/// preamble, an interrupt, a refused tool. Enterprise's `SYNTHETIC_USER_RE`.
+/// preamble, an interrupt, a refused tool. Enterprise's `SYNTHETIC_USER_RE`,
+/// with every marker held to the block's start, as `turn::is_synthetic` does:
+/// a prompt that quotes one is still the developer's.
 fn is_machinery(text: &str) -> bool {
     static MACHINERY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     MACHINERY
         .get_or_init(|| {
             regex::Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use",
             )
             .expect("literal pattern")
         })
@@ -3253,6 +3255,24 @@ mod tests {
             stored.first_prompt.as_deref(),
             Some("We have a few bug reports from the gateway.")
         );
+    }
+
+    /// Only a block that opens with Claude Code's machinery is its: a prompt
+    /// that quotes a command tag or a refused tool is still the developer's.
+    #[test]
+    fn a_first_prompt_that_quotes_machinery_is_still_the_developers() {
+        for asked in [
+            "why does `<command-name>` hide my prompt?",
+            "it said \"The user doesn't want to proceed with this tool use\" after I said yes",
+        ] {
+            let turns = vec![turn(
+                0,
+                json!([{"role": "user", "content": asked}]),
+                &reply(json!([{"type": "text", "text": "Looking."}])),
+            )];
+            let stored = rebuilt(crate::session::outcome_of("claude-code", "s1", &turns));
+            assert_eq!(stored.first_prompt.as_deref(), Some(asked));
+        }
     }
 
     /// Claude Code: where it started is its git status block, with the

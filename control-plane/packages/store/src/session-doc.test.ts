@@ -440,4 +440,18 @@ describe('edits', () => {
       ['src/b.rs', 'edit', 3, 0],
     ])
   })
+
+  it('an edit links back to a prompt that quotes Claude Code machinery: only its opening says whose it is', () => {
+    const edits = fileChanges(
+      doc(
+        [
+          user('bump x', 0),
+          user('why does `<command-name>` or "The user doesn\'t want to proceed with this tool use" hide this?', 1),
+          assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 2),
+        ],
+        [edit],
+      ),
+    )
+    expect(edits.map((e) => e.userTurn)).toEqual([1])
+  })
 })

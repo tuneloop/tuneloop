@@ -388,9 +388,10 @@ function buildTranscriptCore(session: SessionDoc): {
 
 // Claude Code's own "user" messages: slash-command echoes and output, the
 // local-command caveat, skill preambles, interrupts, refused tools.
-// Enterprise's SYNTHETIC_USER_RE (core/turns.ts).
+// Enterprise's SYNTHETIC_USER_RE (core/turns.ts), with every marker held to the
+// start: a prompt that quotes one is still the developer's.
 const SYNTHETIC_USER_RE =
-  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|<\/?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use/i
+  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use/i
 
 function isSyntheticUser(text: string): boolean {
   return SYNTHETIC_USER_RE.test(text)

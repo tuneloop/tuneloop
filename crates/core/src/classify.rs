@@ -2671,6 +2671,20 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_that_quotes_harness_text_is_still_the_developers() {
+        // Only a block that opens with the harness's text is the harness's: a
+        // developer who pastes a transcript or asks about a marker still asked.
+        for asked in [
+            "why does `<command-name>` in my message hide it?",
+            "it said \"The user doesn't want to proceed with this tool use\" after I said yes",
+        ] {
+            let body = json!({ "messages": [user(asked)] });
+            let got = anthropic_of(&body).map(|context| ask(&context).to_string());
+            assert_eq!(got.as_deref(), Some(asked));
+        }
+    }
+
+    #[test]
     fn a_new_command_tag_variant_does_not_leak_through() {
         // The generic `<...command-*>` match is why this is a port rather than
         // a list of the tags we happen to have seen.

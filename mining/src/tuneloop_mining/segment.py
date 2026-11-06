@@ -101,10 +101,11 @@ SIGNALS_HEADER = "Signals. Label each task with one value of each, by these defi
 EFFORT = "medium"
 
 # Injected user-role content that is the harness talking, not a person:
-# `crates/core/src/turn.rs`'s `is_synthetic`.
+# `crates/core/src/turn.rs`'s `is_synthetic`. Each marker opens the block: a
+# prompt that quotes one is still the developer's.
 _SYNTHETIC = re.compile(
     r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
-    r"|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use"
+    r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use"
     r"|^<environment_context>",
     re.I,
 )

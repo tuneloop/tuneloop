@@ -364,6 +364,12 @@ pub fn strip_reminders(text: &str) -> String {
 /// its generic `<…command-*>` match so a new tag variant does not leak through
 /// as a real prompt.
 ///
+/// Every marker must open the text, which callers pass one block at a time with
+/// reminders stripped. The harness's own blocks always start with theirs. The
+/// port matched a command tag or a refused tool's text anywhere, so a
+/// developer who pasted a transcript, or asked about one of the markers, had
+/// their ask dropped as machinery.
+///
 /// This is the complement of the harness list in turn detection, not a
 /// duplicate of it: that one drops whole API calls that are not turns, this one
 /// drops injected content *inside* a turn that is otherwise real. They overlap
@@ -378,7 +384,7 @@ pub fn is_synthetic(text: &str) -> bool {
     SYNTHETIC
         .get_or_init(|| {
             Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use|^<environment_context>",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>",
             )
             .expect("literal pattern")
         })
