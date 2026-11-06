@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import unittest
 
-from tuneloop_mining.replay import grader
+from tuneloop_mining.replay import grader, history
 
 
 def user(text: str, rid: str) -> dict:
@@ -73,6 +73,27 @@ class GraderInputs(unittest.TestCase):
         self.assertEqual(
             grader.conversation(doc, ["fix it", "the parser"]),
             "[user]\nfix it\n\n[candidate]\nWhich file?\n\n[user]\nthe parser\n\n[candidate]\nFixed.\n",
+        )
+
+    def test_a_harness_marker_quoted_in_the_history_leaves_the_first_message_the_users(self):
+        # the first message carries the session before the task as a transcript: a rejected call's result and a
+        # tool's output quoting a slash command are in it, but the message is still the one the cell sent
+        prefix = {
+            "events": [
+                user("tidy the parser", "p1"),
+                said(use("e", "Edit"), use("g", "Bash")),
+                result("e", "The user doesn't want to proceed with this tool use. The tool use was rejected.", True),
+                result("g", "src/turn.rs: <command-name>/model</command-name>"),
+                said(text("Left it as it was.")),
+            ],
+            "toolCalls": [],
+        }
+        transcript, _ = history.text_history(prefix, 100_000)
+        first = history.text_first_message(transcript, "now the date bug")
+        doc = {"events": [user(f"[Current time: Mon]\n\n{first}", "q1"), said(text("Fixed it."))], "toolCalls": []}
+        self.assertEqual(
+            grader.conversation(doc, ["[Current time: Mon]\n\nnow the date bug"]),
+            "[user]\n[Current time: Mon]\n\nnow the date bug\n\n[candidate]\nFixed it.\n",
         )
 
     def test_findings_reported_to_the_user_are_part_of_the_conversation_once_the_call_went_through(self):
