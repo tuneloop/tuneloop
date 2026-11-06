@@ -29,12 +29,18 @@ _SYNTHETIC = re.compile(
 )
 
 
+def _texts(e: dict) -> list[str]:
+    """A user message's text blocks, each without reminders, empty ones left out (its `text`, when it has none)."""
+    raw = [b.get("text") or "" for b in e.get("blocks") or [] if isinstance(b, dict) and b.get("type") == "text"]
+    return [t for t in (strip_reminders(x) for x in raw or [e.get("text") or ""]) if t]
+
+
 def is_real_user_event(e: dict) -> bool:
-    """A message the developer wrote, on the main thread."""
+    """A message the developer wrote, on the main thread: one of its text blocks is theirs. Each block is judged on
+    its own, since Claude Code sends its own blocks (a command's echo, a caveat) in one message with what was typed."""
     if e.get("kind") != "user" or e.get("isSidechain") or e.get("agentId") or e.get("isMeta"):
         return False
-    t = strip_reminders(e.get("text") or "")
-    return bool(t) and not _SYNTHETIC.search(t)
+    return any(not _SYNTHETIC.search(t) for t in _texts(e))
 
 
 def _calls_by_block(session: dict) -> dict[str, list[dict]]:
@@ -106,6 +112,57 @@ def _content_text(content) -> str:
     return "\n".join(t for t in out if t)
 
 
+def _user_items(e: dict, turn: int, real: bool) -> list[dict]:
+    """A user message as items, block by block in order: a note for each harness block worth one, and, when the
+    message is the developer's (`real`), what they wrote. Their consecutive blocks are one [user] item."""
+    out: list[dict] = []
+    for text in _texts(e):
+        if _SYNTHETIC.search(text):
+            if text.startswith("[Request interrupted"):
+                out.append({"kind": "note", "head": "the user interrupted you", "text": "", "turn": turn})
+            elif m := _COMMAND.search(text):
+                args = _ARGS.search(text)
+                ran = f"the user ran {m.group(1).strip()} {args.group(1).strip() if args else ''}".strip()
+                out.append({"kind": "note", "head": ran, "text": "", "turn": turn})
+            elif "<local-command-stdout>" in text:
+                if said := _TAG.sub("", text).strip():
+                    out.append({"kind": "note", "head": "its output", "text": said, "turn": turn, "clip": True})
+            elif e.get("isMeta") and text.startswith("Base directory for this skill:"):
+                out.append({"kind": "note", "head": "skill instructions loaded", "text": text, "turn": turn})
+            continue
+        if not real:
+            continue
+        text = unwrap_mid_turn(text)  # what was typed mid-turn, without Claude Code's sentences
+        if text.startswith("This session is being continued from a previous conversation"):
+            out.append({"kind": "note", "head": "summary of the earlier conversation", "text": text, "turn": turn})
+        elif text.startswith(("<task-notification>", "<bash-input>", "<bash-stdout>", "<bash-stderr>")):
+            head = (
+                "notification"
+                if text.startswith("<task-notification>")
+                else "the user ran in the shell"
+                if text.startswith("<bash-input>")
+                else "shell output"
+            )
+            out.append(
+                {
+                    "kind": "note",
+                    "head": head,
+                    "text": _TAG.sub("", text).strip(),
+                    "turn": turn,
+                    "clip": head != "the user ran in the shell",
+                }
+            )
+        elif out and out[-1]["kind"] == "user":
+            out[-1]["text"] += "\n" + text
+        else:
+            out.append({"kind": "user", "text": text, "turn": turn})
+    images = sum(1 for b in e.get("blocks") or [] if isinstance(b, dict) and b.get("type") == "image")
+    asked = next((i for i in reversed(out) if i["kind"] == "user"), None)
+    if images and asked:
+        asked["text"] += f"\n[{images} image{'s' if images > 1 else ''} attached: not in this transcript]"
+    return out
+
+
 def _items(prefix: dict) -> list[dict]:
     """The main conversation before the task, from its last compaction on (what a resumed agent has in
     context), as items: {kind: user|note|you|call, text, … , turn}. Thinking, subagents' own steps
@@ -123,57 +180,10 @@ def _items(prefix: dict) -> list[dict]:
     for e in events[last + 1 :]:
         kind = e.get("kind")
         if kind == "user":
-            raw = e.get("text") or ""
-            text = unwrap_mid_turn(strip_reminders(raw))  # what was typed mid-turn, without Claude Code's sentences
-            if is_real_user_event(e):
+            real = is_real_user_event(e)
+            if real:
                 turn += 1
-                if text.startswith("This session is being continued from a previous conversation"):
-                    items.append(
-                        {"kind": "note", "head": "summary of the earlier conversation", "text": text, "turn": turn}
-                    )
-                elif text.startswith(("<task-notification>", "<bash-input>", "<bash-stdout>", "<bash-stderr>")):
-                    head = (
-                        "notification"
-                        if text.startswith("<task-notification>")
-                        else "the user ran in the shell"
-                        if text.startswith("<bash-input>")
-                        else "shell output"
-                    )
-                    items.append(
-                        {
-                            "kind": "note",
-                            "head": head,
-                            "text": _TAG.sub("", text).strip(),
-                            "turn": turn,
-                            "clip": head != "the user ran in the shell",
-                        }
-                    )
-                else:
-                    images = sum(1 for b in e.get("blocks") or [] if isinstance(b, dict) and b.get("type") == "image")
-                    extra = (
-                        f"\n[{images} image{'s' if images > 1 else ''} attached: not in this transcript]"
-                        if images
-                        else ""
-                    )
-                    items.append({"kind": "user", "text": text + extra, "turn": turn})
-            elif text.startswith("[Request interrupted"):
-                items.append({"kind": "note", "head": "the user interrupted you", "text": "", "turn": turn})
-            elif m := _COMMAND.search(raw):
-                args = _ARGS.search(raw)
-                items.append(
-                    {
-                        "kind": "note",
-                        "head": f"the user ran {m.group(1).strip()} {args.group(1).strip() if args else ''}".strip(),
-                        "text": "",
-                        "turn": turn,
-                    }
-                )
-            elif "<local-command-stdout>" in raw:
-                out = _TAG.sub("", text).strip()
-                if out:
-                    items.append({"kind": "note", "head": "its output", "text": out, "turn": turn, "clip": True})
-            elif e.get("isMeta") and text.startswith("Base directory for this skill:"):
-                items.append({"kind": "note", "head": "skill instructions loaded", "text": text, "turn": turn})
+            items += _user_items(e, turn, real)
             continue
         if kind != "assistant":
             continue

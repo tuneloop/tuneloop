@@ -471,6 +471,26 @@ describe('edits', () => {
     expect(edits.map((e) => e.userTurn)).toEqual([0])
   })
 
+  it('an edit links back to a prompt Claude Code sent in one message with its own blocks', () => {
+    const batched: SessionEvent = {
+      kind: 'user',
+      ts: at(1),
+      isSidechain: false,
+      text: '<command-name>/model</command-name>\nnow bump y',
+      blocks: [
+        { type: 'text', text: '<command-name>/model</command-name>' },
+        { type: 'text', text: 'now bump y' },
+      ],
+    }
+    const edits = fileChanges(
+      doc(
+        [user('bump x', 0), batched, assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 2)],
+        [edit],
+      ),
+    )
+    expect(edits.map((e) => e.userTurn)).toEqual([1])
+  })
+
   it('an edit links back to a prompt that quotes Claude Code machinery: only its opening says whose it is', () => {
     const edits = fileChanges(
       doc(

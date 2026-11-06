@@ -78,6 +78,33 @@ class TextHistory(unittest.TestCase):
         self.assertTrue(text.endswith("[you]\nDone: both fixed."))
         self.assertEqual((stats["results_cut"], stats["items_left_out"]), (0, 0))
 
+    def test_each_block_of_a_message_is_judged_on_its_own(self):
+        # Claude Code batches its own blocks with what the developer typed: a `!` command's caveat, input and output
+        # with the next ask, or a slash command's echo after one. The developer's blocks are still theirs.
+        def said(*texts):
+            return {"kind": "user", "text": "\n".join(texts), "blocks": [{"type": "text", "text": t} for t in texts]}
+
+        shell = said(
+            "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request."
+            "</local-command-caveat>",
+            "<bash-input>make test</bash-input>",
+            "<bash-stdout>2 failed</bash-stdout>",
+            "Round 2 review. Are these worth fixing?",
+        )
+        echo = said(
+            "and switch to opus for this", "<command-name>/model</command-name>\n<command-args>opus</command-args>"
+        )
+        text, _ = history.text_history(
+            {"events": [shell, _agent({"type": "text", "text": "Looking."}), echo]}, budget=100_000
+        )
+        self.assertIn(
+            "[the user ran in the shell]\nmake test\n\n[shell output]\n2 failed\n\n"
+            "[user]\nRound 2 review. Are these worth fixing?",
+            text,
+        )
+        self.assertIn("[user]\nand switch to opus for this\n\n[the user ran /model opus]", text)
+        self.assertNotIn("local-command-caveat", text)
+
     def test_a_message_typed_mid_turn_reads_as_the_developer_typed_it(self):
         wrapped = (
             "The user sent a new message while you were working:\nbranch off from main please\n\nThis is how Claude "
