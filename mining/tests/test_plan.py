@@ -174,6 +174,25 @@ def test_a_line_that_succeeded_runs_every_part_it_ran():
     assert failed["command"] == "a && python3 b.py", "which part failed isn't known"
 
 
+def test_only_the_lines_last_chain_is_known_to_have_run_whole():
+    """A line's exit is its last chain's: in `false && printf wrong > file; true` the printf never ran, though the
+    line succeeded (PR #124 review). Earlier chains keep their `&&`; so does a line whose success may be a grep's
+    exit 1, which an earlier part could have given."""
+    for kept, why in (
+        ("false && printf wrong > file; true", "an earlier chain, before `;`"),
+        ("test -f a && rm a\npython3 b.py", "an earlier chain, before a newline"),
+        ("make gen && grep -n foo y.rs", "a grep's exit 1 counts as success, and `make` may have given it"),
+    ):
+        got = step(call("Bash", "shell", {"command": kept}))
+        assert got["command"] == kept and "sequenced" not in got, why
+    last = step(call("Bash", "shell", {"command": "test -f a && rm a; cd /r && git log main && python3 b.py"}))
+    assert last["command"] == "test -f a && rm a; cd /r && git log main ; python3 b.py"
+    background = step(call("Bash", "shell", {"command": "a && npm run dev & python3 b.py && python3 c.py"}))
+    assert background["command"] == "a && npm run dev & python3 b.py ; python3 c.py", "`&` ends a chain too"
+    redirected = step(call("Bash", "shell", {"command": "git log main 2>&1 && python3 b.py"}))
+    assert redirected["command"] == "git log main 2>&1 ; python3 b.py", "`2>&1` is a redirection, not an `&`"
+
+
 def test_a_codex_line_whose_exit_wasnt_printed_keeps_its_ands():
     s = step(codex_call("exec_command", "shell", {"cmd": "a && python3 b.py"}), CODEX)
     assert s["command"] == "a && python3 b.py"

@@ -317,23 +317,28 @@ def _operators(cmd: str) -> list[tuple[int, str]]:
             continue
         elif depth == 0 and ch in ";|\n":
             out.append((i, ch))
+        elif depth == 0 and ch == "&" and (i == 0 or cmd[i - 1] not in "<>|") and cmd[i + 1 : i + 2] != ">":
+            out.append((i, ch))  # a background `&` ends a chain; `2>&1`, `&>f` and `|&` are redirections
         i += 1
     return out
 
 
 def _sequenced(cmd: str) -> str:
-    """A line whose recording succeeded, as it ran: each part of `a && b && c` ran and succeeded, so each top-level
-    `&&` is `;`, and a part that fails here (a command or a network the sandbox lacks) no longer stops the rest. Not
-    after a `cd` or `pushd` (the rest would run somewhere else), nor in a line with a top-level `||` (success doesn't
-    say which side ran)."""
+    """A line whose recording exited 0, as it ran. The line's exit is its last chain's (after the last top-level
+    `;`, newline or `&`), so each part of that chain ran and succeeded: its `&&`s are `;`, and a part that fails here
+    (a command or a network the sandbox lacks) no longer stops the rest. Earlier chains keep theirs: `false && x;
+    true` succeeded without running x. Not after a `cd` or `pushd` (the rest would run somewhere else), nor in a
+    last chain with a `||` (success doesn't say which side ran)."""
     ops = _operators(cmd)
+    begins = max((p for p, o in ops if o in (";", "\n", "&")), default=-1)
+    ops = [(p, o) for p, o in ops if p > begins]
     if any(op == "||" for _, op in ops):
         return cmd
     out = cmd
     for at, op in reversed(ops):  # from the end, so earlier places hold
         if op != "&&":
             continue
-        before = max((p + len(o) for p, o in ops if p < at), default=0)
+        before = max((p + len(o) for p, o in ops if p < at), default=begins + 1)
         if rules.words(cmd[before:at])[:1] not in (["cd"], ["pushd"]):
             out = out[:at] + ";" + out[at + 2 :]
     return out
@@ -368,8 +373,11 @@ def _shell(call: Call, ctx: Context) -> dict:
     timeout = min(int(ms / 1000 * 2) if isinstance(ms, (int, float)) and ms > 0 else 360, 1800)
     workdir = _workdir(call)
     command = f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd
-    succeeded = not call.is_error and not (call.parent and call.exit_code is None)
-    sequenced = _sequenced(command) if succeeded else command
+    last = rules.words((segments(cmd) or [""])[-1])
+    no_match_ok = bool(last) and last[0] in _NO_MATCH_IS_OK
+    # It exited 0: a Codex call in a program says so; a line that didn't fail may also have ended in a grep's 1.
+    exited_0 = call.exit_code == 0 if call.parent else not call.is_error and not no_match_ok
+    sequenced = _sequenced(command) if exited_0 else command
     step = {
         "kind": "shell",
         "command": sequenced,
@@ -382,8 +390,7 @@ def _shell(call: Call, ctx: Context) -> dict:
         step["fetch"] = True  # build_plan names the tips (`fetch_tips`)
     if sequenced != command:
         step["sequenced"] = True
-    last = rules.words((segments(cmd) or [""])[-1])
-    if last and last[0] in _NO_MATCH_IS_OK:
+    if no_match_ok:
         step["ok_codes"] = [0, 1]
     if call.parent and call.exit_code is None and not call.is_error:
         step["exit_unknown"] = True  # what the program printed for it holds no exit code, nor a failure

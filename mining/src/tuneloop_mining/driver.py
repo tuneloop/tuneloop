@@ -82,8 +82,8 @@ redacted. Per kind:
                  commit); checks_removed (recorded, optional: the planner made the line's checks `true`);
                  fetch_tips (optional: {branch: commit}; the planner made the line's `git [-C dir] fetch`
                  `__tr_fetched [-C dir]`, which moves origin's branches there and succeeds: the sandbox has no
-                 network); fetch (recorded: the line fetched); sequenced (recorded: its recording succeeded, so
-                 the planner made its top-level `&&`s `;`, but after a `cd`)
+                 network); fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
+                 planner made the `&&`s of its last chain `;`, but after a `cd`)
   worktree       path; branch (defaults to the path's last part); created (true: the harness made it, so it is made
                  if missing, from base, else from HEAD); base (optional: the ref it was made from, e.g. origin/HEAD;
                  HEAD when the checkout lacks it). The shell moves there
