@@ -7,6 +7,12 @@ file's contents only when something reads them. Resolving a session's start
 reads commits and trees alone; a snapshot fetches the contents its checkout
 needs (`image.fill_mirror`).
 
+A branch GitHub deletes (the user's cleanup once its pull request merges)
+goes from the mirror at the next fetch, which prunes. A session from before
+had it, so each sync first records every branch's tip under `SEEN`, which
+the fetch's refspecs leave alone: `tips_at` and a start's branch read a
+deleted branch there, and the ref keeps its commits from gc.
+
 Through the `git` command rather than a library: it is what developers'
 machines ran to make the history being read. The installation token
 (`github.py`) reaches git as configuration in the environment, per command,
@@ -22,6 +28,12 @@ import os
 import re
 import subprocess
 from pathlib import Path
+
+# Each branch's tip when a sync last saw it, kept after GitHub deletes the branch.
+SEEN = "refs/tuneloop/seen/"
+# What a sync fetches: what GitHub serves. A `clone --mirror`'s own refspec, `+refs/*:refs/*`, has its `--prune`
+# remove every ref GitHub lacks, SEEN's included.
+REFSPECS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*", "+refs/pull/*:refs/pull/*"]
 
 
 def repo_of_remote(remote: str | None) -> str | None:
@@ -79,10 +91,47 @@ class Mirror:
         """The branch the repo's `HEAD` names."""
         return self.git("symbolic-ref", "--short", "HEAD").strip() or None
 
-    def must(self, *args: str, what: str, cwd: Path | str | None = None) -> str:
+    def branches(self) -> dict[str, str]:
+        """{branch: its ref}: each branch GitHub has, and each one a sync saw that GitHub has deleted since (under
+        SEEN). A branch GitHub has wins over one of the same name it deleted before."""
+        out: dict[str, str] = {}
+        for ref in self.git("for-each-ref", "--format=%(refname)", "refs/heads", SEEN.rstrip("/")).split():
+            if ref.startswith("refs/heads/"):
+                out[ref.removeprefix("refs/heads/")] = ref
+            else:
+                out.setdefault(ref.removeprefix(SEEN), ref)
+        return out
+
+    def branch_ref(self, branch: str) -> str:
+        """The ref to read `branch` at: GitHub's, else where a sync last saw it, else the name as given."""
+        return self.branches().get(branch) or branch
+
+    def remember_branches(self) -> None:
+        """Every branch's tip under SEEN, before a fetch prunes the ones GitHub deleted. A record git can't keep
+        beside a branch GitHub has (seen/fix once `fix/x` exists, or the reverse) gives way to it."""
+        heads, seen = self._tips("refs/heads"), self._tips(SEEN)
+        clash = lambda n: any(h.startswith(n + "/") or n.startswith(h + "/") for h in heads)
+        stale = [n for n in seen if n not in heads and clash(n)]
+        if stale:
+            self.must("update-ref", "--stdin", input="".join(f"delete {SEEN}{n}\n" for n in stale), what="drop them")
+        moved = "".join(f"update {SEEN}{n} {sha}\n" for n, sha in heads.items() if seen.get(n) != sha)
+        if moved:
+            self.must("update-ref", "--stdin", input=moved, what="remember the mirror's branches")
+
+    def _tips(self, prefix: str) -> dict[str, str]:
+        """{name below `prefix`: commit} for the refs under it."""
+        out = {}
+        for line in self.git("for-each-ref", "--format=%(objectname) %(refname)", prefix.rstrip("/")).splitlines():
+            sha, _, ref = line.partition(" ")
+            out[ref.removeprefix(prefix.rstrip("/") + "/")] = sha
+        return out
+
+    def must(self, *args: str, what: str, cwd: Path | str | None = None, input: str | None = None) -> str:
         """Its standard output; an error naming what it was for, with git's
         own words, when git says no."""
-        r = subprocess.run(["git", "-C", str(cwd or self.path), *args], capture_output=True, text=True, env=self.env())
+        r = subprocess.run(
+            ["git", "-C", str(cwd or self.path), *args], input=input, capture_output=True, text=True, env=self.env()
+        )
         if r.returncode:
             raise MirrorError(f"git could not {what}: {r.stderr.strip()[-300:]}")
         return r.stdout
@@ -123,6 +172,8 @@ class Mirrors:
         if (mirror.path / "HEAD").exists():
             # The URL again, in case the repo was renamed or moved since.
             mirror.must("remote", "set-url", "origin", url, what="point the mirror at its repo")
+            _fetch_what_github_serves(mirror)  # a mirror cloned before SEEN fetched `+refs/*:refs/*`
+            mirror.remember_branches()
             mirror.must("fetch", "--prune", "--quiet", "origin", what="fetch the mirror")
         else:
             mirror.path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +187,7 @@ class Mirrors:
                 what="clone the mirror",
                 cwd=mirror.path.parent,
             )
+            _fetch_what_github_serves(mirror)
         return mirror
 
     def sync(self, repos) -> list[tuple]:
@@ -157,7 +209,17 @@ class Mirrors:
         return out
 
     def tip_at(self, mirror: Mirror, branch: str | None, at: float) -> str | None:
-        """Where `branch` stood at `at`: its newest first-parent commit by then."""
+        """Where `branch` stood at `at`: its newest first-parent commit by then (one GitHub deleted since, from
+        where a sync last saw it)."""
         if not branch:
             return None
-        return mirror.git("rev-list", "-1", "--first-parent", f"--before={int(at)}", branch).strip() or None
+        ref = mirror.branch_ref(branch)
+        return mirror.git("rev-list", "-1", "--first-parent", f"--before={int(at)}", ref).strip() or None
+
+
+def _fetch_what_github_serves(mirror: Mirror) -> None:
+    if mirror.git("config", "--get-all", "remote.origin.fetch").split() == REFSPECS:
+        return
+    mirror.must("config", "--replace-all", "remote.origin.fetch", REFSPECS[0], what="narrow the mirror's fetch")
+    for spec in REFSPECS[1:]:
+        mirror.must("config", "--add", "remote.origin.fetch", spec, what="narrow the mirror's fetch")

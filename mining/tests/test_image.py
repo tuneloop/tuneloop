@@ -88,6 +88,22 @@ def test_the_checkout_is_the_start_commit_with_history_only_as_of_the_session(tm
     assert not git(repo, "status", "--porcelain"), "a clean tree at the commit"
 
 
+def test_a_branch_deleted_since_the_session_is_where_it_stood_then(tmp_path):
+    """Deleted on GitHub after its pull request merged, so the mirror's fetch pruned it; a sync saw it before
+    (refs/tuneloop/seen/). A session from before it was deleted had it on origin, and a branch GitHub has wins."""
+    m, c = mirror(tmp_path, partial=True)
+    work = tmp_path / "work"
+    git(work, "checkout", "-q", "main")
+    Mirrors(tmp_path, "o1").open("acme/r", f"file://{work}")
+    git(work, "branch", "-q", "-D", "fix")
+    m = Mirrors(tmp_path, "o1").open("acme/r", f"file://{work}")
+    assert m.full_sha("refs/heads/fix") is None
+    assert image.tips_at(m, DAY(3)) == {"main": c["m1"], "fix": c["f1"]}
+    git(work, "branch", "fix", c["m5"])  # a branch of the same name again
+    m = Mirrors(tmp_path, "o1").open("acme/r", f"file://{work}")
+    assert image.tips_at(m, DAY(6))["fix"] == c["m5"]
+
+
 def test_the_checkout_has_an_origin_and_its_default_branch_as_a_developers_clone_does(tmp_path):
     """A clone's commands lean on both: `git log main`, `git worktree add <path> <branch>` (git makes the local
     branch from origin/<branch> only when origin is a remote) and EnterWorktree's origin/HEAD. Prod, 2026-11-05:
