@@ -83,7 +83,10 @@ redacted. Per kind:
                  fetch_tips (optional: {branch: commit}; the planner made the line's `git [-C dir] fetch`
                  `__tr_fetched [-C dir]`, which moves origin's branches there and succeeds: the sandbox has no
                  network); fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
-                 planner made the `&&`s of its last chain `;`, but after a `cd`)
+                 planner made the `&&`s of its last chain `;`, but after a `cd`); refs (optional: {ref: commit}, the
+                 branches the command names that the session's output showed: each made first, in each checkout's
+                 repo that lacks it and holds the commit, as GitHub may have deleted it since); shows (recorded:
+                 {ref: commit}, what the command's own output showed)
   worktree       path; branch (defaults to the path's last part); created (true: the harness made it, so it is made
                  if missing, from base, else from HEAD); base (optional: the ref it was made from, e.g. origin/HEAD;
                  HEAD when the checkout lacks it). The shell moves there
@@ -412,6 +415,23 @@ def offline_fetch(tips):
     return f'{OFFLINE_FETCH}() {{ __d=.; [ "$1" = -C ] && __d=$2; {moves}return 0; }}\n'
 
 
+def make_refs(plan, refs):
+    """A step's `refs` ({ref: commit}): the branches its command names that the session's own output showed, made in
+    each checkout's repo that lacks them and holds the commit. GitHub deleted them after the session, so the
+    snapshot's checkout never had them. The refs made, in order."""
+    made = []
+    for c in plan["checkouts"]:
+        root = c["path"]
+        if not os.path.isdir(root) or git(root, "rev-parse", "--git-dir").returncode:
+            continue
+        for ref, sha in sorted(refs.items()):
+            if git(root, "cat-file", "-e", sha + "^{commit}").returncode:
+                continue
+            if git(root, "update-ref", ref, sha, "").returncode == 0:  # "": only where the ref doesn't exist
+                made.append(ref)
+    return made
+
+
 def shell(step, state, faketime):
     cwd = state["cwd"] if os.path.isdir(state["cwd"]) else existing(state["home"])
     command = step["command"] if step.get("error") else new_branches(step["command"])
@@ -436,6 +456,13 @@ def shell(step, state, faketime):
         "RUSTUP_MAX_RETRIES": "0",
         "CARGO_NET_OFFLINE": "true",
         "CARGO_NET_RETRY": "0",
+        # and the package managers take what their caches hold, or fail at once: npm and pnpm (npx, `pnpm dlx`)
+        # otherwise retry a download for over a minute, corepack fetches the pnpm or yarn a repo pins
+        "npm_config_offline": "true",
+        "COREPACK_ENABLE_NETWORK": "0",
+        "UV_OFFLINE": "1",
+        "PIP_NO_INDEX": "1",
+        "YARN_ENABLE_OFFLINE_MODE": "1",
     }
     if faketime and FAKETIME_LIB and step.get("time"):
         env.update({"LD_PRELOAD": FAKETIME_LIB, "FAKETIME": "@" + step["time"], "FAKETIME_DONT_FAKE_MONOTONIC": "1"})
@@ -872,6 +899,8 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
             elif kind == "shell":
                 trees.roots = [r for r in {*trees.roots, *[c["path"] for c in plan["checkouts"]]} if os.path.isdir(r)]
                 trees.changed()  # what the edits since the last command changed is theirs, not this command's
+                if step.get("refs") and (made := make_refs(plan, step["refs"])):
+                    rec["made_refs"] = made
                 status, why, rc, output, secs = shell(step, state, faketime)
                 rec.update(status=status, why=why, rc=rc, secs=secs, cwd=state["cwd"])
                 trees.discover()  # a `git worktree add` of the command's own

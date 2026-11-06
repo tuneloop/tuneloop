@@ -409,9 +409,10 @@ class Judged:
     tool_calls: int
 
 
-def _run(box, command: str) -> str:
-    """A command's output as the model reads it: stdout, stderr, how it ended."""
-    done = box.exec(f"cd {HOME} && {command}", timeout=COMMAND_S)
+def _run(box, command: str, home: str | None = None) -> str:
+    """A command's output as the model reads it: stdout, stderr, how it ended. `home`: the developer's, where the
+    session snapshot's install left the tools' caches under `~` (corepack's pnpm), as the session's replay runs."""
+    done = box.exec(f"cd {HOME} && {command}", timeout=COMMAND_S, env={"HOME": home} if home else None)
     parts = [done.stdout]
     if done.stderr.strip():
         parts.append(f"[stderr]\n{done.stderr}")
@@ -474,8 +475,16 @@ def problem(value, schema: dict, at: str = "") -> str | None:
     return None
 
 
-def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_tokens: int = 32000) -> Judged:
-    """The verifier's conversation, to its verdict. Past `max_turns` it is told
+def judge(
+    model,
+    box,
+    *,
+    home: str | None = None,
+    max_turns: int = MAX_TURNS,
+    effort: str = "high",
+    max_tokens: int = 32000,
+) -> Judged:
+    """The verifier's conversation, to its verdict, its commands run in `home` (`_run`). Past `max_turns` it is told
     to answer, and a command it still asks for is not run; the tools stay as
     they were, so every turn reads the conversation before it from the cache.
     One that stops talking without answering is asked once. A verdict that
@@ -539,7 +548,7 @@ def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_t
             if over:
                 text = "No more commands: call verdict with what you found."
             elif isinstance(command, str) and command.strip():
-                text, calls = _run(box, command), calls + 1
+                text, calls = _run(box, command, home), calls + 1
             else:
                 text = "There is no such tool."
             results.append({"type": "tool_result", "tool_use_id": b["id"], "content": text})

@@ -102,6 +102,47 @@ def test_opening_a_mirror_again_fetches_what_is_new_and_pull_request_heads(tmp_p
     assert mirror.full_sha(later) == later
 
 
+def test_a_branch_deleted_on_github_is_kept_where_a_sync_last_saw_it(tmp_path, up):
+    """The user deletes a branch once its pull request merges, and the fetch prunes it: a session from before can't
+    have it then (`git worktree add <path> <branch>`, prod 2026-11-02). Each sync first records every branch's tip
+    under refs/tuneloop/seen/, which the prune never reaches, and which keeps its commits from gc."""
+    up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "checkout", "-q", "-b", "feature")
+    tip = up.commit("src/b.rs", 1_790_001_000)
+    git(up.dir, "checkout", "-q", "main")
+    git(up.dir, "tag", "v1")
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    mirrors.open("tuneloop/router", up.url)
+
+    git(up.dir, "branch", "-q", "-D", "feature")
+    mirror = mirrors.open("tuneloop/router", up.url)
+    assert mirror.full_sha("refs/heads/feature") is None, "pruned: GitHub has it no more"
+    assert mirror.full_sha("refs/tuneloop/seen/feature") == tip
+    assert mirrors.tip_at(mirror, "feature", 1_799_000_000) == tip, "a session's start can name it"
+    assert mirror.full_sha("refs/tags/v1") and mirror.full_sha("refs/heads/main"), "branches and tags fetched still"
+
+    mirrors.open("tuneloop/router", up.url)
+    git(mirror.path, "gc", "-q", "--prune=now")
+    assert mirror.full_sha("refs/tuneloop/seen/feature") == tip, "kept by every sync after, and by gc"
+    assert mirror.full_sha(tip) == tip
+
+
+def test_a_branch_named_where_a_deleted_one_was_a_folder_still_syncs(tmp_path, up):
+    """`fix` deleted, then `fix/x` made: git can't hold refs/tuneloop/seen/fix and seen/fix/x at once, so the stale
+    record gives way to the branch GitHub has."""
+    up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "branch", "fix")
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    mirrors.open("tuneloop/router", up.url)
+    mirrors.open("tuneloop/router", up.url)  # seen/fix recorded
+    git(up.dir, "branch", "-q", "-D", "fix")
+    git(up.dir, "branch", "fix/x")
+    mirror = mirrors.open("tuneloop/router", up.url)
+    mirror = mirrors.open("tuneloop/router", up.url)
+    assert mirror.full_sha("refs/heads/fix/x") and mirror.full_sha("refs/tuneloop/seen/fix/x")
+    assert mirror.full_sha("refs/tuneloop/seen/fix") is None
+
+
 def test_syncing_mirrors_every_repo_and_says_which_would_not_clone(tmp_path):
     router, web = Upstream(tmp_path, "router"), Upstream(tmp_path, "web")
     tip = router.commit("src/a.rs", 1_790_000_000)

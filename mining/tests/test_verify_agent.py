@@ -182,6 +182,19 @@ def test_the_verifier_runs_its_commands_in_the_sandbox_and_answers_with_its_verd
     assert model.sent[0]["tools"] == ["bash", "verdict"]
 
 
+def test_the_verifiers_commands_run_in_the_developers_home():
+    """A tool's cache under `~` is where the session snapshot's install left it, which ran in the developer's home:
+    a command run in root's misses it (corepack's pnpm, pinned by the repo, then goes for a network the sandbox
+    lacks)."""
+    box = Recorded()
+    model = Talking(reply(("bash", "cd /Users/b/app && pnpm --version")), reply(("verdict", VERDICT)))
+    verify_agent.judge(model, box, max_turns=5, home="/Users/b")
+    assert box.envs == [{"HOME": "/Users/b"}]
+    unknown = Recorded()
+    verify_agent.judge(Talking(reply(("bash", "ls")), reply(("verdict", VERDICT))), unknown, max_turns=5)
+    assert unknown.envs == [None], "no home known: the sandbox's own"
+
+
 def test_a_verifier_out_of_turns_is_asked_for_its_verdict_and_runs_nothing_more():
     """The tools stay as they were, so the conversation keeps reading from the cache."""
     box = Recorded()

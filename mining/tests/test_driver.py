@@ -402,6 +402,50 @@ def test_an_offline_fetch_moves_origin_where_the_plan_says_and_succeeds(drv, tmp
     assert (sub / "got2.txt").read_text().strip() == later, "a fetch that brought nothing new leaves origin be"
 
 
+def test_a_branch_the_session_showed_is_made_before_the_command_that_names_it_where_the_sandbox_lacks_it(
+    drv, tmp_path, shell
+):
+    """GitHub deleted the branch after the session, so the sandbox's checkout never had it, and `git worktree add
+    <path> <branch>` exited 128 (prod, 2026-11-02). The planner names it at the commit the session's output showed;
+    a ref the sandbox has is left as it is, and one whose commit isn't here isn't made."""
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    later = commit(app, {"a.py": "x = 2\n"}, "on the branch")
+    git(app, "reset", "-q", "--hard", first)
+    git(app, "branch", "kept", first)
+    refs = {
+        "refs/heads/fix": later,
+        "refs/remotes/origin/fix": later,
+        "refs/heads/kept": later,
+        "refs/heads/ghost": "1" * 40,
+    }
+    recs, _ = run(drv, [sh(f"git worktree add {wt} fix", refs=refs)], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok", recs
+    assert git(wt, "rev-parse", "HEAD") == later
+    assert git(app, "rev-parse", "refs/remotes/origin/fix") == later
+    assert git(app, "rev-parse", "kept") == first, "the sandbox's own is left as it is"
+    assert recs[0]["made_refs"] == ["refs/heads/fix", "refs/remotes/origin/fix"]
+
+
+def test_package_managers_take_their_caches_and_never_wait_on_the_network(drv, tmp_path, shell):
+    """The sandbox has no network, and npm, pnpm and npx retry a download for over a minute before they fail: each
+    then ran to its step's timeout (`pnpm dlx`, `pnpm add`, `npx eslint`, 2026-11-05). Offline, each takes what its
+    cache holds or fails at once; corepack, uv, pip and yarn as well (test_offline_docker.py runs them)."""
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x\n"})
+    names = ["npm_config_offline", "COREPACK_ENABLE_NETWORK", "UV_OFFLINE", "PIP_NO_INDEX", "YARN_ENABLE_OFFLINE_MODE"]
+    shown = " ".join(f"{n}=${{{n}:-unset}}" for n in names)
+    recs, _ = run(drv, [sh(f'echo "{shown}" > env.txt')], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok", recs
+    assert (app / "env.txt").read_text().split() == [
+        "npm_config_offline=true",
+        "COREPACK_ENABLE_NETWORK=0",
+        "UV_OFFLINE=1",
+        "PIP_NO_INDEX=1",
+        "YARN_ENABLE_OFFLINE_MODE=1",
+    ]
+
+
 def test_a_worktree_the_harness_made_from_origin_is_made_where_origin_head_points(drv, tmp_path, shell):
     """Claude Code's default (`worktree.baseRef: fresh`) branches from origin/<default branch>, not the session's own
     branch: prod's sessions sat on a feature branch and their worktrees began at origin/main (2026-10-26)."""

@@ -104,6 +104,12 @@ class Prepare(unittest.TestCase):
         self.assertNotIn("/logs/verifier/junit.xml", run)
         self.assertIsNone(prep.baseline(Recorded(), "/x", None), "no test command: no baseline")
 
+    def test_the_baseline_runs_in_the_developers_home(self):
+        """Where the session snapshot's install left a tool's cache (corepack's pnpm, uv's): root's home lacks it."""
+        sb = Recorded()
+        prep.baseline(sb, "/Users/dev/app", "npm test --silent", user_home="/Users/dev")
+        self.assertEqual(sb.envs, [{"HOME": "/Users/dev"}])
+
 
 class Verifier(unittest.TestCase):
     def test_the_phase_runs_enterprises_script_on_the_tasks_checkout_from_start(self):
@@ -120,3 +126,8 @@ class Verifier(unittest.TestCase):
         self.assertEqual(out["files"]["agent.patch"], b"diff --git a/x b/x\n+1\n")
         self.assertEqual(out["diffstat"], "1 file(s) changed, 1 insertion(+)")
         self.assertTrue(out["tests"])
+
+    def test_the_phase_runs_the_tests_in_the_developers_home(self):
+        sb = Recorded()
+        verifier.run(sb, "/Users/dev/app", "npm test --silent", user_home="/Users/dev")
+        self.assertEqual(sb.envs[0]["HOME"], "/Users/dev")

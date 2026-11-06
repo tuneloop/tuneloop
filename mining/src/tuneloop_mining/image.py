@@ -30,7 +30,9 @@ from .mirror import Mirror
 from .sandbox.base import Limits, Provider
 from .start import Checkout
 
-RECIPE_VERSION = 3  # 3: the checkout has `origin` as a remote, its HEAD, and the default branch locally
+# 3: the checkout has `origin` as a remote, its HEAD, and the default branch locally; origin's branches include
+# those GitHub deleted since, where the mirror last saw them
+RECIPE_VERSION = 3
 INSTALL_TIMEOUT = 3600
 
 # Written first, into the session's snapshot, so every sandbox made from it has
@@ -51,11 +53,12 @@ def _git(repo: Path, *args: str, env: dict | None = None, check: bool = True) ->
 
 
 def tips_at(mirror: Mirror, started: float) -> dict[str, str]:
-    """Each branch where it stood when the session started; a branch made
-    later is left out."""
+    """Each branch where it stood when the session started, one GitHub
+    deleted since included (`Mirror.branches`); a branch made later is left
+    out."""
     out = {}
-    for branch in mirror.git("for-each-ref", "--format=%(refname:short)", "refs/heads").split():
-        tip = mirror.git("rev-list", "-1", "--first-parent", f"--before={int(started)}", branch).strip()
+    for branch, ref in mirror.branches().items():
+        tip = mirror.git("rev-list", "-1", "--first-parent", f"--before={int(started)}", ref).strip()
         if tip:
             out[branch] = tip
     return out

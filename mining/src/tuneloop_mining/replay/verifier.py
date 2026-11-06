@@ -131,10 +131,17 @@ echo "task-replay verifier: captured agent.patch (worktree-aware) + tests when c
 """
 
 
-def run(sb: Sandbox, home: str, test_cmd: str | None) -> dict:
-    """{exit, log, tests, diffstat, files: {name: bytes}}: what the phase left in /logs/verifier."""
+def run(sb: Sandbox, home: str, test_cmd: str | None, user_home: str | None = None) -> dict:
+    """{exit, log, tests, diffstat, files: {name: bytes}}: what the phase left in /logs/verifier. `home` is the
+    task's checkout; `user_home` the developer's, where the session snapshot's install left the tools' caches
+    under `~` (corepack's pnpm): the tests run there, as the candidate's runs did."""
     sb.put("/tr/verify.sh", VERIFIER_SH.encode(), mode=0o755)
-    env = {"TR_HOME": home, "TR_BASE": "start", **({"TR_TEST_CMD": test_cmd} if test_cmd else {})}
+    env = {
+        "TR_HOME": home,
+        "TR_BASE": "start",
+        **({"TR_TEST_CMD": test_cmd} if test_cmd else {}),
+        **({"HOME": user_home} if user_home else {}),
+    }
     ran = sb.exec("bash /tr/verify.sh", timeout=TIMEOUT_S, env=env)
     files = _files(sb.get_tar(OUT))
     return {

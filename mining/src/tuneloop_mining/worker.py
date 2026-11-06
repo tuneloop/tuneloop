@@ -530,7 +530,7 @@ def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, ou
         verify_agent.prepare(
             box, spec, snap, turns, run, doc.source, checks, fixed, patch, verify_agent.recordings(spec, doc.calls)
         )
-        judged = verify_agent.judge(model, box)
+        judged = verify_agent.judge(model, box, home=home_of(snap.cwd))  # the session snapshot installed there
     finally:
         box.close()
     out["findings"] = {**judged.result, "verify_version": VERIFY_VERSION}

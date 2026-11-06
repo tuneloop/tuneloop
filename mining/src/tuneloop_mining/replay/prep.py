@@ -71,8 +71,9 @@ def read_test_command(sb: Sandbox, home: str) -> str | None:
     return test_command({n.strip() for n in names.splitlines() if n.strip()}, pkg if isinstance(pkg, dict) else {})
 
 
-def baseline(sb: Sandbox, home: str, test_cmd: str | None) -> dict | None:
-    """The suite at `start`, as the candidate finds it: the pass-to-pass gate's baseline."""
+def baseline(sb: Sandbox, home: str, test_cmd: str | None, user_home: str | None = None) -> dict | None:
+    """The suite at `start`, as the candidate finds it: the pass-to-pass gate's baseline. Run in `user_home`, the
+    developer's, as the verifier phase runs it (`verifier.run`)."""
     if not test_cmd:
         return None
     runs = "".join(
@@ -84,6 +85,7 @@ def baseline(sb: Sandbox, home: str, test_cmd: str | None) -> dict | None:
         f"rm -rf {COPY} {BASELINE} && mkdir -p {BASELINE} && cp -a {shlex.quote(home)} {COPY} && "
         f"cd {COPY} && {runs}rm -rf {COPY}",
         timeout=BASELINE_TIMEOUT_S,
+        env={"HOME": user_home} if user_home else None,
     )
     with tempfile.TemporaryDirectory(prefix="tr-baseline-") as tmp:
         tar = sb.get_tar(BASELINE)

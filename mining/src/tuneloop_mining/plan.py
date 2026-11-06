@@ -12,7 +12,9 @@ rather than from a transcript:
   shell    run at its recorded time, its exit status to match; checks,
            background commands and credential reads skipped. A part that
            goes outside (`gh`, `git push`) is `true` and the rest runs; a
-           `git fetch` (or `git pull`) is taken offline, from the mirror
+           `git fetch` (or `git pull`) is taken offline, from the mirror; a
+           branch the session's output showed (GitHub may have deleted it
+           since) is made before a command names it
   worktree Claude Code's EnterWorktree and ExitWorktree
 
 Anchors are enterprise's too: the commit a checkout stood on is the one whose
@@ -427,6 +429,209 @@ def _fetch_tips(steps: list[dict], mirror: Mirror | None, task_start: float | No
     return {sha for tips in seen.values() for sha in tips.values()}
 
 
+# --- branches the session's own output showed ---------------------------------------
+
+ORIGIN = "refs/remotes/origin/"
+_HEAD_NOW = re.compile(r"^HEAD is now at ([0-9a-f]{7,40})\b", re.M)
+_CHECKING_OUT = re.compile(r"^Preparing worktree \(checking out '([^']+)'\)", re.M)
+_TRACKING = re.compile(r"^branch '[^']+' set up to track '(?:remotes/)?origin/([^']+)'", re.M)
+_SHA_LINE = re.compile(r"^[0-9a-f]{40}$", re.M)
+_LOG_LINE = re.compile(r"^(?:commit )?([0-9a-f]{7,40})(?=\s|$)", re.M)
+_BRANCH_V = re.compile(r"^[*+ ] (\S+) +([0-9a-f]{7,40}) ", re.M)
+_WORKTREE_LIST = re.compile(r"^/.*?\s([0-9a-f]{7,40}) \[([^\]]+)\]$", re.M)
+# git commands whose output starts lines with a commit, or moves HEAD saying "HEAD is now at": before a log on the
+# line, or beside a worktree add, they make it unclear whose line is whose.
+_PRINTS_COMMITS = {
+    "log", "show", "rev-list", "rev-parse", "reflog", "merge-base", "cherry", "shortlog", "whatchanged", "describe",
+    "branch", "stash", "for-each-ref", "show-ref", "ls-tree", "ls-remote", "cat-file", "blame", "name-rev",
+}  # fmt: skip
+_MOVES_HEAD = {"reset", "checkout", "switch", "stash", "rebase", "pull", "merge", "cherry-pick", "revert", "am"}
+# `git log` options under which its first line is still the tip of the one rev it names.
+_LOG_KEEPS_TIP = re.compile(
+    r"^(--oneline|-\d+|-n\d*|--max-count=\d+|--no-decorate|--decorate(=\w+)?|--first-parent|--abbrev-commit"
+    r"|--abbrev=\d+|--no-color|--color(=\w+)?|--(format|pretty)=(t?format:)?%[Hh]\S*)$"
+)
+_REDIRECT = re.compile(r"^(\d*|&)(>>?|<)(.*)$")
+
+
+def _parts(cmd: str) -> list[tuple[str, str | None]]:
+    """The line's top-level simple commands, each with the operator after it (`|`, `&&`, …; None for the last)."""
+    out, at = [], 0
+    for pos, op in _operators(cmd):
+        out.append((cmd[at:pos].strip(), op))
+        at = pos + len(op)
+    out.append((cmd[at:].strip(), None))
+    return [(p, op) for p, op in out if p]
+
+
+def _git_of(part: str) -> tuple[str, list[str], bool] | None:
+    """(subcommand, its arguments with redirections taken out, whether its standard output went to a file) of a
+    `git …` command; None for any other."""
+    w = rules.words(part)
+    while w and re.match(r"^[A-Za-z_]\w*=", w[0]):
+        w = w[1:]
+    if not w or w[0] != "git":
+        return None
+    i = 1
+    while i < len(w) and w[i].startswith("-"):
+        i += 2 if w[i] in ("-C", "-c") else 1
+    if i >= len(w):
+        return None
+    args, away, skip = [], False, False
+    for x in w[i + 1 :]:
+        if skip:
+            skip = False
+            away = away or not x.startswith("&")
+            continue
+        if m := _REDIRECT.match(x):
+            fd, target = m.group(1), m.group(3)
+            if not target:
+                skip = fd in ("", "1", "&") and m.group(2) != "<"
+            elif fd in ("", "1", "&") and m.group(2) != "<" and not target.startswith("&"):
+                away = True
+            continue
+        args.append(x)
+    return w[i], args, away
+
+
+def _rev_ref(name: str, repo: Mirror) -> str | None:
+    """The branch ref a rev a command names is: `origin/x` origin's, a plain name a local branch (unless it is a
+    tag); None for anything else (HEAD, a commit, `x~1`, a range)."""
+    if not name or name == "HEAD" or re.fullmatch(r"[0-9a-f]{7,40}", name) or re.search(r"[~^:@{}\s*?]|\.\.", name):
+        return None
+    if name.startswith(("refs/heads/", ORIGIN)):
+        return name
+    if name.startswith(("origin/", "remotes/origin/")):
+        return ORIGIN + name.split("origin/", 1)[1]
+    if name.startswith(("-", "refs/")) or repo.full_sha(f"refs/tags/{name}"):
+        return None
+    return f"refs/heads/{name}"
+
+
+def shown_refs(cmd: str, result: str, repo: Mirror | None) -> dict[str, str]:
+    """{ref: commit} for the branches a recorded command's own output shows where they stood: what `git worktree
+    add` checked out ("HEAD is now at …"), a `git rev-parse` of names, a `git log`'s first line, `git branch -v`,
+    `git worktree list`. Only where the output says whose commit it is, and only commits the mirror holds."""
+    if repo is None or not result or "git" not in cmd:
+        return {}
+    parts = _parts(cmd)
+    gits = [(*g, op, k) for k, (p, op) in enumerate(parts) if (g := _git_of(p))]  # (sub, args, away, op, part)
+    found: dict[str, str] = {}
+
+    adds = [args for sub, args, *_ in gits if sub == "worktree" and args[:1] == ["add"]]
+    heads = _HEAD_NOW.findall(result)
+    others = [sub for sub, *_ in gits if sub in _MOVES_HEAD]
+    if len(adds) == 1 and len(heads) == 1 and not others and not {"-q", "--quiet"} & set(adds[0]):
+        if tracked := _TRACKING.search(result):
+            found[ORIGIN + tracked.group(1)] = heads[0]
+        else:
+            named, positional, args = None, [], adds[0][1:]
+            while args:
+                x, args = args[0], args[1:]
+                if x in ("-b", "-B", "--reason", "--orphan"):
+                    args = args[1:]
+                elif not x.startswith("-"):
+                    positional.append(x)
+            if checked := _CHECKING_OUT.search(result):
+                named = f"refs/heads/{checked.group(1)}"
+            elif len(positional) == 2:
+                named = _rev_ref(positional[1], repo)
+            if named:
+                found[named] = heads[0]
+
+    parses = [args for sub, args, away, op, _ in gits if sub == "rev-parse" and not away and op != "|"]
+    if len(parses) == 1 and [s for s, *_ in gits].count("rev-parse") == 1:
+        names = [a for a in parses[0] if a not in ("--verify", "-q", "--quiet")]
+        refs = [_rev_ref(n, repo) for n in names]
+        shas = _SHA_LINE.findall(result)
+        if names and all(refs) and not any(a.startswith("-") for a in names) and len(shas) == len(names):
+            found.update(zip(refs, shas))
+
+    first = next((g for g in gits if g[0] in _PRINTS_COMMITS and (g[0] != "branch" or _verbose(g[1]))), None)
+    if first and first[0] == "log" and not first[2] and (first[3] != "|" or _is_head(parts, first[4] + 1)):
+        args, revs, ok = first[1], [], True
+        for i, x in enumerate(args):
+            if x.startswith("-"):
+                ok = ok and bool(_LOG_KEEPS_TIP.match(x))  # not a filter, a range's option, nor `--` paths
+            elif i and args[i - 1] == "-n":
+                continue
+            else:
+                revs.append(x)
+        line = _LOG_LINE.search(result)
+        if ok and len(revs) == 1 and (ref := _rev_ref(revs[0], repo)) and line:
+            found.setdefault(ref, line.group(1))
+
+    for sub, args, *_ in gits:
+        if sub == "branch" and _verbose(args):
+            remotes = any(re.fullmatch(r"-[a-z]*r[a-z]*|--remotes", a) for a in args)
+            for name, sha in _BRANCH_V.findall(result):
+                if name.startswith("remotes/origin/") or (remotes and name.startswith("origin/")):
+                    found[ORIGIN + name.split("origin/", 1)[1]] = sha
+                elif not name.startswith(("remotes/", "(")):
+                    found[f"refs/heads/{name}"] = sha
+        if sub == "worktree" and args[:1] == ["list"] and "--porcelain" not in args:
+            for sha, branch in _WORKTREE_LIST.findall(result):
+                found[f"refs/heads/{branch}"] = sha
+
+    full = {ref: repo.full_sha(sha) for ref, sha in found.items()}
+    return {ref: sha for ref, sha in full.items() if sha}
+
+
+def _verbose(args: list[str]) -> bool:
+    """`git branch -v` (`-av`, `-vv`, `--verbose`): the listing names each branch's commit."""
+    return any(re.fullmatch(r"-[a-z]*v[a-z]*|--verbose", a) for a in args)
+
+
+def _is_head(parts: list[tuple[str, str | None]], k: int) -> bool:
+    """Whether part `k` is `head`, which keeps the first lines of what is piped into it."""
+    return k < len(parts) and rules.words(parts[k][0])[:1] == ["head"]
+
+
+def _branch_refs(before: list[dict], task: list[dict], repo: Mirror | None, task_start: float | None) -> set[str]:
+    """What the session's output showed of branches the sandbox may lack (`shows`): one GitHub deleted before the
+    mirror kept it (`mirror.SEEN`), or a local one the developer had. An origin/<branch> shown after an offline
+    fetch moves with that fetch (`fetch_tips`, where the mirror's history has nothing for it); every one goes on
+    each later command that names it (`refs`), which the driver makes where the sandbox lacks it. Never a commit
+    dated after the task began; and what the task's own output showed moves no fetch from before the task. The
+    commits, for `needs`."""
+    if repo is None:
+        return set()
+    known: dict[str, str] = {}
+    fetch, used, dated = None, set(), {}
+
+    def early(sha: str) -> bool:
+        if sha not in dated:
+            t = repo.git("show", "-s", "--format=%ct", sha).strip()
+            dated[sha] = t.isdigit() and (task_start is None or int(t) <= task_start)
+        return dated[sha]
+
+    for i, st in enumerate(before + task):
+        if st.get("fetch"):
+            fetch = (i, st)
+        for ref, sha in (st.get("shows") or {}).items():
+            if not early(sha):
+                continue
+            known[ref] = sha
+            name = ref.removeprefix(ORIGIN)
+            if ref.startswith(ORIGIN) and fetch and (fetch[0] >= len(before) or i < len(before)):
+                if name not in fetch[1].get("fetch_tips", {}):
+                    fetch[1]["fetch_tips"] = {**fetch[1].get("fetch_tips", {}), name: sha}
+                    used.add(sha)
+        if st["kind"] == "shell" and known:
+            named = {ref: sha for ref, sha in known.items() if _names(st["command"], ref)}
+            if named:
+                st["refs"] = named
+                used |= set(named.values())
+    return used
+
+
+def _names(command: str, ref: str) -> bool:
+    """Whether a git command on the line names the branch `ref` is (`x` for refs/heads/x and refs/remotes/origin/x):
+    `git worktree add .claude/worktrees/x x`, `origin/x`, `main..x`. Only git reads a branch; `cd <worktree>` doesn't."""
+    name = re.escape(ref.removeprefix(ORIGIN).removeprefix("refs/heads/"))
+    return any(_git_of(part) and re.search(rf"(?<![\w-]){name}(?![\w-])", part) for part, _ in _parts(command))
+
+
 def cap_timeouts(steps: list[dict]) -> None:
     """A shell step's timeout from how long it took when recorded: at most 3x
     (plus 30s, at least 60s) the time to its agent's next later call. A command
@@ -731,6 +936,8 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
             if program:
                 taken.add(program)
             body = _program(doc, program, ctx) if program else step_of(c, ctx, checks)
+            if not program and c.action == "shell" and (shows := shown_refs(command_of(c), c.result, ctx.repo)):
+                body["shows"] = shows  # whatever became of the step: what its output says is evidence still
             out.append(
                 {"n": first + i, "turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "time": when(c.ts)}
                 | body
@@ -767,6 +974,7 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
         if st.get("fast_forward") and start.mirror and (full := start.mirror.full_sha(st["fast_forward"])):
             needs.add(full)
     needs |= _fetch_tips(before + task, start.mirror, span.start)
+    needs |= _branch_refs(before, task, start.mirror, span.start)
     return {
         "checkouts": [entry],
         "before": before,
