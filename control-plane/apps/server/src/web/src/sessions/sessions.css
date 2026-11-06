@@ -59,6 +59,59 @@
 .tl-sx .tx-mark-jump:hover {
   text-decoration: underline;
 }
+/* Ours: a reply's thinking, folded to one line above what the reply did. */
+.tl-sx .tx-thinking {
+  margin: 0 0 6px;
+}
+.tl-sx .tx-thinking-toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.tl-sx .tx-thinking-toggle:hover {
+  color: var(--emerald);
+}
+.tl-sx .tx-thinking-lbl {
+  flex: none;
+  font-weight: 600;
+}
+.tl-sx .tx-thinking-lbl::before {
+  content: '▸ ';
+}
+.tl-sx .tx-thinking.on .tx-thinking-lbl::before {
+  content: '▾ ';
+}
+.tl-sx .tx-thinking-prev {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-style: italic;
+}
+.tl-sx .tx-thinking.on .tx-thinking-prev {
+  display: none;
+}
+.tl-sx .tx-thinking-body {
+  display: none;
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+  color: var(--muted);
+}
+.tl-sx .tx-thinking.on .tx-thinking-body {
+  display: block;
+}
+
 /* A rewind's abandoned branch, folded away above the mark that left it. */
 .tl-sx .tx-abandoned {
   margin: 10px 0;

@@ -651,6 +651,8 @@ export interface TranscriptTurn {
   sidechain: boolean
   agentId?: string
   text: string
+  /** An assistant turn's thinking, where the recording has its text. */
+  thinking?: string
   tools: TranscriptTool[]
   /** On a `system` turn: where the history was rewound, compacted or broken. */
   mark?: string
