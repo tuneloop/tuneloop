@@ -112,7 +112,7 @@ class Model:
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "system": _system(system),
             "messages": [{"role": "user", "content": [*blocks, {"type": "text", "text": prompt}]}],
             "tools": [tool],
             "tool_choice": {"type": "auto"},
@@ -149,7 +149,7 @@ class Model:
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "system": _system(system),
             "messages": messages,
             "tools": tools,
             "tool_choice": {"type": "auto"},
@@ -202,6 +202,14 @@ class Model:
                     raise ModelError(f"the gateway did not answer: {type(e).__name__}: {e}") from None
                 time.sleep(self.backoff * (attempt + 1))
         raise AssertionError("unreachable")
+
+
+def _system(text: str) -> list[dict]:
+    """The system prompt, an hour-long cache entry on every call. Anthropic
+    reads entries in the order tools, system, messages, and refuses a request
+    whose hour-long entry comes after a 5-minute one: a shorter `system` would
+    make every call with an hour-long context block invalid."""
+    return [{"type": "text", "text": text, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
 
 
 def _message(r: requests.Response) -> str:

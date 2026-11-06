@@ -276,6 +276,30 @@ def test_a_replay_call_carries_its_own_headers_and_they_never_replace_the_key(ga
     assert "x-tuneloop-dataset" not in headers
 
 
+def ttls(body):
+    """Each cache entry's lifetime, in the order Anthropic reads them: tools, system, messages."""
+    blocks = [
+        *body.get("tools", []),
+        *body.get("system", []),
+        *(b for m in body["messages"] if isinstance(m["content"], list) for b in m["content"]),
+    ]
+    return [b["cache_control"].get("ttl", "5m") for b in blocks if "cache_control" in b]
+
+
+def test_the_system_prompt_lives_an_hour_so_no_hour_long_entry_follows_a_shorter_one(gateway):
+    """Anthropic refuses a request whose 1h entry comes after a 5m one; the
+    system prompt sits before every context block, so it lives an hour too."""
+    url, replies, sent = gateway
+    replies += [stream(("tool", "answer", {"x": 1})) for _ in range(2)]
+    replies.append(stream(("text", "ok"), stop="end_turn"))
+    model(url).structured("sys", ["a", "b", "c", "d"], "p", TOOL, marks=[0, 2, 3], hour=frozenset({0, 2}))
+    model(url).structured("sys", ["a", "b"], "p", TOOL)
+    turn = [{"role": "user", "content": [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]}]
+    model(url).converse("sys", turn, [BASH])
+    assert [ttls(r["body"]) for r in sent] == [["1h", "1h", "1h", "5m"], ["1h", "5m", "5m"], ["1h", "5m"]]
+    assert all(r["body"]["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"} for r in sent)
+
+
 def test_a_call_can_say_which_context_blocks_end_cache_entries_and_which_live_an_hour(gateway):
     url, replies, sent = gateway
     replies.append(stream(("tool", "answer", {"x": 1})))
