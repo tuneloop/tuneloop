@@ -466,7 +466,10 @@ prep and cached per task.
   the checkout, stopped at 10 minutes (`/logs/verifier/tests/<n>/`);
 - runs fail-on-base: each new test file is re-run, against the base source
   (the base the candidate's patch is from), by the command whose folder
-  holds it;
+  holds it. Test files are told by path, by each runner's default discovery
+  (`files_check.TEST_PATH`, which the script is given). Rust tests inside a
+  source file (`mod tests`) count as tests for scoring, but reverting the
+  file would take them too, so fail-on-base reports them as not applied;
 - puts the candidate's tree back afterwards.
 
 Enterprise kept the largest diff from `start` in any worktree or branch. That

@@ -53,9 +53,25 @@ _PLANNING = re.compile(
     re.IGNORECASE,
 )
 
-_TESTISH = re.compile(r"(\.|/)(test|spec)s?(\.|/)|(^|/)tests?/", re.IGNORECASE)
+# A test file's path, by each runner's own default discovery: a `test`/`spec` segment
+# or suffix (`a.test.ts`, `tests/`, `src/test/java/`), Go's `_test.go`, Jest's
+# `__tests__/`, pytest's `test_*.py` and `*_test.py`, RSpec's `*_spec.rb`. An extended
+# regex, as the verifier script splits the candidate's patch with it too (`grep -Ei`).
+TEST_PATH = (
+    r"(\.|/)(test|spec)s?(\.|/)|(^|/)tests?/|_test\.go$|(^|/)__tests__/"
+    r"|(^|/)test_[^/]*\.py$|_test\.py$|_spec\.rb$"
+)
+_TESTISH = re.compile(TEST_PATH, re.IGNORECASE)
 
 _DIFF_PATH = re.compile(r"^diff --git a/.* b/(.+)$", re.M)
+
+# Rust keeps unit tests in the source file (`#[cfg(test)] mod tests`), so no path names
+# them. A changed line is test code when it is a test attribute (`#[test]`,
+# `#[tokio::test]`, `#[cfg(test)]`) or sits in a hunk git heads `mod tests`: the
+# header is the nearest line above the hunk that starts in column 0, which is how a
+# test edited in place, with no attribute added, is seen.
+_RUST_TEST_ATTR = re.compile(r"^[+-]\s*#\[(?:cfg\(test\)|(?:\w+::)*test\b)")
+_RUST_TEST_HUNK = re.compile(r"^@@ [^@]* @@ (?:pub(?:\([^)]*\))? )?mod tests?\b")
 
 
 def paths(diff: str) -> set[str]:
@@ -63,10 +79,29 @@ def paths(diff: str) -> set[str]:
     return set(_DIFF_PATH.findall(diff or ""))
 
 
+def has_inline_tests(diff: str) -> bool:
+    """Does this diff change Rust tests inside a source file (one no test path names)?
+    Fail-on-base reverts whole files, so it cannot check these."""
+    path, hunk = None, None
+    for line in (diff or "").splitlines():
+        if line.startswith("diff --git "):
+            m = _DIFF_PATH.match(line)
+            path = m.group(1) if m and m.group(1).endswith(".rs") and not _TESTISH.search(m.group(1)) else None
+            hunk = None
+        elif path is None:
+            continue
+        elif line.startswith("@@"):
+            hunk = bool(_RUST_TEST_HUNK.match(line))
+        elif hunk is not None and line[:1] in ("+", "-") and (hunk or _RUST_TEST_ATTR.match(line)):
+            return True
+    return False
+
+
 def has_tests(diff: str) -> bool:
-    """Does this diff touch any test/spec file? Used to tell whether test-writing was
-    part of the task (reference did it) and whether the candidate did too."""
-    return any(_TESTISH.search(p) for p in paths(diff))
+    """Does this diff touch any test/spec file, or Rust tests inline? Used to tell
+    whether test-writing was part of the task (reference did it) and whether the
+    candidate did too."""
+    return any(_TESTISH.search(p) for p in paths(diff)) or has_inline_tests(diff)
 
 
 def _keep(p: str) -> bool:

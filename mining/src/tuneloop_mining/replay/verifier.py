@@ -17,7 +17,7 @@ import tarfile
 from pathlib import Path
 
 from ..sandbox import Sandbox
-from . import tests_check
+from . import files_check, tests_check
 
 TIMEOUT_S = 600  # the patch's capture, on top of the test runs
 RECORD_S = 600  # a tree per worktree, each file hashed once
@@ -104,10 +104,11 @@ done
 # command's folder holds is not re-run.
 if [ -d "$T" ] && [ -s "$OUT" ]; then
   cd "$BEST_DIR" || exit 0
+  # test files by path: files_check's TEST_PATH, put in where this script is loaded
   sed -n 's#^diff --git a/.* b/##p' "$OUT" \
-    | grep -Ei '(\.|/)(test|spec)s?(\.|/)|(^|/)tests?/' > /logs/verifier/new_tests.txt || true
+    | grep -Ei '@TEST_PATH@' > /logs/verifier/new_tests.txt || true
   sed -n 's#^diff --git a/.* b/##p' "$OUT" \
-    | grep -Eiv '(\.|/)(test|spec)s?(\.|/)|(^|/)tests?/' > /logs/verifier/new_src.txt || true
+    | grep -Eiv '@TEST_PATH@' > /logs/verifier/new_src.txt || true
   holds() { [ -z "$1" ] || [ "${2#"$1"/}" != "$2" ]; }  # $1 = a folder ("" = the root), $2 = a path
   own=
   while IFS= read -r f; do
@@ -152,7 +153,7 @@ echo '{"reward": 0}' > /logs/verifier/reward.json
 echo 0 > /logs/verifier/reward.txt
 echo "task-replay verifier: captured agent.patch (worktree-aware) + tests when configured; scored post-hoc"
 
-"""
+""".replace("@TEST_PATH@", files_check.TEST_PATH)
 
 
 def record(sb: Sandbox, home: str, user_home: str | None = None) -> dict:
