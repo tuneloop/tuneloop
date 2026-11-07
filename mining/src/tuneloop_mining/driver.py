@@ -78,11 +78,14 @@ redacted. Per kind:
                  logged on a divergence); ok_codes (optional: the exits that count as success, default [0]);
                  exit_unknown (optional: the recording kept no exit status, so any exit is taken);
                  cwd_after (optional: where the harness put the shell back after it); expect_tree (optional: the tree
-                 of the commit the command made, checked against HEAD's); expect_commit (recorded, optional: that
-                 commit); checks_removed (recorded, optional: the planner made the line's checks `true`);
+                 of the commit the command made, checked against HEAD's in the checkout whose HEAD it moved, else in
+                 the shell's folder); expect_commit (optional: that commit); adopt (optional: true: a match takes
+                 expect_commit in place of the replay's own commit, which has another hash; the plan's needs bring
+                 it); checks_removed (recorded, optional: the planner made the line's checks `true`);
                  fetch_tips (optional: {branch: commit}; the planner made the line's `git [-C dir] fetch`
                  `__tr_fetched [-C dir]`, which moves origin's branches there and succeeds: the sandbox has no
-                 network); fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
+                 network); a line's `git [-C dir] push` to origin is `__tr_pushed [-C dir] [-u] [-d] [refspec…]`,
+                 which moves origin's branches to what was pushed and succeeds; fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
                  planner made the `&&`s of its last chain `;`, but after a `cd`); refs (optional: {ref: commit}, the
                  branches the command names that the session's output showed: each made first, in each checkout's
                  repo that lacks it and holds the commit, as GitHub may have deleted it since); shows (recorded:

@@ -11,10 +11,12 @@ rather than from a transcript:
            original file and no hunks
   shell    run at its recorded time, its exit status to match; checks,
            background commands and credential reads skipped. A part that
-           goes outside (`gh`, `git push`) is `true` and the rest runs; a
-           `git fetch` (or `git pull`) is taken offline, from the mirror; a
-           branch the session's output showed (GitHub may have deleted it
-           since) is made before a command names it
+           goes outside (`gh`, the web) is `true` and the rest runs; a
+           `git fetch` (or `git pull`) is taken offline, from the mirror, and
+           a `git push` to origin too, moving origin's branch; a branch the
+           session's output showed (GitHub may have deleted it since) is made
+           before a command names it; a commit made before the task keeps
+           the hash its output showed, when the mirror holds it
   worktree Claude Code's EnterWorktree and ExitWorktree
 
 Anchors are enterprise's too: the commit a checkout stood on is the one whose
