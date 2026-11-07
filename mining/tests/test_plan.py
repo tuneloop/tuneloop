@@ -444,6 +444,48 @@ def test_a_commit_the_session_made_carries_the_tree_to_check(tmp_path):
     assert (s["expect_commit"], s["expect_tree"]) == (commits[2], tree)
 
 
+def test_a_quiet_commit_is_read_from_the_log_of_head_after_it(tmp_path):
+    """`git commit -q … && git log --oneline -3` prints no `[branch sha]` line, so the commit is the log's first line
+    (every commit of session 7124b71a, 2026-11-02). Only a log of HEAD, after the line's one commit, in the same
+    repo, with no command before it printing commits."""
+    repo, (a, b, c) = tiny_repo(tmp_path)
+    ctx = plan.Context(source="claude-code", cwd="/r", repo=repo)
+    made = lambda cmd, out: step(call("Bash", "shell", {"command": cmd}, out), ctx).get("expect_commit")
+    log = f"{c[:7]} v3\n{b[:7]} v2\n"
+    assert made("cd /r/wt && git commit -q -F /tmp/m.txt && git log --oneline -3", log) == c
+    assert made("git add -A && git status --short && git commit -qm v3 && git log --oneline -2", f"A  a.py\n{log}") == c
+    assert made("git commit -qm v3 && git log -1 --format=%H HEAD && git push -q origin main", f"{c}\n") == c
+    assert made("git -C wt commit -qm v3 && git -C wt log --oneline -1", log) == c
+    assert made("git log --oneline -1 && git commit -qm v3", log) is None, "the log ran before the commit"
+    assert made("git commit -qm v2 && git commit -qm v3 && git log --oneline -1", log) is None, "two commits"
+    assert made("git commit -qm v3 && git log --oneline -1 fix", log) is None, "another branch's log"
+    assert made("git commit -qm v3 && git reset -q --soft HEAD~1 && git log --oneline -1", log) is None, "HEAD moved"
+    assert made("git commit -qm v3 && git log --oneline -3 | tail -1", log) is None, "not the log's first line"
+    assert made("git commit -qm v3 && cd ../other && git log --oneline -1", log) is None, "another repo's log"
+    assert made("git -C a commit -qm v3 && git -C b log --oneline -1", log) is None, "another repo's log"
+
+
+def test_a_push_moves_origin_as_the_push_did():
+    """`git push` was `true`, so the origin/<branch> a push made never existed in the replay: `git show
+    origin/benchmarks-ui-blobs:…` worked in the session and not in its sandbox (7124b71a). A push becomes the driver's
+    offline push, which moves origin's branch to what was pushed, as a push that succeeded does. Another remote, a
+    push of every branch or tag, a dry run, or one whose output shows it failed stays `true`."""
+    cmd = lambda c, out="": step(call("Bash", "shell", {"command": c}, out))["command"]
+    assert cmd("git push -q -u origin fix 2>&1 | grep -v '^remote:' | tail -1") == (
+        "__tr_pushed -u fix 2>&1 | grep -v '^remote:' | tail -1"
+    )
+    assert cmd("git -C /r/wt push --force-with-lease origin HEAD:fix") == "__tr_pushed -C /r/wt HEAD:fix"
+    assert cmd("git commit -qm x && git push") == "git commit -qm x ; __tr_pushed"
+    assert cmd("git push origin --delete fix") == "__tr_pushed -d fix"
+    assert cmd("git push -fu origin fix") == "__tr_pushed -u fix"
+    for other in ("upstream fix", "--tags", "--all origin", "--dry-run origin fix", "https://github.com/a/b fix"):
+        assert cmd(f"cd /r && git push {other}") == "cd /r && true", other
+    rejected = (
+        " ! [rejected]        fix -> fix (non-fast-forward)\nerror: failed to push some refs to 'github.com:a/b'\n"
+    )
+    assert cmd("cd /r && git push origin fix; git status", rejected) == "cd /r && true; git status"
+
+
 # --- a task's plan -----------------------------------------------------------------
 
 from tuneloop_mining.session import Document  # noqa: E402
@@ -636,6 +678,42 @@ def test_a_branch_deleted_since_is_made_where_the_sessions_output_showed_it(tmp_
         "day 5's commit came after the task began"
     )
     assert {a, b} <= set(p["needs"]) and c not in p["needs"]
+
+
+def test_a_commit_before_the_task_keeps_its_recorded_hash_and_one_in_the_task_does_not(tmp_path):
+    """The replay's own commit has another hash (its author, its time), so one the history names didn't resolve in
+    the sandbox (`git show c021624`). A commit the session made before the task is taken as recorded (`adopt`) and
+    the pack brings it (`needs`). The task's own never: the candidate's sandbox must not hold them."""
+    repo, (a, b, c) = tiny_repo(tmp_path)
+    when = lambda day: datetime.fromtimestamp(DAY(day), UTC).isoformat().replace("+00:00", "Z")
+    bash = lambda id, day, command, out: {
+        "id": id,
+        "name": "Bash",
+        "action": "shell",
+        "input": {"command": command},
+        "result": {"raw": out},
+        "ts": when(day),
+    }
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": when(2),
+            "git": {},
+            "project": {},
+            "events": [],
+            "toolCalls": [
+                bash("c1", 3.5, "git commit -q -m v2 && git log --oneline -1", f"{b[:7]} v2\n"),
+                bash("c2", 5.5, "git commit -q -m v3 && git log --oneline -1", f"{c[:7]} v3\n"),
+            ],
+        }
+    )
+    doc.events = [{**user("r1", 0), "ts": when(2)}, {**user("r2", 0), "ts": when(4.5)}]
+    p = plan.build_plan(doc, doc.span("main", "r2", "r2", {"r1", "r2"}), checkout(repo, a))
+    (before,), (task,) = p["before"], p["task"]
+    assert (before["expect_commit"], before.get("adopt")) == (b, True)
+    assert task["expect_commit"] == c and "adopt" not in task
+    assert b in p["needs"] and c not in p["needs"]
 
 
 def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):
