@@ -139,13 +139,14 @@ def command_of(call: Call) -> str:
 def edit_pairs(i: dict) -> list[tuple[str, str, bool]] | None:
     """An edit's (old, new, replace_all) pairs, in order, as each agent names
     them: Claude Code's `old_string`/`new_string` (MultiEdit: a list of them,
-    `edits`), opencode's `oldString`/`newString`/`replaceAll`, pi's
-    `oldText`/`newText`. None when one names no old or new text."""
+    `edits`), which it also takes as `old_str`/`new_str`, each name on its own;
+    opencode's `oldString`/`newString`/`replaceAll`; pi's `oldText`/`newText`.
+    None when one names no old or new text."""
 
     def pair(e: dict) -> tuple:
         return (
-            _given(e, "old_string", "oldString", "oldText"),
-            _given(e, "new_string", "newString", "newText"),
+            _given(e, "old_string", "old_str", "oldString", "oldText"),
+            _given(e, "new_string", "new_str", "newString", "newText"),
             bool(e.get("replace_all") or e.get("replaceAll")),
         )
 
