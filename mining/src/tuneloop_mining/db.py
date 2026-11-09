@@ -689,15 +689,23 @@ select n.org_id, n.task_key, %(version)s, n.session_id, n.agent_id, n.first_requ
 from next n
 where not exists (
     select 1 from tr_draft_jobs j where j.org_id = n.org_id and j.task_key = n.task_key and j.draft_version = %(version)s
-      and (j.status in ('ok', 'dropped') or j.attempts >= %(cap)s
+      and ((j.snapshot_key = n.snapshot_key and (j.status in ('ok', 'dropped') or j.attempts >= %(cap)s))
            or (j.status = 'running' and j.claimed_at > now() - make_interval(secs => %(lease)s))))
 limit 1
+-- Drafted on another snapshot (the task snapshotted again): a draft takes its reference and its calls' state from
+-- its snapshot, so it is drafted again from the start. Tokens add up: each was paid for. Every expression reads the
+-- row as it was.
 on conflict (org_id, task_key, draft_version) do update
-    set status = 'running', claimed_at = now(), attempts = tr_draft_jobs.attempts + 1,
-        snapshot_key = excluded.snapshot_key, dataset_id = excluded.dataset_id
-    where tr_draft_jobs.attempts < %(cap)s
-      and (tr_draft_jobs.status = 'failed'
-           or (tr_draft_jobs.status = 'running' and tr_draft_jobs.claimed_at <= now() - make_interval(secs => %(lease)s)))
+    set status = 'running', claimed_at = now(), dataset_id = excluded.dataset_id,
+        attempts = case when tr_draft_jobs.snapshot_key = excluded.snapshot_key
+                        then tr_draft_jobs.attempts + 1 else 1 end,
+        reasons = case when tr_draft_jobs.snapshot_key = excluded.snapshot_key then tr_draft_jobs.reasons else '[]' end,
+        snapshot_key = excluded.snapshot_key
+    where not (tr_draft_jobs.status = 'running'
+               and tr_draft_jobs.claimed_at > now() - make_interval(secs => %(lease)s))
+      and (tr_draft_jobs.snapshot_key is distinct from excluded.snapshot_key
+           or (tr_draft_jobs.attempts < %(cap)s
+               and (tr_draft_jobs.status = 'failed' or tr_draft_jobs.status = 'running')))
 returning org_id, task_key, draft_version, session_id, agent_id, first_request_id, last_request_id, snapshot_key,
           dataset_id
 """
@@ -988,9 +996,9 @@ with next as (
     + _SNAPSHOT_KEY.format(version="snapshots")
     + """
                        and s.status = 'ok'
-    -- Drafted, and curated where it is curated, at this drafting version: its latest spec stands.
+    -- Drafted, and curated where it is curated, at this drafting version on this snapshot: its latest spec stands.
     join tr_draft_jobs j on j.org_id = c.org_id and j.task_key = c.task_key and j.draft_version = %(drafts)s
-                        and j.status = 'ok'
+                        and j.status = 'ok' and j.snapshot_key = s.key
     join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
     where d.status = 'ready'
       and """

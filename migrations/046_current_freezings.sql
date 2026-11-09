@@ -54,9 +54,10 @@ where tr_labels_match(t.labels, d.filters)
        or exists (select 1 from api_keys k where k.id = t.key_id and k.org_id = d.org_id
                    and k.user_id = any(d.owners)));
 
--- As in 042, but a verification stands only on the snapshot it was made in:
--- one from a task's earlier snapshot is not there, as `db.claim_verify` judges
--- the task again on the new one.
+-- As in 042, but a draft and a verification stand only on the snapshot they
+-- were made on: one from a task's earlier snapshot is not there, as
+-- `db.claim_draft` drafts and `db.claim_verify` judges the task again on the
+-- new one.
 create or replace view tr_task_progress as
 with every_task as (
     -- The dataset's own candidates, that its filters take.
@@ -103,6 +104,7 @@ t as (
                                                               coalesce(o.modal_token_id, ''),
                                                               m.snapshot_version::text), 'UTF8')), 'hex'), 24)
     left join tr_draft_jobs j on j.org_id = c.org_id and j.task_key = c.task_key and j.draft_version = m.draft_version
+                              and j.snapshot_key = s.key
     left join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
     left join tr_verifications v on v.org_id = c.org_id and v.task_key = c.task_key and v.version = ld.version
                                 and v.verify_version = m.verify_version and v.snapshot_key = s.key

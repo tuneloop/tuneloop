@@ -519,13 +519,14 @@ describe('what mining made after candidates', () => {
         [owner.orgId, snapshotKey('s_down', first, last, type, provider), first, last, type, provider, status],
       )
     const taskKey = (first: string, last: string, type: string) => taskKeyOf('s_down', first, last, type)
+    // Drafted on the task's snapshot, as the draft claim records it: one drafted on another stands for nothing.
     const draft = (first: string, last: string, type: string, status: string) =>
       h.db.run(
         `INSERT INTO tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id,
                                     last_request_id, snapshot_key, dataset_id, status)
-         VALUES ($1, $2, 1, 's_down', 'main', $3, $4, 'k', $5, $6)
+         VALUES ($1, $2, 1, 's_down', 'main', $3, $4, $5, $6, $7)
          ON CONFLICT (org_id, task_key, draft_version) DO UPDATE SET status = excluded.status`,
-        [owner.orgId, taskKey(first, last, type), first, last, id, status],
+        [owner.orgId, taskKey(first, last, type), first, last, snapshotKey('s_down', first, last, type), id, status],
       )
     const shown = async () => {
       const listed = (await as(h.app, owner, { method: 'GET', url: '/api/datasets' })).json()
