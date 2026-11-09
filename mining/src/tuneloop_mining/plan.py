@@ -10,7 +10,8 @@ rather than from a transcript:
   edit     old and new text as each agent names them; the wire carries no
            original file and no hunks
   shell    run at its recorded time, its exit status to match; checks,
-           background commands and credential reads skipped. A part that
+           background commands and credential reads skipped, though a check
+           line's `cd`s run, as the next command runs where they went. A part that
            goes outside (`gh`, the web) is `true` and the rest runs; a
            `git fetch` (or `git pull`) is taken offline, from the mirror, and
            a `git push` to origin too, moving origin's branch; a branch the
@@ -143,8 +144,11 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
     credentials redacted. `checks`: run the commands that only test, type-check,
     lint or build too."""
     if not checks and call.action == "shell" and not _background(call) and rules.only_checks(command_of(call)):
-        return {"kind": "skip", "why": "a check: tests, types, lint or build"}
-    step = _step_of(call, ctx)
+        step = _moves_of(call, ctx)
+        if step is None:
+            return {"kind": "skip", "why": "a check: tests, types, lint or build"}
+    else:
+        step = _step_of(call, ctx)
     if not checks and step["kind"] == "shell" and not step["error"]:
         lighter = rules.without_checks(step["command"])
         if lighter != step["command"]:
@@ -159,6 +163,57 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
 
 def _background(call: Call) -> bool:
     return call.left_running or isinstance(call.input, dict) and bool(call.input.get("run_in_background"))
+
+
+def _moves_of(call: Call, ctx: Context) -> dict | None:
+    """A check line's `cd`s, as a step that runs only them, with any exit taken: its checks are skipped, and its shell
+    still moves as the recording's did, so the next command's relative paths run where they ran. None for a line that
+    moved no shell, or a harness whose shell keeps no `cd`. (`pushd` and `popd` may write, so a line with one is no
+    check line: it runs.)"""
+    if ctx.source in _FRESH_SHELL or _workdir(call):
+        return None
+    cmd = command_of(call)
+    moves = _moves(_sequenced(cmd) if _exited_0(call, cmd) else cmd)
+    if not moves:
+        return None
+    step = {
+        "kind": "shell",
+        "command": moves,
+        "error": call.is_error,
+        "time": when(call.ts),
+        "timeout": 120,
+        "result": (call.result or "")[-2000:],
+        "exit_unknown": True,
+        "moves_only": True,
+    }
+    if reset := _CWD_RESET.search(call.result or ""):
+        step["cwd_after"] = reset.group(1)
+    return step
+
+
+def _moves(cmd: str) -> str:
+    """The parts of a line that move its shell whatever its other parts did: in each chain, the `cd`s it starts with,
+    as written (`cd a && cd b`); the chains' joined by `;`. Not a chain run in the background, nor a pipeline's part:
+    both run in a subshell. A line its recording showed ran whole is `_sequenced` first, so a `cd` after a passing
+    check starts a chain of its own."""
+    chains, cur = [], []
+    for part, op in _parts(cmd):
+        cur.append((part, op))
+        if op in (";", "\n", "&", None):
+            chains.append(cur)
+            cur = []
+    out = []
+    for chain in chains:
+        if chain[-1][1] == "&":
+            continue
+        lead = []
+        for part, op in chain:
+            if rules.words(part)[:1] != ["cd"] or op == "|":
+                break
+            lead.append((part, op))
+        if lead:  # joined by the `&&` or `||` between them
+            out.append("".join(p + (f" {op} " if k < len(lead) - 1 else "") for k, (p, op) in enumerate(lead)))
+    return " ; ".join(out)
 
 
 def _step_of(call: Call, ctx: Context) -> dict:
@@ -374,6 +429,17 @@ def _operators(cmd: str) -> list[tuple[int, str]]:
     return out
 
 
+def _no_match_ok(cmd: str) -> bool:
+    """The line ends in a command whose exit 1 the harness takes as success (no match, a difference)."""
+    last = rules.words((segments(cmd) or [""])[-1])
+    return bool(last) and last[0] in _NO_MATCH_IS_OK
+
+
+def _exited_0(call: Call, cmd: str) -> bool:
+    """It exited 0: a Codex call in a program says so; a line that didn't fail may also have ended in a grep's 1."""
+    return call.exit_code == 0 if call.parent else not call.is_error and not _no_match_ok(cmd)
+
+
 def _sequenced(cmd: str) -> str:
     """A line whose recording exited 0, as it ran. The line's exit is its last chain's (after the last top-level
     `;`, newline or `&`), so each part of that chain ran and succeeded: its `&&`s are `;`, and a part that fails here
@@ -426,11 +492,8 @@ def _shell(call: Call, ctx: Context) -> dict:
     timeout = min(int(ms / 1000 * 2) if isinstance(ms, (int, float)) and ms > 0 else 360, 1800)
     workdir = _workdir(call)
     command = f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd
-    last = rules.words((segments(cmd) or [""])[-1])
-    no_match_ok = bool(last) and last[0] in _NO_MATCH_IS_OK
-    # It exited 0: a Codex call in a program says so; a line that didn't fail may also have ended in a grep's 1.
-    exited_0 = call.exit_code == 0 if call.parent else not call.is_error and not no_match_ok
-    sequenced = _sequenced(command) if exited_0 else command
+    no_match_ok = _no_match_ok(cmd)
+    sequenced = _sequenced(command) if _exited_0(call, cmd) else command
     step = {
         "kind": "shell",
         "command": sequenced,
