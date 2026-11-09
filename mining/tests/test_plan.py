@@ -75,6 +75,17 @@ def test_each_agents_edit_is_its_old_and_new_text():
         ), inp
 
 
+def test_claude_codes_edit_also_names_its_texts_old_str_and_new_str():
+    """Claude Code applies an Edit whose texts are `old_str`/`new_str`, each name on its own: Opus 5.5 wrote them for
+    every Edit of a session, and `new_str` beside `old_string` in another."""
+    for inp in (
+        {"file_path": "/r/a.py", "old_str": "x = 1", "new_str": "x = 2"},
+        {"file_path": "/r/a.py", "old_string": "x = 1", "new_str": "x = 2"},
+    ):
+        s = step(call("Edit", "file_write", inp, "ok"))
+        assert (s["kind"], s.get("old"), s.get("new")) == ("edit", "x = 1", "x = 2"), inp
+
+
 def test_several_edits_to_one_file_and_a_write():
     s = step(
         call("MultiEdit", "file_write", {"file_path": "/r/a.py", "edits": [{"old_string": "a", "new_string": "b"}]})

@@ -176,6 +176,19 @@ export function buildTranscript(session: SessionDoc): Transcript {
 }
 
 /**
+ * An edit's old and new text, as each harness names them: Claude Code's
+ * `old_string`/`new_string`, which it also takes as `old_str`/`new_str`, each
+ * name on its own; opencode's `oldString`/`newString`; pi's `oldText`/`newText`.
+ * The mining replay reads the same names (`session.edit_pairs`).
+ */
+function editTexts(e: Record<string, unknown>, max: number): { del: string; ins: string } {
+  return {
+    del: clip(String(e.old_string ?? e.old_str ?? e.oldString ?? e.oldText ?? ''), max),
+    ins: clip(String(e.new_string ?? e.new_str ?? e.newString ?? e.newText ?? ''), max),
+  }
+}
+
+/**
  * The session's successful file edits, in order, each with the turn it happened
  * in and the prompt before it -- the Files tab. Enterprise's `fileChanges`.
  */
@@ -198,21 +211,13 @@ export function fileChanges(session: SessionDoc): FileEdit[] {
     // By the input's shape, not the tool's name, which each harness spells its own way.
     if (Array.isArray(input.edits)) {
       op = 'multiedit'
-      hunks = (input.edits as Array<Record<string, unknown>>).map((e) => ({
-        del: clip(String(e.old_string ?? e.oldString ?? e.oldText ?? ''), 4000),
-        ins: clip(String(e.new_string ?? e.newString ?? e.newText ?? ''), 4000),
-      }))
+      hunks = (input.edits as Array<Record<string, unknown>>).map((e) => editTexts(e, 4000))
     } else if (input.content != null) {
       op = 'write'
       hunks = [{ del: '', ins: clip(String(input.content ?? ''), 16000) }]
     } else {
       op = 'edit'
-      hunks = [
-        {
-          del: clip(String(input.old_string ?? input.oldString ?? ''), 4000),
-          ins: clip(String(input.new_string ?? input.newString ?? ''), 4000),
-        },
-      ]
+      hunks = [editTexts(input, 4000)]
     }
     out.push({ path, op, hunks, ts: tc.ts, turn: ref.turn, userTurn: ref.userTurn })
   }
@@ -321,13 +326,9 @@ function buildTranscriptCore(session: SessionDoc): {
             } else if (tc?.action === 'file_write' && fileInput && typeof fileInput === 'object') {
               const fi = fileInput as Record<string, unknown>
               if (Array.isArray(fi.edits)) {
-                tool.hunks = (fi.edits as Array<Record<string, unknown>>).map((e) => ({
-                  del: clip(String(e.old_string ?? e.oldString ?? e.oldText ?? ''), 2000),
-                  ins: clip(String(e.new_string ?? e.newString ?? e.newText ?? ''), 2000),
-                }))
+                tool.hunks = (fi.edits as Array<Record<string, unknown>>).map((e) => editTexts(e, 2000))
               } else {
-                const oldS = clip(String(fi.old_string ?? fi.oldString ?? ''), 2000)
-                const newS = clip(String(fi.new_string ?? fi.newString ?? ''), 2000)
+                const { del: oldS, ins: newS } = editTexts(fi, 2000)
                 if (oldS || newS) tool.hunks = [{ del: oldS, ins: newS }]
                 else {
                   const content = clip(String(fi.content ?? ''), 2000)

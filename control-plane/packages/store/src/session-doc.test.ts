@@ -415,6 +415,35 @@ describe('edits', () => {
     })
   })
 
+  it('an edit shows its texts under each name a harness gives them, in the transcript and the Files tab', () => {
+    for (const input of [
+      // Claude Code also takes `old_str`/`new_str`, each name on its own
+      { file_path: 'src/a.rs', old_str: 'let x = 1;', new_str: 'let x = 2;' },
+      { file_path: 'src/a.rs', old_string: 'let x = 1;', new_str: 'let x = 2;' },
+      // pi
+      { path: 'src/a.rs', oldText: 'let x = 1;', newText: 'let x = 2;' },
+    ]) {
+      const named = call(
+        'tu_e',
+        'Edit',
+        'file_write',
+        input,
+        { ok: true, isError: false, raw: 'ok' },
+        { paths: ['src/a.rs'] },
+      )
+      const session = doc(
+        [user('bump x', 0), assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input }], 1)],
+        [named],
+      )
+      const hunks = [{ del: 'let x = 1;', ins: 'let x = 2;' }]
+      expect(buildTranscript(session).turns[1]!.tools[0]!.hunks, JSON.stringify(input)).toEqual(hunks)
+      expect(
+        fileChanges(session).map((e) => e.hunks),
+        JSON.stringify(input),
+      ).toEqual([hunks])
+    }
+  })
+
   it("the Files tab lists each successful edit with the prompt that led to it, never Claude Code's own messages", () => {
     const failed = { ...edit, id: 'tu_f', result: { ok: false, isError: true, raw: 'File has not been read yet' } }
     const edits = fileChanges(
