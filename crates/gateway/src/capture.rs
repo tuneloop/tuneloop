@@ -176,6 +176,10 @@ pub struct InFlight {
     /// the three places that read and write the prefix table must agree on
     /// its partition ([`InFlight::partition`]), and one of them runs detached.
     pub routing_draft: Option<String>,
+    /// The organization's snapshot version this request was served under,
+    /// taken where the request path holds the runtime. `None` for a gateway
+    /// serving a file. See `CaptureRecord::config_version`.
+    pub config_version: Option<i64>,
     /// What the request-path classifier produced, when one ran -- or, on a
     /// continuation a re-run rode, what the re-run produced, off the path and
     /// so with no `classifier_ms` (it is no part of `dispatch_ms`).
@@ -389,6 +393,7 @@ impl InFlight {
             pin_read: None,
             warmth_probe: None,
             routing_draft: None,
+            config_version: None,
             classified: None,
             header_labels: Default::default(),
             recheck: None,
@@ -926,6 +931,9 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     // on a turn §8 skipped, which `router classify` can label later and
     // merges into.
     record.signals = in_flight.labels();
+    // Here rather than in each of `assemble`'s two literals, so a row built
+    // either way names its snapshot.
+    record.config_version = in_flight.config_version;
     if let Some(PinRecheck::Redecided { attempt, .. }) = &in_flight.recheck {
         record.recheck_attempt = Some(*attempt);
     }
@@ -988,6 +996,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
         recheck_attempt: None,
+        config_version: None,
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -1255,6 +1264,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
         recheck_attempt: None,
+        config_version: None,
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,
@@ -2181,6 +2191,15 @@ mod tests {
         );
 
         assert_eq!(build_record(&captured(false, b"{}")).recheck_attempt, None);
+    }
+
+    /// Every row names the snapshot it was served under, routed or not.
+    #[test]
+    fn a_row_names_the_configuration_version_it_was_served_under() {
+        let mut row = captured(false, b"{}");
+        row.in_flight.config_version = Some(7);
+        assert_eq!(build_record(&row).config_version, Some(7));
+        assert_eq!(build_record(&captured(false, b"{}")).config_version, None);
     }
 
     #[tokio::test]

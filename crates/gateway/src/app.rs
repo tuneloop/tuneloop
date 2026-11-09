@@ -666,6 +666,7 @@ async fn count_tokens(
     in_flight.wire = Wire::AnthropicMessages;
     in_flight.model_requested = Some(model.clone());
     in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
+    in_flight.config_version = key.org.version;
 
     let route = match key.org.routing_for(&key.key_id, &model) {
         Some(Routed { routing, draft }) => {
@@ -1087,8 +1088,10 @@ async fn proxy(
     in_flight.wire = wire;
     // Snapshotted here, where the organization's configuration is in hand. The
     // writer that reads it runs after the response, by which time a republish
-    // may have changed the number.
+    // may have changed the number. The version is taken here for the same
+    // reason: it is the one `key.org` was built from.
     in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
+    in_flight.config_version = key.org.version;
 
     // Who the health memo's answers are about, for every decision below. Read
     // once here rather than per option: it is a property of the request, and
@@ -6399,6 +6402,7 @@ providers:
             routing,
         };
         let org = OrgRuntime {
+            version: Some(4),
             drafts: crate::orgs::Drafts::new(Vec::new(), vec![draft]),
             ..org_runtime(config.registry(providers).expect("builds"), config.routing)
         };
@@ -6452,6 +6456,25 @@ providers:
         );
         let published = records.recv().await.expect("a capture");
         assert_eq!(published.in_flight.routing_draft, None);
+        server.abort();
+    }
+
+    /// A draft runs on the published classifier and providers, so a publish
+    /// mid-study changes them under its runs. Every request names the
+    /// snapshot it was served under, named, routed and drafted alike, so a
+    /// study can flag the runs that mixed versions.
+    #[tokio::test]
+    async fn every_request_names_the_snapshot_it_was_served_under() {
+        let (app, _, server, mut records) = draft_app_capturing().await;
+        for (key, model) in [
+            (MINING_KEY, DRAFT_ID),
+            (DEVELOPER_KEY, "tuneloop-auto"),
+            (DEVELOPER_KEY, "a/m"),
+        ] {
+            assert_eq!(ask_on(&app, key, model).await, StatusCode::OK);
+            let captured = records.recv().await.expect("a capture");
+            assert_eq!(captured.in_flight.config_version, Some(4), "{model}");
+        }
         server.abort();
     }
 

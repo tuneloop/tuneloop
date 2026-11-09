@@ -1016,6 +1016,17 @@ pub struct CaptureRecord {
     /// every other row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck_attempt: Option<u32>,
+    /// The published snapshot this request was served under: its
+    /// organization's `active_config_version` as the gateway held it. Null
+    /// for a gateway serving a configuration file, which has no version.
+    ///
+    /// On every row, for draft routing configs (docs/draft-routing-configs.md):
+    /// a draft runs on the published classifier and providers, so a publish
+    /// mid-study changes them under its runs, and this is how a study tells
+    /// which runs mixed versions. Which rule decided is recoverable from the
+    /// row's labels against this version, now that `route_tier` is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<i64>,
 
     /// What this turn was labelled, when the **request path** labelled it: a
     /// value per signal, keyed by the name the organization gave it.

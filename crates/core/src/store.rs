@@ -203,6 +203,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "047_routing_drafts",
         include_str!("../../../migrations/047_routing_drafts.sql"),
     ),
+    (
+        "048_request_config_version",
+        include_str!("../../../migrations/048_request_config_version.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -723,6 +727,7 @@ impl Store {
         all.push(&record.key_id);
         let recheck_attempt = record.recheck_attempt.map(|attempt| attempt as i32);
         all.push(&recheck_attempt);
+        all.push(&record.config_version);
 
         let written =
             self.client
@@ -1601,7 +1606,8 @@ insert into requests (
     org_id,
     remedies_applied,
     key_id,
-    recheck_attempt
+    recheck_attempt,
+    config_version
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -1624,7 +1630,8 @@ insert into requests (
     $66,
     $67,
     $68,
-    $69
+    $69,
+    $70
 )
 on conflict (id) do nothing
 ";
@@ -2298,6 +2305,26 @@ mod postgres_backed {
         for (id, expected) in [("redecided", Some(2)), ("plain", None)] {
             let row = store.client.query_one(select, &[&id]).await.unwrap();
             assert_eq!(row.get::<_, Option<i32>>(0), expected, "{id}");
+        }
+    }
+
+    /// 048's column: the snapshot a request was served under, so a study can
+    /// flag runs that a publish changed underneath (docs/draft-routing-
+    /// configs.md). Null for a gateway serving a file, which has no version.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_records_the_configuration_version_it_was_served_under() {
+        let (store, _schema) = migrated().await;
+        let mut published = crate::spool::tests::record("published", 1_791_564_306_163);
+        published.config_version = Some(7);
+        let from_a_file = crate::spool::tests::record("from_a_file", 1_791_564_306_164);
+        for record in [&published, &from_a_file] {
+            assert!(store.insert(record, None, None).await.expect("inserts"));
+        }
+        let select = "select config_version from requests where id = $1";
+        for (id, expected) in [("published", Some(7_i64)), ("from_a_file", None)] {
+            let row = store.client.query_one(select, &[&id]).await.unwrap();
+            assert_eq!(row.get::<_, Option<i64>>(0), expected, "{id}");
         }
     }
 
