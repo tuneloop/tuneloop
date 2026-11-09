@@ -10,7 +10,7 @@ from test_curate import CLAIMS
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_outside import Scripted
 from test_verify_agent import VERDICT, Talking, reply
-from test_worker import KEY_HEX, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
+from test_worker import KEY_HEX, GitHub, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
 from tuneloop_mining import db, freeze, snapshot, worker
 from tuneloop_mining.blobs import LocalBlobs
 from tuneloop_mining.replay import task
@@ -90,7 +90,7 @@ def run(conn, model, provider, tmp_path, root, stage):  # noqa: F811
     worker.record_versions(conn)  # as the worker does when it starts: its freezings are the current ones
     if stage == "draft":
         job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
-        return worker.draft_one(conn, job, settings, blobs, key, model_of=model_of)
+        return worker.draft_one(conn, job, settings, GitHub(), blobs, key, model_of=model_of)
     job = db.claim_verify(
         conn,
         verify_version=worker.VERIFY_VERSION,

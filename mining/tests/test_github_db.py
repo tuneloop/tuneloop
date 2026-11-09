@@ -8,7 +8,7 @@ import pytest
 
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_github import TEST_KEY, Answers
-from test_mirror import Upstream
+from test_mirror import Upstream, git
 from test_worker import KEY_HEX, sealed
 from tuneloop_mining import worker
 from tuneloop_mining.github import GitHubError
@@ -65,6 +65,53 @@ def test_syncing_mirrors_the_repos_the_installation_reaches(conn, tmp_path, caps
     assert [m.name for m in mirrors.all()] == ["acme/router"]
     assert mirrors.named("acme/router").full_sha("main") == tip
     assert "acme/gone: not mirrored" in capsys.readouterr().out
+
+
+class Stop(Exception):
+    pass
+
+
+def test_mirrors_sync_in_the_background_so_a_branch_deleted_before_any_snapshot_is_kept(conn, tmp_path, capsys):  # noqa: F811
+    """Synced only while a snapshot was made, the mirror rarely saw a short-lived branch before GitHub deleted it
+    after its merge, and the record of it (`mirror.SEEN`) never formed. Every organization whose App is installed is
+    synced every `mirror_every_s`, snapshots or not; one whose sync fails is said and the rest still synced."""
+    connected(conn, org="org_acme", installation_id=999)  # its key revoked: GitHub refuses it a token
+    connected(conn)  # org_alpha
+    connected(conn, org="org_beta", installation_id=None)  # registered, not installed: nothing to reach
+    up = Upstream(tmp_path, "router")
+    up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "checkout", "-q", "-b", "feature")
+    tip = up.commit("src/b.rs", 1_790_001_000)
+    git(up.dir, "checkout", "-q", "main")
+    listing = {
+        "total_count": 1,
+        "repositories": [{"full_name": "acme/router", "default_branch": "main", "clone_url": up.url}],
+    }
+
+    def http(method, url, headers):
+        if url.endswith("/app/installations/999/access_tokens"):
+            raise GitHubError("401: Bad credentials")
+        return TOKEN if url.endswith("/access_tokens") else listing
+
+    gh = github_for(conn, tmp_path, http)
+    gh.settings.mirror_every_s = 0
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 1:
+            git(up.dir, "branch", "-q", "-D", "feature")  # merged and deleted before the next round
+        else:
+            raise Stop
+
+    with pytest.raises(Stop):
+        gh.keep_synced(sleep=sleep)
+    mirror = worker.Mirrors(tmp_path / "mirrors", "org_alpha").named("acme/router")
+    assert mirror.full_sha("refs/heads/feature") is None, "pruned: GitHub has it no more"
+    assert mirror.full_sha("refs/tuneloop/seen/feature") == tip
+    out = capsys.readouterr().out
+    assert "org_acme: mirrors not synced: GitHubError: 401: Bad credentials" in out
+    assert "org_beta" not in out, "an App not installed yet isn't tried"
 
 
 def test_an_organization_without_an_installed_app_is_refused(conn, tmp_path):  # noqa: F811

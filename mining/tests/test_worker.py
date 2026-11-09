@@ -4,6 +4,7 @@ snapshot, plan, run, gates, rows. Real Postgres and git; a scripted sandbox."""
 import gzip
 import json
 import os
+import shutil
 import subprocess
 
 import pytest
@@ -320,9 +321,15 @@ def with_mining_model(conn, minutes_ago=0):  # noqa: F811
     )
 
 
-def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirrors, tmp_path):  # noqa: F811
-    root, commit = mirrors
-    ready_session(conn, commit)
+def snapshotted(conn, commit, first_message=None):  # noqa: F811
+    """A session whose task s1-r2 is snapshotted at `commit` in acme/router, with a mining model chosen: the claimed
+    draft job. `first_message`: the task's first message's text."""
+    doc = document(commit)
+    if first_message:
+        doc["events"][2]["blocks"] = [{"type": "text", "text": first_message}]
+    seed(conn, sessions=("s1",))
+    stored(conn, doc)
+    requested(conn, ("s1-r1", "s1-r2"))
     conn.execute("update tr_candidates set task_type = 'coding:explore' where first_request_id = 's1-r2'")
     with_mining_model(conn, minutes_ago=2)
     key = db.snapshot_key("s1", "main", "s1-r2", "s1-r2", "coding:explore", "docker", None, snapshot.VERSION)
@@ -337,6 +344,12 @@ def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirr
             json.dumps({"start": {"repo": "acme/router", "path": "/Users/b/router", "commit": commit}}),
         ),
     )
+    return db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
+
+
+def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    job = snapshotted(conn, commit)
     model, made = ScriptedModel(CLAIMS), []
 
     def model_of(setup, key, settings, dataset):
@@ -344,8 +357,8 @@ def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirr
         return model
 
     settings = worker.Settings(database_url=URL, mirror_dir=str(root), gateway_url="http://gateway")
-    job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
-    line = worker.draft_one(conn, job, settings, LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=model_of)
+    key = ConfigKey.from_hex(KEY_HEX)
+    line = worker.draft_one(conn, job, settings, GitHub(), LocalBlobs(tmp_path), key, model_of=model_of)
     assert "ok" in line, line
     assert made == [("bedrock/claude-opus-5-5", "tl_sk_mining", "d1")]
     rows = conn.execute(
@@ -355,9 +368,60 @@ def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirr
     assert conn.execute("select status, input_tokens from tr_draft_jobs").fetchone() == ("ok", 10)
 
     # Done again, nothing changed: no new version, and the model isn't asked.
-    worker.draft_one(conn, job, settings, LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=model_of)
+    worker.draft_one(conn, job, settings, GitHub(), LocalBlobs(tmp_path), key, model_of=model_of)
     assert conn.execute("select count(*) from tr_task_drafts").fetchone()[0] == 2
     assert len(model.asked) == 1
+
+
+class NewVolume(GitHub):
+    """The worker's GitHub on a pod whose mirror volume is new: no mirror is there until a sync clones it (here, a
+    copy of `source`'s; none when `source` is None, as for a repo the App no longer reaches)."""
+
+    def __init__(self, source, into):
+        self.source, self.into, self.synced = source, into, []
+
+    def sync(self, org):
+        self.synced.append(org)
+        if self.source is not None:
+            shutil.copytree(self.source / org, self.into / org, dirs_exist_ok=True)
+
+
+def test_a_draft_on_a_new_volume_syncs_before_it_looks_up_the_files_the_first_message_names(conn, mirrors, tmp_path):  # noqa: F811
+    """The draft stage reads the mirror's trees to tell whether a file the first message @-mentions was there at the
+    snapshot's base. Read with no mirror (a pod replaced since the snapshot, prod's emptyDir until AL-200), every
+    mention was "no such path", and the verifier was told so (`missing_mention`)."""
+    root, commit = mirrors
+    job = snapshotted(conn, commit, "Why does @a.py set x to 1?")
+    gh = NewVolume(root, tmp_path / "new-volume")
+    settings = worker.Settings(database_url=URL, mirror_dir=str(tmp_path / "new-volume"), gateway_url="http://gateway")
+    line = worker.draft_one(
+        conn,
+        job,
+        settings,
+        gh,
+        LocalBlobs(tmp_path),
+        ConfigKey.from_hex(KEY_HEX),
+        model_of=lambda *a: ScriptedModel(CLAIMS),
+    )
+    assert "ok" in line, line
+    issues = conn.execute("select spec->'input'->'issues' from tr_task_drafts where version = 1").fetchone()[0]
+    assert issues == [], "a.py is in the base commit"
+    assert gh.synced == ["o1"]
+
+
+def test_a_draft_whose_repo_is_not_mirrored_even_after_a_sync_fails_before_the_model_is_asked(conn, mirrors, tmp_path):  # noqa: F811
+    """No mirror isn't no such path: the draft fails, and is tried again up to its cap, rather than flag every
+    mention. Nothing is spent: the model isn't asked yet."""
+    root, commit = mirrors
+    job = snapshotted(conn, commit, "Why does @a.py set x to 1?")
+    gh, made = NewVolume(None, tmp_path / "new-volume"), []
+    settings = worker.Settings(database_url=URL, mirror_dir=str(tmp_path / "new-volume"), gateway_url="http://gateway")
+    line = worker.draft_one(
+        conn, job, settings, gh, LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=lambda *a: made.append(a)
+    )
+    assert "draft failed" in line and "acme/router" in line, line
+    assert gh.synced == ["o1"] and made == []
+    assert conn.execute("select count(*) from tr_task_drafts").fetchone()[0] == 0
 
 
 def test_the_setup_check_asks_the_mining_model_once_its_key_has_reached_the_gateway(conn):  # noqa: F811

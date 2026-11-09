@@ -134,6 +134,12 @@ class App:
             page += 1
 
 
+def installed(conn) -> list[str]:
+    """The organizations whose App is installed: each one's repos can be mirrored."""
+    rows = conn.execute("select org_id from org_github where installation_id is not null order by org_id").fetchall()
+    return [org for (org,) in rows]
+
+
 def app_for(conn, key: ConfigKey | None, org_id: str, http: Http = send) -> App:
     """The organization's App (`org_github`), its key opened. Refused while
     it has none, or one not installed: there is nothing it can reach yet."""

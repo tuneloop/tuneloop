@@ -6,7 +6,7 @@ import pytest
 from test_curate import CLAIMS
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_verify_db import snapshot_of
-from test_worker import KEY_HEX, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
+from test_worker import KEY_HEX, GitHub, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
 from test_worker_verify import Mining
 from tuneloop_mining import db, snapshot, worker
 from tuneloop_mining.blobs import LocalBlobs
@@ -40,7 +40,13 @@ def drafted_explore(conn, commit, root, tmp_path, model, last="s1-r2", doc=None)
     with_mining_model(conn, minutes_ago=2)
     job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
     assert "ok" in worker.draft_one(
-        conn, job, settings(root), LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=lambda *a: model
+        conn,
+        job,
+        settings(root),
+        GitHub(),
+        LocalBlobs(tmp_path),
+        ConfigKey.from_hex(KEY_HEX),
+        model_of=lambda *a: model,
     )
     return job.task_key
 
@@ -150,7 +156,13 @@ def test_a_trim_becomes_its_own_task_drafted_with_what_the_fix_kept(conn, mirror
     assert job.task_key == span_key
     asked = len(model.asked)
     assert "ok" in worker.draft_one(
-        conn, job, settings(root), LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=lambda *a: model
+        conn,
+        job,
+        settings(root),
+        GitHub(),
+        LocalBlobs(tmp_path),
+        ConfigKey.from_hex(KEY_HEX),
+        model_of=lambda *a: model,
     )
     assert len(model.asked) == asked, "not curated again: the trim kept its reference"
     rows = conn.execute(
@@ -220,7 +232,13 @@ def test_a_clarification_survives_two_rounds_of_trims(conn, mirrors, tmp_path): 
     job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
     assert job.task_key == first
     assert "ok" in worker.draft_one(
-        conn, job, settings(root), LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=lambda *a: model
+        conn,
+        job,
+        settings(root),
+        GitHub(),
+        LocalBlobs(tmp_path),
+        ConfigKey.from_hex(KEY_HEX),
+        model_of=lambda *a: model,
     )
     assert db.latest_draft(conn, "o1", first).spec["input"]["text"] == "clarified"
     judged_fix(conn, first, {"action": "trim_span", "detail": "end at turn 0", "turns": [0, 0]})

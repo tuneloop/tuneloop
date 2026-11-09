@@ -58,10 +58,11 @@ Bugs worth fixing regardless:
    4,000 characters of developer text per turn, plus call arguments, and
    `tr_candidates.first_prompt` is stored as is. Every other mining model call
    is redacted.
-4. **The mirror doesn't persist.** It is an `emptyDir` (`deploy/k8s/mining.yaml`),
-   lost on every deploy. It syncs only while a snapshot is being made, so the
-   record of deleted branches (`mirror.SEEN`) rarely survives long enough to
-   help.
+4. **The mirror doesn't persist.** Fixed by AL-200: the mirrors are on a
+   persistent volume (`deploy/k8s/mining.yaml`), and each installed
+   organization is synced in the background every `mirror_every_s`
+   (`worker.GitHub.keep_synced`), so `mirror.SEEN` records a branch while
+   GitHub still has it. Drafting syncs a missing mirror before reading it.
 5. **A session that created its repo can't be mined.** The driver supports
    `empty: true`, but `plan.py` always writes `"empty": False`.
 6. **Smaller ones:**
@@ -81,7 +82,6 @@ Bugs worth fixing regardless:
 | Only the start's repo is placed in the sandbox. Other repos a session used count as outside and are not placed. | `plan.py`; `image.py`; `outside.py` | quality for multi-repo sessions | Place every mirrored repo the session touched, each at its own commit |
 | With no remote and no commit (opencode, pi), a folder of the cwd must equal a mirrored repo's name, deepest first. A `router-feature` worktree folder doesn't match, and a generic folder name can match the wrong repo. | `start.py` `_repo_and_commit` | quality | The declared repo (bug 1), and folder names learned from other sessions |
 | The remote is assumed to be `origin`: `ORIGIN`, `_TRACKING` and `_WORKTREE_BASE = "origin/HEAD"`, and a push to any other remote is not modeled. The offline fetch and push write only `refs/remotes/origin/*`, and the checkout has a single remote, `origin`, set to the mirrored repo. In a fork workflow, the org repo's branches show up as the fork's. | `plan.py`; `driver.py`; `image.py` `build_checkout`; `docs/replay-git-gaps.md` | quality for teams working from forks | List every remote the session used; strip any `<remote>/` prefix |
-| The mirror is lost on every deploy and syncs only while a snapshot is being made (bug 4). | `deploy/k8s/mining.yaml`; `worker.py` | bug | A persistent volume, or a background sync |
 | The sandbox checkout gets no tags and no `refs/pull/*`: it is fetched with `--no-tags`, with only the start commit and branch tips. The mirror fetches GitHub's `refs/pull/*` but not GitLab's `refs/merge-requests/*`. | `image.py` `build_checkout`; `mirror.py` | quality | Per-host PR refs; the tags the session used |
 | No empty-repo base: `start.py` raises when the branch had no commit at the start, and the planner never uses the driver's `empty` mode (bug 5). | `start.py`; `plan.py`; `driver.py` | quality | Use `empty` when the branch had no commit yet |
 | *(new)* Submodules and LFS are not handled; this was inferred from the code, not exercised. `fill_mirror` passes `--recurse-submodules=no`, and `build_checkout` sets up neither, so submodule folders come up empty and LFS files as pointers. | `image.py` | quality | Submodules from their own mirrors; LFS through the App's token |
@@ -92,6 +92,7 @@ No longer applies:
 - **`IN_SCOPE`, repos placed "beside", `DIR_NAMES`.** There is one checkout, the start's repo, rooted at the recorded cwd's ancestor whose paths exist at the commit (`start.py`).
 - **Default branch.** It is read from GitHub's listing into the mirror's HEAD and set as the checkout's `origin/HEAD`. A leftover `or "main"` fallback sits in `image.py`.
 - **Fetched history.** The mirror is a `clone --mirror --filter=blob:none` that fetches `refs/pull/*`, and keeps deleted branches' last tips under `mirror.SEEN`.
+- **A mirror lost on every deploy (bug 4).** It is on a persistent volume, and synced in the background (AL-200).
 - **`git archive`.** The checkout is `git init`, a fetch and a checkout, packed with `tarfile`.
 - **Local-path and legacy-registry fallbacks.** A frozen task carries its snapshot ref.
 

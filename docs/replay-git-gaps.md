@@ -19,17 +19,16 @@ and the start gate (section 2) doesn't notice.
 
 Commit contents are mostly there. What's wrong or missing is the names that point at them.
 
-- **Deleted branches are lost.** The mirror knows only GitHub's current branches.
-  Since #127 it keeps each branch's last-seen tip under `refs/tuneloop/seen/`
-  (`mirror.SEEN`), but that protects little in prod:
-  - The mirror is an `emptyDir` (`deploy/k8s/mining.yaml`), so it's gone each
-    time the pod is replaced, including on every deploy.
-  - It syncs only while a snapshot is being made (`worker.py`, `github.sync`, at
-    most every `mirror_every_s`), never in the background.
+- **Short-lived deleted branches are lost.** The mirror knows only GitHub's
+  current branches. Since #127 it keeps each branch's last-seen tip under
+  `refs/tuneloop/seen/` (`mirror.SEEN`). Since AL-200 the mirror is on a
+  persistent volume, and every installed organization syncs in the background
+  every `mirror_every_s` (10 minutes; `worker.GitHub.keep_synced`). Lost still:
+  - a branch made and deleted between two syncs;
+  - a branch deleted before the first sync on the persistent volume.
 
-  So a short-lived branch deleted before mining is gone. The only recovery is
-  `plan.shown_refs`. It works when the session's own output printed the branch's
-  commit and the mirror still holds that commit.
+  The only recovery for those is `plan.shown_refs`. It works when the session's
+  own output printed the branch's commit and the mirror still holds that commit.
 - **`origin/*` is GitHub's view, not the developer's.** `image.tips_at` winds each
   branch back to the session's start by commit date (`rev-list --first-parent
   --before`). That is wrong after a force-push or rebase, or when a commit was
