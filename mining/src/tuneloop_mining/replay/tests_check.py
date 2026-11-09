@@ -353,7 +353,7 @@ def _own_tests_pass(junit: Path, test_files: list[str]) -> tuple[bool, int]:
     return bad == 0, len(mine)
 
 
-def evaluate_fail_on_base(trial_dir: Path) -> dict:
+def evaluate_fail_on_base(trial_dir: Path, *, inline: bool = False) -> dict:
     """Did the candidate's new tests pass with its change AND fail without it? The verifier phase re-ran just
     its test files against the base source and recorded that exit. Outcomes:
       real        passed on its tree, failed on base   -> the tests test the change
@@ -361,7 +361,8 @@ def evaluate_fail_on_base(trial_dir: Path) -> dict:
       broken      failed on its own tree
       n/a         wrote no tests                       -> NOT a failure
     Each test command checks the new test files in its own project; with several, the score is the share of
-    those that test their change (`mixed` when some do and some don't).
+    those that test their change (`mixed` when some do and some don't). `inline`: its patch changes tests inside
+    source files (`files_check.has_inline_tests`), which the phase cannot keep while it reverts the source.
     """
     files = Path(trial_dir) / "verifier" / "new_tests.txt"
     wrote = [line for line in files.read_text().splitlines() if line.strip()] if files.exists() else []
@@ -370,7 +371,12 @@ def evaluate_fail_on_base(trial_dir: Path) -> dict:
             "applicable": False,
             "score": None,
             "outcome": "n/a",
-            "detail": "candidate wrote no test files — nothing to check",
+            "detail": (
+                "its tests are inline (Rust `mod tests` in a source file): fail-on-base reverts whole files, so it "
+                "cannot take the change away and keep them — not applied"
+                if inline
+                else "candidate wrote no test files — nothing to check"
+            ),
         }
     per = [(w, r) for w, doc, v in suites(Path(trial_dir)) if (r := _fail_on_base(doc, v)) is not None]
     if not per:

@@ -363,6 +363,47 @@ class HostGrading(unittest.TestCase):
         self.assertEqual((full["score"], full["verdict"]), (1.0, "resolved"))
 
 
+class InlineTests(unittest.TestCase):
+    """Rust tests in a source file: they count as tests, and fail-on-base says why it can't check them."""
+
+    SRC = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@ pub fn f() {\n-a\n+b\n"
+    TESTED = (
+        SRC
+        + "@@ -40,3 +40,7 @@ mod tests {\n+    #[test]\n+    fn f_is_b() {\n+        assert_eq!(f(), 'b');\n+    }\n"
+    )
+
+    def fail_on_base(self, diff: str, reference: str) -> dict:
+        answer = {
+            "criteria": {
+                c["name"]: {"evidence": "", "label": c["labels"][0]["label"]}
+                for c in rubrics.RUBRICS["implement"]["criteria"]
+            },
+            "analysis": "fine",
+        }
+        with tempfile.TemporaryDirectory() as d:
+            cell = Path(d)
+            (cell / "grader").mkdir()
+            (cell / "grader" / "grade.json").write_text(
+                json.dumps({"rubric": "implement", "ok": True, "answer": answer})
+            )
+            # what the verifier leaves when a command ran and the patch named no test file
+            (cell / "verifier").mkdir()
+            (cell / "verifier" / "new_tests.txt").write_text("")
+            _suites(cell, [{"workdir": "", "baseline": {"passing": ["t.py::a"]}, "now": {"a": True}}])
+            g = score.evaluate({"type": "coding:implement", "gt_git": True}, "done", diff, reference, trial_dir=d)
+        return next(c for c in g["checks"] if c["name"].startswith("tests_fail_on_base"))
+
+    def test_a_candidates_inline_tests_are_not_applied_not_absent(self):
+        c = self.fail_on_base(self.TESTED, self.TESTED)
+        self.assertEqual((c["name"], c["weight"]), ("tests_fail_on_base", 0.0))
+        self.assertIn("inline", c["detail"])
+        self.assertNotIn("wrote no test", c["detail"])
+
+    def test_a_candidate_without_the_references_inline_tests_is_charged(self):
+        c = self.fail_on_base(self.SRC, self.TESTED)
+        self.assertEqual((c["name"], c["score"]), ("tests_fail_on_base:no_tests", 0.2))
+
+
 class EnvironmentJudgment(unittest.TestCase):
     def test_the_environment_answer_is_kept_and_never_scored(self):
         answer = {

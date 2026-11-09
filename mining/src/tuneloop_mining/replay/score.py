@@ -192,7 +192,7 @@ def check_tests_fail_on_base(ev: Evidence, args: dict) -> CheckResult:
     trial = ev.scratch.get("trial_dir")
     if not trial:
         return CheckResult("tests_fail_on_base", "deterministic", 1.0, 0.0, True, "no trial dir — not applied")
-    r = tests_check.evaluate_fail_on_base(Path(trial))
+    r = tests_check.evaluate_fail_on_base(Path(trial), inline=files_check.has_inline_tests(ev.diff))
     ev.scratch["fail_on_base"] = r
     if not r["applicable"]:
         # weight 0: an n/a neither helps nor hurts
