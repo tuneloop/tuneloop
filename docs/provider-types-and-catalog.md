@@ -28,7 +28,7 @@ Wire is set per provider, but some hosts serve different models over different w
 
 Model pricing is today a separate `models.json` file keyed on `(price_list, upstream_id)`, with no enforcement that a catalog entry points to an actual price.
 
-Bare model names (users typing `claude --model=claude-opus-5`, or Claude Code subagents naming `claude-opus-5` on their own) have no way to fall back if the provider serving them is down, despite the tier machinery supporting it cleanly.
+Bare model names (users typing `claude --model=claude-opus-5`, or Claude Code subagents naming `claude-opus-5` on their own) have no way to fall back if the provider serving them is down, despite the routing-list machinery supporting it cleanly.
 
 ## Solution
 
@@ -86,7 +86,7 @@ Some hosts serve the *same* model over more than one format, from one base URL a
 }
 ```
 
-**The caller's wire picks the endpoint, never the provider.** A caller whose wire the model is served over is relayed over it untranslated: Claude Code reaches Meta on Messages, Codex reaches it on Responses. Any other caller is translated onto the model's own `wire`, exactly as before. Which provider serves a name, and the order of tier and alias options, are untouched. The classifier names no wire, so it gets the model's own.
+**The caller's wire picks the endpoint, never the provider.** A caller whose wire the model is served over is relayed over it untranslated: Claude Code reaches Meta on Messages, Codex reaches it on Responses. Any other caller is translated onto the model's own `wire`, exactly as before. Which provider serves a name, and the order of routing list and alias options, are untouched. The classifier names no wire, so it gets the model's own.
 
 **What a native relay needs from the type.** Two host facts the translated path never exercised:
 
@@ -154,7 +154,7 @@ aliases:
       - model: bedrock/claude-opus-5
 ```
 
-Shape is identical to `tiers[].options[]`: walk the list, apply capability filter and health cooldown, record fallback in the same way.
+Shape is identical to a routing list (`rules[].models`, `default`; once `tiers[].options[]`): walk the list, apply capability filter and health cooldown, record fallback in the same way.
 
 Fallback predicate: **429, 529, 503, unreachable only**. Not 400, not 401 — those fail the same way on the sibling and fallback would hide a real misconfiguration.
 
@@ -187,7 +187,7 @@ Validation:
 - Every alias has at least one option.
 - Every option names a namespaced id that resolves exactly.
 - An alias id contains no `/`, so it can never shadow a namespaced id.
-- `tiers[].options[]` name namespaced ids, not aliases: a tier's chain is already a fallback chain and should not nest another.
+- Routing lists (`rules[].models`, `default`) name namespaced ids, not aliases: a list is already a fallback chain and should not nest another.
 
 **At publish**, the compiler reports the generated table, e.g.:
 
@@ -477,7 +477,7 @@ The provider creation form becomes:
 
 There is no wire field and no per-model editing form: both are catalog-defined.
 
-The publish view shows the generated alias table (§4) alongside the validation report. Hand-written `aliases:` entries are authored in YAML, same shape as `tiers:`.
+The publish view shows the generated alias table (§4) alongside the validation report. Hand-written `aliases:` entries are authored in YAML, an ordered list as a routing rule's `models:` is.
 
 ## Migration Path
 
@@ -504,7 +504,7 @@ After this change, `org_config_versions` gains a new row when published. Old sna
 - Capability merging: shared catalog entry + per-type override
 - Price resolution: catalog entry → price key → lookup
 - Alias generation: owner by position, `none` / `same_billing` / `any`, disabled models excluded, hand-written alias replaces the generated one
-- Validation: missing prices, alias options naming non-existent ids, alias ids containing `/`, tiers naming aliases, providers without a type
+- Validation: missing prices, alias options naming non-existent ids, alias ids containing `/`, routing lists naming aliases, providers without a type
 
 ## Open Questions / Later Phases
 
@@ -516,7 +516,7 @@ After this change, `org_config_versions` gains a new row when published. Old sna
 
 - **Cache invalidation**: Renaming a provider key (which is part of `CacheScope`) rebuilds prefix caches on first request. Renaming a model id or adding fallback options does not. Document this in the migration guide.
 - **Client-sent ids change**: anyone who configured a client with today's renamed ids (`bedrock-claude-opus-5`, `openai-platform-gpt-5.5`, `opencode-go-glm-5.3`) moves to the namespaced form (`bedrock/claude-opus-5`, …). Claude Code's `/model` picker keeps discovered ids containing `claude` or `anthropic` (≥ 2.1.223), so the namespaced Claude ids still show there.
-- **Validation at publish**: Every detail — missing prices, alias options naming non-existent models, tiers naming aliases, untyped providers — must be caught and reported at publish time, before the compiled config reaches the gateway. This is what the existing validator endpoint does; the schema for the report grows new fields, including the generated alias table.
+- **Validation at publish**: Every detail — missing prices, alias options naming non-existent models, routing lists naming aliases, untyped providers — must be caught and reported at publish time, before the compiled config reaches the gateway. This is what the existing validator endpoint does; the schema for the report grows new fields, including the generated alias table.
 
 ## More types
 
@@ -539,9 +539,9 @@ What was built, and where it departs from or adds to the sections above.
 
 **The control plane stores what the validator returns.** `compile.ts` writes the authored document; the report's `compiled` is the expanded snapshot, and that is the version row. A validator that accepts without returning one is a 503, not a document to store.
 
-**Import converts, on the gateway.** `/internal/config/convert` (`convert.rs`) recognises an untyped provider's type by the host, billing and credential forwarding it states (billing only when written: pre-type files left a forwarded subscription at the metered default), maps its model ids onto catalog ids through their upstream ids, expands globs over the catalog, merges same-type providers naming the same credential, and renames tier options and the classifier to the namespaced id each legacy name reached. A model the catalog does not list is dropped and reported; a provider no type matches is refused naming the nearest. `legacy-config.yaml` converts and validates.
+**Import converts, on the gateway.** `/internal/config/convert` (`convert.rs`) recognises an untyped provider's type by the host, billing and credential forwarding it states (billing only when written: pre-type files left a forwarded subscription at the metered default), maps its model ids onto catalog ids through their upstream ids, expands globs over the catalog, merges same-type providers naming the same credential, and renames routing list entries and the classifier to the namespaced id each legacy name reached. A model the catalog does not list is dropped and reported; a provider no type matches is refused naming the nearest. `legacy-config.yaml` converts and validates.
 
-**The routing template resolves at enable.** Its tiers name bare ids, which a tier may not. Enabling routing rewrites each to `<first provider with it enabled>/<model>`, the owner rule of §4; one nobody serves stays bare, for the validator to name.
+**The routing template resolves at enable.** Its lists name bare ids, which a list may not. Enabling routing rewrites each to `<first provider with it enabled>/<model>`, the owner rule of §4; one nobody serves stays bare, for the validator to name.
 
 **Hand-written aliases and the fallback policy** are stored in `org_aliases` / `org_alias_options` and `org_alias_settings`. Aliases are authored by pasting an `aliases:` section; the policy has a control on the Providers screen.
 
@@ -551,11 +551,11 @@ What was built, and where it departs from or adds to the sections above.
 
 **Authored typed provider.** It takes `id` (defaults to the type's name), `type`, `credential`, `region` (Bedrock only, where it is required) and `models`. Any field the type fixes is refused by name. A typed provider published without a credential is compiled with `optional: true`, so its models answer 403 naming the fix rather than going upstream unauthenticated. Types that forward the caller's own credential (`anthropic-subscription`, `openai-subscription`) are the exception, because there no key is the ordinary setup.
 
-**Whose credential is forwarded.** A caller brings one credential, from one vendor, and no wire says which. So forwarding turns on the provider's type alone. Claude Code's credential (its `claude-cli` user-agent, or the `oauth-2025-04-20` beta) goes only to an `anthropic-subscription`, because an Anthropic subscription is usable from Claude Code alone. Any other client's goes only to an `openai-subscription`. The compiler writes the type into each provider as `provider_type` (not `type`, which marks an authored provider), and a provider without one, whether hand-written or from a snapshot published before 2026-10-19, forwards nobody's. Where a caller's credential is not sent and the provider holds no key of its own, routing treats the option as unavailable and a tier or alias moves to a sibling; named, it is a 403. `chatgpt-account-id` travels only with a forwarded credential. Compile warns about a tier every option of which is such a subscription, since a tier with nothing servable falls back to its head rather than to another tier.
+**Whose credential is forwarded.** A caller brings one credential, from one vendor, and no wire says which. So forwarding turns on the provider's type alone. Claude Code's credential (its `claude-cli` user-agent, or the `oauth-2025-04-20` beta) goes only to an `anthropic-subscription`, because an Anthropic subscription is usable from Claude Code alone. Any other client's goes only to an `openai-subscription`. The compiler writes the type into each provider as `provider_type` (not `type`, which marks an authored provider), and a provider without one, whether hand-written or from a snapshot published before 2026-10-19, forwards nobody's. Where a caller's credential is not sent and the provider holds no key of its own, routing treats the option as unavailable and a list or alias moves to a sibling; named, it is a 403. `chatgpt-account-id` travels only with a forwarded credential. Compile warns about a list every model of which is such a subscription, since a list with nothing servable falls back to its head rather than to another list.
 
 **`routing.bare_alias_fallback`** is consumed by the compiler and removed from `routing:`. A `routing:` section that held nothing else is dropped.
 
-**The alias walk is the tier walk.** `routing::pick_among` serves both. At decision time the gateway skips options the health memo has down (per credential scope), then makes one hop on a refusal `worth_avoiding` accepts (429, 529, 503, unreachable), exactly as a tier does. A 400 or 401 never falls over, and neither does a namespaced id. The body is reshaped for whichever option serves, owner included: a remedy changes the body and not the model, so it is not part of what naming an alias with fallback consents to. (Until 2026-10-09 the owner kept its bytes, which left prod's `qwen3.8-max` -- both hosts declining a mid-conversation `system` -- refusing every Claude Code turn.)
+**The alias walk is the list walk.** `routing::pick_among` serves both. At decision time the gateway skips options the health memo has down (per credential scope), then makes one hop on a refusal `worth_avoiding` accepts (429, 529, 503, unreachable), exactly as a routing list does. A 400 or 401 never falls over, and neither does a namespaced id. The body is reshaped for whichever option serves, owner included: a remedy changes the body and not the model, so it is not part of what naming an alias with fallback consents to. (Until 2026-10-09 the owner kept its bytes, which left prod's `qwen3.8-max` -- both hosts declining a mid-conversation `system` -- refusing every Claude Code turn.)
 
 **Pricing.** `Resolved::price_key()` is the one rule. An explicit `price` wins, and its missing `list` defaults to the provider's list, not `bedrock`, because an explicit key is a vendor name. Without one, Bedrock prices under `bedrock` (unwrapping the inference-profile id) and everything else under its provider's list. Publish checks every model of a namespaced snapshot against that same lookup. The request path, the classifier and the capture row all price through it, so there is no second derivation to drift.
 

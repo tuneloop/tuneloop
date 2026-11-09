@@ -5,6 +5,13 @@ Sources: [PLAN.md](../PLAN.md) §9 M3, `~/projects/newCo-X/docs/smart_router_bri
 is the design for the step PLAN.md's shipping order calls 3, 4 and 5; the three
 building blocks it depends on are built, deployed and measured in shadow.
 
+> **Tiers are superseded** by [tierless-routing.md](tierless-routing.md)
+> (2026-11-09). Rules name ordered model lists, `default` replaces
+> `default_tier`, and a model's rank is its output price, frozen into the
+> snapshot at publish. The reasoning here (escalate-or-hold, the EV arithmetic,
+> the fallbacks) still stands. Where it says tier, the code now says list, and
+> where it compares ranks, it compares prices.
+
 ## 1. What this is
 
 A client that names a model gets that model, byte-for-byte, exactly as today.
@@ -36,6 +43,10 @@ tier, reasoning-state affinity and safe switch points, a permanent holdout arm,
 an L1 cache in front of Redis, `predicted_complexity` and `domain`.
 
 ## 2. The decision
+
+> **Tierless (2026-11-09):** rank is the frozen output price, and an equal
+> price goes to the arithmetic instead of holding by rule. The current table is
+> in [tierless-routing.md § The decision](tierless-routing.md#the-decision).
 
 Two specs disagree and this resolves them. The brief's routing logic holds on a
 warm downgrade except across `plan → implement`; PLAN.md §3 replaces the hold
@@ -616,6 +627,12 @@ Without that, every auto turn is classified and billed twice.
 
 ## 7. Configuration
 
+> **Tierless (2026-11-09):** `tiers`, `default_tier` and `rules[].tier` are
+> gone. `default` and `rules[].models` replace them, and subscription-first is
+> one climb across every list. See [tierless-routing.md § The
+> shape](tierless-routing.md#the-shape) and
+> [§ Fallbacks](tierless-routing.md#fallbacks).
+
 A top-level `routing:` key, alongside the `classifier:` precedent
 (`config.rs:311`).
 
@@ -896,6 +913,11 @@ consequence to know is that a developer who opens the picker mid-session cannot
 get back to auto from it.
 
 ## 8. Failure paths
+
+> **Tierless (2026-11-09):** a fallback stays within the rule's list or the
+> default list. A continuation takes its list from the rules, run on the labels
+> its pin stores. The `route_reason` strings below are unchanged. See
+> [tierless-routing.md § Fallbacks](tierless-routing.md#fallbacks).
 
 Every one has a named fallback and a recorded reason. A routing decision that
 fails silently is worse than one that fails loudly, because the symptom is a
@@ -1520,6 +1542,9 @@ group by 1, 2 order by 3 desc;
 ```
 
 ### R5 — tiers, rules and EV ✅ (mechanism; the savings figure is outstanding)
+
+> **Tierless (2026-11-09):** R5's tiers became model lists ranked by price. See
+> [tierless-routing.md](tierless-routing.md).
 
 The full decision runs and is **served**: the rules choose the tier, escalation
 is applied unconditionally, and the expected-value arithmetic governs the

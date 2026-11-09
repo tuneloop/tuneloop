@@ -133,17 +133,20 @@ ticket (a loose regex). In the 40 sampled:
 - **Arbitration**: `crates/core/src/routing.rs` `arbitrate` (around line
   1680):
   - no pin, a cold cache, or an unmarked one → apply;
-  - climb to a stronger tier → apply, always;
-  - same tier → hold;
-  - drop to a cheaper tier → apply only if the expected value is positive,
-    priced against what the target already holds in cache.
+  - climb to a model with a higher rank price → apply, always;
+  - the same model → hold;
+  - an equal or lower rank price → apply only if the expected value is
+    positive, priced against what the target already holds in cache. An equal
+    price onto the caller's subscription, off a metered model, applies
+    outright (tierless-routing.md).
 - **The pin**: `crates/core/src/pin.rs` `Pin`. It holds `model`, `signals:
   Labels` (`BTreeMap<String, String>`, `signal.rs`), and the conversation's
   token count. It is refreshed on every request that inherits it
   (auto-routing.md, the pin's lifetime).
 - **Route reasons**: `RouteReason` in `routing.rs` (`default_tier`,
   `rule_matched`, `no_rule`, `inherited`, `classifier_skipped`, …).
-  - An unmatched label takes `default_tier` (PR #56).
+  - An unmatched label takes the `default` list, recorded as `default_tier`
+    (PR #56).
   - When no rule reads an `llm` signal, the classifier is skipped
     (signals.md §8).
 - **Costs**:
@@ -168,12 +171,12 @@ ticket (a loose regex). In the 40 sampled:
     signal value with that name.
   - `header` signals don't get it.
 - **Rules may name it**: `match: {complexity: not-enough-data}`. A turn whose
-  label no rule names takes `default_tier`, as any unmatched label does today.
+  label no rule names takes the `default` list, as any unmatched label does today.
 - **Recorded**:
   - the label on the request row's `signals` and on the pin;
   - a new `RouteReason`, `not_enough_data`, when a rule-read signal was
     `not-enough-data` and no rule named it, so these turns can be counted
-    apart from other default-tier turns.
+    apart from other `default_tier` turns.
 - **Which signals count.** Only signals some rule reads keep the turn
   unresolved, matching how the classifier is skipped when no rule reads an
   `llm` signal. A signal no rule reads may stay `not-enough-data`.
@@ -287,7 +290,7 @@ Run these in order; the first gates turning on the second half of the work.
 
 1. **The value.** Schema, prompt line, validator reservation, the
    `not_enough_data` route reason, recording. No re-runs yet: such a turn
-   takes its rule or `default_tier`. Measure 1.
+   takes its rule or the `default` list. Measure 1.
 2. **Rendering.** The open turn's tool results in the classifier's view.
 3. **Re-runs.** Pin state, the N/K schedule, off-path classification, the
    race-safe pin write. Measure 2.

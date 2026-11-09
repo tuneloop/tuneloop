@@ -1,6 +1,8 @@
 # Tier-free routing: rules name models, price ranks them
 
-Status (2026-11-09): design, for implementation on branch `tierless-routing`.
+Status (2026-11-09): implemented on branch `tierless-routing`, all five steps
+of the order of work below. Not merged. See [Implementation
+notes](#implementation-notes) for what the design left open.
 It replaces the tier ladder described in [auto-routing.md](auto-routing.md)
 and [tier-fallback.md](tier-fallback.md). Those keep the reasoning behind
 escalate-or-hold and fallbacks, which this keeps. [Draft routing
@@ -169,7 +171,9 @@ describe.
     - These go: `NoTiers`, `DuplicateTier`, `EmptyTier`, `UnknownDefaultTier`,
       `UnknownRuleTier`, `ModelInTwoTiers` and `EffortUnsupported`.
     - These are renamed: `TierNamesAlias`, `DuplicateTierOption` and
-      `UnservableTierModel`.
+      `UnservableTierModel` became `ListNamesAlias`, `DuplicateListModel`
+      and `UnservableListModel`. An error that names a list gives it as
+      `rule: <index>`, or `null` for the default.
     - `EmptyList` and `MissingRankPrice` are new.
   - `compile.rs`: writes `rank_prices`. Its two subscription warnings are
     rewritten for lists.
@@ -233,11 +237,55 @@ Test first throughout: each step's tests fail before its code exists.
 
 Draft routing configs follow on the same branch.
 
+## Implementation notes
+
+Where the code decided something this design did not say.
+
+- **The same model holds without the arithmetic.** There is nothing to
+  compare, and the row records no EV.
+- **A hold keeps a list.** An EV hold keeps the target's list, so a later
+  divert re-picks within the list the rules chose. A classifier fall-through
+  hold takes the list the header labels pick, since there is no target.
+- **`divert` moves only onto a model that can serve**, unless the current one
+  can't hold the request at all. Then any model that can hold it is better.
+- **A capability move records `tier_incapable`** (`ListIncapable`) wherever
+  it lands, and a health move records `fell_back_in_tier` (`FellBackInList`).
+  On main, a capability move that stayed in its tier recorded
+  `fell_back_in_tier`. It changed because a continuation's list now comes
+  from its labels, so "stayed in the list" no longer says the model came from
+  it.
+- **The rank check runs after resolve** (`check_servable`), so a model that
+  can't be served is reported as unservable, not as unpriced.
+- **The statuslines print `position + 1` over `of`**, e.g. `3/3`: green for
+  the cheapest, red for the dearest.
+- **The check scripts add a rule that never fires** so that the model a
+  session is pinned to has a rank, and so that three prices exist where a
+  check needs a middle one. A model no list names is an orphan, and its pin a
+  miss.
+- **The routing editor validates to show rank prices.** The control plane
+  holds no prices, so it validates the draft on each change and shows the
+  prices from the last check that passed. A draft that fails keeps the
+  previous ones.
+- **Migration 014 converts the rows in SQL**, renumbering positions, and
+  rewrites the template keeping its signals. An organization with no default
+  tier gets an empty default, which publish refuses as `EmptyList`.
+
 ## Open questions
 
 - **Output price as the rank.** A model with cheap output and dear input
-  ranks low. Before step 1, list the configured models whose output order and
-  input order disagree.
+  ranks low. Measured 2026-11-09 against `example-config.yaml`:
+  - None of the models its lists name disagree. They are Claude's haiku,
+    sonnet and opus, which keep the same order by either price.
+  - Across all 53 priced models it enables, 24 pairs disagree. All but one
+    are across vendors, e.g. `claude-haiku-4-5` ($1 in, $5 out) ranks above
+    `glm-5.3` ($1.4, $4.4), and `gpt-5.3-codex` ($1.25, $10) above
+    `qwen3.8-max` ($2, $6). The one within a vendor is `gpt-5.2` ($1.75, $14)
+    above `gpt-5.6-terra` ($2, $12).
+  - What a disagreement costs: a move to the model with the lower output
+    price is EV-gated, and the EV prices input, so its cost is computed
+    correctly. What's lost is only "escalation is never cost-gated" toward
+    the model with the dearer input. Cross-vendor rank was a weak proxy for
+    capability anyway.
 - **A rule that always wins.** "Move to this cheaper model, never hold
   against it" isn't expressible. Add it only if studies show holds on a
   dearer model cost quality.

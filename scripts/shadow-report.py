@@ -199,7 +199,7 @@ def pins(q, since):
     """What migration 009 records: was a decision already in hand?
 
     Three states and not two, which is the whole reason the column is nullable.
-    A MISS routes to the default tier; an UNAVAILABLE table must hold instead,
+    A MISS routes to the default; an UNAVAILABLE table must hold instead,
     because doing the former on a Redis blip would move every in-flight
     conversation at once. Collapsing them would hide exactly that.
     """
@@ -241,22 +241,20 @@ def pins(q, since):
     print("  turns -- legitimate -- unless it outruns how often that happens.")
 
     print("\n  how much traffic is routed, and where does it land?\n")
-    # R2's own number. Everything lands on the default tier by construction
-    # until R5, so what this says today is how much traffic is on the routed
-    # id at all -- the rollout figure, not a distribution.
+    # R2's own number: how much traffic is on the routed id at all, and what
+    # it was served on. No tier column: routing names models
+    # (docs/tierless-routing.md), and `route_tier` is no longer written.
     rows = q(f"""
-        select coalesce(route_tier, '(named)'),
-               coalesce(route_model, model_requested, '-'),
-               coalesce(route_reason, '-'),
+        select coalesce(route_model, model_requested, '-'),
+               coalesce(route_reason, '(named)'),
                count(*),
                round(100.0 * count(*) / sum(count(*)) over (), 1)
         from requests
         where received_at >= '{since}'
-        group by 1, 2, 3 order by 4 desc limit 12
+        group by 1, 2 order by 3 desc limit 12
     """)
-    table(["TIER", "MODEL", "REASON", "N", "PCT"], rows, ["<", "<", "<", ">", ">"])
-    print("\n  Every routed row reads `default_tier` until R5 computes a real")
-    print("  one. A routed row with no reason at all would be the bug: the")
+    table(["MODEL", "REASON", "N", "PCT"], rows, ["<", "<", ">", ">"])
+    print("\n  A routed row with no reason at all would be the bug: the")
     print("  decision was taken and not written down.")
 
 

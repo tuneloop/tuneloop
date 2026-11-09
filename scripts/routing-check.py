@@ -5,12 +5,12 @@ R3's claim is that turn kinds route differently: a continuation and a
 suggestion call serve on whatever the turn was already decided onto, while a
 developer ask and an own-lineage harness call take a decision of their own.
 The failure it guards against is a *silent cost increase* -- routing a
-`NextPromptSuggestion` to a cheap tier forks a second copy of the conversation
+`NextPromptSuggestion` to a cheap model forks a second copy of the conversation
 and pays to rebuild a median 57k-token prefix, once per user turn, which
 surfaces as "auto is more expensive than Opus" and is very hard to attribute.
 
-**The branch table is only observable where the pin differs from the default
-tier**, and on the shipped config it never does: `default_tier` is t3, so every
+**The branch table is only observable where the pin differs from the
+default**, and on the shipped config it never does: the default is Opus, so every
 decision is Opus and every pin names Opus. A check run that way cannot fail.
 So this one creates the difference deliberately, by the same route a developer
 would: the session opens on an explicitly named model, which pins it, and then
@@ -33,14 +33,16 @@ criterion asks for that comparison *in a real session*; §11 records the query.
 
 **R5 adds the rules and the expected-value arithmetic**, and the same "it has to
 be able to fail" problem arrives a second time. §11 says so directly: *"This has
-to be checked on tiers that differ, or it cannot fail: on the shipped config
+to be checked on models that differ, or it cannot fail: on the shipped config
 every decision is Opus, so a rule that never fires is indistinguishable from one
-that does."* Three tiers are configured here and all three are reached, by three
-different routes:
+that does."* Three models are reached here, by three different routes:
 
-  security monitor -> t1   a `harness_prompt` rule, no classifier involved
-  plan ask         -> t3   a `task_type` rule, escalating past the incumbent
-  harness thread   -> t3   no rule matches, and `default_tier` is the safe tier
+  security monitor -> haiku   a `harness_prompt` rule, no classifier involved
+  plan ask         -> opus    a `task_type` rule, escalating past the incumbent
+  harness thread   -> opus    no rule matches, and the default is the safe list
+
+Rank is each model's output price, which `router publish` writes into the
+snapshot (docs/tierless-routing.md): haiku, sonnet and opus in that order.
 
 The arithmetic is checked on **one pair of asks that differ only in what the
 classifier called them**, which is what makes the EV branch observable rather
@@ -238,7 +240,7 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
                         # Both fields: the tool schema marks them required and sets
                         # `additionalProperties: false`, so a mock answering with
                         # `task_type` alone is a `parse` failure and every routed
-                        # assertion below falls through to the default tier.
+                        # assertion below falls through to the default.
                         "input": {"task_type": label, "complexity": COMPLEXITY},
                     },
                 ],
@@ -459,32 +461,32 @@ CONFIG = """classifier:
 
 routing:
   model_id: tuneloop-auto
-  default_tier: t3
+  default: [claude-opus-5]
   horizon_calls: 3
   output_tokens_per_call: 350
   # Stated rather than defaulted, because the R8 phase below rests on it: the
   # two steps there are half a second apart, so both fall inside one cooldown
   # and the second never re-probes. This is the shipped seed.
   health_cooldown_ms: 60000
-  tiers:
-    # Two options, because the fallback is only observable on a tier that has
-    # somewhere to fall back *to* -- the same "it has to be able to fail"
-    # problem the pin and the rules each hit above.
-    - id: t1
-      options: [{{model: claude-haiku-4-5}}, {{model: claude-haiku-4-5-backup}}]
-    - id: t2
-      options: [{{model: claude-sonnet-5}}]
-    - id: t3
-      options: [{{model: claude-opus-5}}]
   rules:
     # No classifier runs for these, so the kind the harness named is the only
     # thing there is to match on. `harness_thread` is deliberately absent.
+    #
+    # Two models where haiku is named, because the fallback is only observable
+    # on a list that has somewhere to fall back *to* -- the same "it has to be
+    # able to fail" problem the pin and the rules each hit above.
     - match: {{harness_prompt: [security_monitor, conversation_title]}}
-      tier: t1
+      models: [claude-haiku-4-5, claude-haiku-4-5-backup]
     - match: {{task_type: [coding:explore]}}
-      tier: t1
+      models: [claude-haiku-4-5, claude-haiku-4-5-backup]
     - match: {{task_type: [coding:plan]}}
-      tier: t3
+      models: [claude-opus-5]
+    # Never fires: the mock classifier answers only explore and plan. It lists
+    # sonnet, which the session is opened on and later re-pinned to, so that a
+    # pin on it has a rank to be inherited and compared by -- a model no list
+    # names is an orphan, and its pin a miss.
+    - match: {{task_type: [coding:implement]}}
+      models: [claude-sonnet-5]
 
 providers:
   - id: anthropic
@@ -493,13 +495,13 @@ providers:
     api_key_env: MOCK_ANTHROPIC_KEY
     models:
       # The window is declared here for the same reason the shipped config
-      # declares it: it is the only model in this ladder that is not 1M, and it
-      # is what makes the long-context beta come off on the way to t1.
+      # declares it: it is the only model listed here that is not 1M, and it
+      # is what makes the long-context beta come off on the way to it.
       - id: claude-haiku-4-5
         max_input_tokens: 200000
       - claude-sonnet-5
       - claude-opus-5
-      # The sibling t1 falls back onto. A distinct gateway id *and* a distinct
+      # The sibling haiku falls back onto. A distinct gateway id *and* a distinct
       # upstream name, so the mock can refuse one while answering the other and
       # the row still says which served. The dated alias prices identically to
       # the undated one (`pricing.rs` resolves both), which is what keeps the EV
@@ -594,7 +596,7 @@ def main():
     failures = []
     try:
         # The session opens on an explicitly named model, which is what leaves a
-        # pin naming something other than the default tier. Everything after
+        # pin naming something other than the default. Everything after
         # this is `tuneloop-auto`, so every later row is the router's answer.
         #
         # The sleep after each is the capture task: the pin is written there,
@@ -603,7 +605,7 @@ def main():
         # agent's next call waits for the previous answer -- but a script can
         # outrun it.
         # Order is load-bearing, and only one arrangement tests anything. The
-        # `fresh ask` re-pins the lineage to the default tier -- that is the
+        # `fresh ask` re-pins the lineage away from sonnet -- that is the
         # point of it -- so everything meant to inherit `claude-sonnet-5` has to
         # run before it. Neither the suggestion, the monitor nor `count_tokens`
         # pins, so they can sit between the two asks without disturbing either.
@@ -684,12 +686,12 @@ def main():
         #                 fall back onto, so the 429 reaches the client and
         #                 leaves a row naming the option that refused, which is
         #                 the whole of R7. One hop is still one hop: two calls,
-        #                 not a walk down the tier.
+        #                 not a walk down the list.
         cold = len(RECEIVED)
         RATE_LIMITED.add("claude-haiku-4-5")
         recovered = [("t1 fell over", monitor(), MESSAGES), ("t1 avoided", monitor(), MESSAGES)]
         run(recovered)
-        # Now both options refuse, and the tier has nowhere left to go. The
+        # Now both models refuse, and the list has nowhere left to go. The
         # sibling's refusal states its reset; haiku's above did not -- so one
         # memo ends up holding two cooldowns that differ by two orders of
         # magnitude, which is the whole of R10.
@@ -752,14 +754,14 @@ def main():
         ]
         failures += [
             not check(
-                "and on the tier that model belongs to, not the default",
-                row["continuation"].get("route_tier") == "t2",
-                str(row["continuation"].get("route_tier")),
+                "and stays on that model, not the default",
+                row["continuation"].get("route_model") == "claude-sonnet-5",
+                str(row["continuation"].get("route_model")),
             )
         ]
 
         # R3's exit criterion. Both reference gateways send this to the cheapest
-        # tier unconditionally, which on this traffic is a cost *increase*.
+        # model unconditionally, which on this traffic is a cost *increase*.
         failures += [
             not check(
                 "a suggestion call rides the developer's model",
@@ -795,9 +797,9 @@ def main():
         ]
 
         print("\n── what decides ──────────────────────────────────")
-        # By this point the lineage is already on t1, and this ask classifies to
-        # t1 as well -- so §2's middle branch applies: equal rank holds. It is
-        # still a *decision*, which is what the two assertions below separate
+        # By this point the lineage is already on haiku, and this ask's rule
+        # names haiku as well -- so there is nothing to move to and it holds. It
+        # is still a *decision*, which is what the two assertions below separate
         # from an inherit. Getting this wrong in the other direction would be a
         # router that re-applies its own answer every turn and reports a fresh
         # decision each time.
@@ -824,7 +826,7 @@ def main():
         ]
         failures += [
             not check(
-                "and a rule naming the tier it is already on holds",
+                "and a rule naming the model it is already on holds",
                 served["fresh ask"] == "claude-haiku-4-5"
                 and row["fresh ask"].get("route_reason") == "inherited"
                 and row["fresh ask"].get("predicted_model") == "claude-haiku-4-5",
@@ -834,7 +836,7 @@ def main():
             )
         ]
         # The other half of the harness split. It reads a 125KB system prompt of
-        # its own, identical every time, so one cache build on a cheap tier pays
+        # its own, identical every time, so one cache build on a cheap model pays
         # for hundreds of calls -- and it must not ride the developer's model.
         failures += [
             not check(
@@ -851,21 +853,21 @@ def main():
             )
         ]
 
-        print("\n── R5: the rules, on tiers that differ ───────────")
+        print("\n── R5: the rules, on models that differ ──────────")
         # §7's largest single thing R5 has to get right. An own-lineage harness
         # call is never classified, so it reaches the rules with no `task_type`
         # and nothing a task rule could read -- 34% of captured requests, which
-        # without a rule of their own would land on `default_tier`, which is
-        # Opus, for the class that belongs on the cheapest tier always.
+        # without a rule of their own would land on the default, which is Opus,
+        # for the class that belongs on the cheapest model always.
         failures += [
             not check(
-                "a security monitor reaches the upstream on t1",
+                "a security monitor reaches the upstream on haiku",
                 served["security monitor"] == "claude-haiku-4-5"
-                and row["security monitor"].get("route_tier") == "t1"
+                and row["security monitor"].get("route_model") == "claude-haiku-4-5"
                 and row["security monitor"].get("route_reason") == "rule_matched",
                 "{} / {} / {}".format(
                     served["security monitor"],
-                    row["security monitor"].get("route_tier"),
+                    row["security monitor"].get("route_model"),
                     row["security monitor"].get("route_reason"),
                 ),
             )
@@ -883,14 +885,15 @@ def main():
                 ),
             )
         ]
-        # The kind §7 leaves without a rule on purpose. `default_tier` is the
-        # *safe* tier, and a compaction turn is exactly where guessing cheap is
+        # The kind §7 leaves without a rule on purpose. The default is the
+        # *safe* list, and a compaction turn is exactly where guessing cheap is
         # expensive.
         failures += [
             not check(
-                "a harness thread falls through to default_tier",
-                served["harness thread"] == "claude-opus-5" and row["harness thread"].get("route_tier") == "t3",
-                "{} / {}".format(served["harness thread"], row["harness thread"].get("route_tier")),
+                "a harness thread falls through to the default",
+                served["harness thread"] == "claude-opus-5"
+                and row["harness thread"].get("route_model") == "claude-opus-5",
+                "{} / {}".format(served["harness thread"], row["harness thread"].get("route_model")),
             )
         ]
         failures += [
@@ -1073,10 +1076,9 @@ def main():
         # of that claim: three steps left three rows, not five.
         failures += [
             not check(
-                "the row names the sibling that served, in the same tier",
-                row["t1 fell over"].get("route_tier") == "t1"
-                and row["t1 fell over"].get("route_model") == "claude-haiku-4-5-backup",
-                "{} / {}".format(row["t1 fell over"].get("route_tier"), row["t1 fell over"].get("route_model")),
+                "the row names the sibling that served, from the same list",
+                row["t1 fell over"].get("route_model") == "claude-haiku-4-5-backup",
+                str(row["t1 fell over"].get("route_model")),
             )
         ]
         # §8: a routing decision that fails silently is worse than one that fails
@@ -1163,7 +1165,7 @@ def main():
         # R7's half, and the prerequisite for everything above it: a refused
         # routed request used to return early and leave nothing behind, so the
         # one failure class this feature targets was the one class with no rows.
-        # It is reached here only once the tier has genuinely run out.
+        # It is reached here only once the list has genuinely run out.
         failures += [
             not check(
                 "a refusal with nowhere left to go reaches the client",
@@ -1268,8 +1270,8 @@ def main():
         print("\n── the 1M beta, against a 200K rung ──────────────")
         RATE_LIMITED.clear()
         beta_start = len(RECEIVED)
-        # `coding:explore` routes to t1, `coding:plan` to t3 -- the two rules at
-        # the top of this config. Same session, same beta list, different rung.
+        # `coding:explore` routes to haiku, `coding:plan` to opus -- two of the
+        # rules in this config. Same session, same beta list, different model.
         post(
             turn("tuneloop-auto", ask("what does this repo do")),
             path=MESSAGES,

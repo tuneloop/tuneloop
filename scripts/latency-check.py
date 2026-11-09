@@ -27,7 +27,7 @@ it reports a flattering number. Two cases are forced rather than waited for:
                             was already on, and says `classifier_timeout`
 
 The second is the one worth the machinery. A fall-through that quietly took the
-default tier instead of holding would serve a plausible model, return a 200, and
+default instead of holding would serve a plausible model, return a 200, and
 move every conversation at once the day the classifier slowed down.
 
 Usage:  scripts/latency-check.py          (builds nothing; run cargo build --release first)
@@ -270,15 +270,15 @@ def main():
 
 routing:
   model_id: tuneloop-auto
-  default_tier: t2
-  tiers:
-    - id: t1
-      options: [{{model: claude-haiku-4-5}}]
-    - id: t2
-      options: [{{model: claude-sonnet-5}}]
+  default: [claude-sonnet-5]
   rules:
     - match: {{task_type: [coding:plan]}}
-      tier: t2
+      models: [claude-sonnet-5]
+    # Never fires: the mock classifier answers only `coding:plan`. It lists
+    # haiku, which the named requests pin, so the slow turn below has a ranked
+    # model to hold -- a model no list names is an orphan, and its pin a miss.
+    - match: {{task_type: [coding:explore]}}
+      models: [claude-haiku-4-5]
 
 providers:
   - id: anthropic
@@ -323,7 +323,7 @@ providers:
     failures = []
     try:
         # Order is load-bearing. Each named request re-pins the lineage to
-        # `claude-haiku-4-5`, which is *not* the default tier -- so a routed
+        # `claude-haiku-4-5`, which is *not* the default -- so a routed
         # request that decides and one that holds land on visibly different
         # models. Without that difference the fall-through case could not fail.
         #
@@ -347,7 +347,7 @@ providers:
             # it is the one class that reaches the decision branch and still
             # gets no classifier call. It is also the class that matters -- on
             # captured traffic these outnumber real asks four to one, and their
-            # tier is already deterministic from `harness_prompt_kind`, so
+            # route is already deterministic from `harness_prompt_kind`, so
             # spending a Haiku call to learn what a string match already said
             # would quadruple the classifier bill for nothing.
             (
@@ -363,7 +363,7 @@ providers:
                 },
             ),
             # Re-pin to haiku, so the fall-through below has something to hold
-            # that differs from the default tier.
+            # that differs from the default.
             ("named again", ask("claude-haiku-4-5", "hi")),
             ("routed, slow classifier", ask("tuneloop-auto", "plan the migration " + SLOW_MARKER)),
         ]
@@ -457,19 +457,9 @@ providers:
 
         failures += [
             not check(
-                "the upstream was asked for the tier's model, not the routed id",
+                "the upstream was asked for the rule's model, not the routed id",
                 served["routed"] == "claude-sonnet-5",
                 f"upstream saw {RECEIVED_MODELS}",
-            )
-        ]
-        # `default_tier` is t2 and t1 is listed first, on purpose: a router that
-        # took "the first tier" instead of "the configured default" would send
-        # claude-haiku-4-5 here and pass a laxer check.
-        failures += [
-            not check(
-                "the default tier decided it, not the first one",
-                routed.get("route_tier") == "t2",
-                str(routed.get("route_tier")),
             )
         ]
         failures += [
@@ -480,7 +470,7 @@ providers:
             )
         ]
         # From R5 the rules are consulted and this config has one for
-        # `coding:plan` -- naming t2, which is *also* the default tier. The
+        # `coding:plan` -- naming sonnet, which is *also* the default. The
         # model is therefore identical either way and only this column says
         # which happened, which is the entire argument for having it.
         failures += [
@@ -498,8 +488,8 @@ providers:
         failures += [
             not check(
                 "a named request records no decision",
-                r.get("route_model") is None and r.get("route_tier") is None,
-                "{} / {}".format(r.get("route_tier"), r.get("route_model")),
+                r.get("route_model") is None and r.get("route_reason") is None,
+                "{} / {}".format(r.get("route_model"), r.get("route_reason")),
             )
         ]
 
@@ -616,7 +606,7 @@ providers:
             )
         ]
         # R4 recorded the label and did not spend it; R5 spends it. `coding:plan`
-        # names t2 here, which is also the default tier, so the tier cannot tell
+        # names sonnet here, which is also the default, so the model cannot tell
         # the two apart and the reason is the whole signal. This assertion read
         # `default_tier` through R4 and the comment beside it said R5's arrival
         # would be visible here. It was.
@@ -630,7 +620,7 @@ providers:
 
         print("\n── the deadline fires, and the turn holds ─────────")
         # The expensive failure to get wrong, and the reason this case is forced
-        # rather than waited for: a fall-through that took the default tier
+        # rather than waited for: a fall-through that took the default
         # would serve a plausible model, return a 200, and move every
         # conversation at once the day the classifier slowed down.
         failures += [
@@ -646,11 +636,6 @@ providers:
                 served["routed, slow classifier"] == "claude-haiku-4-5"
                 and slow.get("route_model") == "claude-haiku-4-5",
                 "upstream saw {}, row says {}".format(served["routed, slow classifier"], slow.get("route_model")),
-            )
-        ]
-        failures += [
-            not check(
-                "and on that model's tier, not the default", slow.get("route_tier") == "t1", str(slow.get("route_tier"))
             )
         ]
         failures += [
@@ -715,7 +700,7 @@ providers:
         ]
         # `no_rule` rather than `default_tier`: this config has no
         # `harness_prompt` rule, so the monitor named a kind, consulted the
-        # rules and matched none. The tier is the same; the reason is not.
+        # rules and matched none. The model is the same; the reason is not.
         failures += [
             not check(
                 "an own-lineage harness call decided without paying for one",
