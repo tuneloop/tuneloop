@@ -6,6 +6,11 @@ This document is design only — nothing here is built. It assumes
 auto-routing.md's R5 (rules + EV) and R6 (turn shadow off) are done, and picks
 up as R7.
 
+> **Tiers are superseded** by [tierless-routing.md](tierless-routing.md)
+> (2026-11-09). A tier's `options` became a rule's `models` or the `default`
+> list, and the fallback within a list works as described here. §3.8 and §3.11
+> note what changed.
+
 ## 1. What this is
 
 A tier may list more than one option. When the first cannot serve — rate
@@ -145,6 +150,10 @@ produces neither a fallback nor a row.
 
 ### 3.8 A model in two tiers corrupts `rank_of`, and rank is what R5 is made of
 
+> **Tierless (2026-11-09):** this no longer applies. Rank comes from a model's
+> price, not from where it is listed, so a model may sit in any number of lists
+> and `ModelInTwoTiers` is gone.
+
 `tier_of` (`routing.rs:1114`) is first-tier-wins, `rank_of` (`routing.rs:1131`)
 reads through it, and `check` (`routing.rs:656-717`) does not reject the
 duplicate. Put `claude-sonnet-5` in both t2 and t3 as a fallback and the lineage
@@ -178,6 +187,11 @@ comment, because a reliability measure that quietly degrades output is the kind
 of thing nobody looks for.
 
 ### 3.11 A tier mixing credential modes moves money
+
+> **Tierless (2026-11-09):** a list can still mix credential modes, and it
+> fails over the same way. Subscription-first is now one rule: the cheapest
+> subscription model priced at or above the pick, across every list. See
+> [tierless-routing.md § Fallbacks](tierless-routing.md#fallbacks).
 
 `t3: [claude-opus-5, bedrock-claude-opus-5]` fails over from the developer's
 Anthropic subscription to the org's AWS bill on a rate limit — arguably the most

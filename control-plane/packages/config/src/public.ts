@@ -29,8 +29,8 @@ import type {
   ModelRow,
   ProviderRow,
   RoutingRow,
+  ListModelRow,
   RuleRow,
-  TierRow,
 } from './rows'
 import { credentialKeyVersion, sealedLegs, type CredentialKind, type Sealed } from './sealed'
 
@@ -57,7 +57,7 @@ export interface ConfigRowsView {
   aliases: AliasRow[]
   bareAliasFallback: BareAliasFallback
   routing: RoutingRow | null
-  tiers: TierRow[]
+  defaultModels: ListModelRow[]
   rules: RuleRow[]
 }
 

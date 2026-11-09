@@ -211,20 +211,6 @@ export function Usage() {
  * gap is the honest shape of the data -- so this fills the axis itself and
  * knows it did.
  */
-/**
- * Tiers are ordinal -- cheapest up to the default -- so they take one hue,
- * light to dark, rather than categorical colours. Validated for adjacent-step
- * separation (ΔE ≥ 16, normal and CVD) against the surface; every segment is
- * also direct-labelled, so no tier is told apart by colour alone.
- */
-const TIER_RAMP = ['#7cc4a2', '#23946a', '#0a4d36'] as const
-
-function tierColor(index: number, count: number): string {
-  const last = TIER_RAMP.length - 1
-  const step = count <= 1 ? last : Math.round((index * last) / (count - 1))
-  return TIER_RAMP[Math.min(step, last)] ?? '#0a4d36'
-}
-
 function percent(part: number, whole: number): string {
   return whole > 0 ? `${Math.round((part / whole) * 100)}%` : '—'
 }
@@ -245,8 +231,6 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
       </Card>
     )
   }
-  const tiers = auto.byTier.map((t, i) => ({ ...t, color: tierColor(i, auto.byTier.length) }))
-  const colorOf = new Map(tiers.map((t) => [t.tier, t.color]))
   const d = auto.decisions
   return (
     <Card>
@@ -259,23 +243,10 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
       <CardBody className="flex flex-col gap-6">
         <SavingsTiles savings={auto.savings} />
 
-        <div className="flex flex-col gap-2">
-          <ShareBar label="Requests" tiers={tiers} value={(t) => t.requests} total={auto.requests} />
-          <ShareBar label="Cost" tiers={tiers} value={(t) => t.costUsd} total={auto.costUsd} />
-          <div className="flex flex-wrap gap-x-5 gap-y-1 pl-[72px] text-xs text-muted-fg">
-            {tiers.map((t) => (
-              <span key={t.tier} className="flex items-center gap-1.5">
-                <span className="inline-block size-2.5 rounded-[2px]" style={{ background: t.color }} />
-                <span className="font-mono text-fg">{t.tier}</span>
-                {percent(t.requests, auto.requests)} of requests · {percent(t.costUsd, auto.costUsd)} of cost
-              </span>
-            ))}
-          </div>
-        </div>
-
+        {/* By the model served: there are no tiers to break it down by
+            (docs/tierless-routing.md). */}
         <Table
           columns={[
-            { label: 'Tier' },
             { label: 'Model' },
             { label: 'Requests', numeric: true },
             { label: 'Share', numeric: true },
@@ -283,10 +254,6 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
             { label: 'Share', numeric: true },
           ]}
           rows={auto.byModel.map((m) => [
-            <span className="flex items-center gap-1.5 font-mono text-xs">
-              <span className="inline-block size-2.5 rounded-[2px]" style={{ background: colorOf.get(m.tier) }} />
-              {m.tier}
-            </span>,
             <span className="font-mono text-xs">{m.model}</span>,
             compact(m.requests),
             percent(m.requests, auto.requests),
@@ -298,12 +265,12 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
         <div>
           <div className="mb-2 text-[12px] uppercase tracking-[0.06em] text-muted-fg">How it decided</div>
           <TileGrid>
-            <Tile label="Rule matched" value={compact(d.ruleMatched)} sub="a routing rule picked the tier" />
-            <Tile label="No rule matched" value={compact(d.noRule)} sub="classified, sent to the default tier" />
+            <Tile label="Rule matched" value={compact(d.ruleMatched)} sub="a routing rule named the models" />
+            <Tile label="No rule matched" value={compact(d.noRule)} sub="classified, sent to the default" />
             <Tile
               label="Not enough data"
               value={compact(d.notEnoughData)}
-              sub="the ask pointed at something not yet read; sent to the default tier"
+              sub="the ask pointed at something not yet read; sent to the default"
             />
             <Tile
               label="Inherited"
@@ -343,43 +310,6 @@ function SavingsTiles({ savings: v }: { savings: UsageAuto['savings'] }) {
         sub={`against ${money(v.actualUsd)} actual, over ${compact(v.requests)} priced requests`}
       />
     </TileGrid>
-  )
-}
-
-/**
- * One 100% bar, a segment per tier, with a 2px surface gap between segments.
- * Requests and cost sit on two bars of the same length rather than one axis:
- * the point is that a tier's share of one differs from its share of the other.
- */
-function ShareBar<T extends { tier: string; color: string }>({
-  label,
-  tiers,
-  value,
-  total,
-}: {
-  label: string
-  tiers: T[]
-  value: (t: T) => number
-  total: number
-}) {
-  return (
-    <div className="flex items-center gap-3">
-      <span className="w-[60px] shrink-0 text-xs text-muted-fg">{label}</span>
-      <div className="flex h-5 flex-1 gap-[2px] overflow-hidden rounded-[4px] bg-muted">
-        {total > 0
-          ? tiers
-              .filter((t) => value(t) > 0)
-              .map((t) => (
-                <div
-                  key={t.tier}
-                  className="h-full transition-opacity hover:opacity-85"
-                  style={{ width: `${(value(t) / total) * 100}%`, background: t.color }}
-                  title={`${t.tier} · ${percent(value(t), total)} of ${label.toLowerCase()}`}
-                />
-              ))
-          : null}
-      </div>
-    </div>
   )
 }
 
@@ -581,7 +511,7 @@ function RequestList({ days }: { days: number }) {
             <span className="whitespace-nowrap text-xs text-muted-fg">{new Date(r.receivedAt).toLocaleString()}</span>,
             <span className="flex flex-wrap items-center gap-1">
               <span className="font-mono text-xs">{r.model ?? '—'}</span>
-              {r.routeTier && <Badge tone="primary">{r.routeTier}</Badge>}
+              {r.routeReason && <Badge tone="primary">{r.routeReason}</Badge>}
               {r.taskType && <Badge>{r.taskType}</Badge>}
             </span>,
             r.clientAborted ? (

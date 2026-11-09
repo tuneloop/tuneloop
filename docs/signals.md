@@ -283,6 +283,11 @@ Every load-time guarantee survives:
 
 ### Two rules of equal coverage, and a hole that is already open
 
+> **Tierless (2026-11-09):** the fix below shipped before lists did. Equal
+> coverage on two different lists is refused as `AmbiguousRules`. Rules naming
+> the same list, meaning the same models in the same order, are not compared.
+> See [tierless-routing.md](tierless-routing.md).
+
 `check_comparable` asks whether either rule's coverage is a subset of the
 other's. For **equal** sets both answers are yes, so the pair is accepted. Then
 `by_rules` picks with `min_by_key(breadth)` (`routing.rs:1372`), the breadths
@@ -487,6 +492,10 @@ rather than mis-parse, because a mangled field is served for a full
 `MIN_PIN_TTL_MS` of a rolling deploy
 (`an_older_decoder_reads_a_miss_rather_than_a_mangled_field`, `pin.rs:589`).
 
+> **Tierless (2026-11-09):** the scripts now read `rank.position rank.of`.
+> `tier` stays in the response as `null` for copies that still read it, for
+> the reason this paragraph gives. See [tierless-routing.md](tierless-routing.md).
+
 **`/v1/route` keeps its field names even though the columns go**, and the
 asymmetry is deliberate. The statusline scripts read it as named JSON fields —
 `json_fields state model task_type predicted_complexity tier.id tier.rank
@@ -562,6 +571,9 @@ routing:
     - match: {repo: ["acme/infra"], complexity: [open-ended]}
       tier: t3
 ```
+
+> **Tierless (2026-11-09):** rules now name `models: [...]` in place of
+> `tier:`. See [tierless-routing.md § The shape](tierless-routing.md#the-shape).
 
 `signals:` is top-level rather than nested under `classifier:`, because a
 `header` signal has nothing to do with a classifier. One new refusal follows

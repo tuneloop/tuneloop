@@ -1,6 +1,6 @@
 /**
  * A text input that completes `provider/model` ids from the models enabled
- * here: a tier's comma-separated models, and the classifier's one.
+ * here: a list's comma-separated models, and the classifier's one.
  *
  * It stays a text input. Anything can be typed, and the gateway's validator
  * decides at publish what is valid, as it does for every other field; the list

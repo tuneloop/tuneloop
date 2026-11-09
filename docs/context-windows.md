@@ -21,13 +21,13 @@ as the precedent. §6's gateway-side 413 stays a follow-up.
 
 ## 1. What this is
 
-Models in the tier list do not have the same context window. Haiku 4.5 is 200K
+Models in the routing lists do not have the same context window. Haiku 4.5 is 200K
 and has no 1M variant; Sonnet 5, Opus 5 and Fable 5.1 run at 1M. Nothing in the
 router asks whether the model it picked can hold the conversation it is about to
-be sent, so a session past 200K routed to t1 is a guaranteed upstream 400.
+be sent, so a session past 200K routed to Haiku is a guaranteed upstream 400.
 
-**In scope** — a per-turn size measurement, a filter that drops tier options too
-small to hold it, cross-tier escalation when the pinned model stops fitting, and
+**In scope** — a per-turn size measurement, a filter that drops listed models too
+small to hold it, escalation to the default list when the pinned model stops fitting, and
 advertising both `tuneloop-auto` and `tuneloop-auto[1m]`.
 
 **Out of scope, deliberately** — compaction, summarisation and any other
@@ -38,7 +38,7 @@ and reactive recovery from an upstream context-length error (§8).
 
 The gateway has never seen this fail, and the reason is a decision already taken
 rather than luck. `registry.rs:226` advertises the routed id **without** a `[1m]`
-suffix, whatever the tier models carry, and says why:
+suffix, whatever the listed models carry, and says why:
 
 > a routed request's real window is whatever the tier it lands on has — which
 > can change per turn. Under-claiming makes the client compact earlier than it
@@ -214,23 +214,23 @@ logic. Adding a size to `Demands` is free: the parse already happened and
 So the cost model does not change. What changes is behaviour, and that is where
 the work is.
 
-### `divert` does not escalate across tiers
+### `divert` does not leave its list
 
 `Routing::resolve` runs `divert` (`routing.rs:1754`) last and on every branch,
 and the module doc says why: most of the table holds rather than chooses, so a
-fallback wired only into tier selection would leave every continuation to
+fallback wired only into list selection would leave every continuation to
 discover the failure itself. That is exactly the property a window check needs —
-and `divert` only re-picks **within** `route.tier`.
+and `divert` only re-picks **within** `route.list`.
 
 The decide path gets escalation free: `route_to` (`routing.rs:1792`) → `pick`
-returns `None` → `default_route(RouteReason::TierIncapable)` (`routing.rs:1606`),
-which jumps straight to `default_tier`. **That is the correct target and not a
-compromise**, because the ladder order for windows is not the price ladder: t2's
-Bedrock option is 200K unless flagged `context_1m`, so a one-rung t1→t2 hop can
-land on another 200K model. The safe tier is also the 1M tier.
+returns `None` → `default_route(RouteReason::ListIncapable)` (`routing.rs:1606`),
+which jumps straight to the `default` list. **That is the correct target and not a
+compromise**, because window order is not price order: a Bedrock Sonnet is
+200K unless flagged `context_1m`, so a hop to the next price up can land on
+another 200K model. The safe default is also the 1M list.
 
 The inherit path — every continuation — gets none of it. Teaching `divert` to
-escalate across tiers is the one piece of genuinely new routing behaviour here.
+leave its list for the default is the one piece of genuinely new routing behaviour here.
 
 ### It must be a one-way ratchet
 
@@ -251,7 +251,7 @@ should be expected.
 ### The terminus
 
 `default_route` is documented as the terminus that must not recurse: a request
-the default tier also declines is sent anyway and allowed to fail upstream, on
+the default list also declines is sent anyway and allowed to fail upstream, on
 the reasoning that being refused by the provider beats a gateway with no model
 to name. Sound for capability refusals.
 
@@ -267,9 +267,9 @@ Both `tuneloop-auto` and `tuneloop-auto[1m]` are served.
 
 **The suffix changes nothing about eligibility.** There is one filter and it runs
 per turn against the measured size: any model whose window holds *this turn* is
-eligible. A 40K session on `tuneloop-auto[1m]` has every tier eligible, t1
-included, and routes exactly as `tuneloop-auto` would. The suffix is not a
-tier restriction.
+eligible. A 40K session on `tuneloop-auto[1m]` has every listed model eligible,
+Haiku included, and routes exactly as `tuneloop-auto` would. The suffix is not a
+model restriction.
 
 What it does is two things, neither of them a routing rule:
 
@@ -288,7 +288,7 @@ That is not a problem. It is the same conclusion §7 opens with, arrived at
 structurally rather than by choice: there is one filter, it runs per turn
 against the measured size, and it is correct for both spellings *because* it
 never learns which one it is serving. A design that tried to make the suffix a
-tier restriction could not have been implemented anyway.
+model restriction could not have been implemented anyway.
 
 `strip_1m_suffix` (`registry.rs:349`) already exists and is applied in `resolve`,
 noting that Claude Code documents stripping the suffix itself but a client
@@ -308,8 +308,8 @@ Two consequences to expect rather than fix:
 - `tuneloop-auto[1m]` contains neither `claude` nor `anthropic`, so Claude
   Code's `/model` picker will not surface it — the same as `tuneloop-auto`
   today. `--model` and settings still work.
-- Under `[1m]`, sessions are *expected* to run past 200K, so a cheap-tier
-  lineage crossing out of t1 becomes the **common path rather than the edge
+- Under `[1m]`, sessions are *expected* to run past 200K, so a lineage on a
+  cheap 200K model crossing out of it becomes the **common path rather than the edge
   case**. The §6 ratchet has to be solid before `[1m]` is safe to advertise;
   the two are not independently shippable in that order.
 
@@ -327,7 +327,7 @@ trivial first turn carries it too.
 That is not a second channel for the routing decision. Anything derived from it
 would be exactly the per-id behaviour the subsection above rules out, arrived at
 by a different route, and it would be wrong for the same reason — §7 opens by
-saying the suffix is not a tier restriction, and a beta that pinned every `[1m]`
+saying the suffix is not a model restriction, and a beta that pinned every `[1m]`
 session to a 1M-capable model would make it one, permanently, for a 12K turn.
 
 It reached us as a 400. On 2026-09-21 a `tuneloop-auto[1m]` session opened with
@@ -397,7 +397,7 @@ putting it in settings either way.
 **`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `[1m]` do not compose.** With `[1m]` in
 the id the env var is reportedly ignored unless `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`
 is *also* set. A developer wanting a window that is neither 200K nor 1M — which
-is every developer, once the honest answer is "whatever tier holds you" — has to
+is every developer, once the honest answer is "whatever model holds you" — has to
 set two variables and drop the suffix. Worth knowing before we recommend either.
 
 **`DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` is actively dangerous here.** The
@@ -456,4 +456,4 @@ the references actually shipped:
    `[1m]` suffix. Claude Code strips it, so this holds for free on that client —
    the test is for the defensive strip in `routes` (§7) and for any client that
    does not strip, and it is the cheapest way to stop the suffix quietly
-   becoming a tier restriction it cannot be.
+   becoming a model restriction it cannot be.

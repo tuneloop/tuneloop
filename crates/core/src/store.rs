@@ -681,7 +681,6 @@ impl Store {
         all.push(&record.turn_id);
         all.push(&record.pin_hit);
         all.push(&record.pin_model);
-        all.push(&record.route_tier);
         all.push(&record.route_model);
         all.push(&record.route_reason);
         all.push(&record.predicted_model);
@@ -696,7 +695,7 @@ impl Store {
         all.push(&record.classifier_cost_usd);
         all.push(&failover);
         all.push(&failover_status);
-        // $67 and on: appended, matching the column list -- see the comment on
+        // $66 and on: appended, matching the column list -- see the comment on
         // `INSERT`.
         all.push(&record.org_id);
         all.push(&remedies_applied);
@@ -1530,7 +1529,9 @@ insert into requests (
     cost_basis,
     turn_kind, harness_prompt_kind, cache_warmth, cache_prefix_tokens,
     turn_id, pin_hit, pin_model,
-    route_tier, route_model, route_reason, predicted_model, target_prefix_tokens,
+    -- `route_tier` is no longer written (docs/tierless-routing.md): the column
+    -- stays for the rows that hold one.
+    route_model, route_reason, predicted_model, target_prefix_tokens,
     -- Written here only when the **request path** classified this turn. Left
     -- null otherwise, which is exactly what schedules the row for the offline
     -- worker: its claim predicate is `classifier_status is null`. The worker
@@ -1540,9 +1541,9 @@ insert into requests (
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status,
     -- Appended, not placed beside `key_prefix` where it belongs logically.
-    -- The parameter list below is a 34-element array followed by 36 `push`
+    -- The parameter list below is a 34-element array followed by 35 `push`
     -- calls, so a column inserted anywhere but the end renumbers every
-    -- placeholder after it by hand -- across a `values` list of 70 that are
+    -- placeholder after it by hand -- across a `values` list of 69 that are
     -- matched to their columns by position alone and by nothing the compiler
     -- can check. Append is the one edit that cannot silently shift a value
     -- into the wrong column; every column since has been added here.
@@ -1565,14 +1566,14 @@ insert into requests (
     $44,
     $45, $46, $47, $48,
     $49, $50, $51,
-    $52, $53, $54, $55, $56,
-    $57, $58, $59, $60, $61,
-    $62, $63, $64,
-    $65, $66,
+    $52, $53, $54, $55,
+    $56, $57, $58, $59, $60,
+    $61, $62, $63,
+    $64, $65,
+    $66,
     $67,
     $68,
-    $69,
-    $70
+    $69
 )
 on conflict (id) do nothing
 ";
@@ -1613,9 +1614,9 @@ mod tests {
         );
     }
 
-    /// `INSERT` matches values to columns by **position alone**, over 70 of
+    /// `INSERT` matches values to columns by **position alone**, over 69 of
     /// them, with nothing the compiler can check in between: `insert` builds a
-    /// 34-element array and then pushes 36 more, and the statement lists its
+    /// 34-element array and then pushes 35 more, and the statement lists its
     /// columns in a separate string entirely.
     ///
     /// The failure this guards is quiet. A column added in the middle shifts

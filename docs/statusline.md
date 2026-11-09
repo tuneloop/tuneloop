@@ -11,6 +11,11 @@ on auto-routing's R0–R5, which are done, and on nothing in tier-fallback.
 **S4 — `predicted_complexity` joined the line** once auto-routing R6 gave the
 pin a second label; see the note at the end of §5.
 
+> **Tierless (2026-11-09):** `/v1/route` returns `rank: {position, of}` in
+> place of `tier: {id, rank, of}`, which is now always `null`. Both statuslines
+> print the rank as `position + 1` over `of`, so `3/3` is the dearest of three
+> prices. See [tierless-routing.md](tierless-routing.md) and §3.3's note.
+
 ## 1. What this is
 
 A Claude Code statusline that names the model auto-routing chose, the task type
@@ -134,6 +139,11 @@ reasoning either. Building the endpoint is the difference between the two
 designs, not an accident of ours.
 
 ### 3.3 The tier is derived at read time, which is the only way to keep §3's promise
+
+> **Tierless (2026-11-09):** the rank is still derived at read time, now from
+> the snapshot's frozen `rank_prices`. It is the pinned model's position among
+> the distinct prices its config names. A model no list names has no rank, and
+> the line shows none. See [tierless-routing.md](tierless-routing.md).
 
 `pin.rs`'s module doc says the tier is deliberately not stored. The reason holds
 here: a tier is a config fact, and a pin outliving a config edit would name a

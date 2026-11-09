@@ -28,12 +28,12 @@
 # lib would break the main statusline along with this one.
 #
 # **No colour, deliberately, unlike the main line.** `statusline.sh` colours
-# the tier with an ANSI escape because `statusLine`'s stdout is a terminal
+# the rank with an ANSI escape because `statusLine`'s stdout is a terminal
 # string Claude Code prints as-is. Whether `subagentStatusLine`'s `content`
 # field gets the same treatment is untested — the probe that confirmed the
 # join key never exercised a real override. A raw escape code rendered as
-# literal text is worse than a plain tier id, so this ships plain until that
-# is confirmed. Reinstating colour, if confirmed safe, is `tier_colour()` from
+# literal text is worse than a plain `1/3`, so this ships plain until that
+# is confirmed. Reinstating colour, if confirmed safe, is `rank_colour()` from
 # `statusline.sh` and one line here.
 
 AUTO_MODEL_ID="${TUNELOOP_AUTO_MODEL_ID:-tuneloop-auto}"
@@ -222,10 +222,10 @@ write_line() {
 # joined to the task's own label by the caller instead, so a task with no
 # label still reads correctly on its own.
 render_suffix() {
-  local response="$1" state model task complexity tier_id fields
+  local response="$1" state model task complexity position of fields
 
   fields=$(printf '%s' "$response" \
-    | json_fields state model task_type predicted_complexity tier.id)
+    | json_fields state model task_type predicted_complexity rank.position rank.of)
   if [ -z "$fields" ]; then
     printf '%s' "$LINE_UNAVAILABLE"
     return 0
@@ -236,7 +236,8 @@ render_suffix() {
     IFS= read -r model
     IFS= read -r task
     IFS= read -r complexity
-    IFS= read -r tier_id
+    IFS= read -r position
+    IFS= read -r of
   } <<EOF
 $fields
 EOF
@@ -253,8 +254,10 @@ EOF
   fi
 
   local line="$MARK → $model"
-  if [ -n "$tier_id" ]; then
-    line="$line · $tier_id"
+  # The model's place among the configuration's distinct prices, cheapest
+  # first: `1/3`. Absent for a model no list names.
+  if [ -n "$position" ] && [ -n "$of" ]; then
+    line="$line · $((position + 1))/$of"
   fi
   if [ -n "$task" ]; then
     if [ -n "$complexity" ]; then

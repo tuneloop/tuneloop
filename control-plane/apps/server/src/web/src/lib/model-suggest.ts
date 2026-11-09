@@ -1,7 +1,7 @@
 /**
  * Completing a `provider/model` id from the models an organization has enabled.
  *
- * A tier's models are one comma-separated line, so what is completed is the
+ * A list's models are one comma-separated line, so what is completed is the
  * entry under the caret, not the whole value; the classifier's model is a line
  * with one entry, and the same rules hold. Pure, so `ModelInput` is only keys
  * and focus.
@@ -59,7 +59,7 @@ const fold = (s: string) => s.toLowerCase().replace(/[._-]/g, '-')
 /**
  * The choices that complete `text`, in the order given: every word typed must
  * appear in the id, in any order. `taken` -- the list's other entries -- is
- * left out, since a tier naming a model twice is refused.
+ * left out, since a list naming a model twice is refused.
  */
 export function suggest(choices: ModelChoice[], text: string, taken: string[]): ModelChoice[] {
   const words = fold(text).split(/\s+/).filter(Boolean)

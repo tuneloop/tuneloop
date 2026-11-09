@@ -11,7 +11,7 @@ What is specific to `agent_id` is the failure mode a unit test with a fake
 one thing worth a real gateway for is proving that a main thread and a
 subagent sharing a `session_id` land at two different keys rather than one
 overwriting the other. So this check routes *both* under the same session,
-gives them different task types so they land on different tiers, and asserts
+gives them different task types so they land on different models, and asserts
 each is readable only under its own `agent_id`.
 
 Usage:  scripts/subagent-statusline-check.py   (cargo build --release first,
@@ -140,28 +140,25 @@ class MockAnthropic(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-# The same ladder as statusline-check.py's, for the same reason: t1 default,
-# t3 only on the plan marker -- neither first nor last would be the one
-# arrangement where a wrong rank and a right one read the same.
+# The same lists as statusline-check.py's, for the same reason: haiku the
+# default, opus only on the plan marker, sonnet listed so there are three prices
+# -- anywhere else would be an arrangement where a wrong rank and a right one
+# read the same.
 CONFIG = """classifier:
   model: bedrock-claude-haiku-4-5
   timeout_ms: 5000
 
 routing:
   model_id: tuneloop-auto
-  default_tier: t1
+  default: [claude-haiku-4-5]
   horizon_calls: 3
   output_tokens_per_call: 350
-  tiers:
-    - id: t1
-      options: [{{model: claude-haiku-4-5}}]
-    - id: t2
-      options: [{{model: claude-sonnet-5}}]
-    - id: t3
-      options: [{{model: claude-opus-5}}]
   rules:
     - match: {{task_type: [coding:plan]}}
-      tier: t3
+      models: [claude-opus-5]
+    # Never fires: the mock classifier answers only plan and explore.
+    - match: {{task_type: [coding:implement]}}
+      models: [claude-sonnet-5]
 
 providers:
   - id: anthropic
@@ -319,9 +316,9 @@ def main():
     failures = []
     try:
         # --- the round trip, both halves of one session -----------------------
-        # The main thread, unmarked -- lands on the default tier, t1.
+        # The main thread, unmarked -- lands on the default, haiku.
         post(routed_turn("look around the auth module"))
-        # The subagent, marked -- escalates to t3. Same `session_id`, different
+        # The subagent, marked -- escalates to opus. Same `session_id`, different
         # `agent_id`, so if the key folded to `session_id` alone this would
         # overwrite the main thread's pin instead of writing a second one.
         post(routed_turn(PLAN_MARKER + ": plan the migration"), agent_id=AGENT_ID)
@@ -360,9 +357,9 @@ def main():
         ]
         failures += [
             not check(
-                "the subagent's tier reflects its own escalation",
-                (sub_pin or {}).get("tier", {}).get("id") == "t3",
-                "{}".format((sub_pin or {}).get("tier")),
+                "the subagent's rank reflects its own escalation",
+                ((sub_pin or {}).get("rank") or {}).get("position") == 2,
+                "{}".format((sub_pin or {}).get("rank")),
             )
         ]
 
@@ -393,8 +390,8 @@ def main():
         failures += [not check("and names the model that actually served it", sub_served in content, f"{content!r}")]
         failures += [
             not check(
-                "and carries the tier and task type, same as the main line",
-                "t3" in content and "coding:plan/" + COMPLEXITY in content,
+                "and carries the rank and task type, same as the main line",
+                "3/3" in content and "coding:plan/" + COMPLEXITY in content,
                 f"{content!r}",
             )
         ]

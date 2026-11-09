@@ -205,9 +205,9 @@ pub enum ValidationError {
     BadAliases {
         message: String,
     },
-    /// A tier option naming an alias rather than a `provider/model` id.
-    TierNamesAlias {
-        tier: String,
+    /// A listed model naming an alias rather than a `provider/model` id.
+    ListNamesAlias {
+        rule: Option<usize>,
         model: String,
         message: String,
     },
@@ -287,29 +287,18 @@ pub enum ValidationError {
         message: String,
     },
 
-    NoTiers {
+    /// A list with no model in it. `rule` is the rule's index, or null for
+    /// `default` -- the same reading every `rule` field below has when it is
+    /// optional.
+    EmptyList {
+        rule: Option<usize>,
         message: String,
     },
-    DuplicateTier {
-        tier: String,
-        message: String,
-    },
-    EmptyTier {
-        tier: String,
-        message: String,
-    },
-    EffortUnsupported {
-        tier: String,
-        effort: String,
-        message: String,
-    },
-    UnknownDefaultTier {
-        tier: String,
-        message: String,
-    },
-    UnknownRuleTier {
-        rule: usize,
-        tier: String,
+    /// A listed model with no entry in `rank_prices`. Compiling writes one for
+    /// every listed model the price table covers, so this is a model the
+    /// table does not.
+    MissingRankPrice {
+        model: String,
         message: String,
     },
     UnknownSignal {
@@ -346,19 +335,13 @@ pub enum ValidationError {
         model: String,
         message: String,
     },
-    ModelInTwoTiers {
-        model: String,
-        first: String,
-        second: String,
-        message: String,
-    },
-    DuplicateTierOption {
-        tier: String,
+    DuplicateListModel {
+        rule: Option<usize>,
         model: String,
         message: String,
     },
-    UnservableTierModel {
-        tier: String,
+    UnservableListModel {
+        rule: Option<usize>,
         model: String,
         wire: String,
         reason: String,
@@ -620,20 +603,11 @@ fn from_routing_error(err: RoutingError) -> ValidationError {
     let message = err.to_string();
     use RoutingError as E;
     match err {
-        E::NoTiers => ValidationError::NoTiers { message },
-        E::DuplicateTier(tier) => ValidationError::DuplicateTier { tier, message },
-        E::EmptyTier(tier) => ValidationError::EmptyTier { tier, message },
-        E::EffortUnsupported { tier, effort } => ValidationError::EffortUnsupported {
-            tier,
-            effort,
+        E::EmptyList(list) => ValidationError::EmptyList {
+            rule: rule_of(list),
             message,
         },
-        E::UnknownDefaultTier(tier) => ValidationError::UnknownDefaultTier { tier, message },
-        E::UnknownRuleTier { index, tier } => ValidationError::UnknownRuleTier {
-            rule: index,
-            tier,
-            message,
-        },
+        E::MissingRankPrice { model } => ValidationError::MissingRankPrice { model, message },
         E::UnknownSignal { index, name, .. } => ValidationError::UnknownSignal {
             rule: index,
             name,
@@ -676,38 +650,36 @@ fn from_routing_error(err: RoutingError) -> ValidationError {
         E::ModelIdIsAProviderModel(model) => {
             ValidationError::ModelIdIsAProviderModel { model, message }
         }
-        E::TierNamesAlias { tier, model, .. } => ValidationError::TierNamesAlias {
-            tier,
+        E::ListNamesAlias { list, model, .. } => ValidationError::ListNamesAlias {
+            rule: rule_of(list),
             model,
             message,
         },
-        E::ModelInTwoTiers {
-            model,
-            first,
-            second,
-        } => ValidationError::ModelInTwoTiers {
-            model,
-            first,
-            second,
-            message,
-        },
-        E::DuplicateTierOption { tier, model } => ValidationError::DuplicateTierOption {
-            tier,
+        E::DuplicateListModel { list, model } => ValidationError::DuplicateListModel {
+            rule: rule_of(list),
             model,
             message,
         },
-        E::UnservableTierModel {
-            tier,
+        E::UnservableListModel {
+            list,
             model,
             wire,
             source,
-        } => ValidationError::UnservableTierModel {
-            tier,
+        } => ValidationError::UnservableListModel {
+            rule: rule_of(list),
             model,
             wire: wire.to_string(),
             reason: source.to_string(),
             message,
         },
+    }
+}
+
+/// A list as a form names it: the rule's index, or null for `default`.
+fn rule_of(list: crate::routing::List) -> Option<usize> {
+    match list {
+        crate::routing::List::Default => None,
+        crate::routing::List::Rule(index) => Some(index),
     }
 }
 
@@ -1103,7 +1075,7 @@ mod tests {
                 .iter()
                 .any(|m| m.get("supports_effort").is_some_and(|v| v == false)));
 
-            assert!(document["routing"]["tiers"].is_array());
+            assert!(document["routing"]["default"].is_array());
             assert!(document["classifier"]["model"].is_string());
         }
 
@@ -1184,14 +1156,26 @@ mod tests {
             }],
             "routing": {
                 "model_id": "tuneloop-auto",
-                "default_tier": "t3",
-                "tiers": [
-                    { "id": "t1", "options": [{ "model": "claude-haiku-4-5" }] },
-                    { "id": "t3", "options": [{ "model": "claude-opus-5" }] },
-                ],
-                "rules": [],
+                "default": ["claude-opus-5"],
+                "rules": [rule(json!({ "task_type": ["coding:explore"] }), "claude-haiku-4-5")],
             },
         })
+    }
+
+    /// [`base`], as compiling answers with it: the document as sent, plus
+    /// the rank of each listed model, read from the provider's price list.
+    fn base_compiled() -> Value {
+        let output = |model| {
+            crate::pricing::price_for("anthropic", model)
+                .expect("the table prices it")
+                .output
+        };
+        let mut compiled = base();
+        compiled["routing"]["rank_prices"] = json!({
+            "claude-haiku-4-5": output("claude-haiku-4-5"),
+            "claude-opus-5": output("claude-opus-5"),
+        });
+        compiled
     }
 
     /// Edit the base document through a closure, which reads better than
@@ -1226,8 +1210,9 @@ mod tests {
             ValidationReport {
                 ok: true,
                 errors: vec![],
-                // Untyped, so it comes back as sent, with no alias table.
-                compiled: Some(base()),
+                // Untyped, so it comes back as sent, with no alias table --
+                // and ranked, which is the one field compiling always writes.
+                compiled: Some(base_compiled()),
                 aliases: vec![],
                 warnings: vec![],
             }
@@ -1366,99 +1351,98 @@ mod tests {
         }
     }
 
-    // ---- the tier ladder ------------------------------------------------
+    // ---- the lists ---------------------------------------------------------
 
+    /// `rule` names the list: a rule's index, or null for `default`.
     #[test]
-    fn routing_with_no_tiers_is_refused() {
-        let document = with(|d| routing(d)["tiers"] = json!([]));
-        assert!(matches!(refusal(document), ValidationError::NoTiers { .. }));
+    fn an_empty_list_is_refused_naming_which() {
+        let document = with(|d| routing(d)["default"] = json!([]));
+        match refusal(document) {
+            ValidationError::EmptyList { rule, .. } => assert_eq!(rule, None),
+            other => panic!("expected EmptyList, got {other:?}"),
+        }
+
+        let document = with(|d| routing(d)["rules"][0]["models"] = json!([]));
+        match refusal(document) {
+            ValidationError::EmptyList { rule, .. } => assert_eq!(rule, Some(0)),
+            other => panic!("expected EmptyList, got {other:?}"),
+        }
     }
 
+    /// A list entry is a bare model id, so `effort:` has nowhere to go and an
+    /// object is refused as the document not parsing, with its path.
     #[test]
-    fn two_tiers_may_not_share_an_id() {
+    fn a_list_entry_carrying_effort_is_refused_where_it_stands() {
         let document = with(|d| {
-            routing(d)["tiers"] = json!([
-                { "id": "t1", "options": [{ "model": "claude-haiku-4-5" }] },
-                { "id": "t1", "options": [{ "model": "claude-opus-5" }] },
-            ]);
-            routing(d)["default_tier"] = json!("t1");
+            routing(d)["rules"][0]["models"][0] =
+                json!({ "model": "claude-haiku-4-5", "effort": "high" });
         });
         match refusal(document) {
-            ValidationError::DuplicateTier { tier, .. } => assert_eq!(tier, "t1"),
-            other => panic!("expected DuplicateTier, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_tier_with_no_options_is_refused() {
-        let document = with(|d| routing(d)["tiers"][0]["options"] = json!([]));
-        match refusal(document) {
-            ValidationError::EmptyTier { tier, .. } => assert_eq!(tier, "t1"),
-            other => panic!("expected EmptyTier, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn effort_on_a_tier_option_is_refused_and_says_why() {
-        let document = with(|d| routing(d)["tiers"][0]["options"][0]["effort"] = json!("high"));
-        match refusal(document) {
-            ValidationError::EffortUnsupported {
-                tier,
-                effort,
-                message,
-            } => {
-                assert_eq!(tier, "t1");
-                assert_eq!(effort, "high");
-                // The prose is the reason this carries `message` at all: that
-                // effort is part of the cache key is not recoverable from a
-                // tier id and the word "high".
-                assert!(message.contains("cache"), "{message}");
+            ValidationError::Parse { path, .. } => {
+                assert!(path.starts_with("routing.rules[0]"), "{path}")
             }
-            other => panic!("expected EffortUnsupported, got {other:?}"),
+            other => panic!("expected Parse, got {other:?}"),
         }
     }
 
+    /// Published tiered snapshots stop loading; a person pasting one is told
+    /// which field the gateway no longer reads.
     #[test]
-    fn a_default_tier_that_is_not_a_tier_is_refused() {
-        let document = with(|d| routing(d)["default_tier"] = json!("t9"));
-        match refusal(document) {
-            ValidationError::UnknownDefaultTier { tier, .. } => assert_eq!(tier, "t9"),
-            other => panic!("expected UnknownDefaultTier, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_model_may_appear_in_at_most_one_tier() {
+    fn the_tiered_shape_is_refused_naming_its_field() {
         let document = with(|d| {
-            routing(d)["tiers"][0]["options"] = json!([{ "model": "claude-opus-5" }]);
+            routing(d)["default_tier"] = json!("t3");
         });
         match refusal(document) {
-            ValidationError::ModelInTwoTiers {
-                model,
-                first,
-                second,
-                ..
-            } => {
-                assert_eq!(model, "claude-opus-5");
-                assert_eq!(first, "t1");
-                assert_eq!(second, "t3");
+            ValidationError::Parse { message, .. } => {
+                assert!(message.contains("default_tier"), "{message}")
             }
-            other => panic!("expected ModelInTwoTiers, got {other:?}"),
+            other => panic!("expected Parse, got {other:?}"),
         }
     }
 
+    /// What `ModelInTwoTiers` used to refuse: rank is price now, and a model
+    /// has one wherever it is listed.
     #[test]
-    fn a_tier_may_not_list_one_model_twice() {
+    fn a_model_may_appear_in_several_lists() {
         let document = with(|d| {
-            routing(d)["tiers"][0]["options"] =
-                json!([{ "model": "claude-haiku-4-5" }, { "model": "claude-haiku-4-5" }]);
+            routing(d)["default"] = json!(["claude-opus-5", "claude-haiku-4-5"]);
+        });
+        let report = validate(document);
+        assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
+    fn a_list_may_not_name_one_model_twice() {
+        let document = with(|d| {
+            routing(d)["rules"][0]["models"] = json!(["claude-haiku-4-5", "claude-haiku-4-5"]);
         });
         match refusal(document) {
-            ValidationError::DuplicateTierOption { tier, model, .. } => {
-                assert_eq!(tier, "t1");
+            ValidationError::DuplicateListModel { rule, model, .. } => {
+                assert_eq!(rule, Some(0));
                 assert_eq!(model, "claude-haiku-4-5");
             }
-            other => panic!("expected DuplicateTierOption, got {other:?}"),
+            other => panic!("expected DuplicateListModel, got {other:?}"),
+        }
+    }
+
+    /// The compiler ranks every listed model the price table covers, so a
+    /// listed model it cannot rank is one the table has no rate for -- refused
+    /// at publish, naming it, rather than loaded with no place in the order.
+    #[test]
+    fn a_listed_model_the_price_table_does_not_cover_is_refused() {
+        let document = with(|d| {
+            d["providers"][0]["models"]
+                .as_array_mut()
+                .expect("a list")
+                .push(json!("nonesuch-9"));
+            routing(d)["rules"][0]["models"] = json!(["nonesuch-9"]);
+        });
+        match refusal(document) {
+            ValidationError::MissingRankPrice { model, message } => {
+                assert_eq!(model, "nonesuch-9");
+                assert!(message.contains("price table"), "{message}");
+            }
+            other => panic!("expected MissingRankPrice, got {other:?}"),
         }
     }
 
@@ -1479,40 +1463,26 @@ mod tests {
     }
 
     #[test]
-    fn a_tier_naming_a_model_nobody_serves_is_refused() {
+    fn a_list_naming_a_model_nobody_serves_is_refused() {
         let document = with(|d| {
-            routing(d)["tiers"][0]["options"] = json!([{ "model": "glm-5.3" }]);
+            routing(d)["rules"][0]["models"] = json!(["glm-5.3"]);
         });
         match refusal(document) {
-            ValidationError::UnservableTierModel {
-                tier, model, wire, ..
+            ValidationError::UnservableListModel {
+                rule, model, wire, ..
             } => {
-                assert_eq!(tier, "t1");
+                assert_eq!(rule, Some(0));
                 assert_eq!(model, "glm-5.3");
                 assert_eq!(wire, "anthropic_messages");
             }
-            other => panic!("expected UnservableTierModel, got {other:?}"),
+            other => panic!("expected UnservableListModel, got {other:?}"),
         }
     }
 
     // ---- rules -----------------------------------------------------------
 
-    fn rule(matches: Value, tier: &str) -> Value {
-        json!({ "match": matches, "tier": tier })
-    }
-
-    #[test]
-    fn a_rule_naming_a_tier_that_is_not_configured_is_refused() {
-        let document = with(|d| {
-            routing(d)["rules"] = json!([rule(json!({ "task_type": ["coding:plan"] }), "t9")]);
-        });
-        match refusal(document) {
-            ValidationError::UnknownRuleTier { rule, tier, .. } => {
-                assert_eq!(rule, 0);
-                assert_eq!(tier, "t9");
-            }
-            other => panic!("expected UnknownRuleTier, got {other:?}"),
-        }
+    fn rule(matches: Value, model: &str) -> Value {
+        json!({ "match": matches, "models": [model] })
     }
 
     #[test]
@@ -1542,7 +1512,8 @@ mod tests {
         ];
         for (dimension, name, extract) in cases {
             let document = with(|d| {
-                routing(d)["rules"] = json!([rule(json!({ dimension: [name] }), "t1")]);
+                routing(d)["rules"] =
+                    json!([rule(json!({ dimension: [name] }), "claude-haiku-4-5")]);
             });
             let error = refusal(document);
             let got = extract(&error)
@@ -1553,7 +1524,7 @@ mod tests {
 
     #[test]
     fn a_rule_that_matches_on_nothing_is_refused() {
-        let document = with(|d| routing(d)["rules"] = json!([rule(json!({}), "t1")]));
+        let document = with(|d| routing(d)["rules"] = json!([rule(json!({}), "claude-haiku-4-5")]));
         match refusal(document) {
             ValidationError::EmptyMatch { rule, .. } => assert_eq!(rule, 0),
             other => panic!("expected EmptyMatch, got {other:?}"),
@@ -1574,7 +1545,7 @@ mod tests {
                     // endpoint exists to stop a form guessing at.
                     "harness_prompt": ["security_monitor"],
                 }),
-                "t1",
+                "claude-haiku-4-5",
             )]);
         });
         match refusal(document) {
@@ -1590,8 +1561,11 @@ mod tests {
         // nothing to arbitrate with.
         let document = with(|d| {
             routing(d)["rules"] = json!([
-                rule(json!({ "task_type": ["coding:implement"] }), "t1"),
-                rule(json!({ "complexity": ["routine"] }), "t3"),
+                rule(
+                    json!({ "task_type": ["coding:implement"] }),
+                    "claude-haiku-4-5"
+                ),
+                rule(json!({ "complexity": ["routine"] }), "claude-opus-5"),
             ]);
         });
         match refusal(document) {
@@ -1612,10 +1586,13 @@ mod tests {
     fn overlapping_rules_are_fine_when_one_is_strictly_narrower() {
         let document = with(|d| {
             routing(d)["rules"] = json!([
-                rule(json!({ "task_type": ["coding:implement"] }), "t3"),
+                rule(
+                    json!({ "task_type": ["coding:implement"] }),
+                    "claude-opus-5"
+                ),
                 rule(
                     json!({ "task_type": ["coding:implement"], "complexity": ["trivial"] }),
-                    "t1",
+                    "claude-haiku-4-5",
                 ),
             ]);
         });
@@ -1837,7 +1814,7 @@ mod tests {
         let document = with(|d| {
             routing(d)["rules"] = json!([rule(
                 json!({ "complexity": [vocabulary.reserved_signal_value] }),
-                "t1"
+                "claude-haiku-4-5"
             )]);
         });
         let report = validate(document);
@@ -1849,7 +1826,8 @@ mod tests {
         for (dimension, names) in [("harness_prompt", &vocabulary.harness_prompt)] {
             for name in names.iter() {
                 let document = with(|d| {
-                    routing(d)["rules"] = json!([rule(json!({ dimension: [name] }), "t1")]);
+                    routing(d)["rules"] =
+                        json!([rule(json!({ dimension: [name] }), "claude-haiku-4-5")]);
                 });
                 let report = validate(document);
                 assert!(report.ok, "{dimension} `{name}` was refused: {report:?}");
@@ -1903,15 +1881,10 @@ mod tests {
             "routing": {
                 "bare_alias_fallback": "any",
                 "model_id": "tuneloop-auto",
-                "default_tier": "t3",
-                "tiers": [
-                    { "id": "t1", "options": [{ "model": "anthropic/claude-haiku-4-5" }] },
-                    { "id": "t3", "options": [
-                        { "model": "anthropic/claude-opus-5" },
-                        { "model": "bedrock/claude-opus-5" },
-                    ] },
+                "default": ["anthropic/claude-opus-5", "bedrock/claude-opus-5"],
+                "rules": [
+                    { "match": { "task_type": ["coding:explore"] }, "models": ["anthropic/claude-haiku-4-5"] },
                 ],
-                "rules": [],
             },
             "providers": [
                 {
@@ -1975,9 +1948,9 @@ mod tests {
         ));
 
         doc["classifier"] = json!({ "kind": "decision", "model": "typesafe/jev-1.13" });
-        doc["routing"]["tiers"][0]["options"] = json!([{ "model": "typesafe/jev-1.13" }]);
+        doc["routing"]["rules"][0]["models"] = json!(["typesafe/jev-1.13"]);
         let report = validate(doc);
-        assert!(!report.ok, "a decision model in a tier: {report:?}");
+        assert!(!report.ok, "a decision model in a list: {report:?}");
     }
 
     /// Jev is served by TypeSafe directly, and an OpenRouter type serving only
@@ -2016,15 +1989,15 @@ mod tests {
         // each caller's, and the classifier has no caller.
         doc["classifier"] = json!({ "model": "bedrock/claude-opus-5" });
         doc["routing"]["rules"] = json!([
-            { "match": { "task_type": ["strategy"] }, "tier": "t3" },
-            { "match": { "task_type": ["model_training"] }, "tier": "t1" },
+            { "match": { "task_type": ["strategy"] }, "models": ["anthropic/claude-opus-5"] },
+            { "match": { "task_type": ["model_training"] }, "models": ["anthropic/claude-haiku-4-5"] },
         ]);
         let report = validate(doc.clone());
         assert!(report.ok, "{report:?}");
 
         // ...and the edited list is what is checked, not merely accepted: a
         // value neither list has is still refused, naming the edited values.
-        doc["routing"]["rules"] = json!([{ "match": { "task_type": ["knitting"] }, "tier": "t3" }]);
+        doc["routing"]["rules"] = json!([{ "match": { "task_type": ["knitting"] }, "models": ["anthropic/claude-opus-5"] }]);
         match refusal(doc) {
             ValidationError::UnknownSignalValue { message, .. } => {
                 assert!(message.contains("strategy"), "{message}")
@@ -2040,8 +2013,7 @@ mod tests {
     fn not_enough_data_is_matchable_and_not_definable() {
         let mut doc = typed();
         doc["classifier"] = json!({ "model": "bedrock/claude-opus-5" });
-        doc["routing"]["rules"] =
-            json!([{ "match": { "complexity": ["not-enough-data"] }, "tier": "t3" }]);
+        doc["routing"]["rules"] = json!([{ "match": { "complexity": ["not-enough-data"] }, "models": ["anthropic/claude-opus-5"] }]);
         let report = validate(doc.clone());
         assert!(report.ok, "{report:?}");
 
@@ -2096,18 +2068,37 @@ mod tests {
         );
     }
 
-    /// A tier's chain is already a fallback chain; nesting an alias's inside it
-    /// would make the order a request is tried in depend on two tables.
+    /// A list is already a fallback chain; nesting an alias's inside it would
+    /// make the order a request is tried in depend on two tables.
     #[test]
-    fn a_tier_names_namespaced_ids_not_aliases() {
+    fn a_list_names_namespaced_ids_not_aliases() {
         let mut document = typed();
-        document["routing"]["tiers"][0]["options"][0]["model"] = json!("claude-haiku-4-5");
+        document["routing"]["rules"][0]["models"][0] = json!("claude-haiku-4-5");
         match refusal(document) {
-            ValidationError::TierNamesAlias { tier, model, .. } => {
-                assert_eq!((tier.as_str(), model.as_str()), ("t1", "claude-haiku-4-5"))
+            ValidationError::ListNamesAlias { rule, model, .. } => {
+                assert_eq!((rule, model.as_str()), (Some(0), "claude-haiku-4-5"))
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The typed example of what compiling ranks by: each namespaced model at
+    /// its own provider's price list, so the subscription and Bedrock Opus
+    /// rank alike.
+    #[test]
+    fn a_typed_document_is_ranked_by_namespaced_id() {
+        let report = validate(typed());
+        assert!(report.ok, "{report:?}");
+        let ranks = &report.compiled.expect("compiled")["routing"]["rank_prices"];
+        assert_eq!(
+            ranks["anthropic/claude-opus-5"],
+            ranks["bedrock/claude-opus-5"]
+        );
+        assert!(
+            ranks["anthropic/claude-haiku-4-5"].as_f64()
+                < ranks["anthropic/claude-opus-5"].as_f64(),
+            "{ranks}"
+        );
     }
 
     /// §6: a missing price is a publish error, not a silent zero. Shown on a
@@ -2166,12 +2157,16 @@ mod tests {
     #[test]
     fn a_refusal_serializes_with_its_kind_and_its_fields() {
         // The wire contract the control plane binds to.
-        let document = with(|d| routing(d)["default_tier"] = json!("t9"));
+        let document = with(|d| routing(d)["default"] = json!([]));
         let report = validate(document);
         let json = serde_json::to_value(&report).expect("a report serializes");
         assert_eq!(json["ok"], json!(false));
-        assert_eq!(json["errors"][0]["kind"], json!("UnknownDefaultTier"));
-        assert_eq!(json["errors"][0]["tier"], json!("t9"));
+        assert_eq!(json["errors"][0]["kind"], json!("EmptyList"));
+        assert_eq!(
+            json["errors"][0]["rule"],
+            json!(null),
+            "null names the default list"
+        );
         assert!(json["errors"][0]["message"].is_string());
     }
 }

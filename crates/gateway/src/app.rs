@@ -527,21 +527,17 @@ async fn route(
         }
     };
 
-    // Derived here, never stored. A tier is a config fact, and a pin outliving
-    // a config edit would name a tier that no longer means what it did.
+    // Derived here, never stored. A rank is a config fact, and a pin outliving
+    // a config edit would name a position that no longer means what it did.
     //
-    // `rank` and `of` travel together because rank is *config order, not
-    // price* — so the caller colours by position against the ladder it is
-    // actually on, rather than by a `t1`/`t3` string whose meaning it would
-    // have to know. A gateway configured with four tiers must not have its most
-    // expensive one painted as cheap.
-    let tier = key.org.routing.as_ref().and_then(|routing| {
-        let tier = routing.tier_of(&pin.model)?;
-        Some(serde_json::json!({
-            "id": tier.id,
-            "rank": routing.rank(&tier.id)?,
-            "of": routing.tiers.len(),
-        }))
+    // `position` and `of` travel together: the model's place among the
+    // distinct rank prices the configuration names, cheapest first, so the
+    // caller colours by position against the prices it is actually on rather
+    // than by a number whose scale it would have to know. Two models at one
+    // price share a position.
+    let rank = key.org.routing.as_ref().and_then(|routing| {
+        let (position, of) = routing.rank_position(&pin.model)?;
+        Some(serde_json::json!({ "position": position, "of": of }))
     });
 
     axum::Json(serde_json::json!({
@@ -553,10 +549,14 @@ async fn route(
         "task_type": pin.label("task_type"),
         "predicted_complexity": pin.label("complexity"),
         "signals": pin.signals,
-        // `null` rather than absent: a model in no tier is the honest answer
-        // (`tier_of` says so), and the renderer must show a line with no tier
-        // rather than invent a rank for it.
-        "tier": tier,
+        // `null` rather than absent: a model no list names is the honest
+        // answer (`rank_position` says so), and the renderer must show a line
+        // with no rank rather than invent one for it.
+        "rank": rank,
+        // Always null since there are no tiers (docs/tierless-routing.md). Kept
+        // for the statuslines on developer machines, outside the deploy cycle:
+        // null is a shape they already render, as a line with no tier.
+        "tier": serde_json::Value::Null,
         "state": "pinned",
     }))
     .into_response()
@@ -570,6 +570,7 @@ fn route_state(state: &str) -> Response {
         "task_type": serde_json::Value::Null,
         "predicted_complexity": serde_json::Value::Null,
         "signals": serde_json::Value::Null,
+        "rank": serde_json::Value::Null,
         "tier": serde_json::Value::Null,
         "state": state,
     }))
@@ -1341,7 +1342,7 @@ async fn proxy(
         status = refused.status,
         cooldown_ms = cooldown,
         shared = matches!(scope, CredentialScope::Shared),
-        "a tier option refused; looking for a sibling in its own tier"
+        "a listed model refused; looking for another in its list"
     );
 
     let models = RegistryModels::new(
@@ -2310,7 +2311,13 @@ async fn incumbent_of<'a>(
         pins.read(&key, now_ms).await
     };
     let (pin, sized) = match read {
-        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
+        Ok(Some(pin)) => (
+            PinLookup::Found {
+                model: pin.model,
+                signals: pin.signals,
+            },
+            pin.context_tokens,
+        ),
         Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
             // Degraded, not failed. §8 is explicit that this must not be read
@@ -2324,7 +2331,7 @@ async fn incumbent_of<'a>(
     // Both bails produce `Incumbent::None`, which short-circuits `arbitrate`
     // before any arithmetic -- so neither needs candidate warmth either, and the
     // probes below are naturally scoped to the requests that can use them.
-    let (PinLookup::Found(model), Some(value)) = (&pin, parsed) else {
+    let (PinLookup::Found { model, .. }, Some(value)) = (&pin, parsed) else {
         return Incumbency::inherited(pin, sized);
     };
 
@@ -2487,14 +2494,20 @@ async fn read_whole_pin(
     let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
     let read = pins.read(&key, in_flight.received_at_ms).await;
     let (lookup, sized) = match read {
-        Ok(Some(pin)) => (PinLookup::Found(pin.model.clone()), Some(pin)),
+        Ok(Some(pin)) => (
+            PinLookup::Found {
+                model: pin.model.clone(),
+                signals: pin.signals.clone(),
+            },
+            Some(pin),
+        ),
         Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
             // Degraded, not failed. A Redis blip must not take a developer's
             // session with it, and §8 is explicit that this must not be read as
-            // a miss: a miss is an instruction to take the default tier, and
+            // a miss: a miss is an instruction to take the default, and
             // obeying it here would move every in-flight conversation at once.
-            tracing::warn!(%error, "pin table unavailable on read; serving the default tier");
+            tracing::warn!(%error, "pin table unavailable on read; serving the default");
             (PinLookup::Unavailable, None)
         }
     };
@@ -3816,7 +3829,7 @@ mod tests {
         let (capture, rx) = crate::capture::for_test();
         (
             AppState {
-                orgs: one_org(branch_registry(), Some(branch_tiers())),
+                orgs: one_org(branch_registry(), Some(branch_lists())),
                 pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
                 client: crate::client::build(),
@@ -3845,9 +3858,9 @@ mod tests {
         );
         flight.model_requested = Some("tuneloop-auto".to_string());
         flight.record_route(Some(Route {
-            tier: "t3".to_string(),
+            list: tuneloop_core::routing::List::Default,
             model: "claude-opus-5".to_string(),
-            reason: RouteReason::DefaultTier,
+            reason: RouteReason::DefaultList,
             predicted: Some("claude-opus-5".to_string()),
             target_prefix_tokens: None,
         }));
@@ -4592,33 +4605,38 @@ mod tests {
     // every assertion — which is also why R3 changes nothing observable on the
     // shipped config, where `default_tier` is t3 and every decision is Opus.
 
-    fn branch_tiers() -> Routing {
-        let tier = |id: &str, model: &str| tuneloop_core::routing::Tier {
-            id: id.to_string(),
-            options: vec![tuneloop_core::routing::TierOption {
-                model: model.to_string(),
-                effort: None,
-            }],
-        };
+    fn branch_lists() -> Routing {
         Routing {
             model_id: "tuneloop-auto".to_string(),
-            default_tier: "t3".to_string(),
+            default: vec!["claude-opus-5".to_string()],
             horizon_calls: 3,
             output_tokens_per_call: 350,
             switch_threshold_usd: 0.0,
             health_cooldown_ms: 60_000,
             use_subscription_models_first: false,
-            tiers: vec![tier("t1", "claude-haiku-4-5"), tier("t3", "claude-opus-5")],
-            // No rules, which is what makes these tests about §5's table rather
-            // than about §2's: every decision lands on `default_tier`, so the
-            // only thing they can catch is a request allowed to decide that
-            // should have inherited, or the reverse.
-            rules: Vec::new(),
+            rank_prices: [("claude-haiku-4-5", 5.0), ("claude-opus-5", 25.0)]
+                .map(|(model, price)| (model.to_string(), price))
+                .into(),
+            // One rule, on a harness kind no test here sends, so Haiku is
+            // listed -- and ranked, which a pin on it needs to be inherited --
+            // without any decision these tests take reaching it. That is what
+            // keeps them about §5's table rather than §2's: every decision
+            // lands on the default, so the only thing they can catch is a
+            // request allowed to decide that should have inherited, or the
+            // reverse. A harness rule reads no `llm` signal, so it asks no
+            // classifier either.
+            rules: vec![tuneloop_core::routing::Rule {
+                matches: tuneloop_core::routing::Match {
+                    harness_prompt: vec!["conversation_title".to_string()],
+                    ..Default::default()
+                },
+                models: vec!["claude-haiku-4-5".to_string()],
+            }],
             signals: Default::default(),
         }
     }
 
-    /// Both tier models, served by one provider, so a decision has somewhere to
+    /// Both listed models, served by one provider, so a decision has somewhere to
     /// resolve to. R5 gives `route_auto` a registry because §2 prices a
     /// downgrade, and pricing needs the provider's own name for a model.
     fn branch_registry() -> Registry {
@@ -4964,10 +4982,19 @@ providers:
         assert!(facts(claude_code("tl_sk_beta")));
     }
 
-    /// A lineage already running on the cheap tier, so anything that decides
+    /// A lineage already running on the cheap model, so anything that decides
     /// afresh visibly moves to `claude-opus-5`.
     async fn held_on_haiku() -> (tuneloop_core::pin::LocalPins, HeaderMap) {
         held_on_haiku_at(None).await
+    }
+
+    /// What the request path reads back from `held_on_haiku`'s pin, which
+    /// stored no labels.
+    fn haiku_pin() -> PinLookup {
+        PinLookup::Found {
+            model: "claude-haiku-4-5".to_string(),
+            signals: Default::default(),
+        }
     }
 
     /// The same, with a size the last answer reported -- the number a
@@ -5014,16 +5041,16 @@ providers:
     ) -> (Route, Option<PinLookup>, InFlight) {
         // A classifier is only asked when a rule reads what it answers
         // (signals.md §8), so a test that brings one brings a rule too. It
-        // names the default tier, so where it matches changes the reason and
+        // names the default's model, so where it matches changes the reason and
         // nothing else.
-        let mut tiers = branch_tiers();
+        let mut tiers = branch_lists();
         if classifier.is_some() {
             tiers.rules.push(tuneloop_core::routing::Rule {
                 matches: tuneloop_core::routing::Match {
                     signals: [("task_type".to_string(), vec!["writing:email".to_string()])].into(),
                     ..Default::default()
                 },
-                tier: "t3".to_string(),
+                models: vec!["claude-opus-5".to_string()],
             });
         }
         routed_on(classifier, tiers, body, headers).await
@@ -5109,7 +5136,7 @@ providers:
         let prefixes = tuneloop_core::cache::LocalTable::default();
         let mut flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
-        let org = org_runtime(windowed_registry(), Some(branch_tiers()));
+        let org = org_runtime(windowed_registry(), Some(branch_lists()));
         route_auto(
             &org,
             org.routing.as_ref().expect("a ladder"),
@@ -5140,8 +5167,8 @@ providers:
             "the recorded size has to reach the demands: {demands:?}"
         );
         assert_eq!(route.model, "claude-opus-5");
-        assert_eq!(route.tier, "t3");
-        assert_eq!(route.reason, RouteReason::TierIncapable);
+        assert_eq!(route.list, tuneloop_core::routing::List::Default);
+        assert_eq!(route.reason, RouteReason::ListIncapable);
         assert_eq!(
             route.predicted.as_deref(),
             Some("claude-haiku-4-5"),
@@ -5174,7 +5201,7 @@ providers:
              reserved for: {demands:?}"
         );
         assert_eq!(route.model, "claude-opus-5");
-        assert_eq!(route.reason, RouteReason::TierIncapable);
+        assert_eq!(route.reason, RouteReason::ListIncapable);
     }
 
     /// A short body is not evidence that the conversation is short, so the two
@@ -5236,7 +5263,7 @@ providers:
             let app = router(AppState {
                 orgs: one_org(
                     Registry::build(providers).expect("builds"),
-                    Some(branch_tiers()),
+                    Some(branch_lists()),
                 ),
                 pins,
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
@@ -6427,7 +6454,7 @@ providers:
         let server = tokio::spawn(async move { axum::serve(listener, stub).await });
         let config = tuneloop_core::config::Config::from_yaml(
             &format!(
-                "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/a\n    models: [{{id: m, upstream_id: m}}]\n  - id: b\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/b\n    models: [{{id: m, upstream_id: m}}]\naliases: []\nrouting:\n  model_id: tuneloop-auto\n  default_tier: t1\n  tiers:\n    - id: t1\n      options: [{{model: a/m}}, {{model: b/m}}]\n"
+                "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/a\n    models: [{{id: m, upstream_id: m}}]\n  - id: b\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/b\n    models: [{{id: m, upstream_id: m}}]\naliases: []\nrouting:\n  model_id: tuneloop-auto\n  default: [a/m, b/m]\n  rank_prices: {{a/m: 1.0, b/m: 1.0}}\n"
             ),
             "test",
         )
@@ -6677,9 +6704,9 @@ aliases:
 
     /// `t1` on the organization's account only, `t2` with a metered head and
     /// an Anthropic subscription beside it. No classifier and no rules, so a
-    /// session's turn lands on the default tier, `t1`, and the flag climbs it.
+    /// session's turn lands on the default, `org/cheap`, and the flag climbs it.
     /// The subscription answers `asub_status`; everything else a 200. Records
-    /// the upstream model each call named, since `org` serves both tiers.
+    /// the upstream model each call named, since `org` serves both lists.
     async fn climbing_app(
         asub_status: u16,
     ) -> (Router, Called, tokio::task::JoinHandle<std::io::Result<()>>) {
@@ -6747,13 +6774,14 @@ providers:
 aliases: []
 routing:
   model_id: tuneloop-auto
-  default_tier: t1
+  default: [org/cheap]
   use_subscription_models_first: true
-  tiers:
-    - id: t1
-      options: [{{model: org/cheap}}]
-    - id: t2
-      options: [{{model: org/mid}}, {{model: asub/m}}]
+  rank_prices: {{org/cheap: 1.0, org/mid: 10.0, asub/m: 10.0}}
+  # Names the dearer pair so the subscription has somewhere to climb to; no
+  # turn here is a title.
+  rules:
+    - match: {{harness_prompt: [conversation_title]}}
+      models: [org/mid, asub/m]
 "#
             ),
             "test",
@@ -6804,9 +6832,10 @@ routing:
     }
 
     /// The window is out. The climb was for the subscription alone, so the
-    /// retry serves the rules' tier, not `t2`'s metered head.
+    /// retry serves the rules' list, not the metered model priced beside the
+    /// subscription.
     #[tokio::test]
-    async fn a_refused_climb_is_served_from_the_rules_tier() {
+    async fn a_refused_climb_is_served_from_the_rules_list() {
         let (app, sent, server) = climbing_app(429).await;
         assert_eq!(
             ask_as(&app, "tuneloop-auto", &CLAUDE_CODE_SESSION).await,
@@ -6814,7 +6843,11 @@ routing:
         );
         let sent = sent.lock().unwrap();
         let asked: Vec<_> = sent.iter().map(|(model, _)| model.as_str()).collect();
-        assert_eq!(asked, ["m", "cheap"], "not `mid`, t2's metered head");
+        assert_eq!(
+            asked,
+            ["m", "cheap"],
+            "not `mid`, the metered model at the climb's price"
+        );
         server.abort();
     }
 
@@ -7225,11 +7258,11 @@ providers:
     /// A developer's ask is a decision point — and with nothing to decide
     /// *with*, deciding means holding.
     ///
-    /// `branch_tiers` configures no rules and these tests wire no classifier,
-    /// so this turn reaches the rules with no label and matches none. It used
-    /// to take `default_tier` here, which was wrong in a way that only showed
-    /// up once the rules were live: `default_tier` is the *top* of the ladder,
-    /// so an unplaceable turn read as an escalation and pulled the lineage up
+    /// `branch_lists` configures no rule a developer's ask can match and these
+    /// tests wire no classifier, so this turn reaches the rules with no label
+    /// and matches none. It used to take the default here, which was wrong in a
+    /// way that only showed up once the rules were live: the default is the
+    /// dearest model, so an unplaceable turn read as an escalation and pulled the lineage up
     /// to Opus. Now the model matches what a continuation would serve and only
     /// `route_reason` separates the two — which is the honest answer, because
     /// with no rules there is no other difference to have.
@@ -7239,17 +7272,17 @@ providers:
         let (route, pin) = routed(&ask("add a retry"), &session).await;
         assert_eq!(
             route.model, "claude-haiku-4-5",
-            "an unplaceable turn must not drag the lineage to the default tier"
+            "an unplaceable turn must not drag the lineage to the default"
         );
         assert_eq!(
             route.reason,
-            RouteReason::DefaultTier,
+            RouteReason::DefaultList,
             "it decided -- a continuation on the same model records `inherited`, \
              and that difference is all there is to see without rules"
         );
         assert_eq!(
             pin,
-            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            Some(haiku_pin()),
             "R5 reads the incumbent on every deciding turn -- §2 prices staying \
              against switching, and staying is the pin. R3 and R4 kept the read \
              off this path; it is back, and joined onto the classifier call so \
@@ -7258,7 +7291,7 @@ providers:
     }
 
     /// Mid-turn. Switching here breaks the turn and throws away its cache, so
-    /// the pin wins over the default tier.
+    /// the pin wins over the default.
     #[tokio::test]
     async fn a_continuation_serves_on_the_decision_the_turn_was_given() {
         let (_, session) = held_on_haiku().await;
@@ -7268,9 +7301,8 @@ providers:
              {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
         let (route, pin) = routed(tool_result, &session).await;
         assert_eq!(route.model, "claude-haiku-4-5");
-        assert_eq!(route.tier, "t1");
         assert_eq!(route.reason, RouteReason::Inherited);
-        assert_eq!(pin, Some(PinLookup::Found("claude-haiku-4-5".to_string())));
+        assert_eq!(pin, Some(haiku_pin()));
     }
 
     // --- re-runs (docs/classifier-not-enough-data.md §3) --------------------
@@ -7288,7 +7320,7 @@ providers:
         assert_eq!(route.reason, RouteReason::NotEnoughData);
         assert_eq!(
             route.model, "claude-opus-5",
-            "the default tier, as for any unmatched label"
+            "the default, as for any unmatched label"
         );
         assert_eq!(flight.recheck, Some(crate::capture::PinRecheck::Open));
 
@@ -7354,13 +7386,13 @@ providers:
     /// results and all -- for the classifier to read once it is forwarded.
     #[tokio::test]
     async fn a_continuation_due_a_rerun_is_handed_its_turn_to_classify() {
-        let mut tiers = branch_tiers();
+        let mut tiers = branch_lists();
         tiers.rules.push(tuneloop_core::routing::Rule {
             matches: tuneloop_core::routing::Match {
                 signals: [("task_type".to_string(), vec!["writing:email".to_string()])].into(),
                 ..Default::default()
             },
-            tier: "t3".to_string(),
+            models: vec!["claude-opus-5".to_string()],
         });
         let rerunning = || silent_classifier(Duration::from_millis(50));
 
@@ -7435,16 +7467,16 @@ providers:
         (pins, session)
     }
 
-    fn review_goes_to(tier: &str) -> Routing {
-        let mut tiers = branch_tiers();
-        tiers.rules.push(tuneloop_core::routing::Rule {
+    fn review_goes_to(model: &str) -> Routing {
+        let mut lists = branch_lists();
+        lists.rules.push(tuneloop_core::routing::Rule {
             matches: tuneloop_core::routing::Match {
                 signals: [("task_type".to_string(), vec!["coding:review".to_string()])].into(),
                 ..Default::default()
             },
-            tier: tier.to_string(),
+            models: vec![model.to_string()],
         });
-        tiers
+        lists
     }
 
     /// **The point of the feature**: the continuation after a re-run resolved
@@ -7464,7 +7496,7 @@ providers:
         let (route, pin, flight) = routed_over(
             &pins,
             None,
-            review_goes_to("t3"),
+            review_goes_to("claude-opus-5"),
             &rounds_into("review PR 85", 3),
             &session,
         )
@@ -7474,7 +7506,18 @@ providers:
             "a resolved substantial review climbs"
         );
         assert_eq!(route.reason, RouteReason::RuleMatched);
-        assert_eq!(pin, Some(PinLookup::Found("claude-haiku-4-5".to_string())));
+        assert_eq!(
+            pin,
+            Some(PinLookup::Found {
+                model: "claude-haiku-4-5".to_string(),
+                signals: [
+                    ("task_type", "coding:review"),
+                    ("complexity", "substantial")
+                ]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+            })
+        );
         match &flight.recheck {
             Some(crate::capture::PinRecheck::Redecided { attempt, labels }) => {
                 assert_eq!(*attempt, 1);
@@ -7506,7 +7549,7 @@ providers:
         let (route, _, flight) = routed_over(
             &pins,
             None,
-            review_goes_to("t1"),
+            review_goes_to("claude-haiku-4-5"),
             &rounds_into("review PR 85", 3),
             &session,
         )
@@ -7551,13 +7594,13 @@ providers:
             serde_json::json!({"task_type": "coding:review", "complexity": "substantial"}),
         )
         .await;
-        let mut tiers = branch_tiers();
+        let mut tiers = branch_lists();
         tiers.rules.push(tuneloop_core::routing::Rule {
             matches: tuneloop_core::routing::Match {
                 signals: [("task_type".to_string(), vec!["coding:review".to_string()])].into(),
                 ..Default::default()
             },
-            tier: "t3".to_string(),
+            models: vec!["claude-opus-5".to_string()],
         });
         let org = OrgRuntime {
             classifier: Some(classifier),
@@ -7663,7 +7706,7 @@ providers:
             route.reason,
             RouteReason::NoRule,
             "it reads a prefix of its own, so it routes by rules -- and this \
-             tier list has none for it, which from R5 is `no_rule` rather than \
+             routing has none for it, which from R5 is `no_rule` rather than \
              `default_tier`: the harness named a kind, so there was something \
              to match on"
         );
@@ -7680,7 +7723,7 @@ providers:
         assert_eq!(route.reason, RouteReason::Indeterminate);
     }
 
-    /// A lineage with nothing decided falls to the default tier, and the reason
+    /// A lineage with nothing decided falls to the default, and the reason
     /// separates it from the Redis-unreachable case that serves the same model.
     #[tokio::test]
     async fn a_continuation_on_an_unknown_lineage_falls_to_the_default() {
@@ -7703,7 +7746,7 @@ providers:
     ///
     /// Without the classifier this same request takes `claude-opus-5` (the test
     /// above), so the two differ in exactly the way that makes this observable
-    /// — and a fall-through wired to "default tier anyway" would pass a laxer
+    /// — and a fall-through wired to "the default anyway" would pass a laxer
     /// check while sending every conversation to Opus the moment the classifier
     /// went down.
     #[tokio::test]
@@ -7717,11 +7760,10 @@ providers:
             route.model, "claude-haiku-4-5",
             "it must hold what the turn's lineage was running on"
         );
-        assert_eq!(route.tier, "t1");
         assert_eq!(route.reason, RouteReason::ClassifierTimeout);
         assert_eq!(
             pin,
-            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            Some(haiku_pin()),
             "the deciding path reads the pin only on the fall-through -- and here it had to"
         );
 
@@ -7744,7 +7786,7 @@ providers:
         let started = std::time::Instant::now();
         let (route, _, flight) = routed_on(
             Some(classifier),
-            branch_tiers(),
+            branch_lists(),
             &ask("add a retry"),
             &session_header("sess-b"),
         )
@@ -7761,7 +7803,7 @@ providers:
     /// classifier is not asked, because the only rule reads a header.
     #[tokio::test]
     async fn a_header_signal_routes_and_is_recorded() {
-        let mut tiers = branch_tiers();
+        let mut tiers = branch_lists();
         tiers.signals.0.push(tuneloop_core::signal::Signal {
             name: "repo".into(),
             method: tuneloop_core::signal::Method::Header,
@@ -7773,7 +7815,7 @@ providers:
                 signals: [("repo".to_string(), vec!["acme/docs-*".to_string()])].into(),
                 ..Default::default()
             },
-            tier: "t1".to_string(),
+            models: vec!["claude-haiku-4-5".to_string()],
         });
         tiers.check().expect("valid");
         let mut headers = session_header("sess-b");
@@ -7781,7 +7823,7 @@ providers:
         let classifier = silent_classifier(Duration::from_secs(30)).await;
         let (route, _, flight) =
             routed_on(Some(classifier), tiers, &ask("fix the typo"), &headers).await;
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "claude-haiku-4-5");
         assert_eq!(route.reason, RouteReason::RuleMatched);
         assert_eq!(
             flight.labels(),
@@ -7793,8 +7835,8 @@ providers:
     /// A ladder with a `repo` header rule to t1, and inside it a narrower one
     /// that also reads an `llm` signal -- so that a request taking the decide
     /// path would ask the classifier.
-    fn repo_and_task_tiers() -> Routing {
-        let mut tiers = branch_tiers();
+    fn repo_and_task_lists() -> Routing {
+        let mut tiers = branch_lists();
         tiers.signals.0.push(tuneloop_core::signal::Signal {
             name: "repo".into(),
             method: tuneloop_core::signal::Method::Header,
@@ -7806,7 +7848,7 @@ providers:
                 signals: [("repo".to_string(), vec!["acme/docs-*".to_string()])].into(),
                 ..Default::default()
             },
-            tier: "t1".to_string(),
+            models: vec!["claude-haiku-4-5".to_string()],
         });
         tiers.rules.push(tuneloop_core::routing::Rule {
             matches: tuneloop_core::routing::Match {
@@ -7817,7 +7859,7 @@ providers:
                 .into(),
                 ..Default::default()
             },
-            tier: "t3".to_string(),
+            models: vec!["claude-opus-5".to_string()],
         });
         tiers.check().expect("valid");
         assert!(tiers.reads_llm_signal());
@@ -7842,9 +7884,9 @@ providers:
             let classifier = silent_classifier(Duration::from_secs(30)).await;
             let started = Instant::now();
             let (route, pin, flight) =
-                routed_on(Some(classifier), repo_and_task_tiers(), body, &headers).await;
+                routed_on(Some(classifier), repo_and_task_lists(), body, &headers).await;
             assert!(started.elapsed() < Duration::from_secs(5), "it waited");
-            assert_eq!(route.tier, "t1", "{body}");
+            assert_eq!(route.model, "claude-haiku-4-5", "{body}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{body}");
             assert_eq!(flight.classified, None, "nothing was asked: {body}");
             assert_eq!(pin, None, "no lookup, so no pin_hit to count: {body}");
@@ -7859,12 +7901,12 @@ providers:
         let classifier = silent_classifier(Duration::from_secs(30)).await;
         let (route, pin, flight) = routed_on(
             Some(classifier),
-            repo_and_task_tiers(),
+            repo_and_task_lists(),
             &ask("write the release email"),
             &HeaderMap::new(),
         )
         .await;
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "claude-opus-5");
         assert_eq!(route.reason, RouteReason::NoSession);
         assert_eq!(flight.classified, None);
         assert_eq!(pin, None);
@@ -7935,7 +7977,7 @@ providers:
         assert_eq!(
             route.reason,
             RouteReason::NoRule,
-            "it decides by rules, and this tier list has none for its kind"
+            "it decides by rules, and this routing has none for its kind"
         );
         assert_eq!(flight.classified, None, "and it decides without a label");
         assert!(
@@ -7960,13 +8002,13 @@ providers:
         );
         assert_eq!(
             route.reason,
-            RouteReason::DefaultTier,
+            RouteReason::DefaultList,
             "no classifier means no label to match on at all, which is the one \
              shape `default_tier` still names from R5"
         );
         assert_eq!(
             pin,
-            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            Some(haiku_pin()),
             "the incumbent is read even with no classifier to hide it behind: \
              §2's comparison needs it whether or not there is a label"
         );
@@ -7997,7 +8039,7 @@ providers:
 
         assert_eq!(
             pin,
-            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            Some(haiku_pin()),
             "the rest of this test is about the incumbent, so there has to be one"
         );
         assert_eq!(
@@ -8013,17 +8055,17 @@ providers:
     /// nothing did: **every tier candidate is probed, not only the incumbent.**
     ///
     /// Opus is pre-warmed and haiku -- the incumbent -- is not, which is the
-    /// shape of a lineage that escalated off a tier and is now being priced for
+    /// shape of a lineage that escalated off a cheaper model and is now being priced for
     /// the trip back. Before this, the arithmetic charged that trip a full
     /// prefix rebuild that the provider would never bill.
     ///
-    /// Asks `incumbent_of` directly rather than routing: `branch_tiers` has no
-    /// rules, so every decision it takes lands on the default tier and the
+    /// Asks `incumbent_of` directly rather than routing: `branch_lists` has no
+    /// rule a decision can match, so every decision lands on the default and the
     /// downgrade branch is unreachable from here. What is under test is the
     /// plumbing -- candidates enumerated, scopes resolved, answers keyed back to
     /// gateway ids -- and the arithmetic it feeds has its own tests in `core`.
     #[tokio::test]
-    async fn every_tier_candidate_is_probed_not_only_the_incumbent() {
+    async fn every_listed_candidate_is_probed_not_only_the_incumbent() {
         let (pins, session) = held_on_haiku().await;
         let registry = branch_registry();
         let prefixes = tuneloop_core::cache::LocalTable::default();
@@ -8047,7 +8089,7 @@ providers:
         // scope carries no session, which is exactly what lets it.
         let opus = registry
             .resolve("claude-opus-5", Wire::AnthropicMessages)
-            .expect("the tier resolves");
+            .expect("the listed model resolves");
         prefixes
             .observe(
                 CacheScope::new(TENANT, &opus.provider_id, &opus.upstream_model),
@@ -8058,7 +8100,7 @@ providers:
             .await
             .expect("the local table observes");
 
-        let routing = branch_tiers();
+        let routing = branch_lists();
         let found = incumbent_of(
             &pins,
             &prefixes,
@@ -8282,7 +8324,7 @@ providers:
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    /// One provider, one tier, no credential -- a local model server, which is
+    /// One provider, one model, no credential -- a local model server, which is
     /// a valid configuration carrying no sealed material for a test to invent.
     fn candidate() -> serde_json::Value {
         serde_json::json!({
@@ -8294,8 +8336,7 @@ providers:
             }],
             "routing": {
                 "model_id": "tuneloop-auto",
-                "default_tier": "t3",
-                "tiers": [{ "id": "t3", "options": [{ "model": "claude-opus-5" }] }],
+                "default": ["claude-opus-5"],
             },
         })
     }
@@ -8437,7 +8478,7 @@ providers:
     #[tokio::test]
     async fn the_validator_reports_a_tagged_refusal() {
         let mut document = candidate();
-        document["routing"]["default_tier"] = serde_json::json!("nowhere");
+        document["routing"]["default"] = serde_json::json!([]);
         let (status, body) = call_internal(
             "/internal/config/validate",
             Some(TEST_VALIDATOR_TOKEN),
@@ -8448,11 +8489,8 @@ providers:
         // answer is a verdict. The control plane turns this into its own 422.
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], serde_json::json!(false), "{body}");
-        assert_eq!(
-            body["errors"][0]["kind"],
-            serde_json::json!("UnknownDefaultTier")
-        );
-        assert_eq!(body["errors"][0]["tier"], serde_json::json!("nowhere"));
+        assert_eq!(body["errors"][0]["kind"], serde_json::json!("EmptyList"));
+        assert_eq!(body["errors"][0]["rule"], serde_json::Value::Null);
     }
 
     #[tokio::test]
@@ -8524,7 +8562,7 @@ providers:
         );
 
         let app = router(AppState {
-            orgs: one_org(branch_registry(), Some(branch_tiers())),
+            orgs: one_org(branch_registry(), Some(branch_lists())),
             pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
             client: crate::client::build(),
@@ -8620,17 +8658,21 @@ providers:
     #[tokio::test]
     async fn a_pinned_session_names_what_the_next_call_inherits() {
         let (pins, _) = held_on_haiku().await;
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
 
         let (status, body) = get_route(app, "session_id=sess-a").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["state"], "pinned");
         assert_eq!(body["model"], "claude-haiku-4-5");
-        // `held_on_haiku` pins the cheap tier, so rank is the bottom of the
-        // ladder and `of` is what the colour is computed against.
-        assert_eq!(body["tier"]["id"], "t1");
-        assert_eq!(body["tier"]["rank"], 0);
-        assert_eq!(body["tier"]["of"], 2);
+        // `held_on_haiku` pins the cheapest model, so its position is the
+        // bottom of the distinct prices and `of` is what the colour is
+        // computed against.
+        assert_eq!(body["rank"]["position"], 0);
+        assert_eq!(body["rank"]["of"], 2);
+        assert!(
+            body["tier"].is_null(),
+            "the field old statuslines read, kept null so they show no tier"
+        );
     }
 
     /// §3.10: a subagent's pin lives at a different key than its parent's
@@ -8696,7 +8738,7 @@ providers:
         .await
         .unwrap();
 
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
 
         let (_, main) = get_route(app.clone(), "session_id=sess-d").await;
         assert_eq!(
@@ -8722,7 +8764,7 @@ providers:
     #[tokio::test]
     async fn a_blank_agent_id_reads_as_the_main_thread() {
         let (pins, _) = held_on_haiku().await;
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
 
         let (status, body) = get_route(app, "session_id=sess-a&agent_id=").await;
         assert_eq!(status, StatusCode::OK);
@@ -8760,7 +8802,7 @@ providers:
         .await
         .unwrap();
 
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
         let (_, body) = get_route(app, "session_id=sess-b").await;
         assert_eq!(body["model"], "claude-opus-5");
         assert_eq!(body["task_type"], "coding:plan");
@@ -8774,7 +8816,7 @@ providers:
     async fn a_lineage_holding_no_decision_says_so_rather_than_naming_a_model() {
         let app = statusline_app(
             Arc::new(tuneloop_core::pin::LocalPins::new()),
-            Some(branch_tiers()),
+            Some(branch_lists()),
         );
 
         let (status, body) = get_route(app, "session_id=sess-unknown").await;
@@ -8828,7 +8870,7 @@ providers:
             }
         }
 
-        let app = statusline_app(Arc::new(Broken), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(Broken), Some(branch_lists()));
         let (status, body) = get_route(app, "session_id=sess-a").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -8838,13 +8880,12 @@ providers:
         );
     }
 
-    /// §3.3: `tier_of` returning `None` is the honest answer for a model no
-    /// tier holds, and must render as a line with no tier rather than an
-    /// invented rank — which is also what a gateway with no `routing:` section
-    /// returns for every model.
+    /// §3.3: no rank is the honest answer for a model no list names, and must
+    /// render as a line with no rank rather than an invented one — which is
+    /// also what a gateway with no `routing:` section returns for every model.
     #[tokio::test]
-    async fn a_model_in_no_tier_carries_no_tier_rather_than_a_fabricated_rank() {
-        for routing in [Some(branch_tiers()), None] {
+    async fn a_model_no_list_names_carries_no_rank_rather_than_a_fabricated_one() {
+        for routing in [Some(branch_lists()), None] {
             let pins = tuneloop_core::pin::LocalPins::new();
             let flight = InFlight::begin(
                 TENANT,
@@ -8875,9 +8916,10 @@ providers:
             assert_eq!(body["state"], "pinned");
             assert_eq!(body["model"], "gpt-6-astra");
             assert!(
-                body["tier"].is_null(),
-                "a model in no tier has no rank to colour by: {body}"
+                body["rank"].is_null(),
+                "a model no list names has no rank to colour by: {body}"
             );
+            assert!(body["tier"].is_null(), "{body}");
         }
     }
 
@@ -8887,7 +8929,7 @@ providers:
     #[tokio::test]
     async fn the_endpoint_refuses_a_caller_with_no_credential() {
         let (pins, _) = held_on_haiku().await;
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
 
         let (status, _) = get_route_with(app, "session_id=sess-a", &[]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -8896,7 +8938,7 @@ providers:
     #[tokio::test]
     async fn the_endpoint_refuses_a_key_it_does_not_know() {
         let (pins, _) = held_on_haiku().await;
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
 
         let (status, _) = get_route_with(
             app,
@@ -8918,7 +8960,7 @@ providers:
             ("authorization", format!("Bearer {TEST_KEY}")),
         ] {
             let (pins, _) = held_on_haiku().await;
-            let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+            let app = statusline_app(Arc::new(pins), Some(branch_lists()));
             let (status, body) = get_route_with(app, "session_id=sess-a", &[(name, &value)]).await;
             assert_eq!(status, StatusCode::OK, "{name}");
             assert_eq!(body["model"], "claude-haiku-4-5", "{name}");
@@ -8952,7 +8994,7 @@ providers:
 
         let (pins, _) = held_on_haiku().await;
         let app = router(AppState {
-            orgs: one_org(branch_registry(), Some(branch_tiers())),
+            orgs: one_org(branch_registry(), Some(branch_lists())),
             pins: Arc::new(pins),
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
             client: crate::client::build(),
@@ -8979,7 +9021,7 @@ providers:
     #[tokio::test]
     async fn a_header_this_route_does_not_know_rides_along_ignored() {
         let (pins, _) = held_on_haiku().await;
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
 
         let (status, _) = get_route_with(
             app,
@@ -9000,7 +9042,7 @@ providers:
     #[tokio::test]
     async fn a_blank_session_id_is_refused_rather_than_read_as_the_anonymous_lineage() {
         let (pins, _) = held_on_haiku().await;
-        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let app = statusline_app(Arc::new(pins), Some(branch_lists()));
 
         let (status, _) = get_route(app, "session_id=").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -9030,11 +9072,11 @@ providers:
         );
         flight.model_requested = Some("tuneloop-auto".to_string());
         flight.record_route(Some(Route {
-            tier: "t3".to_string(),
+            list: tuneloop_core::routing::List::Default,
             model: "claude-opus-5".to_string(),
             predicted: Some("claude-opus-5".to_string()),
             target_prefix_tokens: None,
-            reason: RouteReason::DefaultTier,
+            reason: RouteReason::DefaultList,
         }));
 
         let response = build_response(
@@ -9171,7 +9213,7 @@ providers:
             "org_alpha",
             crate::orgs::OrgState::Live(Arc::new(org_runtime(
                 branch_registry(),
-                Some(branch_tiers()),
+                Some(branch_lists()),
             ))),
         );
         orgs.set(
@@ -9371,7 +9413,7 @@ providers:
             "org_alpha",
             crate::orgs::OrgState::Broken {
                 wanted: Some(4),
-                error: "tier t2 names `glm-5.3`, which no provider serves".into(),
+                error: "rule 2's `models` names `glm-5.3`, which no provider serves".into(),
             },
         );
         let app = router(AppState {

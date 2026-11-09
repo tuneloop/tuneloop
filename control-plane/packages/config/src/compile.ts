@@ -11,8 +11,9 @@
  * this one, is what publishing stores; see the publish route.
  *
  * So this file has exactly one job and must not grow a second: **translate
- * names, and decide nothing.** Every invariant -- a model in at most one tier,
- * a type serving the models enabled on it, every model priced -- is the Rust
+ * names, and decide nothing.** Every invariant -- a list naming each model
+ * once, a type serving the models enabled on it, every model priced and ranked
+ * -- is the Rust
  * compiler's and validator's, called at publish. A check implemented here as
  * well would be the second implementation this design exists to avoid, and the
  * catalog it would need lives in the gateway binary anyway.
@@ -68,36 +69,30 @@ export function compile(rows: ConfigRows): CompiledConfig {
 
   const routing = rows.routing
   if (routing) {
-    // `tiers` and `rules` are ordered here and nowhere else. The order **is**
-    // the rank -- escalation compares positions in the tier list -- so a
-    // compiler that emitted them in whatever order the query returned would
-    // reorder an organization's ladder on a re-publish.
-    const ladder: Record<string, unknown> = {
+    // Each list is ordered here and nowhere else. A list's order is its
+    // fallback order, so a compiler that emitted it in whatever order the query
+    // returned would change which model serves when the first is down. Rank is
+    // not written here at all: it is each model's output price, which the
+    // gateway's compiler reads from its price table and writes as
+    // `rank_prices` at publish (docs/tierless-routing.md).
+    const lists: Record<string, unknown> = {
       model_id: routing.modelId,
-      default_tier: routing.defaultTier,
+      default: byPosition(rows.defaultModels).map((entry) => entry.model),
       horizon_calls: routing.horizonCalls,
       output_tokens_per_call: routing.outputTokensPerCall,
       switch_threshold_usd: routing.switchThresholdUsd,
       health_cooldown_ms: routing.healthCooldownMs,
-      tiers: [...rows.tiers]
-        .sort((a, b) => a.position - b.position)
-        .map((tier) => ({
-          id: tier.tierId,
-          options: [...tier.options].sort((a, b) => a.position - b.position).map((option) => ({ model: option.model })),
-        })),
-      rules: [...rows.rules]
-        .sort((a, b) => a.position - b.position)
-        .map((rule) => ({
-          match: compileMatch(rule),
-          tier: rule.tierId,
-        })),
+      rules: byPosition(rows.rules).map((rule) => ({
+        match: compileMatch(rule),
+        models: byPosition(rule.models).map((entry) => entry.model),
+      })),
     }
     // Omitted when null: the gateway's compiler then writes it, on exactly
     // when a provider forwards the caller's own subscription.
     if (routing.useSubscriptionModelsFirst !== null) {
-      ladder.use_subscription_models_first = routing.useSubscriptionModelsFirst
+      lists.use_subscription_models_first = routing.useSubscriptionModelsFirst
     }
-    compiled.routing = ladder
+    compiled.routing = lists
 
     // A sibling section rather than part of `routing:`, matching the Rust
     // document. It lives on the same row because an organization has at most

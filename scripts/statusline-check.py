@@ -69,9 +69,9 @@ KEY = None
 SESSION = "sess-statusline-check"
 
 # The ask carries the marker the mock classifier keys off, so the label this
-# session gets is `coding:plan` -- which the rules below send to t3. Choosing a
-# tier that is neither the first nor the default is deliberate: it is the only
-# arrangement where a wrong rank and a right one look different.
+# session gets is `coding:plan` -- which the rules below send to opus. Choosing a
+# model that is neither the cheapest nor the default is deliberate: it is the
+# only arrangement where a wrong rank and a right one look different.
 PLAN_MARKER = "PLANNING-PHASE"
 
 # The other half of the classifier's answer, fixed rather than keyed off the
@@ -113,7 +113,7 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
                         # Both fields: the tool schema marks them required and sets
                         # `additionalProperties: false`, so a mock answering with
                         # `task_type` alone is a `parse` failure and every routed
-                        # assertion below falls through to the default tier.
+                        # assertion below falls through to the default.
                         "input": {"task_type": label, "complexity": COMPLEXITY},
                     },
                 ],
@@ -184,22 +184,20 @@ CONFIG = """classifier:
 
 routing:
   model_id: tuneloop-auto
-  default_tier: t1
+  default: [claude-haiku-4-5]
   horizon_calls: 3
   output_tokens_per_call: 350
-  tiers:
-    - id: t1
-      options: [{{model: claude-haiku-4-5}}]
-    - id: t2
-      options: [{{model: claude-sonnet-5}}]
-    - id: t3
-      options: [{{model: claude-opus-5}}]
   rules:
-    # A plan ask escalates to the top of the ladder. `default_tier` is t1, so a
+    # A plan ask escalates to the dearest model. The default is haiku, so a
     # decision that landed there instead would be visibly different -- which is
-    # the whole reason the default is the cheap tier here and not the safe one.
+    # the whole reason the default is the cheap model here and not the safe one.
     - match: {{task_type: [coding:plan]}}
-      tier: t3
+      models: [claude-opus-5]
+    # Never fires: the mock classifier answers only plan and explore. It lists
+    # sonnet, so the configuration names three prices and opus is the third of
+    # three -- a position a wrong rank cannot land on by accident.
+    - match: {{task_type: [coding:implement]}}
+      models: [claude-sonnet-5]
 
 providers:
   - id: anthropic
@@ -361,7 +359,10 @@ def main():
         failures += [
             not check(
                 "a miss names no model rather than a stale one",
-                body is not None and body.get("model") is None and body.get("tier") is None,
+                body is not None
+                and body.get("model") is None
+                and body.get("rank") is None
+                and body.get("tier") is None,
                 f"{body}",
             )
         ]
@@ -413,12 +414,14 @@ def main():
             )
         ]
 
-        tier = (pinned or {}).get("tier") or {}
+        # docs/tierless-routing.md: a position among the distinct rank prices
+        # the configuration names, and `tier` kept null for older statuslines.
+        rank = (pinned or {}).get("rank") or {}
         failures += [
             not check(
-                "the tier is derived at read time, with rank and ladder size",
-                tier.get("id") == "t3" and tier.get("rank") == 2 and tier.get("of") == 3,
-                f"{tier}",
+                "the rank is derived at read time, as a position among the prices",
+                rank.get("position") == 2 and rank.get("of") == 3 and (pinned or {}).get("tier") is None,
+                f"{rank} / tier {(pinned or {}).get('tier')}",
             )
         ]
 
@@ -456,7 +459,7 @@ def main():
         failures += [
             not check(
                 "the script renders the pinned line",
-                code == 0 and served in line and "t3" in line and "coding:plan" in line,
+                code == 0 and served in line and "3/3" in line and "coding:plan" in line,
                 f"exit {code} -> {line!r}",
             )
         ]

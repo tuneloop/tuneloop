@@ -187,8 +187,11 @@ export interface RequestRow {
   receivedAt: Date
   keyPrefix: string
   model: string | null
-  routeTier: string | null
   routeModel: string | null
+  /** Why a routed request was served on what it was (`route_reason`). Null on
+   * named traffic. What the per-request badge shows, now that there are no
+   * tiers to name. */
+  routeReason: string | null
   providerId: string
   status: number
   errorKind: string | null
@@ -217,7 +220,7 @@ export interface RequestRow {
  * draws.
  *
  * **`costUsd` sums billed and notional**, against the module note, and on
- * purpose: this is a share -- how the routed spend divides across tiers -- and
+ * purpose: this is a share -- how the routed spend divides across models -- and
  * a share is the same question whichever way a row is paid for. It lives here
  * and not on `UsageSummary`, whose contract is that no such total exists; a
  * figure for money owed still has to come from `billedUsd`. Unpriced rows are
@@ -226,13 +229,11 @@ export interface RequestRow {
 export interface AutoRouting {
   requests: number
   costUsd: number
-  /** By tier, in tier order. */
-  byTier: Array<{ tier: string; requests: number; costUsd: number }>
-  /** By the model served, grouped under its tier. */
-  byModel: Array<{ tier: string; model: string; requests: number; costUsd: number }>
+  /** By the model served, most requests first. */
+  byModel: Array<{ model: string; requests: number; costUsd: number }>
   /**
    * How each routed request was decided, as four of `route_reason`'s values.
-   * The rest -- fallbacks, timeouts, a tier that could not take the request --
+   * The rest -- fallbacks, timeouts, a list that could not take the request --
    * are left out on purpose, so these need not sum to `requests`.
    * `notEnoughData` is a `noRule` whose rule-read signal came back
    * `not-enough-data`: the ask pointed at contents not yet read.
@@ -259,9 +260,11 @@ export interface AutoRouting {
  *
  * - **Actual is `cost_usd` as recorded**, so this reconciles with every other
  *   figure on the page. Unpriced rows are left out of both sides.
- * - **The default tier's own rows are held at what they cost.** A t3 request
- *   served on Opus 5.5 is the tier's choice, and Opus 5.5 is *cheaper* than
- *   Opus 5 -- repricing it would credit routing with a saving it did not make.
+ * - **Rows served on the default model in force are held at what they cost.**
+ *   A request served on Opus 5.5 is the default's choice, and Opus 5.5 is
+ *   *cheaper* than Opus 5 -- repricing it would credit routing with a saving it
+ *   did not make. Matched on the model, whichever provider served it, since
+ *   there are no tiers to match on (docs/tierless-routing.md).
  * - **Everything else is repriced at Opus 5 rates, token for token**, output
  *   included: it assumes Opus would have written as much.
  * - **The cache split is corrected at switches only.** A request whose
@@ -274,10 +277,10 @@ export interface AutoRouting {
  *   prod: on unswitched sessions, where the counterfactual must equal what
  *   was paid, it overpredicted by 38%.
  *
- * Hardcoded to one organization's shape for now: the default tier is `t3`, and
- * its model is Opus 5 before 24 September 2026 and Opus 5.5 from then on
- * ([`DEFAULT_MODELS`]), each row priced at the one in force when it was
- * received. Both prod orgs actually moved t3 to Opus 5.5 on the 23rd; the
+ * Hardcoded to one organization's shape for now: the default model is Opus 5
+ * before 24 September 2026 and Opus 5.5 from then on ([`DEFAULT_MODELS`]),
+ * each row priced at the one in force when it was received. Both prod orgs
+ * actually moved their default to Opus 5.5 on the 23rd; the
  * cutoff is a round date until the gateway records the default per row. A
  * lineage's first request in the window has no predecessor to compare with,
  * so a switch across the window's start is missed.
@@ -292,10 +295,10 @@ export interface AutoSavings {
   defaultUsd: number
 }
 
-const DEFAULT_TIER = 't3'
 /**
- * The default tier's model over time, oldest first, each in force from `from`
- * until the next. USD per million tokens, from `crates/core/data/models.json`.
+ * The default model over time, oldest first, each in force from `from` until
+ * the next. Catalog ids; USD per million tokens, from
+ * `crates/core/data/models.json`.
  */
 const DEFAULT_MODELS = [
   {
@@ -324,15 +327,25 @@ function defaultRate(key: keyof (typeof DEFAULT_MODELS)[number]['rates']): strin
   return `(CASE ${arms.join(' ')} ELSE ${DEFAULT_MODELS[0]!.rates[key]} END)`
 }
 
+/** SQL for the catalog id of the default model in force at the row's `received_at`. */
+function defaultModel(): string {
+  const later = DEFAULT_MODELS.slice(1).reverse()
+  const arms = later.map((d) => `WHEN received_at >= '${d.from.toISOString()}' THEN '${d.model}'`)
+  return `(CASE ${arms.join(' ')} ELSE '${DEFAULT_MODELS[0]!.model}' END)`
+}
+
+/** SQL for whether the row was served on the default model in force: its
+ * gateway id, with any `provider/` namespace removed, is that catalog id. */
+const ON_DEFAULT_MODEL = `regexp_replace(route_model, '^.*/', '') = ${defaultModel()}`
+
 /** `route_reason`s that are a decision being made now. */
 const DECIDED = `route_reason IN ('rule_matched', 'no_rule', 'not_enough_data')`
 
 const ROUTED = `route_model IS NOT NULL`
 
 export async function autoRouting(db: DB, orgId: string, window: UsageWindow): Promise<AutoRouting> {
-  const tier = `coalesce(route_tier, '(no tier)')`
   const writeRate = `(share_1h * ${defaultRate('write1h')} + (1 - share_1h) * ${defaultRate('write5m')})`
-  const [totals, byTier, byModel, signals, savings] = await Promise.all([
+  const [totals, byModel, signals, savings] = await Promise.all([
     db.get<Record<string, number>>(
       `SELECT count(*)::int AS requests,
               coalesce(sum(cost_usd), 0)::float8 AS "costUsd",
@@ -344,17 +357,10 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
       params(orgId, window),
     ),
     db.all<Record<string, unknown>>(
-      `SELECT ${tier} AS tier, count(*)::int AS requests,
+      `SELECT route_model AS model, count(*)::int AS requests,
               coalesce(sum(cost_usd), 0)::float8 AS "costUsd"
          FROM requests WHERE ${SCOPE} AND ${ROUTED}
-        GROUP BY 1 ORDER BY 1`,
-      params(orgId, window),
-    ),
-    db.all<Record<string, unknown>>(
-      `SELECT ${tier} AS tier, route_model AS model, count(*)::int AS requests,
-              coalesce(sum(cost_usd), 0)::float8 AS "costUsd"
-         FROM requests WHERE ${SCOPE} AND ${ROUTED}
-        GROUP BY 1, 2 ORDER BY 1, count(*) DESC, 2`,
+        GROUP BY 1 ORDER BY count(*) DESC, 1`,
       params(orgId, window),
     ),
     db.all<Record<string, unknown>>(
@@ -366,7 +372,7 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
     ),
     db.get<Record<string, number>>(
       `WITH lineage AS (
-         SELECT route_tier, route_model, received_at, cost_usd, input_tokens, output_tokens,
+         SELECT route_model, received_at, cost_usd, input_tokens, output_tokens,
                 cache_read_tokens AS rd, cache_creation_tokens AS wr,
                 cache_creation_5m AS w5, cache_creation_1h AS w1h,
                 lag(route_model) OVER w AS prev_model,
@@ -395,7 +401,7 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
        )
        SELECT count(*)::int AS requests,
               coalesce(sum(cost_usd), 0)::float8 AS "actualUsd",
-              coalesce(sum(CASE WHEN route_tier = '${DEFAULT_TIER}'
+              coalesce(sum(CASE WHEN ${ON_DEFAULT_MODEL}
                 THEN cost_usd + ((rd_cf - rd) * ${defaultRate('read')} + (wr_cf - wr) * ${writeRate}) / 1e6
                 ELSE (input_tokens * ${defaultRate('input')} + rd_cf * ${defaultRate('read')}
                       + wr_cf * ${writeRate} + output_tokens * ${defaultRate('output')}) / 1e6
@@ -411,8 +417,7 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
   return {
     requests: Number(totals?.requests ?? 0),
     costUsd: Number(totals?.costUsd ?? 0),
-    byTier: byTier.map((row) => ({ tier: String(row.tier), ...share(row) })),
-    byModel: byModel.map((row) => ({ tier: String(row.tier), model: String(row.model), ...share(row) })),
+    byModel: byModel.map((row) => ({ model: String(row.model), ...share(row) })),
     decisions: {
       ruleMatched: Number(totals?.ruleMatched ?? 0),
       noRule: Number(totals?.noRule ?? 0),
@@ -441,7 +446,7 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
  * keeps whatever the client sent, so the two together say both what was asked
  * for and what answered. Not `model_transport`, which is the provider's own
  * name for it -- `us.anthropic.claude-sonnet-5` against
- * `bedrock-claude-sonnet-5` -- and cannot be compared with a tier list or a
+ * `bedrock-claude-sonnet-5` -- and cannot be compared with a routing list or a
  * pin.
  */
 const SERVED_MODEL = `coalesce(route_model, model_requested, '(unnamed)')`
@@ -736,7 +741,7 @@ export async function recentRequests(
   return db.all<RequestRow>(
     `SELECT id, received_at AS "receivedAt", key_prefix AS "keyPrefix",
             ${SERVED_MODEL} AS model,
-            route_tier AS "routeTier", route_model AS "routeModel",
+            route_model AS "routeModel", route_reason AS "routeReason",
             provider_id AS "providerId", status, error_kind AS "errorKind",
             client_aborted AS "clientAborted", stream,
             duration_ms AS "durationMs", ttft_ms AS "ttftMs",

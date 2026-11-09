@@ -95,6 +95,13 @@ system_routing_template(...)   -- same shape as org_routing/tiers/rules, one pla
 > once per model), and added `org_aliases`, `org_alias_options` and `org_alias_settings`. The two
 > choices below still describe why the original columns were typed.
 
+> **Superseded for routing** by [tierless-routing.md](tierless-routing.md)
+> (2026-11-09). Migration `014_tierless_routing.sql` replaced `org_tiers`,
+> `org_tier_options`, `org_routing.default_tier` and `org_routing_rules.tier_id`
+> with `org_rule_models (rule_id, model, position)` and
+> `org_default_models (org_id, model, position)`, and rewrote the template in
+> the new shape.
+
 Two deliberate choices:
 
 - **Capability columns are nullable booleans, not a JSONB blob.** This kills a real hazard:
@@ -185,6 +192,11 @@ GET  /internal/config/vocabulary                               Bearer <derived>
        { kind: "WrongCredentialKind", provider: "bedrock", found: "api_key", expected: "bedrock_bearer | aws" }
      ]}
 ```
+
+> **Superseded for routing** by [tierless-routing.md](tierless-routing.md)
+> (2026-11-09). `ModelInTwoTiers` is gone, `UnservableTierModel` is now
+> `UnservableListModel`, and an error that names a list gives it as
+> `rule: <index>`, or `null` for the default.
 
 Publish flow:
 

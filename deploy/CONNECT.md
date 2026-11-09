@@ -46,12 +46,13 @@ forever and the one thing that varies is the one thing you cannot see. The
 statusline shows what actually served:
 
 ```
-◆ auto → bedrock-claude-opus-5 · t3 · coding:plan
+◆ auto → bedrock-claude-opus-5 · 3/3 · coding:plan
 ```
 
-Model, then the tier it sits in, then what the classifier called your turn. The
-tier is coloured by its position in the ladder — green cheapest, red dearest —
-so relative spend is legible without reading it.
+Model, then where its price sits among the prices your organization's routing
+names (`3/3` is the dearest of three), then what the classifier called your
+turn. The position is coloured — green cheapest, red dearest — so relative
+spend is legible without reading it.
 
 Copy the script and name it in your settings:
 
@@ -119,7 +120,7 @@ chmod +x ~/.claude/subagent-statusline-tuneloop.sh
 Same reuse of `ANTHROPIC_BASE_URL` / `ANTHROPIC_CUSTOM_HEADERS`, same `jq` or
 `python3` requirement, same degradation ladder — see `subagent-statusline.sh`'s
 own header for what's different about this one: it overrides a subagent's
-whole row rather than printing one line, so there is no colour on the tier yet
+whole row rather than printing one line, so there is no colour on the rank yet
 (untested whether the agent panel renders ANSI inside an overridden row), and
 each subagent needing a decision costs its own `/v1/route` call per refresh
 tick rather than sharing the main line's one.
@@ -129,12 +130,12 @@ tick rather than sharing the main line's one.
 If you have your own Claude subscription, the gateway forwards your
 credential to Anthropic — you keep your existing billing relationship.
 It is sent to Anthropic subscription models and nowhere else: on
-`tuneloop-auto`, an option your credential cannot pay for (an OpenAI
-subscription, say) is skipped for the next one in its tier. With
+`tuneloop-auto`, a model your credential cannot pay for (an OpenAI
+subscription, say) is skipped for the next one in its list. With
 **Subscriptions first** on, which is the default when your organization has a
-subscription provider, `tuneloop-auto` serves you from your subscription
-wherever a tier has a model on it, climbing to a higher tier when yours has
-none, and falls back to the organization's models only once your
+subscription provider, `tuneloop-auto` serves you from your subscription: the
+cheapest subscription model the routing names, priced at or above the model the
+rules picked. It falls back to the organization's models only once your
 subscription's usage limit is reached.
 
 Use Anthropic models as you normally would. You are also free to pick any other
@@ -356,8 +357,8 @@ pi -p "next prompt" -c        # continue the last session headlessly
   out of the file.
 - **`sendSessionAffinityHeaders: true` is what gives auto routing a session.**
   It makes pi send its session id as `x-session-affinity`. Without it pi names
-  no session, and auto routing sends every request to the default tier, or to
-  the tier an `x-tuneloop-*` header rule names. Nothing is classified.
+  no session, and auto routing sends every request to the default, or to the
+  models an `x-tuneloop-*` header rule names. Nothing is classified.
 - **`forceAdaptiveThinking: true` makes `--thinking <level>` an effort.** pi
   then sends adaptive thinking with `output_config.effort`, the shape Claude
   Code sends, and the gateway restates it where a model needs another (a

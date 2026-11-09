@@ -24,11 +24,13 @@
  * is the authority, and the other two are conveniences that attach the message
  * to a field.
  *
- * **One invariant is deliberately absent.** `EffortUnsupported` fires on
- * `effort:` on a tier option, and there is no column for it: the control plane
- * structurally cannot publish that field. It is covered by the validator's own
- * tests against a hand-written document, which is the honest place for a case
- * this compiler cannot produce.
+ * **Two refusals are deliberately absent.** A list entry carrying `effort:`
+ * fails to parse, and there is no column for one: the control plane
+ * structurally cannot publish that field. And `MissingRankPrice` needs a listed
+ * model the price table does not cover, which a typed provider cannot enable --
+ * the catalog is held to being fully priced. Both are covered by the
+ * validator's own tests against hand-written documents, which is the honest
+ * place for cases this compiler cannot produce.
  *
  * **Every provider here is typed**, because the rows cannot hold any other
  * kind. The document this compiles is the *authored* one; the Rust side runs
@@ -38,7 +40,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { compile, type CompiledConfig } from './compile'
-import type { AliasRow, ConfigRows, ProviderRow, RoutingRow, RuleRow, SignalRow, TierRow } from './rows'
+import type { AliasRow, ConfigRows, ListModelRow, ProviderRow, RoutingRow, RuleRow, SignalRow } from './rows'
 
 const SEALED = {
   nonce: '101112131415161718191a1b',
@@ -73,13 +75,9 @@ function provider(
   }
 }
 
-function tier(tierId: string, models: string[], position: number): TierRow {
-  return {
-    id: `tier_${tierId}`,
-    tierId,
-    position,
-    options: models.map((m, i) => ({ model: m, position: i })),
-  }
+/** A list, in fallback order. */
+function list(models: string[]): ListModelRow[] {
+  return models.map((model, position) => ({ model, position }))
 }
 
 function alias(aliasId: string, models: string[], position = 0): AliasRow {
@@ -93,11 +91,11 @@ function alias(aliasId: string, models: string[], position = 0): AliasRow {
 }
 
 /** A rule: `harness_prompt` by its own key, anything else a signal. */
-function rule(tierId: string, match: Record<string, string[]>, position: number): RuleRow {
+function rule(models: string[], match: Record<string, string[]>, position: number): RuleRow {
   const { harness_prompt, ...signals } = match
   return {
     id: `rule_${position}`,
-    tierId,
+    models: list(models),
     matchHarnessPrompt: harness_prompt ?? [],
     matches: Object.entries(signals).map(([signalName, patterns], i) => ({
       signalName,
@@ -153,7 +151,6 @@ const SIGNALS: SignalRow[] = seedSignals()
 
 const ROUTING: RoutingRow = {
   modelId: 'tuneloop-auto',
-  defaultTier: 't3',
   horizonCalls: 3,
   outputTokensPerCall: 350,
   switchThresholdUsd: 0,
@@ -168,7 +165,7 @@ const ROUTING: RoutingRow = {
   classifierRecheckMax: null,
 }
 
-/** A forwarded subscription serving the three models the ladder names. */
+/** A forwarded subscription serving the three models the lists name. */
 function anthropic(): ProviderRow {
   return provider('anthropic', 'anthropic-subscription', ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'], {
     credential: { kind: 'api_key', key: SEALED },
@@ -183,26 +180,34 @@ function bedrock(): ProviderRow {
   })
 }
 
-function ladder(): Pick<ConfigRows, 'routing' | 'tiers' | 'rules'> {
+const HAIKU = 'anthropic/claude-haiku-4-5'
+const SONNET = 'anthropic/claude-sonnet-5'
+const OPUS = 'anthropic/claude-opus-5'
+
+/**
+ * The platform's lists: each falling over to Bedrock's copy where one is
+ * configured, so `withBedrock: false` is the same lists on the subscription
+ * alone.
+ */
+function lists(withBedrock = true): Pick<ConfigRows, 'routing' | 'defaultModels' | 'rules'> {
+  const over = (model: string, fallback: string) => (withBedrock ? [model, fallback] : [model])
+  const haiku = over(HAIKU, 'bedrock/claude-haiku-4-5')
+  const opus = over(OPUS, 'bedrock/claude-opus-5')
   return {
     routing: ROUTING,
-    tiers: [
-      tier('t1', ['anthropic/claude-haiku-4-5', 'bedrock/claude-haiku-4-5'], 0),
-      tier('t2', ['anthropic/claude-sonnet-5'], 1),
-      tier('t3', ['anthropic/claude-opus-5', 'bedrock/claude-opus-5'], 2),
-    ],
+    defaultModels: list(opus),
     rules: [
-      rule('t1', { harness_prompt: ['security_monitor', 'conversation_title'] }, 0),
-      rule('t1', { task_type: ['coding:explore', 'writing:*'] }, 1),
-      rule('t2', { task_type: ['coding:implement', 'coding:debug', 'coding:testing'] }, 2),
-      rule('t3', { task_type: ['coding:plan', 'coding:review'] }, 3),
+      rule(haiku, { harness_prompt: ['security_monitor', 'conversation_title'] }, 0),
+      rule(haiku, { task_type: ['coding:explore', 'writing:*'] }, 1),
+      rule([SONNET], { task_type: ['coding:implement', 'coding:debug', 'coding:testing'] }, 2),
+      rule(opus, { task_type: ['coding:plan', 'coding:review'] }, 3),
     ],
   }
 }
 
-/** A one-tier ladder for the cases about routing, so each breaks one thing. */
-function oneTier(models: string[] = ['anthropic/claude-opus-5']): Pick<ConfigRows, 'routing' | 'tiers' | 'rules'> {
-  return { routing: { ...ROUTING, defaultTier: 't1' }, tiers: [tier('t1', models, 0)], rules: [] }
+/** A default and no rules, for the cases about routing, so each breaks one thing. */
+function oneList(models: string[] = [OPUS]): Pick<ConfigRows, 'routing' | 'defaultModels' | 'rules'> {
+  return { routing: ROUTING, defaultModels: list(models), rules: [] }
 }
 
 /**
@@ -266,11 +271,11 @@ function rows(overrides: Partial<ConfigRows>): ConfigRows {
     aliases: [],
     bareAliasFallback: 'none',
     routing: null,
-    tiers: [],
+    defaultModels: [],
     rules: [],
     // Every organization that routes has its signals seeded, so a fixture that
     // routes has them too unless it says otherwise.
-    signals: overrides.routing || overrides.tiers ? SIGNALS : [],
+    signals: overrides.routing ? SIGNALS : [],
     ...overrides,
   }
 }
@@ -280,8 +285,8 @@ export function snapshotCases(): SnapshotCase[] {
     [
       'subscription_and_bedrock',
       'ok',
-      'Both transports, one model on two hosts, falling over between them, three tiers and four rules.',
-      rows({ providers: [anthropic(), bedrock()], bareAliasFallback: 'any', ...ladder() }),
+      'Both transports, one model on two hosts, falling over between them, a default and four rules over three prices.',
+      rows({ providers: [anthropic(), bedrock()], bareAliasFallback: 'any', ...lists() }),
     ],
     [
       'classifier_named',
@@ -289,12 +294,7 @@ export function snapshotCases(): SnapshotCase[] {
       'A classifier naming a namespaced id, resolved through the registry the request path uses.',
       rows({
         providers: [anthropic()],
-        ...ladder(),
-        tiers: [
-          tier('t1', ['anthropic/claude-haiku-4-5'], 0),
-          tier('t2', ['anthropic/claude-sonnet-5'], 1),
-          tier('t3', ['anthropic/claude-opus-5'], 2),
-        ],
+        ...lists(false),
         routing: { ...ROUTING, classifierModel: 'anthropic/claude-haiku-4-5', classifierTimeoutMs: 900 },
       }),
     ],
@@ -304,8 +304,7 @@ export function snapshotCases(): SnapshotCase[] {
       'Values an organization added to `task_type`, and rules on them: checked against its own list, not the seed.',
       rows({
         providers: [anthropic()],
-        ...ladder(),
-        tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
+        ...oneList(),
         routing: { ...ROUTING, classifierModel: 'anthropic/claude-haiku-4-5' },
         signals: [
           {
@@ -318,7 +317,7 @@ export function snapshotCases(): SnapshotCase[] {
           },
           SIGNALS[1]!,
         ],
-        rules: [rule('t3', { task_type: ['strategy'] }, 0), rule('t1', { task_type: ['model_training'] }, 1)],
+        rules: [rule([OPUS], { task_type: ['strategy'] }, 0), rule([HAIKU], { task_type: ['model_training'] }, 1)],
       }),
     ],
     [
@@ -327,14 +326,13 @@ export function snapshotCases(): SnapshotCase[] {
       'A re-run schedule moved from its default, and a rule routing `not-enough-data` meanwhile though no signal lists it.',
       rows({
         providers: [anthropic()],
-        ...ladder(),
-        tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
+        ...oneList(),
         routing: {
           ...ROUTING,
           classifierModel: 'anthropic/claude-haiku-4-5',
           classifierRecheckEvery: 3,
         },
-        rules: [rule('t3', { complexity: ['not-enough-data'] }, 0)],
+        rules: [rule([SONNET], { complexity: ['not-enough-data'] }, 0)],
       }),
     ],
     [
@@ -475,10 +473,10 @@ export function snapshotCases(): SnapshotCase[] {
       }),
     ],
     [
-      'tier_names_an_alias',
-      'TierNamesAlias',
-      'A tier is already a fallback chain; a bare name would nest another. What a ladder kept from before types says.',
-      rows({ providers: [anthropic()], ...oneTier(['claude-opus-5']) }),
+      'list_names_an_alias',
+      'ListNamesAlias',
+      'A list is already a fallback chain; a bare name would nest another. What routing kept from before types says.',
+      rows({ providers: [anthropic()], ...oneList(['claude-opus-5']) }),
     ],
     [
       'namespaced_alias',
@@ -504,76 +502,49 @@ export function snapshotCases(): SnapshotCase[] {
       'Checked at publish rather than discovered by the first classification call.',
       rows({
         providers: [anthropic()],
-        ...oneTier(),
-        routing: { ...ROUTING, defaultTier: 't1', classifierModel: 'anthropic/gpt-nothing' },
+        ...oneList(),
+        routing: { ...ROUTING, classifierModel: 'anthropic/gpt-nothing' },
       }),
     ],
     [
-      'empty_tier',
-      'EmptyTier',
-      'A tier with no model cannot serve anything.',
-      rows({ providers: [anthropic()], ...oneTier([]) }),
+      'empty_default',
+      'EmptyList',
+      'The default is where every undecidable request lands; with no model it cannot serve anything.',
+      rows({ providers: [anthropic()], ...oneList([]) }),
     ],
     [
-      'duplicate_tier',
-      'DuplicateTier',
-      'Two tiers sharing an id make a rule naming it ambiguous.',
+      'model_in_two_lists',
+      'ok',
+      "A model's rank is its price wherever it is listed, so it may appear in any number of lists.",
       rows({
         providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [
-          tier('t1', ['anthropic/claude-opus-5'], 0),
-          { ...tier('t1', ['anthropic/claude-sonnet-5'], 1), id: 'tier_dup' },
-        ],
-        rules: [],
+        ...oneList([OPUS, SONNET]),
+        rules: [rule([SONNET, OPUS], { task_type: ['coding:implement'] }, 0)],
       }),
     ],
     [
-      'unknown_default_tier',
-      'UnknownDefaultTier',
-      'The tier every undecidable request lands on has to exist.',
-      rows({ providers: [anthropic()], ...oneTier(), routing: { ...ROUTING, defaultTier: 'nowhere' } }),
+      'duplicate_list_model',
+      'DuplicateListModel',
+      'The second entry can never be reached, so a typo silently shortens the fallback list.',
+      rows({ providers: [anthropic()], ...oneList([OPUS, OPUS]) }),
     ],
     [
-      'model_in_two_tiers',
-      'ModelInTwoTiers',
-      'A model belongs to the first tier listing it, so a duplicate corrupts its rank rather than adding a fallback.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['anthropic/claude-opus-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
-        rules: [],
-      }),
-    ],
-    [
-      'duplicate_tier_option',
-      'DuplicateTierOption',
-      'The second entry can never be reached, so a typo silently shortens the fallback list to one.',
-      rows({ providers: [anthropic()], ...oneTier(['anthropic/claude-opus-5', 'anthropic/claude-opus-5']) }),
-    ],
-    [
-      'unservable_tier_model',
-      'UnservableTierModel',
-      'A tier naming a namespaced id no provider serves.',
-      rows({ providers: [anthropic()], ...oneTier(['bedrock/claude-opus-5']) }),
-    ],
-    [
-      'unknown_rule_tier',
-      'UnknownRuleTier',
-      'Guarded by a composite foreign key too; this reaches past it.',
-      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t9', { task_type: ['coding:plan'] }, 0)] }),
+      'unservable_list_model',
+      'UnservableListModel',
+      'A list naming a namespaced id no provider serves.',
+      rows({ providers: [anthropic()], ...oneList(['bedrock/claude-opus-5']) }),
     ],
     [
       'unknown_signal_value',
       'UnknownSignalValue',
       'A label the classifier never emits routes nothing and looks configured -- on any signal.',
-      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { task_type: ['coding:refactor'] }, 0)] }),
+      rows({ providers: [anthropic()], ...oneList(), rules: [rule([OPUS], { task_type: ['coding:refactor'] }, 0)] }),
     ],
     [
       'unknown_signal',
       'UnknownSignal',
       'A rule on a dimension the organization never defined: nothing fills it, so nothing matches.',
-      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { repo: ['acme/api'] }, 0)] }),
+      rows({ providers: [anthropic()], ...oneList(), rules: [rule([OPUS], { repo: ['acme/api'] }, 0)] }),
     ],
     [
       'invalid_signal',
@@ -581,7 +552,7 @@ export function snapshotCases(): SnapshotCase[] {
       '`x-tuneloop-key` is the gateway credential; a signal reading it would put a secret on the row.',
       rows({
         providers: [anthropic()],
-        ...oneTier(),
+        ...oneList(),
         signals: [...SIGNALS, signal('key', 'header', [], 2)],
       }),
     ],
@@ -591,10 +562,9 @@ export function snapshotCases(): SnapshotCase[] {
       'A user template with no `{{conversation}}` asks the classifier about nothing.',
       rows({
         providers: [anthropic()],
-        ...oneTier(),
+        ...oneList(),
         routing: {
           ...ROUTING,
-          defaultTier: 't1',
           classifierModel: 'anthropic/claude-haiku-4-5',
           classifierUserTemplate: 'Classify it.',
         },
@@ -606,15 +576,15 @@ export function snapshotCases(): SnapshotCase[] {
       'Harness prompts use underscores where task types use colons; a form that guesses gets this.',
       rows({
         providers: [anthropic()],
-        ...oneTier(),
-        rules: [rule('t1', { harness_prompt: ['security-monitor'] }, 0)],
+        ...oneList(),
+        rules: [rule([OPUS], { harness_prompt: ['security-monitor'] }, 0)],
       }),
     ],
     [
       'empty_match',
       'EmptyMatch',
-      'A second catch-all is a second place to look; default_tier is where that belongs.',
-      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', {}, 0)] }),
+      'A second catch-all is a second place to look; `default` is where that belongs.',
+      rows({ providers: [anthropic()], ...oneList(), rules: [rule([OPUS], {}, 0)] }),
     ],
     [
       'unmatchable_match',
@@ -622,8 +592,8 @@ export function snapshotCases(): SnapshotCase[] {
       'A harness turn is never classified, so a rule naming both describes a turn that does not exist.',
       rows({
         providers: [anthropic()],
-        ...oneTier(),
-        rules: [rule('t1', { task_type: ['coding:plan'], harness_prompt: ['security_monitor'] }, 0)],
+        ...oneList(),
+        rules: [rule([OPUS], { task_type: ['coding:plan'], harness_prompt: ['security_monitor'] }, 0)],
       }),
     ],
     [
@@ -632,9 +602,8 @@ export function snapshotCases(): SnapshotCase[] {
       'Two rules one turn satisfies, neither narrower: the narrowest-wins rule has nothing to arbitrate with.',
       rows({
         providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't3' },
-        tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
-        rules: [rule('t1', { task_type: ['coding:implement'] }, 0), rule('t3', { complexity: ['routine'] }, 1)],
+        ...oneList(),
+        rules: [rule([HAIKU], { task_type: ['coding:implement'] }, 0), rule([OPUS], { complexity: ['routine'] }, 1)],
       }),
     ],
   ]

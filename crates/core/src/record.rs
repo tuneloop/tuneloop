@@ -966,13 +966,17 @@ pub struct CaptureRecord {
 
     /// What the router decided, on a request that was actually routed.
     ///
-    /// Unlike everything above, these three are **not** shadow: they are the
-    /// decision the client was served on. All three are absent on named
-    /// traffic, which is how "was the router even consulted" stays a query —
+    /// Unlike everything above, these are **not** shadow: they are the
+    /// decision the client was served on. All are absent on named traffic,
+    /// which is how "was the router even consulted" stays a query —
     /// `model_requested` keeps the id the client sent, and these say what it
     /// became.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_tier: Option<String>,
+    ///
+    /// `route_tier` was the first of them and is no longer written: there are
+    /// no tiers (docs/tierless-routing.md). Which rule decided is recoverable
+    /// from the row's labels and its config version, and a spooled record that
+    /// still carries the field decodes, unknown fields being ignored here.
+    ///
     /// The gateway model id chosen. `model_upstream` on the same row is the
     /// provider's name for it, and the two differ on every Bedrock alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]

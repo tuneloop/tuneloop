@@ -1,7 +1,7 @@
 /**
  * Whether a provider can serve traffic, from its row and its catalog type.
  * One definition, because Providers (the card's status and the header's
- * count) and Routing (a tier with nothing it can reach) must agree.
+ * count) and Routing (a list with nothing it can reach) must agree.
  */
 import type { ProviderRow, ProviderType, Vocabulary } from '@/lib/api'
 

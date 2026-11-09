@@ -19,19 +19,17 @@
  * credential goes with it, which is what removing a provider means.
  *
  * **Position is the document's order.** `position` decides the fallback
- * sequence within a tier and the *rank* of tiers in the ladder, and `TBD.md`
- * records that nothing could set one after a row was created -- reordering a
- * ladder meant deleting and re-adding it. A document has an order, so importing
- * one sets it.
+ * sequence within each list, and a document has an order, so importing one
+ * sets it.
  *
  * **Everything is one transaction.** A half-applied document is a
- * configuration nobody wrote: tiers from the new one and rules from the old,
- * pointing at tier ids that no longer exist. The caller compiles and validates
+ * configuration nobody wrote: rules from the new one and a default from the
+ * old, or providers removed from under a list. The caller compiles and validates
  * inside the same transaction and rolls back on a refusal, so a document the
  * validator rejects leaves no trace at all.
  */
 import { replaceSignals, templateSignals, writeRuleMatches, type SignalInputRow } from './config-signals'
-import { readTemplate } from './config-routing'
+import { readTemplate, writeDefaultModels, writeRuleModels } from './config-routing'
 import type { DB } from './db'
 import { newConfigId } from './ids'
 
@@ -58,7 +56,8 @@ export interface ImportedAliasRows {
 
 export interface ImportedRoutingRows {
   modelId: string
-  defaultTier: string
+  /** `routing.default`, in fallback order. */
+  defaultModels: string[]
   horizonCalls: number
   outputTokensPerCall: number
   switchThresholdUsd: number
@@ -71,9 +70,9 @@ export interface ImportedRoutingRows {
   useSubscriptionModelsFirst: boolean | null
   classifierRecheckEvery: number | null
   classifierRecheckMax: number | null
-  tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
   rules: Array<{
-    tierId: string
+    /** In fallback order. */
+    models: string[]
     matchHarnessPrompt: string[]
     matches: Array<{ signalName: string; patterns: string[] }>
   }>
@@ -262,32 +261,25 @@ export async function replaceAliases(db: DB, orgId: string, aliases: ImportedAli
 }
 
 /**
- * Make the organization's routing be exactly this ladder.
+ * Make the organization's routing be exactly this.
  *
- * Tiers and rules are deleted and rewritten rather than reconciled, and the
- * order matters three times over. Tier position is the escalation rank and
- * option position is the fallback sequence, so both are the document's order.
- * And the *statement* order is forced by the schema: `org_routing_rules`
- * carries a composite foreign key to `org_tiers (org_id, tier_id)` with
- * `on delete restrict`, so rules are deleted before the tiers they name and
- * written after the tiers they will name. Deleting tiers first does not
- * silently orphan anything -- it fails outright, which is how this was found.
+ * The default and the rules are deleted and rewritten rather than reconciled:
+ * each list's position is its fallback order, so the document's order is the
+ * order. And the *statement* order is forced by the schema: a rule's matches
+ * carry a foreign key to the signal they read under `on delete restrict`, so
+ * rules are deleted before the signals they name and written after the
+ * signals they will name.
  */
-export async function replaceRouting(
-  db: DB,
-  orgId: string,
-  routing: ImportedRoutingRows,
-): Promise<{ tiers: number; rules: number }> {
+export async function replaceRouting(db: DB, orgId: string, routing: ImportedRoutingRows): Promise<{ rules: number }> {
   await db.run(
     `INSERT INTO org_routing
-       (org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
+       (org_id, model_id, horizon_calls, output_tokens_per_call,
         switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
         classifier_system_prompt, classifier_user_template, classifier_kind,
         use_subscription_models_first, classifier_recheck_every, classifier_recheck_max)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
      ON CONFLICT (org_id) DO UPDATE SET
        model_id = EXCLUDED.model_id,
-       default_tier = EXCLUDED.default_tier,
        horizon_calls = EXCLUDED.horizon_calls,
        output_tokens_per_call = EXCLUDED.output_tokens_per_call,
        switch_threshold_usd = EXCLUDED.switch_threshold_usd,
@@ -303,7 +295,6 @@ export async function replaceRouting(
     [
       orgId,
       routing.modelId,
-      routing.defaultTier,
       routing.horizonCalls,
       routing.outputTokensPerCall,
       routing.switchThresholdUsd,
@@ -319,11 +310,9 @@ export async function replaceRouting(
     ],
   )
 
-  // Rules first: they reference `org_tiers (org_id, tier_id)` under
-  // `on delete restrict`, so the other order is refused by the database.
-  // Options need no delete of their own -- they cascade from their tier.
+  // A rule's models cascade from the rule.
   await db.run(`DELETE FROM org_routing_rules WHERE org_id = $1`, [orgId])
-  await db.run(`DELETE FROM org_tiers WHERE org_id = $1`, [orgId])
+  await writeDefaultModels(db, orgId, routing.defaultModels)
   // Signals after the rules that read them (`on delete restrict`), and before
   // the rules that will. A document with no `signals:` means the seed, which
   // the template carries -- so an import never leaves an organization with a
@@ -331,33 +320,16 @@ export async function replaceRouting(
   const template = await readTemplate(db)
   await replaceSignals(db, orgId, routing.signals ?? templateSignals(template?.document ?? {}))
 
-  for (const [position, tier] of routing.tiers.entries()) {
-    const tierRowId = newConfigId('tier')
-    await db.run(`INSERT INTO org_tiers (id, org_id, tier_id, position) VALUES ($1,$2,$3,$4)`, [
-      tierRowId,
-      orgId,
-      tier.tierId,
-      position,
-    ])
-    for (const [optionPosition, option] of tier.options.entries()) {
-      await db.run(`INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`, [
-        newConfigId('opt'),
-        tierRowId,
-        option.model,
-        optionPosition,
-      ])
-    }
-  }
-
   for (const [position, rule] of routing.rules.entries()) {
     const ruleRowId = newConfigId('rule')
     await db.run(
-      `INSERT INTO org_routing_rules (id, org_id, tier_id, match_harness_prompt, position)
-       VALUES ($1,$2,$3,$4,$5)`,
-      [ruleRowId, orgId, rule.tierId, rule.matchHarnessPrompt, position],
+      `INSERT INTO org_routing_rules (id, org_id, match_harness_prompt, position)
+       VALUES ($1,$2,$3,$4)`,
+      [ruleRowId, orgId, rule.matchHarnessPrompt, position],
     )
+    await writeRuleModels(db, ruleRowId, rule.models)
     await writeRuleMatches(db, orgId, ruleRowId, rule.matches)
   }
 
-  return { tiers: routing.tiers.length, rules: routing.rules.length }
+  return { rules: routing.rules.length }
 }

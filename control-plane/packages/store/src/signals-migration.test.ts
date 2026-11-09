@@ -24,6 +24,9 @@ import { readTemplate } from './config-routing'
 
 const ORG = 'org_before_signals'
 
+/** What each tier held, which 014 turns into each rule's list. */
+const MODEL_OF: Record<string, string> = { t1: 'anthropic/claude-haiku-4-5', t3: 'anthropic/claude-opus-5' }
+
 /** The rules as they were stored, and the `match:` each compiled to. */
 const RULES: Array<{
   tier: string
@@ -94,6 +97,13 @@ describe('migration 008', () => {
         tier,
         position,
       ])
+      // A model each, so 014 -- which the full migration below also runs --
+      // has something to carry onto each rule.
+      await db.run(`INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,0)`, [
+        `opt_${tier}`,
+        `tier_${tier}`,
+        MODEL_OF[tier],
+      ])
     }
     for (const [position, rule] of RULES.entries()) {
       await db.run(
@@ -117,9 +127,13 @@ describe('migration 008', () => {
     await db?.close()
   })
 
+  // And, through 014, to the models its tier held (docs/tierless-routing.md).
   it('compiles every rule to the match the old columns described', async () => {
     const compiled = compile(await readConfigRows(db, ORG)) as any
-    expect(compiled.routing.rules).toEqual(RULES.map((rule) => ({ match: rule.compiled, tier: rule.tier })))
+    expect(compiled.routing.rules).toEqual(
+      RULES.map((rule) => ({ match: rule.compiled, models: [MODEL_OF[rule.tier]] })),
+    )
+    expect(compiled.routing.default).toEqual([MODEL_OF.t3])
   })
 
   it('seeds the organization with exactly the template signals', async () => {

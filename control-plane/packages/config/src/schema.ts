@@ -4,8 +4,8 @@
  * **These do shape, not semantics.** zod's job here is the field-level answer a
  * form needs while somebody is typing -- this is not a number, that is not one
  * of the four transports, this list is empty -- and it stops there. Whether a
- * model appears in two tiers, whether two rules overlap without one being
- * narrower, whether a tier names something no provider serves: every one of
+ * list names a model twice, whether two rules overlap without one being
+ * narrower, whether a list names something no provider serves: every one of
  * those is the Rust validator's, and implementing any of them here would be the
  * second definition of "valid" that `docs/control-plane.md` is arranged to
  * prevent.
@@ -18,7 +18,7 @@
 import { z } from 'zod'
 import type { ProviderTypeEntry, Vocabulary } from './validator'
 
-/** A model id, as a tier or an alias names it. Namespaced (`provider/model`)
+/** A model id, as a list or an alias names it. Namespaced (`provider/model`)
  * in a configuration with typed providers; the validator says so if not. */
 const modelName = z.string().trim().min(1, 'a model id is required').max(200)
 
@@ -146,7 +146,7 @@ function label(names: string[]) {
     .string()
     .trim()
     .min(1)
-    .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
+    .refine((v) => v !== '*', 'a bare `*` matches everything; `default` is where that belongs')
     .refine(
       (v) => (v.endsWith('*') ? names.some((n) => n.startsWith(v.slice(0, -1))) : known.has(v)),
       'not a label this gateway knows',
@@ -178,12 +178,12 @@ const pattern = z
   .trim()
   .min(1)
   .max(200)
-  .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
+  .refine((v) => v !== '*', 'a bare `*` matches everything; `default` is where that belongs')
 
 export function ruleSchema(vocabulary: Vocabulary) {
   return z
     .object({
-      tierId: identifier,
+      models: modelList('a rule with no model cannot serve anything'),
       matchHarnessPrompt: z.array(label(vocabulary.harness_prompt)).default([]),
       matches: z.array(z.object({ signalName, patterns: z.array(pattern).min(1) })).default([]),
     })
@@ -253,14 +253,23 @@ export const classifierPromptSchema = z.object({
   userTemplate: z.string().max(10_000).nullable(),
 })
 
-export const tierSchema = z.object({
-  tierId: identifier,
-  options: z.array(z.object({ model: modelName })).min(1, 'a tier with no model cannot serve anything'),
-})
+/**
+ * An ordered list of models -- a rule's, or the default -- tried in order. The
+ * order is only the fallback order: rank is each model's output price, which
+ * the gateway writes at publish. A model listed twice is refused by the
+ * validator too; caught here so a typo fails where it was typed.
+ */
+function modelList(empty: string) {
+  return z
+    .array(modelName)
+    .min(1, empty)
+    .refine((models) => new Set(models).size === models.length, 'a list names each model once')
+}
 
 export const routingSchema = z.object({
   modelId: identifier,
-  defaultTier: identifier,
+  /** `routing.default`: where everything goes that nothing else decides. */
+  defaultModels: modelList('the default needs a model: it is where everything nothing else decides goes'),
   horizonCalls: z.number().int().positive().max(1_000).default(3),
   outputTokensPerCall: z.number().int().positive().max(1_000_000).default(350),
   switchThresholdUsd: z.number().min(0).default(0),
@@ -307,7 +316,6 @@ export type ProviderInput = z.infer<ReturnType<typeof providerSchema>>
 export type RuleInput = z.infer<ReturnType<typeof ruleSchema>>
 export type SignalInput = z.infer<typeof signalSchema>
 export type ClassifierPromptInput = z.infer<typeof classifierPromptSchema>
-export type TierInput = z.infer<typeof tierSchema>
 export type RoutingInput = z.infer<typeof routingSchema>
 
 /**

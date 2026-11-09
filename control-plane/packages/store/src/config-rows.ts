@@ -19,11 +19,11 @@ import type {
   AliasRow,
   BareAliasFallback,
   ConfigRows,
+  ListModelRow,
   ModelRow,
   ProviderRow,
   RoutingRow,
   RuleRow,
-  TierRow,
 } from '@tuneloop/cp-config'
 import type { DB } from './db'
 import { newConfigId } from './ids'
@@ -43,7 +43,7 @@ const MODEL_COLUMNS = `id, provider_id AS "providerId", model_id AS "modelId",
  * Everything one organization's snapshot is compiled from, in a handful of
  * ordered queries.
  *
- * Not one join: a provider with eight models and a tier with two options would
+ * Not one join: a provider with eight models and a rule with two models would
  * multiply into a grid that has to be de-duplicated in TypeScript, and the
  * de-duplication is where an ordering gets lost. Four ordered reads and a
  * group-by on the client is less code and cannot reorder anything.
@@ -67,14 +67,7 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
   }
 
   const routing = await readRouting(db, orgId)
-  const tiers = await readTiers(db, orgId)
-  const ruleRows = await db.all<Omit<RuleRow, 'matches'>>(
-    `SELECT id, tier_id AS "tierId", match_harness_prompt AS "matchHarnessPrompt", position
-       FROM org_routing_rules WHERE org_id = $1 ORDER BY position, id`,
-    [orgId],
-  )
-  const matches = await readRuleMatches(db, orgId)
-  const rules: RuleRow[] = ruleRows.map((rule) => ({ ...rule, matches: matches.get(rule.id) ?? [] }))
+  const rules = await readRules(db, orgId)
 
   return {
     providers: providers.map((p) => ({
@@ -89,7 +82,7 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
     aliases: await readAliases(db, orgId),
     bareAliasFallback: await readBareAliasFallback(db, orgId),
     routing,
-    tiers,
+    defaultModels: await readDefaultModels(db, orgId),
     rules,
     signals: await readSignals(db, orgId),
   }
@@ -97,7 +90,7 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
 
 export async function readRouting(db: DB, orgId: string): Promise<RoutingRow | null> {
   const row = await db.get<RoutingRow>(
-    `SELECT model_id AS "modelId", default_tier AS "defaultTier",
+    `SELECT model_id AS "modelId",
             horizon_calls AS "horizonCalls", output_tokens_per_call AS "outputTokensPerCall",
             switch_threshold_usd AS "switchThresholdUsd", health_cooldown_ms AS "healthCooldownMs",
             classifier_kind AS "classifierKind",
@@ -113,24 +106,34 @@ export async function readRouting(db: DB, orgId: string): Promise<RoutingRow | n
   return row ?? null
 }
 
-export async function readTiers(db: DB, orgId: string): Promise<TierRow[]> {
-  const tiers = await db.all<TierRow>(
-    `SELECT id, tier_id AS "tierId", position FROM org_tiers WHERE org_id = $1 ORDER BY position, tier_id`,
+/** `routing.default`, in fallback order. Empty when routing is off. */
+export async function readDefaultModels(db: DB, orgId: string): Promise<ListModelRow[]> {
+  return db.all<ListModelRow>(`SELECT model, position FROM org_default_models WHERE org_id = $1 ORDER BY position`, [
+    orgId,
+  ])
+}
+
+/** Every rule, with its models in fallback order and what it matches on. */
+export async function readRules(db: DB, orgId: string): Promise<RuleRow[]> {
+  const rules = await db.all<Omit<RuleRow, 'matches' | 'models'>>(
+    `SELECT id, match_harness_prompt AS "matchHarnessPrompt", position
+       FROM org_routing_rules WHERE org_id = $1 ORDER BY position, id`,
     [orgId],
   )
-  if (tiers.length === 0) return []
-  const options = await db.all<{ tierId: string; model: string; position: number }>(
-    `SELECT tier_id AS "tierId", model, position FROM org_tier_options
-      WHERE tier_id = ANY($1::text[]) ORDER BY position, model`,
-    [tiers.map((t) => t.id)],
+  if (rules.length === 0) return []
+  const models = await db.all<{ ruleId: string; model: string; position: number }>(
+    `SELECT rule_id AS "ruleId", model, position FROM org_rule_models
+      WHERE rule_id = ANY($1::text[]) ORDER BY position`,
+    [rules.map((r) => r.id)],
   )
-  const byTier = new Map<string, Array<{ model: string; position: number }>>()
-  for (const option of options) {
-    const list = byTier.get(option.tierId) ?? []
-    list.push({ model: option.model, position: option.position })
-    byTier.set(option.tierId, list)
+  const byRule = new Map<string, ListModelRow[]>()
+  for (const { ruleId, model, position } of models) {
+    const list = byRule.get(ruleId) ?? []
+    list.push({ model, position })
+    byRule.set(ruleId, list)
   }
-  return tiers.map((t) => ({ ...t, options: byTier.get(t.id) ?? [] }))
+  const matches = await readRuleMatches(db, orgId)
+  return rules.map((rule) => ({ ...rule, models: byRule.get(rule.id) ?? [], matches: matches.get(rule.id) ?? [] }))
 }
 
 export async function readAliases(db: DB, orgId: string): Promise<AliasRow[]> {

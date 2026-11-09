@@ -62,10 +62,10 @@ classifier:
 # What `model: tuneloop-auto` resolves to.
 #
 # A client that names a model gets that model, byte for byte. A client that
-# names `tuneloop-auto` gets one chosen from the tiers below -- and as of R2
-# the choosing is not implemented: every routed request goes to `default_tier`,
-# so this section's job today is to put the id on the request path and make the
-# file read the way it will finally read.
+# names `tuneloop-auto` gets one chosen from the lists below: the narrowest
+# rule that matches the turn names an ordered list of models, `default` takes
+# everything no rule decides, and a move between models is an escalation or a
+# downgrade by their output prices (docs/tierless-routing.md).
 #
 # `tuneloop-auto` is not a provider model and must not become one. It is
 # intercepted before the registry is asked, and appears in `GET /v1/models`
@@ -84,13 +84,16 @@ routing:
   # is the answer -- `any` would carry it on to Bedrock. `gpt-5.6-luna` falls
   # from the ChatGPT subscription to OpenCode Go's, both flat-rate.
   #
-  # A bare alias falls over the way a tier option does: once, and only on a
+  # A bare alias falls over the way a listed model does: once, and only on a
   # 429, 529, 503 or an unreachable upstream. A `provider/model` id never falls
   # over; naming the provider is naming the account.
   bare_alias_fallback: same_billing
 
   model_id: tuneloop-auto
-  default_tier: t3
+  # Where everything goes that nothing else decides: a label no rule names, no
+  # label at all, a classifier that did not answer with nothing to hold, and a
+  # request the chosen model cannot serve. The safe choice, not the cheap one.
+  default: [anthropic/claude-opus-5, bedrock/claude-opus-5]
   # How many API calls one decision is expected to govern. Seeded from the
   # cluster's measured median (3, against the replay corpus's 6). Note the
   # short one is the conservative one: fewer calls means less to amortise a
@@ -121,14 +124,11 @@ routing:
   # over-avoiding costs a prompt-cache rebuild on every request until it lapses.
   health_cooldown_ms: 60000
 
-  # Ordered, cheapest first. The order is the rank: escalation compares
-  # positions in this list, which is why ids rather than models are what the
-  # rules below name.
-  #
-  # `options` is a fallback list, in order. When the first cannot be served the
-  # next one serves instead, the lineage follows it for the rest of the turn,
-  # and the row records `fell_back_in_tier` with `predicted_model` naming what
-  # was stepped over. Three things to know before adding a second option:
+  # Every list -- `default` above and each rule's `models` below -- is a
+  # fallback list, in order. When the first cannot be served the next one
+  # serves instead, the lineage follows it for the rest of the turn, and the
+  # row records `fell_back_in_tier` with `predicted_model` naming what was
+  # stepped over. Three things to know before adding a second model:
   #
   #   1. It costs a prompt-cache rebuild. The cache key includes the provider
   #      and the upstream model, so a fallback rebuilds the prefix from scratch
@@ -157,11 +157,13 @@ routing:
   #      reasoning state silently. Same-family or same-vendor options are the
   #      conservative choice.
   #
-  # A model may appear in only one tier, and only once within it -- both are
-  # refused at load. A model in two tiers corrupts its rank, which is what
-  # escalation compares; put the fallback in the same tier's `options` instead.
+  # A model may appear in any number of lists, and only once within each. Its
+  # rank is its output price, which publishing writes as `rank_prices` --
+  # never by hand -- so escalation compares prices, and a list's order is only
+  # its fallback order. A price change in a release reorders nothing until the
+  # next publish.
   #
-  # Each tier heads with the Anthropic-API model and falls back to Bedrock's
+  # Each list heads with the Anthropic-API model and falls back to Bedrock's
   # copy of the same one. Same family, so point 3 does not bite: a failover
   # here keeps thinking-block signatures intact.
   #
@@ -178,30 +180,22 @@ routing:
   # spend is findable afterwards -- `credential_mode` is on every row, which
   # makes this a reporting question rather than a silent one.
   #
-  # Options name `provider/model` ids, never bare aliases: a tier's list is
-  # already a fallback chain, and nesting an alias's inside it is refused.
+  # Lists name `provider/model` ids, never bare aliases: a list is already a
+  # fallback chain, and nesting an alias's inside it is refused.
   #
-  # t1's pair is whole. On t2 and t3 Bedrock's catalog entry declares
+  # Haiku's pair is whole. For Sonnet and Opus, Bedrock's catalog entry declares
   # `supports_native_structured_output: false`, so `pick` rules it out for
   # structured-output traffic and those requests stay on the primary and fail
   # the way they do today. The fallback is real for everything else.
-  tiers:
-    - id: t1
-      options: [{model: anthropic/claude-haiku-4-5}, {model: bedrock/claude-haiku-4-5}]
-    - id: t2
-      options: [{model: anthropic/claude-sonnet-5}, {model: bedrock/claude-sonnet-5}]
-    - id: t3
-      options: [{model: anthropic/claude-opus-5}, {model: bedrock/claude-opus-5}]
-
-  # First match in file order wins, which is what "most specific match wins"
-  # comes to once you ask what could collide: the two dimensions are disjoint
-  # in practice, because a harness turn is never classified and a classified
-  # turn carries no harness kind. Every name here is validated at load.
+  #
+  # The narrowest matching rule wins. Rules that overlap must nest, or name the
+  # same list; here none overlap -- a harness turn is never classified and a
+  # classified turn carries no harness kind. Every name is validated at load.
   rules:
     # An own-lineage harness call decides without a classifier (§6), so it
     # arrives with no `task_type` and nothing a task rule could read. Without
-    # this rule it would land on `default_tier` -- Opus -- on 34% of captured
-    # requests, for the class that belongs on the cheapest tier always.
+    # this rule it would land on the default -- Opus -- on 34% of captured
+    # requests, for the class that belongs on the cheapest model always.
     #
     # `security_monitor` alone is 434 of the 483 own-lineage rows in the replay
     # corpus: one rule covers almost all of it. It reads a 125KB system prompt
@@ -212,22 +206,22 @@ routing:
     # harness does not say what for -- compaction, review, something else -- and
     # a compaction turn is exactly where guessing cheap is expensive, because it
     # writes the summary the rest of the session runs on. It falls through to
-    # `default_tier`, which §8 makes the *safe* tier rather than the cheap one.
+    # the default, which §8 makes the *safe* list rather than the cheap one.
     # `quota_probe` is absent too, pending the check in §7: if rate-limit
     # headers turn out to be per-model, routing the probe changes what it
     # measures.
     - match: {harness_prompt: [security_monitor, conversation_title]}
-      tier: t1
+      models: [anthropic/claude-haiku-4-5, bedrock/claude-haiku-4-5]
     # `writing:*` rather than the three names: the classifier's enum can grow,
     # and the failure of forgetting to add one here is silent -- an unlisted
     # label matches no rule. Validated at load against what the enum can
     # actually emit, so a typo in the prefix is still a boot failure.
     - match: {task_type: [coding:explore, "writing:*"]}
-      tier: t1
+      models: [anthropic/claude-haiku-4-5, bedrock/claude-haiku-4-5]
     - match: {task_type: [coding:implement, coding:debug, coding:testing]}
-      tier: t2
+      models: [anthropic/claude-sonnet-5, bedrock/claude-sonnet-5]
     - match: {task_type: [coding:plan, coding:review]}
-      tier: t3
+      models: [anthropic/claude-opus-5, bedrock/claude-opus-5]
 
 providers:
   # First, so it owns the Claude bare names: a developer on a claude.ai

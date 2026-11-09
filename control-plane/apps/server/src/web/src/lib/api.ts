@@ -276,11 +276,12 @@ export interface AliasReport {
   fallback?: BareAliasFallback
 }
 
-export interface TierRow {
-  id: string
-  tierId: string
+/** A model in a list -- a rule's, or the default -- at its place in the
+ * fallback order. Rank is not stored: it is each model's output price, which
+ * publishing writes into the snapshot (`routing.rank_prices`). */
+export interface ListModelRow {
+  model: string
   position: number
-  options: Array<{ model: string; position: number }>
 }
 
 export interface RuleMatchRow {
@@ -291,7 +292,8 @@ export interface RuleMatchRow {
 
 export interface RuleRow {
   id: string
-  tierId: string
+  /** In fallback order. */
+  models: ListModelRow[]
   matchHarnessPrompt: string[]
   matches: RuleMatchRow[]
   position: number
@@ -310,7 +312,6 @@ export interface SignalRow {
 
 export interface RoutingRow {
   modelId: string
-  defaultTier: string
   horizonCalls: number
   outputTokensPerCall: number
   switchThresholdUsd: number
@@ -346,7 +347,8 @@ export interface Draft {
     aliases: AliasRow[]
     bareAliasFallback: BareAliasFallback
     routing: RoutingRow | null
-    tiers: TierRow[]
+    /** `routing.default`, in fallback order. Empty while routing is off. */
+    defaultModels: ListModelRow[]
     rules: RuleRow[]
     signals: SignalRow[]
   }
@@ -376,7 +378,7 @@ export interface ImportResult {
       credentialsMissing: string[]
     } | null
     aliases: number | null
-    routing: { tiers: number; rules: number } | null
+    routing: { rules: number } | null
   } | null
   warnings?: string[]
   /**
@@ -424,10 +426,6 @@ export const config = {
   enableRouting: () => api.post<{ created: boolean }>('/api/routing/enable'),
   disableRouting: () => api.post<{ ok: true }>('/api/routing/disable'),
   updateRouting: (body: unknown) => api.post<{ ok: true }>('/api/routing', body),
-
-  createTier: (body: unknown) => api.post<{ id: string }>('/api/tiers', body),
-  updateTier: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/tiers/${id}`, body),
-  deleteTier: (id: string) => api.post<{ ok: true }>(`/api/tiers/${id}/delete`),
 
   createRule: (body: unknown) => api.post<{ id: string }>('/api/rules', body),
   updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),
@@ -537,8 +535,8 @@ export interface UnpricedReason {
 export interface UsageAuto {
   requests: number
   costUsd: number
-  byTier: Array<{ tier: string; requests: number; costUsd: number }>
-  byModel: Array<{ tier: string; model: string; requests: number; costUsd: number }>
+  /** By the model served, most requests first. */
+  byModel: Array<{ model: string; requests: number; costUsd: number }>
   /** Three of `route_reason`'s values; need not sum to `requests`. */
   decisions: { ruleMatched: number; noRule: number; notEnoughData: number; inherited: number }
   /** Over decisions, not requests. */
@@ -562,8 +560,9 @@ export interface UsageRequest {
   receivedAt: string
   keyPrefix: string
   model: string | null
-  routeTier: string | null
   routeModel: string | null
+  /** `route_reason`: why a routed request was served on what it was. */
+  routeReason: string | null
   providerId: string
   status: number
   errorKind: string | null
