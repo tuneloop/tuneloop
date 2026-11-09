@@ -1,7 +1,9 @@
 # Session config replay
 
-Status (2026-11-09): proposal, for review. An alternative to mining tasks
-and replaying them one model at a time.
+Status (2026-11-09): proposal. An alternative to mining tasks and replaying
+them one model at a time. Pieces 0 and 1 are designed, for implementation
+on branch `tierless-routing`: [tierless-routing.md](tierless-routing.md) and
+[draft-routing-configs.md](draft-routing-configs.md).
 
 ## Idea
 
@@ -35,14 +37,26 @@ and replaying them one model at a time.
   re-run, not with the prod session.
 - **The router runs live.** The classifier labels the replayed trajectory,
   and models are picked from a candidate config, never pinned.
-- **Draft configs:** an auto-routing config in a draft state, reachable only
-  from a specific mining/eval key.
+- **Routing is tier-free.** Rules name model lists and rank comes from price,
+  so a combination is a mechanical edit of the rules
+  ([tierless-routing.md](tierless-routing.md)).
+- **Draft configs:** a routing block served as `<model_id>-<id>`, only on
+  the Mining key, with the active providers and classifier
+  ([draft-routing-configs.md](draft-routing-configs.md)).
+  - The baseline is frozen as a draft too.
+  - Subscription-first is off.
+  - The control plane writes drafts and the gateway validates them.
+- **Cache warmth is per session** for draft traffic, so one run's cache
+  can't shift another's routing.
+- **UI:** a separate Benchmarks V2 tab, sharing what it can with Benchmarks.
+  The old tab goes only if this works out.
 - **Session selection:** classify existing sessions and drop those the rule
   wouldn't touch. Repos and start state are handled as today.
 - **The environment agent is unchanged.** It answers from a recording or
   refuses; writes to outside systems are refused. Longer sessions mean more
   refusals, and that is measured per run.
-- **The simulated user is unchanged.**
+- **The simulated user is unchanged.** Session runs name its model and the
+  environment agent's explicitly, so neither is routed by the draft.
 - **Grader:**
   - It is agentic, reading the session's full user and assistant messages,
     saved as files.
@@ -62,8 +76,10 @@ and replaying them one model at a time.
 
 ## Implementation pieces
 
-1. **Draft router configs:** a draft state for auto-routing configs, bound
-   to an eval key. The gateway routes that key's calls by the draft.
+0. **Tier-free routing** ([tierless-routing.md](tierless-routing.md)).
+1. **Draft router configs**
+   ([draft-routing-configs.md](draft-routing-configs.md)): routing blocks
+   bound to the Mining key. The gateway routes that key's calls by the draft.
 2. **Studies:** a rule plus its candidates expands into configs. A study
    also names its baseline and its sessions.
 3. **Session selection:** label candidate sessions with the classifier and
