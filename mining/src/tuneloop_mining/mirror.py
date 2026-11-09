@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -176,18 +177,23 @@ class Mirrors:
             mirror.remember_branches()
             mirror.must("fetch", "--prune", "--quiet", "origin", what="fetch the mirror")
         else:
-            mirror.path.parent.mkdir(parents=True, exist_ok=True)
-            mirror.must(
+            # Cloned beside its place, which `all` doesn't list, and moved in whole: git makes the folder before it
+            # fetches, and neither a clone in progress nor one a killed pod left on the volume is a mirror yet.
+            partial = Mirror(mirror.path.with_name(mirror.path.name + ".cloning"), full_name, self.token)
+            shutil.rmtree(partial.path, ignore_errors=True)
+            partial.path.parent.mkdir(parents=True, exist_ok=True)
+            partial.must(
                 "clone",
                 "--mirror",
                 "--filter=blob:none",
                 "--quiet",
                 url,
-                str(mirror.path),
+                str(partial.path),
                 what="clone the mirror",
-                cwd=mirror.path.parent,
+                cwd=partial.path.parent,
             )
-            _fetch_what_github_serves(mirror)
+            _fetch_what_github_serves(partial)
+            partial.path.rename(mirror.path)
         return mirror
 
     def sync(self, repos) -> list[tuple]:

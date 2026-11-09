@@ -47,6 +47,10 @@ for another before it picked their session).
 
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key, each tagged with the dataset the claim came from.
+
+Beside the claims, a thread syncs every installed organization's mirrors
+every `mirror_every_s` (`GitHub.keep_synced`), so a branch is recorded while
+GitHub still has it, not only when a snapshot happens to be made.
 """
 
 from __future__ import annotations
@@ -63,7 +67,7 @@ from .blobs import Blobs
 from .curate import CURATE_VERSION, curate, reference_kind
 from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
 from .llm import Model, ModelError, Usage
-from .mirror import Mirrors
+from .mirror import Mirror, MirrorError, Mirrors
 from .plan import build_plan
 from .replay import task as replay_task
 from .sealed import ConfigKey
@@ -140,6 +144,36 @@ class GitHub:
                 if error is not None:
                     print(f"{org} {repo.full_name}: not mirrored: {error}", flush=True)
             self._synced[org] = time.time()
+
+    def keep_synced(self, sleep=time.sleep) -> None:
+        """Each organization whose App is installed, synced every `mirror_every_s`, whether or not a snapshot is
+        being made: a sync records each branch under `mirror.SEEN` before its fetch prunes the ones GitHub deleted,
+        so a branch deleted after its merge is kept once any sync has seen it. One organization's failure, or the
+        database's, is said, and the next round tries again."""
+        while True:
+            try:
+                with db.connect(self.settings.database_url) as conn:
+                    orgs = github.installed(conn)
+                for org in orgs:
+                    try:
+                        self.sync(org)
+                    except Exception as e:
+                        print(f"{org}: mirrors not synced: {type(e).__name__}: {e}"[:500], flush=True)
+            except Exception as e:
+                print(f"mirrors not synced: {type(e).__name__}: {e}"[:500], flush=True)
+            sleep(self.settings.mirror_every_s)
+
+
+def mirror_of(github: GitHub, settings: Settings, org: str, repo: str | None) -> Mirror:
+    """The repo's mirror, synced first when it isn't here: on a volume new since the task's snapshot was made, or for
+    a repo first mirrored since. Missing even then, an error: no mirror isn't no such path."""
+    mirrors = Mirrors(settings.mirror_dir, org)
+    if (held := mirrors.named(repo)) is None:
+        github.sync(org)
+        held = mirrors.named(repo)
+    if held is None:
+        raise MirrorError(f"{repo} is not mirrored, even after a sync")
+    return held
 
 
 def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
@@ -327,7 +361,7 @@ def check_setups(
 
 
 def draft_one(
-    conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: ConfigKey | None, model_of=model_for_setup
+    conn, job: db.DraftJob, settings: Settings, github, blobs: Blobs, key: ConfigKey | None, model_of=model_for_setup
 ) -> str:
     """Take one claimed task through classify-calls, draft and curate. A log line."""
     name = f"{job.org_id} {job.session_id} {job.agent_id} {job.first_request_id}"
@@ -354,9 +388,9 @@ def draft_one(
         openings = _openings(conn, job.org_id, doc)
         snap = _snapshot_of(doc, row, job.snapshot_key)
         root = snap.root
-        mirror = Mirrors(settings.mirror_dir, job.org_id).named(snap.repo)
+        mirror = mirror_of(github, settings, job.org_id, snap.repo)
         # Trees only, which a partial clone holds whole: nothing is fetched.
-        present = lambda base, rel: bool(mirror and mirror.git("ls-tree", base, "--", rel).strip())
+        present = lambda base, rel: bool(mirror.git("ls-tree", base, "--", rel).strip())
         setup = db.setup(conn, job.org_id)
         model = model_of(setup, key, settings, job.dataset_id)
 
@@ -725,7 +759,7 @@ def run(
                 else None
             )
             if job is not None:
-                print(draft_one(conn, job, settings, blobs, key), flush=True)
+                print(draft_one(conn, job, settings, github, blobs, key), flush=True)
             judged = (
                 db.claim_verify(
                     conn, verify_version=VERIFY_VERSION, draft_version=DRAFT_VERSION, snapshot_version=VERSION
@@ -752,5 +786,7 @@ def run(
     threads = [threading.Thread(target=loop, daemon=True) for _ in range(parallel)]
     for t in threads:
         t.start()
+    if not once:  # beside the claims, not one of them: a claim can hold its thread for hours
+        threading.Thread(target=github.keep_synced, daemon=True, name="mirrors").start()
     for t in threads:
         t.join()

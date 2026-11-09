@@ -4,6 +4,8 @@ standing in for GitHub's."""
 
 import os
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -100,6 +102,46 @@ def test_opening_a_mirror_again_fetches_what_is_new_and_pull_request_heads(tmp_p
     mirror = mirrors.open("tuneloop/router", up.url)
     assert mirror.full_sha("refs/pull/7/head") == later
     assert mirror.full_sha(later) == later
+
+
+def test_a_mirror_being_cloned_isnt_one_until_its_clone_is_whole(tmp_path, up, monkeypatch):
+    """git makes a clone's folder before it fetches anything. Listed then, a reader that takes no lock (drafting)
+    reads a repo with no commits yet, and every path it asks about is missing (AL-200 review)."""
+    up.commit("src/a.rs", 1_790_000_000)
+    held, release = tmp_path / "held", tmp_path / "release"
+    hook = tmp_path / "hold.sh"
+    hook.write_text(f'#!/bin/sh\ntouch "{held}"\nwhile [ ! -e "{release}" ]; do sleep 0.05; done\nexec "$@"\n')
+    hook.chmod(0o755)
+    config = tmp_path / "gitconfig"  # upload-pack takes its hook from protected config only, not the repo's
+    config.write_text(f"[uploadpack]\n\tpackObjectsHook = {hook}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    cloning = threading.Thread(target=mirrors.open, args=("acme/router", up.url))
+    cloning.start()
+    try:
+        deadline = time.time() + 30
+        while not held.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert held.exists(), "the clone never reached its fetch"
+        assert mirrors.named("acme/router") is None, "held partway: no commits yet"
+    finally:
+        release.touch()
+        cloning.join(60)
+    assert mirrors.named("acme/router").full_sha("main")
+
+
+def test_a_clone_killed_partway_is_cloned_again(tmp_path, up):
+    """A pod killed mid-clone leaves the clone's folder on the volume, which outlives the pod: the next sync starts
+    the clone over rather than fail on the folder."""
+    tip = up.commit("src/a.rs", 1_790_000_000)
+    left = tmp_path / "mirrors" / "org_alpha" / "acme" / "router.git.cloning"
+    left.mkdir(parents=True)
+    (left / "HEAD").write_text("ref: refs/heads/main\n")
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    assert [m.name for m in mirrors.all()] == []
+    assert mirrors.sync([up.repo("acme/router")])[0][1] is None
+    assert mirrors.named("acme/router").full_sha("main") == tip
+    assert not left.exists()
 
 
 def test_a_branch_deleted_on_github_is_kept_where_a_sync_last_saw_it(tmp_path, up):

@@ -10,12 +10,29 @@
 # ServiceAccount with S3 access) is in MINING.md; Kubernetes sandboxes need
 # SANDBOXES.md and sandboxes.yaml on top. On Modal, neither.
 #
-# Any number of replicas can run: a dataset or a snapshot row is its own
-# claim, with a lease, and `router labels` takes turns per organization. Each
-# runs `--parallel` claims at once, within each organization's cap.
+# One replica, running `--parallel` claims at once, within each
+# organization's cap. Its claims would let more run (a dataset or a snapshot
+# row is its own claim, with a lease, and `router labels` takes turns per
+# organization), but the repo mirrors are on one volume, which attaches to
+# one node, and two pods syncing into the same mirror aren't locked against
+# each other.
 #
 # No init container: its tables are the gateway's migrations (033, 034), run
 # by the gateway's init container.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mining-mirrors
+  namespace: tuneloop
+spec:
+  # The cluster's default class, as postgres's: an EBS volume, which ties the
+  # pod to its zone's nodes. Bare partial clones take a few MB a repo, but
+  # the default class here can't be grown in place, so it has room to spare.
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 20Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,6 +40,11 @@ metadata:
   namespace: tuneloop
 spec:
   replicas: 1
+  # The old pod stops before the new one starts. Rolling, a new pod on
+  # another node would wait for the volume the old one holds, and the old
+  # one for the new one to be ready.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: mining
@@ -37,7 +59,7 @@ spec:
       containers:
         - name: mining
           image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
-          args: ["snapshot", "--parallel", "2"]
+          args: ["snapshot", "--parallel", "4"]
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -77,9 +99,10 @@ spec:
               value: tuneloop-sandboxes
             - name: SANDBOX_RUNTIME_CLASS
               value: gvisor
-          # The repo mirrors: bare partial clones, plus each session's
-          # checkout while its snapshot is made. Lost with the pod, which
-          # costs one clone per repo.
+          # The repo mirrors (`mirror.py`), kept when the pod is replaced:
+          # on an emptyDir, every deploy cloned every repo again and lost the
+          # record of deleted branches (`mirror.SEEN`). Synced in the
+          # background every 10 minutes, snapshots or not.
           volumeMounts:
             - name: mirrors
               mountPath: /var/lib/mirrors
@@ -93,5 +116,5 @@ spec:
               memory: 2Gi
       volumes:
         - name: mirrors
-          emptyDir:
-            sizeLimit: 20Gi
+          persistentVolumeClaim:
+            claimName: mining-mirrors
