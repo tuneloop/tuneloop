@@ -17,7 +17,6 @@ from datetime import datetime
 _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
 _TRAILING = re.compile(r"[ \t]+\n")
 # A Read result's lines: Claude Code's (`     1→x`, or a tab), opencode's (`1: x`, then its end marker).
-_READ_REMINDER = re.compile(r"\n*<system-reminder>.*?</system-reminder>\s*", re.S)
 _NUMBERED = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$")
 _OPENCODE_LINE = re.compile(r"^(\d+): ?(.*)$")
 _OPENCODE_END = re.compile(r"\(End of file - total (\d+) lines\)")
@@ -183,7 +182,7 @@ def numbered_lines(text: str, source: str) -> tuple[list[tuple[int, str]], int |
             total = int(m.group(1))
         pattern, rows = _OPENCODE_LINE, body.strip("\n").split("\n")
     else:
-        pattern, rows = _NUMBERED, _READ_REMINDER.sub("\n", text).rstrip("\n").split("\n")
+        pattern, rows = _NUMBERED, text.rstrip("\n").split("\n")
     out = []
     for row in rows:
         m = pattern.match(row)
