@@ -5,6 +5,8 @@ import psycopg
 import pytest
 
 from test_db import URL, conn, seed  # noqa: F401  (the schema fixture)
+from test_drafts_db import SNAPSHOT_VERSION
+from test_verify_db import VERIFY
 from tuneloop_mining import db
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -29,6 +31,8 @@ def frozen(c, n=1, task_id=None, spec_hash="h"):
             sandbox={"input": "x"},
             host={"reference": {}},
             frozen_by="freeze v1",
+            snapshot_version=SNAPSHOT_VERSION,  # the versions the schema's worker runs (migration 039's seed)
+            verify_version=VERIFY,
         ),
     )
     return tid, key

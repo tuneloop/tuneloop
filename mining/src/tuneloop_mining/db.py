@@ -358,14 +358,16 @@ _PICKABLE = """
                     where x.org_id = d.org_id and x.dataset_id = d.id and x.session_id = s.session_id)"""
 
 # Sessions already cut under the dataset's question and segmenter with a
-# candidate its filters take that has not frozen or been dropped at any stage:
-# no labelling to pay for, and known to match.
+# candidate its filters take that has not frozen (under the worker's versions:
+# migration 046) or been dropped at any stage: no labelling to pay for, and
+# known to match.
 _OPEN_MATCH = """
     exists (select 1 from tr_mining_candidates c
              where c.org_id = d.org_id and c.session_id = s.session_id
                and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
                and tr_labels_match(c.labels, d.filters)
-               and not exists (select 1 from tr_tasks t where t.org_id = c.org_id and t.task_key = c.task_key)
+               and not exists (select 1 from tr_tasks t where t.org_id = c.org_id and t.task_key = c.task_key
+                                  and tr_freezing_current(t.snapshot_version, t.verify_version))
                and not exists (select 1 from tr_snapshots r
                                 where r.org_id = c.org_id and r.session_id = c.session_id
                                   and r.agent_id = c.agent_id and r.first_request_id = c.first_request_id
@@ -1003,16 +1005,30 @@ from next n
 where not exists (
     select 1 from tr_verifications v
     where v.org_id = n.org_id and v.task_key = n.task_key and v.version = n.version and v.verify_version = %(version)s
-      and (v.status = 'ok' or v.attempts >= %(cap)s
+      and ((v.snapshot_key = n.snapshot_key and (v.status = 'ok' or v.attempts >= %(cap)s))
            or (v.status = 'running' and v.claimed_at > now() - make_interval(secs => %(verify_lease)s))))
 limit 1
+-- Judged on another snapshot (the task snapshotted again): judged again from the start, nothing of what was found
+-- in the old sandbox carried. Every expression reads the row as it was.
 on conflict (org_id, task_key, version, verify_version) do update
-    set status = 'running', claimed_at = now(), attempts = tr_verifications.attempts + 1,
-        snapshot_key = excluded.snapshot_key, dataset_id = excluded.dataset_id
-    where tr_verifications.attempts < %(cap)s
-      and (tr_verifications.status = 'failed'
-           or (tr_verifications.status = 'running'
-               and tr_verifications.claimed_at <= now() - make_interval(secs => %(verify_lease)s)))
+    set status = 'running', claimed_at = now(), dataset_id = excluded.dataset_id,
+        attempts = case when tr_verifications.snapshot_key = excluded.snapshot_key
+                        then tr_verifications.attempts + 1 else 1 end,
+        verdict = case when tr_verifications.snapshot_key = excluded.snapshot_key then tr_verifications.verdict end,
+        checks = case when tr_verifications.snapshot_key = excluded.snapshot_key
+                      then tr_verifications.checks else '[]' end,
+        findings = case when tr_verifications.snapshot_key = excluded.snapshot_key
+                        then tr_verifications.findings else '{}' end,
+        model = case when tr_verifications.snapshot_key = excluded.snapshot_key then tr_verifications.model end,
+        session = case when tr_verifications.snapshot_key = excluded.snapshot_key then tr_verifications.session end,
+        reasons = case when tr_verifications.snapshot_key = excluded.snapshot_key
+                       then tr_verifications.reasons else '[]' end,
+        snapshot_key = excluded.snapshot_key
+    where not (tr_verifications.status = 'running'
+               and tr_verifications.claimed_at > now() - make_interval(secs => %(verify_lease)s))
+      and (tr_verifications.snapshot_key is distinct from excluded.snapshot_key
+           or (tr_verifications.attempts < %(cap)s
+               and (tr_verifications.status = 'failed' or tr_verifications.status = 'running')))
 returning org_id, task_key, version, spec_hash, snapshot_key, dataset_id, verdict, verify_version
 """
 )
@@ -1027,8 +1043,9 @@ def claim_verify(
     cap_attempts: int = MAX_ATTEMPTS,
 ) -> VerifyJob | None:
     """The next task to judge: the latest spec of a drafted task of a ready
-    dataset, not yet judged at this version, while its organization has a
-    sandbox to spare."""
+    dataset, not yet judged at this version on its snapshot (one judged on an
+    earlier snapshot is judged again from the start), while its organization
+    has a sandbox to spare."""
     row = conn.execute(
         _CLAIM_VERIFY,
         {
@@ -1116,14 +1133,17 @@ class Frozen:
     sandbox: dict
     host: dict
     frozen_by: str
+    # What it was made under (migration 046): a freezing under older versions than the worker's is never reused.
+    snapshot_version: int | None = None
+    verify_version: int | None = None
 
 
 def save_task(conn: psycopg.Connection, t: Frozen) -> bool:
     """Freeze a task; False when it already was."""
     row = conn.execute(
         "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo, "
-        "spec_version, sandbox, host, frozen_by) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-        "on conflict do nothing returning id",
+        "spec_version, sandbox, host, frozen_by, snapshot_version, verify_version) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing returning id",
         (
             t.org_id,
             t.id,
@@ -1138,6 +1158,8 @@ def save_task(conn: psycopg.Connection, t: Frozen) -> bool:
             json.dumps(t.sandbox),
             json.dumps(t.host),
             t.frozen_by,
+            t.snapshot_version,
+            t.verify_version,
         ),
     ).fetchone()
     return row is not None
@@ -1306,9 +1328,13 @@ with next as (
     join datasets d on d.org_id = c.org_id and d.id = c.dataset_id
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
     join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
+    -- Judged fix on the task's snapshot at this version: what was asked of an earlier one's sandbox doesn't stand.
     join tr_verifications v on v.org_id = c.org_id and v.task_key = c.task_key and v.version = ld.version
                            and v.verify_version = %(verify)s
                            and v.status = 'ok' and v.verdict = 'fix'
+                           and v.snapshot_key = """
+    + _SNAPSHOT_KEY.format(version="snapshots")
+    + """
     where d.status = 'ready'
       and """
     + _ROUNDS
@@ -1341,6 +1367,7 @@ def claim_fix(
     conn: psycopg.Connection,
     verify_version: int,
     max_rounds: int,
+    snapshot_version: int,
     lease_s: int = LEASE_FIX_S,
     cap_attempts: int = MAX_ATTEMPTS,
     per_org: int = MAX_FIXES,
@@ -1349,7 +1376,14 @@ def claim_fix(
     of fixes with rounds left."""
     row = conn.execute(
         _CLAIM_FIX,
-        {"verify": verify_version, "rounds": max_rounds, "lease": lease_s, "cap": cap_attempts, "per_org": per_org},
+        {
+            "verify": verify_version,
+            "rounds": max_rounds,
+            "snapshots": snapshot_version,
+            "lease": lease_s,
+            "cap": cap_attempts,
+            "per_org": per_org,
+        },
     ).fetchone()
     return FixJob(*row) if row else None
 

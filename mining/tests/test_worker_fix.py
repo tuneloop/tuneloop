@@ -5,6 +5,7 @@ import pytest
 
 from test_curate import CLAIMS
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
+from test_verify_db import snapshot_of
 from test_worker import KEY_HEX, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
 from test_worker_verify import Mining
 from tuneloop_mining import db, snapshot, worker
@@ -70,12 +71,13 @@ def judged_fix(conn, key, *fixes, criterion="type_and_span"):  # noqa: F811
     crit[criterion] = {"verdict": "fix", "evidence": ["seen"], "fixes": list(fixes)}
     conn.execute(
         "insert into tr_verifications (org_id, task_key, version, spec_hash, verify_version, snapshot_key, "
-        "dataset_id, status, verdict, findings) values ('o1', %s, %s, %s, %s, 'k', 'd1', 'ok', 'fix', %s)",
+        "dataset_id, status, verdict, findings) values ('o1', %s, %s, %s, %s, %s, 'd1', 'ok', 'fix', %s)",
         (
             key,
             latest.version,
             latest.spec_hash,
             worker.VERIFY_VERSION,
+            snapshot_of(conn, key, snapshot.VERSION),
             json.dumps({"criteria": crit, "verdict": "fix"}),
         ),
     )
@@ -83,7 +85,7 @@ def judged_fix(conn, key, *fixes, criterion="type_and_span"):  # noqa: F811
 
 
 def fix(conn, root, tmp_path, model):  # noqa: F811
-    job = db.claim_fix(conn, verify_version=worker.VERIFY_VERSION, max_rounds=2)
+    job = db.claim_fix(conn, verify_version=worker.VERIFY_VERSION, max_rounds=2, snapshot_version=snapshot.VERSION)
     assert job is not None, "nothing to fix"
     return worker.fix_one(
         conn, job, settings(root), LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=lambda *a: model

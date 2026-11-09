@@ -178,12 +178,16 @@ async function session(orgId: string, id: string, days: number) {
   await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, '\\x1f8b'::bytea)`, [orgId, id])
 }
 
-/** A task frozen from `sessionId`, with these labels. */
+/**
+ * A task frozen from `sessionId`, with these labels, under the snapshot and
+ * verify versions migration 039 seeds `tr_mining_versions` with: one mining
+ * would make now, so a dataset may reuse it (migration 046).
+ */
 function frozenTask(orgId: string, id: string, sessionId: string, labels: Record<string, string>) {
   return h.db.run(
     `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
-                           spec_version, sandbox, host, frozen_by)
-     VALUES ($1, $2, $3, 1, 'h', $4, $5, $6, 'acme/api', 1, $7, '{}', 'freeze v1')`,
+                           spec_version, sandbox, host, frozen_by, snapshot_version, verify_version)
+     VALUES ($1, $2, $3, 1, 'h', $4, $5, $6, 'acme/api', 1, $7, '{}', 'freeze v1', 2, 1)`,
     [
       orgId,
       id,

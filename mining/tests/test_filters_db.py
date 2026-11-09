@@ -46,8 +46,8 @@ def ready_dataset(c, id, size=5, since_days=None, filters=None):
     )
 
 
-def frozen_task(c, tid, session, value, n=1):
-    """A task frozen from candidate `n` of `session`, labelled `value`."""
+def frozen_task(c, tid, session, value, n=1, versions=(SNAPSHOT_VERSION, VERIFY)):
+    """A task frozen from candidate `n` of `session`, labelled `value`, under `versions` (snapshot, verify)."""
     first = f"{session}-r{n}"
     key = db.task_key(session, "main", first, first, "coding:implement")
     db.save_task(
@@ -66,6 +66,8 @@ def frozen_task(c, tid, session, value, n=1):
             sandbox={},
             host={"source": {"agent_id": "main", "first_request_id": first, "last_request_id": first, "turns": 2}},
             frozen_by="freeze v1",
+            snapshot_version=versions[0],
+            verify_version=versions[1],
         ),
     )
     return tid, key
@@ -134,7 +136,7 @@ def test_nor_verified_or_fixed(conn):  # noqa: F811
     key = drafted(conn, n=1)
     assert db.claim_verify(conn, verify_version=VERIFY, draft_version=DRAFT, snapshot_version=SNAPSHOT_VERSION) is None
     judged(conn, key, "fix")
-    assert db.claim_fix(conn, verify_version=VERIFY, max_rounds=2) is None
+    assert db.claim_fix(conn, verify_version=VERIFY, max_rounds=2, snapshot_version=SNAPSHOT_VERSION) is None
 
 
 # -- Frozen tasks are reused ----------------------------------------------------
@@ -256,6 +258,52 @@ def test_a_session_already_cut_with_an_open_matching_candidate_is_picked_first(c
     ds = db.claim_dataset(conn, LEASE, 3)
     assert db.dataset_question(conn, ds, "fp", 1)
     assert db.pick_dataset_sessions(conn, ds, 1) == ["s_open"]
+
+
+def test_a_task_frozen_under_older_versions_than_the_workers_is_never_reused(conn):  # noqa: F811
+    """It is not what mining makes now (a snapshot replayed better, a new verifier), so its task is mined again and
+    frozen as a new row; the old row stays, for the runs that replayed it. Versions not known count as older."""
+    two_sessions(conn)
+    ready_dataset(conn, "d1", filters=SUBSTANTIAL)
+    db.record_versions(
+        conn, snapshot_version=SNAPSHOT_VERSION, draft_version=DRAFT, verify_version=VERIFY, max_rounds=2
+    )
+    frozen_task(conn, "tr-now", "s_new", "substantial", 1)
+    frozen_task(conn, "tr-old-snapshot", "s_new", "substantial", 2, versions=(SNAPSHOT_VERSION - 1, VERIFY))
+    frozen_task(conn, "tr-old-verifier", "s_new", "substantial", 3, versions=(SNAPSHOT_VERSION, VERIFY - 1))
+    frozen_task(conn, "tr-unknown", "s_new", "substantial", 4, versions=(None, None))
+    in_range = lambda: sorted(r[0] for r in conn.execute("select task_id from tr_frozen_in_range('o1', null, null)"))
+    assert in_range() == ["tr-now"]
+    frozen_task(conn, "tr-again", "s_new", "substantial", 2)
+    assert in_range() == ["tr-again", "tr-now"], "task 2 frozen again: the new row, not the old"
+    assert db.attach_frozen(conn) == []
+    assert held(conn) == ["tr-again", "tr-now"]
+
+
+def test_a_session_whose_task_froze_under_older_versions_is_open_again(conn):  # noqa: F811
+    """Its matching candidate is mined again (it needs no labelling), so it is picked first, as any open match is."""
+    org(conn, "o1")
+    key_of(conn, "o1", "k1", "u1")
+    for n in range(40):
+        rebuilt_session(conn, "o1", f"s_fresh{n}", "k1", 1)
+    rebuilt_session(conn, "o1", "s_stale", "k1", 1)
+    conn.execute(
+        "insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, task_type, "
+        "labels, fingerprint, segmenter_version) values ('o1', 's_stale', 'main', 's_stale-r1', 's_stale-r1', 1, "
+        "'coding:implement', %s, 'fp', 1)",
+        (json.dumps({"task_type": "coding:implement", "complexity": "substantial"}),),
+    )
+    frozen_task(conn, "tr-stale", "s_stale", "substantial", versions=(SNAPSHOT_VERSION - 1, VERIFY))
+    db.record_versions(
+        conn, snapshot_version=SNAPSHOT_VERSION, draft_version=DRAFT, verify_version=VERIFY, max_rounds=2
+    )
+    conn.execute(
+        "insert into datasets (org_id, id, name, created_by, size, filters) values ('o1', 'd1', 'd1', 'u1', 5, %s)",
+        (json.dumps(SUBSTANTIAL),),
+    )
+    ds = db.claim_dataset(conn, LEASE, 3)
+    assert db.dataset_question(conn, ds, "fp", 1)
+    assert db.pick_dataset_sessions(conn, ds, 1) == ["s_stale"]
 
 
 def test_a_task_frozen_from_a_synthetic_session_is_never_reused(conn):  # noqa: F811

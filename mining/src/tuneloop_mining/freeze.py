@@ -21,10 +21,12 @@ they made, and nothing that sums up the whole session. It goes to an agent as
 plain text, rendered and cut to that agent's budget where it is read.
 Everything large is a blob in the gateway's blob store, redacted.
 
-A task's id hashes its task, spec and snapshot, so freezing again changes
-nothing, and a task fixed or drafted again since freezes as a new row. A
-frozen task joins each ready dataset that holds it until the dataset has the
-tasks it asked for (`db.add_to_datasets`).
+A task's id hashes its task, spec, snapshot and verifier version, so freezing
+again changes nothing, and a task fixed, drafted, snapshotted or judged again
+since freezes as a new row. A frozen task joins each ready dataset that holds
+it until the dataset has the tasks it asked for (`db.add_to_datasets`). A
+freezing made under older snapshot or verifier versions than the worker runs
+is never reused (migration 046): its task is mined again.
 """
 
 from __future__ import annotations
@@ -43,8 +45,10 @@ INLINE = 4000  # a call's input up to this many characters stays in the row; a l
 _KEPT = ("sessionId", "source", "project", "startedAt", "git")  # what the document says that isn't a sum of it
 
 
-def task_id(task_key: str, spec_hash: str, snapshot_ref: str) -> str:
-    return "tr-" + hashlib.sha256(f"{task_key}\n{spec_hash}\n{snapshot_ref}".encode()).hexdigest()[:12]
+def task_id(task_key: str, spec_hash: str, snapshot_ref: str, verify_version: int) -> str:
+    return (
+        "tr-" + hashlib.sha256(f"{task_key}\n{spec_hash}\n{snapshot_ref}\n{verify_version}".encode()).hexdigest()[:12]
+    )
 
 
 def _ids(events: list[dict], kind: str, key: str) -> set:
