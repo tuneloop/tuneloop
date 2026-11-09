@@ -711,11 +711,11 @@ fn show(
     }
     // Who refused, and with what. The row names the model that *answered*, so
     // this is the only place the attempt that did not appears -- and `route`
-    // above already prints `fell_back_in_tier` beside the option stepped over.
+    // above already prints `fell_back_in_tier` beside the model stepped over.
     if let Some(status) = r.failover_status {
         println!(
             "  failover    {} refused with {status}; served by {}",
-            r.predicted_model.as_deref().unwrap_or("a tier option"),
+            r.predicted_model.as_deref().unwrap_or("a listed model"),
             r.route_model.as_deref().unwrap_or(&r.model_upstream),
         );
     }
@@ -941,8 +941,8 @@ fn latency(frames: &[Frame], by: &str) -> Result<()> {
     }
     if !failovers.is_empty() {
         println!(
-            "\n{} of these fell back within their tier, spending {}/{}ms (p50/p90) on the \
-             option that refused. That time is inside DISPATCH.",
+            "\n{} of these fell back within their list, spending {}/{}ms (p50/p90) on the \
+             model that refused. That time is inside DISPATCH.",
             failovers.len(),
             pct(&failovers, 0.5),
             pct(&failovers, 0.9),

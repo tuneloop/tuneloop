@@ -893,9 +893,8 @@ mod tests {
     async fn a_turn_short_on_a_signal_no_rule_reads_is_asked_again_for_mining() {
         let config = tuneloop_core::config::Config::from_yaml(
             "providers: []\nclassifier: {model: anthropic/claude-haiku-4-5}\nrouting:\n  \
-             model_id: tuneloop-auto\n  default_tier: t1\n  \
-             tiers: [{id: t1, options: [{model: m}]}]\n  \
-             rules: [{match: {task_type: [coding:review]}, tier: t1}]\n",
+             model_id: tuneloop-auto\n  default: [m]\n  \
+             rules: [{match: {task_type: [coding:review]}, models: [m]}]\n",
             "test",
         )
         .unwrap();

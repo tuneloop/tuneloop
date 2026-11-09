@@ -404,17 +404,13 @@ providers:
             "{ONE_PROVIDER}
 routing:
   model_id: tuneloop-auto
-  default_tier: t3
-  tiers:
-    - id: t3
-      options:
-        - model: nobody-serves-this
+  default: [nobody-serves-this]
 "
         )
         .replace("TEST_PUBLISH_KEY", "TEST_PUBLISH_LADDER");
 
         let error = with_var("TEST_PUBLISH_LADDER", "sk-secret", || {
-            compile(&yaml, ORG, &key()).expect_err("the ladder names a model the registry has not")
+            compile(&yaml, ORG, &key()).expect_err("the default names a model the registry has not")
         });
         // Caught here rather than thirty seconds later in the gateway's log,
         // because it is the same check run in both places.

@@ -365,8 +365,9 @@ fn recognise(index: usize, provider: &Map<String, Value>) -> Result<Recognised, 
     })
 }
 
-/// Tier options and the classifier model, renamed to what each legacy id now
-/// reaches. A name with no mapping is left for the validator to refuse.
+/// The listed models -- `default` and every rule's `models` -- and the
+/// classifier model, renamed to what each legacy id now reaches. A name with no
+/// mapping is left for the validator to refuse.
 fn rename_routing(
     root: &mut Map<String, Value>,
     names: &BTreeMap<String, String>,
@@ -381,21 +382,20 @@ fn rename_routing(
             *slot = json!(to);
         }
     };
-    if let Some(tiers) = root
-        .get_mut("routing")
-        .and_then(|r| r.get_mut("tiers"))
-        .and_then(Value::as_array_mut)
-    {
-        for tier in tiers {
-            for option in tier
-                .get_mut("options")
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(model) = option.get_mut("model") {
-                    rename(model);
-                }
+    if let Some(routing) = root.get_mut("routing").and_then(Value::as_object_mut) {
+        for (key, list) in routing.iter_mut() {
+            let lists: Vec<&mut Value> = match key.as_str() {
+                "default" => vec![list],
+                "rules" => list
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|rule| rule.get_mut("models"))
+                    .collect(),
+                _ => continue,
+            };
+            for model in lists.into_iter().filter_map(Value::as_array_mut).flatten() {
+                rename(model);
             }
         }
     }
@@ -519,18 +519,19 @@ mod tests {
         assert_eq!(anthropic.len(), 13);
     }
 
-    /// A tier naming `bedrock-claude-opus-5` would name nothing once the
+    /// A list naming `bedrock-claude-opus-5` would name nothing once the
     /// provider is typed. It names what that id used to reach.
     #[test]
     fn routing_names_are_rewritten_to_what_they_reached() {
         let converted = legacy();
-        let tiers = &converted.document["routing"]["tiers"];
+        let routing = &converted.document["routing"];
         assert_eq!(
-            tiers[0]["options"],
-            json!([
-                {"model": "anthropic/claude-haiku-4-5"},
-                {"model": "bedrock/claude-haiku-4-5"}
-            ])
+            routing["rules"][0]["models"],
+            json!(["anthropic/claude-haiku-4-5", "bedrock/claude-haiku-4-5"])
+        );
+        assert_eq!(
+            routing["default"],
+            json!(["anthropic/claude-opus-5", "bedrock/claude-opus-5"])
         );
         assert_eq!(
             converted.document["classifier"]["model"],
@@ -583,7 +584,7 @@ mod tests {
     fn a_typed_document_passes_through_unchanged() {
         let document = json!({
             "providers": [{"type": "anthropic-platform", "models": ["claude-opus-5"]}],
-            "routing": {"tiers": [{"id": "t1", "options": [{"model": "claude-opus-5"}]}]}
+            "routing": {"default": ["claude-opus-5"]}
         });
         let converted = convert(document.clone()).expect("converts");
         assert_eq!(converted.document, document);

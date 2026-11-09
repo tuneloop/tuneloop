@@ -11,14 +11,21 @@
 //! `providers.json` therefore changes nothing about an organization until it
 //! republishes -- the type is an input to publishing, not a runtime decision.
 //!
+//! **So does ranking** (docs/tierless-routing.md). Every listed model's output
+//! price is read from the price table here and written as
+//! `routing.rank_prices`, and the gateway ranks by those numbers alone: a
+//! release that changes a price reorders nothing until a republish, and the
+//! publish diff shows the new numbers.
+//!
 //! ## Two kinds of document pass through unchanged
 //!
 //! A document in which no provider names a `type:` is either one written before
 //! types existed or a snapshot this function already produced (its providers are
-//! expanded and carry no type). Both are returned as they are, which keeps the
-//! control plane -- which still writes untyped providers -- publishing, and
-//! makes compiling idempotent. Whether such a document is *valid* is
-//! [`crate::validate`]'s question, same as ever.
+//! expanded and carry no type). Both are returned as they are -- but for
+//! `rank_prices`, which compiling always writes -- which keeps the control plane
+//! -- which still writes untyped providers -- publishing, and makes compiling
+//! idempotent. Whether such a document is *valid* is [`crate::validate`]'s
+//! question, same as ever.
 //!
 //! What is refused is a mixture: typed and untyped providers in one document
 //! would put hand-configured models into a namespaced alias table built from
@@ -254,6 +261,7 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
                     .to_string(),
             });
         }
+        write_rank_prices(&mut root);
         return Ok(Compiled {
             document: Value::Object(root),
             aliases: Vec::new(),
@@ -300,10 +308,13 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
             }
         }
     }
-    warnings.extend(subscription_only_tiers(&root, &expanded));
-    if subscription_first(&mut root, &expanded) {
-        warnings.extend(tiers_without_a_subscription(&root, &expanded));
-    }
+    warnings.extend(subscription_only_lists(&root, &expanded));
+    let climbs = subscription_first(&mut root, &expanded);
+    let subscription_types: Vec<(String, ProviderType)> = expanded
+        .iter()
+        .filter(|p| p.spec.allow_client_credential)
+        .map(|p| (p.id.clone(), p.provider_type))
+        .collect();
 
     root.insert(
         "providers".to_string(),
@@ -313,6 +324,16 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
         "aliases".to_string(),
         serde_json::to_value(aliases).expect("an alias is strings"),
     );
+    // Last, because a price is the registry's answer and the registry is built
+    // from the finished document: expanded providers and the alias table.
+    let ranks = write_rank_prices(&mut root);
+    if climbs {
+        warnings.extend(lists_without_a_subscription(
+            &root,
+            &subscription_types,
+            &ranks,
+        ));
+    }
     Ok(Compiled {
         document: Value::Object(root),
         aliases: report,
@@ -343,64 +364,158 @@ fn subscription_first(root: &mut Map<String, Value>, expanded: &[Expanded]) -> b
     resolved
 }
 
-/// Under the flag, tiers with no option of a subscription type that some
-/// other tier has: that type's callers climb from there to the next tier that
-/// has one, which is a dearer model, or are served metered if none does. A
-/// type in no tier at all is left alone: nothing climbs for it, and its
-/// callers route as they would without the flag.
-fn tiers_without_a_subscription(root: &Map<String, Value>, expanded: &[Expanded]) -> Vec<String> {
-    let tiers: Vec<(&str, Vec<&str>)> = root
-        .get("routing")
-        .and_then(|routing| routing.get("tiers"))
+/// The lists a routing block names, as `(list, models)`: the default first,
+/// then each rule's. Read off the JSON, because compiling runs before anything
+/// parses the document into a [`crate::routing::Routing`].
+fn lists_of(root: &Map<String, Value>) -> Vec<(crate::routing::List, Vec<&str>)> {
+    let Some(routing) = root.get("routing") else {
+        return Vec::new();
+    };
+    fn models(value: Option<&Value>) -> Vec<&str> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+    let mut lists = vec![(
+        crate::routing::List::Default,
+        models(routing.get("default")),
+    )];
+    for (index, rule) in routing
+        .get("rules")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|tier| {
-            let id = tier.get("id").and_then(Value::as_str)?;
-            let models = tier
-                .get("options")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(|option| option.get("model").and_then(Value::as_str))
-                .collect();
-            Some((id, models))
-        })
+        .enumerate()
+    {
+        lists.push((
+            crate::routing::List::Rule(index),
+            models(rule.get("models")),
+        ));
+    }
+    lists
+}
+
+/// `routing.rank_prices`, written for every listed model the price table
+/// covers and returned: each one's output price per million tokens, from the
+/// price list its provider uses -- the same `price_key` that
+/// [`crate::config::Config::check_prices`] checks.
+///
+/// Always written, over anything authored, so a number cannot outlive the
+/// table it was read from. A model the table does not cover is left out, and
+/// `Routing::check_servable` refuses it by name. A document that does not parse
+/// or resolve is left as it is: the validator reports why, with a path.
+fn write_rank_prices(root: &mut Map<String, Value>) -> BTreeMap<String, f64> {
+    let listed: Vec<String> = lists_of(root)
+        .into_iter()
+        .flat_map(|(_, models)| models)
+        .map(str::to_string)
         .collect();
+    if listed.is_empty() {
+        return BTreeMap::new();
+    }
+    let Some(ranks) = rank_prices(&Value::Object(root.clone()), &listed) else {
+        return BTreeMap::new();
+    };
+    if let Some(Value::Object(routing)) = root.get_mut("routing") {
+        routing.insert("rank_prices".to_string(), json!(ranks));
+    }
+    ranks
+}
+
+/// The registry this document describes, asked for each listed model's price.
+///
+/// Built with placeholder credentials ([`crate::config::structural_opener`]),
+/// as the validator builds it: a price is a fact about a model, not a key. A
+/// model is priced at its own wire, as `check_prices` prices it; one served
+/// only by a legacy glob is resolved for a client instead.
+fn rank_prices(document: &Value, listed: &[String]) -> Option<BTreeMap<String, f64>> {
+    use crate::config::{structural_opener, Config, Wire};
+    let config = Config::from_json(document.clone()).ok()?;
+    let providers = config.clone().resolve(&structural_opener()).ok()?;
+    let registry = config.registry(providers).ok()?;
+    let output = |model: &crate::registry::Resolved| {
+        let (list, key) = model.price_key();
+        crate::pricing::price_for(list, key).map(|price| price.output)
+    };
+    let mut own_wire: BTreeMap<String, Option<f64>> = BTreeMap::new();
+    for model in registry.exact_models() {
+        own_wire.insert(model.gateway_model.clone(), output(&model));
+    }
+    Some(
+        listed
+            .iter()
+            .filter_map(|model| {
+                let price = match own_wire.get(model) {
+                    Some(price) => *price,
+                    None => [Wire::AnthropicMessages, Wire::OpenaiResponses]
+                        .into_iter()
+                        .find_map(|wire| registry.resolve(model, wire).ok())
+                        .and_then(|resolved| output(&resolved)),
+                };
+                Some((model.clone(), price?))
+            })
+            .collect(),
+    )
+}
+
+/// Under the flag, lists that send a subscription type's callers somewhere
+/// dearer: the list's pick is not of the type and the list names none of it
+/// priced at or above the pick, so those callers take the cheapest model of
+/// the type that any list names at or above it -- or are served metered, if no
+/// list does. A type no list names is left alone: nothing moves for it, and
+/// its callers route as they would without the flag.
+fn lists_without_a_subscription(
+    root: &Map<String, Value>,
+    subscriptions: &[(String, ProviderType)],
+    ranks: &BTreeMap<String, f64>,
+) -> Vec<String> {
+    let lists = lists_of(root);
     let type_of = |model: &str| {
         let provider_id = model.split('/').next().unwrap_or_default();
-        expanded
+        subscriptions
             .iter()
-            .find(|p| p.id == provider_id)
-            .map(|p| p.provider_type)
+            .find(|(id, _)| id == provider_id)
+            .map(|(_, ty)| *ty)
     };
-
-    let mut types: Vec<ProviderType> = expanded
-        .iter()
-        .filter(|p| p.spec.allow_client_credential)
-        .map(|p| p.provider_type)
-        .collect();
+    let mut types: Vec<ProviderType> = subscriptions.iter().map(|(_, ty)| *ty).collect();
     types.sort();
     types.dedup();
 
     let mut warnings = Vec::new();
     for ty in types {
-        let has = |models: &[&str]| models.iter().any(|m| type_of(m) == Some(ty));
-        if !tiers.iter().any(|(_, models)| has(models)) {
+        let of_type = |model: &str| type_of(model) == Some(ty);
+        if !lists
+            .iter()
+            .any(|(_, models)| models.iter().any(|m| of_type(m)))
+        {
             continue;
         }
-        for (index, (id, models)) in tiers.iter().enumerate() {
-            if has(models) {
+        for (list, models) in &lists {
+            let Some(pick) = models.first().copied() else {
+                continue;
+            };
+            let Some(floor) = ranks.get(pick).copied() else {
+                continue;
+            };
+            let at_or_above = |model: &str| ranks.get(model).is_some_and(|rank| *rank >= floor);
+            if of_type(pick) || models.iter().any(|m| at_or_above(m) && of_type(m)) {
                 continue;
             }
-            let landing = match tiers[index + 1..].iter().find(|(_, above)| has(above)) {
-                Some((above, _)) => format!("climb to `{above}`"),
-                None => {
-                    "are served from its other options, since no tier above has one".to_string()
-                }
+            let landing = lists
+                .iter()
+                .flat_map(|(_, models)| models.iter().copied())
+                .filter(|m| of_type(m) && at_or_above(m))
+                .min_by(|a, b| ranks[*a].total_cmp(&ranks[*b]));
+            let landing = match landing {
+                Some(model) => format!("move to `{model}`"),
+                None => "are served from its own models, since no list names one".to_string(),
             };
             warnings.push(format!(
-                "tier `{id}` has no `{}` option: with `use_subscription_models_first`, those \
-                 callers' turns there {landing}.",
+                "{list} names no `{}` model priced at or above `{pick}`: with \
+                 `use_subscription_models_first`, those callers' turns there {landing}.",
                 ty.as_str()
             ));
         }
@@ -408,47 +523,34 @@ fn tiers_without_a_subscription(root: &Map<String, Value>, expanded: &[Expanded]
     warnings
 }
 
-/// Tiers that only a caller's own subscription can serve.
+/// Lists that only a caller's own subscription can serve.
 ///
-/// Every option forwards the caller's credential and the organization holds
+/// Every model forwards the caller's credential and the organization holds
 /// none of its own for any of them, so a caller who did not bring the right
 /// subscription has nothing to be served from. Routing does not move such a
-/// caller to another tier: a tier with nothing servable falls back to its
+/// caller to another list: a list with nothing servable falls back to its
 /// head, and the head refuses.
-fn subscription_only_tiers(root: &Map<String, Value>, expanded: &[Expanded]) -> Vec<String> {
+fn subscription_only_lists(root: &Map<String, Value>, expanded: &[Expanded]) -> Vec<String> {
     let needs_the_callers = |model: &str| {
         let provider_id = model.split('/').next().unwrap_or_default();
         expanded
             .iter()
             .any(|p| p.id == provider_id && p.spec.allow_client_credential && p.credential_missing)
     };
-    let tiers = root
-        .get("routing")
-        .and_then(|routing| routing.get("tiers"))
-        .and_then(Value::as_array);
-    tiers
+    lists_of(root)
         .into_iter()
-        .flatten()
-        .filter_map(|tier| {
-            let id = tier.get("id").and_then(Value::as_str)?;
-            let models: Vec<&str> = tier
-                .get("options")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(|option| option.get("model").and_then(Value::as_str))
-                .collect();
-            (!models.is_empty() && models.iter().all(|m| needs_the_callers(m))).then(|| {
-                format!(
-                    "tier `{id}` is served only from callers' own subscriptions ({}), and this \
-                     organization holds no credential for them: a caller without one is refused \
-                     there. Add an option on the organization's own account.",
-                    models
-                        .iter()
-                        .map(|m| format!("`{m}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })
+        .filter(|(_, models)| !models.is_empty() && models.iter().all(|m| needs_the_callers(m)))
+        .map(|(list, models)| {
+            format!(
+                "{list} is served only from callers' own subscriptions ({}), and this \
+                 organization holds no credential for them: a caller without one is refused \
+                 there. Add a model on the organization's own account.",
+                models
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         })
         .collect()
 }
@@ -1393,12 +1495,96 @@ mod tests {
         );
     }
 
-    /// A ladder over one subscription and one metered account, with the
-    /// subscription in the upper tier only.
+    /// Lists over one subscription and one metered account, with the
+    /// subscription in the default only.
     fn subscription_ladder(flag: &str) -> String {
         format!(
-            "providers:\n  - type: anthropic-subscription\n    models: [claude-opus-5-5]\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-haiku-4-5, claude-opus-5-5]\nrouting:\n  model_id: tuneloop-auto\n  default_tier: t2\n{flag}  tiers:\n    - id: t1\n      options: [{{model: anthropic-platform/claude-haiku-4-5}}]\n    - id: t2\n      options: [{{model: anthropic-platform/claude-opus-5-5}}, {{model: anthropic-subscription/claude-opus-5-5}}]\n"
+            "providers:\n  - type: anthropic-subscription\n    models: [claude-opus-5-5]\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-haiku-4-5, claude-opus-5-5]\nrouting:\n  model_id: tuneloop-auto\n  default: [anthropic-platform/claude-opus-5-5, anthropic-subscription/claude-opus-5-5]\n{flag}  rules:\n    - match: {{task_type: [coding:explore]}}\n      models: [anthropic-platform/claude-haiku-4-5]\n"
         )
+    }
+
+    /// The output price a model ranks by, from the shipped table.
+    fn output(list: &str, key: &str) -> Value {
+        json!(
+            crate::pricing::price_for(list, key)
+                .expect("the table prices it")
+                .output
+        )
+    }
+
+    /// docs/tierless-routing.md: a model's rank is its output price, from the
+    /// price list its provider uses -- the lookup `Config::check_prices`
+    /// makes -- frozen into the snapshot so the gateway never ranks by the
+    /// table in its own binary.
+    #[test]
+    fn compiling_writes_each_listed_models_output_price_as_its_rank() {
+        let out = compiled(&subscription_ladder(""));
+        let ranks = &out.document["routing"]["rank_prices"];
+        assert_eq!(
+            ranks["anthropic-platform/claude-haiku-4-5"],
+            output("anthropic", "claude-haiku-4-5")
+        );
+        assert_eq!(
+            ranks["anthropic-platform/claude-opus-5-5"],
+            output("anthropic", "claude-opus-5-5")
+        );
+        assert_eq!(
+            ranks["anthropic-subscription/claude-opus-5-5"],
+            output("anthropic", "claude-opus-5-5")
+        );
+        assert_eq!(
+            ranks.as_object().map(Map::len),
+            Some(3),
+            "listed models only: {ranks}"
+        );
+
+        let config = Config::from_json(out.document).expect("the output parses");
+        config
+            .routing
+            .expect("routes")
+            .check()
+            .expect("every listed model is ranked");
+    }
+
+    /// Written by compiling and never authored: a number in the source is
+    /// replaced, so one from an earlier publish cannot outlive the table it
+    /// was read from.
+    #[test]
+    fn an_authored_rank_price_is_replaced() {
+        let authored = subscription_ladder("").replace(
+            "  rules:\n",
+            "  rank_prices: {anthropic-platform/claude-haiku-4-5: 999}\n  rules:\n",
+        );
+        let ranks = &compiled(&authored).document["routing"]["rank_prices"];
+        assert_eq!(
+            ranks["anthropic-platform/claude-haiku-4-5"],
+            output("anthropic", "claude-haiku-4-5")
+        );
+    }
+
+    /// A document with no typed provider is ranked too, through the price
+    /// list each of its providers names: it passes through unchanged except
+    /// for the one field compiling owns.
+    #[test]
+    fn an_untyped_document_is_ranked_through_its_own_price_lists() {
+        let legacy: Value = serde_yaml::from_str(
+            "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: https://a.test\n    models: [claude-haiku-4-5, claude-opus-5]\nrouting:\n  model_id: tuneloop-auto\n  default: [claude-opus-5]\n  rules:\n    - match: {task_type: [coding:explore]}\n      models: [claude-haiku-4-5]\n",
+        )
+        .unwrap();
+        let out = compile(legacy.clone()).unwrap().document;
+        assert_eq!(
+            out["routing"]["rank_prices"],
+            json!({
+                "claude-haiku-4-5": output("anthropic", "claude-haiku-4-5"),
+                "claude-opus-5": output("anthropic", "claude-opus-5"),
+            })
+        );
+        let mut without = out.clone();
+        without["routing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rank_prices");
+        assert_eq!(without, legacy);
     }
 
     /// Written either way, so a snapshot says what it routes by: absent is
@@ -1419,7 +1605,7 @@ mod tests {
         );
 
         let metered_only = compiled(&format!(
-            "providers:\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-haiku-4-5]\nrouting:\n  model_id: tuneloop-auto\n  default_tier: t1\n  tiers:\n    - id: t1\n      options: [{{model: anthropic-platform/claude-haiku-4-5}}]\n"
+            "providers:\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-haiku-4-5]\nrouting:\n  model_id: tuneloop-auto\n  default: [anthropic-platform/claude-haiku-4-5]\n"
         ));
         assert_eq!(flag(&metered_only), false);
 
@@ -1428,11 +1614,12 @@ mod tests {
         assert!(config.routing.unwrap().use_subscription_models_first);
     }
 
-    /// With the flag on, a tier with no option on a subscription type climbs
-    /// that type's callers to the next tier that has one -- which the operator
-    /// should know, because it is a dearer model.
+    /// With the flag on, a list whose pick is not on a subscription type moves
+    /// that type's callers to the cheapest model of the type that any list
+    /// names at or above it -- which the operator should know, because it is a
+    /// dearer model.
     #[test]
-    fn a_tier_without_a_subscription_option_is_warned_about_under_the_flag() {
+    fn a_list_without_a_subscription_model_is_warned_about_under_the_flag() {
         let out = compiled(&subscription_ladder(""));
         let climbs: Vec<_> = out
             .warnings
@@ -1440,15 +1627,15 @@ mod tests {
             .filter(|w| w.contains("use_subscription_models_first"))
             .collect();
         assert_eq!(climbs.len(), 1, "{:?}", out.warnings);
-        assert!(climbs[0].contains("`t1`"), "{}", climbs[0]);
+        assert!(climbs[0].contains("rule 0"), "{}", climbs[0]);
         assert!(
             climbs[0].contains("`anthropic-subscription`"),
             "{}",
             climbs[0]
         );
         assert!(
-            climbs[0].contains("`t2`"),
-            "names where they climb to: {}",
+            climbs[0].contains("`anthropic-subscription/claude-opus-5-5`"),
+            "names where they move to: {}",
             climbs[0]
         );
 
@@ -1464,18 +1651,18 @@ mod tests {
         );
     }
 
-    /// Prod's t4 on 2026-10-19: one option, a subscription the organization
+    /// Prod's t4 on 2026-10-19: one model, a subscription the organization
     /// holds no key for. A caller without that subscription is refused there,
-    /// because a tier with nothing servable falls back to its head rather than
-    /// to another tier. t5 has an option on the organization's own key.
+    /// because a list with nothing servable falls back to its head rather than
+    /// to another list. The default has a model on the organization's own key.
     #[test]
-    fn a_tier_only_a_callers_own_subscription_can_serve_is_warned_about() {
+    fn a_list_only_a_callers_own_subscription_can_serve_is_warned_about() {
         let out = compiled(&format!(
-            "providers:\n  - type: anthropic-subscription\n    models: [claude-opus-5-5, claude-fable-5-1]\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-fable-5-1]\nrouting:\n  tiers:\n    - id: t4\n      options: [{{model: anthropic-subscription/claude-opus-5-5}}]\n    - id: t5\n      options: [{{model: anthropic-subscription/claude-fable-5-1}}, {{model: anthropic-platform/claude-fable-5-1}}]\n"
+            "providers:\n  - type: anthropic-subscription\n    models: [claude-opus-5-5, claude-fable-5-1]\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-fable-5-1]\nrouting:\n  model_id: tuneloop-auto\n  default: [anthropic-subscription/claude-fable-5-1, anthropic-platform/claude-fable-5-1]\n  rules:\n    - match: {{task_type: [coding:plan]}}\n      models: [anthropic-subscription/claude-opus-5-5]\n"
         ));
         assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
         let warning = &out.warnings[0];
-        assert!(warning.contains("`t4`"), "{warning}");
+        assert!(warning.contains("rule 0"), "{warning}");
         assert!(warning.contains("anthropic-subscription"), "{warning}");
     }
 

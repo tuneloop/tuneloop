@@ -1,8 +1,13 @@
 //! What `model: tuneloop-auto` resolves to.
 //!
 //! A client that names a model gets that model. A client that names the id in
-//! [`Routing::model_id`] gets one chosen from a configured tier list — and the
-//! whole of the choosing is the design document's §2.
+//! [`Routing::model_id`] gets one chosen from the configured model lists — and
+//! the whole of the choosing is the design document's §2.
+//!
+//! **There is no tier ladder** (docs/tierless-routing.md). Each rule names an
+//! ordered list of models, [`Routing::default`] is the list for everything
+//! nothing else decides, and a model's rank is its output price, frozen into
+//! the snapshot at publish as [`Routing::rank_prices`].
 //!
 //! **R3 built the first half of it: which requests decide at all.** A coding
 //! agent turns one developer ask into a long run of API calls, and only the ask
@@ -24,12 +29,6 @@
 //! populated beside a `route_reason` of `default_tier` is what that looks like
 //! on a row, and it is how R5's arrival stays visible.
 //!
-//! The tiers and rules parse now rather than later because a config file is
-//! the slowest thing in this system to change: it lives in the repo, in a
-//! ConfigMap, and in whatever a developer has locally. Shipping the whole shape
-//! at R2 means R3, R4 and R5 add behaviour to a file that already reads the way
-//! it will finally read.
-//!
 //! ## `tuneloop-auto` is not a provider model, and must not become one
 //!
 //! A synthetic registry entry would be the small change here, and it would make
@@ -38,15 +37,16 @@
 //! model it resolved *to*; see [`Routing::routes`] and the two hooks in
 //! `app::proxy` and [`crate::Registry::advertised_models`].
 //!
-//! ## Why `effort:` is an error rather than a field
+//! ## Why a list entry cannot carry `effort:`
 //!
-//! The brief's tiers separate one model at `high` from the same model at `max`,
-//! so a tier list that cannot say so collapses them — and the design document
-//! punts that deliberately (§10: effort is part of the cache key, so applying it
-//! at a seam and not on continuations misses cache on every continuation,
-//! silently, at 5-10x). The failure to avoid is the one PLAN.md names against
-//! the Go router's `NormalizationNotes`: a field that parses and does nothing.
-//! So it is refused at load, by name, with the reason.
+//! The brief separates one model at `high` from the same model at `max`, so a
+//! list that cannot say so collapses them — and the design document punts that
+//! deliberately (§10: effort is part of the cache key, so applying it at a seam
+//! and not on continuations misses cache on every continuation, silently, at
+//! 5-10x). The failure to avoid is the one PLAN.md names against the Go
+//! router's `NormalizationNotes`: a field that parses and does nothing. A list
+//! entry is a bare model id, so there is nowhere to write one, and an object
+//! entry fails to parse.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,15 +70,16 @@ pub struct Routing {
     /// a constant because it is a public name: a deployment that already has
     /// `auto` in a settings file should not have to rename it to upgrade.
     pub model_id: String,
-    /// Where everything goes when nothing else decides — which in R2 is
-    /// everything, full stop.
+    /// The models everything goes to when nothing else decides, as an ordered
+    /// fallback list: an unmatched label, no label, a classifier fall-through
+    /// with nothing to hold, and a request the chosen model cannot serve.
     ///
-    /// It is the *safe* tier and not the cheap one, and §8 is why: it is also
+    /// It is the *safe* choice and not the cheap one, and §8 is why: it is also
     /// where a classifier timeout, an unreadable body and a pin miss land.
     /// Every one of those is "we could not tell", and the cost of guessing
     /// cheap on a turn that needed the expensive model is a worse answer, which
     /// this product does not trade for.
-    pub default_tier: String,
+    pub default: Vec<String>,
     /// How many API calls one decision is expected to govern — the horizon the
     /// expected-value arithmetic multiplies by. Seeded here and refreshed from
     /// capture.
@@ -127,22 +128,32 @@ pub struct Routing {
     pub health_cooldown_ms: u64,
     /// Serve a caller from their own subscription before anything metered.
     ///
-    /// Within a tier, an option on the caller's subscription comes ahead of
-    /// list order. A tier with none climbs to the nearest tier above that has
-    /// one, because going up never lowers quality and the subscription costs
-    /// the organization nothing. Once the subscription is out, the tiers are
-    /// open to their other options again. See
-    /// [`ModelFacts::callers_subscription`], which says per request whose
-    /// subscription an option is.
+    /// One rule: among the models any list names that can serve the request
+    /// and are priced at or above the list's pick, the cheapest on the caller's
+    /// subscription serves. Going up never lowers quality, and the subscription
+    /// costs the organization nothing. Once the subscription is out, the lists
+    /// serve their other models again. See [`ModelFacts::callers_subscription`],
+    /// which says per request whose subscription a model is.
     ///
     /// **Absent is off**, so a snapshot published before this existed routes
     /// as it did. The compiler writes it, on by default for a configuration
     /// with a subscription provider, at the next publish.
     #[serde(default)]
     pub use_subscription_models_first: bool,
-    /// Ordered, cheapest first. The order *is* the rank: `rules` name a tier by
-    /// id, and escalation is a comparison of positions in this list.
-    pub tiers: Vec<Tier>,
+    /// Every listed model's rank: its output price in US dollars per million
+    /// tokens, from the price list its provider uses.
+    ///
+    /// **Written by [`crate::compile::compile`] at publish and never
+    /// authored.** The gateway ranks by these numbers and never by the price
+    /// table in its own binary, so a release that changes a price reorders
+    /// nothing until the organization republishes, and the publish diff shows
+    /// the new numbers. That is what config order used to buy: a vendor's
+    /// price change cannot silently reorder routing nobody edited.
+    ///
+    /// Defaulted so a document without it parses and [`Routing::check`] can
+    /// refuse it by name, naming the model.
+    #[serde(default)]
+    pub rank_prices: BTreeMap<String, f64>,
     /// **The narrowest matching rule wins**, in file order only to break a tie
     /// that cannot happen — §7's "most specific match wins", meant literally.
     ///
@@ -167,7 +178,7 @@ pub struct Routing {
     /// coverage compares per dimension — see [`Footprint`]. Two things make
     /// "narrowest" meaningful, and [`Routing::check`] enforces both at load:
     /// rules whose coverage overlaps must be **comparable** (one a strict
-    /// subset of the other, or both naming the same tier), and a rule that
+    /// subset of the other, or both naming the same list), and a rule that
     /// covers nothing at all is refused. Given comparability, the narrowest
     /// match is unique and file order never decides anything.
     #[serde(default)]
@@ -201,42 +212,42 @@ fn default_health_cooldown_ms() -> u64 {
     crate::constants::DEFAULT_HEALTH_COOLDOWN_MS
 }
 
-/// One rung of the ladder.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Tier {
-    pub id: String,
-    /// The models that serve this tier. More than one is allowed by the shape
-    /// and unused by the code: every milestone so far takes the first.
-    ///
-    /// **R5 did not settle this and no longer claims to.** Choosing among
-    /// options — by price, by availability, by family affinity — needs the
-    /// `family` concept §10 is still holding back, because the interesting
-    /// choice is between models of *different* providers and that is exactly
-    /// where reasoning-state affinity is unresolved.
-    pub options: Vec<TierOption>,
-}
-
-/// A model in a tier.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct TierOption {
-    /// A **gateway** model id, resolved through the registry like everything
-    /// else, so credential, region, transport and price list are decided in one
-    /// place.
-    pub model: String,
-    /// Parsed only so it can be refused by name. See the module doc.
-    #[serde(default)]
-    pub effort: Option<String>,
-}
-
-/// A rule: when the turn looks like this, use that tier.
+/// A rule: when the turn looks like this, use these models.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     #[serde(rename = "match")]
     pub matches: Match,
-    pub tier: String,
+    /// An ordered fallback list of **gateway** model ids, each resolved through
+    /// the registry like everything else, so credential, region, transport and
+    /// price list are decided in one place. The first that is up and can serve
+    /// the request does ([`pick_among`]).
+    ///
+    /// A model may appear in any number of lists: its rank is its price
+    /// ([`Routing::rank_prices`]), not where it is listed.
+    pub models: Vec<String>,
+}
+
+/// Which list a route was drawn from: a rule's, or [`Routing::default`].
+///
+/// What a route remembers in place of a tier, so that [`Routing::divert`] can
+/// pick again within it after an attempt is refused. An index rather than the
+/// models themselves because the routing it indexes is the one the route came
+/// from: the gateway diverts under the same snapshot it decided under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    Default,
+    /// `rules[i].models`.
+    Rule(usize),
+}
+
+impl std::fmt::Display for List {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            List::Default => f.write_str("`default`"),
+            List::Rule(index) => write!(f, "rule {index}'s `models`"),
+        }
+    }
 }
 
 /// Whether a configured pattern covers a label.
@@ -512,11 +523,19 @@ impl Footprint<'_> {
 ///
 /// Note how many of §8's rows land on the *same model* by different routes. At
 /// R3 `default_tier`, `pin_missed`, `pin_unavailable` and `indeterminate` all
-/// serve the default tier, and only this field tells them apart — which is the
+/// serve the default, and only this field tells them apart — which is the
 /// whole argument for recording it: a router that is working and a router whose
 /// Redis is down look identical in `route_model`.
+///
+/// **The stored strings outlived the tiers** they were named for:
+/// `default_tier`, `tier_incapable` and `fell_back_in_tier` are what old rows
+/// hold, and renaming them would make every reader accept both. Only the
+/// variants were renamed (docs/tierless-routing.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteReason {
+    /// `default_tier`: a decision taken with no label to match on at all, so
+    /// it took [`Routing::default`].
+    ///
     /// Nothing decided anything. R2 routed every `tuneloop-auto` request here
     /// by construction; R3 narrows it to requests that genuinely take a
     /// decision of their own — a developer ask, a subagent spawn, an
@@ -532,31 +551,31 @@ pub enum RouteReason {
     /// arrival would be visible on the row. It is: a `task_type` beside a
     /// `route_reason` of `default_tier` said the rules were not yet live, and
     /// when that combination disappeared, they were.
-    DefaultTier,
-    /// A rule matched and this is the tier it named.
+    DefaultList,
+    /// A rule matched and this is a model from its list.
     ///
     /// The second row in §8's table that is not a failure, and R5 adds it for
     /// the same reason R3 added [`RouteReason::Inherited`]: without it the
     /// column cannot tell a router whose rules are working from one that fell
-    /// through to a tier that happens to be the same. On the shipped config
-    /// `t3` is both the default and where `coding:plan` lands, so those two are
+    /// through to a default that happens to be the same. On the shipped config
+    /// Opus is both the default and where `coding:plan` lands, so those two are
     /// the same *model* and must not be the same reason.
     RuleMatched,
     /// Classified — or named by the harness — and no rule matched.
     ///
-    /// **Its target is the default tier**, arbitrated like a matched rule's:
+    /// **Its target is the default list**, arbitrated like a matched rule's:
     /// escalate to it always, downgrade to it only where the EV says so. An
     /// organization that writes rules for a few labels means "everything else"
-    /// by its default tier. On a ladder whose default is its top tier an
-    /// `other` turn escalates; name `other` in a rule to keep it cheap.
+    /// by its default. Where the default is the dearest model an `other` turn
+    /// escalates; name `other` in a rule to keep it cheap.
     ///
-    /// Held back through R3 and R4 on purpose (see [`RouteReason::DefaultTier`])
+    /// Held back through R3 and R4 on purpose (see [`RouteReason::DefaultList`])
     /// and spent here. `harness_thread` is the kind §7 deliberately leaves
     /// without a rule — and it is the one case that does *not* hold, because a
     /// harness call reads no pin at all: it does not share the developer's
     /// cache, so their model is not evidence about it, and §7 wants a
-    /// compaction turn on the safe tier rather than on whatever the developer
-    /// happens to be doing.
+    /// compaction turn on the safe default rather than on whatever the
+    /// developer happens to be doing.
     NoRule,
     /// Served on the decision this lineage was already running on. The happy
     /// path of §5's `inherit`, and the only reason here that is not a fallback.
@@ -577,13 +596,13 @@ pub enum RouteReason {
     /// turn detection has never had a captured shape to read.
     Indeterminate,
     /// The request named no session and no `header` rule matched it, so it
-    /// takes the default tier ([`Basis::Anonymous`]). Not `pin_missed`: there
+    /// takes the default ([`Basis::Anonymous`]). Not `pin_missed`: there
     /// was no pin to miss, and counting these as misses would charge the
     /// router for a client that never said which conversation it was.
     NoSession,
     /// This request inherits, a decision was in hand, and it named a model this
     /// gateway can no longer serve. The pin is the one model id in the system
-    /// that startup validation cannot cover: tier models are checked against
+    /// that startup validation cannot cover: listed models are checked against
     /// the registry before the process listens, and a pin may name anything a
     /// client once asked for.
     TargetUnresolvable,
@@ -591,8 +610,8 @@ pub enum RouteReason {
     /// answer within its deadline, so it holds what the lineage was already
     /// running on rather than deciding blind.
     ///
-    /// **The fall-through is an inherit, not the default tier**, and §8 is
-    /// deliberate about that: unknown must default to *hold*. The default tier
+    /// **The fall-through is an inherit, not the default**, and §8 is
+    /// deliberate about that: unknown must default to *hold*. The default
     /// arrives only when there was nothing to hold — which is recorded here
     /// rather than as [`RouteReason::PinMissed`] for the same reason
     /// [`RouteReason::Indeterminate`] wins over it. "How often did the
@@ -634,38 +653,41 @@ pub enum RouteReason {
     /// three measurements finding. Note what still gets through: an
     /// *escalation*, which §2 never cost-gates.
     WarmthUnavailable,
-    /// The tier's model resolves and its provider is missing the credential it
+    /// The target model resolves and its provider is missing the credential it
     /// asked for, so it cannot actually be served. Hold on the incumbent.
     ///
     /// Distinct from [`RouteReason::TargetUnresolvable`], which is a model no
     /// provider serves at all. Both are §8 rows and both hold; they differ in
     /// what an operator has to go and fix.
     TargetUnavailable,
-    /// Every option in the tier this request would otherwise have taken
-    /// declines something it carries, so it took `default_tier` instead.
+    /// `tier_incapable`: every model in the list this request would otherwise
+    /// have taken declines something it carries, so it took
+    /// [`Routing::default`] instead.
     ///
-    /// A third way for a tier to be unusable, alongside the two above, and the
+    /// A third way for a list to be unusable, alongside the two above, and the
     /// only one that is a fact about the *request* rather than about the
-    /// gateway's configuration: the same tier serves the next turn perfectly
+    /// gateway's configuration: the same list serves the next turn perfectly
     /// well if that turn asks for less. It exists because the alternative is
     /// invisible — before this, a request the target could not serve was routed
     /// there anyway and came back a 400 that no column distinguished from a
     /// provider having a bad afternoon.
     ///
-    /// **Both the tier a rule named and the tier a pin is in.** The first comes
-    /// from [`Routing::route_to`] and is a fresh decision; the second from
-    /// [`Routing::divert`] and is a continuation whose lineage outgrew what it
-    /// was running on — a conversation past the pinned model's window is the
-    /// case that produces it. The row reads the same because the fact is the
-    /// same, and `predicted_model` names the model moved off whenever there was
-    /// one.
+    /// **Both the list a rule named and the list a continuation runs under.**
+    /// The first comes from [`Routing::route_to`] and is a fresh decision; the
+    /// second from [`Routing::divert`] and is a continuation whose lineage
+    /// outgrew what it was running on — a conversation past the pinned model's
+    /// window is the case that produces it. That move is recorded here whether
+    /// it lands in the continuation's own list or in the default, because a
+    /// continuation's list is its labels' and need not hold the model it
+    /// outgrew. The row reads the same because the fact is the same, and
+    /// `predicted_model` names the model moved off whenever there was one.
     ///
-    /// Takes `default_tier` rather than holding, because §8 makes that the
-    /// *safe* tier rather than the cheap one, and a request we know the cheap
-    /// tier refuses is exactly what it is for.
-    TierIncapable,
-    /// An option in the chosen tier could not be served, and a later option in
-    /// the same tier served instead.
+    /// Takes the default rather than holding, because §8 makes that the *safe*
+    /// list rather than the cheap one, and a request we know the cheap list
+    /// refuses is exactly what it is for.
+    ListIncapable,
+    /// `fell_back_in_tier`: a model in the route's list could not be served,
+    /// and a later model in the same list served instead.
     ///
     /// §3.1 is the whole reason this variant exists. auto-routing.md §8 holds
     /// that a routing decision failing silently is worse than one failing
@@ -674,26 +696,26 @@ pub enum RouteReason {
     /// in the data: this reason says an option was stepped over, and
     /// `predicted_model` beside it names which one.
     ///
-    /// **Says nothing about *why* the option could not be served.** A cooldown
+    /// **Says nothing about *why* the model could not be served.** A cooldown
     /// after a 429, a missing credential, an id no provider resolves: all three
     /// land here, because from the row's point of view they are the same event
-    /// — the tier answered with something other than its first choice. What
+    /// — the list answered with something other than its first choice. What
     /// separates them is `error_kind` on the attempt that failed, which is a
     /// row of its own once R7 records refusals.
     ///
-    /// It replaces only the reasons that say *which tier*
+    /// It replaces only the reasons that say *which list*
     /// ([`RouteReason::yields_to_fallback`]), never the ones that say what went
     /// wrong with the router.
-    FellBackInTier,
-    /// The tier the rules chose had no option on the caller's own
-    /// subscription, so the turn climbed to the nearest tier above that does
-    /// ([`Routing::use_subscription_models_first`]). `predicted_model` is what
-    /// the rules' tier would have served.
+    FellBackInList,
+    /// The list the rules chose had no model on the caller's own subscription
+    /// priced at or above its pick, so the turn took the cheapest that any
+    /// other list names ([`Routing::use_subscription_models_first`]).
+    /// `predicted_model` is what the rules' list would have served.
     SubscriptionFirst,
     /// Classified, and a signal some rule reads came back `not-enough-data`
     /// with no rule naming it: the ask pointed at something whose contents
     /// decide the label, and they were not in the conversation yet. Its target
-    /// is the default tier, arbitrated exactly like [`RouteReason::NoRule`]'s.
+    /// is the default, arbitrated exactly like [`RouteReason::NoRule`]'s.
     ///
     /// A reason of its own so these turns can be counted apart from the
     /// labels an organization simply wrote no rule for: they are the turns a
@@ -703,18 +725,18 @@ pub enum RouteReason {
 }
 
 impl RouteReason {
-    /// Whether a within-tier fallback may take this reason's place on the row.
+    /// Whether a within-list fallback may take this reason's place on the row.
     ///
     /// The column holds one value and a fallback is not always the scarcer
-    /// fact. `rule_matched` yields because the tier is recorded beside it and
-    /// the rule that chose it is in the config, so nothing is lost that cannot
-    /// be recovered. `pin_unavailable` does not yield, because "Redis was down"
-    /// is answerable nowhere else — and a fallback is still legible there from
+    /// fact. `rule_matched` yields because the rule that chose the list is
+    /// recoverable from the row's labels and the config, so nothing is lost.
+    /// `pin_unavailable` does not yield, because "Redis was down" is
+    /// answerable nowhere else — and a fallback is still legible there from
     /// `predicted_model`, which those reasons otherwise never set.
     fn yields_to_fallback(self) -> bool {
         matches!(
             self,
-            RouteReason::DefaultTier
+            RouteReason::DefaultList
                 | RouteReason::RuleMatched
                 | RouteReason::NoRule
                 | RouteReason::NotEnoughData
@@ -727,7 +749,7 @@ impl RouteReason {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            RouteReason::DefaultTier => "default_tier",
+            RouteReason::DefaultList => "default_tier",
             RouteReason::RuleMatched => "rule_matched",
             RouteReason::NoRule => "no_rule",
             RouteReason::Inherited => "inherited",
@@ -741,8 +763,8 @@ impl RouteReason {
             RouteReason::ClassifierError => "classifier_error",
             RouteReason::WarmthUnavailable => "warmth_unavailable",
             RouteReason::TargetUnavailable => "target_unavailable",
-            RouteReason::TierIncapable => "tier_incapable",
-            RouteReason::FellBackInTier => "fell_back_in_tier",
+            RouteReason::ListIncapable => "tier_incapable",
+            RouteReason::FellBackInList => "fell_back_in_tier",
             RouteReason::SubscriptionFirst => "subscription_first",
             RouteReason::NotEnoughData => "not_enough_data",
         }
@@ -751,7 +773,7 @@ impl RouteReason {
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
     pub const ALL: [RouteReason; 18] = [
-        RouteReason::DefaultTier,
+        RouteReason::DefaultList,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
         RouteReason::NotEnoughData,
@@ -766,8 +788,8 @@ impl RouteReason {
         RouteReason::ClassifierSkipped,
         RouteReason::ClassifierError,
         RouteReason::WarmthUnavailable,
-        RouteReason::TierIncapable,
-        RouteReason::FellBackInTier,
+        RouteReason::ListIncapable,
+        RouteReason::FellBackInList,
         RouteReason::SubscriptionFirst,
     ];
 }
@@ -775,13 +797,23 @@ impl RouteReason {
 /// What the pin table said, in the three states §8 needs it to have.
 ///
 /// Two would be cheaper and would be wrong. "There is no decision" routes to
-/// the default tier; "we could not ask" must not, because doing that on a Redis
+/// the default; "we could not ask" must not, because doing that on a Redis
 /// blip moves every in-flight conversation at once. The type exists so that a
 /// caller cannot collapse them by writing `unwrap_or_default`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinLookup {
-    /// A decision is in hand, naming this **gateway** model id.
-    Found(String),
+    /// A decision is in hand.
+    Found {
+        /// The **gateway** model id it was taken for.
+        model: String,
+        /// What the deciding turn was labelled ([`crate::pin::Pin::signals`]).
+        ///
+        /// A continuation's list is what the rules name for these, run again
+        /// rather than stored: so a pinned model that is down falls back within
+        /// the list the lineage's work calls for, whichever list the model was
+        /// first chosen from.
+        signals: Labels,
+    },
     /// The table answered, and this lineage has no decision.
     Missing,
     /// The table did not answer.
@@ -817,7 +849,7 @@ pub enum Basis {
     ///
     /// It gets no `task_type` and wants none — §6's queue predicate and §3's
     /// pin value agree that a decision stored under nobody's own key has
-    /// nowhere to put a label. Its tier is deterministic from the kind, which
+    /// nowhere to put a label. Its list is deterministic from the kind, which
     /// is a string match rather than a Haiku call, and on captured traffic
     /// these outnumber real asks four to one.
     Harness(HarnessPrompt),
@@ -839,11 +871,11 @@ pub enum Basis {
     /// Any call but a harness's from a request that names no session.
     ///
     /// There is no lineage to hold a decision under, so nothing is inherited
-    /// and nothing is classified: a classified tier would govern one call,
+    /// and nothing is classified: a classified choice would govern one call,
     /// and every call after it would land somewhere else. What does give the
     /// whole session one answer is a rule on its `header` signals, which the
     /// client sends on every call alike -- so those rules route it, and the
-    /// default tier takes what they leave.
+    /// default takes what they leave.
     Anonymous {
         /// The `header` signals the request carried.
         headers: Labels,
@@ -874,7 +906,7 @@ pub enum Classification {
     Labelled(Labels),
     /// Nothing was asked: a gateway with no `classifier:` section, or any
     /// deployment still on R3's behaviour. **No label to match on at all**,
-    /// which is what [`RouteReason::DefaultTier`] now means and what separates
+    /// which is what [`RouteReason::DefaultList`] now means and what separates
     /// it from [`RouteReason::NoRule`].
     NotAttempted,
     /// A classifier is configured and was not asked, because no rule reads an
@@ -1045,8 +1077,9 @@ impl Ev {
 /// What the router decided, before the registry is asked about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
-    /// The tier id, as configured.
-    pub tier: String,
+    /// The list this route was drawn from, and the one [`Routing::divert`]
+    /// picks again within when `model` cannot serve.
+    pub list: List,
     /// The gateway model id to resolve and serve. Never the upstream name:
     /// a pin stores this, and re-resolving it through the registry on each
     /// request is what makes a config edit that repoints a provider take
@@ -1067,7 +1100,7 @@ pub struct Route {
     /// held**, after the clamp — the number that actually moved the money.
     ///
     /// `None` wherever the arithmetic did not run: no incumbent, a cold one, an
-    /// escalation, an equal rank, a price it could not find. `Some(0)` is the
+    /// escalation, the same model, a price it could not find. `Some(0)` is the
     /// arithmetic running against a target that held nothing, which is how every
     /// downgrade priced before targets were probed at all, and it is worth
     /// telling apart from *not asked*.
@@ -1083,23 +1116,14 @@ pub struct Route {
 // diagnostics. Tests match on the variant, which is the part that is a promise.
 #[derive(Debug, thiserror::Error)]
 pub enum RoutingError {
-    #[error("routing: no tiers configured")]
-    NoTiers,
-    #[error("routing: duplicate tier id `{0}`")]
-    DuplicateTier(String),
-    #[error("routing: tier `{0}` has no options; a tier with no model cannot serve anything")]
-    EmptyTier(String),
+    #[error("routing: {0} names no models; a list with no model cannot serve anything")]
+    EmptyList(List),
     #[error(
-        "routing: tier `{tier}` sets `effort: {effort}`, which this gateway does not implement. \
-         Effort is part of the cache key, so applying it at a turn seam and not on the \
-         continuations that follow misses cache on every one of them -- silently, at 5-10x. \
-         Remove it; the client's own effort passes through as sent."
+        "routing: `{model}` has no rank price. `rank_prices` is written at publish from each \
+         listed model's output price, and the router ranks by it; republish, and if it is still \
+         missing, the price table has no rate for this model"
     )]
-    EffortUnsupported { tier: String, effort: String },
-    #[error("routing: default_tier `{0}` is not one of the configured tiers")]
-    UnknownDefaultTier(String),
-    #[error("routing: rule {index} names tier `{tier}`, which is not configured")]
-    UnknownRuleTier { index: usize, tier: String },
+    MissingRankPrice { model: String },
     #[error(
         "routing: rule {index} matches on `{name}`, which is not a signal this configuration \
          defines. A rule on a dimension nothing fills routes nothing and looks configured. \
@@ -1131,7 +1155,7 @@ pub enum RoutingError {
     },
     #[error(
         "routing: rule {index} matches on nothing, so it would match every request and shadow \
-         every rule after it. `default_tier` is where a request with nothing to match on \
+         every rule after it. `default` is where a request with nothing to match on \
          belongs; a second catch-all is a second place to look."
     )]
     EmptyMatch { index: usize },
@@ -1144,7 +1168,7 @@ pub enum RoutingError {
     UnmatchableMatch { index: usize },
     #[error(
         "routing: rules {first} and {second} overlap on {overlap} but neither is strictly \
-         narrower than the other, and they name different tiers. The narrowest matching rule \
+         narrower than the other, and they name different lists. The narrowest matching rule \
          wins, so a turn in the overlap has no answer. Either make one a strict subset of the \
          other, or split the overlap into its own rule."
     )]
@@ -1164,39 +1188,26 @@ pub enum RoutingError {
     )]
     ModelIdIsAProviderModel(String),
     #[error(
-        "routing: tier `{tier}` names `{model}`, which is an alias. A tier's options are already a \
-         fallback chain, so they name `provider/model` ids -- one of: {options}"
+        "routing: {list} names `{model}`, which is an alias. A list is already a fallback \
+         chain, so it names `provider/model` ids -- one of: {options}"
     )]
-    TierNamesAlias {
-        tier: String,
+    ListNamesAlias {
+        list: List,
         model: String,
         options: String,
     },
     #[error(
-        "routing: model `{model}` is in both tier `{first}` and tier `{second}`. A model \
-         belongs to the first tier that lists it, and that tier's position is its rank -- so \
-         the duplicate does not add a fallback, it makes every request on this model read as \
-         `{first}`, turns `{second}` into an escalation, and escalation is never cost-gated. \
-         The conversation snaps between the two, paying a prompt-cache rebuild each way. List \
-         it once, and put the fallback in the same tier's `options`"
+        "routing: {list} lists model `{model}` twice. The second entry can never be reached: \
+         whatever made the first unservable makes this one unservable too, so a typo here \
+         silently shortens the fallback list"
     )]
-    ModelInTwoTiers {
-        model: String,
-        first: String,
-        second: String,
-    },
+    DuplicateListModel { list: List, model: String },
     #[error(
-        "routing: tier `{tier}` lists model `{model}` twice. The second entry can never be \
-         reached: whatever made the first unservable makes this one unservable too, so a typo \
-         here silently shortens the fallback list to one"
+        "routing: {list} names model `{model}`, which this gateway cannot serve to a {wire} \
+         client: {source}"
     )]
-    DuplicateTierOption { tier: String, model: String },
-    #[error(
-        "routing: tier `{tier}` names model `{model}`, which this gateway cannot serve to a \
-         {wire} client: {source}"
-    )]
-    UnservableTierModel {
-        tier: String,
+    UnservableListModel {
+        list: List,
         model: String,
         wire: Wire,
         // Boxed: unboxed it makes this enum, and every `ConfigError` that
@@ -1208,66 +1219,30 @@ pub enum RoutingError {
 }
 
 impl Routing {
-    /// Everything checkable without a registry: the shape of the tier list, the
-    /// ids the rules point at, and the field that must not exist.
+    /// Everything checkable without a registry: the shape of the lists and the
+    /// names the rules match on. Each listed model's rank is checked beside
+    /// its servability ([`Routing::check_servable`]).
     ///
     /// Separate from [`Routing::check_servable`] because this half needs no
     /// providers, so a config file can be checked without credentials — which
     /// is what makes the shipped-config tests run anywhere.
     pub fn check(&self) -> Result<(), RoutingError> {
-        if self.tiers.is_empty() {
-            return Err(RoutingError::NoTiers);
-        }
-
-        let mut seen = std::collections::HashSet::new();
-        // §3.8: where each model was first listed, so a second listing can name
-        // both tiers in the error. An operator who wrote the duplicate on
-        // purpose -- as a fallback -- needs to be told where the other one is,
-        // because the fix is to move it rather than to delete it.
-        let mut listed: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for tier in &self.tiers {
-            if !seen.insert(tier.id.as_str()) {
-                return Err(RoutingError::DuplicateTier(tier.id.clone()));
+        for (list, models) in self.lists() {
+            if models.is_empty() {
+                return Err(RoutingError::EmptyList(list));
             }
-            if tier.options.is_empty() {
-                return Err(RoutingError::EmptyTier(tier.id.clone()));
-            }
-            for option in &tier.options {
-                if let Some(effort) = &option.effort {
-                    return Err(RoutingError::EffortUnsupported {
-                        tier: tier.id.clone(),
-                        effort: effort.clone(),
+            let mut seen = std::collections::HashSet::new();
+            for model in models {
+                if !seen.insert(model.as_str()) {
+                    return Err(RoutingError::DuplicateListModel {
+                        list,
+                        model: model.clone(),
                     });
                 }
-                match listed.insert(option.model.as_str(), tier.id.as_str()) {
-                    None => {}
-                    Some(first) if first == tier.id => {
-                        return Err(RoutingError::DuplicateTierOption {
-                            tier: tier.id.clone(),
-                            model: option.model.clone(),
-                        });
-                    }
-                    Some(first) => {
-                        return Err(RoutingError::ModelInTwoTiers {
-                            model: option.model.clone(),
-                            first: first.to_string(),
-                            second: tier.id.clone(),
-                        });
-                    }
-                }
             }
         }
 
-        if self.tier(&self.default_tier).is_none() {
-            return Err(RoutingError::UnknownDefaultTier(self.default_tier.clone()));
-        }
         for (index, rule) in self.rules.iter().enumerate() {
-            if self.tier(&rule.tier).is_none() {
-                return Err(RoutingError::UnknownRuleTier {
-                    index,
-                    tier: rule.tier.clone(),
-                });
-            }
             // §7: the names are validated at load, like `effort:` and for the
             // same reason. `security_moniter` would otherwise parse, match
             // nothing, route nothing and look configured -- and the cost of
@@ -1342,8 +1317,10 @@ impl Routing {
     /// preference the operator did not express.
     ///
     /// So it is refused at load, naming both rules. Overlap is fine when both
-    /// name the same tier, because then the ambiguity has no consequence: the
-    /// turn routes to that tier whichever rule is said to have won.
+    /// name the same list -- the same models in the same order -- because then
+    /// the ambiguity has no consequence: the turn routes the same way whichever
+    /// rule is said to have won. The same models in another order is a
+    /// different fallback, and so a different answer.
     fn check_comparable(&self) -> Result<(), RoutingError> {
         let footprints: Vec<Footprint> = self
             .rules
@@ -1352,14 +1329,14 @@ impl Routing {
             .collect();
         for first in 0..self.rules.len() {
             for second in (first + 1)..self.rules.len() {
-                if self.rules[first].tier == self.rules[second].tier {
+                if self.rules[first].models == self.rules[second].models {
                     continue;
                 }
                 let (a, b) = (&footprints[first], &footprints[second]);
                 let (a_in_b, b_in_a) = (a.is_subset(b), b.is_subset(a));
                 // *Strictly* nested. Equal coverage passes both subset tests,
                 // and then neither rule is narrower and file order would decide
-                // -- two spellings of one rule sent to two tiers, which is
+                // -- two spellings of one rule sent to two lists, which is
                 // exactly the ambiguity this check exists to refuse.
                 if !a.intersects(b) || a_in_b != b_in_a {
                     continue;
@@ -1426,32 +1403,49 @@ impl Routing {
     ///
     /// Checked on **both** wires the gateway resolves with, and that is the
     /// point rather than thoroughness for its own sake: reachability is a
-    /// property of the pair, so a tier model that a Claude Code client can
+    /// property of the pair, so a listed model that a Claude Code client can
     /// reach and a Codex client cannot is a config that works until the day
     /// someone points Codex at it. `app::proxy` collapses chat-completions
     /// callers onto [`Wire::OpenaiResponses`], so those two are the whole set.
+    ///
+    /// A model in several lists is checked once, and named against the first.
+    ///
+    /// **And every one is ranked** ([`Routing::rank_prices`]): load refuses a
+    /// listed model with no rank, which has no place in any comparison
+    /// `arbitrate` makes. Checked here, after the model resolves, so a model
+    /// nothing serves is refused for that rather than for having no price --
+    /// compiling ranks only what a provider serves.
     pub fn check_servable(&self, registry: &Registry) -> Result<(), RoutingError> {
         if registry.configures_model(&self.model_id) {
             return Err(RoutingError::ModelIdIsAProviderModel(self.model_id.clone()));
         }
-        for tier in &self.tiers {
-            for option in &tier.options {
-                if let Some(options) = registry.alias_options(&option.model) {
-                    return Err(RoutingError::TierNamesAlias {
-                        tier: tier.id.clone(),
-                        model: option.model.clone(),
+        let mut checked = BTreeSet::new();
+        for (list, models) in self.lists() {
+            for model in models {
+                if !checked.insert(model.as_str()) {
+                    continue;
+                }
+                if let Some(options) = registry.alias_options(model) {
+                    return Err(RoutingError::ListNamesAlias {
+                        list,
+                        model: model.clone(),
                         options: options.join(", "),
                     });
                 }
                 for wire in [Wire::AnthropicMessages, Wire::OpenaiResponses] {
-                    registry.resolve(&option.model, wire).map_err(|source| {
-                        RoutingError::UnservableTierModel {
-                            tier: tier.id.clone(),
-                            model: option.model.clone(),
+                    registry.resolve(model, wire).map_err(|source| {
+                        RoutingError::UnservableListModel {
+                            list,
+                            model: model.clone(),
                             wire,
                             source: Box::new(source),
                         }
                     })?;
+                }
+                if !self.rank_prices.contains_key(model) {
+                    return Err(RoutingError::MissingRankPrice {
+                        model: model.clone(),
+                    });
                 }
             }
         }
@@ -1471,7 +1465,7 @@ impl Routing {
     /// literal `tuneloop-auto[1m]` misses here, falls through as a named model,
     /// resolves against no provider, and 404s.
     ///
-    /// **The suffix is not a tier restriction**, and could not be: both
+    /// **The suffix is not a model restriction**, and could not be: both
     /// spellings arrive identical, so the router never learns which one was
     /// asked for. What makes the id's promise true is the per-turn window
     /// filter, which runs on every routed request either way.
@@ -1492,7 +1486,7 @@ impl Routing {
         let route = self.decide_route(basis, models, demands);
         // Last, and on every branch. Most of the table holds rather than
         // chooses -- a pin, an EV hold, a classifier fall-through -- so a
-        // fallback wired only into tier selection would leave every
+        // fallback wired only into list selection would leave every
         // continuation to discover the failure itself, which is most of the
         // traffic in a tool loop and the case §3.2 says the memo is *for*.
         self.divert(route, models, demands)
@@ -1514,7 +1508,7 @@ impl Routing {
                 incumbent,
             } => self.decide(classification, headers, incumbent, models, demands),
             // No lineage, so no incumbent, no classifier and no arithmetic:
-            // a rule on the request's own headers, or the default tier.
+            // a rule on the request's own headers, or the default.
             Basis::Anonymous { headers } => {
                 let labels = (!headers.is_empty()).then_some(headers);
                 match self.by_rules(labels.as_ref(), None, models, demands) {
@@ -1567,37 +1561,32 @@ impl Routing {
             Classification::NotAttempted | Classification::Skipped => {
                 (!headers.is_empty()).then_some(headers)
             }
-            // No label to match on at all, which is what `default_tier` now
-            // means. The rules are still consulted -- they simply cannot read
-            // on a dimension this turn does not have -- and with no
-            // `harness_prompt` either, nothing can match.
             // §8's fall-throughs: hold rather than deciding blind. Unknown
             // must default to hold, which is the same rule that makes an
             // unavailable probe read warm. A classifier that is down would
-            // otherwise send every fresh ask to the default tier at once.
-            Classification::TimedOut => {
-                return self.hold_or_default(
-                    incumbent,
-                    RouteReason::ClassifierTimeout,
-                    models,
-                    demands,
-                );
-            }
-            Classification::Failed => {
-                return self.hold_or_default(
-                    incumbent,
-                    RouteReason::ClassifierError,
-                    models,
-                    demands,
-                );
+            // otherwise send every fresh ask to the default at once.
+            //
+            // The hold's list is what the rules name for the labels this turn
+            // does carry -- its headers, which are what its pin will store --
+            // so a held model that cannot serve falls back where this
+            // lineage's continuations will.
+            Classification::TimedOut | Classification::Failed => {
+                let reason = if classification == Classification::TimedOut {
+                    RouteReason::ClassifierTimeout
+                } else {
+                    RouteReason::ClassifierError
+                };
+                let headers = (!headers.is_empty()).then_some(headers);
+                let list = self.list_for(headers.as_ref(), None);
+                return self.hold_or_default(incumbent, reason, list, models, demands);
             }
         };
 
         let (mut target, matched) = self.by_rules(labels.as_ref(), None, models, demands);
-        // The default tier for a label no rule names, as for any unmatched
-        // label -- recorded apart when the label was a rule-read signal's
+        // The default for a label no rule names, as for any unmatched label --
+        // recorded apart when the label was a rule-read signal's
         // `not-enough-data`. Only where the rules' own answer was `no_rule`: a
-        // fallback within the default tier keeps the reason that says so.
+        // fallback within the default keeps the reason that says so.
         if !matched
             && target.reason == RouteReason::NoRule
             && labels
@@ -1609,8 +1598,8 @@ impl Routing {
         if !matched && labels.is_none() {
             // **Nothing was labelled, so nothing is asking us to move** -- §8's
             // rule that unknown defaults to hold. A labelled turn that no rule
-            // names is different, and goes on below: its target is the default
-            // tier, arbitrated like any other, so it escalates to it and
+            // names is different, and goes on below: its target is the
+            // default, arbitrated like any other, so it escalates to it and
             // downgrades to it only where the arithmetic says so. That holds
             // for a header label on a turn whose classifier was skipped, too:
             // the skip means no rule asked the classifier anything, not that
@@ -1618,15 +1607,15 @@ impl Routing {
             //
             // An unmatched label is one the organization wrote no rule for --
             // `coding:implement` under rules naming only explore, email and
-            // plan -- and the default tier is what an operator means by
-            // "everything else". On a ladder whose default is its top tier an
+            // plan -- and the default is what an operator means by
+            // "everything else". Where the default is the dearest model an
             // `other` turn escalates, so name `other` in a rule to keep it cheap.
             let reason = if skipped {
                 RouteReason::ClassifierSkipped
             } else {
                 target.reason
             };
-            let mut held = self.hold_or_default(incumbent, reason, models, demands);
+            let mut held = self.hold_or_default(incumbent, reason, target.list, models, demands);
             // The counterfactual still records where the rules came out, so
             // `predicted_model != route_model` keeps meaning "something held
             // this" whether the something was the arithmetic or the absence of
@@ -1645,14 +1634,39 @@ impl Routing {
     /// behaviour degrades to R5's file order rather than to something
     /// arbitrary. That is a safety net on the request path, not a second rule
     /// an operator has to know — `check` refuses the config that would reach
-    /// it. Given `check`, rules of different tiers that both match are nested,
+    /// it. Given `check`, rules of different lists that both match are nested,
     /// so the fold ends on the narrowest.
+    fn rule_for(&self, labels: Option<&Labels>, prompt: Option<HarnessPrompt>) -> Option<usize> {
+        self.rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.matches.reads(labels, prompt))
+            .map(|(index, rule)| (index, rule.matches.footprint(&self.signals)))
+            .reduce(|best, next| {
+                if next.1.is_subset(&best.1) {
+                    next
+                } else {
+                    best
+                }
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// The list the rules name for these labels: the narrowest matching rule's,
+    /// or [`Routing::default`].
+    pub fn list_for(&self, labels: Option<&Labels>, prompt: Option<HarnessPrompt>) -> List {
+        self.rule_for(labels, prompt)
+            .map_or(List::Default, List::Rule)
+    }
+
+    /// The rules, narrowest match wins ([`Routing::rule_for`]), and the route
+    /// the chosen list gives.
     ///
     /// Returns **whether a rule matched** alongside the route, rather than
     /// leaving the caller to read that back off `reason == rule_matched`, which
-    /// is what it used to do. A within-tier fallback overwrites the reason, so
+    /// is what it used to do. A within-list fallback overwrites the reason, so
     /// the old test quietly became "no rule matched" for every request that
-    /// stepped over a rate-limited option — sending it to `hold_or_default` and
+    /// stepped over a rate-limited model — sending it to `hold_or_default` and
     /// undoing the rule that had in fact matched. The two facts are separate
     /// and are now returned separately.
     fn by_rules(
@@ -1662,30 +1676,11 @@ impl Routing {
         models: &dyn Models,
         demands: &Demands,
     ) -> (Route, bool) {
-        let narrowest = self
-            .rules
-            .iter()
-            .filter(|rule| rule.matches.reads(labels, prompt))
-            .map(|rule| (rule, rule.matches.footprint(&self.signals)))
-            .reduce(|best, next| {
-                if next.1.is_subset(&best.1) {
-                    next
-                } else {
-                    best
-                }
-            })
-            .map(|(rule, _)| rule);
-
-        if let Some(rule) = narrowest {
-            // `check` proved the tier exists, so this is a lookup rather than a
-            // branch -- but it is a fallback rather than an `expect`, because
-            // this is the request path.
-            if let Some(tier) = self.tier(&rule.tier) {
-                return (
-                    self.route_to(tier, RouteReason::RuleMatched, models, demands),
-                    true,
-                );
-            }
+        if let Some(index) = self.rule_for(labels, prompt) {
+            return (
+                self.route_to(List::Rule(index), RouteReason::RuleMatched, models, demands),
+                true,
+            );
         }
         // Nothing matched, and *which* nothing decides the name. A turn that
         // arrived with something to match on and found no rule is `no_rule`;
@@ -1696,21 +1691,21 @@ impl Routing {
             if had_something_to_match_on {
                 RouteReason::NoRule
             } else {
-                RouteReason::DefaultTier
+                RouteReason::DefaultList
             },
             models,
             demands,
         );
-        // The rules *were* consulted and the default tier is what they came to,
-        // so this is a prediction like any other -- and it has to be recorded
-        // as one, or a lineage held against the default tier would look like a
-        // request that never decided.
+        // The rules *were* consulted and the default is what they came to, so
+        // this is a prediction like any other -- and it has to be recorded as
+        // one, or a lineage held against the default would look like a request
+        // that never decided.
         //
         // `get_or_insert` rather than an assignment, because `default_route`
-        // sets this when it stepped over an option that could not be served,
-        // and that answer is the more specific one: what the rules came to is
-        // this tier, and which of its options was skipped is recoverable
-        // nowhere else.
+        // sets this when it stepped over a model that could not be served, and
+        // that answer is the more specific one: what the rules came to is the
+        // default, and which of its models was skipped is recoverable nowhere
+        // else.
         route.predicted.get_or_insert_with(|| route.model.clone());
         (route, false)
     }
@@ -1719,16 +1714,27 @@ impl Routing {
     /// branch that needs it.
     ///
     /// ```text
-    /// if pin is absent          -> apply(target)   # nothing to hold against
-    /// if warmth is Cold         -> apply(target)   # a move is free
-    /// if warmth is Unmarked     -> apply(target)   # reads nothing, writes nothing
-    /// if rank(target) > rank(current)  -> apply(target)      # escalate, always
-    /// if rank(target) == rank(current) -> hold, unless back to the caller's subscription
-    /// if rank(target) < rank(current)  -> apply(target) iff EV is positive
+    /// if pin is absent                                -> apply(target)   # nothing to hold against
+    /// if warmth is Cold or Unmarked                   -> apply(target)   # a move is free
+    /// if target is the model already running          -> hold            # nothing to move
+    /// if price(target) > price(current)               -> apply(target)   # escalate, never cost-gated
+    /// if price(target) == price(current)
+    ///    and target is the caller's subscription
+    ///    and current is not                           -> apply(target)   # back from a metered fallback
+    /// otherwise                                       -> apply(target) iff EV is positive
     /// ```
     ///
-    /// The EV on that last line is priced against **what the target already
-    /// holds** ([`Models::warmth`]), not against an empty cache.
+    /// `price` is [`Routing::rank`]: the output price frozen at publish, of
+    /// the model the target's list *picked* rather than of its head -- a rule
+    /// whose first model is down is ranked by the fallback that serves.
+    ///
+    /// **Equal rank goes to the arithmetic** rather than holding by rule. Two
+    /// equally priced models on a warm cache hold, because switching rebuilds
+    /// the prefix and saves nothing; two with equal output price and different
+    /// input or cache rates get a real comparison.
+    ///
+    /// The EV is priced against **what the target already holds**
+    /// ([`Models::warmth`]), not against an empty cache.
     fn arbitrate(
         &self,
         target: Route,
@@ -1739,26 +1745,28 @@ impl Routing {
         let Incumbent::Running { model, warmth } = incumbent else {
             return self.applied(target, models, None, demands);
         };
-        // The flag parks sessions on climbed tiers. Once the caller's
-        // subscription is out, the warm cache this would hold is on a model
-        // that cannot serve, so there is nothing to hold and the target
+        // The flag parks sessions on climbed subscription models. Once the
+        // caller's subscription is out, the warm cache this would hold is on a
+        // model that cannot serve, so there is nothing to hold and the target
         // applies, as it would against a cold one. Holding would divert the
-        // session to the climbed tier's metered head: a dearer tier, in money.
+        // session to its list's metered pick: a dearer model, in money.
         if self.use_subscription_models_first
             && on_subscription(models, &model)
             && !is_servable(models, &model)
         {
             return self.applied(target, models, None, demands);
         }
-        // §3's orphan rule, one level up from `inherit`: a pinned model with no
-        // place in the ladder has no rank, and rank is what every comparison
-        // below is made of. Nothing to hold against, so the target applies.
-        let (Some(current), Some(current_rank)) = (self.tier_of(&model), self.rank_of(&model))
-        else {
+        // §3's orphan rule, one level up from `inherit`: a pinned model no list
+        // names has no rank, and rank is what every comparison below is made
+        // of. Nothing to hold against, so the target applies.
+        let Some(current_rank) = self.rank(&model) else {
             return self.applied(target, models, None, demands);
         };
         let hold = Route {
-            tier: current.id.clone(),
+            // The target's list, which is what the rules name now: a held
+            // model that cannot serve falls back within it, as this lineage's
+            // continuations will.
+            list: target.list,
             model: model.clone(),
             reason: RouteReason::Inherited,
             // What we would have moved to, carried onto the row that did not
@@ -1768,7 +1776,7 @@ impl Routing {
             // Every earlier return is a hold that was never priced.
             target_prefix_tokens: None,
         };
-        let Some(target_rank) = self.rank(&target.tier) else {
+        let Some(target_rank) = self.rank(&target.model) else {
             return hold;
         };
 
@@ -1786,27 +1794,34 @@ impl Routing {
             Probe::Unavailable => None,
         };
 
+        // The rules named what is already running. Not a question for the
+        // arithmetic, which would price a model against itself, and not one
+        // for the probe either: a Redis blip does not make staying put a
+        // `warmth_unavailable` hold.
+        if target.model == model {
+            return hold;
+        }
         // **Escalation is never cost-gated.** That is the product's quality
         // claim, and it is the one branch that does not care what the cache is
         // worth or whether we could find out.
         if target_rank > current_rank {
             return self.applied(target, models, Some(hold), demands);
         }
-        if target_rank == current_rank {
-            // A tier's options are meant to be interchangeable, so moving
-            // between them rebuilds a warm cache for nothing -- except when
-            // the session is on a metered fallback and the pick is the
-            // caller's own subscription again. A window 429 moved it here and
-            // the pin followed, so without this it pays per call for the rest
-            // of its life once the window resets. The rebuild lands on the
-            // subscription; staying is what costs money.
-            if on_subscription(models, &target.model) && !on_subscription(models, &model) {
-                return self.applied(target, models, Some(hold), demands);
-            }
-            return hold;
+        // The session is on a metered fallback and the pick is the caller's
+        // own subscription again, at the same price. A window 429 moved it here
+        // and the pin followed, so without this it pays per call for the rest
+        // of its life once the window resets. The rebuild lands on the
+        // subscription; staying is what costs money -- and list prices, which
+        // are all the arithmetic sees, cannot say so.
+        if target_rank == current_rank
+            && on_subscription(models, &target.model)
+            && !on_subscription(models, &model)
+        {
+            return self.applied(target, models, Some(hold), demands);
         }
 
-        // A downgrade against a warm cache, which is the only branch EV governs.
+        // A downgrade or an equal rank against a warm cache: the branches EV
+        // governs.
         let Some(tokens) = tokens else {
             // §8: the probe did not answer, and `read₀ + write₀` is exactly
             // what it would have said. Hold, and name which of the two it was
@@ -1822,9 +1837,9 @@ impl Routing {
             models.look_up(&model).and_then(rates),
             models.look_up(&target.model).and_then(rates),
         ) else {
-            // A downgrade that cannot be priced is one that cannot be
-            // justified. Escalation already went through above, so refusing
-            // here costs quality nothing.
+            // A move that cannot be priced is one that cannot be justified.
+            // Escalation already went through above, so refusing here costs
+            // quality nothing.
             return hold;
         };
         // §3: the target may already hold a prefix of its own -- a switch-back
@@ -1872,7 +1887,7 @@ impl Routing {
     /// input. That is a floor -- tool results ride along too, and on the
     /// cluster the whole of it measured about 2.7x the output -- but every
     /// appended token is written on whichever model serves it, and the cheaper
-    /// tier is the one with the cheaper write, so the floor errs toward
+    /// model is the one with the cheaper write, so the floor errs toward
     /// holding. Without the term at all, a model whose writes cost 3x the
     /// target's was charged nothing for them.
     ///
@@ -1911,7 +1926,7 @@ impl Routing {
         // `output_tokens_per_call` is the floor of that -- it counts the output
         // and none of the tool results -- and the floor is the side to err on,
         // because every appended token is written on whichever model serves it
-        // and the cheaper tier is the one with the cheaper write. On the
+        // and the cheaper model is the one with the cheaper write. On the
         // cluster the whole of it measured about 2.7x the output alone.
         let appended = self.output_tokens_per_call as f64;
         // Call i reads the prefix plus the i calls' worth appended before it.
@@ -1950,8 +1965,8 @@ impl Routing {
     ///
     /// §8's two target rows both **hold on the incumbent** rather than 404ing a
     /// developer whose conversation is already running. Where there is no
-    /// incumbent to hold on, the default tier is the fallback — it is the one
-    /// set of models `check_servable` proved before the process listened.
+    /// incumbent to hold on, the default is the fallback — its models are among
+    /// the ones `check_servable` proved before the process listened.
     fn applied(
         &self,
         target: Route,
@@ -1970,7 +1985,7 @@ impl Routing {
         }
     }
 
-    /// Hold on the incumbent, or take the default tier where there is none —
+    /// Hold on the incumbent, or take the default where there is none —
     /// keeping the caller's reason either way.
     ///
     /// The two classifier fall-throughs share this shape: a request that was
@@ -1978,28 +1993,28 @@ impl Routing {
     /// theirs rather than becoming `pin_missed`, because "how often did the
     /// classifier run out of time" is answerable nowhere else in this column,
     /// while "was there a decision in hand" is exactly `pin_hit`.
+    ///
+    /// `list` is where the hold falls back to if the held model cannot serve.
     fn hold_or_default(
         &self,
         incumbent: Incumbent,
         reason: RouteReason,
+        list: List,
         models: &dyn Models,
         demands: &Demands,
     ) -> Route {
         match incumbent {
-            Incumbent::Running { model, .. } => match self.tier_of(&model) {
-                Some(tier) => Route {
-                    tier: tier.id.clone(),
-                    model,
-                    reason,
-                    // No rules were consulted -- the classifier is why we are
-                    // here -- so there is no prediction to record.
-                    predicted: None,
-                    target_prefix_tokens: None,
-                },
-                // §3's orphan rule again: no rank, so nothing to hold.
-                None => self.default_route(reason, models, demands),
+            // §3's orphan rule again: no rank, so nothing to hold.
+            Incumbent::Running { model, .. } if self.rank(&model).is_some() => Route {
+                list,
+                model,
+                reason,
+                // No rules were consulted -- the classifier is why we are
+                // here -- so there is no prediction to record.
+                predicted: None,
+                target_prefix_tokens: None,
             },
-            Incumbent::None => self.default_route(reason, models, demands),
+            _ => self.default_route(reason, models, demands),
         }
     }
 
@@ -2023,9 +2038,16 @@ impl Routing {
     }
 
     /// Serve what the lineage is already running on, or fall back and say so.
+    ///
+    /// The route's list is what the rules name for the labels the pin stored,
+    /// run again now rather than stored: if the pinned model is down, the
+    /// continuation falls back within the list its lineage's work calls for.
+    /// Where an EV hold kept the model under a different rule, that means the
+    /// continuation moves to what the rules name now -- the cache it was held
+    /// for is lost either way.
     fn inherit(&self, pin: PinLookup, models: &dyn Models, demands: &Demands) -> Route {
-        let model = match pin {
-            PinLookup::Found(model) => model,
+        let (model, signals) = match pin {
+            PinLookup::Found { model, signals } => (model, signals),
             PinLookup::Missing => {
                 return self.default_route(RouteReason::PinMissed, models, demands)
             }
@@ -2033,130 +2055,161 @@ impl Routing {
                 return self.default_route(RouteReason::PinUnavailable, models, demands)
             }
         };
-        // §3: the tier is not stored, it is the model looked up in the tier
-        // list. A pinned model that belongs to no tier has no rank, and a rank
-        // is what R5's escalate-or-hold comparison is made of -- so it is a pin
-        // miss rather than a tier we quietly invent. This is reachable without
+        // §3: a pinned model that no list names has no rank, and a rank is
+        // what R5's escalate-or-hold comparison is made of -- so it is a pin
+        // miss rather than a rank we quietly invent. This is reachable without
         // a config edit: a pin written from *named* traffic holds whatever
-        // model that client asked for, which need not be in the ladder at all.
-        match self.tier_of(&model) {
-            Some(tier) => Route {
-                tier: tier.id.clone(),
-                model,
-                reason: RouteReason::Inherited,
-                predicted: None,
-                target_prefix_tokens: None,
-            },
-            None => self.default_route(RouteReason::PinMissed, models, demands),
+        // model that client asked for, which need not be listed at all.
+        if self.rank(&model).is_none() {
+            return self.default_route(RouteReason::PinMissed, models, demands);
+        }
+        let labels = (!signals.is_empty()).then_some(&signals);
+        Route {
+            list: self.list_for(labels, None),
+            model,
+            reason: RouteReason::Inherited,
+            predicted: None,
+            target_prefix_tokens: None,
         }
     }
 
     /// Where everything lands that nothing else decided.
     ///
-    /// `check` has already established that the default tier exists and holds
-    /// at least one option, so the fallbacks below are unreachable — but they
-    /// are a fallback rather than an `expect`, because this is the request path
-    /// and the failure would be a panic in the middle of a developer's session.
+    /// Prefer a model that serves the request, and fall back to the first
+    /// regardless. **This is the terminus and must not recurse** — there is no
+    /// safer list to escalate to from the safe one, so a request the default
+    /// also declines is sent anyway and allowed to fail upstream. Being refused
+    /// by the provider is a worse outcome than being served, and a better one
+    /// than a gateway with no model to name.
+    ///
+    /// Predicts nothing unless a model was stepped over or the subscription
+    /// moved it: a request that took no decision of its own names no target.
     fn default_route(&self, reason: RouteReason, models: &dyn Models, demands: &Demands) -> Route {
-        match self.tier(&self.default_tier) {
-            Some(tier) => {
-                // Prefer an option that serves the request, and fall back to the
-                // first regardless. **This is the terminus and must not recurse**
-                // — there is no safer tier to escalate to from the safe one, so
-                // a request the default tier also declines is sent anyway and
-                // allowed to fail upstream. Being refused by the provider is a
-                // worse outcome than being served, and a better one than a
-                // gateway with no model to name.
-                let pick = self.pick(tier, models, demands);
-                let stepped_over = pick.as_ref().and_then(|pick| pick.stepped_over.clone());
-                let route = Route {
-                    model: pick
-                        .map(|pick| pick.model)
-                        .or_else(|| tier.options.first().map(|option| option.model.clone()))
-                        .unwrap_or_default(),
-                    tier: tier.id.clone(),
-                    reason,
-                    predicted: None,
-                    target_prefix_tokens: None,
-                };
-                let route = match stepped_over {
-                    Some(head) => fell_back(route, head),
-                    None => route,
-                };
-                self.climbed(route, models, demands)
-            }
-            None => Route {
-                tier: self.default_tier.clone(),
-                model: String::new(),
+        self.serve(List::Default, reason, models, demands)
+            .unwrap_or_else(|| Route {
+                list: List::Default,
+                // `check` refuses an empty default, so this is never the empty
+                // string -- but this is the request path, and a panic here
+                // would be in the middle of a developer's session.
+                model: self.default.first().cloned().unwrap_or_default(),
                 reason,
                 predicted: None,
                 target_prefix_tokens: None,
-            },
+            })
+    }
+
+    /// Every model any list names, once each: the default's first, then each
+    /// rule's in order.
+    ///
+    /// The set a target can be drawn from, and therefore the set worth asking
+    /// [`Models::warmth`] about before the rules have picked one — the target
+    /// is not known until the classifier and the rules have both run, and by
+    /// then there is nothing left to overlap the probe with.
+    pub fn candidates(&self) -> impl Iterator<Item = &str> {
+        let mut seen = BTreeSet::new();
+        self.lists()
+            .flat_map(|(_, models)| models)
+            .map(String::as_str)
+            .filter(move |model| seen.insert(*model))
+    }
+
+    /// Every list, the default first, beside the handle a route keeps for it.
+    pub fn lists(&self) -> impl Iterator<Item = (List, &[String])> {
+        std::iter::once((List::Default, self.default.as_slice())).chain(
+            self.rules
+                .iter()
+                .enumerate()
+                .map(|(index, rule)| (List::Rule(index), rule.models.as_slice())),
+        )
+    }
+
+    /// The models in one list. Empty for a rule index this routing does not
+    /// have, which only a route from another snapshot could carry.
+    pub fn list(&self, list: List) -> &[String] {
+        match list {
+            List::Default => &self.default,
+            List::Rule(index) => self.rules.get(index).map_or(&[], |rule| &rule.models),
         }
     }
 
-    /// Every model any tier could serve, in config order.
+    /// A model's rank: its output price in US dollars per million tokens, as
+    /// frozen at publish ([`Routing::rank_prices`]). `None` for a model no
+    /// list names, which is what makes a pin on one an orphan.
     ///
-    /// The set a target can be drawn from, and therefore the set worth asking
-    /// [`Models::warmth`] about before the ladder has picked one — the target
-    /// is not known until the classifier and the rules have both run, and by
-    /// then there is nothing left to overlap the probe with.
-    ///
-    /// Not deduplicated by name. The caller keys by cache scope, which dedupes
-    /// more thoroughly than a gateway id can: two ids naming one upstream model
-    /// share an entry and should be asked once.
-    pub fn candidates(&self) -> impl Iterator<Item = &str> {
-        self.tiers
-            .iter()
-            .flat_map(|tier| &tier.options)
-            .map(|option| option.model.as_str())
+    /// Equal prices are equal rank, and nothing breaks the tie: the
+    /// arithmetic decides between them ([`Routing::arbitrate`]).
+    pub fn rank(&self, model: &str) -> Option<f64> {
+        if !self.candidates().any(|listed| listed == model) {
+            return None;
+        }
+        self.rank_prices.get(model).copied()
     }
 
-    /// The tier a gateway model id belongs to, if any.
-    pub fn tier_of(&self, model: &str) -> Option<&Tier> {
-        self.tiers
-            .iter()
-            .find(|tier| tier.options.iter().any(|option| option.model == model))
+    /// Where a model's rank sits among the distinct rank prices the lists
+    /// name, cheapest first, and how many there are -- what `/v1/route`
+    /// colours a statusline by.
+    pub fn rank_position(&self, model: &str) -> Option<(usize, usize)> {
+        let rank = self.rank(model)?;
+        let mut prices: Vec<f64> = self
+            .candidates()
+            .filter_map(|listed| self.rank_prices.get(listed).copied())
+            .collect();
+        prices.sort_by(f64::total_cmp);
+        prices.dedup();
+        let position = prices.iter().position(|price| *price == rank)?;
+        Some((position, prices.len()))
     }
 
-    /// A tier's position in the ladder, which **is** its rank — cheapest is 0.
+    /// The model in this list that serves this request, in list order. See
+    /// [`pick_among`], which a bare alias's walk shares.
     ///
-    /// Config order rather than price, deliberately: the list is what an
-    /// operator reads and reorders, and deriving rank from the price table
-    /// would let a vendor's price change silently reorder a ladder nobody
-    /// edited.
-    pub fn rank(&self, tier_id: &str) -> Option<usize> {
-        self.tiers.iter().position(|tier| tier.id == tier_id)
+    /// `None` means every model declined something this request carries — not
+    /// that the list is empty, which `check` refuses at load.
+    fn pick(&self, list: List, models: &dyn Models, demands: &Demands) -> Option<String> {
+        let options: Vec<&str> = self.list(list).iter().map(String::as_str).collect();
+        pick_among(&options, models, demands, false).map(|pick| pick.model)
     }
 
-    /// The rank of whichever tier holds this model.
-    pub fn rank_of(&self, model: &str) -> Option<usize> {
-        self.tier_of(model).and_then(|tier| self.rank(&tier.id))
-    }
-
-    /// Whether this model can be served right now: it resolves, its provider
-    /// has the credential it asked for, and nothing recently failed on it.
+    /// [`Routing::use_subscription_models_first`]: the cheapest model on the
+    /// caller's own subscription that can serve this request and is priced at
+    /// or above `pick`, the model the list picked by order.
     ///
-    /// The three are one question at the point of choosing and three different
-    /// questions at the point of fixing, which is why [`ModelFacts`] keeps them
-    /// apart and only this collapses them.
-    fn is_servable(&self, models: &dyn Models, model: &str) -> bool {
-        is_servable(models, model)
-    }
-
-    /// The option in this tier that serves this request, and what it stepped
-    /// over to get there. See [`pick_among`], which a bare alias's walk shares.
+    /// `Within` looks in `list` alone, and `Anywhere` in every list, `list`'s
+    /// own models first among equal prices. `None` when the flag is off, when
+    /// `pick` is already a subscription serving, or when there is none -- the
+    /// caller has no subscription, or it is out.
     ///
-    /// `None` means every option declined something this request carries — not
-    /// that the tier is empty, which `check` refuses at load.
-    fn pick(&self, tier: &Tier, models: &dyn Models, demands: &Demands) -> Option<Pick> {
-        let options: Vec<&str> = tier.options.iter().map(|o| o.model.as_str()).collect();
-        pick_among(
-            &options,
-            models,
-            demands,
-            self.use_subscription_models_first,
-        )
+    /// **A subscription model priced below the pick is never preferred.** Tiers
+    /// made that impossible, because a tier held one price; a list may mix
+    /// prices, and going down a price is not this flag's to decide.
+    fn subscription_for(
+        &self,
+        list: List,
+        pick: &str,
+        reach: Reach,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Option<String> {
+        if !self.use_subscription_models_first || serves_subscription(models, pick) {
+            return None;
+        }
+        let floor = self.rank(pick)?;
+        let own = self.list(list).iter().map(String::as_str);
+        let everywhere = match reach {
+            Reach::Within => None,
+            Reach::Anywhere => Some(self.candidates()),
+        };
+        own.chain(everywhere.into_iter().flatten())
+            .filter(|model| {
+                serves_subscription(models, model)
+                    && models.capabilities(model).plan(demands).is_some()
+            })
+            .filter_map(|model| Some((model, self.rank(model)?)))
+            .filter(|(_, rank)| *rank >= floor)
+            // `min_by` keeps the first of equal minima, so among equal prices
+            // the list's own models win, in their order.
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(model, _)| model.to_string())
     }
 
     /// Move a decided route off a model that cannot serve it, to one that can.
@@ -2167,13 +2220,13 @@ impl Routing {
     /// §3.2's saving is actually collected: a continuation whose model is in
     /// cooldown moves at decision time rather than spending a round trip to be
     /// told what the memo already knew, and R9's retry would land it on this
-    /// same option anyway.
+    /// same model anyway.
     ///
     /// Two callers, one rule. [`Routing::resolve`] calls it *before* dispatch,
     /// on what the memo already knows; the gateway calls it *after* an attempt
     /// refused, having just written what it learned into the same memo. Both ask
-    /// the identical question — is this model servable, and does its tier offer
-    /// one that is — so a retry can never land back on the option that just
+    /// the identical question — is this model servable, and does its list
+    /// offer one that is — so a retry can never land back on the model that just
     /// answered 429, and neither caller needs its own notion of "down".
     ///
     /// It stays a pure function of the memo for that reason: the gateway marks
@@ -2183,72 +2236,83 @@ impl Routing {
     /// # Two kinds of "cannot serve", and two distances to move
     ///
     /// **Unservable** is a fact about the upstream — down, uncredentialed,
-    /// unresolvable — and a sibling in the same tier answers it, because the
-    /// tier is a statement about what a turn is worth and nothing about the
-    /// upstream changes that.
+    /// unresolvable — and another model in the route's list answers it, because
+    /// the list is a statement about what a turn is worth and nothing about the
+    /// upstream changes that. A route the subscription moved to another list's
+    /// model ([`RouteReason::SubscriptionFirst`]) still keeps its own list, so a
+    /// refused climb comes back to what the rules named rather than to the
+    /// climbed-to model's company. It does not climb again: a climb would
+    /// overwrite reasons a fallback must not ([`RouteReason::yields_to_fallback`]).
     ///
     /// **Incapable** is a fact about the request: [`Capabilities::plan`] finds
     /// no remedy, which today means a schema the model will not emit, an image
-    /// it cannot see, or a conversation its window cannot hold. Then the tier itself may have
-    /// nothing to offer, and this leaves it for `default_tier` — the same
-    /// escalation [`Routing::route_to`] already performs, arrived at from the
-    /// branches that hold rather than choose. Those are most of the traffic in
-    /// a tool loop, and before this a continuation whose pinned model stopped
-    /// fitting was sent anyway and discovered it as a 400.
+    /// it cannot see, or a conversation its window cannot hold. Then the list
+    /// itself may have nothing to offer, and this leaves it for the default —
+    /// the same escalation [`Routing::route_to`] already performs, arrived at
+    /// from the branches that hold rather than choose. Those are most of the
+    /// traffic in a tool loop, and before this a continuation whose pinned
+    /// model stopped fitting was sent anyway and discovered it as a 400.
     ///
-    /// `default_tier` rather than the next rung because the ladder order is not
-    /// the window order: a tier above may hold another 200K model, and §8 makes
-    /// the default tier the *safe* one. [`Routing::default_route`] is the
-    /// terminus and does not recurse, so a turn nothing can serve is still sent.
+    /// The default rather than a dearer list, because price order is not the
+    /// window order and §8 makes the default the *safe* list.
+    /// [`Routing::default_route`] is the terminus and does not recurse, so a
+    /// turn nothing can serve is still sent.
     pub fn divert(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
         let capable = models.capabilities(&route.model).plan(demands).is_some();
-        if capable && self.is_servable(models, &route.model) {
+        if capable && is_servable(models, &route.model) {
             return route;
         }
-        // A climb was taken for the caller's subscription alone. When that is
-        // what cannot serve, the rules' own tier serves -- not the climbed
-        // tier's metered head, which would be a dearer tier paid in money.
-        if route.reason == RouteReason::SubscriptionFirst {
-            if let Some(tier) = route.predicted.as_deref().and_then(|m| self.tier_of(m)) {
-                let back = self.route_in(tier, RouteReason::RuleMatched, models, demands);
-                return fell_back(back, route.model);
-            }
-        }
-        let Some(tier) = self.tier(&route.tier) else {
-            return route;
-        };
-        match self.pick(tier, models, demands) {
-            Some(pick) if pick.model != route.model => {
+        let pick = self.pick(route.list, models, demands).map(|pick| {
+            self.subscription_for(route.list, &pick, Reach::Within, models, demands)
+                .unwrap_or(pick)
+        });
+        match pick {
+            // Only onto a model that can serve. A hold keeps its target's
+            // list, and when the target is what cannot be served -- the
+            // `target_unresolvable` and `target_unavailable` holds -- moving
+            // the lineage onto it would undo the hold. Between two models that
+            // both cannot serve, a move rebuilds a cache for nothing. A model
+            // that cannot hold the request at all is different: that is about
+            // the request, and any model that can hold it is better.
+            Some(pick) if pick != route.model && (!capable || is_servable(models, &pick)) => {
                 let Route {
-                    tier,
+                    list,
                     model,
                     reason,
                     ..
                 } = route;
                 let serving = Route {
-                    tier,
-                    model: pick.model,
+                    list,
+                    model: pick,
                     reason,
-                    // Overwritten by `fell_back`, and on the one path that
-                    // carried something here -- an EV hold, whose `predicted`
-                    // is the target it declined to move to -- being overwritten
-                    // is right: a counterfactual naming a model in another tier
-                    // would read as the option we stepped over, which it is not.
+                    // Overwritten below, and on the one path that carried
+                    // something here -- an EV hold, whose `predicted` is the
+                    // target it declined to move to -- being overwritten is
+                    // right: a counterfactual naming the declined target would
+                    // read as the model we stepped over, which it is not.
                     predicted: None,
                     target_prefix_tokens: None,
                 };
-                fell_back(serving, model)
+                if capable {
+                    fell_back(serving, model)
+                } else {
+                    // The request outgrew the model, which is not a fallback:
+                    // nothing upstream failed. The row says so whichever list
+                    // the move stayed in -- a continuation's list is its
+                    // labels', which need not be the list the model came from.
+                    outgrew(serving, model)
+                }
             }
-            // Nothing in this tier serves the request at all -- and that is
-            // always about capability, never about health: `pick`'s last two
-            // passes drop the servability requirement, so a tier believed
-            // entirely down still answers with something. A whole tier in
+            // Nothing in this list serves the request at all -- and that is
+            // always about capability, never about health: `pick_among`'s last
+            // pass drops the servability requirement, so a list believed
+            // entirely down still answers with something. A whole list in
             // cooldown therefore comes out of this exactly as it did, and only
-            // a request the tier genuinely cannot hold leaves it.
+            // a request the list genuinely cannot hold leaves it.
             None => {
-                let escalated = self.default_route(RouteReason::TierIncapable, models, demands);
+                let escalated = self.default_route(RouteReason::ListIncapable, models, demands);
                 if escalated.model == route.model {
-                    // The safe tier answered with the model we were already on,
+                    // The safe list answered with the model we were already on,
                     // which is the terminus: send it and let it fail upstream.
                     // The reason still changes, because "we knew this would not
                     // fit" is the fact worth having on the row.
@@ -2257,99 +2321,95 @@ impl Routing {
                 fell_back(escalated, route.model)
             }
             // Nothing better here, so serve what was decided and let it fail
-            // upstream. A tier with one option is the common case and must come
+            // upstream. A list with one model is the common case and must come
             // out of this untouched.
             _ => route,
         }
     }
 
-    /// The rules' tier, climbed for the caller's subscription where the flag
-    /// asks for it. See [`Routing::route_in`] for the tier alone.
+    /// What the rules' list serves, or the default where nothing in it can
+    /// serve this request.
+    ///
+    /// Records the model as the prediction: the rules chose it, so it is what
+    /// `predicted_model` names unless something stepped over a model or
+    /// climbed past it.
     fn route_to(
         &self,
-        tier: &Tier,
+        list: List,
         reason: RouteReason,
         models: &dyn Models,
         demands: &Demands,
     ) -> Route {
-        let route = self.route_in(tier, reason, models, demands);
-        // `TierIncapable` came from `default_route`, which climbs itself.
-        if route.reason == RouteReason::TierIncapable {
-            return route;
-        }
-        self.climbed(route, models, demands)
-    }
-
-    /// [`Routing::use_subscription_models_first`]'s climb: a route that is not
-    /// on the caller's own subscription moves to the nearest tier above whose
-    /// pick is. Unchanged when the flag is off, when the route is already on
-    /// the subscription, or when nothing above has a usable subscription
-    /// option -- the caller has none, or it is out.
-    fn climbed(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
-        // Servable as well as the caller's: `pick_among` answers with an
-        // exhausted option when nothing in the tier is up, and that is not a
-        // subscription serving.
-        let serving = on_subscription(models, &route.model) && is_servable(models, &route.model);
-        if !self.use_subscription_models_first || serving {
-            return route;
-        }
-        let Some(rank) = self.rank(&route.tier) else {
-            return route;
+        let Some(mut route) = self.serve(list, reason, models, demands) else {
+            // Nothing here serves this request. §8 makes the default the safe
+            // list rather than the cheap one, and a request we know this list
+            // refuses is exactly what a safe list is for.
+            return self.default_route(RouteReason::ListIncapable, models, demands);
         };
-        for tier in self.tiers.iter().skip(rank + 1) {
-            let Some(pick) = self.pick(tier, models, demands) else {
-                continue;
-            };
-            if on_subscription(models, &pick.model) && is_servable(models, &pick.model) {
-                return Route {
-                    tier: tier.id.clone(),
-                    model: pick.model,
-                    reason: RouteReason::SubscriptionFirst,
-                    // What the rules' own tier would have served, which is
-                    // also where a refused climb goes back to (`divert`).
-                    predicted: Some(route.model),
-                    target_prefix_tokens: None,
-                };
-            }
-        }
+        route.predicted.get_or_insert_with(|| route.model.clone());
         route
     }
 
-    /// R2 takes the first option and so does R5. Choosing among several — by
-    /// price, by availability, by family affinity — is still open; declining the
-    /// ones that cannot serve the request is not choosing, and is done here.
-    fn route_in(
+    /// The model a list serves this request on, with subscription-first
+    /// applied, or `None` when nothing in it can serve the request.
+    ///
+    /// The list's pick by order, stepped past any model that cannot be served
+    /// and reported so ([`fell_back`]); then the subscription's say, which
+    /// keeps the route in its list when the model it takes is listed there
+    /// and records [`RouteReason::SubscriptionFirst`] when it is not.
+    fn serve(
         &self,
-        tier: &Tier,
+        list: List,
         reason: RouteReason,
         models: &dyn Models,
         demands: &Demands,
-    ) -> Route {
-        let Some(pick) = self.pick(tier, models, demands) else {
-            // Nothing here serves this request. §8 makes `default_tier` the safe
-            // tier rather than the cheap one, and a request we know this tier
-            // refuses is exactly what a safe tier is for.
-            return self.default_route(RouteReason::TierIncapable, models, demands);
+    ) -> Option<Route> {
+        let pick = self.pick(list, models, demands)?;
+        let model = match self.subscription_for(list, &pick, Reach::Anywhere, models, demands) {
+            Some(climbed) if !self.list(list).contains(&climbed) => {
+                return Some(Route {
+                    list,
+                    model: climbed,
+                    reason: RouteReason::SubscriptionFirst,
+                    // What the rules' own list would have served.
+                    predicted: Some(pick),
+                    target_prefix_tokens: None,
+                });
+            }
+            Some(within) => within,
+            None => pick,
         };
         let route = Route {
-            tier: tier.id.clone(),
-            predicted: Some(pick.model.clone()),
-            target_prefix_tokens: None,
-            model: pick.model,
+            list,
+            model,
             reason,
+            predicted: None,
+            target_prefix_tokens: None,
         };
-        match pick.stepped_over {
-            Some(head) => fell_back(route, head),
-            None => route,
-        }
-    }
-
-    fn tier(&self, id: &str) -> Option<&Tier> {
-        self.tiers.iter().find(|tier| tier.id == id)
+        // Only a step-over for *servability* is reported: one taken for
+        // capability is a fact about the request rather than about the
+        // upstream, and calling it a fallback would put a reliability event on
+        // the row every time a client asked for a schema.
+        Some(match self.list(list).first() {
+            Some(head) if *head != route.model && !is_servable(models, head) => {
+                let head = head.clone();
+                fell_back(route, head)
+            }
+            _ => route,
+        })
     }
 }
 
-/// What a tier answered with, and what it had to step over to answer.
+/// How far [`Routing::subscription_for`] looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The route's own list.
+    Within,
+    /// Every list.
+    Anywhere,
+}
+
+/// What a list answered with, and what it had to step over to answer.
 pub struct Pick {
     pub model: String,
     /// The option ahead of it that cannot be served right now, or `None` when
@@ -2372,8 +2432,15 @@ fn on_subscription(models: &dyn Models, model: &str) -> bool {
         .is_some_and(|facts| facts.callers_subscription)
 }
 
+/// On the caller's subscription *and* able to serve now. `pick_among` answers
+/// with an exhausted model when nothing in a list is up, and that is not a
+/// subscription serving.
+fn serves_subscription(models: &dyn Models, model: &str) -> bool {
+    on_subscription(models, model) && is_servable(models, model)
+}
+
 /// The option in an ordered list that serves this request, and what it
-/// stepped over to get there -- a tier's options, or a bare alias's
+/// stepped over to get there -- a rule's models, or a bare alias's
 /// (`docs/provider-types-and-catalog.md` §4, whose walk is this one).
 ///
 /// **Filtering only ever removes**, which is what lets this land without
@@ -2386,7 +2453,7 @@ fn on_subscription(models: &dyn Models, model: &str) -> bool {
 /// willing to apply. The two are not ranked against each other: a remedy is
 /// by construction a difference we know how to close, and list order is the
 /// operator's preference. Otherwise a model is passed over for a difference we
-/// can reconcile -- a dearer tier for it, or a sibling the operator ranked
+/// can reconcile -- a dearer model for it, or a sibling the operator ranked
 /// below it.
 ///
 /// Among the eligible options that are up, `prefer_subscription` takes one on
@@ -2437,7 +2504,23 @@ pub fn pick_among(
 fn fell_back(route: Route, instead_of: String) -> Route {
     Route {
         reason: if route.reason.yields_to_fallback() {
-            RouteReason::FellBackInTier
+            RouteReason::FellBackInList
+        } else {
+            route.reason
+        },
+        predicted: Some(instead_of),
+        target_prefix_tokens: None,
+        ..route
+    }
+}
+
+/// Record that `route.model` is serving in place of `instead_of`, which could
+/// not hold the request -- [`fell_back`]'s two obligations, under the reason
+/// that says the request moved rather than an upstream failing.
+fn outgrew(route: Route, instead_of: String) -> Route {
+    Route {
+        reason: if route.reason.yields_to_fallback() {
+            RouteReason::ListIncapable
         } else {
             route.reason
         },
@@ -2524,10 +2607,10 @@ mod tests {
     // --- capability filtering ----------------------------------------------
 
     #[test]
-    fn a_tier_whose_only_option_cannot_be_remedied_falls_to_the_default_tier() {
+    fn a_list_whose_only_model_cannot_be_remedied_falls_to_the_default() {
         // Structured output is the gap with no remedy -- the schema *is* the
         // request and there is no smaller version of it to send -- so this is
-        // the case that still costs a tier. Before capabilities it routed to
+        // the case that still costs a dearer model. Before capabilities it routed to
         // haiku and came back a 400 no column distinguished from a provider
         // having a bad afternoon.
         let refuses_schema = Declares {
@@ -2537,7 +2620,7 @@ mod tests {
                 ..Capabilities::default()
             },
         };
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("other", Incumbent::None),
             &refuses_schema,
             &Demands {
@@ -2545,36 +2628,36 @@ mod tests {
                 ..Demands::default()
             },
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Default);
         assert_eq!(route.model, "bedrock-claude-opus-5");
-        assert_eq!(route.reason, RouteReason::TierIncapable);
+        assert_eq!(route.reason, RouteReason::ListIncapable);
     }
 
     #[test]
-    fn a_refusal_we_can_reshape_keeps_the_cheaper_tier() {
+    fn a_refusal_we_can_reshape_keeps_the_cheaper_model() {
         // The whole point of remedies. haiku refuses a mid-conversation system
-        // message and we know how to convert one, so the request stays on t1
+        // message and we know how to convert one, so the request stays on it
         // instead of paying for Opus over a difference we can reconcile.
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("other", Incumbent::None),
             &refuses_system("bedrock-claude-haiku-4-5"),
             &carries_system(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(1));
         assert_eq!(route.model, "bedrock-claude-haiku-4-5");
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
     #[test]
-    fn the_same_tier_still_serves_a_request_that_asks_for_less() {
+    fn the_same_list_still_serves_a_request_that_asks_for_less() {
         // The point of the reason being about the *request*: nothing is wrong
-        // with the tier, and the next turn lands on it as usual.
-        let route = routing(TIERS).resolve(
+        // with the list, and the next turn lands on it as usual.
+        let route = routing(LISTS).resolve(
             asked("other", Incumbent::None),
             &refuses_system("bedrock-claude-haiku-4-5"),
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(1));
         assert_eq!(route.model, "bedrock-claude-haiku-4-5");
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
@@ -2587,22 +2670,18 @@ mod tests {
         // and a remedy is by construction a difference we know how to close.
         const TWO: &str = r#"
 model_id: tuneloop-auto
-default_tier: t3
-tiers:
-  - id: t1
-    options: [{model: picky}, {model: obliging}]
-  - id: t3
-    options: [{model: bedrock-claude-opus-5}]
+default: [bedrock-claude-opus-5]
+rank_prices: {picky: 1, obliging: 1, bedrock-claude-opus-5: 75}
 rules:
   - match: {task_type: [other]}
-    tier: t1
+    models: [picky, obliging]
 "#;
         let remediable = routing(TWO).resolve(
             asked("other", Incumbent::None),
             &refuses_system("picky"),
             &carries_system(),
         );
-        assert_eq!(remediable.tier, "t1");
+        assert_eq!(remediable.list, List::Rule(0));
         assert_eq!(remediable.model, "picky");
 
         // A system turn between a tool call and its result has no remedy, so
@@ -2615,7 +2694,7 @@ rules:
                 ..carries_system()
             },
         );
-        assert_eq!(unremediable.tier, "t1");
+        assert_eq!(unremediable.list, List::Rule(0));
         assert_eq!(unremediable.model, "obliging");
         assert_eq!(unremediable.reason, RouteReason::RuleMatched);
     }
@@ -2624,7 +2703,7 @@ rules:
     fn a_model_declaring_nothing_is_never_filtered() {
         // The permissive default, at the routing layer rather than the unit
         // one: an un-annotated gateway routes exactly as it did before.
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("other", Incumbent::None),
             &unpriced,
             &Demands {
@@ -2635,41 +2714,42 @@ rules:
                 ..Demands::default()
             },
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(1));
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
     #[test]
-    fn the_default_tier_refusing_is_served_anyway_rather_than_looping() {
-        // The terminus. There is no safer tier to escalate to from the safe
+    fn the_default_refusing_is_served_anyway_rather_than_looping() {
+        // The terminus. There is no safer list to escalate to from the safe
         // one, so the request goes and is allowed to fail upstream -- a worse
         // outcome than being served, a better one than a gateway with no model
-        // to name.
-        let route = routing(TIERS).resolve(
+        // to name. A gap with no remedy, so the plan rule's Opus cannot take
+        // it and neither can the default's.
+        let route = routing(LISTS).resolve(
             asked("coding:plan", Incumbent::None),
             &refuses_system("bedrock-claude-opus-5"),
-            &carries_system(),
+            &Demands {
+                system_splits_a_tool_pair: true,
+                ..carries_system()
+            },
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Default);
         assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(route.reason, RouteReason::ListIncapable);
     }
 
     // --- health ------------------------------------------------------------
 
-    /// Two options in every tier, which is the shape this milestone exists for.
-    /// `t2` is the default so that a fallback *within* the default tier is
-    /// reachable without a rule.
+    /// Two models in every list, which is the shape this milestone exists for.
+    /// The default has two so that a fallback *within* the default is reachable
+    /// without a rule.
     const PAIRS: &str = r#"
 model_id: tuneloop-auto
-default_tier: t2
-tiers:
-  - id: t1
-    options: [{model: t1-first}, {model: t1-second}]
-  - id: t2
-    options: [{model: t2-first}, {model: t2-second}]
+default: [t2-first, t2-second]
+rank_prices: {t1-first: 1, t1-second: 1, t2-first: 10, t2-second: 10}
 rules:
   - match: {task_type: [coding:explore]}
-    tier: t1
+    models: [t1-first, t1-second]
 "#;
 
     /// A [`Models`] where the named models are in cooldown, and every other id
@@ -2710,7 +2790,7 @@ rules:
 
     /// A window 429 moved the session off its subscription to the metered
     /// sibling, and the pin followed. Once the window resets, the next
-    /// decision into that tier goes back, warm cache or not: staying costs
+    /// decision into that list goes back, warm cache or not: staying costs
     /// money on every call, and the rebuild lands on the subscription.
     #[test]
     fn a_session_returns_to_the_callers_subscription_once_it_serves_again() {
@@ -2722,14 +2802,15 @@ rules:
             },
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(0));
         assert_eq!(route.model, "t1-first");
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
-    /// Everything else at equal rank holds against a warm cache, as before.
+    /// Everything else at equal rank goes to the arithmetic, and these models
+    /// carry no price for it to work with: a move nothing can price holds.
     #[test]
-    fn an_equal_rank_otherwise_still_holds() {
+    fn an_equal_rank_the_arithmetic_cannot_price_holds() {
         let table = [
             (&[][..], &[][..], "metered beside metered"),
             (
@@ -2754,28 +2835,141 @@ rules:
         }
     }
 
+    /// **Equal rank goes to the arithmetic** rather than holding by rule. Two
+    /// models with one output price and different input and cache rates get a
+    /// real comparison: one pair, one 100k prefix, and only the horizon
+    /// changes. A tier ladder held both of these.
+    #[test]
+    fn an_equal_rank_with_cheaper_input_moves_where_the_arithmetic_says() {
+        const EQUAL: &str = r#"
+model_id: tuneloop-auto
+default: [dear-input]
+rank_prices: {dear-input: 15, cheap-input: 15}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [cheap-input]
+"#;
+        let facts = |price| {
+            Some(ModelFacts {
+                price: Some(price),
+                unavailable: false,
+                down: false,
+                write_ttl: CacheTtl::FiveMinutes,
+                callers_subscription: false,
+            })
+        };
+        let models = |model: &str| match model {
+            "dear-input" => facts(price(3.0, 15.0)),
+            "cheap-input" => facts(price(0.5, 15.0)),
+            _ => None,
+        };
+        let on_dear = || asked("coding:explore", warm("dear-input", 100_000));
+
+        let held =
+            routing(&format!("{EQUAL}\nhorizon_calls: 1")).resolve(on_dear(), &models, &nothing());
+        assert_eq!(
+            held.model, "dear-input",
+            "one call does not pay the rebuild"
+        );
+        assert_eq!(held.reason, RouteReason::Inherited);
+        assert_eq!(held.target_prefix_tokens, Some(0), "the arithmetic ran");
+
+        let moved =
+            routing(&format!("{EQUAL}\nhorizon_calls: 20")).resolve(on_dear(), &models, &nothing());
+        assert_eq!(moved.model, "cheap-input", "twenty calls do");
+        assert_eq!(moved.reason, RouteReason::RuleMatched);
+    }
+
+    /// ...and two equally priced models on a warm cache hold, because the
+    /// switch rebuilds the prefix and saves nothing -- while a cold one moves
+    /// for free.
+    #[test]
+    fn equal_prices_hold_on_a_warm_cache_and_move_on_a_cold_one() {
+        const TWINS: &str = r#"
+model_id: tuneloop-auto
+default: [anthropic-opus]
+rank_prices: {anthropic-opus: 75, bedrock-opus: 75}
+rules:
+  - match: {task_type: [coding:plan]}
+    models: [bedrock-opus]
+"#;
+        let models = |_: &str| {
+            Some(ModelFacts {
+                price: Some(price(15.0, 75.0)),
+                unavailable: false,
+                down: false,
+                write_ttl: CacheTtl::FiveMinutes,
+                callers_subscription: false,
+            })
+        };
+        let routing = routing(TWINS);
+        let warm_hold = routing.resolve(
+            asked("coding:plan", warm("anthropic-opus", 100_000)),
+            &models,
+            &nothing(),
+        );
+        assert_eq!(warm_hold.model, "anthropic-opus");
+        assert_eq!(warm_hold.reason, RouteReason::Inherited);
+
+        let cold_move = routing.resolve(
+            asked(
+                "coding:plan",
+                running("anthropic-opus", Probe::Known(Warmth::Cold)),
+            ),
+            &models,
+            &nothing(),
+        );
+        assert_eq!(cold_move.model, "bedrock-opus");
+        assert_eq!(cold_move.reason, RouteReason::RuleMatched);
+    }
+
+    /// A target's rank is the rank of the model its list *picks*, not of the
+    /// list's head. The explore rule's head is Opus and it is down, so the
+    /// rule serves Haiku -- and from Sonnet that is a downgrade, which an
+    /// unpriced pair cannot justify. Ranked by its head it would have been an
+    /// escalation, taken without asking.
+    #[test]
+    fn a_targets_rank_is_the_model_its_list_picks() {
+        const HEADED: &str = r#"
+model_id: tuneloop-auto
+default: [bedrock-claude-opus-5]
+rank_prices: {bedrock-claude-haiku-4-5: 5, bedrock-claude-sonnet-5: 15, bedrock-claude-opus-5: 75}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [bedrock-claude-opus-5, bedrock-claude-haiku-4-5]
+  - match: {task_type: [coding:implement]}
+    models: [bedrock-claude-sonnet-5]
+"#;
+        let route = routing(HEADED).resolve(
+            asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
+            &Memo(&["bedrock-claude-opus-5"]),
+            &nothing(),
+        );
+        assert_eq!(route.model, "bedrock-claude-sonnet-5");
+        assert_eq!(route.reason, RouteReason::Inherited);
+        assert_eq!(
+            route.predicted.as_deref(),
+            Some("bedrock-claude-opus-5"),
+            "the step-over is what the rules came to"
+        );
+    }
+
     // --- use_subscription_models_first --------------------------------------
 
     /// A subscription option in the upper two tiers and none in the cheapest,
     /// each after a metered head.
     const SUBSCRIBED: &str = r#"
 model_id: tuneloop-auto
-default_tier: t3
+default: [top, top-sub]
+rank_prices: {cheap: 1, mid: 10, mid-sub: 10, top: 100, top-sub: 100}
 use_subscription_models_first: true
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t2
-    options: [{model: mid}, {model: mid-sub}]
-  - id: t3
-    options: [{model: top}, {model: top-sub}]
 rules:
   - match: {task_type: [coding:explore]}
-    tier: t1
+    models: [cheap]
   - match: {task_type: [coding:implement]}
-    tier: t2
+    models: [mid, mid-sub]
   - match: {task_type: [coding:plan]}
-    tier: t3
+    models: [top, top-sub]
 "#;
 
     /// Both subscription options up.
@@ -2789,13 +2983,13 @@ rules:
     }
 
     #[test]
-    fn a_tiers_subscription_option_is_taken_ahead_of_its_head() {
+    fn a_lists_subscription_model_is_taken_ahead_of_its_head() {
         let route = fresh("coding:implement", &BOTH_UP);
-        assert_eq!(route.tier, "t2");
+        assert_eq!(route.list, List::Rule(1));
         assert_eq!(route.model, "mid-sub");
         assert_eq!(route.reason, RouteReason::RuleMatched);
 
-        // The default tier too: a turn no rule names lands there.
+        // The default too: a turn no rule names lands there.
         let route = fresh("coding:review", &BOTH_UP);
         assert_eq!(route.model, "top-sub");
     }
@@ -2818,19 +3012,81 @@ rules:
     }
 
     /// Going up never lowers quality, and the subscription costs the
-    /// organization nothing, so a tier with no subscription option climbs to
-    /// the nearest one above that has one.
+    /// organization nothing, so a list with no subscription model takes the
+    /// cheapest one any list names at or above its pick.
     #[test]
-    fn a_tier_without_a_subscription_option_climbs_to_the_nearest_that_has_one() {
+    fn a_list_without_a_subscription_model_climbs_to_the_cheapest_above_it() {
         let route = fresh("coding:explore", &BOTH_UP);
-        assert_eq!(route.tier, "t2");
-        assert_eq!(route.model, "mid-sub");
+        assert_eq!(route.model, "mid-sub", "not top-sub, which is dearer");
         assert_eq!(route.reason, RouteReason::SubscriptionFirst);
         assert_eq!(
             route.predicted.as_deref(),
             Some("cheap"),
-            "what the rules' own tier would have served"
+            "what the rules' own list would have served"
         );
+        assert_eq!(
+            route.list,
+            List::Rule(0),
+            "the route keeps the rules' list, which is where a refusal comes back to"
+        );
+    }
+
+    /// **The one change from tiers.** A tier held one price, so a subscription
+    /// option in it was never cheaper than its head. A list can mix prices,
+    /// and a subscription model priced below the pick is not preferred: going
+    /// down a price is the rules' decision, not this flag's.
+    #[test]
+    fn a_subscription_model_priced_below_the_pick_is_not_preferred() {
+        let mixed = routing(
+            r#"
+model_id: tuneloop-auto
+default: [opus, sonnet-sub]
+use_subscription_models_first: true
+rank_prices: {opus: 75, sonnet-sub: 15}
+"#,
+        );
+        let route = mixed.resolve(
+            decides(Classification::NotAttempted, Incumbent::None),
+            &Subscribed {
+                subscribed: &["sonnet-sub"],
+                down: &[],
+            },
+            &nothing(),
+        );
+        assert_eq!(route.model, "opus");
+        assert_eq!(route.reason, RouteReason::DefaultList);
+    }
+
+    /// One rule across every list: the cheapest subscription model at or
+    /// above the pick, wherever it is listed -- not the list's own dearer one
+    /// first, which is what a preference within a tier and a climb above it
+    /// would have answered.
+    #[test]
+    fn the_cheapest_subscription_model_at_or_above_the_pick_serves_from_any_list() {
+        let lists = routing(
+            r#"
+model_id: tuneloop-auto
+default: [opus-sub]
+use_subscription_models_first: true
+rank_prices: {sonnet: 15, sonnet-sub: 15, opus-sub: 75}
+rules:
+  - match: {task_type: [coding:implement]}
+    models: [sonnet, opus-sub]
+  - match: {task_type: [coding:review]}
+    models: [sonnet-sub]
+"#,
+        );
+        let route = lists.resolve(
+            asked("coding:implement", Incumbent::None),
+            &Subscribed {
+                subscribed: &["sonnet-sub", "opus-sub"],
+                down: &[],
+            },
+            &nothing(),
+        );
+        assert_eq!(route.model, "sonnet-sub");
+        assert_eq!(route.reason, RouteReason::SubscriptionFirst);
+        assert_eq!(route.predicted.as_deref(), Some("sonnet"));
     }
 
     #[test]
@@ -2843,10 +3099,9 @@ rules:
         assert_eq!(fresh("coding:implement", &none).model, "mid");
     }
 
-    /// Once the subscription is out, the tiers are open to their other
-    /// options again.
+    /// Once the subscription is out, the lists serve their other models again.
     #[test]
-    fn an_exhausted_subscription_opens_the_tiers_again() {
+    fn an_exhausted_subscription_opens_the_lists_again() {
         let out = Subscribed {
             subscribed: &["mid-sub", "top-sub"],
             down: &["mid-sub", "top-sub"],
@@ -2859,10 +3114,10 @@ rules:
 
     /// The gateway's retry after a refusal. A climb was taken for the
     /// subscription alone, so when the subscription refuses, what serves is
-    /// the rules' own tier -- not the climbed tier's metered head, which would
-    /// be a dearer tier paid for in money.
+    /// the rules' own list -- not the climbed-to model's metered company,
+    /// which would be a dearer model paid for in money.
     #[test]
-    fn a_refused_climb_falls_back_to_the_rules_tier() {
+    fn a_refused_climb_falls_back_to_the_rules_list() {
         let route = fresh("coding:explore", &BOTH_UP);
         assert_eq!(route.model, "mid-sub");
 
@@ -2871,17 +3126,17 @@ rules:
             down: &["mid-sub"],
         };
         let next = routing(SUBSCRIBED).divert(route, &refused, &nothing());
-        assert_eq!(next.tier, "t1");
+        assert_eq!(next.list, List::Rule(0));
         assert_eq!(next.model, "cheap");
-        assert_eq!(next.reason, RouteReason::FellBackInTier);
+        assert_eq!(next.reason, RouteReason::FellBackInList);
         assert_eq!(next.predicted.as_deref(), Some("mid-sub"));
     }
 
-    /// A session parked on a climbed tier when its subscription runs out. Its
+    /// A session parked on a climbed model when its subscription runs out. Its
     /// warm cache is on a model that can no longer serve, so there is nothing
     /// to hold: the rules' target applies, rather than the hold the arithmetic
-    /// would otherwise reach and the climbed tier's metered head it would then
-    /// be diverted to.
+    /// would otherwise reach and the metered model it would then be diverted
+    /// to.
     #[test]
     fn an_exhausted_subscription_incumbent_holds_nothing() {
         let out = Subscribed {
@@ -2893,11 +3148,11 @@ rules:
             &out,
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(0));
         assert_eq!(route.model, "cheap");
     }
 
-    /// A tier whose only option is the caller's subscription, exhausted, still
+    /// A list whose only model is the caller's subscription, exhausted, still
     /// answers with it (`pick_among`'s last pass serves something rather than
     /// nothing). That is not a subscription serving, so the climb goes on to
     /// one that is.
@@ -2905,16 +3160,12 @@ rules:
     fn an_exhausted_subscription_pick_still_climbs_to_one_that_serves() {
         const LADDER: &str = r#"
 model_id: tuneloop-auto
-default_tier: t2
+default: [b-sub]
+rank_prices: {a-sub: 1, b-sub: 10}
 use_subscription_models_first: true
-tiers:
-  - id: t1
-    options: [{model: a-sub}]
-  - id: t2
-    options: [{model: b-sub}]
 rules:
   - match: {task_type: [coding:explore]}
-    tier: t1
+    models: [a-sub]
 "#;
         let route = routing(LADDER).resolve(
             asked("coding:explore", Incumbent::None),
@@ -2924,7 +3175,7 @@ rules:
             },
             &nothing(),
         );
-        assert_eq!(route.tier, "t2");
+        assert_eq!(route.list, List::Rule(0));
         assert_eq!(route.model, "b-sub");
         assert_eq!(route.reason, RouteReason::SubscriptionFirst);
     }
@@ -2983,7 +3234,7 @@ rules:
             (
                 &["t1-first"][..],
                 "t1-second",
-                RouteReason::FellBackInTier,
+                RouteReason::FellBackInList,
                 "t1-first",
                 "§3.1: the substitution is silent in the response and must not \
                  be silent in the data",
@@ -2994,7 +3245,7 @@ rules:
                 RouteReason::RuleMatched,
                 "t1-first",
                 "out of answers, so send it anyway: the memo is a guess, and a \
-                 guess that a whole tier is down must not be able to refuse to \
+                 guess that a whole list is down must not be able to refuse to \
                  serve",
             ),
         ];
@@ -3004,7 +3255,7 @@ rules:
                 &Memo(down),
                 &nothing(),
             );
-            assert_eq!(route.tier, "t1", "{down:?}: {why}");
+            assert_eq!(route.list, List::Rule(0), "{down:?}: {why}");
             assert_eq!(route.model, model, "{down:?}: {why}");
             assert_eq!(route.reason, reason, "{down:?}: {why}");
             assert_eq!(
@@ -3017,13 +3268,13 @@ rules:
 
     /// The same table with an incumbent, which takes a different branch
     /// entirely: `arbitrate` holds what is running and never consults `pick`,
-    /// so a fallback built only into tier selection would miss every
+    /// so a fallback built only into list selection would miss every
     /// continuation — which is most of the traffic in a tool loop.
     #[test]
     fn a_hold_moves_off_a_model_in_cooldown() {
         let table = [
             (&[][..], "t1-first", RouteReason::Inherited),
-            (&["t1-first"][..], "t1-second", RouteReason::FellBackInTier),
+            (&["t1-first"][..], "t1-second", RouteReason::FellBackInList),
             (
                 &["t1-first", "t1-second"][..],
                 "t1-first",
@@ -3036,7 +3287,7 @@ rules:
                 &Memo(down),
                 &nothing(),
             );
-            assert_eq!(route.tier, "t1", "{down:?}");
+            assert_eq!(route.list, List::Rule(0), "{down:?}");
             assert_eq!(route.model, model, "{down:?}");
             assert_eq!(route.reason, reason, "{down:?}");
         }
@@ -3049,13 +3300,13 @@ rules:
     #[test]
     fn a_continuation_moves_off_a_pinned_model_in_cooldown() {
         let route = routing(PAIRS).resolve(
-            Basis::Inherited(PinLookup::Found("t1-first".to_string())),
+            pinned("t1-first", "coding:explore"),
             &Memo(&["t1-first"]),
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(0));
         assert_eq!(route.model, "t1-second");
-        assert_eq!(route.reason, RouteReason::FellBackInTier);
+        assert_eq!(route.reason, RouteReason::FellBackInList);
         assert_eq!(
             route.predicted.as_deref(),
             Some("t1-first"),
@@ -3067,13 +3318,76 @@ rules:
     #[test]
     fn a_continuation_on_a_healthy_pin_is_untouched() {
         let route = routing(PAIRS).resolve(
-            Basis::Inherited(PinLookup::Found("t1-first".to_string())),
+            pinned("t1-first", "coding:explore"),
             &Memo(&["t1-second"]),
             &nothing(),
         );
         assert_eq!(route.model, "t1-first");
         assert_eq!(route.reason, RouteReason::Inherited);
         assert_eq!(route.predicted, None);
+    }
+
+    /// **A continuation's list comes from the rules**, run again on the labels
+    /// its pin stored, not from the list the model happens to sit in. An EV
+    /// hold kept this lineage on Opus through an explore turn, so its pin
+    /// says `coding:explore` and names Opus; with Opus down, it falls back to
+    /// what the rules name for exploring now. A tier would have taken Opus's
+    /// sibling.
+    #[test]
+    fn a_continuation_falls_back_within_the_list_its_labels_name() {
+        let routing = routing(
+            r#"
+model_id: tuneloop-auto
+default: [opus, bedrock-opus]
+rank_prices: {haiku: 5, opus: 75, bedrock-opus: 75}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [haiku]
+"#,
+        );
+        let route = routing.resolve(
+            pinned("opus", "coding:explore"),
+            &Memo(&["opus"]),
+            &nothing(),
+        );
+        assert_eq!(route.list, List::Rule(0));
+        assert_eq!(route.model, "haiku");
+        assert_eq!(route.reason, RouteReason::FellBackInList);
+        assert_eq!(route.predicted.as_deref(), Some("opus"));
+
+        // A pin that stored no labels has no rule to name its list, so the
+        // default is where it falls back.
+        let route = routing.resolve(found("opus"), &Memo(&["opus"]), &nothing());
+        assert_eq!(route.list, List::Default);
+        assert_eq!(route.model, "bedrock-opus");
+        assert_eq!(route.reason, RouteReason::FellBackInList);
+    }
+
+    /// A hold keeps the target's list: the rules' answer now, which is what
+    /// this lineage's continuations will fall back within too. The arithmetic
+    /// holds Sonnet against Haiku; Sonnet then turns out to be down, and the
+    /// hold falls back to Haiku rather than to a sibling of Sonnet's.
+    #[test]
+    fn a_held_model_that_cannot_serve_falls_back_within_the_targets_list() {
+        struct DownPriced(&'static str);
+        impl Models for DownPriced {
+            fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+                priced(gateway_model).map(|facts| ModelFacts {
+                    down: gateway_model == self.0,
+                    ..facts
+                })
+            }
+        }
+        let routing = routing(&format!("{LISTS}\nhorizon_calls: 1"));
+        let route = routing.resolve(
+            asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
+            &DownPriced("bedrock-claude-sonnet-5"),
+            &nothing(),
+        );
+        assert_eq!(route.list, List::Rule(1));
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::FellBackInList);
+        assert_eq!(route.predicted.as_deref(), Some("bedrock-claude-sonnet-5"));
     }
 
     // --- context windows ---------------------------------------------------
@@ -3098,41 +3412,41 @@ rules:
     }
 
     /// The decide path already escalates, and §6 says so: `pick` finds nothing
-    /// in the rule's tier and `route_to` goes to `default_tier`. Asserted here
-    /// so that the inherit path below is visibly the *same* answer rather than
-    /// a second mechanism that happens to agree.
+    /// in the rule's list and `route_to` goes to the default. Asserted here so
+    /// that the inherit path below is visibly the *same* answer rather than a
+    /// second mechanism that happens to agree.
     #[test]
-    fn a_fresh_ask_too_large_for_its_tier_lands_on_the_default_one() {
-        let route = routing(TIERS).resolve(
+    fn a_fresh_ask_too_large_for_its_list_lands_on_the_default() {
+        let route = routing(LISTS).resolve(
             asked("other", Incumbent::None),
             &holds("bedrock-claude-haiku-4-5", 200_000),
             &sized(400_000),
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Default);
         assert_eq!(route.model, "bedrock-claude-opus-5");
-        assert_eq!(route.reason, RouteReason::TierIncapable);
+        assert_eq!(route.reason, RouteReason::ListIncapable);
     }
 
     /// **The new routing behaviour.** A continuation holds what the lineage is
     /// running on and never consults `pick`, so before this a turn that grew
     /// past its pinned model's window was sent anyway and came back a 400.
     ///
-    /// The target is `default_tier` rather than the next rung, for the reason
-    /// §6 gives: the window ladder is not the price ladder — t2's option is
-    /// 200K too unless it is flagged — so a one-rung hop can land on another
-    /// model that does not fit. The safe tier is also the large-window one.
+    /// The target is the default rather than the next price up, for the reason
+    /// §6 gives: the window order is not the price order — Sonnet is 200K too
+    /// unless it is flagged — so a hop one price up can land on another model
+    /// that does not fit. The safe default is also the large-window one.
     #[test]
     fn a_continuation_whose_model_stopped_fitting_moves_up() {
-        let route = routing(TIERS).resolve(
-            Basis::Inherited(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
+        let route = routing(LISTS).resolve(
+            pinned("bedrock-claude-haiku-4-5", "coding:explore"),
             &holds("bedrock-claude-haiku-4-5", 200_000),
             &sized(400_000),
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Default);
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(
             route.reason,
-            RouteReason::TierIncapable,
+            RouteReason::ListIncapable,
             "the same reason the decide path records, because it is the same \
              fact about the request"
         );
@@ -3144,17 +3458,55 @@ rules:
         );
     }
 
+    /// The same crossing on a pin that stored no labels, whose list is the
+    /// default -- so the move lands on a model of the list it is already in.
+    /// It is still the request that outgrew the model, not an upstream that
+    /// failed, and the row says `tier_incapable` rather than a fallback: that
+    /// reason is how window crossings are counted.
+    #[test]
+    fn a_continuation_that_outgrows_its_model_says_so_whichever_list_it_is_in() {
+        let route = routing(LISTS).resolve(
+            found("bedrock-claude-haiku-4-5"),
+            &holds("bedrock-claude-haiku-4-5", 200_000),
+            &sized(400_000),
+        );
+        assert_eq!(route.list, List::Default);
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(route.reason, RouteReason::ListIncapable);
+        assert_eq!(route.predicted.as_deref(), Some("bedrock-claude-haiku-4-5"));
+
+        // ...and within a rule's own list too: the request moved, not the
+        // upstream.
+        let roomy = routing(
+            r#"
+model_id: tuneloop-auto
+default: [bedrock-claude-opus-5]
+rank_prices: {bedrock-claude-haiku-4-5: 5, haiku-1m: 5, bedrock-claude-opus-5: 75}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [bedrock-claude-haiku-4-5, haiku-1m]
+"#,
+        );
+        let route = roomy.resolve(
+            pinned("bedrock-claude-haiku-4-5", "coding:explore"),
+            &holds("bedrock-claude-haiku-4-5", 200_000),
+            &sized(400_000),
+        );
+        assert_eq!(route.model, "haiku-1m");
+        assert_eq!(route.reason, RouteReason::ListIncapable);
+    }
+
     /// And the case that must not move, which is most of the traffic: a
     /// continuation that still fits is untouched, and `[1m]` does not change
-    /// that (§7 — the suffix is not a tier restriction).
+    /// that (§7 — the suffix is not a model restriction).
     #[test]
     fn a_continuation_that_still_fits_is_untouched() {
-        let route = routing(TIERS).resolve(
-            Basis::Inherited(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
+        let route = routing(LISTS).resolve(
+            pinned("bedrock-claude-haiku-4-5", "coding:explore"),
             &holds("bedrock-claude-haiku-4-5", 200_000),
             &sized(40_000),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(1));
         assert_eq!(route.model, "bedrock-claude-haiku-4-5");
         assert_eq!(route.reason, RouteReason::Inherited);
         assert_eq!(route.predicted, None);
@@ -3169,7 +3521,7 @@ rules:
     /// which is what the shadow's pin refresh does for real.
     #[test]
     fn a_lineage_that_crosses_the_boundary_moves_once_and_stays_moved() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         let models = holds("bedrock-claude-haiku-4-5", 200_000);
         let mut pinned = "bedrock-claude-haiku-4-5".to_string();
         let mut moves = 0;
@@ -3179,7 +3531,12 @@ rules:
         // That is what makes this a ratchet rather than a per-turn comparison.
         for tokens in [40_000, 150_000, 195_000, 260_000, 300_000, 40_000] {
             let route = routing.resolve(
-                Basis::Inherited(PinLookup::Found(pinned.clone())),
+                Basis::Inherited(PinLookup::Found {
+                    model: pinned.clone(),
+                    // The labels a pin keeps across the move: a refresh
+                    // rewrites the model and leaves what the ask was.
+                    signals: task("coding:explore"),
+                }),
                 &models,
                 &sized(tokens),
             );
@@ -3202,17 +3559,17 @@ rules:
     /// what must not happen is this recursing, since `default_route` is where
     /// escalation stops.
     #[test]
-    fn a_turn_too_large_for_the_default_tier_is_sent_anyway() {
-        let route = routing(TIERS).resolve(
-            Basis::Inherited(PinLookup::Found("bedrock-claude-opus-5".to_string())),
+    fn a_turn_too_large_for_the_default_is_sent_anyway() {
+        let route = routing(LISTS).resolve(
+            found("bedrock-claude-opus-5"),
             &holds("bedrock-claude-opus-5", 200_000),
             &sized(400_000),
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Default);
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(
             route.reason,
-            RouteReason::TierIncapable,
+            RouteReason::ListIncapable,
             "it is sent anyway, but the row says we knew it would not fit -- \
              otherwise the 400 is indistinguishable from a bad afternoon"
         );
@@ -3228,7 +3585,7 @@ rules:
     /// resolves against no provider, and 404s.
     #[test]
     fn the_1m_suffix_still_reaches_the_router() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         for requested in ["tuneloop-auto", "tuneloop-auto[1m]", "tuneloop-auto[1M]"] {
             assert!(routing.routes(requested), "{requested}");
         }
@@ -3240,17 +3597,17 @@ rules:
     /// §9's second property. The suffix is a client-side accounting hint and
     /// the router never learns which spelling was asked for, so a turn that
     /// fits has to route identically either way — which is the cheapest way to
-    /// stop `[1m]` quietly becoming a tier restriction it cannot be.
+    /// stop `[1m]` quietly becoming a model restriction it cannot be.
     #[test]
     fn a_turn_that_fits_routes_the_same_with_or_without_the_suffix() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         let models = holds("bedrock-claude-haiku-4-5", 200_000);
         let route = |requested: &str| {
             assert!(routing.routes(requested));
             routing.resolve(asked("other", Incumbent::None), &models, &sized(40_000))
         };
         let bare = route("tuneloop-auto");
-        assert_eq!(bare.model, "bedrock-claude-haiku-4-5", "t1 is eligible");
+        assert_eq!(bare.model, "bedrock-claude-haiku-4-5", "haiku is eligible");
         assert_eq!(route("tuneloop-auto[1m]"), bare);
     }
 
@@ -3265,18 +3622,18 @@ rules:
             &Memo(&["t2-first"]),
             &nothing(),
         );
-        assert_eq!(route.tier, "t2");
+        assert_eq!(route.list, List::Default);
         assert_eq!(route.model, "t2-second");
         assert_eq!(route.reason, RouteReason::PinUnavailable);
         assert_eq!(route.predicted.as_deref(), Some("t2-first"));
     }
 
-    /// §3.11: the option list is where `target_unavailable` gets a second
-    /// chance. Before this a missing credential went straight to the default
-    /// tier — which on the shipped config is the dearest one, so the gateway
-    /// paid a tier for a variable the operator forgot to set.
+    /// §3.11: the list is where `target_unavailable` gets a second chance.
+    /// Before this a missing credential went straight to the default — which
+    /// on the shipped config is the dearest model, so the gateway paid for a
+    /// variable the operator forgot to set.
     #[test]
-    fn a_missing_credential_takes_the_sibling_rather_than_a_dearer_tier() {
+    fn a_missing_credential_takes_the_sibling_rather_than_a_dearer_model() {
         struct NoCredential;
         impl Models for NoCredential {
             fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
@@ -3294,9 +3651,9 @@ rules:
             &NoCredential,
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(0));
         assert_eq!(route.model, "t1-second");
-        assert_eq!(route.reason, RouteReason::FellBackInTier);
+        assert_eq!(route.reason, RouteReason::FellBackInList);
         assert_eq!(route.predicted.as_deref(), Some("t1-first"));
     }
 
@@ -3318,6 +3675,7 @@ rules:
     /// Filtering removes; it does not reorder. A step-over for *capability* is
     /// a fact about the request rather than about the upstream, so it keeps
     /// saying `tier_incapable`'s story and does not claim a fallback happened.
+    /// (The stored strings outlived the tiers; see [`RouteReason`].)
     #[test]
     fn a_capability_step_over_is_not_reported_as_a_fallback() {
         // A gap with no remedy: a remediable one would keep `t1-first`.
@@ -3349,85 +3707,251 @@ rules:
         );
     }
 
-    // --- a tier list that would corrupt rank -------------------------------
+    // --- lists and rank -----------------------------------------------------
 
-    /// §3.8. `tier_of` is first-tier-wins and `rank_of` reads through it, so a
-    /// duplicate does not merely repeat: the lineage reads as the cheaper tier,
-    /// the dearer tier reads as an escalation, escalation is never cost-gated,
-    /// and the conversation snaps back and forth paying a prefix rebuild each
-    /// way. Refuse at load, which is the convention `effort:` already set.
+    /// What `ModelInTwoTiers` used to refuse. A tier's position was its rank,
+    /// so a model in two tiers had two ranks; a model's rank is its price now,
+    /// and it has one wherever it is listed.
     #[test]
-    fn a_model_in_two_tiers_is_a_config_error() {
-        let error = check_error(
+    fn a_model_may_appear_in_any_number_of_lists() {
+        let routing = routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: cheap}, {model: shared}]
-  - id: t2
-    options: [{model: shared}]
+default: [opus, sonnet]
+rank_prices: {haiku: 5, sonnet: 15, opus: 75}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [haiku, sonnet]
+  - match: {task_type: [coding:implement]}
+    models: [sonnet, opus]
 "#,
         );
-        assert!(
-            matches!(
-                error,
-                RoutingError::ModelInTwoTiers { ref model, ref first, ref second }
-                    if model == "shared" && first == "t1" && second == "t2"
-            ),
-            "{error:?}"
+        assert_eq!(routing.rank("sonnet"), Some(15.0));
+        assert_eq!(
+            routing.candidates().collect::<Vec<_>>(),
+            ["opus", "sonnet", "haiku"],
+            "every listed model once, the default's first"
         );
-        assert!(error.to_string().contains("rank"), "{error}");
     }
 
     /// A typo that silently shortens the fallback list: the second entry can
     /// never be reached, because whatever made the first unservable makes this
     /// one unservable too.
     #[test]
-    fn a_model_listed_twice_in_one_tier_is_a_config_error() {
+    fn a_model_listed_twice_in_one_list_is_a_config_error() {
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: same}, {model: same}]
+default: [same, same]
 "#,
         );
         assert!(
             matches!(
                 error,
-                RoutingError::DuplicateTierOption { ref tier, ref model }
-                    if tier == "t1" && model == "same"
+                RoutingError::DuplicateListModel { list: List::Default, ref model }
+                    if model == "same"
             ),
+            "{error:?}"
+        );
+
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default: [m]
+rules:
+  - match: {task_type: [coding:plan]}
+    models: [same, other, same]
+"#,
+        );
+        assert!(
+            matches!(
+                error,
+                RoutingError::DuplicateListModel { list: List::Rule(0), ref model }
+                    if model == "same"
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("rule 0"), "{error}");
+    }
+
+    /// Nothing to serve from is refused by name, wherever the list is.
+    #[test]
+    fn a_list_with_no_models_is_a_config_error() {
+        let error = check_error("model_id: tuneloop-auto\ndefault: []\n");
+        assert!(
+            matches!(error, RoutingError::EmptyList(List::Default)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("`default`"), "{error}");
+
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default: [m]
+rules:
+  - match: {task_type: [coding:plan]}
+    models: []
+"#,
+        );
+        assert!(
+            matches!(error, RoutingError::EmptyList(List::Rule(0))),
             "{error:?}"
         );
     }
 
-    const TIERS: &str = r#"
+    /// The compiler writes a rank for every listed model, so a document
+    /// without one was not compiled, or names a model the price table does
+    /// not cover. Either way the router has nothing to compare it by.
+    #[test]
+    fn a_listed_model_without_a_rank_price_is_refused_at_load() {
+        let registry = registry(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models: [claude-opus-5, claude-haiku-4-5]
+"#,
+        );
+        let unranked: Routing = serde_yaml::from_str(
+            r#"
 model_id: tuneloop-auto
-default_tier: t3
+default: [claude-opus-5]
+rank_prices: {claude-opus-5: 75}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [claude-haiku-4-5]
+"#,
+        )
+        .expect("parses");
+        unranked.check().expect("the shape is fine");
+        let error = unranked
+            .check_servable(&registry)
+            .expect_err("haiku has no rank");
+        assert!(
+            matches!(error, RoutingError::MissingRankPrice { ref model } if model == "claude-haiku-4-5"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("republish"), "{error}");
+
+        // A model nothing serves is refused for that, not for its price: the
+        // compiler ranks only what a provider serves.
+        let unserved: Routing =
+            serde_yaml::from_str("model_id: tuneloop-auto\ndefault: [claude-opus-6]\n")
+                .expect("parses");
+        assert!(matches!(
+            unserved.check_servable(&registry),
+            Err(RoutingError::UnservableListModel { .. })
+        ));
+    }
+
+    /// Published tiered snapshots stop loading, by design: every organization
+    /// republishes (docs/tierless-routing.md).
+    #[test]
+    fn the_tiered_shape_no_longer_parses() {
+        let tiered = serde_yaml::from_str::<Routing>(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
 tiers:
   - id: t1
-    options: [{model: bedrock-claude-haiku-4-5}]
-  - id: t2
-    options: [{model: bedrock-claude-sonnet-5}]
-  - id: t3
-    options: [{model: bedrock-claude-opus-5}]
+    options: [{model: m}]
+"#,
+        );
+        let error = tiered
+            .expect_err("refused rather than half-read")
+            .to_string();
+        assert!(error.contains("default_tier"), "{error}");
+
+        let rule = serde_yaml::from_str::<Routing>(
+            "model_id: a\ndefault: [m]\nrules:\n  - match: {task_type: [coding:plan]}\n    tier: t1\n",
+        );
+        assert!(rule.is_err(), "a rule naming a tier is not a rule");
+    }
+
+    /// The gateway ranks by the number the snapshot carries, never by its own
+    /// price table and never by where a model is listed. Here the numbers
+    /// invert the real prices, and the router follows the numbers: a turn
+    /// from Opus to the model ranked above it is an escalation, taken against
+    /// a warm cache with nothing priced.
+    #[test]
+    fn rank_is_the_frozen_price_not_the_binarys_table() {
+        let inverted = routing(
+            r#"
+model_id: tuneloop-auto
+default: [bedrock-claude-opus-5]
+rank_prices: {bedrock-claude-haiku-4-5: 100, bedrock-claude-opus-5: 1}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [bedrock-claude-haiku-4-5]
+"#,
+        );
+        let route = inverted.resolve(
+            asked("coding:explore", warm("bedrock-claude-opus-5", 100_000)),
+            &unpriced,
+            &nothing(),
+        );
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+    }
+
+    /// A stray number for a model no list names gives it no rank: a pin on it
+    /// is still an orphan.
+    #[test]
+    fn a_rank_price_for_an_unlisted_model_ranks_nothing() {
+        let routing = routing(
+            "model_id: tuneloop-auto\ndefault: [opus]\nrank_prices: {opus: 75, stray: 1}\n",
+        );
+        assert_eq!(routing.rank("stray"), None);
+        let route = routing.resolve(found("stray"), &unpriced, &nothing());
+        assert_eq!(route.model, "opus");
+        assert_eq!(route.reason, RouteReason::PinMissed);
+    }
+
+    /// What `/v1/route` reports: a position among the distinct prices the
+    /// lists name, cheapest first. Two models at one price share a position.
+    #[test]
+    fn a_rank_position_counts_distinct_prices_cheapest_first() {
+        let routing = routing(
+            r#"
+model_id: tuneloop-auto
+default: [opus, bedrock-opus]
+rank_prices: {haiku: 5, opus: 75, bedrock-opus: 75, sonnet: 15}
+rules:
+  - match: {task_type: [coding:explore]}
+    models: [haiku, sonnet]
+"#,
+        );
+        assert_eq!(routing.rank_position("haiku"), Some((0, 3)));
+        assert_eq!(routing.rank_position("sonnet"), Some((1, 3)));
+        assert_eq!(routing.rank_position("opus"), Some((2, 3)));
+        assert_eq!(routing.rank_position("bedrock-opus"), Some((2, 3)));
+        assert_eq!(routing.rank_position("gpt-5.6-sol"), None);
+    }
+
+    const LISTS: &str = r#"
+model_id: tuneloop-auto
+default: [bedrock-claude-opus-5]
+rank_prices: {bedrock-claude-haiku-4-5: 5, bedrock-claude-sonnet-5: 15, bedrock-claude-opus-5: 75}
 rules:
   - match: {harness_prompt: [security_monitor, conversation_title]}
-    tier: t1
+    models: [bedrock-claude-haiku-4-5]
   - match: {task_type: [coding:explore, other]}
-    tier: t1
+    models: [bedrock-claude-haiku-4-5]
   - match: {task_type: [coding:implement]}
-    tier: t2
+    models: [bedrock-claude-sonnet-5]
   - match: {task_type: [coding:plan]}
-    tier: t3
+    models: [bedrock-claude-opus-5]
 "#;
 
     fn routing(yaml: &str) -> Routing {
         let routing: Routing = serde_yaml::from_str(yaml).expect("parses");
-        routing.check().expect("a well-formed tier list");
+        routing.check().expect("a well-formed routing block");
+        // What `check_servable` holds a real document to, which these
+        // registry-free fixtures would otherwise skip.
+        for model in routing.candidates() {
+            assert!(routing.rank(model).is_some(), "the fixture ranks {model}");
+        }
         routing
     }
 
@@ -3508,6 +4032,30 @@ rules:
         }
     }
 
+    /// The labels a deciding turn on this task would have stored on its pin.
+    fn task(task: &str) -> Labels {
+        Labels::from([
+            ("task_type".to_string(), task.to_string()),
+            ("complexity".to_string(), "routine".to_string()),
+        ])
+    }
+
+    /// A continuation on a pin that stored no labels.
+    fn found(model: &str) -> Basis {
+        Basis::Inherited(PinLookup::Found {
+            model: model.to_string(),
+            signals: Labels::new(),
+        })
+    }
+
+    /// A continuation on a pin whose decision was labelled `task`.
+    fn pinned(model: &str, labelled: &str) -> Basis {
+        Basis::Inherited(PinLookup::Found {
+            model: model.to_string(),
+            signals: task(labelled),
+        })
+    }
+
     /// A [`Models`] that prices like `priced` and reports one model as already
     /// holding a prefix in its own scope. Every other model reads cold, which
     /// is the trait's default and what `priced` alone says.
@@ -3537,15 +4085,12 @@ rules:
     // --- config ------------------------------------------------------------
 
     #[test]
-    fn a_tier_list_parses_with_its_rules() {
-        let routing = routing(TIERS);
+    fn a_routing_block_parses_with_its_rules() {
+        let routing = routing(LISTS);
         assert_eq!(routing.model_id, "tuneloop-auto");
-        assert_eq!(routing.tiers.len(), 3);
-        assert_eq!(
-            routing.tiers[0].options[0].model,
-            "bedrock-claude-haiku-4-5"
-        );
-        assert_eq!(routing.rules[0].tier, "t1");
+        assert_eq!(routing.default, ["bedrock-claude-opus-5"]);
+        assert_eq!(routing.rules[0].models, ["bedrock-claude-haiku-4-5"]);
+        assert_eq!(routing.rank_prices["bedrock-claude-sonnet-5"], 15.0);
         assert_eq!(
             routing.rules[0].matches.harness_prompt,
             vec![
@@ -3565,7 +4110,7 @@ rules:
     /// absent one would be a startup failure nobody could act on.
     #[test]
     fn the_arithmetics_inputs_are_seeded() {
-        let seeded = routing(TIERS);
+        let seeded = routing(LISTS);
         assert_eq!(seeded.horizon_calls, 3);
         assert_eq!(seeded.output_tokens_per_call, 350);
         assert_eq!(
@@ -3575,36 +4120,26 @@ rules:
         );
 
         let stated = routing(&format!(
-            "{TIERS}\nhorizon_calls: 6\noutput_tokens_per_call: 900\nswitch_threshold_usd: 0.02"
+            "{LISTS}\nhorizon_calls: 6\noutput_tokens_per_call: 900\nswitch_threshold_usd: 0.02"
         ));
         assert_eq!(stated.horizon_calls, 6);
         assert_eq!(stated.output_tokens_per_call, 900);
         assert_eq!(stated.switch_threshold_usd, 0.02);
     }
 
-    /// The `NormalizationNotes` failure, refused. A tier that says `high` and
-    /// gets whatever the client sent is not the tier that was configured, and
-    /// nothing about the traffic would say so.
+    /// The `NormalizationNotes` failure, made unwritable. A list entry that
+    /// says `high` and gets whatever the client sent is not the model that was
+    /// configured, and nothing about the traffic would say so -- so an entry
+    /// is a bare model id, and an object fails to parse rather than load.
     #[test]
-    fn effort_is_refused_at_load_rather_than_ignored() {
-        let with_effort: Routing = serde_yaml::from_str(
+    fn a_list_entry_carrying_effort_fails_to_parse() {
+        let with_effort = serde_yaml::from_str::<Routing>(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: bedrock-claude-opus-5, effort: high}]
+default: [{model: bedrock-claude-opus-5, effort: high}]
 "#,
-        )
-        .expect("parses");
-        let error = with_effort
-            .check()
-            .expect_err("a field that parses and does nothing is the failure to avoid");
-        assert!(
-            matches!(error, RoutingError::EffortUnsupported { ref effort, .. } if effort == "high"),
-            "{error:?}"
         );
-        assert!(error.to_string().contains("cache key"), "{error}");
+        assert!(with_effort.is_err(), "{with_effort:?}");
     }
 
     fn check_error(yaml: &str) -> RoutingError {
@@ -3612,46 +4147,6 @@ tiers:
             .expect("parses")
             .check()
             .expect_err("should not have checked out")
-    }
-
-    #[test]
-    fn a_default_tier_naming_nothing_is_a_config_error() {
-        let error = check_error(
-            r#"
-model_id: tuneloop-auto
-default_tier: t9
-tiers:
-  - id: t1
-    options: [{model: m}]
-"#,
-        );
-        assert!(
-            matches!(error, RoutingError::UnknownDefaultTier(ref id) if id == "t9"),
-            "{error:?}"
-        );
-    }
-
-    /// A rule pointing at a tier that does not exist falls through to the
-    /// default -- a rule that looks configured, routes nothing, and costs
-    /// whatever the difference between the two tiers is.
-    #[test]
-    fn a_rule_naming_an_unconfigured_tier_is_a_config_error() {
-        let error = check_error(
-            r#"
-model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: m}]
-rules:
-  - match: {task_type: [coding:plan]}
-    tier: t3
-"#,
-        );
-        assert!(
-            matches!(error, RoutingError::UnknownRuleTier { index: 0, ref tier } if tier == "t3"),
-            "{error:?}"
-        );
     }
 
     /// §7's named failure, by name. `security_moniter` parses as YAML, matches
@@ -3663,13 +4158,11 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: m}]
+default: [m]
+rank_prices: {m: 1}
 rules:
   - match: {harness_prompt: [security_moniter]}
-    tier: t1
+    models: [m]
 "#,
         );
         assert!(
@@ -3687,13 +4180,11 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: m}]
+default: [m]
+rank_prices: {m: 1}
 rules:
   - match: {task_type: [coding:refactor]}
-    tier: t1
+    models: [m]
 "#,
         );
         assert!(
@@ -3711,15 +4202,11 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t2
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t2
-    options: [{model: dear}]
+default: [dear]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {}
-    tier: t1
+    models: [cheap]
 "#,
         );
         assert!(
@@ -3733,13 +4220,11 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: m}]
+default: [m]
+rank_prices: {m: 1}
 rules:
   - match: {complexity: [moderate]}
-    tier: t1
+    models: [m]
 "#,
         );
         assert!(
@@ -3759,13 +4244,11 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: m}]
+default: [m]
+rank_prices: {m: 1}
 rules:
   - match: {harness_prompt: [conversation_title], task_type: [coding:plan]}
-    tier: t1
+    models: [m]
 "#,
         );
         assert!(
@@ -3783,17 +4266,13 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t2
-    options: [{model: dear}]
+default: [cheap]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {task_type: [coding:plan]}
-    tier: t1
+    models: [cheap]
   - match: {complexity: [open-ended]}
-    tier: t2
+    models: [dear]
 "#,
         );
         assert!(
@@ -3809,25 +4288,21 @@ rules:
         );
     }
 
-    /// Two spellings of one coverage, sent to two tiers. Each is a subset of the
+    /// Two spellings of one coverage, sent to two lists. Each is a subset of the
     /// other, so a subset test alone accepts the pair -- and then the breadths
     /// tie and file order decides, which is the one thing it must never do.
     #[test]
-    fn two_rules_of_equal_coverage_naming_different_tiers_are_a_config_error() {
+    fn two_rules_of_equal_coverage_naming_different_lists_are_a_config_error() {
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t2
-    options: [{model: dear}]
+default: [cheap]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {task_type: ["writing:*"]}
-    tier: t1
+    models: [cheap]
   - match: {task_type: [writing:doc, writing:email, writing:summary]}
-    tier: t2
+    models: [dear]
 "#,
         );
         assert!(
@@ -3846,22 +4321,47 @@ rules:
     /// ...and the same pair is fine when both send the turn to the same place.
     /// The ambiguity is only a problem where it has a consequence.
     #[test]
-    fn overlapping_rules_naming_one_tier_are_allowed() {
+    fn overlapping_rules_naming_one_list_are_allowed() {
         routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t2
-    options: [{model: dear}]
+default: [cheap]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {task_type: [coding:plan]}
-    tier: t2
+    models: [dear]
   - match: {complexity: [open-ended]}
-    tier: t2
+    models: [dear]
 "#,
+        );
+    }
+
+    /// The same list means the same models *in the same order*: a different
+    /// order is a different fallback, so a turn in the overlap would have two
+    /// answers the moment the head is down.
+    #[test]
+    fn overlapping_rules_naming_the_same_models_in_another_order_are_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default: [cheap]
+rules:
+  - match: {task_type: [coding:plan]}
+    models: [dear, other]
+  - match: {complexity: [open-ended]}
+    models: [other, dear]
+"#,
+        );
+        assert!(
+            matches!(
+                error,
+                RoutingError::AmbiguousRules {
+                    first: 0,
+                    second: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
         );
     }
 
@@ -3873,17 +4373,13 @@ rules:
         routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t2
-    options: [{model: dear}]
+default: [cheap]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {task_type: [coding:plan]}
-    tier: t1
+    models: [cheap]
   - match: {task_type: [coding:plan], complexity: [open-ended]}
-    tier: t2
+    models: [dear]
 "#,
         );
     }
@@ -3969,17 +4465,13 @@ rules:
         let mut routing: Routing = serde_yaml::from_str(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t3
-    options: [{model: dear}]
+default: [cheap]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {repo: ["acme/infra"]}
-    tier: t3
+    models: [dear]
   - match: {complexity: [trivial]}
-    tier: t1
+    models: [cheap]
 "#,
         )
         .expect("parses");
@@ -3993,7 +4485,7 @@ rules:
 
         // Nested, it is fine, and the narrower one wins in either order.
         routing.rules[1].matches = matching(&[("repo", &["acme/*"])]);
-        routing.rules[1].tier = "t1".into();
+        routing.rules[1].models = vec!["cheap".into()];
         routing.check().expect("nested");
         let labels = Labels::from([
             ("task_type".to_string(), "coding:plan".to_string()),
@@ -4002,10 +4494,10 @@ rules:
         ]);
         let (route, matched) = routing.by_rules(Some(&labels), None, &unpriced, &nothing());
         assert!(matched);
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "dear");
         routing.rules.reverse();
         let (route, _) = routing.by_rules(Some(&labels), None, &unpriced, &nothing());
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "dear");
     }
 
     /// A routing document on `repo` alone, with the seed plus that header.
@@ -4013,15 +4505,11 @@ rules:
         let mut routing: Routing = serde_yaml::from_str(
             r#"
 model_id: tuneloop-auto
-default_tier: t3
-tiers:
-  - id: t1
-    options: [{model: bedrock-claude-haiku-4-5}]
-  - id: t3
-    options: [{model: bedrock-claude-opus-5}]
+default: [bedrock-claude-opus-5]
+rank_prices: {bedrock-claude-haiku-4-5: 5, bedrock-claude-opus-5: 75}
 rules:
   - match: {repo: ["acme/docs-*"]}
-    tier: t1
+    models: [bedrock-claude-haiku-4-5]
 "#,
         )
         .expect("parses");
@@ -4039,8 +4527,8 @@ rules:
     #[test]
     fn only_a_rule_on_an_llm_signal_needs_the_classifier() {
         assert!(!by_repo().reads_llm_signal());
-        assert!(routing(TIERS).reads_llm_signal());
-        let mut harness_only = routing(TIERS);
+        assert!(routing(LISTS).reads_llm_signal());
+        let mut harness_only = routing(LISTS);
         harness_only.rules.truncate(1);
         assert!(
             !harness_only.reads_llm_signal(),
@@ -4063,19 +4551,18 @@ rules:
                 &priced,
                 &nothing(),
             );
-            assert_eq!(route.tier, "t1", "{classification:?}");
+            assert_eq!(route.list, List::Rule(0), "{classification:?}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{classification:?}");
         }
     }
 
-    /// A header label that no rule names takes the default tier like any
+    /// A header label that no rule names takes the default like any
     /// other label, whether the classifier was skipped or there is none: what
     /// was skipped is a question no rule asked, and the label the turn did
     /// carry is the one the organization wrote no rule for. Both are recorded
-    /// as `no_rule`, and both escalate here, from t1 to the default t3.
+    /// as `no_rule`, and both escalate here, from Haiku to the default's Opus.
     #[test]
-    fn a_header_label_no_rule_names_takes_the_default_tier_whether_or_not_the_classifier_was_skipped(
-    ) {
+    fn a_header_label_no_rule_names_takes_the_default_whether_or_not_the_classifier_was_skipped() {
         let routing = by_repo();
         for classification in [Classification::Skipped, Classification::NotAttempted] {
             let route = routing.resolve(
@@ -4087,7 +4574,7 @@ rules:
                 &priced,
                 &nothing(),
             );
-            assert_eq!(route.tier, "t3", "{classification:?}");
+            assert_eq!(route.list, List::Default, "{classification:?}");
             assert_eq!(route.reason, RouteReason::NoRule, "{classification:?}");
         }
     }
@@ -4123,12 +4610,12 @@ rules:
             &nothing(),
         );
         assert_eq!(fresh.reason, RouteReason::ClassifierSkipped);
-        assert_eq!(fresh.tier, "t3");
+        assert_eq!(fresh.list, List::Default);
     }
 
     /// A request that names no session is routed by its header rules alone.
     /// The client sends them on every call, so each call of the session gets
-    /// the same answer, where a classified tier would have governed one.
+    /// the same answer, where a classified choice would have governed one.
     #[test]
     fn a_request_naming_no_session_routes_on_its_header_rules() {
         let route = by_repo().resolve(
@@ -4138,19 +4625,19 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(0));
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
     /// With no header rule to match -- a header no rule names, none sent, or
-    /// rules that read only the classifier's labels -- it takes the default
-    /// tier, and the row says why.
+    /// rules that read only the classifier's labels -- it takes the default,
+    /// and the row says why.
     #[test]
-    fn a_request_naming_no_session_that_no_header_rule_matches_takes_the_default_tier() {
+    fn a_request_naming_no_session_that_no_header_rule_matches_takes_the_default() {
         for (routing, headers) in [
             (by_repo(), sent_repo("acme/api")),
             (by_repo(), Labels::new()),
-            (routing(TIERS), Labels::new()),
+            (routing(LISTS), Labels::new()),
         ] {
             let route = routing.resolve(
                 Basis::Anonymous {
@@ -4159,7 +4646,7 @@ rules:
                 &priced,
                 &nothing(),
             );
-            assert_eq!(route.tier, routing.default_tier, "{headers:?}");
+            assert_eq!(route.list, List::Default, "{headers:?}");
             assert_eq!(route.reason, RouteReason::NoSession, "{headers:?}");
         }
         assert_eq!(RouteReason::NoSession.as_str(), "no_session");
@@ -4171,7 +4658,7 @@ rules:
         let mut routing = by_repo();
         routing.rules.push(Rule {
             matches: matching(&[("repo", &["acme/docs-*"]), ("task_type", &["coding:plan"])]),
-            tier: "t3".into(),
+            models: vec!["bedrock-claude-opus-5".into()],
         });
         routing.check().expect("nested");
         let mut labels = Labels::from([
@@ -4187,7 +4674,11 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t3", "the narrower rule reads both sources");
+        assert_eq!(
+            route.list,
+            List::Rule(1),
+            "the narrower rule reads both sources"
+        );
         labels.insert("task_type".into(), "coding:debug".into());
         let route = routing.resolve(
             Basis::Decides {
@@ -4198,7 +4689,7 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(0));
     }
 
     /// A dimension no signal defines is refused by name, the way a misspelled
@@ -4208,13 +4699,11 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: m}]
+default: [m]
+rank_prices: {m: 1}
 rules:
   - match: {repo: [acme/api]}
-    tier: t1
+    models: [m]
 "#,
         );
         assert!(
@@ -4225,24 +4714,19 @@ rules:
     }
 
     /// File order decides nothing. The same two rules, written in both orders,
-    /// send the same turn to the same tier -- which is the property R5's
+    /// send the same turn to the same list -- which is the property R5's
     /// first-match rule could not give once two dimensions could describe one
     /// turn.
     #[test]
     fn the_narrowest_rule_wins_whichever_order_it_is_written_in() {
         const NARROW: &str =
-            "  - match: {task_type: [coding:plan], complexity: [open-ended]}\n    tier: t3\n";
-        const WIDE: &str = "  - match: {task_type: [coding:plan]}\n    tier: t1\n";
+            "  - match: {task_type: [coding:plan], complexity: [open-ended]}\n    models: [bedrock-claude-opus-5]\n";
+        const WIDE: &str =
+            "  - match: {task_type: [coding:plan]}\n    models: [bedrock-claude-haiku-4-5]\n";
         const HEAD: &str = r#"
 model_id: tuneloop-auto
-default_tier: t2
-tiers:
-  - id: t1
-    options: [{model: bedrock-claude-haiku-4-5}]
-  - id: t2
-    options: [{model: bedrock-claude-sonnet-5}]
-  - id: t3
-    options: [{model: bedrock-claude-opus-5}]
+default: [bedrock-claude-sonnet-5]
+rank_prices: {bedrock-claude-haiku-4-5: 5, bedrock-claude-sonnet-5: 15, bedrock-claude-opus-5: 75}
 rules:
 "#;
 
@@ -4253,7 +4737,10 @@ rules:
                 &priced,
                 &nothing(),
             );
-            assert_eq!(route.tier, "t3", "in this order:\n{rules}");
+            assert_eq!(
+                route.model, "bedrock-claude-opus-5",
+                "in this order:\n{rules}"
+            );
 
             // ...and a turn the narrow rule does not describe still lands on
             // the wide one, so "narrowest wins" has not become "narrowest
@@ -4263,40 +4750,11 @@ rules:
                 &priced,
                 &nothing(),
             );
-            assert_eq!(route.tier, "t1", "in this order:\n{rules}");
+            assert_eq!(
+                route.model, "bedrock-claude-haiku-4-5",
+                "in this order:\n{rules}"
+            );
         }
-    }
-
-    #[test]
-    fn a_tier_with_no_model_is_a_config_error() {
-        let error = check_error(
-            r#"
-model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: []
-"#,
-        );
-        assert!(matches!(error, RoutingError::EmptyTier(ref id) if id == "t1"));
-    }
-
-    #[test]
-    fn two_tiers_sharing_an_id_are_a_config_error() {
-        // The id is the rank and the rules' only handle on a tier. Two of them
-        // makes "escalate" undefined.
-        let error = check_error(
-            r#"
-model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: a}]
-  - id: t1
-    options: [{model: b}]
-"#,
-        );
-        assert!(matches!(error, RoutingError::DuplicateTier(ref id) if id == "t1"));
     }
 
     // --- what it routes ----------------------------------------------------
@@ -4305,7 +4763,7 @@ tiers:
     /// branch that does nothing.
     #[test]
     fn a_named_model_is_not_routed() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         for named in [
             "claude-opus-5",
             "bedrock-claude-opus-5",
@@ -4324,15 +4782,15 @@ tiers:
     /// R5, stated once. R4's version of this test asserted the opposite and
     /// said *"when R5 makes this fail, the rules have started working"*.
     #[test]
-    fn a_classified_turn_takes_the_tier_its_rule_names() {
-        let routing = routing(TIERS);
-        for (task, tier, model) in [
-            ("coding:explore", "t1", "bedrock-claude-haiku-4-5"),
-            ("coding:implement", "t2", "bedrock-claude-sonnet-5"),
-            ("coding:plan", "t3", "bedrock-claude-opus-5"),
+    fn a_classified_turn_takes_the_list_its_rule_names() {
+        let routing = routing(LISTS);
+        for (task, list, model) in [
+            ("coding:explore", List::Rule(1), "bedrock-claude-haiku-4-5"),
+            ("coding:implement", List::Rule(2), "bedrock-claude-sonnet-5"),
+            ("coding:plan", List::Rule(3), "bedrock-claude-opus-5"),
         ] {
             let route = routing.resolve(asked(task, Incumbent::None), &priced, &nothing());
-            assert_eq!(route.tier, tier, "{task:?}");
+            assert_eq!(route.list, list, "{task:?}");
             assert_eq!(route.model, model, "{task:?}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{task:?}");
         }
@@ -4343,10 +4801,10 @@ tiers:
     /// like: a turn that was labelled, consulted the rules, and matched none.
     #[test]
     fn a_classified_turn_matching_no_rule_says_no_rule() {
-        let routing = routing(TIERS);
-        // `coding:debug` is in no rule in TIERS.
+        let routing = routing(LISTS);
+        // `coding:debug` is in no rule in LISTS.
         let route = routing.resolve(asked("coding:debug", Incumbent::None), &priced, &nothing());
-        assert_eq!(route.tier, "t3", "the default tier is the safe tier");
+        assert_eq!(route.list, List::Default, "the default is the safe list");
         assert_eq!(
             route.reason,
             RouteReason::NoRule,
@@ -4354,14 +4812,14 @@ tiers:
         );
     }
 
-    /// **A label with no rule goes to the default tier**, as an escalation
+    /// **A label with no rule goes to the default**, as an escalation
     /// like any other: an organization that wrote rules for explore, email
-    /// and plan means "everything else" by its default tier.
+    /// and plan means "everything else" by its default.
     #[test]
-    fn a_label_with_no_rule_takes_the_default_tier() {
-        let routing = routing(TIERS);
-        // `coding:debug` is in no rule in TIERS, and the lineage is on t1 --
-        // two rungs below the default tier, so this is an escalation.
+    fn a_label_with_no_rule_takes_the_default() {
+        let routing = routing(LISTS);
+        // `coding:debug` is in no rule in LISTS, and the lineage is on Haiku,
+        // priced below the default's Opus, so this is an escalation.
         let route = routing.resolve(
             asked("coding:debug", warm("bedrock-claude-haiku-4-5", 100_000)),
             &priced,
@@ -4372,7 +4830,7 @@ tiers:
 
         // With no label at all it still holds -- unknown defaults to hold, so
         // a gateway with no classifier does not drag a running conversation
-        // to the default tier.
+        // to the default.
         let unlabelled = routing.resolve(
             decides(
                 Classification::NotAttempted,
@@ -4382,22 +4840,22 @@ tiers:
             &nothing(),
         );
         assert_eq!(unlabelled.model, "bedrock-claude-haiku-4-5");
-        assert_eq!(unlabelled.reason, RouteReason::DefaultTier);
+        assert_eq!(unlabelled.reason, RouteReason::DefaultList);
     }
 
     /// A rule-read signal the classifier could not answer from the ask goes
     /// where any unmatched label goes, and the row says which of the two it
     /// was: these turns are the ones a re-run exists for.
     #[test]
-    fn a_turn_short_of_data_takes_the_default_tier_and_says_so() {
+    fn a_turn_short_of_data_takes_the_default_and_says_so() {
         use crate::signal::NOT_ENOUGH_DATA;
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         let route = routing.resolve(asked(NOT_ENOUGH_DATA, Incumbent::None), &priced, &nothing());
-        assert_eq!(route.tier, "t3", "the default tier is the safe tier");
+        assert_eq!(route.list, List::Default, "the default is the safe list");
         assert_eq!(route.reason, RouteReason::NotEnoughData);
         assert_eq!(route.reason.as_str(), "not_enough_data");
 
-        // No rule in TIERS reads `complexity`, so not knowing it decides
+        // No rule in LISTS reads `complexity`, so not knowing it decides
         // nothing: the turn is an ordinary unmatched label, or a matched one.
         let unread = routing.resolve(
             asked_at("coding:debug", NOT_ENOUGH_DATA, Incumbent::None),
@@ -4431,19 +4889,13 @@ tiers:
         let named = routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t3
-tiers:
-  - id: t1
-    options: [{model: bedrock-claude-haiku-4-5}]
-  - id: t2
-    options: [{model: bedrock-claude-sonnet-5}]
-  - id: t3
-    options: [{model: bedrock-claude-opus-5}]
+default: [bedrock-claude-opus-5]
+rank_prices: {bedrock-claude-haiku-4-5: 5, bedrock-claude-sonnet-5: 15, bedrock-claude-opus-5: 75}
 rules:
   - match: {complexity: [trivial]}
-    tier: t1
+    models: [bedrock-claude-haiku-4-5]
   - match: {complexity: [not-enough-data]}
-    tier: t2
+    models: [bedrock-claude-sonnet-5]
 "#,
         );
         let route = named.resolve(
@@ -4451,7 +4903,7 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t2");
+        assert_eq!(route.list, List::Rule(1));
         assert_eq!(route.reason, RouteReason::RuleMatched);
         assert!(
             named.lacks_data(&Labels::from([(
@@ -4464,17 +4916,13 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t3
-tiers:
-  - id: t1
-    options: [{model: bedrock-claude-haiku-4-5}]
-  - id: t3
-    options: [{model: bedrock-claude-opus-5}]
+default: [bedrock-claude-opus-5]
+rank_prices: {bedrock-claude-haiku-4-5: 5, bedrock-claude-opus-5: 75}
 rules:
   - match: {task_type: [coding:review]}
-    tier: t1
+    models: [bedrock-claude-haiku-4-5]
   - match: {complexity: [not-enough-data]}
-    tier: t3
+    models: [bedrock-claude-opus-5]
 "#,
         );
         assert!(
@@ -4483,15 +4931,18 @@ rules:
         );
     }
 
-    /// The other half: on a ladder whose default is not its top tier, a label
+    /// The other half: where the default is not the dearest model, a label
     /// with no rule is a **downgrade** for a lineage above the default, and it
     /// takes one only where the arithmetic does. Same pair of models, same
     /// prefix, and only the horizon changes, as for a matched rule.
     #[test]
-    fn a_label_with_no_rule_downgrades_to_the_default_tier_only_where_the_ev_says_so() {
-        let middle = TIERS.replace("default_tier: t3", "default_tier: t2");
-        // `coding:debug` is in no rule, and the lineage is on t3, a rung above
-        // the default tier.
+    fn a_label_with_no_rule_downgrades_to_the_default_only_where_the_ev_says_so() {
+        let middle = LISTS.replace(
+            "default: [bedrock-claude-opus-5]",
+            "default: [bedrock-claude-sonnet-5]",
+        );
+        // `coding:debug` is in no rule, and the lineage is on Opus, priced
+        // above the default's Sonnet.
         let on_opus = || asked("coding:debug", warm("bedrock-claude-opus-5", 100_000));
 
         let short = routing(&format!("{middle}\nhorizon_calls: 1"));
@@ -4516,33 +4967,33 @@ rules:
     /// `writing:*` is every writing label there is and every one there will be.
     /// The alternative is a list that has to be edited whenever the
     /// classifier's enum grows, where the failure of not editing it is silent:
-    /// an unlisted label matches no rule and lands on the default tier.
+    /// an unlisted label matches no rule and lands on the default.
     #[test]
     fn a_glob_covers_a_whole_family_of_labels() {
         let routing = routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t3
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t3
-    options: [{model: dear}]
+default: [dear]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {task_type: ["writing:*"]}
-    tier: t1
+    models: [cheap]
 "#,
         );
         for task in ["writing:doc", "writing:email", "writing:summary"] {
             let route = routing.resolve(asked(task, Incumbent::None), &unpriced, &nothing());
-            assert_eq!(route.tier, "t1", "{task:?}");
+            assert_eq!(route.list, List::Rule(0), "{task:?}");
         }
         // …and it stops at the prefix. `coding:*` labels and `other` are not
         // writing, and a glob that leaked past its family would be worse than
         // no glob at all.
         for task in ["coding:plan", "other"] {
             let route = routing.resolve(asked(task, Incumbent::None), &unpriced, &nothing());
-            assert_eq!(route.tier, "t3", "{task:?} was caught by writing:*");
+            assert_eq!(
+                route.list,
+                List::Default,
+                "{task:?} was caught by writing:*"
+            );
         }
     }
 
@@ -4554,13 +5005,11 @@ rules:
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: m}]
+default: [m]
+rank_prices: {m: 1}
 rules:
   - match: {task_type: ["writeing:*"]}
-    tier: t1
+    models: [m]
 "#,
         );
         assert!(
@@ -4571,21 +5020,17 @@ rules:
 
     /// A bare `*` matches everything, so it is the empty `match:` wearing a
     /// character -- it would shadow every rule below it and become a second
-    /// default tier.
+    /// default.
     #[test]
     fn a_bare_star_is_refused_like_an_empty_match() {
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t2
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t2
-    options: [{model: dear}]
+default: [dear]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {task_type: ["*"]}
-    tier: t1
+    models: [cheap]
 "#,
         );
         assert!(
@@ -4595,32 +5040,32 @@ rules:
     }
 
     /// …and the other half of that distinction, which is the whole of what §8
-    /// says `default_tier` now means: a decision taken with **no label to match
+    /// says `default_tier` (the reason) now means: a decision taken with **no label to match
     /// on at all**. A gateway with no `classifier:` section is the live case.
     #[test]
     fn a_decision_with_no_label_at_all_says_default_tier() {
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             decides(Classification::NotAttempted, Incumbent::None),
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t3");
-        assert_eq!(route.reason, RouteReason::DefaultTier);
+        assert_eq!(route.list, List::Default);
+        assert_eq!(route.reason, RouteReason::DefaultList);
     }
 
     /// §7's largest single thing R5 has to get right: 34% of captured requests
     /// are own-lineage harness calls, they get no `task_type` by design, and
-    /// without a rule of their own they would land on `default_tier` — Opus —
-    /// for the one class `turn.rs` says belongs on the cheapest tier always.
+    /// without a rule of their own they would land on the default — Opus —
+    /// for the one class `turn.rs` says belongs on the cheapest model always.
     #[test]
     fn an_own_lineage_harness_call_is_routed_by_the_kind_the_harness_named() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         for prompt in [
             HarnessPrompt::SecurityMonitor,
             HarnessPrompt::ConversationTitle,
         ] {
             let route = routing.resolve(Basis::Harness(prompt), &priced, &nothing());
-            assert_eq!(route.tier, "t1", "{prompt:?}");
+            assert_eq!(route.list, List::Rule(0), "{prompt:?}");
             assert_eq!(route.model, "bedrock-claude-haiku-4-5", "{prompt:?}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{prompt:?}");
         }
@@ -4629,15 +5074,15 @@ rules:
     /// §7 leaves `harness_thread` without a rule **on purpose**, and this pins
     /// that it is a decision rather than an omission: a compaction turn writes
     /// the summary the rest of the session runs on, so guessing cheap there is
-    /// exactly where it is expensive. `default_tier` is the *safe* tier.
+    /// exactly where it is expensive. The default is the *safe* list.
     #[test]
-    fn a_harness_thread_falls_through_to_the_safe_tier() {
-        let route = routing(TIERS).resolve(
+    fn a_harness_thread_falls_through_to_the_safe_default() {
+        let route = routing(LISTS).resolve(
             Basis::Harness(HarnessPrompt::HarnessThread),
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Default);
         assert_eq!(
             route.reason,
             RouteReason::NoRule,
@@ -4651,14 +5096,15 @@ rules:
     /// other, or the file order would start arbitrating real collisions.
     #[test]
     fn the_two_match_dimensions_do_not_read_each_others_turns() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
 
-        // TIERS' first rule is a `harness_prompt` rule naming t1. A classified
-        // developer ask has no harness kind, so it must fall past it -- if an
-        // absent dimension counted as a match, every ask would take t1.
+        // LISTS' first rule is a `harness_prompt` rule naming Haiku. A
+        // classified developer ask has no harness kind, so it must fall past it
+        // -- if an absent dimension counted as a match, every ask would take it.
         let ask = routing.resolve(asked("coding:plan", Incumbent::None), &priced, &nothing());
         assert_eq!(
-            ask.tier, "t3",
+            ask.list,
+            List::Rule(3),
             "a harness rule fired for a developer ask; file order is now arbitrating"
         );
 
@@ -4669,30 +5115,26 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(monitor.tier, "t1");
+        assert_eq!(monitor.list, List::Rule(0));
     }
 
     /// R5 defined "most specific match wins" as first match in file order, and
-    /// this test used to pin that: one rule written twice, to two tiers, and
+    /// this test used to pin that: one rule written twice, to two lists, and
     /// the first won. Narrowest-wins replaced the definition and this is what
     /// it says about the same file -- neither rule is narrower, so there is no
     /// answer, and the config is refused rather than decided by typing order.
     #[test]
-    fn the_same_rule_written_twice_to_two_tiers_is_a_config_error() {
+    fn the_same_rule_written_twice_to_two_lists_is_a_config_error() {
         let error = check_error(
             r#"
 model_id: tuneloop-auto
-default_tier: t3
-tiers:
-  - id: t1
-    options: [{model: cheap}]
-  - id: t3
-    options: [{model: dear}]
+default: [dear]
+rank_prices: {cheap: 1, dear: 10}
 rules:
   - match: {task_type: [coding:plan]}
-    tier: t1
+    models: [cheap]
   - match: {task_type: [coding:plan]}
-    tier: t3
+    models: [dear]
 "#,
         );
         assert!(
@@ -4716,22 +5158,22 @@ rules:
     /// turn off Opus.
     #[test]
     fn an_escalation_is_never_cost_gated() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         let route = routing.resolve(
             asked("coding:plan", warm("bedrock-claude-haiku-4-5", 200_000)),
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Rule(3));
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
-    /// The rule names the tier the lineage is already on, so there is nothing
+    /// The rule names the model the lineage is already on, so there is nothing
     /// to do — and doing nothing has to be recorded as serving the lineage's
     /// decision rather than as a fresh one.
     #[test]
-    fn a_target_of_equal_rank_holds() {
-        let routing = routing(TIERS);
+    fn a_target_that_is_the_running_model_holds() {
+        let routing = routing(LISTS);
         let route = routing.resolve(
             asked("coding:implement", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
@@ -4739,6 +5181,22 @@ rules:
         );
         assert_eq!(route.model, "bedrock-claude-sonnet-5");
         assert_eq!(route.reason, RouteReason::Inherited);
+        assert_eq!(
+            route.target_prefix_tokens, None,
+            "nothing to price a model against itself for"
+        );
+
+        // ...and staying put is not a `warmth_unavailable` hold because Redis
+        // did not answer: there was no move for the probe to price.
+        let blind = routing.resolve(
+            asked(
+                "coding:implement",
+                running("bedrock-claude-sonnet-5", Probe::Unavailable),
+            ),
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(blind.reason, RouteReason::Inherited);
     }
 
     /// §2 checks warmth *before* rank, and this is why: with nothing live to
@@ -4747,7 +5205,7 @@ rules:
     /// it is a request that can neither read nor write the cache at all.
     #[test]
     fn a_cold_or_unmarked_incumbent_makes_the_move_free() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         for warmth in [Probe::Known(Warmth::Cold), Probe::Known(Warmth::Unmarked)] {
             let route = routing.resolve(
                 asked("coding:explore", running("bedrock-claude-opus-5", warmth)),
@@ -4757,7 +5215,7 @@ rules:
                 &unpriced,
                 &nothing(),
             );
-            assert_eq!(route.tier, "t1", "{warmth:?}");
+            assert_eq!(route.list, List::Rule(1), "{warmth:?}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{warmth:?}");
         }
     }
@@ -4771,7 +5229,7 @@ rules:
     /// twenty it plainly is, and nothing else about the turn is different.
     #[test]
     fn the_horizon_decides_whether_a_downgrade_is_worth_it() {
-        let short = routing(&format!("{TIERS}\nhorizon_calls: 1"));
+        let short = routing(&format!("{LISTS}\nhorizon_calls: 1"));
         let held = short.resolve(
             asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
@@ -4783,7 +5241,7 @@ rules:
         );
         assert_eq!(held.reason, RouteReason::Inherited);
 
-        let long = routing(&format!("{TIERS}\nhorizon_calls: 20"));
+        let long = routing(&format!("{LISTS}\nhorizon_calls: 20"));
         let moved = long.resolve(
             asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
@@ -4796,7 +5254,7 @@ rules:
     /// The threshold is the knob §2 names, and it has to actually damp.
     #[test]
     fn a_threshold_above_the_saving_holds() {
-        let base = format!("{TIERS}\nhorizon_calls: 20");
+        let base = format!("{LISTS}\nhorizon_calls: 20");
         let ev = routing(&base).expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 0);
         assert!(ev.saving_usd() > 0.0, "{ev:?}");
 
@@ -4819,7 +5277,7 @@ rules:
     /// would make an outage look like ordinary hysteresis.
     #[test]
     fn a_probe_that_did_not_answer_holds_and_says_so() {
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked(
                 "coding:explore",
                 running("bedrock-claude-opus-5", Probe::Unavailable),
@@ -4836,7 +5294,7 @@ rules:
     /// or not Redis is answering.
     #[test]
     fn a_probe_that_did_not_answer_still_lets_an_escalation_through() {
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked(
                 "coding:plan",
                 running("bedrock-claude-haiku-4-5", Probe::Unavailable),
@@ -4844,7 +5302,7 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Rule(3));
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
@@ -4853,7 +5311,7 @@ rules:
     /// same lookup.
     #[test]
     fn a_downgrade_that_cannot_be_priced_holds() {
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("coding:explore", warm("bedrock-claude-opus-5", 100_000)),
             &unpriced,
             &nothing(),
@@ -4868,28 +5326,29 @@ rules:
     /// miss from a Redis blip.
     #[test]
     fn a_decision_with_no_incumbent_just_applies_the_rule() {
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("coding:explore", Incumbent::None),
             &unpriced,
             &nothing(),
         );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.list, List::Rule(1));
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
-    /// §3's orphan rule, one level up from `inherit`. A pinned model with no
-    /// place in the ladder has no rank, and rank is what every comparison is
+    /// §3's orphan rule, one level up from `inherit`. A pinned model no list
+    /// names has no rank, and rank is what every comparison is
     /// made of — reachable without a config edit, because a pin written from
     /// *named* traffic holds whatever model that client asked for.
     #[test]
-    fn an_incumbent_outside_the_ladder_has_no_rank_to_compare() {
-        let route = routing(TIERS).resolve(
+    fn an_incumbent_no_list_names_has_no_rank_to_compare() {
+        let route = routing(LISTS).resolve(
             asked("coding:explore", warm("gpt-5.6-sol", 100_000)),
             &priced,
             &nothing(),
         );
         assert_eq!(
-            route.tier, "t1",
+            route.list,
+            List::Rule(1),
             "nothing to hold against, so the rule applies"
         );
         assert_eq!(route.reason, RouteReason::RuleMatched);
@@ -4905,15 +5364,15 @@ rules:
     /// states it has are pinned here rather than end-to-end.
     #[test]
     fn the_prediction_is_recorded_whether_or_not_it_was_applied() {
-        let short = routing(&format!("{TIERS}\nhorizon_calls: 1"));
-        let routing = routing(TIERS);
+        let short = routing(&format!("{LISTS}\nhorizon_calls: 1"));
+        let routing = routing(LISTS);
 
         // Applied: the rules chose and the choice stuck, so the two agree.
         let moved = routing.resolve(asked("coding:plan", Incumbent::None), &priced, &nothing());
         assert_eq!(moved.predicted.as_deref(), Some("bedrock-claude-opus-5"));
         assert_eq!(moved.predicted.as_deref(), Some(moved.model.as_str()));
 
-        // Held at equal rank: served the incumbent, and the row still says what
+        // Held on the model already running: served the incumbent, and the row still says what
         // the rules had named. Here they happen to agree; the case below is the
         // one that matters.
         let equal = routing.resolve(
@@ -4963,14 +5422,14 @@ rules:
 
     // --- §8's target rows --------------------------------------------------
 
-    /// A tier model the registry cannot serve holds on the incumbent rather
+    /// A listed model the registry cannot serve holds on the incumbent rather
     /// than 404ing a conversation already in flight. `check_servable` makes
     /// this near-unreachable at startup; a config edit under a running process
     /// is what leaves it.
     #[test]
     fn a_target_that_will_not_resolve_holds_on_the_incumbent() {
         let nothing_resolves = |_: &str| None;
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("coding:plan", warm("bedrock-claude-haiku-4-5", 50_000)),
             &nothing_resolves,
             &nothing(),
@@ -4992,7 +5451,7 @@ rules:
                 callers_subscription: false,
             })
         };
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("coding:plan", warm("bedrock-claude-haiku-4-5", 50_000)),
             &no_credential,
             &nothing(),
@@ -5001,38 +5460,34 @@ rules:
         assert_eq!(route.reason, RouteReason::TargetUnavailable);
     }
 
-    /// …and with nothing to hold on, the default tier. It is the one set of
-    /// models `check_servable` proved before the process listened.
+    /// …and with nothing to hold on, the default. Its models are among the
+    /// ones `check_servable` proved before the process listened.
     #[test]
     fn an_unservable_target_with_no_incumbent_takes_the_default() {
         let nothing_resolves = |_: &str| None;
-        let route = routing(TIERS).resolve(
+        let route = routing(LISTS).resolve(
             asked("coding:explore", Incumbent::None),
             &nothing_resolves,
             &nothing(),
         );
-        assert_eq!(route.tier, "t3");
+        assert_eq!(route.list, List::Default);
         assert_eq!(route.reason, RouteReason::TargetUnresolvable);
     }
 
     // --- the branch table --------------------------------------------------
 
-    fn found(model: &str) -> Basis {
-        Basis::Inherited(PinLookup::Found(model.to_string()))
-    }
-
     /// The one reason here that is not a fallback: a lineage with a decision in
-    /// hand serves on it, and the tier comes from looking the model up rather
-    /// than from anything the pin stored (§3).
+    /// hand serves on it, and its list is what the rules name for the labels
+    /// the pin stored -- run again, not stored.
     #[test]
     fn an_inheriting_request_serves_on_the_decision_already_taken() {
-        let route =
-            routing(TIERS).resolve(found("bedrock-claude-haiku-4-5"), &unpriced, &nothing());
-        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
-        assert_eq!(
-            route.tier, "t1",
-            "the rank is the model's place in the list"
+        let route = routing(LISTS).resolve(
+            pinned("bedrock-claude-haiku-4-5", "coding:explore"),
+            &unpriced,
+            &nothing(),
         );
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(route.list, List::Rule(1), "the explore rule's list");
         assert_eq!(route.reason, RouteReason::Inherited);
     }
 
@@ -5041,10 +5496,10 @@ rules:
     /// other is Redis unreachable.
     #[test]
     fn a_missing_and_an_unavailable_pin_are_told_apart() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
 
         let missed = routing.resolve(Basis::Inherited(PinLookup::Missing), &unpriced, &nothing());
-        assert_eq!(missed.tier, "t3");
+        assert_eq!(missed.list, List::Default);
         assert_eq!(missed.reason, RouteReason::PinMissed);
 
         let blind = routing.resolve(
@@ -5052,7 +5507,7 @@ rules:
             &unpriced,
             &nothing(),
         );
-        assert_eq!(blind.tier, "t3");
+        assert_eq!(blind.list, List::Default);
         assert_eq!(blind.reason, RouteReason::PinUnavailable);
     }
 
@@ -5063,10 +5518,13 @@ rules:
     /// from traffic the router understood.
     #[test]
     fn a_request_we_could_not_read_inherits_and_says_so() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
 
         let held = routing.resolve(
-            Basis::Indeterminate(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
+            Basis::Indeterminate(PinLookup::Found {
+                model: "bedrock-claude-haiku-4-5".to_string(),
+                signals: Labels::new(),
+            }),
             &unpriced,
             &nothing(),
         );
@@ -5078,7 +5536,7 @@ rules:
             &unpriced,
             &nothing(),
         );
-        assert_eq!(nothing.tier, "t3");
+        assert_eq!(nothing.list, List::Default);
         assert_eq!(nothing.reason, RouteReason::Indeterminate);
     }
 
@@ -5089,7 +5547,7 @@ rules:
     /// down sends every fresh ask to the default tier at once.
     #[test]
     fn a_classifier_that_does_not_answer_holds_rather_than_deciding_blind() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
 
         for (classification, expected) in [
             (Classification::TimedOut, RouteReason::ClassifierTimeout),
@@ -5107,26 +5565,30 @@ rules:
                 route.model, "bedrock-claude-haiku-4-5",
                 "{classification:?} must hold what the lineage was running on"
             );
-            assert_eq!(route.tier, "t1");
+            assert_eq!(
+                route.list,
+                List::Default,
+                "no label names a rule, so a hold falls back within the default"
+            );
             assert_eq!(route.reason, expected);
         }
     }
 
     /// …and only where there was something to hold. With no pin the
-    /// fall-through lands on the default tier, and the reason stays the
+    /// fall-through lands on the default, and the reason stays the
     /// classifier's rather than becoming `pin_missed`: that the classifier
     /// failed has no other column, and that there was no decision in hand is
     /// exactly `pin_hit`.
     #[test]
     fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
 
         let timed_out = routing.resolve(
             decides(Classification::TimedOut, Incumbent::None),
             &priced,
             &nothing(),
         );
-        assert_eq!(timed_out.tier, "t3");
+        assert_eq!(timed_out.list, List::Default);
         assert_eq!(timed_out.model, "bedrock-claude-opus-5");
         assert_eq!(timed_out.reason, RouteReason::ClassifierTimeout);
 
@@ -5135,26 +5597,30 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(blind.tier, "t3");
+        assert_eq!(blind.list, List::Default);
         assert_eq!(blind.reason, RouteReason::ClassifierError);
     }
 
-    /// A pin naming a model outside the ladder is a miss, not a tier we invent.
+    /// A pin naming a model no list names is a miss, not a rank we invent.
     #[test]
-    fn a_pinned_model_belonging_to_no_tier_is_a_miss() {
-        let route = routing(TIERS).resolve(found("gpt-5.6-sol"), &unpriced, &nothing());
-        assert_eq!(route.tier, "t3", "the default tier, not an invented one");
+    fn a_pinned_model_no_list_names_is_a_miss() {
+        let route = routing(LISTS).resolve(found("gpt-5.6-sol"), &unpriced, &nothing());
+        assert_eq!(
+            route.list,
+            List::Default,
+            "the default, not an invented rank"
+        );
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::PinMissed);
     }
 
-    /// Every fallback lands on the configured default and not on the first
-    /// tier. `default_tier` is `t3` and `t1` is listed first on purpose here:
+    /// Every fallback lands on the configured default and not on the cheapest
+    /// model. The default is Opus and Haiku's rules come first on purpose here:
     /// a router that reached for "the cheapest" would pass a laxer check and
     /// silently downgrade every conversation whose Redis lookup failed.
     #[test]
-    fn every_fallback_lands_on_the_configured_default_not_the_first_tier() {
-        let routing = routing(TIERS);
+    fn every_fallback_lands_on_the_configured_default_not_the_cheapest() {
+        let routing = routing(LISTS);
         for basis in [
             decides(Classification::NotAttempted, Incumbent::None),
             decides(Classification::TimedOut, Incumbent::None),
@@ -5168,7 +5634,11 @@ rules:
             found("gpt-5.6-sol"),
         ] {
             let route = routing.resolve(basis.clone(), &unpriced, &nothing());
-            assert_eq!(route.tier, "t3", "{basis:?} did not land on default_tier");
+            assert_eq!(
+                route.list,
+                List::Default,
+                "{basis:?} did not land on the default"
+            );
             assert_eq!(route.model, "bedrock-claude-opus-5", "{basis:?}");
         }
     }
@@ -5191,7 +5661,7 @@ rules:
     /// the output coming back as the next call's input.
     #[test]
     fn the_expected_value_is_the_formula_in_the_design() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         let ev = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 0);
 
         // The prompt grows 350 a call, so the three calls read 100k, 100.35k
@@ -5222,7 +5692,7 @@ rules:
     /// such a host look free, in the expensive direction.
     #[test]
     fn a_host_with_no_cache_write_rate_rebuilds_at_its_input_rate() {
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         let no_write_rate = ModelPrice {
             cache_write_5m: 0.0,
             cache_write_1h: 0.0,
@@ -5250,7 +5720,7 @@ rules:
     /// whole hysteresis argument rests on.
     #[test]
     fn a_bigger_prefix_favours_staying() {
-        let routing = routing(&format!("{TIERS}\nhorizon_calls: 2"));
+        let routing = routing(&format!("{LISTS}\nhorizon_calls: 2"));
         let small = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 1_000, 0);
         let large = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 10_000_000, 0);
         assert!(
@@ -5266,11 +5736,11 @@ rules:
     /// cheapest tier for everything.
     #[test]
     fn a_horizon_of_zero_is_clamped_rather_than_multiplying_everything_out() {
-        let zero = routing(&format!("{TIERS}\nhorizon_calls: 0"));
+        let zero = routing(&format!("{LISTS}\nhorizon_calls: 0"));
         let ev = zero.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 0);
         assert_eq!(
             ev,
-            routing(&format!("{TIERS}\nhorizon_calls: 1")).expected_value(
+            routing(&format!("{LISTS}\nhorizon_calls: 1")).expected_value(
                 rates(3.0, 15.0),
                 rates(1.0, 5.0),
                 100_000,
@@ -5301,7 +5771,7 @@ rules:
                 })
             }
         }
-        let routing = routing(TIERS);
+        let routing = routing(LISTS);
         let basis = || asked("coding:explore", warm("bedrock-claude-sonnet-5", 20_000));
 
         let five = routing.resolve(basis(), &Ttl(CacheTtl::FiveMinutes), &nothing());
@@ -5328,7 +5798,7 @@ rules:
     /// and the same turn moves.
     #[test]
     fn a_target_that_already_holds_the_prefix_is_not_charged_to_rebuild_it() {
-        let routing = routing(&format!("{TIERS}\nhorizon_calls: 1"));
+        let routing = routing(&format!("{LISTS}\nhorizon_calls: 1"));
         let basis = || asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000));
 
         let cold = routing.resolve(
@@ -5365,7 +5835,7 @@ rules:
     /// manufactures a saving out of arithmetic, in the expensive direction.
     #[test]
     fn a_target_holding_more_than_the_incumbent_is_clamped_not_credited_twice() {
-        let routing = routing(&format!("{TIERS}\nhorizon_calls: 3"));
+        let routing = routing(&format!("{LISTS}\nhorizon_calls: 3"));
         let all = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 100_000);
         let more = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 10_000_000);
 
@@ -5388,7 +5858,7 @@ rules:
     /// blip must never be the reason a rebuild got priced at zero.
     #[test]
     fn an_unavailable_probe_on_the_target_prices_as_cold() {
-        let routing = routing(&format!("{TIERS}\nhorizon_calls: 1"));
+        let routing = routing(&format!("{LISTS}\nhorizon_calls: 1"));
         let route = routing.resolve(
             asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &holding("bedrock-claude-haiku-4-5", Probe::Unavailable),
@@ -5420,10 +5890,8 @@ providers:
         let error = routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: claude-opus-5}]
+default: [claude-opus-5]
+rank_prices: {claude-opus-5: 75}
 "#,
         )
         .check_servable(&registry)
@@ -5432,10 +5900,10 @@ tiers:
     }
 
     /// "Failing at startup rather than on the first request" is the whole
-    /// point: a typo in a tier model is otherwise a 404 to a developer whose
+    /// point: a typo in a listed model is otherwise a 404 to a developer whose
     /// session is already running.
     #[test]
-    fn a_tier_model_no_provider_serves_fails_at_startup() {
+    fn a_listed_model_no_provider_serves_fails_at_startup() {
         let registry = registry(
             r#"
 providers:
@@ -5448,26 +5916,24 @@ providers:
         let error = routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: claude-opus-6}]
+default: [claude-opus-6]
+rank_prices: {claude-opus-6: 1}
 "#,
         )
         .check_servable(&registry)
         .expect_err("nothing serves claude-opus-6");
         assert!(
-            matches!(error, RoutingError::UnservableTierModel { ref model, .. }
+            matches!(error, RoutingError::UnservableListModel { ref model, .. }
                 if model == "claude-opus-6"),
             "{error:?}"
         );
     }
 
-    /// Reachability is a property of the *pair*, so a tier model one wire can
+    /// Reachability is a property of the *pair*, so a listed model one wire can
     /// reach and the other cannot is a config that works until someone points
     /// the other harness at it.
     #[test]
-    fn a_tier_model_one_wire_cannot_reach_fails_at_startup() {
+    fn a_listed_model_one_wire_cannot_reach_fails_at_startup() {
         let legacy = registry(
             r#"
 providers:
@@ -5480,10 +5946,8 @@ providers:
         routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: some-model}]
+default: [some-model]
+rank_prices: {some-model: 1}
 "#,
         )
         .check_servable(&legacy)
@@ -5501,10 +5965,8 @@ providers:
         routing(
             r#"
 model_id: tuneloop-auto
-default_tier: t1
-tiers:
-  - id: t1
-    options: [{model: claude-opus-5}]
+default: [claude-opus-5]
+rank_prices: {claude-opus-5: 75}
 "#,
         )
         .check_servable(&anthropic)

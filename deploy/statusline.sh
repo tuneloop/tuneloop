@@ -52,27 +52,28 @@ LINE_NO_DECISION="$MARK · no decision held"
 
 # --- helpers -----------------------------------------------------------------
 
-# Colour a tier by its *position* in the ladder, never by its id.
+# Show a model's rank as its *position* among the distinct prices the
+# configuration names, cheapest first, out of how many there are: `1/3`.
 #
-# Rank is config order rather than price, deliberately — so that a vendor's
-# price change cannot silently reorder a ladder nobody edited. That means the
-# colour has to be computed against `of`: a gateway configured with four tiers
-# would otherwise paint its most expensive one as cheap.
+# The gateway ranks by output prices frozen at publish (docs/tierless-routing.md)
+# and reports only where a model sits among them, so the colour is computed
+# against `of`: a configuration naming five prices must not have its dearest
+# painted as cheap.
 #
-# First is green, last is red, everything between is yellow. A one-tier ladder
-# is green, because there is nothing more expensive to contrast it with.
-tier_colour() {
-  local id="$1" rank="$2" of="$3" code
+# First is green, last is red, everything between is yellow. A single price is
+# green, because there is nothing more expensive to contrast it with.
+rank_colour() {
+  local position="$1" of="$2" code
 
-  case "$rank:$of" in
+  case "$position:$of" in
     0:*) code=32 ;;                                    # cheapest
-    *)   if [ "$((rank + 1))" -ge "$of" ]; then
+    *)   if [ "$((position + 1))" -ge "$of" ]; then
            code=31                                     # dearest
          else
            code=33
          fi ;;
   esac
-  printf '\033[%sm%s\033[0m' "$code" "$id"
+  printf '\033[%sm%s/%s\033[0m' "$code" "$((position + 1))" "$of"
 }
 
 # Pull several fields out of one JSON document in a single process.
@@ -111,8 +112,8 @@ json_fields() {
       local path
       for path in "$@"; do
         # `// ""` renders an absent field as empty rather than as `null`. Note
-        # it leaves `0` alone: only false and null are falsy in jq, so a rank of
-        # zero — the cheapest tier, the one this most needs to get right —
+        # it leaves `0` alone: only false and null are falsy in jq, so a position
+        # of zero — the cheapest model, the one this most needs to get right —
         # survives.
         if [ -n "$filter" ]; then filter="$filter, "; fi
         filter="$filter.$path // \"\""
@@ -277,10 +278,10 @@ refresh_locked() {
 
 # Turn the endpoint's JSON into the line, or into the right rung of the ladder.
 render() {
-  local response="$1" state model task complexity tier_id rank of line fields
+  local response="$1" state model task complexity position of line fields
 
   fields=$(printf '%s' "$response" \
-    | json_fields state model task_type predicted_complexity tier.id tier.rank tier.of)
+    | json_fields state model task_type predicted_complexity rank.position rank.of)
   if [ -z "$fields" ]; then
     printf '%s' "$LINE_UNAVAILABLE"
     return 0
@@ -292,8 +293,7 @@ render() {
     IFS= read -r model
     IFS= read -r task
     IFS= read -r complexity
-    IFS= read -r tier_id
-    IFS= read -r rank
+    IFS= read -r position
     IFS= read -r of
   } <<EOF
 $fields
@@ -313,11 +313,11 @@ EOF
   fi
 
   line="$MARK → $model"
-  # A model in no tier renders with no tier rather than an invented one — which
-  # is the honest answer `tier_of` gives, and also what a gateway with no
-  # `routing:` section returns for everything.
-  if [ -n "$tier_id" ] && [ -n "$rank" ] && [ -n "$of" ]; then
-    line="$line · $(tier_colour "$tier_id" "$rank" "$of")"
+  # A model no list names renders with no rank rather than an invented one —
+  # which is the honest answer the gateway gives (`rank: null`), and also what a
+  # gateway with no `routing:` section returns for everything.
+  if [ -n "$position" ] && [ -n "$of" ]; then
+    line="$line · $(rank_colour "$position" "$of")"
   fi
   # Absent until the classifier has labelled a turn on this lineage. The two
   # fields come from one classifier call (`classify.rs`'s `Labels`), so they

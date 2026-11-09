@@ -1480,21 +1480,22 @@ classifier:
 
 routing:
   model_id: tuneloop-auto
-  default_tier: t3
+  default: [claude-opus-5, bedrock-claude-opus-5]
   horizon_calls: 3
   output_tokens_per_call: 350
   switch_threshold_usd: 0.0
   health_cooldown_ms: 60000
-  tiers:
-    - id: t1
-      options: [{{model: claude-haiku-4-5}}, {{model: bedrock-claude-haiku-4-5}}]
-    - id: t3
-      options: [{{model: claude-opus-5}}, {{model: bedrock-claude-opus-5}}]
+  # Written by compiling at publish: each listed model's output price.
+  rank_prices:
+    claude-haiku-4-5: 5.0
+    bedrock-claude-haiku-4-5: 5.0
+    claude-opus-5: 25.0
+    bedrock-claude-opus-5: 25.0
   rules:
     - match: {{harness_prompt: [security_monitor, conversation_title]}}
-      tier: t1
+      models: [claude-haiku-4-5, bedrock-claude-haiku-4-5]
     - match: {{task_type: [coding:explore, "writing:*"]}}
-      tier: t1
+      models: [claude-haiku-4-5, bedrock-claude-haiku-4-5]
 
 providers:
   # A key that is a switch: set, it is the fallback for callers who bring none;
@@ -1575,16 +1576,16 @@ providers:
     }
 
     /// The whole of the startup contract in one assertion: the `routing:`
-    /// section parses, its shape holds, and every tier names a model the
-    /// gateway can serve **on both wires**.
+    /// section parses, its shape holds, and every list names models the
+    /// gateway can serve **on both wires** and has ranked.
     ///
-    /// A tier model that resolves nowhere used to be found by the first
+    /// A listed model that resolves nowhere used to be found by the first
     /// developer who sent `tuneloop-auto`. It is now found at publish, by this
     /// same function — `router publish` and `reconcile::build` both call
     /// `check_models`, which is why this test is about the check rather than
     /// about any one document.
     #[test]
-    fn a_routing_ladder_must_name_models_the_registry_can_serve() {
+    fn a_routing_block_must_name_models_the_registry_can_serve() {
         let config = realistic();
         let routing = config.routing.clone().expect("a routing section");
         let registry = registry_for(&config);
@@ -1598,7 +1599,7 @@ providers:
             "the configured id must route"
         );
         // Nothing to match on and nothing to hold against, which is the one
-        // shape that lands on `default_tier` now that the rules are live.
+        // shape that lands on the default now that the rules are live.
         let route = routing.resolve(
             crate::routing::Basis::Decides {
                 classification: crate::routing::Classification::NotAttempted,
@@ -1608,7 +1609,8 @@ providers:
             &crate::routing::unpriced,
             &crate::capability::Demands::default(),
         );
-        assert_eq!(route.tier, routing.default_tier);
+        assert_eq!(route.list, crate::routing::List::Default);
+        assert_eq!(route.model, routing.default[0]);
         registry
             .resolve(&route.model, Wire::AnthropicMessages)
             .unwrap_or_else(|e| panic!("{} does not resolve: {e}", route.model));
@@ -2734,8 +2736,8 @@ providers:
         // And `routing:` is held to the same rule, where the cost of a dropped
         // key is a tuning field silently reverting to its seed.
         let error = Config::from_yaml(
-            "providers: []\nrouting:\n  model_id: a\n  default_tier: t1\n  \
-             switch_threshhold_usd: 3.0\n  tiers: []\n",
+            "providers: []\nrouting:\n  model_id: a\n  default: [m]\n  \
+             switch_threshhold_usd: 3.0\n",
             "test",
         )
         .expect_err("a misspelled tuning field must not read as unset");

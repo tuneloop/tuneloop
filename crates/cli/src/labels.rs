@@ -228,9 +228,8 @@ mod tests {
         }
         if routing {
             yaml.push_str(
-                "routing:\n  model_id: tuneloop-auto\n  default_tier: t1\n  \
-                 tiers: [{id: t1, options: [{model: m}]}]\n  \
-                 rules: [{match: {task_type: [coding:review]}, tier: t1}]\n",
+                "routing:\n  model_id: tuneloop-auto\n  default: [m]\n  \
+                 rules: [{match: {task_type: [coding:review]}, models: [m]}]\n",
             );
         }
         Config::from_yaml(&yaml, "test").unwrap()

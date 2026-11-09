@@ -385,7 +385,7 @@ impl RoutingShadow {
             // For named traffic nothing asked on the path, this read is the
             // counterfactual the shadow exists to produce, and it is honest.
             pin_hit: match &in_flight.pin_read {
-                Some(PinLookup::Found(_)) => Some(true),
+                Some(PinLookup::Found { .. }) => Some(true),
                 Some(PinLookup::Missing) => Some(false),
                 // The table did not answer, which is the third state `pin_hit`
                 // is nullable for: collapsing it into `false` would make a
@@ -395,7 +395,7 @@ impl RoutingShadow {
                 None => existing.as_ref().map(Option::is_some),
             },
             pin_model: match &in_flight.pin_read {
-                Some(PinLookup::Found(model)) => Some(model.clone()),
+                Some(PinLookup::Found { model, .. }) => Some(model.clone()),
                 Some(_) => None,
                 None => existing.flatten().map(|pin| pin.model),
             },
@@ -1544,7 +1544,6 @@ mod tests {
         // What `app::proxy` leaves behind on a routed request: the client's id
         // in `model_requested`, the decision beside it.
         opening.model_requested = Some("tuneloop-auto".to_string());
-        opening.route_tier = Some("t3".to_string());
         opening.route_model = Some("bedrock-claude-opus-5".to_string());
         opening.route_reason = Some("default_tier");
         opening.model_upstream = "us.anthropic.claude-opus-5".to_string();

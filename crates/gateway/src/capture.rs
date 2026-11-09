@@ -99,9 +99,6 @@ pub struct InFlight {
     /// unable to answer how often the router was consulted at all.
     pub model_requested: Option<String>,
     pub model_upstream: String,
-    /// The tier the routing decision landed on, when this request was routed.
-    /// `None` on every named request, which is most of them.
-    pub route_tier: Option<String>,
     /// The **gateway** model id the decision chose — `model_requested`'s
     /// counterpart, and the one a pin stores. Not `model_upstream`, which is
     /// the provider's own name for it.
@@ -286,7 +283,6 @@ impl InFlight {
     /// where there is no decision to carry.
     pub fn record_route(&mut self, route: Option<tuneloop_core::routing::Route>) {
         if let Some(route) = route {
-            self.route_tier = Some(route.tier);
             self.route_model = Some(route.model);
             self.route_reason = Some(route.reason.as_str());
             self.predicted_model = route.predicted;
@@ -371,7 +367,6 @@ impl InFlight {
             transport: String::new(),
             model_requested: None,
             model_upstream: String::new(),
-            route_tier: None,
             route_model: None,
             served_model: None,
             route_reason: None,
@@ -807,7 +802,7 @@ fn mark_health(
         // without touching anybody else, and an operator looking at moved
         // traffic needs to know which of the two they are seeing.
         shared = matches!(scope, CredentialScope::Shared),
-        "marking a tier option down; later requests on this credential will \
+        "marking a listed model down; later requests on this credential will \
          route around it"
     );
     health.mark_down(&HealthKey::new(tenant, scope, model), now, cooldown_ms);
@@ -975,7 +970,6 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
-        route_tier: in_flight.route_tier.clone(),
         route_model: in_flight.route_model.clone(),
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
@@ -1218,7 +1212,6 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
-        route_tier: in_flight.route_tier.clone(),
         route_model: in_flight.route_model.clone(),
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
