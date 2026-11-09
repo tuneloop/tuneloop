@@ -22,7 +22,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tuneloop_core::cache::PrefixTable;
+use tuneloop_core::cache::{Partition, PrefixTable};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_HEALTH_COOLDOWN_MS;
 use tuneloop_core::health::{
@@ -170,6 +170,12 @@ pub struct InFlight {
     /// traffic nothing asks on this path and the shadow's own probe is the
     /// honest counterfactual, exactly as it is for the pin.
     pub warmth_probe: Option<tuneloop_core::routing::Probe>,
+    /// The routing draft that answered this request, by `routing_drafts.id`,
+    /// when one did (docs/draft-routing-configs.md). Not a column:
+    /// `model_requested` already holds the draft's served id. Carried because
+    /// the three places that read and write the prefix table must agree on
+    /// its partition ([`InFlight::partition`]), and one of them runs detached.
+    pub routing_draft: Option<String>,
     /// What the request-path classifier produced, when one ran -- or, on a
     /// continuation a re-run rode, what the re-run produced, off the path and
     /// so with no `classifier_ms` (it is no part of `dispatch_ms`).
@@ -330,6 +336,12 @@ impl InFlight {
         self.response_wire.unwrap_or(self.wire)
     }
 
+    /// Whose prefix-table entries this request reads and writes. See
+    /// [`partition`].
+    pub fn partition(&self) -> Option<Partition<'_>> {
+        partition(&self.org_id, &self.lineage, self.routing_draft.is_some())
+    }
+
     pub fn begin(
         org_id: &str,
         key_id: &str,
@@ -376,6 +388,7 @@ impl InFlight {
             remedies_applied: Vec::new(),
             pin_read: None,
             warmth_probe: None,
+            routing_draft: None,
             classified: None,
             header_labels: Default::default(),
             recheck: None,
@@ -1159,6 +1172,31 @@ impl Drop for CaptureBody {
             client_aborted: !state.finished,
         });
     }
+}
+
+/// Whose prefix-table entries a request reads and writes: its organization's,
+/// or for a routing draft's request its session's alone
+/// (`tuneloop_core::cache::Partition`).
+///
+/// `None` for a draft's request that names no session. It has no partition
+/// of its own, and the organization's is the one it must not touch. It has
+/// no pin either, so it never reaches a warmth read on the request path.
+///
+/// The one answer for the three places that build a scope: the incumbent's
+/// probe and the candidates' on the request path, and the shadow's after the
+/// response. A disagreement among them would write one partition and read
+/// another.
+pub fn partition<'a>(org_id: &'a str, lineage: &'a Lineage, draft: bool) -> Option<Partition<'a>> {
+    if !draft {
+        return Some(Partition::Org(org_id));
+    }
+    lineage
+        .session_id
+        .as_deref()
+        .map(|session| Partition::Session {
+            org: org_id,
+            session,
+        })
 }
 
 pub fn now_ms() -> u64 {

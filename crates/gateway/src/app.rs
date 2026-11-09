@@ -668,7 +668,8 @@ async fn count_tokens(
     in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
 
     let route = match key.org.routing_for(&key.key_id, &model) {
-        Some(Routed { routing, .. }) => {
+        Some(Routed { routing, draft }) => {
+            in_flight.routing_draft = draft.map(str::to_string);
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &key.org.registry,
@@ -1137,6 +1138,7 @@ async fn proxy(
     let routed = key.org.routing_for(&key.key_id, &model);
     let (mut route, demands) = match routed {
         Some(Routed { routing, draft }) => {
+            in_flight.routing_draft = draft.map(str::to_string);
             let (route, demands) = route_auto(
                 &key.org,
                 routing,
@@ -1631,6 +1633,9 @@ async fn route_auto(
     // reads and the pin the writer stamps cannot land in different scopes.
     let tenant = in_flight.org_id.clone();
     let tenant = tenant.as_str();
+    // Off the record too, for the same reason: the shadow reads the partition
+    // the request path probed in off this field (`InFlight::partition`).
+    let draft = in_flight.routing_draft.is_some();
 
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     // Parsed once, and read three times: turn detection needs it, the
@@ -1749,6 +1754,7 @@ async fn route_auto(
             prefixes,
             &org.registry,
             tenant,
+            draft,
             wire,
             &lineage,
             now_ms,
@@ -2308,6 +2314,9 @@ async fn incumbent_of<'a>(
     // partitioned by it -- see `CacheScope`, which is explicit that a shared
     // scope would make one tenant's warmth an oracle for another's traffic.
     tenant: &str,
+    // A routing draft decides this request, so every scope below is this
+    // session's alone (`capture::partition`).
+    draft: bool,
     wire: Wire,
     lineage: &tuneloop_core::lineage::Lineage,
     now_ms: u64,
@@ -2348,6 +2357,11 @@ async fn incumbent_of<'a>(
     let (PinLookup::Found { model, .. }, Some(value)) = (&pin, parsed) else {
         return Incumbency::inherited(pin, sized);
     };
+    // Found a pin, so there is a session, so a draft's request has a
+    // partition; `None` is unreachable here and probes nothing if it ever is.
+    let Some(partition) = crate::capture::partition(tenant, lineage, draft) else {
+        return Incumbency::inherited(pin.clone(), sized);
+    };
 
     // The incumbent has to resolve before it can be probed, because the scope
     // is the provider's own identity for it. A pinned model the registry no
@@ -2356,7 +2370,7 @@ async fn incumbent_of<'a>(
     let Ok(resolved) = registry.resolve(model, wire) else {
         return Incumbency::inherited(pin.clone(), sized);
     };
-    let scope = CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model);
+    let scope = CacheScope::within(partition, &resolved.provider_id, &resolved.upstream_model);
     let anchors: Anchors = cache::anchors_of(value, wire);
     let warmth = match prefixes.probe(scope, &anchors, now_ms).await {
         Ok(warmth) => Probe::Known(warmth),
@@ -2384,7 +2398,7 @@ async fn incumbent_of<'a>(
         };
         scopes.insert(
             candidate.to_string(),
-            CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model),
+            CacheScope::within(partition, &resolved.provider_id, &resolved.upstream_model),
         );
     }
     // Keyed by scope, not by name: two ids naming one upstream model share an
@@ -6333,6 +6347,17 @@ providers:
         Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<std::io::Result<()>>,
     ) {
+        let (app, asked, server, _) = draft_app_capturing().await;
+        (app, asked, server)
+    }
+
+    /// The same, with what each request leaves the writer.
+    async fn draft_app_capturing() -> (
+        Router,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        tokio::sync::mpsc::Receiver<crate::capture::Captured>,
+    ) {
         let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let answer = |who: &'static str, asked: Arc<std::sync::Mutex<Vec<String>>>| {
             post(move || async move {
@@ -6394,18 +6419,40 @@ providers:
             identity(MINING_KEY, "k_mining"),
             identity(DEVELOPER_KEY, "k_developer"),
         ]);
+        let (capture, records) = crate::capture::for_test();
         let app = router(AppState {
             orgs: Orgs::of_one(TENANT, org),
             pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
             client: crate::client::build(),
             keys,
-            capture: None,
+            capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
             blobs: None,
         });
-        (app, asked, server)
+        (app, asked, server, records)
+    }
+
+    /// The record names the draft, which is what puts the shadow's observe in
+    /// the partition the request path probed (`InFlight::partition`).
+    #[tokio::test]
+    async fn a_draft_request_carries_its_draft_to_the_writer() {
+        let (app, _, server, mut records) = draft_app_capturing().await;
+
+        assert_eq!(ask_on(&app, MINING_KEY, DRAFT_ID).await, StatusCode::OK);
+        let drafted = records.recv().await.expect("a capture");
+        assert_eq!(drafted.in_flight.routing_draft.as_deref(), Some("x7k2m9qd"));
+        assert_eq!(drafted.in_flight.model_requested.as_deref(), Some(DRAFT_ID));
+        assert_eq!(drafted.in_flight.route_model.as_deref(), Some("b/m"));
+
+        assert_eq!(
+            ask_on(&app, MINING_KEY, "tuneloop-auto").await,
+            StatusCode::OK
+        );
+        let published = records.recv().await.expect("a capture");
+        assert_eq!(published.in_flight.routing_draft, None);
+        server.abort();
     }
 
     async fn ask_on(app: &Router, key: &str, model: &str) -> StatusCode {
@@ -8290,6 +8337,7 @@ providers:
             &prefixes,
             &registry,
             TENANT,
+            false,
             Wire::AnthropicMessages,
             &flight.lineage,
             now_ms,
@@ -8308,6 +8356,84 @@ providers:
             Some(Probe::Known(cache::Warmth::Cold)),
             "and the incumbent's own answer is keyed back under its own id \
              rather than dropped or reused for everyone"
+        );
+    }
+
+    /// A draft's request reads its own session's entries, for the incumbent
+    /// and for every candidate (docs/draft-routing-configs.md): what the
+    /// organization's traffic warmed is not credited to a draft's downgrade,
+    /// and what the run warmed itself is.
+    #[tokio::test]
+    async fn a_draft_request_probes_only_its_own_sessions_entries() {
+        let (pins, session) = held_on_haiku().await;
+        let registry = branch_registry();
+        let prefixes = tuneloop_core::cache::LocalTable::default();
+        let declares_a_breakpoint = r#"{"model":"tuneloop-auto",
+            "system":[{"type":"text","text":"You are Claude Code."}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"add a retry",
+                         "cache_control":{"type":"ephemeral"}}]}]}"#;
+        let value: serde_json::Value = serde_json::from_str(declares_a_breakpoint).expect("parses");
+        let anchors = cache::anchors_of(&value, Wire::AnthropicMessages);
+        let flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", &session);
+        let now_ms = flight.received_at_ms;
+        let session_id = flight.lineage.session_id.clone().expect("a session");
+        let run = cache::Partition::Session {
+            org: TENANT,
+            session: &session_id,
+        };
+
+        let resolve = |model: &str| {
+            registry
+                .resolve(model, Wire::AnthropicMessages)
+                .expect("the listed model resolves")
+        };
+        let (opus, haiku) = (resolve("claude-opus-5"), resolve("claude-haiku-4-5"));
+        // Opus warm for the organization, haiku -- the incumbent -- warm for
+        // this run.
+        for (scope, tokens) in [
+            (
+                CacheScope::new(TENANT, &opus.provider_id, &opus.upstream_model),
+                41_000,
+            ),
+            (
+                CacheScope::within(run, &haiku.provider_id, &haiku.upstream_model),
+                12_000,
+            ),
+        ] {
+            prefixes
+                .observe(scope, &anchors, tokens, now_ms)
+                .await
+                .expect("the local table observes");
+        }
+
+        let routing = branch_lists();
+        let found = incumbent_of(
+            &pins,
+            &prefixes,
+            &registry,
+            TENANT,
+            true,
+            Wire::AnthropicMessages,
+            &flight.lineage,
+            now_ms,
+            Some(&value),
+            routing.candidates(),
+        )
+        .await;
+
+        let own = Probe::Known(cache::Warmth::Warm { tokens: 12_000 });
+        assert_eq!(
+            found.incumbent,
+            Incumbent::Running {
+                model: "claude-haiku-4-5".into(),
+                warmth: own,
+            }
+        );
+        assert_eq!(found.warmth.get("claude-haiku-4-5").copied(), Some(own));
+        assert_eq!(
+            found.warmth.get("claude-opus-5").copied(),
+            Some(Probe::Known(cache::Warmth::Cold)),
+            "the organization's warmth is not this run's"
         );
     }
 

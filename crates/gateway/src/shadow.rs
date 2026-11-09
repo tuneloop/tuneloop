@@ -112,14 +112,14 @@ impl RoutingShadow {
             &body,
         );
         let anchors = cache::anchors_of(&body, in_flight.wire);
-        let scope = CacheScope::new(
-            // Read off the record rather than resolved here. This runs detached
-            // after the response with no gateway key, and it must land in the
-            // same scope the request path probed — see `InFlight::org_id`.
-            &in_flight.org_id,
-            &in_flight.provider_id,
-            &in_flight.model_upstream,
-        );
+        // Read off the record rather than resolved here. This runs detached
+        // after the response with no gateway key, and it must land in the
+        // same scope the request path probed — see `InFlight::org_id` and
+        // `InFlight::partition`. A draft's request naming no session has no
+        // partition, and probes and writes nothing.
+        let scope = in_flight.partition().map(|partition| {
+            CacheScope::within(partition, &in_flight.provider_id, &in_flight.model_upstream)
+        });
 
         // Arrival: what a request-path probe would have found, which is what
         // this column is a stand-in for until the decision moves there.
@@ -128,32 +128,38 @@ impl RoutingShadow {
         // cold. This column is scored against `cache_read_tokens` on the same
         // row, so a prediction we did not actually make would enter that
         // accuracy figure as though we had.
-        let warmth = match self
-            .table
-            .probe(scope, &anchors, in_flight.received_at_ms)
-            .await
-        {
-            Ok(warmth) => Some(warmth),
-            Err(error) => {
-                tracing::warn!(%error, "prefix table unavailable on probe; recording no warmth");
-                None
-            }
+        let warmth = match scope {
+            None => None,
+            Some(scope) => match self
+                .table
+                .probe(scope, &anchors, in_flight.received_at_ms)
+                .await
+            {
+                Ok(warmth) => Some(warmth),
+                Err(error) => {
+                    tracing::warn!(%error, "prefix table unavailable on probe; recording no warmth");
+                    None
+                }
+            },
         };
 
         // `message_start`: when the provider actually reported holding this.
-        if let Err(error) = self
-            .table
-            .observe(
-                scope,
-                &anchors,
-                cache::live_tokens(usage),
-                captured.observed_at_ms(),
-            )
-            .await
-        {
-            // The next turn reads cold and rebuilds a prefix that was in fact
-            // live: a miss, not a wrong answer. Worth a line, not a failure.
-            tracing::warn!(%error, "prefix table unavailable on observe; entry not recorded");
+        if let Some(scope) = scope {
+            if let Err(error) = self
+                .table
+                .observe(
+                    scope,
+                    &anchors,
+                    cache::live_tokens(usage),
+                    captured.observed_at_ms(),
+                )
+                .await
+            {
+                // The next turn reads cold and rebuilds a prefix that was in
+                // fact live: a miss, not a wrong answer. Worth a line, not a
+                // failure.
+                tracing::warn!(%error, "prefix table unavailable on observe; entry not recorded");
+            }
         }
 
         // The pin, read as of arrival and written as of the decision. Both
@@ -769,6 +775,80 @@ mod tests {
 
         assert_eq!(got.cache_warmth.as_deref(), Some("warm"));
         assert_eq!(got.cache_prefix_tokens, Some(47_701));
+    }
+
+    /// Draft traffic's prefix entries are its session's alone
+    /// (docs/draft-routing-configs.md): a study's runs of one session share
+    /// an opening, and one run's warmth must not make a move look cheaper in
+    /// the next. Developers' traffic does not see them either.
+    #[tokio::test]
+    async fn a_draft_request_warms_its_own_session_and_nothing_else() {
+        let shadow = shadow();
+        let draft = |flight: &mut InFlight| flight.routing_draft = Some("x7k2m9qd".into());
+        let session_a = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let session_b = headers(&[("x-claude-code-session-id", "sess-b")]);
+
+        let mut opening = in_flight_from(&ask("go"), &session_a);
+        draft(&mut opening);
+        let arrived = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        let next = |headers: &http::HeaderMap, is_draft: bool| {
+            let mut flight = in_flight_from(&tool_result(), headers);
+            flight.received_at_ms = arrived + 1_000;
+            if is_draft {
+                draft(&mut flight);
+            }
+            exchange(flight, 200, 500)
+        };
+        let warmth = |got: ShadowDecision| got.cache_warmth;
+
+        // Asked in this order because each decision observes too: the
+        // developer's writes the organization's scope, which the draft's runs
+        // must then not read.
+        assert_eq!(
+            warmth(
+                shadow
+                    .decide(&next(&session_a, false), &usage(0, 200))
+                    .await
+            )
+            .as_deref(),
+            Some("cold"),
+            "the organization's scope was never written"
+        );
+        assert_eq!(
+            warmth(shadow.decide(&next(&session_b, true), &usage(0, 200)).await).as_deref(),
+            Some("cold"),
+            "another run is another session"
+        );
+        let own = shadow
+            .decide(&next(&session_a, true), &usage(41_928, 200))
+            .await;
+        assert_eq!(own.cache_warmth.as_deref(), Some("warm"));
+        assert_eq!(own.cache_prefix_tokens, Some(41_928));
+    }
+
+    /// With no session there is no partition to put an entry in, and the
+    /// organization's is not one: nothing is probed or written.
+    #[tokio::test]
+    async fn a_draft_request_with_no_session_writes_nothing() {
+        let shadow = shadow();
+        let mut opening = in_flight(&ask("go"));
+        opening.routing_draft = Some("x7k2m9qd".into());
+        let arrived = opening.received_at_ms;
+        let got = shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+        assert_eq!(got.cache_warmth, None, "nothing was predicted");
+
+        let mut developer = in_flight(&tool_result());
+        developer.received_at_ms = arrived + 1_000;
+        let got = shadow
+            .decide(&exchange(developer, 200, 500), &usage(0, 200))
+            .await;
+        assert_eq!(got.cache_warmth.as_deref(), Some("cold"));
     }
 
     /// §8's third state, kept out of the accuracy figure.
