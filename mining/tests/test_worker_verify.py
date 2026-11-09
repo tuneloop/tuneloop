@@ -11,7 +11,7 @@ from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_outside import Scripted
 from test_verify_agent import VERDICT, Talking, reply
 from test_worker import KEY_HEX, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
-from tuneloop_mining import db, snapshot, worker
+from tuneloop_mining import db, freeze, snapshot, worker
 from tuneloop_mining.blobs import LocalBlobs
 from tuneloop_mining.replay import task
 from tuneloop_mining.sandbox.base import Exec, Recorded
@@ -87,6 +87,7 @@ def run(conn, model, provider, tmp_path, root, stage):  # noqa: F811
     settings = worker.Settings(database_url=URL, mirror_dir=str(root), gateway_url="http://gateway")
     key, blobs = ConfigKey.from_hex(KEY_HEX), LocalBlobs(tmp_path / "blobs")
     model_of = lambda setup, k, s, dataset: model
+    worker.record_versions(conn)  # as the worker does when it starts: its freezings are the current ones
     if stage == "draft":
         job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
         return worker.draft_one(conn, job, settings, blobs, key, model_of=model_of)
@@ -128,8 +129,12 @@ def test_a_sound_task_is_verified_in_its_own_sandbox_frozen_and_fills_its_datase
     assert (status, verdict, findings["verify_version"]) == ("ok", "pass", worker.VERIFY_VERSION)
     assert {c["name"]: c["ok"] for c in checks}["citations_resolve"] is True
     assert LocalBlobs(tmp_path / "blobs").get(session["blob"]), "the verifier's conversation is kept"
-    task_id, sandbox, host = conn.execute("select id, sandbox, host from tr_tasks").fetchone()
+    task_id, task_key, spec_hash, sandbox, host, versions = conn.execute(
+        "select id, task_key, spec_hash, sandbox, host, array[snapshot_version, verify_version] from tr_tasks"
+    ).fetchone()
     assert sandbox["snapshot"]["ref"] == "task-img" and host["verification"]["verdict"] == "pass"
+    assert task_id == freeze.task_id(task_key, spec_hash, "task-img", worker.VERIFY_VERSION)
+    assert versions == [snapshot.VERSION, worker.VERIFY_VERSION], "what it was made under, for its reuse"
     assert conn.execute("select title from tr_task_titles").fetchone()[0] == "How auth checks keys"
     assert conn.execute("select task_id from dataset_tasks").fetchone()[0] == task_id
     assert conn.execute("select status from datasets").fetchone()[0] == "done", "it asked for one task"

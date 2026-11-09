@@ -130,10 +130,13 @@ def test_a_recorded_call_keeps_the_source_of_the_script_it_ran_as_the_session_ha
     assert plain["scripts"] == {}, "a call that runs no script the session wrote has none"
 
 
-def test_a_task_id_is_its_task_its_spec_and_its_snapshot():
-    a = freeze.task_id("t1", "h1", "img1")
-    assert a.startswith("tr-") and a == freeze.task_id("t1", "h1", "img1")
-    assert len({a, freeze.task_id("t1", "h2", "img1"), freeze.task_id("t1", "h1", "img2")}) == 3
+def test_a_task_id_is_its_task_its_spec_its_snapshot_and_its_verifier():
+    """A task judged again by a new verifier on the same snapshot freezes as a new row: the old one, made under the
+    old verifier, is no longer reused (`tr_freezing_current`), and freezing into it again would change nothing."""
+    a = freeze.task_id("t1", "h1", "img1", 1)
+    assert a.startswith("tr-") and a == freeze.task_id("t1", "h1", "img1", 1)
+    others = {freeze.task_id("t1", "h2", "img1", 1), freeze.task_id("t1", "h1", "img2", 1)}
+    assert len({a, *others, freeze.task_id("t1", "h1", "img1", 2)}) == 4
 
 
 def test_the_two_halves_keep_the_answer_away_from_the_sandbox(tmp_path):

@@ -13,13 +13,13 @@ VERIFY, DRAFT = 1, 1
 
 
 def drafted(c, n=1, status="ok"):
-    """Candidate `n` of s1, snapshotted, its draft job done and a spec kept."""
-    snapshotted(c, n=n)
+    """Candidate `n` of s1, snapshotted, its draft job done on that snapshot and a spec kept."""
+    snapshot_key = snapshotted(c, n=n)
     key = db.task_key("s1", "main", f"s1-r{n}", f"s1-r{n}", "coding:implement")
     c.execute(
         "insert into tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id, "
-        "last_request_id, snapshot_key, dataset_id, status) values ('o1', %s, %s, 's1', 'main', %s, %s, 'k', 'd1', %s)",
-        (key, DRAFT, f"s1-r{n}", f"s1-r{n}", status),
+        "last_request_id, snapshot_key, dataset_id, status) values ('o1', %s, %s, 's1', 'main', %s, %s, %s, 'd1', %s)",
+        (key, DRAFT, f"s1-r{n}", f"s1-r{n}", snapshot_key, status),
     )
     db.save_draft(c, "o1", key, spec(task_type="coding:implement"))
     return key
@@ -93,6 +93,61 @@ def test_a_failed_verification_is_tried_again_and_a_pass_that_never_froze_keeps_
     assert conn.execute("select attempts, input_tokens from tr_verifications").fetchone() == (2, 5)
 
 
+def test_a_task_judged_on_another_snapshot_is_judged_again_from_the_start(conn):  # noqa: F811
+    """A task snapshotted again (a new snapshot version: the replay fixed) has another sandbox, so what the verifier
+    found in the old one doesn't stand: until it is judged again, its progress waits on the verifier, and the claim
+    starts over, with no verdict to carry and its attempts back to the first."""
+    seed(conn)
+    with_model(conn)
+    key = drafted(conn)
+    job = claim(conn)
+    db.finish_verify(
+        conn,
+        job,
+        status="ok",
+        verdict="pass",
+        checks=[{"name": "x", "ok": True}],
+        findings={"summary": "in the old sandbox"},
+        model="m",
+        session={"blob": "b"},
+        reasons=[],
+        input_tokens=3,
+        output_tokens=1,
+        seconds=1.0,
+        snapshot_ref="img",
+    )
+    assert claim(conn) is None, "judged on this snapshot"
+    newer = snapshotted(conn, version=SNAPSHOT_VERSION + 1)
+    # drafted again on it, the same spec: its version stands (`save_draft`)
+    conn.execute("update tr_draft_jobs set snapshot_key = %s", (newer,))
+    db.record_versions(
+        conn, snapshot_version=SNAPSHOT_VERSION + 1, draft_version=DRAFT, verify_version=VERIFY, max_rounds=2
+    )
+    progress = "select stage, status, verdict from tr_task_progress where task_key = %s"
+    assert conn.execute(progress, (key,)).fetchone() == ("verify", "waiting", None)
+    again = db.claim_verify(conn, verify_version=VERIFY, draft_version=DRAFT, snapshot_version=SNAPSHOT_VERSION + 1)
+    assert (again.task_key, again.snapshot_key, again.verdict) == (key, newer, None)
+    row = conn.execute("select attempts, checks, findings, model, session, reasons from tr_verifications").fetchone()
+    assert row == (1, [], {}, None, None, [])
+
+
+def test_a_task_drafted_on_another_snapshot_waits_to_be_drafted_on_its_own(conn):  # noqa: F811
+    """Its spec took its reference from the old snapshot: the verifier judges none until the task is drafted again
+    on the new one, and its progress stands at the draft."""
+    seed(conn)
+    with_model(conn)
+    key = drafted(conn)
+    snapshotted(conn, version=SNAPSHOT_VERSION + 1)
+    db.record_versions(
+        conn, snapshot_version=SNAPSHOT_VERSION + 1, draft_version=DRAFT, verify_version=VERIFY, max_rounds=2
+    )
+    assert (
+        db.claim_verify(conn, verify_version=VERIFY, draft_version=DRAFT, snapshot_version=SNAPSHOT_VERSION + 1) is None
+    )
+    progress = "select stage, status from tr_task_progress where task_key = %s"
+    assert conn.execute(progress, (key,)).fetchone() == ("draft", "waiting")
+
+
 def test_a_judged_task_does_not_hold_up_the_next(conn):  # noqa: F811
     seed(conn)
     with_model(conn)
@@ -120,17 +175,38 @@ def test_a_judged_task_does_not_hold_up_the_next(conn):  # noqa: F811
 # --- fixes -------------------------------------------------------------------------------
 
 
+def snapshot_of(c, key, version=SNAPSHOT_VERSION):
+    """The task's snapshot at `version`: the one a verification of it records being judged on."""
+    rows = c.execute(
+        "select key, session_id, agent_id, first_request_id, last_request_id, task_type from tr_snapshots "
+        "where version = %s",
+        (version,),
+    ).fetchall()
+    return next((k for k, *span in rows if db.task_key(*span) == key), "k")
+
+
 def judged(c, key, verdict, version=1):
     c.execute(
         "insert into tr_verifications (org_id, task_key, version, spec_hash, verify_version, snapshot_key, "
-        "dataset_id, status, verdict) select 'o1', %s, %s, spec_hash, %s, 'k', 'd1', 'ok', %s from tr_task_drafts "
+        "dataset_id, status, verdict) select 'o1', %s, %s, spec_hash, %s, %s, 'd1', 'ok', %s from tr_task_drafts "
         "where task_key = %s and version = %s",
-        (key, version, VERIFY, verdict, key, version),
+        (key, version, VERIFY, snapshot_of(c, key), verdict, key, version),
     )
 
 
-def claim_fix(c):
-    return db.claim_fix(c, verify_version=VERIFY, max_rounds=2)
+def claim_fix(c, snapshot_version=SNAPSHOT_VERSION):
+    return db.claim_fix(c, verify_version=VERIFY, max_rounds=2, snapshot_version=snapshot_version)
+
+
+def test_a_fix_asked_for_in_another_snapshots_sandbox_is_not_made(conn):  # noqa: F811
+    """What the verifier asked of the old sandbox doesn't stand in the new one: the task is judged there first."""
+    seed(conn)
+    with_model(conn)
+    key = drafted(conn)
+    judged(conn, key, "fix")
+    snapshotted(conn, version=SNAPSHOT_VERSION + 1)
+    assert claim_fix(conn, snapshot_version=SNAPSHOT_VERSION + 1) is None
+    assert claim_fix(conn).task_key == key, "on the snapshot it was judged on"
 
 
 def test_a_task_judged_fix_is_claimed_once_to_fix(conn):  # noqa: F811

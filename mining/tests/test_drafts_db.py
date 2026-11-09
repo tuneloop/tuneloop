@@ -66,6 +66,23 @@ def test_a_task_whose_snapshot_is_ok_is_claimed_once_for_drafting(conn):  # noqa
     )
 
 
+def test_a_task_drafted_on_another_snapshot_is_drafted_again_from_the_start(conn):  # noqa: F811
+    """A draft takes its reference and its calls' state from the snapshot it was drafted on, so a task snapshotted
+    again (a new snapshot version: the replay fixed) is drafted again on the new one, with its attempts back to the
+    first. A spec that comes out the same keeps its version, and its curation (`save_draft`)."""
+    seed(conn)
+    with_model(conn)
+    snapshotted(conn, n=1)
+    job = db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION)
+    db.finish_draft(conn, job, status="ok", reasons=["kept"], input_tokens=5, output_tokens=1, seconds=1.0)
+    assert db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION) is None, "drafted on this one"
+    newer = snapshotted(conn, n=1, version=SNAPSHOT_VERSION + 1)
+    again = db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION + 1)
+    assert (again.task_key, again.snapshot_key) == (job.task_key, newer)
+    row = conn.execute("select status, attempts, reasons, input_tokens from tr_draft_jobs").fetchone()
+    assert row == ("running", 1, [], 5), "tokens add up: each was paid for"
+
+
 def test_no_draft_is_claimed_without_a_mining_model_or_on_an_older_snapshot(conn):  # noqa: F811
     seed(conn)
     snapshotted(conn, n=1)

@@ -551,7 +551,7 @@ def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, ou
 
 def _freeze(conn, job, spec, raw, openings, row, findings, model_id, blobs, model) -> Usage:
     """A passed spec version, frozen and titled, and into its datasets."""
-    task_id = freeze.task_id(job.task_key, job.spec_hash, row["ref"])
+    task_id = freeze.task_id(job.task_key, job.spec_hash, row["ref"], VERIFY_VERSION)
     verification = {"verdict": "pass", "findings": findings, "model": model_id, "verify_version": VERIFY_VERSION}
     sandbox_half, host = freeze.halves(spec, job.version, raw, openings, row, verification, blobs)
     db.save_task(
@@ -570,6 +570,8 @@ def _freeze(conn, job, spec, raw, openings, row, findings, model_id, blobs, mode
             sandbox_half,
             host,
             f"freeze v{freeze.VERSION}",
+            snapshot_version=VERSION,  # the claim's snapshot is this version's (`claim_verify`)
+            verify_version=VERIFY_VERSION,
         ),
     )
     used = Usage()
@@ -734,7 +736,7 @@ def run(
             if judged is not None:
                 print(verify_one(conn, judged, settings, blobs, key), flush=True)
             fixing = (
-                db.claim_fix(conn, verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS)
+                db.claim_fix(conn, verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS, snapshot_version=VERSION)
                 if settings.gateway_url
                 else None
             )
