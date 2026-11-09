@@ -1,6 +1,8 @@
 # Draft routing configs
 
-Status (2026-11-09): design, for implementation on branch `tierless-routing`.
+Status (2026-11-09): implemented on branch `draft-routing-configs`, off
+`tierless-routing`, all five steps of the order of work below. Not merged. See
+[Implementation notes](#implementation-notes) for what the design left open.
 Piece 1 of [session-config-replay.md](session-config-replay.md). It builds on
 [tierless-routing.md](tierless-routing.md), which lands first: a draft is a
 routing block in that shape.
@@ -162,6 +164,59 @@ Test first throughout: each step's tests fail before its code exists.
 4. `requests.config_version`.
 5. Control plane: the store function and internal route to create and retire
    a draft, validating through the gateway.
+
+## Implementation notes
+
+Where the code decided something this design did not say.
+
+- **The served id is the block's own `model_id`.** The control plane writes
+  `model_id: <model_id>-<id>` into the block it validates and stores, so the
+  gateway routes a draft with `Routing::routes` unchanged. `check_servable`
+  then refuses a served id that a provider model or alias uses
+  (`ModelIdIsAProviderModel`), both at validation and at load. Load also
+  refuses a block whose `model_id` does not end in `-<id>`. Since the id is
+  the table's key, that keeps served ids unique within an organization. The
+  base is the published `model_id` when the draft is made, so renaming the
+  published `model_id` later does not change a draft's served id.
+- **Ids** use the control plane's alphabet (`ids.ts`, Crockford's without
+  `i l o u`), a subset of `[a-z0-9]`.
+- **Change detection is by row.** A runtime keeps every draft row it was
+  built with, served or refused (`orgs::Drafts`). Reconcile fetches the
+  snapshot again and rebuilds an organization when the table's rows differ
+  from those, so a refused draft is not rebuilt on every pass. The query is
+  `ConfigSource::routing_drafts`.
+- **A failed draft query** keeps each organization's drafts, and a publish on
+  that pass is built with them rather than held back.
+- **A `Stale` organization's drafts change once its publish loads.** The
+  rebuild is of the pointer's version, which is the one failing.
+- **Load makes two refusals the validator cannot**: subscription-first on,
+  and a served id that does not end in the draft's id. The control plane
+  makes both impossible, so they guard rows written another way.
+- **Everything after the decision uses the draft's routing too**: the
+  fall-back for a pin that no longer resolves, the failover, and a re-run's
+  `lacks_data` (`PendingRecheck::start` takes the draft id). `/v1/route` still
+  ranks against the published routing. It serves developers' statuslines,
+  and replays have none.
+- **A draft request with no session** has no partition
+  (`capture::partition`). The request path never probes for it, since it has
+  no pin, and the shadow neither probes nor writes, so its `cache_warmth` is
+  null.
+- **The control plane drops an authored `rank_prices`** before validating.
+  Compiling writes the real ones.
+- **No block means the published one**, which is how a study freezes its
+  baseline.
+- **The routes** are `POST /api/routing-drafts` and
+  `POST /api/routing-drafts/:id/retire`, for owners and admins. A refusal for
+  nothing published, or no working Mining key, is a 409 before the validator
+  is asked. A validator refusal is a 422 with its errors, and an unreachable
+  validator is a 503. Neither writes a row.
+- **`requests.config_version` is migration 048**, its own file. It is taken
+  where the request path snapshots the health cooldown, from the runtime the
+  request is served by.
+- **The key binding is not checked against the organization.** The foreign
+  key says only that the key exists. A draft bound to another
+  organization's key cannot be reached, because a key authenticates as its
+  own organization and sees only that organization's drafts.
 
 ## Out of scope
 
