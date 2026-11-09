@@ -2266,15 +2266,24 @@ impl Routing {
             self.subscription_for(route.list, &pick, Reach::Within, models, demands)
                 .unwrap_or(pick)
         });
+        // The two holds that exist because their target cannot be served. A
+        // hold keeps its target's list, so for these a pick that cannot serve
+        // either is the declined target, and moving onto it would undo the
+        // hold.
+        let held_off_its_target = matches!(
+            route.reason,
+            RouteReason::TargetUnavailable | RouteReason::TargetUnresolvable
+        );
         match pick {
-            // Only onto a model that can serve. A hold keeps its target's
-            // list, and when the target is what cannot be served -- the
-            // `target_unresolvable` and `target_unavailable` holds -- moving
-            // the lineage onto it would undo the hold. Between two models that
-            // both cannot serve, a move rebuilds a cache for nothing. A model
-            // that cannot hold the request at all is different: that is about
-            // the request, and any model that can hold it is better.
-            Some(pick) if pick != route.model && (!capable || is_servable(models, &pick)) => {
+            // Onto any other model, even one believed down: a list wholly in
+            // cooldown still answers with its head, and after a refusal that
+            // is R9's one more try. Not for the two holds above, unless the
+            // held model cannot hold the request at all -- that is about the
+            // request, and any model that can hold it is better.
+            Some(pick)
+                if pick != route.model
+                    && (!held_off_its_target || !capable || is_servable(models, &pick)) =>
+            {
                 let Route {
                     list,
                     model,
@@ -3313,6 +3322,27 @@ rules:
             "the pin is what would have served, so it is what `predicted_model` \
              has to name"
         );
+    }
+
+    /// R9's last hop. After a refusal the gateway asks `divert` again, with the
+    /// model that refused already marked down. With the rest of the list in
+    /// cooldown too, the list's head still gets one try: its cooldown may be
+    /// stale, and one more call is not a walk. Only that refusal reaches the
+    /// client. `scripts/routing-check.py` asserts the same shape on the wire.
+    #[test]
+    fn a_refusal_with_its_whole_list_down_hops_once_onto_the_head() {
+        let refused = Route {
+            list: List::Rule(0),
+            model: "t1-second".to_string(),
+            reason: RouteReason::FellBackInList,
+            predicted: Some("t1-first".to_string()),
+            target_prefix_tokens: None,
+        };
+        let next = routing(PAIRS).divert(refused, &Memo(&["t1-first", "t1-second"]), &nothing());
+        assert_eq!(next.model, "t1-first");
+        assert_eq!(next.list, List::Rule(0));
+        assert_eq!(next.reason, RouteReason::FellBackInList);
+        assert_eq!(next.predicted.as_deref(), Some("t1-second"));
     }
 
     #[test]

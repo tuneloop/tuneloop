@@ -246,8 +246,11 @@ Where the code decided something this design did not say.
 - **A hold keeps a list.** An EV hold keeps the target's list, so a later
   divert re-picks within the list the rules chose. A classifier fall-through
   hold takes the list the header labels pick, since there is no target.
-- **`divert` moves only onto a model that can serve**, unless the current one
-  can't hold the request at all. Then any model that can hold it is better.
+- **A target hold doesn't move onto a model that can't serve.** A
+  `target_unavailable` or `target_unresolvable` hold keeps its target's list,
+  so a pick there that can't serve is the target it declined. Elsewhere
+  `divert` is unchanged: with a whole list in cooldown the head still gets
+  one try, which is R9's last hop after a refusal.
 - **A capability move records `tier_incapable`** (`ListIncapable`) wherever
   it lands, and a health move records `fell_back_in_tier` (`FellBackInList`).
   On main, a capability move that stayed in its tier recorded
