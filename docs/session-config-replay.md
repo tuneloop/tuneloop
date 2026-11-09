@@ -1,0 +1,110 @@
+# Session config replay
+
+Status (2026-11-09): proposal, for review. An alternative to mining tasks
+and replaying them one model at a time.
+
+## Idea
+
+- The user writes a routing rule with candidate models per label, for
+  example `planning: [opus, sol]`, `implement: [deepseek]`.
+- Every combination is a candidate config:
+  - planning on opus, implement on deepseek;
+  - planning on sol, implement on deepseek.
+- Whole sessions are replayed under each candidate, with the router live, as
+  if the rule were in place.
+- Graders judge each session as a whole, and pairwise comparisons stay.
+- The result is one chart comparing the routes.
+
+## What changes from today
+
+- **Gone:** task mining. No segmenting sessions into tasks, no snapshot per
+  task, no references per task.
+- **Gone:** drift between the mined task's labels and what the router
+  labels and does online.
+- **Kept:** the sandbox, the environment agent, the simulated user, the
+  tests on the final tree, the grader, the pairwise judge, ratings and the
+  Benchmarks pages.
+- **Cost of the change:** grading is coarser. It reads longer transcripts
+  and judges the session's outcome rather than one task's.
+
+## Decisions
+
+- **Baselines:** the current auto-routing config, or one model for the
+  whole session.
+- **The original is re-run fresh.** Candidates are compared with that
+  re-run, not with the prod session.
+- **The router runs live.** The classifier labels the replayed trajectory,
+  and models are picked from a candidate config, never pinned.
+- **Draft configs:** an auto-routing config in a draft state, reachable only
+  from a specific mining/eval key.
+- **Session selection:** classify existing sessions and drop those the rule
+  wouldn't touch. Repos and start state are handled as today.
+- **The environment agent is unchanged.** It answers from a recording or
+  refuses; writes to outside systems are refused. Longer sessions mean more
+  refusals, and that is measured per run.
+- **The simulated user is unchanged.**
+- **Grader:**
+  - It is agentic, reading the session's full user and assistant messages,
+    saved as files.
+  - It is biased toward final outcomes (patches, writes), but free to read
+    the whole trajectory.
+  - It checks that every decision the user made is reflected in the
+    candidate's trajectory, and penalizes deviations. This covers decisions
+    made unprompted and decisions triggered by the trajectory.
+  - It checks that the scope roughly matches the original's.
+- **Pairwise judging** works as today, between configs on the same session.
+- **Classifier noise is accepted.** Labels depend on the trajectory.
+- **Deferred:**
+  - re-running each candidate more than once (an enhancement);
+  - cost and combinations (optimized later);
+  - discovery, meaning studies triggered with auto-generated rules from
+    past results (an outer loop, later).
+
+## Implementation pieces
+
+1. **Draft router configs:** a draft state for auto-routing configs, bound
+   to an eval key. The gateway routes that key's calls by the draft.
+2. **Studies:** a rule plus its candidates expands into configs. A study
+   also names its baseline and its sessions.
+3. **Session selection:** label candidate sessions with the classifier and
+   keep those the rule touches.
+4. **Session runs:** a run per session and config, plus the fresh re-run of
+   the baseline.
+   - The sandbox starts at the session's start.
+   - The harness runs the whole session, driven by the simulated user.
+   - The environment agent works as today.
+5. **Grader inputs:** the session's messages written out as files, with the
+   final patch and any outside writes.
+6. **Session grader:** a rubric for whole sessions covering the user's
+   decisions, scope and final outcomes, plus the tests on the final tree.
+7. **Pairwise judge** for whole-session outputs.
+8. **Results:** a rating and cost per config, with costs from the gateway
+   (model switches and cache effects included), and the chart across routes.
+9. **Run measurements:**
+   - refusals per run;
+   - model switches per run, compared with the original session's online
+     switches.
+
+## Open questions
+
+- **Idle gaps.** The simulated user replies at once, so caches never go
+  cold, and the router may switch rarely. Compare the fresh baseline's
+  switches with the original session's.
+- **Noise floor and exposure (proposed):**
+  - run the baseline twice on some sessions and judge the two runs against
+    each other;
+  - record each run's share of decisions the rule changed.
+
+  A rule that touches few decisions gives a small effect against the whole
+  session's noise, so "no difference" at low exposure means "couldn't tell".
+- **Decision list (proposed):** extract the user's decisions once from the
+  prod transcript and grade every run against the same list. Treat each
+  decision as a constraint on the outcome, so a fix the user asked for after
+  the original's mistake doesn't penalize a candidate that never made it.
+- **Simulator log for the grader (proposed):** which decisions the simulated
+  user passed on, and which messages it skipped and why. A candidate
+  shouldn't lose points for a decision it was never told.
+- **Routing log for the grader (proposed):** the label and model behind each
+  turn, so that where a run went wrong maps to a route.
+- **Forking at decisions (later, for cost):** run the baseline once and fork
+  each config at its first differing decision, from a sandbox snapshot.
