@@ -741,6 +741,10 @@ to be deleted rather than replayed without them.
 | The `taskreplay_tasks` mirror: `ground_truth`, `instruction`, `spec.gt_git` | `host.reference`, `sandbox.input`, `task_type` | Read directly. |
 | `turns` (turn times) | The session document's events | Read from the document. |
 
+Git state a replay can't rebuild (deleted branches, tags, fetches and pulls
+the driver doesn't model, remote git in the candidate's run) is listed in
+[replay-git-gaps.md](replay-git-gaps.md).
+
 ## 10. Schema: migration 043
 
 The tables go in the gateway ledger, like the other mining tables: the mining

@@ -78,11 +78,14 @@ redacted. Per kind:
                  logged on a divergence); ok_codes (optional: the exits that count as success, default [0]);
                  exit_unknown (optional: the recording kept no exit status, so any exit is taken);
                  cwd_after (optional: where the harness put the shell back after it); expect_tree (optional: the tree
-                 of the commit the command made, checked against HEAD's); expect_commit (recorded, optional: that
-                 commit); checks_removed (recorded, optional: the planner made the line's checks `true`);
+                 of the commit the command made, checked against HEAD's in the checkout whose HEAD it moved, else in
+                 the shell's folder); expect_commit (optional: that commit); adopt (optional: true: a match takes
+                 expect_commit in place of the replay's own commit, which has another hash; the plan's needs bring
+                 it); checks_removed (recorded, optional: the planner made the line's checks `true`);
                  fetch_tips (optional: {branch: commit}; the planner made the line's `git [-C dir] fetch`
                  `__tr_fetched [-C dir]`, which moves origin's branches there and succeeds: the sandbox has no
-                 network); fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
+                 network); a line's `git [-C dir] push` to origin is `__tr_pushed [-C dir] [-u] [-d] [refspec…]`,
+                 which moves origin's branches to what was pushed and succeeds; fetch (recorded: the line fetched); sequenced (recorded: its recording exited 0, so the
                  planner made the `&&`s of its last chain `;`, but after a `cd`); refs (optional: {ref: commit}, the
                  branches the command names that the session's output showed: each made first, in each checkout's
                  repo that lacks it and holds the commit, as GitHub may have deleted it since); shows (recorded:
@@ -415,6 +418,46 @@ def offline_fetch(tips):
     return f'{OFFLINE_FETCH}() {{ __d=.; [ "$1" = -C ] && __d=$2; {moves}return 0; }}\n'
 
 
+OFFLINE_PUSH = "__tr_pushed"  # plan.OFFLINE_PUSH: what the planner put where the line ran `git push` to origin
+
+# The shell function a line's `git [-C dir] push` became (`-u`, `-d`, then the refspecs as written): what a push that
+# succeeded does to the repo it ran in, and success. origin's branch moved to each pushed commit, the upstream set for
+# -u, a deleted one removed; with no refspec, the current branch to its upstream (else its own name). A tag pushes no
+# branch of origin's. Braces around every name: zsh reads `$name:x` as a modifier.
+OFFLINE_PUSH_FN = r"""__tr_pushed() {
+  __d=.; [ "$1" = -C ] && { __d=$2; shift 2; }
+  __u=; __x=
+  while [ $# -gt 0 ]; do case "$1" in -u) __u=1; shift;; -d) __x=1; shift;; *) break;; esac; done
+  if [ $# -eq 0 ]; then
+    __b=$(git -C "${__d}" symbolic-ref -q --short HEAD) || return 0
+    __m=$(git -C "${__d}" config "branch.${__b}.merge")
+    set -- "${__b}:${__m:-${__b}}"
+  fi
+  for __s in "$@"; do
+    __s=${__s#+}
+    case "${__s}" in *:*) __src=${__s%%:*}; __dst=${__s#*:};; *) __src=${__s}; __dst=${__s};; esac
+    [ "${__src}" = HEAD ] && __src=$(git -C "${__d}" symbolic-ref -q --short HEAD || echo HEAD)
+    [ "${__dst}" = HEAD ] && __dst=${__src}
+    __src=${__src#refs/heads/}; __dst=${__dst#refs/heads/}
+    case "${__dst}" in ''|HEAD|refs/*) continue;; esac
+    if [ -n "${__x}" ] || [ -z "${__src}" ]; then
+      git -C "${__d}" update-ref -d "refs/remotes/origin/${__dst}" 2>/dev/null; continue
+    fi
+    if ! git -C "${__d}" show-ref -q --verify "refs/heads/${__src}"; then
+      git -C "${__d}" show-ref -q --verify "refs/tags/${__src}" && continue
+    fi
+    __c=$(git -C "${__d}" rev-parse -q --verify "${__src}^{commit}") || continue
+    git -C "${__d}" update-ref "refs/remotes/origin/${__dst}" "${__c}" 2>/dev/null
+    if [ -n "${__u}" ] && git -C "${__d}" show-ref -q --verify "refs/heads/${__src}"; then
+      git -C "${__d}" config "branch.${__src}.remote" origin
+      git -C "${__d}" config "branch.${__src}.merge" "refs/heads/${__dst}"
+    fi
+  done
+  return 0
+}
+"""
+
+
 def make_refs(plan, refs):
     """A step's `refs` ({ref: commit}): the branches its command names that the session's own output showed, made in
     each checkout's repo that lacks them and holds the commit. GitHub deleted them after the session, so the
@@ -432,6 +475,52 @@ def make_refs(plan, refs):
     return made
 
 
+def head_of(root):
+    return git(root, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+
+
+def check_commit(step, state, roots, heads):
+    """A command that committed, against the recorded commit (`expect_tree`, `expect_commit`): the tree it left in
+    the checkout whose HEAD it moved (`heads`: each checkout's before it), else in the shell's folder, as the harness
+    may have put the shell back elsewhere. With `adopt`, a match takes the recorded commit (`adopt`)."""
+    tree = lambda root: git(root, "rev-parse", "HEAD^{tree}").stdout.strip()
+    moved = [r for r in roots if os.path.isdir(r) and head_of(r) != heads.get(r)]
+    where = next((r for r in moved if tree(r) == step["expect_tree"]), state["cwd"])
+    got = tree(where)
+    if got != step["expect_tree"]:
+        return {
+            "commit_tree": "differs",
+            "commit_diff": (
+                git(where, "diff", "--stat", step["expect_tree"], got).stdout[-1500:]
+                if git(where, "cat-file", "-e", step["expect_tree"]).returncode == 0
+                else "the recorded commit is not here"
+            ),
+        }
+    if not step.get("adopt"):
+        return {"commit_tree": "same"}
+    why = adopt(where, step["expect_commit"])
+    return {"commit_tree": "same", **({"not_adopted": why} if why else {"adopted": step["expect_commit"]})}
+
+
+def adopt(root, sha):
+    """The recorded commit `sha` in place of the one the replay just made with the same tree (its own author and time
+    give it another hash, which the session's history never names): HEAD's branch moved to it, and what else the line
+    pointed at the replay's commit (origin's branch, after a push; a branch made from it) with it. The index and the
+    files stay as they are: the tree is the same. Why not, or ""."""
+    old = head_of(root)
+    if old == sha:
+        return ""
+    if git(root, "cat-file", "-e", sha + "^{commit}").returncode:
+        return "the recorded commit is not here"
+    subject = git(root, "log", "-1", "--format=%s", sha).stdout.strip()
+    if git(root, "update-ref", "-m", f"commit: {subject}", "HEAD", sha, old).returncode:
+        return "HEAD did not move"
+    refs = git(root, "for-each-ref", "--points-at", old, "--format=%(refname)", "refs/heads", "refs/remotes")
+    for ref in refs.stdout.split():
+        git(root, "update-ref", ref, sha, old)
+    return ""
+
+
 def shell(step, state, faketime):
     cwd = state["cwd"] if os.path.isdir(state["cwd"]) else existing(state["home"])
     command = step["command"] if step.get("error") else new_branches(step["command"])
@@ -439,6 +528,7 @@ def shell(step, state, faketime):
         f.write(
             f"[ -n \"$ZSH_VERSION\" ] && setopt nonomatch noextendedglob nobareglobqual\ntrap 'pwd -P > {CWD_FILE}' EXIT\n"
             + (offline_fetch(step.get("fetch_tips")) if OFFLINE_FETCH in command else "")
+            + (OFFLINE_PUSH_FN if OFFLINE_PUSH in command else "")
             + f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
         )
     env = {
@@ -901,6 +991,7 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 trees.changed()  # what the edits since the last command changed is theirs, not this command's
                 if step.get("refs") and (made := make_refs(plan, step["refs"])):
                     rec["made_refs"] = made
+                heads = {r: head_of(r) for r in trees.roots} if step.get("expect_tree") else {}
                 status, why, rc, output, secs = shell(step, state, faketime)
                 rec.update(status=status, why=why, rc=rc, secs=secs, cwd=state["cwd"])
                 trees.discover()  # a `git worktree add` of the command's own
@@ -908,14 +999,7 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 if changed:
                     rec["changed"] = changed
                 if step.get("expect_tree"):
-                    got = git(state["cwd"], "rev-parse", "HEAD^{tree}").stdout.strip()
-                    rec["commit_tree"] = "same" if got == step["expect_tree"] else "differs"
-                    if got != step["expect_tree"]:
-                        rec["commit_diff"] = (
-                            git(state["cwd"], "diff", "--stat", step["expect_tree"], got).stdout[-1500:]
-                            if git(state["cwd"], "cat-file", "-e", step["expect_tree"]).returncode == 0
-                            else "the recorded commit is not here"
-                        )
+                    rec.update(check_commit(step, state, trees.roots, heads))
                 if status != "ok":
                     rec.update(
                         command=clip(step["command"], 600),

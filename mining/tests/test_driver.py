@@ -427,6 +427,98 @@ def test_a_branch_the_session_showed_is_made_before_the_command_that_names_it_wh
     assert recs[0]["made_refs"] == ["refs/heads/fix", "refs/remotes/origin/fix"]
 
 
+def test_an_offline_push_moves_origin_to_what_was_pushed_and_sets_the_upstream(drv, tmp_path, shell):
+    """The sandbox has no network, and a push that succeeded moved origin's branch on the developer's machine: the
+    planner made the line's `git push` the driver's offline push, which does that, and succeeds. A tag has no
+    branch of origin's to move; `-d` removes one."""
+    app, sub = tmp_path / "app", tmp_path / "app" / "sub"
+    first = make_repo(app, {"a.py": "x = 1\n", "sub/b.py": "y\n"})
+    git(app, "update-ref", "refs/remotes/origin/gone", first)
+    git(app, "tag", "v1", first)
+    git(app, "switch", "-q", "-c", "fix")
+    fixed = commit(app, {"a.py": "x = 2\n"}, "fix")
+    steps = [
+        sh("__tr_pushed -u fix 2>&1 | tail -1"),
+        sh(f"cd {sub} && __tr_pushed -C {app} HEAD:other"),
+        sh("__tr_pushed -d gone; __tr_pushed v1"),
+        sh("git commit -q --allow-empty -m more && __tr_pushed"),
+    ]
+    recs, _ = run(drv, steps, app, checkouts=[checkout(app)], shell=shell)
+    assert [r["status"] for r in recs] == ["ok"] * 4, recs
+    assert git(app, "rev-parse", "origin/other") == fixed
+    assert (git(app, "config", "branch.fix.remote"), git(app, "config", "branch.fix.merge")) == (
+        "origin",
+        "refs/heads/fix",
+    )
+    assert git(app, "rev-parse", "origin/fix") == git(app, "rev-parse", "fix"), "a bare push: the branch's upstream"
+    refs = git(app, "for-each-ref", "--format=%(refname)", "refs/remotes").split()
+    assert refs == ["refs/remotes/origin/fix", "refs/remotes/origin/other"], "gone removed, no branch for the tag"
+
+
+def test_a_commit_that_left_the_recorded_tree_takes_the_recorded_commits_place(drv, tmp_path, shell):
+    """The replay's own commit has another hash (its author, its time), so one the session's history names (`git
+    show c021624`, 7124b71a) didn't resolve. When the command left HEAD on the recorded commit's tree and the pack
+    brought that commit (`adopt`), the branch moves to it, and nothing on disk changes. What the same line pointed
+    at the replay's commit (a push) moves with it."""
+    app = tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    recorded = commit(app, {"a.py": "x = 10\n"}, "ten, as the session made it")
+    git(app, "reset", "-q", "--hard", first)
+    tree = git(app, "rev-parse", f"{recorded}^{{tree}}")
+    (app / "a.py").write_text("x = 10\n")
+    step = sh(
+        "git add a.py && git commit -qm ten && __tr_pushed -u main",
+        expect_commit=recorded,
+        expect_tree=tree,
+        adopt=True,
+    )
+    recs, _ = run(drv, [step], app, checkouts=[checkout(app)], shell=shell)
+    assert recs[0]["status"] == "ok", recs
+    assert (recs[0]["commit_tree"], recs[0]["adopted"]) == ("same", recorded)
+    assert git(app, "rev-parse", "main", "origin/main").split() == [recorded, recorded]
+    assert git(app, "status", "--porcelain") == ""
+
+
+def test_a_commit_whose_tree_differs_or_whose_recorded_commit_isnt_here_keeps_its_own(drv, tmp_path, shell):
+    app = tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    recorded = commit(app, {"a.py": "x = 10\n"}, "ten, as the session made it")
+    git(app, "reset", "-q", "--hard", first)
+    tree = git(app, "rev-parse", f"{recorded}^{{tree}}")
+    (app / "a.py").write_text("x = 11\n")
+    differs = sh("git commit -qam eleven", expect_commit=recorded, expect_tree=tree, adopt=True)
+    eleven = tree_of(app, first, {"a.py": "x = 12\n"})
+    missing = sh(
+        "echo 'x = 12' > a.py && git commit -qam twelve", expect_commit="1" * 40, expect_tree=eleven, adopt=True
+    )
+    recs, _ = run(drv, [differs, missing], app, checkouts=[checkout(app)], shell=shell)
+    assert [(r["status"], r["commit_tree"], "adopted" in r) for r in recs] == [
+        ("ok", "differs", False),
+        ("ok", "same", False),
+    ]
+    assert recs[1]["not_adopted"] == "the recorded commit is not here"
+    assert git(app, "log", "--format=%s", "-2").split("\n") == ["twelve", "eleven"]
+
+
+def test_a_commit_in_a_worktree_is_checked_there_after_the_harness_put_the_shell_back(drv, tmp_path, shell):
+    """Claude Code put the shell back in the project after `cd <worktree> && git commit` ("Shell cwd was reset to
+    …"): the commit is the worktree's, wherever the shell ended."""
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    git(app, "worktree", "add", "-q", "-b", "fix", str(wt))
+    recorded = commit(wt, {"a.py": "x = 2\n"}, "two, as the session made it")
+    git(wt, "reset", "-q", "--hard", first)
+    tree = git(wt, "rev-parse", f"{recorded}^{{tree}}")
+    (wt / "a.py").write_text("x = 2\n")
+    step = sh(
+        f"cd {wt} && git commit -qam two", expect_commit=recorded, expect_tree=tree, adopt=True, cwd_after=str(app)
+    )
+    recs, state = run(drv, [step], app, checkouts=[checkout(app)], shell=shell)
+    assert (recs[0]["status"], recs[0]["commit_tree"], recs[0].get("adopted")) == ("ok", "same", recorded), recs
+    assert (git(wt, "rev-parse", "fix"), git(app, "rev-parse", "main")) == (recorded, first)
+    assert state["cwd"] == str(app)
+
+
 def test_package_managers_take_their_caches_and_never_wait_on_the_network(drv, tmp_path, shell):
     """The sandbox has no network, and npm, pnpm and npx retry a download for over a minute before they fail: each
     then ran to its step's timeout (`pnpm dlx`, `pnpm add`, `npx eslint`, 2026-11-05). Offline, each takes what its

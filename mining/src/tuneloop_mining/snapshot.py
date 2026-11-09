@@ -32,8 +32,9 @@ from .shims import SHIMS
 
 # 2: the task's changed files are kept as they ended (`ended`). 3: EnterWorktree as Claude Code prints it, git
 # fetch offline, every part of a line that succeeded run, Codex skills and unread programs run; package managers
-# offline; branches GitHub deleted since, made where the session's output showed them.
-VERSION = 3
+# offline; branches GitHub deleted since, made where the session's output showed them. 4: a commit made before the
+# task keeps its recorded hash; a push moves origin's branch.
+VERSION = 4
 HERE = Path(__file__).parent
 # The types whose reference is the patch the task's own calls made. Not debug:
 # it delivers why something is broken and how to fix it, and the fix is an

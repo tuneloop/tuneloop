@@ -11,10 +11,12 @@ rather than from a transcript:
            original file and no hunks
   shell    run at its recorded time, its exit status to match; checks,
            background commands and credential reads skipped. A part that
-           goes outside (`gh`, `git push`) is `true` and the rest runs; a
-           `git fetch` (or `git pull`) is taken offline, from the mirror; a
-           branch the session's output showed (GitHub may have deleted it
-           since) is made before a command names it
+           goes outside (`gh`, the web) is `true` and the rest runs; a
+           `git fetch` (or `git pull`) is taken offline, from the mirror, and
+           a `git push` to origin too, moving origin's branch; a branch the
+           session's output showed (GitHub may have deleted it since) is made
+           before a command names it; a commit made before the task keeps
+           the hash its output showed, when the mirror holds it
   worktree Claude Code's EnterWorktree and ExitWorktree
 
 Anchors are enterprise's too: the commit a checkout stood on is the one whose
@@ -47,6 +49,16 @@ _FETCH = re.compile(
 )
 # The driver's offline fetch (driver.py): origin's branches moved to where they stood then, success.
 OFFLINE_FETCH = "__tr_fetched"
+# `git [-C dir] push …`, as `_FETCH`; and the driver's offline push: origin's branches moved to what was pushed.
+_PUSH = re.compile(
+    r"""git(\s+-C\s+("[^"]+"|'[^']+'|[^\s;&|<>]+))?\s+push(?![\w-])(?:\s+(?![0-9]*[<>])[^\s;&|<>()]+)*"""
+)
+OFFLINE_PUSH = "__tr_pushed"
+# What a push that failed prints (a rejected ref, no access): then nothing moved.
+_PUSH_FAILED = re.compile(r"^(?: ! \[(?:remote )?rejected\]|error: failed to push|fatal: )", re.M)
+# A push the offline one can't stand for: every branch or tag, a mirror, or nothing pushed at all.
+_PUSH_UNSURE = {"--all", "--branches", "--mirror", "--tags", "--prune", "-n", "--dry-run"}
+_PUSH_TAKES_VALUE = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 _CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
 # Claude Code quotes both, curly (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
 _CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
@@ -255,12 +267,41 @@ def _redirected_at(part: str) -> int:
     return len(part)
 
 
-def _offline(cmd: str) -> tuple[str, bool] | None:
+def _push_args(part: str) -> list[str] | None:
+    """A `git push` to origin as the driver's offline push takes it: `-u` and `-d` (when given), then its refspecs as
+    written. None for one it can't stand for: another remote or a URL, every branch or tag, a dry run."""
+    g = _git_of(part)
+    if g is None or g[0] != "push":
+        return None
+    flags, positional, args = [], [], iter(g[1])
+    for a in args:
+        if a in _PUSH_UNSURE:
+            return None
+        if a in _PUSH_TAKES_VALUE:
+            next(args, None)
+        elif a in ("-u", "--set-upstream"):
+            flags.append("-u")
+        elif a in ("-d", "--delete"):
+            flags.append("-d")
+        elif re.fullmatch(r"-[a-zA-Z]{2,}", a):  # short options run together: `-fu`
+            if "n" in a:
+                return None
+            flags += [f"-{x}" for x in "ud" if x in a[1:]]
+        elif not a.startswith("-"):
+            positional.append(a)
+    if positional and positional[0] != "origin":
+        return None
+    return list(dict.fromkeys(flags)) + positional[1:]
+
+
+def _offline(cmd: str, result: str = "") -> tuple[str, bool] | None:
     """The line with what reaches outside made local, so the rest of it runs: a `git fetch` the driver's offline
-    fetch, any other part that goes out (`gh`, `git push`, the web) `true`, its redirections kept (a heredoc's body
-    stays its input). (line, whether it fetched); None when what is left only reads, which changes nothing: the
-    line is skipped whole, as before. A `cd` counts: the next command may run where it went."""
+    fetch, a `git push` to origin its offline push (unless the output shows a push failed), any other part that goes
+    out (`gh`, the web) `true`, its redirections kept (a heredoc's body stays its input). (line, whether it fetched);
+    None when what is left only reads, which changes nothing: the line is skipped whole, as before. A `cd` counts:
+    the next command may run where it went."""
     out, cur, fetched, kept = cmd, 0, False, False
+    pushed_ok = not _PUSH_FAILED.search(result or "")
     for seg in segments(cmd):
         part = seg.strip()
         at = out.find(part, cur) if part else -1
@@ -269,7 +310,15 @@ def _offline(cmd: str) -> tuple[str, bool] | None:
         if m := _FETCH.match(part):
             new = OFFLINE_FETCH + (f" -C {m.group(2)}" if m.group(2) else "") + part[m.end() :]
             fetched = kept = True
-        elif reach.shell(part):
+        elif (m := _PUSH.match(part)) and pushed_ok and (args := _push_args(part)) is not None:
+            new = (
+                OFFLINE_PUSH
+                + (f" -C {m.group(2)}" if m.group(2) else "")
+                + "".join(" " + shlex.quote(a) for a in args)
+                + part[m.end() :]
+            )
+            kept = True
+        elif reach.shell(part) or _PUSH.match(part):
             rest = part[_redirected_at(part) :].strip()
             new = "true" + (" " + rest if rest else "")
         else:
@@ -362,9 +411,11 @@ def _shell(call: Call, ctx: Context) -> dict:
             "result": call.result[-2000:],
             "fast_forward": updating.group(2),
         }
+    recorded = cmd
     ext, fetched = rules.outside(call.name, "shell", cmd), False  # a Codex skill is a shell command too
-    if ext or _FETCH.search(cmd):  # reach.py names `git fetch`, not `git -C <dir> fetch`
-        local = None if call.is_error else _offline(cmd)  # a line that failed: which part failed isn't known
+    if ext or _FETCH.search(cmd) or _PUSH.search(cmd):  # reach.py names `git fetch`, not `git -C <dir> fetch`
+        # a line that failed: which part failed isn't known
+        local = None if call.is_error else _offline(cmd, call.result or "")
         if local is None and ext:
             return {"kind": "skip", "why": f"outside: {ext.kind}"}
         if local is not None:
@@ -402,11 +453,56 @@ def _shell(call: Call, ctx: Context) -> dict:
         step["cwd_after"] = ctx.cwd
     elif reset := _CWD_RESET.search(call.result or ""):
         step["cwd_after"] = reset.group(1)
-    sha = next((s for _, s in _COMMIT_LINE.findall(call.result or "")), None) if "commit" in cmd else None
-    full = ctx.repo.full_sha(sha) if sha and ctx.repo else None
-    if full:
-        step.update(expect_commit=full, expect_tree=ctx.repo.git("rev-parse", f"{full}^{{tree}}").strip())
+    if made := committed(recorded, call.result or "", ctx.repo):
+        step.update(expect_commit=made, expect_tree=ctx.repo.git("rev-parse", f"{made}^{{tree}}").strip())
     return step
+
+
+def committed(cmd: str, result: str, repo: Mirror | None) -> str | None:
+    """The commit a line's one `git commit` made, as its output shows it: the commit's own `[branch sha]` line, or the
+    first line of a `git log` of HEAD after it (`git commit -q … && git log --oneline -1`), in the same repo, with
+    nothing after the commit that moves HEAD, and no git command before the log that prints commits. In full, and
+    only one the mirror holds (it was pushed)."""
+    if repo is None or not result:
+        return None
+    parts = _parts(cmd)
+    gits = [(k, g, op) for k, (p, op) in enumerate(parts) if (g := _git_of(p))]
+    commits = [k for k, g, _ in gits if g[0] == "commit"]
+    if len(commits) != 1 or any(g[0] in _MOVES_HEAD for k, g, _ in gits if k > commits[0]):
+        return None
+    at = commits[0]
+    sha = next((s for _, s in _COMMIT_LINE.findall(result)), None)
+    if sha is None:
+        first = next(
+            ((k, g, op) for k, g, op in gits if g[0] in _PRINTS_COMMITS and (g[0] != "branch" or _verbose(g[1]))),
+            None,
+        )
+        if first is None or first[0] < at or first[1][0] != "log":
+            return None
+        k, (_, args, away), op = first
+        if away or (op == "|" and not _is_head(parts, k + 1)) or _git_dir(parts[k][0]) != _git_dir(parts[at][0]):
+            return None
+        if any(rules.words(p)[:1] in (["cd"], ["pushd"], ["popd"]) for p, _ in parts[at + 1 : k]):
+            return None
+        revs = [x for i, x in enumerate(args) if not x.startswith("-") and not (i and args[i - 1] == "-n")]
+        if revs not in ([], ["HEAD"]) or not all(_LOG_KEEPS_TIP.match(x) for x in args if x.startswith("-")):
+            return None
+        line = _LOG_LINE.search(result)
+        sha = line.group(1) if line else None
+    return repo.full_sha(sha) if sha else None
+
+
+def _git_dir(part: str) -> str | None:
+    """The folder a git command names with `-C`, or None."""
+    w = rules.words(part)
+    while w and re.match(r"^[A-Za-z_]\w*=", w[0]):
+        w = w[1:]
+    for i in range(1, len(w) - 1):
+        if not w[i].startswith("-"):
+            break
+        if w[i] == "-C":
+            return w[i + 1]
+    return None
 
 
 def _fetch_tips(steps: list[dict], mirror: Mirror | None, task_start: float | None) -> set[str]:
@@ -970,6 +1066,10 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
             },
         )
     needs = {entry["reset_to"], *(sha for _, sha in found)}
+    for st in before:  # a commit the session made before the task keeps its recorded hash; never the task's own
+        if st.get("expect_commit"):
+            st["adopt"] = True
+            needs.add(st["expect_commit"])
     for st in before:
         if st.get("fast_forward") and start.mirror and (full := start.mirror.full_sha(st["fast_forward"])):
             needs.add(full)
