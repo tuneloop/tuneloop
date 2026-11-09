@@ -52,6 +52,15 @@ export function newCellId(): string {
 }
 
 /**
+ * A routing draft's id (docs/draft-routing-configs.md): 40 bits with no
+ * prefix, since it is the tail of the model id the draft is served as,
+ * `tuneloop-auto-x7k2m9qd`, and that is a name a person reads.
+ */
+export function newRoutingDraftId(): string {
+  return token32(8)
+}
+
+/**
  * A configuration row's id. The prefix names the table it belongs to, which is
  * the whole reason these are strings: a `prv_` in a log line or an error is
  * self-describing where a bare uuid is a lookup.
