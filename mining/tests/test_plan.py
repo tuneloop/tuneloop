@@ -253,6 +253,35 @@ def test_checks_are_skipped_unless_asked_for_and_a_line_keeps_what_else_it_does(
     assert step(failed)["command"] == "chmod +x s.sh && cargo test"
 
 
+def test_a_check_line_still_moves_the_shell_as_its_cd_did():
+    """Claude Code's shell keeps its folder from one command to the next, so a check line skipped whole took its `cd`
+    with it, and every later relative path ran from the wrong folder (AL-203: `cd mining && uv run pytest … | grep`,
+    then `mv crates/core/examples/x.rs …` found no file). Its `cd`s run, with any exit taken: each that starts its
+    chain, and one after a check only when the recording shows the check passed (its exit 0, in the last chain)."""
+    moved = step(call("Bash", "shell", {"command": "cd mining && uv run pytest tests/x.py -q 2>&1 | grep -E 'passed'"}))
+    assert (moved["kind"], moved["command"], moved["exit_unknown"]) == ("shell", "cd mining", True)
+    for cmd, cds in (
+        ("cd /r/sub && cargo test; cd .. && cargo clippy", "cd /r/sub ; cd .."),
+        ("cd /r && cd sub && make test", "cd /r && cd sub"),
+        ("cargo build && cd target && ls", "cd target"),
+        ("cd sub && cargo test || true", "cd sub"),
+    ):
+        assert step(call("Bash", "shell", {"command": cmd}))["command"] == cds, cmd
+    for cmd, why in (
+        ("cargo test -p core", "no cd"),
+        ("cd sub && cargo test &", "a chain in the background runs in a subshell"),
+        ("cargo build && cd target; ls", "an earlier chain: whether the build passed isn't known"),
+        ("cd sub | cargo test", "a pipeline's parts run in subshells"),
+    ):
+        assert step(call("Bash", "shell", {"command": cmd}))["kind"] == "skip", why
+    failed = call("Bash", "shell", {"command": "cd sub && cargo build && cd target"}, "error[E0425]", is_error=True)
+    assert step(failed)["command"] == "cd sub", "the build failed or passed: only the first cd is known to have run"
+    reset = step(call("Bash", "shell", {"command": "cd /tmp && pytest"}, "1 passed\nShell cwd was reset to /r"))
+    assert (reset["command"], reset["cwd_after"]) == ("cd /tmp", "/r")
+    opencode = plan.Context(source="opencode", cwd="/r")
+    assert step(call("bash", "shell", {"command": "cd sub && cargo test"}), opencode)["kind"] == "skip", "keeps no cd"
+
+
 def test_claude_codes_worktree_tools_make_and_leave_a_worktree():
     made = step(
         call(
