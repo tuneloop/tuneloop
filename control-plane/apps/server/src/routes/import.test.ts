@@ -4,8 +4,8 @@
  * Through `app.inject()` and a real Postgres, because the properties worth
  * testing are all about what is in the database afterwards: that a re-import
  * keeps credentials nothing else could restore, that a refused document leaves
- * no trace, and that the order a person wrote their tiers in is the order the
- * ladder has.
+ * no trace, and that the order a person wrote each list in is the order its
+ * fallbacks are tried in.
  *
  * The documents here are written as JSON, which the fake parser reads and the
  * real one would read identically -- JSON is a subset of YAML. The YAML-shaped
@@ -32,19 +32,18 @@ const FULL = {
   aliases: [{ id: 'opus', options: [{ model: 'bedrock/claude-opus-5' }, { model: 'anthropic/claude-opus-5' }] }],
   routing: {
     model_id: 'tuneloop-auto',
-    default_tier: 't3',
+    default: ['anthropic/claude-opus-5', 'bedrock/claude-opus-5'],
     bare_alias_fallback: 'same_billing',
     horizon_calls: 3,
     output_tokens_per_call: 350,
     switch_threshold_usd: 0,
     health_cooldown_ms: 60000,
-    tiers: [
-      { id: 't1', options: [{ model: 'anthropic/claude-haiku-4-5' }] },
-      { id: 't3', options: [{ model: 'anthropic/claude-opus-5' }, { model: 'bedrock/claude-opus-5' }] },
-    ],
     rules: [
-      { match: { harness_prompt: ['security_monitor', 'conversation_title'] }, tier: 't1' },
-      { match: { task_type: ['coding:explore', 'writing:*'] }, tier: 't1' },
+      { match: { harness_prompt: ['security_monitor', 'conversation_title'] }, models: ['anthropic/claude-haiku-4-5'] },
+      {
+        match: { task_type: ['coding:explore', 'writing:*'] },
+        models: ['anthropic/claude-haiku-4-5', 'anthropic/claude-opus-5'],
+      },
     ],
   },
   classifier: { model: 'anthropic/claude-haiku-4-5', timeout_ms: 1200 },
@@ -69,9 +68,9 @@ async function draft(session: Session = owner) {
         position: number
         models: Array<{ modelId: string; position: number }>
       }>
-      tiers: Array<{ tierId: string; position: number; options: Array<{ model: string; position: number }> }>
-      rules: Array<{ tierId: string }>
-      routing: { defaultTier: string; classifierModel: string | null } | null
+      defaultModels: Array<{ model: string; position: number }>
+      rules: Array<{ models: Array<{ model: string; position: number }> }>
+      routing: { classifierModel: string | null } | null
     }
     compiled: Record<string, unknown>
   }
@@ -137,27 +136,34 @@ describe('a whole document', () => {
 
   /**
    * `TBD.md`: *"Ordering is stored but cannot be changed after creation"* --
-   * the tier order is the escalation rank and the option order is the fallback
-   * sequence, and nothing could set a position after a row was created. A
-   * document has an order, so importing one sets it.
+   * a list's order is its fallback sequence, and nothing could set a position
+   * after a row was created. A document has an order, so importing one sets it.
    */
-  it('takes its order from the document, for providers, tiers and options', async () => {
+  it('takes its order from the document, for providers and every list', async () => {
     await importDoc(owner, FULL)
     const { rows } = await draft()
     expect(rows.providers.map((p) => p.providerKey)).toEqual(['anthropic', 'bedrock', 'metered'])
-    expect(rows.tiers.map((t) => t.tierId)).toEqual(['t1', 't3'])
-    expect(rows.tiers[1]!.options.map((o) => o.model)).toEqual(['anthropic/claude-opus-5', 'bedrock/claude-opus-5'])
+    expect(rows.defaultModels.map((m) => m.model)).toEqual(['anthropic/claude-opus-5', 'bedrock/claude-opus-5'])
+    expect(rows.rules[1]!.models.map((m) => m.model)).toEqual(['anthropic/claude-haiku-4-5', 'anthropic/claude-opus-5'])
 
     // Reversed, and the rows follow rather than keeping the first order.
     const reversed = {
       ...FULL,
       providers: [...FULL.providers].reverse(),
-      routing: { ...FULL.routing, tiers: [...FULL.routing.tiers].reverse() },
+      routing: {
+        ...FULL.routing,
+        default: [...FULL.routing.default].reverse(),
+        rules: FULL.routing.rules.map((rule) => ({ ...rule, models: [...rule.models].reverse() })),
+      },
     }
     expect((await importDoc(owner, reversed)).statusCode).toBe(200)
     const after = await draft()
     expect(after.rows.providers.map((p) => p.providerKey)).toEqual(['metered', 'bedrock', 'anthropic'])
-    expect(after.rows.tiers.map((t) => t.tierId)).toEqual(['t3', 't1'])
+    expect(after.rows.defaultModels.map((m) => m.model)).toEqual(['bedrock/claude-opus-5', 'anthropic/claude-opus-5'])
+    expect(after.rows.rules[1]!.models.map((m) => m.model)).toEqual([
+      'anthropic/claude-opus-5',
+      'anthropic/claude-haiku-4-5',
+    ])
   })
 })
 
@@ -309,15 +315,14 @@ describe('sections', () => {
     const res = await importDoc(owner, {
       routing: {
         model_id: 'tuneloop-auto',
-        default_tier: 't1',
-        tiers: [{ id: 't1', options: [{ model: 'anthropic/claude-opus-5' }] }],
+        default: ['anthropic/claude-opus-5'],
       },
     })
     expect(res.statusCode).toBe(200)
 
     const after = await draft()
     expect(after.rows.providers.map((p) => p.providerKey)).toEqual(before.rows.providers.map((p) => p.providerKey))
-    expect(after.rows.tiers.map((t) => t.tierId)).toEqual(['t1'])
+    expect(after.rows.defaultModels.map((m) => m.model)).toEqual(['anthropic/claude-opus-5'])
     expect(after.rows.rules).toHaveLength(0)
     // The classifier was on the old routing row and the new document does not
     // name one, so it goes -- routing is one section and arrived whole.
@@ -334,8 +339,8 @@ describe('sections', () => {
     expect(after.rows.providers).toHaveLength(1)
     // Nor are the aliases, which are their own section.
     expect(after.compiled.aliases).toEqual(FULL.aliases)
-    expect(after.rows.routing!.defaultTier).toBe('t3')
-    expect(after.rows.tiers.map((t) => t.tierId)).toEqual(['t1', 't3'])
+    expect(after.rows.defaultModels.map((m) => m.model)).toEqual(['anthropic/claude-opus-5', 'bedrock/claude-opus-5'])
+    expect(after.rows.rules).toHaveLength(2)
   })
 })
 

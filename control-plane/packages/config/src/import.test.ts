@@ -140,7 +140,7 @@ describe('credentials', () => {
 describe('sections', () => {
   it('leaves a section the document does not mention alone', () => {
     const onlyRouting = plan({
-      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] },
+      routing: { model_id: 'auto', default: ['m'] },
     })
     expect(onlyRouting.providers).toBeNull()
     expect(onlyRouting.routing).not.toBeNull()
@@ -158,7 +158,7 @@ describe('sections', () => {
 
   it('folds the classifier section onto the routing row', () => {
     const { routing } = plan({
-      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] },
+      routing: { model_id: 'auto', default: ['m'] },
       classifier: { model: 'bedrock-claude-haiku-4-5', timeout_ms: 1200 },
     })
     expect(routing).toMatchObject({
@@ -170,7 +170,7 @@ describe('sections', () => {
   })
 
   it('reads `classifier.recheck`, keeping what it leaves out as the gateway default', () => {
-    const ladder = { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] }
+    const ladder = { model_id: 'auto', default: ['m'] }
     const defaults = plan({ routing: ladder, classifier: { model: 'h', recheck: { max: 2 } } }).routing
     expect(defaults).toMatchObject({ classifierRecheckEvery: null, classifierRecheckMax: 2 })
     const stated = plan({ routing: ladder, classifier: { model: 'h', recheck: { every: 4, max: 1 } } }).routing
@@ -186,24 +186,24 @@ describe('sections', () => {
     expect(plan({ providers: [] }).aliases).toBeNull()
   })
 
-  it('sets the fallback policy from a routing block holding nothing else, leaving the ladder alone', () => {
+  it('sets the fallback policy from a routing block holding nothing else, leaving routing alone', () => {
     const result = plan({ routing: { bare_alias_fallback: 'same_billing' } })
     expect(result.bareAliasFallback).toBe('same_billing')
     expect(result.routing).toBeNull()
   })
 
-  /** `routing:` arrives whole, like every section: a ladder with no policy
+  /** `routing:` arrives whole, like every section: routing with no policy
    * named is saying `none`, not "keep whatever was there". */
-  it('resets the fallback policy with a ladder that does not name one', () => {
+  it('resets the fallback policy with routing that does not name one', () => {
     const result = plan({
-      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'a/m' }] }] },
+      routing: { model_id: 'auto', default: ['a/m'] },
     })
     expect(result.bareAliasFallback).toBe('none')
     expect(plan({ providers: [] }).bareAliasFallback).toBeNull()
   })
 
-  it('refuses half a ladder', () => {
-    const error = refusal({ routing: { tiers: [{ id: 't1', options: [{ model: 'a/m' }] }] } })
+  it('refuses half a routing block', () => {
+    const error = refusal({ routing: { default: ['a/m'] } })
     expect(error.message).toContain('model_id')
   })
 
@@ -213,23 +213,17 @@ describe('sections', () => {
 })
 
 describe('routing', () => {
-  it('keeps the document order of tiers and of options within a tier', () => {
+  it("keeps the document order of the default and of each rule's models", () => {
     const { routing } = plan({
       routing: {
         model_id: 'tuneloop-auto',
-        default_tier: 't3',
-        tiers: [
-          { id: 't1', options: [{ model: 'haiku' }, { model: 'bedrock-haiku' }] },
-          { id: 't2', options: [{ model: 'sonnet' }] },
-          { id: 't3', options: [{ model: 'opus' }] },
-        ],
-        rules: [{ match: { harness_prompt: ['security_monitor'] }, tier: 't1' }],
+        default: ['opus', 'bedrock-opus'],
+        rules: [{ match: { harness_prompt: ['security_monitor'] }, models: ['haiku', 'bedrock-haiku'] }],
       },
     })
-    expect(routing!.tiers.map((t) => t.tierId)).toEqual(['t1', 't2', 't3'])
-    expect(routing!.tiers[0]!.options.map((o) => o.model)).toEqual(['haiku', 'bedrock-haiku'])
+    expect(routing!.defaultModels).toEqual(['opus', 'bedrock-opus'])
     expect(routing!.rules[0]).toMatchObject({
-      tierId: 't1',
+      models: ['haiku', 'bedrock-haiku'],
       matchHarnessPrompt: ['security_monitor'],
       matches: [],
     })
@@ -239,7 +233,7 @@ describe('routing', () => {
 
   it('takes the defaults a form would have taken', () => {
     const { routing } = plan({
-      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] },
+      routing: { model_id: 'auto', default: ['m'] },
     })
     expect(routing).toMatchObject({
       horizonCalls: 3,
@@ -255,9 +249,8 @@ describe('routing', () => {
     const { routing } = plan({
       routing: {
         model_id: 'auto',
-        default_tier: 't1',
+        default: ['m'],
         use_subscription_models_first: false,
-        tiers: [{ id: 't1', options: [{ model: 'm' }] }],
       },
     })
     expect(routing!.useSubscriptionModelsFirst).toBe(false)
@@ -273,9 +266,8 @@ describe('routing', () => {
     const ladder = (match: Record<string, string[]>) => ({
       routing: {
         model_id: 'auto',
-        default_tier: 't1',
-        tiers: [{ id: 't1', options: [{ model: 'm' }] }],
-        rules: [{ match, tier: 't1' }],
+        default: ['m'],
+        rules: [{ match, models: ['m'] }],
       },
     })
     const { routing } = plan(ladder({ task_type: ['knitting:*'], repo: ['acme/*'] }))
@@ -292,7 +284,7 @@ describe('routing', () => {
         { name: 'repo', method: 'header' },
         { name: 'domain', method: 'llm', values: [{ name: 'billing', description: 'money' }] },
       ],
-      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] },
+      routing: { model_id: 'auto', default: ['m'] },
       classifier: { model: 'h', user_template: '{{conversation}}' },
     })
     expect(routing!.signals).toEqual([
@@ -309,7 +301,7 @@ describe('routing', () => {
   })
 
   it('refuses a signal value the platform reserves', () => {
-    const ladder = { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] }
+    const ladder = { model_id: 'auto', default: ['m'] }
     expect(() =>
       plan({
         signals: [{ name: 'domain', method: 'llm', values: [{ name: 'billing' }, { name: 'not-enough-data' }] }],
@@ -319,22 +311,41 @@ describe('routing', () => {
     ).toThrow(ImportRefused)
   })
 
-  it('refuses `signals:` with no ladder to use them', () => {
+  it('refuses `signals:` with no routing to use them', () => {
     expect(() => plan({ signals: [{ name: 'repo', method: 'header' }] })).toThrow(ImportRefused)
   })
 
-  /** `effort:` parses in Rust only so the validator can refuse it by name.
-   * There is no column for it, so it is refused here for the same reason every
-   * other unknown key is: it would be stored nowhere. */
-  it('refuses `effort` on a tier option', () => {
-    expect(() =>
-      plan({
-        routing: {
-          model_id: 'auto',
-          default_tier: 't1',
-          tiers: [{ id: 't1', options: [{ model: 'm', effort: 'high' }] }],
-        },
-      }),
-    ).toThrow(ImportRefused)
+  /** A list entry is a bare model id, so `effort:` has nowhere to go: there is
+   * no column for it, and the gateway refuses the entry as not parsing. */
+  it('refuses a list entry carrying `effort`', () => {
+    expect(() => plan({ routing: { model_id: 'auto', default: [{ model: 'm', effort: 'high' }] } })).toThrow(
+      ImportRefused,
+    )
+  })
+
+  /** A published snapshot carries `rank_prices`; publishing writes it afresh. */
+  it('sets aside the rank prices a published snapshot carries', () => {
+    const { routing } = plan({ routing: { model_id: 'auto', default: ['m'], rank_prices: { m: 25 } } })
+    expect(routing!.defaultModels).toEqual(['m'])
+    expect(routing).not.toHaveProperty('rankPrices')
+  })
+
+  /**
+   * docs/tierless-routing.md: published tiered configurations stop loading,
+   * and an import names the change rather than guessing a conversion -- a
+   * ladder's order was its rank, and lists are ranked by price.
+   */
+  it('refuses the tiered shape and says what replaced it', () => {
+    const tiered = refusal({
+      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] },
+    })
+    expect(tiered.path).toBe('routing.tiers')
+    expect(tiered.message).toContain('`models:`')
+    expect(tiered.message).toContain('`default:`')
+
+    const ruleOnly = refusal({
+      routing: { model_id: 'auto', default: ['m'], rules: [{ match: { task_type: ['coding:plan'] }, tier: 't3' }] },
+    })
+    expect(ruleOnly.path).toBe('routing.rules.0.tier')
   })
 })

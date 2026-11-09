@@ -30,7 +30,7 @@ export function atLeast(role: OrgRole, floor: OrgRole): boolean {
 }
 
 /** Read the organization's configuration. Every member, by design: a member
- * who cannot see the tier ladder cannot tell you it is wrong. */
+ * who cannot see the routing lists cannot tell you they are wrong. */
 export function canReadConfig(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'member')
 }

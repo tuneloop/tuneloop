@@ -46,7 +46,6 @@ async function capture(input: {
   keyPrefix?: string
   modelRequested?: string | null
   routeModel?: string | null
-  routeTier?: string | null
   status?: number
   clientAborted?: boolean
   inputTokens?: number
@@ -101,7 +100,8 @@ async function capture(input: {
       input.costAbsent ?? null,
       input.classifierCostUsd ?? null,
       input.routeModel ?? null,
-      input.routeTier ?? null,
+      // `route_tier`: the gateway no longer writes it (docs/tierless-routing.md).
+      null,
       input.orgId,
       input.stream ?? false,
       input.ttftMs ?? null,
@@ -493,9 +493,9 @@ describe('where auto sent traffic, and how it decided', () => {
   const A0 = new Date('2026-07-01T00:00:00.000Z')
   const AUTO = `from=2026-07-01T00:00:00.000Z&to=2026-07-02T00:00:00.000Z`
   const t = (minutes: number) => new Date(A0.getTime() + minutes * 60_000)
-  const haiku = { routeTier: 't1', routeModel: 'claude-haiku-4-5' }
-  const sonnet = { routeTier: 't2', routeModel: 'claude-sonnet-5' }
-  const opus = { routeTier: 't3', routeModel: 'claude-opus-5' }
+  const haiku = { routeModel: 'claude-haiku-4-5' }
+  const sonnet = { routeModel: 'claude-sonnet-5' }
+  const opus = { routeModel: 'claude-opus-5' }
 
   beforeAll(async () => {
     const org = owner.orgId
@@ -577,17 +577,14 @@ describe('where auto sent traffic, and how it decided', () => {
     expect(auto.costUsd).toBeCloseTo(2.5, 9)
   })
 
-  it('shares it out by tier and by model', async () => {
+  // docs/tierless-routing.md: the per-tier breakdown went with the tiers.
+  it('shares it out by model, most requests first', async () => {
     const { auto } = (await usage(owner, AUTO)).json()
-    expect(auto.byTier).toEqual([
-      { tier: 't1', requests: 3, costUsd: expect.closeTo(0.3, 9) },
-      { tier: 't2', requests: 1, costUsd: expect.closeTo(0.3, 9) },
-      { tier: 't3', requests: 3, costUsd: expect.closeTo(1.9, 9) },
-    ])
+    expect(auto).not.toHaveProperty('byTier')
     expect(auto.byModel).toEqual([
-      { tier: 't1', model: 'claude-haiku-4-5', requests: 3, costUsd: expect.closeTo(0.3, 9) },
-      { tier: 't2', model: 'claude-sonnet-5', requests: 1, costUsd: expect.closeTo(0.3, 9) },
-      { tier: 't3', model: 'claude-opus-5', requests: 3, costUsd: expect.closeTo(1.9, 9) },
+      { model: 'claude-haiku-4-5', requests: 3, costUsd: expect.closeTo(0.3, 9) },
+      { model: 'claude-opus-5', requests: 3, costUsd: expect.closeTo(1.9, 9) },
+      { model: 'claude-sonnet-5', requests: 1, costUsd: expect.closeTo(0.3, 9) },
     ])
   })
 
@@ -619,13 +616,13 @@ describe('what auto saved against the default model', () => {
   const SAVINGS = `from=2026-06-01T00:00:00.000Z&to=2026-06-02T00:00:00.000Z`
   const t = (minutes: number) => new Date(S0.getTime() + minutes * 60_000)
   const M = 1_000_000
-  const opus = { routeTier: 't3', routeModel: 'claude-opus-5' }
-  const haiku = { routeTier: 't1', routeModel: 'claude-haiku-4-5' }
+  const opus = { routeModel: 'claude-opus-5' }
+  const haiku = { routeModel: 'claude-haiku-4-5' }
 
   beforeAll(async () => {
     const org = owner.orgId
     const s1 = { orgId: org, sessionId: 's1' }
-    // Opens on the default tier: the counterfactual is what happened.   cf 10
+    // Opens on the default model: the counterfactual is what happened.  cf 10
     await capture({
       ...s1,
       ...opus,
@@ -721,14 +718,14 @@ describe('what auto saved against the default model', () => {
     expect(savings.defaultUsd).toBeCloseTo(30.3, 9)
   })
 
-  it('prices from 24 September at Opus 5.5, the default tier from then on', async () => {
+  it('prices from 24 September at Opus 5.5, the default model from then on', async () => {
     // A fresh organization, because the window straddles the cutoff and the
     // default window of other blocks would otherwise see these rows.
     // Opus 5.5 per million: input 4, output 20, 1h write 8, read 0.2.
     const fresh = await signup(h.app, { email: 'owner@cutoff.test', orgName: 'Cutoff Co' })
     const org = fresh.orgId
     const at = (iso: string) => new Date(iso)
-    const haiku = { routeTier: 't1', routeModel: 'claude-haiku-4-5' }
+    const haiku = { routeModel: 'claude-haiku-4-5' }
     // The day before: still Opus 5.                                     cf 5
     await capture({
       orgId: org,
@@ -749,11 +746,10 @@ describe('what auto saved against the default model', () => {
       costUsd: 1.0,
       costBasis: 'billed',
     })
-    // On the default tier, held at what it cost.                        cf 8
+    // On the default model, held at what it cost.                       cf 8
     const c = { orgId: org, sessionId: 'c' }
     await capture({
       ...c,
-      routeTier: 't3',
       routeModel: 'claude-opus-5-5',
       receivedAt: at('2026-09-24T02:00:00Z'),
       cacheCreationTokens: M,
@@ -780,6 +776,30 @@ describe('what auto saved against the default model', () => {
     const after = (await usage(fresh, 'from=2026-09-24T00:00:00.000Z&to=2026-09-25T00:00:00.000Z')).json().auto.savings
     expect(after.defaultModels).toEqual(['claude-opus-5-5'])
     expect(after.defaultUsd).toBeCloseTo(4 + 8 + 0.2, 9)
+  })
+
+  /**
+   * docs/tierless-routing.md: with no tier on the row, "held at what it cost"
+   * is a question about the model -- the default model in force, whichever
+   * provider served it. Repricing a Bedrock Opus row at Opus would credit
+   * routing with nothing, but would do it from the row's tokens rather than
+   * its bill, which is the saving-it-did-not-make the method rules out.
+   */
+  it('holds a row on the default model at what it cost, whichever provider served it', async () => {
+    const fresh = await signup(h.app, { email: 'owner@namespaced.test', orgName: 'Namespaced Co' })
+    await capture({
+      orgId: fresh.orgId,
+      sessionId: 'n',
+      routeModel: 'bedrock/claude-opus-5',
+      receivedAt: new Date('2026-06-10T00:00:00Z'),
+      inputTokens: M,
+      costUsd: 7.0,
+      costBasis: 'billed',
+    })
+    const savings = (await usage(fresh, 'from=2026-06-10T00:00:00.000Z&to=2026-06-11T00:00:00.000Z')).json().auto
+      .savings
+    expect(savings.actualUsd).toBeCloseTo(7, 9)
+    expect(savings.defaultUsd, 'held at the bill, not repriced at 1M x 5').toBeCloseTo(7, 9)
   })
 })
 
@@ -818,7 +838,6 @@ describe('which model answered', () => {
       receivedAt: at(1),
       modelRequested: 'tuneloop-auto',
       routeModel: 'claude-haiku-4-5',
-      routeTier: 't1',
     })
     await capture({ orgId: fresh.orgId, receivedAt: at(2), modelRequested: 'claude-haiku-4-5' })
 

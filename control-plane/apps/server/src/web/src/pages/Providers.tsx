@@ -109,14 +109,18 @@ export function Providers() {
   )
 }
 
-/** For each `provider/model`, what routing sends to it: tier ids, and "classifier". */
+/** For each `provider/model`, what routing sends to it: "default", the rules
+ * listing it ("rule 2"), and "classifier". */
 type RoutingUsage = Map<string, string[]>
 
 /** Read from the draft -- what the forms say now, which is what Publish would send. */
 function routingUsage(draft: Draft): RoutingUsage {
   const usage: RoutingUsage = new Map()
   const add = (model: string, tag: string) => usage.set(model, [...(usage.get(model) ?? []), tag])
-  for (const tier of draft.rows.tiers) for (const option of tier.options) add(option.model, tier.tierId)
+  for (const { model } of draft.rows.defaultModels) add(model, 'default')
+  draft.rows.rules.forEach((rule, i) => {
+    for (const { model } of rule.models) add(model, `rule ${i + 1}`)
+  })
   const classifier = draft.rows.routing?.classifierModel
   if (classifier) add(classifier, 'classifier')
   return usage
@@ -596,8 +600,8 @@ function ProviderCard({
 
 /**
  * The enabled models by family -- "Opus  5.5 · 5 · 4.8" -- with the ones
- * routing sends traffic to picked out in emerald and tagged with their tier
- * (or "classifier"). Everything enabled is listed; routing only decides the
+ * routing sends traffic to picked out in emerald and tagged with the lists
+ * naming them (or "classifier"). Everything enabled is listed; routing only decides the
  * emphasis. The full id is each version's tooltip.
  *
  * In catalog order -- newest first -- rather than the order they were enabled
@@ -647,7 +651,13 @@ function ModelFamilies({
                   {tags?.map((tag) => (
                     <span
                       key={tag}
-                      title={tag === 'classifier' ? 'The routing classifier' : `Routing tier ${tag}`}
+                      title={
+                        tag === 'classifier'
+                          ? 'The routing classifier'
+                          : tag === 'default'
+                            ? "In routing's default list"
+                            : `In routing's ${tag}`
+                      }
                       className="rounded-tag bg-tint-success px-1 font-sans text-[10.5px] font-semibold text-primary"
                     >
                       {tag}
@@ -743,7 +753,7 @@ function EditProvider({
     <form onSubmit={submit} className="border-t border-border">
       <div className="flex flex-col gap-5 px-5 py-5">
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Name" hint="Renaming changes every model id it serves, and tiers naming them.">
+          <Field label="Name" hint="Renaming changes every model id it serves, and the routing lists naming them.">
             <Input name="providerKey" defaultValue={provider.providerKey} required />
           </Field>
           {type.transport === 'bedrock' && (

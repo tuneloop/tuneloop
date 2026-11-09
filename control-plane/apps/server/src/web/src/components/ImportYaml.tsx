@@ -6,7 +6,7 @@
  * *format*: that is still what the gateway reads and what
  * `router publish --config` accepts. This is the same document arriving
  * through a browser, for the case the forms are slowest at -- naming eleven
- * models, or moving a tier.
+ * models, or reordering a list.
  *
  * Opened from Publish rather than Providers or Routing: a document may carry
  * either section or both, so neither of those pages owns it, and Publish is
@@ -73,11 +73,7 @@ function Applied({ result }: { result: ImportResult }) {
           <Badge>{providers.credentialsKept.length} credential(s) kept</Badge>
         )}
         {result.applied?.aliases != null && <Badge>{result.applied.aliases} hand-written alias(es)</Badge>}
-        {routing && (
-          <Badge tone="primary">
-            {routing.tiers} tier(s), {routing.rules} rule(s)
-          </Badge>
-        )}
+        {routing && <Badge tone="primary">{routing.rules} rule(s)</Badge>}
       </div>
       {result.warnings && result.warnings.length > 0 && (
         <ul className="mt-3 flex list-disc flex-col gap-1 pl-4 text-xs text-muted-fg">

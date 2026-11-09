@@ -43,13 +43,19 @@ async function addProvider(session: Session, key = 'anthropic') {
   return (res.json() as { id: string }).id
 }
 
+/** The routing settings as the form sends them: the routing row and the
+ * default list, which lives in its own table. */
+function settingsOf(state: Awaited<ReturnType<typeof draft>>) {
+  return { ...state.rows.routing, defaultModels: state.rows.defaultModels.map((m) => m.model) }
+}
+
 async function draft(session: Session) {
   const res = await as(h.app, session, { method: 'GET', url: '/api/config/draft' })
   expect(res.statusCode).toBe(200)
   return res.json() as {
     rows: {
       providers: unknown[]
-      tiers: unknown[]
+      defaultModels: Array<{ model: string; position: number }>
       rules: unknown[]
       signals: unknown[]
       routing: any
@@ -190,17 +196,23 @@ describe('routing and the platform template', () => {
     ladderOrg = await signup(h.app, { email: 'owner@ladder.test', orgName: 'Ladder Co' })
   }, 60_000)
 
-  it('enabling seeds the platform ladder and is still tracking it', async () => {
+  it('enabling seeds the platform lists and is still tracking them', async () => {
     const res = await as(h.app, ladderOrg, { method: 'POST', url: '/api/routing/enable', payload: {} })
     expect(res.statusCode).toBe(201)
 
     const state = await draft(ladderOrg)
     expect(state.routingSource).toBe('template')
-    expect(state.compiled.routing.tiers.map((t: any) => t.id)).toEqual(['t1', 't2', 't3'])
-    expect(state.compiled.routing.default_tier).toBe('t3')
+    expect(state.compiled.routing).not.toHaveProperty('tiers')
+    expect(state.compiled.routing.default).toEqual(['claude-opus-5'])
     expect(state.compiled.routing.rules).toHaveLength(4)
-    // The order is the rank, so it has to survive the round trip.
+    // Rule order is what file order means, so it has to survive the round trip.
     expect(state.compiled.routing.rules[0].match.harness_prompt).toEqual(['security_monitor', 'conversation_title'])
+    expect(state.compiled.routing.rules.map((r: any) => r.models)).toEqual([
+      ['claude-haiku-4-5'],
+      ['claude-haiku-4-5'],
+      ['claude-sonnet-5'],
+      ['claude-opus-5'],
+    ])
   })
 
   it('names each template model by the first provider serving it, and leaves the rest bare', async () => {
@@ -223,27 +235,30 @@ describe('routing and the platform template', () => {
     }
     await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })
 
-    const tiers = (await draft(org)).compiled.routing.tiers
-    // A tier may not name a bare alias, so the template's bare names are
+    const routing = (await draft(org)).compiled.routing
+    // A list may not name a bare alias, so the template's bare names are
     // resolved once, here, by the compiler's owner rule: first by position.
-    expect(tiers.map((t: any) => t.options.map((o: any) => o.model))).toEqual([
+    expect(routing.default).toEqual(['anthropic/claude-opus-5'])
+    expect(routing.rules.map((r: any) => r.models)).toEqual([
+      ['bedrock/claude-haiku-4-5'],
       ['bedrock/claude-haiku-4-5'],
       ['anthropic/claude-sonnet-5'],
       ['anthropic/claude-opus-5'],
     ])
 
     // With no provider at all there is nothing to resolve against, and the
-    // validator names each tier at publish rather than this guessing.
-    const bare = (await draft(ladderOrg)).compiled.routing.tiers
-    expect(bare[0].options).toEqual([{ model: 'claude-haiku-4-5' }])
+    // validator names each list at publish rather than this guessing.
+    const bare = (await draft(ladderOrg)).compiled.routing
+    expect(bare.rules[0].models).toEqual(['claude-haiku-4-5'])
   })
 
-  it('is idempotent, so a double submit does not double the ladder', async () => {
+  it('is idempotent, so a double submit does not double the rules', async () => {
     const again = await as(h.app, ladderOrg, { method: 'POST', url: '/api/routing/enable', payload: {} })
     expect(again.statusCode).toBe(200)
     expect((again.json() as { created: boolean }).created).toBe(false)
     const state = await draft(ladderOrg)
-    expect(state.compiled.routing.tiers).toHaveLength(3)
+    expect(state.compiled.routing.rules).toHaveLength(4)
+    expect(state.compiled.routing.default).toEqual(['claude-opus-5'])
   })
 
   it('the first edit forks, and it never flips back', async () => {
@@ -253,7 +268,7 @@ describe('routing and the platform template', () => {
     const edited = await as(h.app, ladderOrg, {
       method: 'POST',
       url: '/api/rules',
-      payload: { tierId: 't1', matches: [{ signalName: 'complexity', patterns: ['trivial'] }] },
+      payload: { models: ['claude-haiku-4-5'], matches: [{ signalName: 'complexity', patterns: ['trivial'] }] },
     })
     expect(edited.statusCode).toBe(201)
 
@@ -261,50 +276,73 @@ describe('routing and the platform template', () => {
     expect(after.routingSource).toBe('forked')
 
     // Removing the edit does not re-enrol the org in platform updates: it has
-    // said it wants its own ladder.
+    // said it wants its own routing.
     const ruleId = (edited.json() as { id: string }).id
     await as(h.app, ladderOrg, { method: 'POST', url: `/api/rules/${ruleId}/delete`, payload: {} })
     expect((await draft(ladderOrg)).routingSource).toBe('forked')
   })
 
-  it('refuses to delete a tier that rules route to, and says how many', async () => {
-    const state = await draft(ladderOrg)
-    const t1 = (state.rows.tiers as any[]).find((t) => t.tierId === 't1')
-    const res = await as(h.app, ladderOrg, {
-      method: 'POST',
-      url: `/api/tiers/${t1.id}/delete`,
-      payload: {},
-    })
-    expect(res.statusCode).toBe(409)
-    expect((res.json() as { error: string }).error).toMatch(/2 rules route to this tier/)
+  /** docs/tierless-routing.md: there are no tiers to edit, so `/api/tiers`
+   * is gone rather than kept answering for a shape nothing reads. */
+  it('has no tier routes', async () => {
+    const res = await as(h.app, ladderOrg, { method: 'POST', url: '/api/tiers', payload: {} })
+    expect(res.statusCode).toBe(404)
   })
 
-  it('renaming a tier carries the rules and the default with it', async () => {
+  it('the routing settings replace the default list, in the order given', async () => {
     const state = await draft(ladderOrg)
-    const t3 = (state.rows.tiers as any[]).find((t) => t.tierId === 't3')
     const res = await as(h.app, ladderOrg, {
       method: 'POST',
-      url: `/api/tiers/${t3.id}`,
-      payload: { tierId: 'top', options: [{ model: 'claude-opus-5' }] },
+      url: '/api/routing',
+      payload: { ...settingsOf(state), defaultModels: ['claude-sonnet-5', 'claude-opus-5'] },
     })
     expect(res.statusCode).toBe(200)
-
     const after = await draft(ladderOrg)
-    expect(after.compiled.routing.default_tier).toBe('top')
-    expect(after.compiled.routing.rules.some((r: any) => r.tier === 't3')).toBe(false)
-    expect(after.compiled.routing.rules.some((r: any) => r.tier === 'top')).toBe(true)
+    expect(after.compiled.routing.default).toEqual(['claude-sonnet-5', 'claude-opus-5'])
+    expect(after.rows.defaultModels.map((m) => m.model)).toEqual(['claude-sonnet-5', 'claude-opus-5'])
   })
 
-  it('refuses a rule that matches on nothing', async () => {
-    const res = await as(h.app, ladderOrg, { method: 'POST', url: '/api/rules', payload: { tierId: 't1' } })
-    expect(res.statusCode).toBe(400)
+  it("a rule's models are replaced in the order given", async () => {
+    const created = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/rules',
+      payload: { models: ['claude-haiku-4-5'], matches: [{ signalName: 'task_type', patterns: ['other'] }] },
+    })
+    expect(created.statusCode).toBe(201)
+    const id = (created.json() as { id: string }).id
+    const updated = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: `/api/rules/${id}`,
+      payload: {
+        models: ['claude-sonnet-5', 'claude-haiku-4-5'],
+        matches: [{ signalName: 'task_type', patterns: ['other'] }],
+      },
+    })
+    expect(updated.statusCode).toBe(200)
+    const rule = (await draft(ladderOrg)).compiled.routing.rules.find((r: any) => r.match.task_type?.[0] === 'other')
+    expect(rule.models).toEqual(['claude-sonnet-5', 'claude-haiku-4-5'])
+    await as(h.app, ladderOrg, { method: 'POST', url: `/api/rules/${id}/delete`, payload: {} })
+  })
+
+  it('refuses a rule that matches on nothing, names no model, or names one twice', async () => {
+    const empty = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/rules',
+      payload: { models: ['claude-haiku-4-5'] },
+    })
+    expect(empty.statusCode).toBe(400)
+    const match = [{ signalName: 'complexity', patterns: ['trivial'] }]
+    for (const models of [[], ['claude-haiku-4-5', 'claude-haiku-4-5']]) {
+      const res = await as(h.app, ladderOrg, { method: 'POST', url: '/api/rules', payload: { models, matches: match } })
+      expect(res.statusCode, JSON.stringify(models)).toBe(400)
+    }
   })
 
   it('refuses a rule on a signal the organization has not defined', async () => {
     const res = await as(h.app, ladderOrg, {
       method: 'POST',
       url: '/api/rules',
-      payload: { tierId: 't1', matches: [{ signalName: 'repo', patterns: ['acme/api'] }] },
+      payload: { models: ['claude-haiku-4-5'], matches: [{ signalName: 'repo', patterns: ['acme/api'] }] },
     })
     expect(res.statusCode).toBe(409)
     expect((res.json() as { error: string }).error).toMatch(/signal this document does not define/)
@@ -375,7 +413,7 @@ describe('routing and the platform template', () => {
     const rule = await as(h.app, ladderOrg, {
       method: 'POST',
       url: '/api/rules',
-      payload: { tierId: 't1', matches: [{ signalName: 'repo', patterns: ['acme/infra'] }] },
+      payload: { models: ['claude-haiku-4-5'], matches: [{ signalName: 'repo', patterns: ['acme/infra'] }] },
     })
     expect(rule.statusCode).toBe(201)
     const state = await draft(ladderOrg)
@@ -397,7 +435,7 @@ describe('routing and the platform template', () => {
     const rule = await as(h.app, ladderOrg, {
       method: 'POST',
       url: '/api/rules',
-      payload: { tierId: 't1', matches: [{ signalName: 'complexity', patterns: ['not-enough-data'] }] },
+      payload: { models: ['claude-haiku-4-5'], matches: [{ signalName: 'complexity', patterns: ['not-enough-data'] }] },
     })
     expect(rule.statusCode).toBe(201)
     const state = await draft(ladderOrg)
@@ -433,7 +471,7 @@ describe('routing and the platform template', () => {
 
   // Null is "not chosen", which the gateway's compiler resolves at publish.
   it('stores subscriptions-first, and null leaves it to the compiler', async () => {
-    const saved = (await draft(ladderOrg)).rows.routing
+    const saved = settingsOf(await draft(ladderOrg))
     expect(saved.useSubscriptionModelsFirst).toBeNull()
     expect((await draft(ladderOrg)).compiled.routing).not.toHaveProperty('use_subscription_models_first')
 
@@ -459,7 +497,7 @@ describe('routing and the platform template', () => {
   // docs/classifier-not-enough-data.md §3: re-runs are always on, and an
   // organization only moves the numbers -- either one, or both.
   it('stores the re-run schedule, and compiles what was changed onto the classifier', async () => {
-    const saved = (await draft(ladderOrg)).rows.routing
+    const saved = settingsOf(await draft(ladderOrg))
     expect(saved.classifierRecheckEvery).toBeNull()
     const classified = { ...saved, classifierModel: 'anthropic/claude-haiku-4-5' }
 
@@ -534,17 +572,16 @@ describe('publishing', () => {
       ok: false,
       errors: [
         {
-          kind: 'ModelInTwoTiers',
-          message: 'routing: model `x` is in both tier `t1` and tier `t3`',
+          kind: 'DuplicateListModel',
+          message: "routing: rule 0's `models` lists model `x` twice",
+          rule: 0,
           model: 'x',
-          first: 't1',
-          second: 't3',
         },
       ],
     }
     const res = await as(h.app, pub, { method: 'POST', url: '/api/config/publish', payload: {} })
     expect(res.statusCode).toBe(422)
-    expect((res.json() as { errors: { kind: string }[] }).errors[0]!.kind).toBe('ModelInTwoTiers')
+    expect((res.json() as { errors: { kind: string }[] }).errors[0]!.kind).toBe('DuplicateListModel')
 
     // A version row the gateway cannot load is not merely useless -- it is a
     // rollback target somebody will reach for.
@@ -618,7 +655,7 @@ describe('publishing', () => {
 })
 
 describe('configuration does not cross between organizations', () => {
-  it('a foreign provider, tier and rule id are all 404', async () => {
+  it('a foreign provider and rule id are all 404', async () => {
     const providerId = await addProvider(owner, 'private')
     const state = await draft(owner)
     expect((state.rows.providers as any[]).some((p) => p.id === providerId)).toBe(true)

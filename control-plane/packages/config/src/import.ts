@@ -10,8 +10,8 @@
  * touch a form would publish over the paste without being told.
  *
  * **This decides nothing about whether a configuration is acceptable.** Every
- * invariant -- a model in at most one tier, comparable rules, a tier naming a
- * servable model -- is the Rust validator's, and the import route calls it
+ * invariant -- a list naming each model once, comparable rules, a list naming
+ * a servable model -- is the Rust validator's, and the import route calls it
  * before committing. What this file decides is narrower and is a property of
  * *this database*: whether each field in the document has somewhere to go.
  *
@@ -103,12 +103,9 @@ const aliasEntry = z
   })
   .strict()
 
-const tierEntry = z
-  .object({
-    id: identifier,
-    options: z.array(z.object({ model: modelName }).strict()).min(1, 'a tier with no model cannot serve anything'),
-  })
-  .strict()
+/** An ordered list of models. A model listed twice is the validator's to
+ * refuse, with the list named. */
+const modelList = (empty: string) => z.array(modelName).min(1, empty)
 
 function ruleEntry(vocabulary: Vocabulary) {
   const known = new Set(vocabulary.harness_prompt)
@@ -116,7 +113,7 @@ function ruleEntry(vocabulary: Vocabulary) {
     .string()
     .trim()
     .min(1)
-    .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
+    .refine((v) => v !== '*', 'a bare `*` matches everything; `default` is where that belongs')
     .refine(
       (v) => (v.endsWith('*') ? vocabulary.harness_prompt.some((n) => n.startsWith(v.slice(0, -1))) : known.has(v)),
       'not a harness prompt this gateway knows',
@@ -130,11 +127,11 @@ function ruleEntry(vocabulary: Vocabulary) {
     .trim()
     .min(1)
     .max(200)
-    .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
+    .refine((v) => v !== '*', 'a bare `*` matches everything; `default` is where that belongs')
   return z
     .object({
       match: z.object({ harness_prompt: z.array(harnessPrompt).optional() }).catchall(z.array(signalPattern)),
-      tier: identifier,
+      models: modelList('a rule with no model cannot serve anything'),
     })
     .strict()
 }
@@ -170,16 +167,21 @@ const signalEntry = z
 const fallbackEntry = z.enum(['none', 'same_billing', 'any'])
 
 /**
- * `routing:`, which carries two things stored apart: the ladder, and the
- * bare-alias fallback policy. A block holding only the policy leaves the ladder
+ * `routing:`, which carries two things stored apart: the lists, and the
+ * bare-alias fallback policy. A block holding only the policy leaves the lists
  * alone -- that is how a typed document that does not route says it -- so
- * `model_id` and `default_tier` are optional here and required together below.
+ * `model_id` and `default` are optional here and required together below.
+ *
+ * `rank_prices` is accepted and set aside: a published snapshot carries one,
+ * and publishing writes it afresh from the price table, so there is nothing
+ * for a row to hold.
  */
 function routingEntry(vocabulary: Vocabulary) {
   return z
     .object({
       model_id: identifier.optional(),
-      default_tier: identifier.optional(),
+      default: modelList('the default needs a model: it is where everything nothing else decides goes').optional(),
+      rank_prices: z.record(z.string(), z.number()).optional(),
       bare_alias_fallback: fallbackEntry.optional(),
       horizon_calls: z.number().int().positive().max(1_000).optional(),
       output_tokens_per_call: z.number().int().positive().max(1_000_000).optional(),
@@ -191,7 +193,6 @@ function routingEntry(vocabulary: Vocabulary) {
         .max(24 * 60 * 60 * 1000)
         .optional(),
       use_subscription_models_first: z.boolean().optional(),
-      tiers: z.array(tierEntry).default([]),
       rules: z.array(ruleEntry(vocabulary)).default([]),
     })
     .strict()
@@ -256,7 +257,8 @@ export interface ImportedAlias {
 
 export interface ImportedRouting {
   modelId: string
-  defaultTier: string
+  /** `routing.default`, in fallback order. */
+  defaultModels: string[]
   horizonCalls: number
   outputTokensPerCall: number
   switchThresholdUsd: number
@@ -271,9 +273,9 @@ export interface ImportedRouting {
   /** Null is the gateway's own number. See migration 013. */
   classifierRecheckEvery: number | null
   classifierRecheckMax: number | null
-  tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
   rules: Array<{
-    tierId: string
+    /** In fallback order. */
+    models: string[]
     matchHarnessPrompt: string[]
     matches: Array<{ signalName: string; patterns: string[] }>
   }>
@@ -296,7 +298,7 @@ export interface ImportedSignal {
  * What a document asks for.
  *
  * **A section that is absent is left alone, not emptied.** Pasting only
- * `routing:` replaces the ladder and keeps the providers; pasting only
+ * `routing:` replaces routing and keeps the providers; pasting only
  * `providers:` does the reverse. Within a section the list *is* the state, so
  * a provider missing from a `providers:` block is a provider being removed --
  * that is what makes a document a document rather than a patch.
@@ -393,6 +395,33 @@ function refuseCredentialBlocks(document: unknown): void {
 }
 
 /**
+ * Refuse a `routing:` block in the tiered shape before the schema calls its
+ * keys unknown, and say what replaced them (docs/tierless-routing.md).
+ *
+ * Not converted: a ladder's order was its rank and lists are ranked by price,
+ * so the same document read as lists can route differently, and whoever
+ * pastes it should see that rather than have it decided for them.
+ */
+function refuseTieredRouting(document: unknown): void {
+  if (typeof document !== 'object' || document === null) return
+  const routing = (document as Record<string, unknown>).routing
+  if (typeof routing !== 'object' || routing === null) return
+  const block = routing as Record<string, unknown>
+  const rules = Array.isArray(block.rules) ? block.rules : []
+  const ruleWithTier = rules.findIndex((rule) => typeof rule === 'object' && rule !== null && 'tier' in rule)
+  const field = 'tiers' in block ? 'tiers' : 'default_tier' in block ? 'default_tier' : null
+  if (field === null && ruleWithTier === -1) return
+  throw new ImportRefused(
+    'routing: this document is in the tiered shape, which the gateway no longer reads. Rules name ' +
+      "their models now: replace each rule's `tier:` with `models:` (that tier's options, in order), " +
+      "replace `default_tier:` with `default:` (the default tier's options, in order), and remove " +
+      '`tiers:`. A model is ranked by its output price, written at publish, so check where each ' +
+      'escalation and downgrade lands.',
+    field !== null ? `routing.${field}` : `routing.rules.${ruleWithTier}.tier`,
+  )
+}
+
+/**
  * A parsed document to the rows it asks for, or a refusal naming the field.
  *
  * Pure: no database handle, no network. The caller decides what to do with the
@@ -400,6 +429,7 @@ function refuseCredentialBlocks(document: unknown): void {
  */
 export function planImport(rawDocument: unknown, vocabulary: Vocabulary): ImportPlan {
   refuseCredentialBlocks(rawDocument)
+  refuseTieredRouting(rawDocument)
   const { document, named } = stripCredentialPointers(rawDocument)
 
   const parsed = documentSchema(vocabulary).safeParse(document)
@@ -456,33 +486,32 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
   const statesLadder =
     ladder !== undefined &&
     (ladder.model_id !== undefined ||
-      ladder.default_tier !== undefined ||
-      ladder.tiers.length > 0 ||
+      ladder.default !== undefined ||
       ladder.rules.length > 0 ||
       ladder.horizon_calls !== undefined ||
       ladder.output_tokens_per_call !== undefined ||
       ladder.switch_threshold_usd !== undefined ||
       ladder.health_cooldown_ms !== undefined ||
       ladder.use_subscription_models_first !== undefined)
-  if (statesLadder && (ladder!.model_id === undefined || ladder!.default_tier === undefined)) {
+  if (statesLadder && (ladder!.model_id === undefined || ladder!.default === undefined)) {
     throw new ImportRefused(
-      'routing: a ladder needs both `model_id` and `default_tier`. A `routing:` block holding only ' +
-        '`bare_alias_fallback` sets that and leaves the ladder alone.',
+      'routing: routing needs both `model_id` and `default`. A `routing:` block holding only ' +
+        '`bare_alias_fallback` sets that and leaves routing alone.',
       'routing',
     )
   }
   if (doc.signals && !statesLadder) {
     throw new ImportRefused(
-      'a `signals:` block needs a routing ladder in the same document: signals are what rules ' +
+      'a `signals:` block needs routing in the same document: signals are what rules ' +
         'match on and what the classifier answers, and both live with routing.',
       'signals',
     )
   }
   if (doc.classifier && !statesLadder) {
     throw new ImportRefused(
-      'a `classifier:` block needs a routing ladder in the same document: the classifier is ' +
+      'a `classifier:` block needs routing in the same document: the classifier is ' +
         'stored on the routing row, because an organization has at most one and it is what routing ' +
-        'calls to decide a tier.',
+        'calls to decide which rule applies.',
       'classifier',
     )
   }
@@ -490,7 +519,7 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
   const routing: ImportedRouting | null = statesLadder
     ? {
         modelId: ladder!.model_id!,
-        defaultTier: ladder!.default_tier!,
+        defaultModels: ladder!.default!,
         horizonCalls: ladder!.horizon_calls ?? ROUTING_DEFAULTS.horizonCalls,
         outputTokensPerCall: ladder!.output_tokens_per_call ?? ROUTING_DEFAULTS.outputTokensPerCall,
         switchThresholdUsd: ladder!.switch_threshold_usd ?? ROUTING_DEFAULTS.switchThresholdUsd,
@@ -503,14 +532,10 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         useSubscriptionModelsFirst: ladder!.use_subscription_models_first ?? null,
         classifierRecheckEvery: doc.classifier?.recheck?.every ?? null,
         classifierRecheckMax: doc.classifier?.recheck?.max ?? null,
-        tiers: ladder!.tiers.map((tier) => ({
-          tierId: tier.id,
-          options: tier.options.map((option) => ({ model: option.model })),
-        })),
         rules: ladder!.rules.map((rule) => {
           const { harness_prompt, ...signals } = rule.match
           return {
-            tierId: rule.tier,
+            models: rule.models,
             matchHarnessPrompt: harness_prompt ?? [],
             matches: Object.entries(signals)
               .filter(([, patterns]) => patterns.length > 0)

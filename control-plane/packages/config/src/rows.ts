@@ -79,16 +79,15 @@ export interface AliasRow {
   options: Array<{ model: string; position: number }>
 }
 
-export interface TierOptionRow {
+/**
+ * A model in a list -- a rule's, or the default -- at its place in the
+ * fallback order. The order is only the fallback order: a model's rank is its
+ * output price, which the gateway's compiler writes at publish
+ * (docs/tierless-routing.md).
+ */
+export interface ListModelRow {
   model: string
   position: number
-}
-
-export interface TierRow {
-  id: string
-  tierId: string
-  position: number
-  options: TierOptionRow[]
 }
 
 /** Whether the classifier is asked as an LLM or as a decision model. */
@@ -130,7 +129,8 @@ export interface RuleMatchRow {
 
 export interface RuleRow {
   id: string
-  tierId: string
+  /** The models this rule routes to, in fallback order. */
+  models: ListModelRow[]
   /** Still its own field: derived by the gateway, not defined by anyone. */
   matchHarnessPrompt: string[]
   matches: RuleMatchRow[]
@@ -139,7 +139,6 @@ export interface RuleRow {
 
 export interface RoutingRow {
   modelId: string
-  defaultTier: string
   horizonCalls: number
   outputTokensPerCall: number
   switchThresholdUsd: number
@@ -168,7 +167,9 @@ export interface ConfigRows {
   bareAliasFallback: BareAliasFallback
   /** Null when this organization has not enabled routing. */
   routing: RoutingRow | null
-  tiers: TierRow[]
+  /** `routing.default`: where everything goes that nothing else decides, in
+   * fallback order. Empty when this organization has not enabled routing. */
+  defaultModels: ListModelRow[]
   rules: RuleRow[]
   /** Empty when this organization has not enabled routing. */
   signals: SignalRow[]

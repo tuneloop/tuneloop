@@ -1,8 +1,9 @@
 /**
- * The tier ladder and the rules that pick a tier.
+ * The rules, the models each one names, and the default list
+ * (docs/tierless-routing.md -- there is no tier ladder).
  *
  * The banner at the top is the one piece of policy this screen states out loud:
- * an organization starts on the platform's ladder, and the first edit forks it.
+ * an organization starts on the platform's routing, and the first edit forks it.
  * `docs/control-plane.md` asks for that to be said rather than discovered,
  * because the consequence is that the organization stops receiving platform
  * updates — and silently re-adopting one later would re-route a tenant's
@@ -12,11 +13,11 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { ArrowRight, ChevronRight, Pencil, Plus } from 'lucide-react'
 import {
   config,
+  type Draft,
   type ProviderRow,
   type RoutingRow,
   type RuleRow,
   type SignalRow,
-  type TierRow,
   type Vocabulary,
 } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -34,7 +35,43 @@ import { isReady, typeOf } from '@/lib/providers'
 import { cn } from '@/lib/utils'
 
 /** The sections that open for editing. One at a time: the rest stay readable. */
-type SectionKey = 'rules' | 'tiers' | 'signals' | 'classifier' | 'settings'
+type SectionKey = 'rules' | 'default' | 'signals' | 'classifier' | 'settings'
+
+/** The routing row with its default list beside it: what `/api/routing` takes,
+ * though the list lives in its own table. */
+type RoutingSettingsRow = RoutingRow & { defaultModels: string[] }
+
+/** Each listed model's rank: its output price in USD per million tokens. */
+type Ranks = Record<string, number>
+
+/**
+ * The rank prices from the last check the gateway accepted.
+ *
+ * Rank is each model's output price, which only the gateway's compiler can
+ * read -- the price table ships in its binary -- so this asks for a dry run of
+ * the draft whenever the draft changes and keeps the `rank_prices` of the last
+ * one accepted. A refusal keeps the previous numbers rather than blanking
+ * them: the draft is often invalid for a moment while it is being edited.
+ */
+function useRankPrices(draft: Draft | null): Ranks {
+  const [ranks, setRanks] = useState<Ranks>({})
+  const key = draft?.rows.routing ? JSON.stringify(draft.compiled) : null
+  useEffect(() => {
+    if (key === null) return
+    let live = true
+    config
+      .validate()
+      .then((report) => {
+        const prices = (report.compiled as { routing?: { rank_prices?: Ranks } } | undefined)?.routing?.rank_prices
+        if (live && report.ok && prices) setRanks(prices)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [key])
+  return ranks
+}
 
 export function Routing() {
   const { me } = useSession()
@@ -42,10 +79,14 @@ export function Routing() {
   const { run, busy, error } = useMutate()
   const [addingSignal, setAddingSignal] = useState(false)
   const [editing, setEditing] = useState<SectionKey | null>(null)
+  const ranks = useRankPrices(draft)
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
 
   if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
-  const routing = draft.rows.routing
+  const routing: RoutingSettingsRow | null = draft.rows.routing && {
+    ...draft.rows.routing,
+    defaultModels: draft.rows.defaultModels.map((m) => m.model),
+  }
 
   if (!routing) {
     return (
@@ -56,7 +97,8 @@ export function Routing() {
             <CardTitle>Routing is off</CardTitle>
             <CardDescription>
               With no routing there is no id meaning "choose for me", and every request is served the model it names.
-              Turning it on copies the platform's ladder into this organization; you can change it afterwards.
+              Turning it on copies the platform's rules and default into this organization; you can change them
+              afterwards.
             </CardDescription>
           </CardHeader>
           <CardBody>
@@ -69,8 +111,8 @@ export function Routing() {
     )
   }
 
-  const tierNames = draft.rows.tiers.map((t) => t.tierId)
   const reach = modelReach(draft.rows.providers, vocabulary)
+  const choices = modelChoices(draft.rows.providers, vocabulary)
   const toggle = (key: SectionKey) => setEditing((open) => (open === key ? null : key))
   const editButton = (key: SectionKey) => canEdit && <EditToggle open={editing === key} onClick={() => toggle(key)} />
 
@@ -82,7 +124,6 @@ export function Routing() {
       <RoutingHeader
         routing={routing}
         rules={draft.rows.rules.length}
-        tiers={draft.rows.tiers.length}
         signals={draft.rows.signals}
         canEdit={canEdit}
         busy={busy}
@@ -91,15 +132,15 @@ export function Routing() {
 
       {draft.routingSource === 'template' && (
         <Alert tone="info">
-          This ladder is the platform's default (template v{draft.templateVersion ?? '?'}), copied in unchanged.{' '}
-          <strong>The first change you make forks it</strong> — after that this organization keeps its own ladder and no
-          longer picks up platform updates.
+          This routing is the platform's default (template v{draft.templateVersion ?? '?'}), copied in unchanged.{' '}
+          <strong>The first change you make forks it</strong> — after that this organization keeps its own routing and
+          no longer picks up platform updates.
         </Alert>
       )}
 
       {/* Each section before the ones that use it: the signals and classifier
-          the rules read, the tiers the rules pick, then the rules. Settings
-          last; it is the least often touched. */}
+          the rules read, then the rules and the default they fall through to.
+          Settings last; it is the least often touched. */}
       <Section
         id="routing-signals"
         title="Signals"
@@ -196,45 +237,9 @@ export function Routing() {
       )}
 
       <Section
-        id="routing-tiers"
-        title="Tiers"
-        description="Tiers are ordered, from lower model capability to higher. Each tier tries its models in order."
-        editing={editing === 'tiers'}
-        actions={editButton('tiers')}
-      >
-        {editing === 'tiers' ? (
-          // One grid under every row, so the columns line up from tier to tier
-          // and into the new-tier form, whatever each row's buttons measure.
-          <div className="grid gap-3 px-5 pb-5 sm:grid-cols-[8rem_minmax(0,1fr)_auto]">
-            <p className="col-span-full text-[13px] text-muted-fg">
-              Models are <span className="font-mono">provider/model</span> ids, comma separated, in fallback order.
-            </p>
-            {draft.rows.tiers.map((tier) => (
-              <TierEditor
-                key={tier.id}
-                tier={tier}
-                choices={tierChoices(draft.rows.providers, vocabulary, draft.rows.tiers, tier.id)}
-                canEdit={canEdit}
-                busy={busy}
-                onSave={(body) => void run(() => config.updateTier(tier.id, body))}
-                onDelete={() => void run(() => config.deleteTier(tier.id))}
-              />
-            ))}
-            <NewTier
-              choices={tierChoices(draft.rows.providers, vocabulary, draft.rows.tiers, null)}
-              busy={busy}
-              onCreate={(body) => run(() => config.createTier(body))}
-            />
-          </div>
-        ) : (
-          <TiersView tiers={draft.rows.tiers} defaultTier={routing.defaultTier} reach={reach} />
-        )}
-      </Section>
-
-      <Section
         id="routing-rules"
         title="Rules"
-        description="Checked top to bottom; the first match wins."
+        description="The narrowest rule a turn matches names the models to try, in order. Moving between models is an escalation or a downgrade by their output price."
         editing={editing === 'rules'}
         actions={editButton('rules')}
       >
@@ -244,7 +249,7 @@ export function Routing() {
               <RuleEditor
                 key={rule.id}
                 rule={rule}
-                tiers={tierNames}
+                choices={choices}
                 signals={draft.rows.signals}
                 vocabulary={vocabulary}
                 canEdit={canEdit}
@@ -253,9 +258,9 @@ export function Routing() {
                 onDelete={() => void run(() => config.deleteRule(rule.id))}
               />
             ))}
-            {vocabulary && tierNames.length > 0 && (
+            {vocabulary && (
               <NewRule
-                tiers={tierNames}
+                choices={choices}
                 signals={draft.rows.signals}
                 vocabulary={vocabulary}
                 busy={busy}
@@ -264,7 +269,34 @@ export function Routing() {
             )}
           </div>
         ) : (
-          <RulesView rules={draft.rows.rules} defaultTier={routing.defaultTier} />
+          <RulesView rules={draft.rows.rules} reach={reach} ranks={ranks} />
+        )}
+      </Section>
+
+      <Section
+        id="routing-default"
+        title="Default"
+        description="Where every turn goes that no rule decides: an unmatched label, no label, or a classifier that did not answer. The safe choice, not the cheap one."
+        editing={editing === 'default'}
+        actions={editButton('default')}
+      >
+        {editing === 'default' ? (
+          <div className="px-5 pb-5">
+            <DefaultEditor
+              // Remounted when the saved list changes, so the field never holds
+              // one list while the row says another.
+              key={routing.defaultModels.join()}
+              models={routing.defaultModels}
+              choices={choices}
+              canEdit={canEdit}
+              busy={busy}
+              onSave={(defaultModels) => void run(() => config.updateRouting(fullRouting(routing, { defaultModels })))}
+            />
+          </div>
+        ) : (
+          <div className="border-t border-border px-5 py-3.5">
+            <ListChain models={routing.defaultModels} reach={reach} ranks={ranks} />
+          </div>
         )}
       </Section>
 
@@ -276,7 +308,6 @@ export function Routing() {
           <RoutingSettings
             key={JSON.stringify(settingsValue(routing))}
             routing={routing}
-            tierNames={tierNames}
             canEdit={canEdit}
             busy={busy}
             onDone={() => setEditing(null)}
@@ -359,17 +390,14 @@ function Value({ children, plain }: { children: ReactNode; plain?: boolean }) {
   )
 }
 
-/** "Then": between fallbacks in a tier, and from a rule to the tier it picks. */
+/** "Then": between fallbacks in a list, and from a rule to the models it names. */
 function Arrow() {
   return <ArrowRight size={16} strokeWidth={2.25} aria-hidden className="flex-none text-muted-fg" />
 }
 
-function TierTag({ tier }: { tier: string }) {
-  return (
-    <span className="inline-block rounded-tag bg-tint-success px-1.5 text-[11.5px] font-semibold text-primary">
-      {tier}
-    </span>
-  )
+/** `25` → "$25/M": a rank price, per million output tokens. */
+function perMillion(usd: number): string {
+  return `$${Number(usd.toFixed(3))}/M`
 }
 
 /** `1200` → "1.2 s"; the gateway stores milliseconds, people read seconds. */
@@ -385,15 +413,13 @@ function seconds(ms: number): string {
 function RoutingHeader({
   routing,
   rules,
-  tiers,
   signals,
   canEdit,
   busy,
   onDisable,
 }: {
-  routing: RoutingRow
+  routing: RoutingSettingsRow
   rules: number
-  tiers: number
   signals: SignalRow[]
   canEdit: boolean
   busy: boolean
@@ -431,13 +457,13 @@ function RoutingHeader({
     {
       label: 'Match a rule',
       target: 'routing-rules',
-      body: (
-        <>
-          The first matching rule picks a tier; none → <TierTag tier={routing.defaultTier} />
-        </>
-      ),
+      body: <>The narrowest matching rule names its models; none → the default</>,
     },
-    { label: 'Try the tier', target: 'routing-tiers', body: 'Its models in order, until one answers' },
+    {
+      label: 'Try the models',
+      target: 'routing-default',
+      body: 'In order, until one answers. A move to a dearer model is always taken; to a cheaper one, when it pays',
+    },
   ]
 
   return (
@@ -447,7 +473,7 @@ function RoutingHeader({
           <h1 className="text-[22px] leading-tight">Routing</h1>
           <p className="mt-1 text-[13px] text-muted-fg">
             Clients asking for <Value>{routing.modelId}</Value> are routed · {rules === 1 ? '1 rule' : `${rules} rules`}{' '}
-            · {tiers === 1 ? '1 tier' : `${tiers} tiers`} · default {routing.defaultTier}
+            · default {routing.defaultModels.map((m) => modelName(splitModel(m).model)).join(' → ') || 'none'}
           </p>
         </div>
         <div className="ml-auto flex items-center gap-1.5">
@@ -504,9 +530,10 @@ function either(values: string[]): ReactNode {
   ))
 }
 
-/** Each rule as a sentence, numbered in the order they are checked, then the fall-through. */
-function RulesView({ rules, defaultTier }: { rules: RuleRow[]; defaultTier: string }) {
-  const row = 'grid grid-cols-[1.75rem_1fr_auto] items-center gap-3 border-t border-border px-5 py-2.5 text-[13.5px]'
+/** Each rule as a sentence and the models it names, numbered in file order. */
+function RulesView({ rules, reach, ranks }: { rules: RuleRow[]; reach: Reach; ranks: Ranks }) {
+  const row =
+    'grid grid-cols-[1.75rem_1fr] items-center gap-x-3 gap-y-2 border-t border-border px-5 py-2.5 text-[13.5px] lg:grid-cols-[1.75rem_minmax(0,1fr)_minmax(0,1.4fr)]'
   const number = 'grid size-[22px] place-items-center rounded-full bg-muted text-[11.5px] font-semibold text-muted-fg'
   return (
     <ol>
@@ -533,17 +560,20 @@ function RulesView({ rules, defaultTier }: { rules: RuleRow[]; defaultTier: stri
                 ))
               )}
             </span>
-            <span className="flex items-center gap-2 text-subtle">
-              <Arrow /> <TierTag tier={rule.tierId} />
-            </span>
+            <div className="col-start-2 flex min-w-0 items-center gap-2 lg:col-start-3">
+              <Arrow />
+              <ListChain models={rule.models.map((m) => m.model)} reach={reach} ranks={ranks} compact />
+            </div>
           </li>
         )
       })}
       <li className={cn(row, 'rounded-b-panel bg-bg/60 text-muted-fg')}>
         <span className={number}>–</span>
-        <span>{rules.length === 0 ? 'Every turn' : 'Otherwise, or when the classifier times out'}</span>
-        <span className="flex items-center gap-2 text-subtle">
-          <Arrow /> <TierTag tier={defaultTier} />
+        <span>
+          {rules.length === 0 ? 'Every turn' : 'Otherwise, or when the classifier times out'} → the{' '}
+          <a href="#routing-default" className="underline decoration-dotted underline-offset-2">
+            default
+          </a>
         </span>
       </li>
     </ol>
@@ -617,96 +647,81 @@ function ScrollRow({ children }: { children: ReactNode }) {
 }
 
 /**
- * The ladder. Each tier is a fallback chain: numbered tiles in the order the
- * gateway tries them, the first choice picked out, each tile naming the model
- * and the account that serves it, with that account's readiness as the dot.
- * A tier where no tile can serve is said out loud -- traffic the rules send
- * there has nowhere to go.
+ * One list as a fallback chain: numbered tiles in the order the gateway tries
+ * them, the first choice picked out, each tile naming the model, the account
+ * that serves it with that account's readiness as the dot, and its rank price
+ * from the last check -- so the order the router compares models in is on the
+ * screen, not only the order they are tried in. A list where no tile can serve
+ * is said out loud: traffic sent there has nowhere to go.
  */
-function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTier: string; reach: Reach }) {
-  if (tiers.length === 0) {
-    return <p className="border-t border-border px-5 py-4 text-sm text-muted-fg">No tiers yet. Edit to add one.</p>
-  }
+function ListChain({
+  models,
+  reach,
+  ranks,
+  compact = false,
+}: {
+  models: string[]
+  reach: Reach
+  ranks: Ranks
+  /** Inside a rule's row: no stranded sentence of its own. */
+  compact?: boolean
+}) {
+  const options = models.map((ref) => ({ ...splitModel(ref), ref }))
+  const blocked = reach ? [...new Set(options.filter((o) => !reach(o.provider)).map((o) => o.provider))] : []
+  const stranded = reach !== null && options.length > 0 && options.every((o) => !reach(o.provider))
   return (
-    <div>
-      {tiers.map((tier, i) => {
-        const options = tier.options.map((o) => ({ ...splitModel(o.model), ref: o.model }))
-        const blocked = reach ? [...new Set(options.filter((o) => !reach(o.provider)).map((o) => o.provider))] : []
-        const stranded = reach !== null && options.length > 0 && options.every((o) => !reach(o.provider))
-        const note =
-          tier.tierId === defaultTier
-            ? 'default'
-            : i === 0
-              ? 'least capable'
-              : i === tiers.length - 1
-                ? 'most capable'
-                : null
-        return (
-          <div
-            key={tier.id}
-            className="grid gap-x-5 gap-y-2.5 border-t border-border px-5 py-3.5 sm:grid-cols-[6.5rem_minmax(0,1fr)]"
-          >
-            <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-1 sm:pt-1">
-              <TierTag tier={tier.tierId} />
-              <span className="flex flex-col text-[11.5px] leading-snug text-subtle">
-                {note && <span className="text-muted-fg">{note}</span>}
-                <span>{options.length === 1 ? '1 model' : `${options.length} models`}</span>
-              </span>
-            </div>
-
-            <ScrollRow>
-              <ol className="flex w-max items-center gap-1.5 pb-1">
-                {options.map((o, j) => {
-                  const ok = reach ? reach(o.provider) : true
-                  return (
-                    <li key={o.ref} className="flex flex-none items-center gap-1.5">
-                      {j > 0 && <Arrow />}
-                      <div
-                        title={ok ? o.ref : `${o.ref}: ${o.provider} needs a credential`}
-                        className={cn(
-                          'flex min-w-[8.5rem] items-start gap-2 rounded-control border px-2.5 py-1.5',
-                          !ok
-                            ? 'border-warn/30 bg-tint-warn/40'
-                            : j === 0
-                              ? 'border-primary/30 bg-tint-success/40'
-                              : 'border-border bg-surface',
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'mt-px grid size-[18px] flex-none place-items-center rounded-full text-[10.5px] font-semibold',
-                            j === 0 && ok ? 'bg-primary text-primary-fg' : 'bg-muted text-muted-fg',
-                          )}
-                        >
-                          {j + 1}
+    <div className="flex min-w-0 flex-col gap-2">
+      <ScrollRow>
+        <ol className="flex w-max items-center gap-1.5 pb-1">
+          {options.map((o, j) => {
+            const ok = reach ? reach(o.provider) : true
+            const rank = ranks[o.ref]
+            return (
+              <li key={o.ref} className="flex flex-none items-center gap-1.5">
+                {j > 0 && <Arrow />}
+                <div
+                  title={ok ? o.ref : `${o.ref}: ${o.provider} needs a credential`}
+                  className={cn(
+                    'flex min-w-[8.5rem] items-start gap-2 rounded-control border px-2.5 py-1.5',
+                    !ok
+                      ? 'border-warn/30 bg-tint-warn/40'
+                      : j === 0
+                        ? 'border-primary/30 bg-tint-success/40'
+                        : 'border-border bg-surface',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'mt-px grid size-[18px] flex-none place-items-center rounded-full text-[10.5px] font-semibold',
+                      j === 0 && ok ? 'bg-primary text-primary-fg' : 'bg-muted text-muted-fg',
+                    )}
+                  >
+                    {j + 1}
+                  </span>
+                  <span className="flex min-w-0 flex-col leading-tight">
+                    <span className="text-[13.5px] font-medium">{modelName(o.model)}</span>
+                    <span className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-muted-fg">
+                      <span aria-hidden className={cn('size-[6px] rounded-full', ok ? 'bg-primary' : 'bg-warn')} />
+                      {o.provider}
+                      {rank !== undefined && (
+                        <span title="Its rank: the output price per million tokens, from the last check">
+                          · {perMillion(rank)}
                         </span>
-                        <span className="flex min-w-0 flex-col leading-tight">
-                          <span className="text-[13.5px] font-medium">{modelName(o.model)}</span>
-                          <span className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-muted-fg">
-                            <span
-                              aria-hidden
-                              className={cn('size-[6px] rounded-full', ok ? 'bg-primary' : 'bg-warn')}
-                            />
-                            {o.provider}
-                          </span>
-                        </span>
-                      </div>
-                    </li>
-                  )
-                })}
-                {options.length === 0 && <li className="text-[13px] text-muted-fg">No models.</li>}
-              </ol>
-            </ScrollRow>
-
-            {stranded && (
-              <p className="rounded-control border border-warn/30 bg-tint-warn/40 px-2.5 py-1.5 text-[12.5px] text-warn sm:col-start-2">
-                No model in {tier.tierId} can serve traffic: {blocked.join(', ')}{' '}
-                {blocked.length === 1 ? 'needs' : 'need'} a credential.
-              </p>
-            )}
-          </div>
-        )
-      })}
+                      )}
+                    </span>
+                  </span>
+                </div>
+              </li>
+            )
+          })}
+          {options.length === 0 && <li className="text-[13px] text-muted-fg">No models.</li>}
+        </ol>
+      </ScrollRow>
+      {stranded && !compact && (
+        <p className="rounded-control border border-warn/30 bg-tint-warn/40 px-2.5 py-1.5 text-[12.5px] text-warn">
+          No model here can serve traffic: {blocked.join(', ')} {blocked.length === 1 ? 'needs' : 'need'} a credential.
+        </p>
+      )}
     </div>
   )
 }
@@ -818,7 +833,7 @@ function ClassifierView({ routing, reach, actions }: { routing: RoutingRow; reac
               <span className="text-muted-fg">None — turns are not labelled</span>
             ),
           ],
-          ['Timeout', `${seconds(routing.classifierTimeoutMs)}, then the default tier`],
+          ['Timeout', `${seconds(routing.classifierTimeoutMs)}, then hold what the session runs on, or the default`],
           ['Re-runs', recheckSummary(routing)],
           ['Prompt', modified ? 'Modified from the platform default' : 'Platform default'],
         ]}
@@ -846,7 +861,6 @@ function SettingsView({ routing, actions }: { routing: RoutingRow; actions: Reac
       <Facts
         rows={[
           ['Routed model id', <Value>{routing.modelId}</Value>],
-          ['Default tier', <TierTag tier={routing.defaultTier} />],
           ['Subscriptions first', SUBSCRIPTION_CHOICES[subscriptionChoice(routing.useSubscriptionModelsFirst)]],
           ['Health cooldown', seconds(routing.healthCooldownMs)],
           ['Horizon · threshold', `${routing.horizonCalls} calls · $${routing.switchThresholdUsd}`],
@@ -858,15 +872,15 @@ function SettingsView({ routing, actions }: { routing: RoutingRow; actions: Reac
 }
 
 /**
- * `/api/routing` replaces the whole row, and a field it is not sent takes its
- * default. Settings and Classifier each edit part of that row, so each sends
- * the other's fields as saved -- without that, saving Settings would send no
- * classifier model and switch the classifier off.
+ * `/api/routing` replaces the whole row and the default list, and a field it is
+ * not sent takes its default. Settings, Classifier and Default each edit part
+ * of it, so each sends the others' fields as saved -- without that, saving
+ * Settings would send no classifier model and switch the classifier off.
  */
-function fullRouting(routing: RoutingRow, changes: Partial<RoutingRow>) {
+function fullRouting(routing: RoutingSettingsRow, changes: Partial<RoutingSettingsRow>) {
   return {
     modelId: routing.modelId,
-    defaultTier: routing.defaultTier,
+    defaultModels: routing.defaultModels,
     horizonCalls: routing.horizonCalls,
     outputTokensPerCall: routing.outputTokensPerCall,
     switchThresholdUsd: routing.switchThresholdUsd,
@@ -905,7 +919,6 @@ function ordinal(n: number): string {
 function settingsValue(routing: RoutingRow): Record<string, string> {
   return {
     modelId: routing.modelId,
-    defaultTier: routing.defaultTier,
     horizonCalls: String(routing.horizonCalls),
     outputTokensPerCall: String(routing.outputTokensPerCall),
     switchThresholdUsd: String(routing.switchThresholdUsd),
@@ -916,14 +929,12 @@ function settingsValue(routing: RoutingRow): Record<string, string> {
 
 function RoutingSettings({
   routing,
-  tierNames,
   canEdit,
   busy,
   onSave,
   onDone,
 }: {
-  routing: RoutingRow
-  tierNames: string[]
+  routing: RoutingSettingsRow
   canEdit: boolean
   busy: boolean
   onSave: (body: unknown) => void
@@ -958,7 +969,6 @@ function RoutingSettings({
             onSave(
               fullRouting(routing, {
                 modelId: String(f.get('modelId')),
-                defaultTier: String(f.get('defaultTier')),
                 horizonCalls: num('horizonCalls', 3),
                 outputTokensPerCall: num('outputTokensPerCall', 350),
                 switchThresholdUsd: num('switchThresholdUsd', 0),
@@ -974,18 +984,8 @@ function RoutingSettings({
             <Input name="modelId" defaultValue={routing.modelId} disabled={!canEdit} />
           </Field>
           <Field
-            label="Default tier"
-            hint="Where a classifier timeout, an unreadable body and a pin miss land. The safe tier, not the cheap one."
-          >
-            <Select name="defaultTier" defaultValue={routing.defaultTier} disabled={!canEdit}>
-              {tierNames.map((t) => (
-                <option key={t}>{t}</option>
-              ))}
-            </Select>
-          </Field>
-          <Field
             label="Subscriptions first"
-            hint="Serve a caller from their own subscription before anything metered: a tier's subscription option goes first, and a tier with none climbs to the nearest one above that has one. Once the subscription is out, the other options serve."
+            hint="Serve a caller from their own subscription before anything metered: the cheapest subscription model any list names, priced at or above the list's own pick. Once the subscription is out, the other models serve."
           >
             <Select
               name="useSubscriptionModelsFirst"
@@ -1052,16 +1052,7 @@ function RoutingSettings({
   )
 }
 
-/**
- * A tier's row spans the list's grid and takes its columns from it. Below `sm`
- * that grid is one column, so the fields stack.
- */
-const TIER_ROW = 'col-span-full grid grid-cols-subgrid items-end gap-y-3 rounded-control border border-border px-3 py-3'
-
-/** Buttons are shorter than inputs; this centres them on the input, not the label. */
-const TIER_ACTIONS = 'flex h-9 items-center gap-1'
-
-/** A tier's models field, as the ids it names. */
+/** A list's models field, as the ids it names. */
 function modelList(models: string): string[] {
   return models
     .split(',')
@@ -1069,27 +1060,14 @@ function modelList(models: string): string[] {
     .filter(Boolean)
 }
 
-function tierBody(name: string, models: string) {
-  return { tierId: name.trim(), options: modelList(models).map((model) => ({ model })) }
-}
-
 /**
- * What a tier's models field offers: every model enabled here that serves
- * traffic, each marked with the tier that already lists it -- a model belongs
- * to one tier, and naming it in a second is refused. `own` is the tier being
- * edited, null for a new one. Empty until the catalog loads, as the
- * classifier's choices are.
+ * What a list's models field offers: every model enabled here that serves
+ * traffic. A model may sit in any number of lists -- its rank is its price,
+ * not where it is listed -- so nothing is marked as taken. Empty until the
+ * catalog loads, as the classifier's choices are.
  */
-function tierChoices(
-  providers: ProviderRow[],
-  vocabulary: Vocabulary | null,
-  tiers: TierRow[],
-  own: string | null,
-): ModelChoice[] {
+function modelChoices(providers: ProviderRow[], vocabulary: Vocabulary | null): ModelChoice[] {
   if (!vocabulary) return []
-  const listedIn = new Map(
-    tiers.filter((t) => t.id !== own).flatMap((t) => t.options.map((o) => [o.model, t.tierId] as const)),
-  )
   const choices: ModelChoice[] = []
   for (const provider of providers) {
     const type = typeOf(vocabulary, provider.providerType)
@@ -1097,114 +1075,49 @@ function tierChoices(
     const ready = isReady(provider, type)
     for (const { modelId } of provider.models) {
       if (type.decision_only_models.includes(modelId)) continue
-      const ref = `${provider.providerKey}/${modelId}`
-      const tier = listedIn.get(ref)
-      choices.push({ ref, note: tier && `in ${tier}`, blocked: !ready })
+      choices.push({ ref: `${provider.providerKey}/${modelId}`, blocked: !ready })
     }
   }
   return choices
 }
 
-function TierEditor({
-  tier,
+/** The default list's one field, in fallback order. */
+function DefaultEditor({
+  models,
   choices,
   canEdit,
   busy,
   onSave,
-  onDelete,
 }: {
-  tier: TierRow
+  models: string[]
   choices: ModelChoice[]
   canEdit: boolean
   busy: boolean
-  onSave: (body: unknown) => void
-  onDelete: () => void
+  onSave: (models: string[]) => void
 }) {
-  const saved = tier.options.map((o) => o.model)
-  const [name, setName] = useState(tier.tierId)
-  const [models, setModels] = useState(saved.join(', '))
+  const [text, setText] = useState(models.join(', '))
   // By the ids named, not the text: spacing, or the separator a pick leaves,
   // changes nothing that would be saved.
-  const dirty = name !== tier.tierId || modelList(models).join() !== saved.join()
-
+  const dirty = modelList(text).join() !== models.join()
   return (
-    <div className={TIER_ROW}>
-      <Field label="Id">
-        <Input value={name} onChange={(e) => setName(e.target.value)} disabled={!canEdit} />
-      </Field>
-      <Field label="Models">
-        <ModelInput list value={models} onChange={setModels} choices={choices} disabled={!canEdit} />
+    <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
+      <Field
+        label="Models"
+        hint="provider/model ids, comma separated, in fallback order. A model may also appear in any rule's list."
+      >
+        <ModelInput list value={text} onChange={setText} choices={choices} disabled={!canEdit} />
       </Field>
       {canEdit && (
-        <div className={TIER_ACTIONS}>
-          <Button size="sm" disabled={busy || !dirty} onClick={() => onSave(tierBody(name, models))}>
+        <div>
+          <Button
+            size="sm"
+            disabled={busy || !dirty || modelList(text).length === 0}
+            onClick={() => onSave(modelList(text))}
+          >
             Save
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={onDelete}>
-            Remove
           </Button>
         </div>
       )}
-    </div>
-  )
-}
-
-/**
- * Closed, a button; open, a row in the list's columns. It closes only once the
- * tier is created, so a refused one keeps what was typed.
- */
-function NewTier({
-  choices,
-  busy,
-  onCreate,
-}: {
-  choices: ModelChoice[]
-  busy: boolean
-  onCreate: (body: unknown) => Promise<boolean>
-}) {
-  const [open, setOpen] = useState(false)
-  const [name, setName] = useState('')
-  const [models, setModels] = useState('')
-
-  if (!open) {
-    return (
-      <div className="col-span-full">
-        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-          + New tier
-        </Button>
-      </div>
-    )
-  }
-
-  const close = () => {
-    setOpen(false)
-    setName('')
-    setModels('')
-  }
-  return (
-    <div className={cn(TIER_ROW, 'border-dashed')}>
-      <Field label="Id">
-        <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="t4" />
-      </Field>
-      <Field label="Models">
-        <ModelInput list value={models} onChange={setModels} choices={choices} placeholder="anthropic/claude-opus-5" />
-      </Field>
-      <div className={TIER_ACTIONS}>
-        <Button
-          size="sm"
-          disabled={busy || !name.trim() || modelList(models).length === 0}
-          onClick={() =>
-            void onCreate(tierBody(name, models)).then((created) => {
-              if (created) close()
-            })
-          }
-        >
-          Add tier
-        </Button>
-        <Button size="sm" variant="ghost" disabled={busy} onClick={close}>
-          Cancel
-        </Button>
-      </div>
     </div>
   )
 }
@@ -1299,7 +1212,8 @@ function PatternInput({
 }
 
 interface RuleValue {
-  tierId: string
+  /** The models field's text: ids, comma separated, in fallback order. */
+  models: string
   matchHarnessPrompt: string[]
   /** Signal name to patterns. An empty list is an unstated dimension. */
   matches: Record<string, string[]>
@@ -1307,7 +1221,7 @@ interface RuleValue {
 
 function ruleValue(rule: RuleRow): RuleValue {
   return {
-    tierId: rule.tierId,
+    models: rule.models.map((m) => m.model).join(', '),
     matchHarnessPrompt: rule.matchHarnessPrompt,
     matches: Object.fromEntries(rule.matches.map((m) => [m.signalName, m.patterns])),
   }
@@ -1315,7 +1229,7 @@ function ruleValue(rule: RuleRow): RuleValue {
 
 function ruleBody(value: RuleValue) {
   return {
-    tierId: value.tierId,
+    models: modelList(value.models),
     matchHarnessPrompt: value.matchHarnessPrompt,
     matches: Object.entries(value.matches)
       .filter(([, patterns]) => patterns.length > 0)
@@ -1328,14 +1242,14 @@ function statesSignal(value: RuleValue): boolean {
 }
 
 function RuleFields({
-  tiers,
+  choices,
   signals,
   vocabulary,
   value,
   onChange,
   disabled,
 }: {
-  tiers: string[]
+  choices: ModelChoice[]
   signals: SignalRow[]
   vocabulary: Vocabulary | null
   value: RuleValue
@@ -1346,19 +1260,16 @@ function RuleFields({
   const set = (name: string, next: string[]) => onChange({ ...value, matches: { ...value.matches, [name]: next } })
   return (
     <div className="flex flex-col gap-3">
-      <div className="w-40">
-        <Field label="Tier">
-          <Select
-            value={value.tierId}
-            disabled={disabled}
-            onChange={(e) => onChange({ ...value, tierId: e.target.value })}
-          >
-            {tiers.map((t) => (
-              <option key={t}>{t}</option>
-            ))}
-          </Select>
-        </Field>
-      </div>
+      <Field label="Models" hint="provider/model ids, comma separated, in fallback order.">
+        <ModelInput
+          list
+          value={value.models}
+          onChange={(models) => onChange({ ...value, models })}
+          choices={choices}
+          disabled={disabled}
+          placeholder="anthropic/claude-haiku-4-5"
+        />
+      </Field>
       {signals.map((signal) =>
         signal.method === 'llm' ? (
           <MatchPicker
@@ -1400,7 +1311,7 @@ function RuleFields({
 
 function RuleEditor({
   rule,
-  tiers,
+  choices,
   signals,
   vocabulary,
   canEdit,
@@ -1409,7 +1320,7 @@ function RuleEditor({
   onDelete,
 }: {
   rule: RuleRow
-  tiers: string[]
+  choices: ModelChoice[]
   signals: SignalRow[]
   vocabulary: Vocabulary | null
   canEdit: boolean
@@ -1421,7 +1332,7 @@ function RuleEditor({
   return (
     <div className="rounded-control border border-border px-3 py-3">
       <RuleFields
-        tiers={tiers}
+        choices={choices}
         signals={signals}
         vocabulary={vocabulary}
         value={value}
@@ -1430,7 +1341,11 @@ function RuleEditor({
       />
       {canEdit && (
         <div className="mt-3 flex gap-1">
-          <Button size="sm" disabled={busy} onClick={() => onSave(ruleBody(value))}>
+          <Button
+            size="sm"
+            disabled={busy || modelList(value.models).length === 0}
+            onClick={() => onSave(ruleBody(value))}
+          >
             Save
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={onDelete}>
@@ -1443,28 +1358,29 @@ function RuleEditor({
 }
 
 function NewRule({
-  tiers,
+  choices,
   signals,
   vocabulary,
   busy,
   onCreate,
 }: {
-  tiers: string[]
+  choices: ModelChoice[]
   signals: SignalRow[]
   vocabulary: Vocabulary
   busy: boolean
   onCreate: (body: unknown) => void
 }) {
-  const blank: RuleValue = { tierId: tiers[0]!, matchHarnessPrompt: [], matches: {} }
+  const blank: RuleValue = { models: '', matchHarnessPrompt: [], matches: {} }
   const [value, setValue] = useState(blank)
   // Remounted after a create, so the header inputs' own text resets too.
   const [generation, setGeneration] = useState(0)
   const empty = value.matchHarnessPrompt.length === 0 && !statesSignal(value)
+  const unlisted = modelList(value.models).length === 0
   return (
     <div className="rounded-control border border-dashed border-border px-3 py-3">
       <RuleFields
         key={generation}
-        tiers={tiers}
+        choices={choices}
         signals={signals}
         vocabulary={vocabulary}
         value={value}
@@ -1474,7 +1390,7 @@ function NewRule({
       <div className="mt-3">
         <Button
           size="sm"
-          disabled={busy || empty}
+          disabled={busy || empty || unlisted}
           onClick={() => {
             onCreate(ruleBody(value))
             setValue(blank)
@@ -1483,10 +1399,12 @@ function NewRule({
         >
           Add rule
         </Button>
-        {empty && (
+        {empty ? (
           <span className="ml-3 text-xs text-muted-fg">
             A rule matching on nothing would shadow every rule after it.
           </span>
+        ) : (
+          unlisted && <span className="ml-3 text-xs text-muted-fg">Name the models it routes to.</span>
         )}
       </div>
     </div>
@@ -1728,7 +1646,7 @@ function Classifier({
   onSave,
   onDone,
 }: {
-  routing: RoutingRow
+  routing: RoutingSettingsRow
   /** The gateway's templates: null until the vocabulary loads, or if it cannot. */
   defaults: Vocabulary['classifier_defaults'] | null
   /** What each kind can name, from the providers enabled here. */

@@ -39,7 +39,7 @@ function rows(overrides: Partial<ConfigRows> = {}): ConfigRows {
     aliases: [],
     bareAliasFallback: 'none',
     routing: null,
-    tiers: [],
+    defaultModels: [],
     rules: [],
     signals: [],
     ...overrides,
@@ -162,7 +162,6 @@ describe('bare alias fallback', () => {
 describe('routing', () => {
   const routing = {
     modelId: 'tuneloop-auto',
-    defaultTier: 't3',
     horizonCalls: 3,
     outputTokensPerCall: 350,
     switchThresholdUsd: 0,
@@ -183,53 +182,59 @@ describe('routing', () => {
     expect(compiled).not.toHaveProperty('classifier')
   })
 
-  it('carries the fallback policy beside the ladder', () => {
+  it('carries the fallback policy beside the lists', () => {
     const compiled = compile(rows({ routing, bareAliasFallback: 'any' })) as any
     expect(compiled.routing).toMatchObject({ model_id: 'tuneloop-auto', bare_alias_fallback: 'any' })
   })
 
-  it('orders tiers, options and rules by position', () => {
+  // docs/tierless-routing.md: a list's order is its fallback order, so
+  // emitting one in query order would change which model serves when the
+  // first is down. Rank is the gateway's to write, never this compiler's.
+  it("orders the default, each rule and each rule's models by position, and writes no rank", () => {
     const compiled = compile(
       rows({
         routing,
-        tiers: [
-          {
-            id: 'x',
-            tierId: 't3',
-            position: 1,
-            options: [
-              { model: 'fallback', position: 1 },
-              { model: 'primary', position: 0 },
-            ],
-          },
-          { id: 'y', tierId: 't1', position: 0, options: [{ model: 'cheap', position: 0 }] },
+        defaultModels: [
+          { model: 'fallback', position: 1 },
+          { model: 'primary', position: 0 },
         ],
         rules: [
           {
             id: 'r2',
-            tierId: 't3',
+            models: [
+              { model: 'second', position: 1 },
+              { model: 'first', position: 0 },
+            ],
             matchHarnessPrompt: [],
             matches: [{ signalName: 'task_type', patterns: ['coding:plan'], position: 0 }],
             position: 1,
           },
-          { id: 'r1', tierId: 't1', matchHarnessPrompt: ['security_monitor'], matches: [], position: 0 },
+          {
+            id: 'r1',
+            models: [{ model: 'cheap', position: 0 }],
+            matchHarnessPrompt: ['security_monitor'],
+            matches: [],
+            position: 0,
+          },
         ],
       }),
     ) as any
-    expect(compiled.routing.tiers.map((t: any) => t.id)).toEqual(['t1', 't3'])
-    expect(compiled.routing.tiers[1].options).toEqual([{ model: 'primary' }, { model: 'fallback' }])
-    expect(compiled.routing.rules.map((r: any) => r.tier)).toEqual(['t1', 't3'])
+    expect(compiled.routing.default).toEqual(['primary', 'fallback'])
+    expect(compiled.routing.rules.map((r: any) => r.models)).toEqual([['cheap'], ['first', 'second']])
+    expect(compiled.routing).not.toHaveProperty('tiers')
+    expect(compiled.routing).not.toHaveProperty('default_tier')
+    expect(compiled.routing).not.toHaveProperty('rank_prices')
   })
 
   it('omits a match dimension that states nothing', () => {
     const compiled = compile(
       rows({
         routing,
-        tiers: [{ id: 'y', tierId: 't3', position: 0, options: [{ model: 'm', position: 0 }] }],
+        defaultModels: [{ model: 'm', position: 0 }],
         rules: [
           {
             id: 'r1',
-            tierId: 't3',
+            models: [{ model: 'm', position: 0 }],
             matchHarnessPrompt: [],
             matches: [
               { signalName: 'repo', patterns: ['acme/*'], position: 1 },

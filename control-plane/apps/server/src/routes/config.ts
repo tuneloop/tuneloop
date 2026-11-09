@@ -50,7 +50,6 @@ import {
   sealChecked,
   SealError,
   SourceParseError,
-  tierSchema,
   ValidatorUnavailable,
   type ImportPlan,
   type MasterKey,
@@ -65,10 +64,8 @@ import {
   CredentialKindConflict,
   createProvider,
   createRule,
-  createTier,
   deleteProvider,
   deleteRule,
-  deleteTier,
   disableRouting,
   enableRouting,
   findOrg,
@@ -82,7 +79,6 @@ import {
   replaceProviders,
   replaceRouting,
   rollbackTo,
-  rulesNamingTier,
   createSignal,
   updateSignal,
   deleteSignal,
@@ -93,7 +89,6 @@ import {
   updateProvider,
   updateRouting,
   updateRule,
-  updateTier,
   type ProviderImportOutcome,
   type PgHandle,
 } from '@tuneloop/cp-store'
@@ -138,8 +133,8 @@ function credentialWarnings(outcome: ProviderImportOutcome | null): string[] {
 /**
  * A Postgres constraint violation, as a sentence about the document.
  *
- * Every one of these is the document repeating itself or naming a tier it does
- * not define, and the validator says so in better words -- but the constraint
+ * Every one of these is the document repeating itself or naming a signal it
+ * does not define, and the validator says so in better words -- but the constraint
  * fires first, inside the transaction, and the app's error handler would
  * otherwise turn it into "internal error". That is the one answer somebody
  * holding a page of YAML cannot act on.
@@ -156,12 +151,10 @@ function constraintRefusal(error: unknown): string | null {
       return 'two providers in this document share an `id`; each must be unique.'
     case 'org_provider_models_provider_id_model_id_key':
       return 'a provider in this document lists the same model twice.'
-    case 'org_tiers_org_id_tier_id_key':
-      return 'two tiers in this document share an `id`; each must be unique.'
-    case 'org_tier_options_tier_id_model_key':
-      return 'a tier in this document lists the same model twice.'
-    case 'org_routing_rules_org_id_tier_id_fkey':
-      return 'a rule names a tier this document does not define.'
+    case 'org_rule_models_rule_id_model_key':
+      return 'a rule in this document lists the same model twice.'
+    case 'org_default_models_org_id_model_key':
+      return '`default` in this document lists the same model twice.'
     case 'org_signals_org_id_name_key':
       return 'two signals in this document share a `name`; each must be unique.'
     case 'org_signal_values_signal_id_value_key':
@@ -408,7 +401,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
    *
    * A type change onto another transport is refused while a credential of the
    * wrong kind is set,
-   * on the same principle as deleting a tier that rules point at: the database
+   * on the same principle as deleting a signal that rules read: the database
    * would not stop it, the validator would refuse the *publish* a week later,
    * and the person who made the change is here now. The credential is never
    * cleared automatically -- discarding material somebody pasted is not a
@@ -515,7 +508,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
   /**
    * `routing.bare_alias_fallback`: which further providers a bare name the
    * compiler generates may fall to after its owner. Its own route because it
-   * is not the ladder's -- an organization that has not turned auto-routing on
+   * is not routing's -- an organization that has not turned auto-routing on
    * still has bare names.
    */
   app.post('/api/config/aliasing', async (request, reply) => {
@@ -529,7 +522,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
   // ---- routing ---------------------------------------------------------
 
-  /** Seed this organization's ladder from the platform template. */
+  /** Seed this organization's routing from the platform template. */
   app.post('/api/routing/enable', async (request, reply) => {
     if (!requireEdit(request, reply)) return
     const viewer = viewerOf(request)
@@ -551,49 +544,6 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     const viewer = viewerOf(request)
     if (!(await updateRouting(deps.db, viewer.orgId, body))) {
       return reply.code(404).send({ error: 'routing is not enabled for this organization' })
-    }
-    return reply.send({ ok: true })
-  })
-
-  app.post('/api/tiers', async (request, reply) => {
-    if (!requireEdit(request, reply)) return
-    const body = parseOr400(tierSchema, request.body, reply)
-    if (!body) return
-    const viewer = viewerOf(request)
-    return reply.code(201).send({ id: await createTier(deps.db, viewer.orgId, body) })
-  })
-
-  app.post('/api/tiers/:id', async (request, reply) => {
-    if (!requireEdit(request, reply)) return
-    const body = parseOr400(tierSchema, request.body, reply)
-    if (!body) return
-    const viewer = viewerOf(request)
-    const { id } = request.params as { id: string }
-    if (!(await updateTier(deps.db, viewer.orgId, id, body))) {
-      return reply.code(404).send({ error: 'no such tier' })
-    }
-    return reply.send({ ok: true })
-  })
-
-  /**
-   * Deleting a tier that rules route to is refused, with a count.
-   *
-   * The foreign key is `on delete restrict`, so the database would refuse it
-   * anyway -- as a constraint violation, which the error handler turns into a
-   * 500. Asking first turns it into a sentence the UI can render.
-   */
-  app.post('/api/tiers/:id/delete', async (request, reply) => {
-    if (!requireEdit(request, reply)) return
-    const viewer = viewerOf(request)
-    const { id } = request.params as { id: string }
-    const naming = await rulesNamingTier(deps.db, viewer.orgId, id)
-    if (naming > 0) {
-      return reply.code(409).send({
-        error: `${naming} rule${naming === 1 ? '' : 's'} route to this tier; change or remove them first`,
-      })
-    }
-    if (!(await deleteTier(deps.db, viewer.orgId, id))) {
-      return reply.code(404).send({ error: 'no such tier' })
     }
     return reply.send({ ok: true })
   })
@@ -637,7 +587,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
   /**
    * An edit that would break a rule is refused with a sentence naming the
-   * rules, the way deleting a tier that rules route to is.
+   * rules, rather than as the constraint violation the database would raise.
    */
   async function signalWrite(reply: FastifyReply, write: () => Promise<unknown>) {
     try {
@@ -704,8 +654,8 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
   /**
    * A dry run: compile the draft and ask the validator, changing nothing.
    *
-   * Readable by any role. A member who cannot see that the tier ladder is
-   * broken cannot tell anyone it is.
+   * Readable by any role. A member who cannot see that routing is broken
+   * cannot tell anyone it is.
    */
   app.post('/api/config/validate', async (request, reply) => {
     const viewer = viewerOf(request)
@@ -799,11 +749,11 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
    * That last one is the decision worth writing down, because refusing looks
    * obviously right and is wrong. **A draft is allowed to be invalid**; that is
    * what the draft is for, and every form on this surface already writes one --
-   * a provider is created before its credential is set, a tier before the
+   * a provider is created before its credential is set, a rule before the
    * models it names exist. Refusing an import on the validator's verdict would
    * make two ordinary things impossible: pasting a pre-R5 file, whose bedrock
    * provider has no credential until somebody sets one on a provider that does
-   * not exist yet, and pasting `routing:` before `providers:`, where every tier
+   * not exist yet, and pasting `routing:` before `providers:`, where every list
    * names a model nothing serves for as long as it takes to paste the second
    * half. So the verdict rides along in the answer, Publish is still the gate,
    * and **nothing in front of a gateway changes either way** -- an import
@@ -916,7 +866,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
         applied: {
           providers: plan.providers ? outcome.providers : null,
           aliases: plan.aliases ? plan.aliases.length : null,
-          routing: plan.routing ? { tiers: plan.routing.tiers.length, rules: plan.routing.rules.length } : null,
+          routing: plan.routing ? { rules: plan.routing.rules.length } : null,
         },
         // Reported, not enforced. See the note above: Publish is the gate, and
         // this is what makes "you still have to set a credential" visible now
@@ -933,7 +883,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
         return reply.code(409).send({ error: error.message, stage: 'write' })
       }
       // A unique or foreign-key violation here is the document repeating
-      // itself or naming a tier it does not define. The validator says the
+      // itself or naming a signal it does not define. The validator says the
       // same thing in better words, but the constraint fires first -- and the
       // app's error handler would otherwise turn it into "internal error",
       // which is exactly what a person pasting YAML cannot act on.
