@@ -34,7 +34,7 @@ use crate::client::TransportClient;
 use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
-use crate::orgs::{OrgRuntime, Orgs};
+use crate::orgs::{OrgRuntime, Orgs, Routed};
 use tuneloop_core::catalog::ProviderType;
 use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::{plan_state, recovers_at_ms, redact_headers, PlanState};
@@ -427,9 +427,17 @@ async fn healthz(State(state): State<AppState>) -> Response {
 /// replay reads it to size the history it gives a candidate.
 async fn models(key: ApiKey) -> Response {
     let registry = &key.org.registry;
+    // A key's drafts follow the routed id, in both of its spellings, and are
+    // listed to that key alone: Claude Code's `/model` picker reads this, and
+    // a draft listed to everyone would be offered to every developer.
+    let drafts = key
+        .org
+        .draft_ids_for(&key.key_id)
+        .flat_map(|id| [id.to_string(), format!("{id}[1m]")]);
     let entries: Vec<_> = registry
         .advertised_models()
         .into_iter()
+        .chain(drafts)
         .map(|id| {
             let mut entry = serde_json::json!({
                 "id": id,
@@ -659,8 +667,8 @@ async fn count_tokens(
     in_flight.model_requested = Some(model.clone());
     in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
 
-    let route = match key.org.routing_for(&model) {
-        Some(routing) => {
+    let route = match key.org.routing_for(&key.key_id, &model) {
+        Some(Routed { routing, .. }) => {
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &key.org.registry,
@@ -1122,8 +1130,13 @@ async fn proxy(
     // reshaped for the model that refused, so asking *that* what the request
     // needs would report the remedy rather than the requirement -- and could
     // pick a sibling that 400s on the thing the first model was reshaped for.
-    let (mut route, demands) = match key.org.routing_for(&model) {
-        Some(routing) => {
+    // The published routing, or a draft bound to this key (`routing_for`).
+    // Every later step that needs a routing -- the fall-back for a pin that no
+    // longer resolves, the failover -- takes this one, so a draft's request is
+    // decided, rescued and failed over by the draft's lists alone.
+    let routed = key.org.routing_for(&key.key_id, &model);
+    let (mut route, demands) = match routed {
+        Some(Routed { routing, draft }) => {
             let (route, demands) = route_auto(
                 &key.org,
                 routing,
@@ -1144,6 +1157,7 @@ async fn proxy(
             if let Some(due) = in_flight.recheck_due.take() {
                 in_flight.pending_recheck = Some(crate::classifier::PendingRecheck::start(
                     key.org.clone(),
+                    draft.map(str::to_string),
                     due,
                 ));
             }
@@ -1192,7 +1206,7 @@ async fn proxy(
     // happened (§8, `target_unresolvable`).
     if let (Err(error), Some(held)) = (&resolution, route.as_mut()) {
         if held.reason == RouteReason::Inherited {
-            if let Some(routing) = key.org.routing.as_ref() {
+            if let Some(Routed { routing, .. }) = routed {
                 tracing::warn!(
                     pinned = %held.model,
                     %error,
@@ -1290,7 +1304,7 @@ async fn proxy(
     // Everything below is R9, and every exit from it is `refused_upstream` --
     // the client gets exactly the answer it got before this milestone unless a
     // sibling actually served.
-    let (Some(routing), Some(route)) = (key.org.routing.as_ref(), route) else {
+    let (Some(Routed { routing, .. }), Some(route)) = (routed, route) else {
         // Named traffic, or no routing at all. The verbatim guarantee: the
         // client asked for a model by name and there is no sibling it consented
         // to, so the refusal is the answer.
@@ -3721,6 +3735,7 @@ mod tests {
             registry,
             routing,
             classifier: None,
+            drafts: Default::default(),
         }
     }
 
@@ -6301,6 +6316,175 @@ providers:
     }
 
     const FALLING_BACK: &str = "aliases:\n  - id: m\n    options: [{model: a/m}, {model: b/m}]";
+
+    // --- routing drafts (docs/draft-routing-configs.md) ---------------------
+
+    /// The Mining key, which the draft below is bound to, and a developer's
+    /// key in the same organization, which it is not.
+    const MINING_KEY: &str = "tl_sk_mining_key";
+    const DEVELOPER_KEY: &str = "tl_sk_developer";
+    const DRAFT_ID: &str = "tuneloop-auto-x7k2m9qd";
+
+    /// One organization routing `tuneloop-auto` to `a/m`, with a draft on the
+    /// Mining key routing everything to `b/m`. Returns which provider each
+    /// request reached.
+    async fn draft_app() -> (
+        Router,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let answer = |who: &'static str, asked: Arc<std::sync::Mutex<Vec<String>>>| {
+            post(move || async move {
+                asked.lock().unwrap().push(who.into());
+                axum::Json(serde_json::json!({
+                    "id": "msg", "type": "message", "role": "assistant",
+                    "content": [], "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }))
+            })
+        };
+        let stub = Router::new()
+            .route("/a/v1/messages", answer("a", asked.clone()))
+            .route("/b/v1/messages", answer("b", asked.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/a\n    models: [{{id: m, upstream_id: m}}]\n  - id: b\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/b\n    models: [{{id: m, upstream_id: m}}]\naliases: []\nrouting:\n  model_id: tuneloop-auto\n  default: [a/m]\n  rank_prices: {{a/m: 1.0}}\n"
+            ),
+            "test",
+        )
+        .expect("parses");
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        let routing: Routing = serde_json::from_value(serde_json::json!({
+            "model_id": DRAFT_ID,
+            "default": ["b/m"],
+            "rank_prices": {"b/m": 1.0},
+        }))
+        .expect("a routing block");
+        let draft = crate::orgs::Draft {
+            id: "x7k2m9qd".into(),
+            key_id: "k_mining".into(),
+            routing,
+        };
+        let org = OrgRuntime {
+            drafts: crate::orgs::Drafts::new(Vec::new(), vec![draft]),
+            ..org_runtime(config.registry(providers).expect("builds"), config.routing)
+        };
+
+        let keys = KeySet::default();
+        let identity = |raw: &str, key_id: &str| {
+            (
+                tuneloop_core::keys::hash_hex(raw),
+                tuneloop_core::keys::KeyIdentity {
+                    org_id: TENANT.to_string(),
+                    key_id: key_id.to_string(),
+                    prefix: tuneloop_core::keys::prefix_of(raw),
+                    expires_at_ms: None,
+                },
+            )
+        };
+        keys.replace([
+            identity(MINING_KEY, "k_mining"),
+            identity(DEVELOPER_KEY, "k_developer"),
+        ]);
+        let app = router(AppState {
+            orgs: Orgs::of_one(TENANT, org),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys,
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+        (app, asked, server)
+    }
+
+    async fn ask_on(app: &Router, key: &str, model: &str) -> StatusCode {
+        ask_as(app, model, &[(GATEWAY_KEY_HEADER, key)]).await
+    }
+
+    #[tokio::test]
+    async fn a_draft_routes_what_its_key_sends_under_its_id() {
+        let (app, asked, server) = draft_app().await;
+
+        assert_eq!(ask_on(&app, MINING_KEY, DRAFT_ID).await, StatusCode::OK);
+        assert_eq!(
+            ask_on(&app, MINING_KEY, &format!("{DRAFT_ID}[1m]")).await,
+            StatusCode::OK
+        );
+        // The published routing is still the published routing, on this key
+        // as on any other.
+        assert_eq!(
+            ask_on(&app, MINING_KEY, "tuneloop-auto").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            ask_on(&app, DEVELOPER_KEY, "tuneloop-auto").await,
+            StatusCode::OK
+        );
+        assert_eq!(asked.lock().unwrap().as_slice(), ["b", "b", "a", "a"]);
+        server.abort();
+    }
+
+    /// Another key takes the named-model path, so it cannot tell a draft from
+    /// a model nobody configured.
+    #[tokio::test]
+    async fn a_draft_is_an_unknown_model_to_every_other_key() {
+        let (app, asked, server) = draft_app().await;
+        assert_eq!(
+            ask_on(&app, DEVELOPER_KEY, DRAFT_ID).await,
+            ask_on(&app, DEVELOPER_KEY, "tuneloop-auto-nosuchid").await,
+        );
+        assert_eq!(
+            ask_on(&app, DEVELOPER_KEY, DRAFT_ID).await,
+            StatusCode::NOT_FOUND
+        );
+        assert!(asked.lock().unwrap().is_empty(), "nothing went upstream");
+        server.abort();
+    }
+
+    /// Claude Code's `/model` picker reads this list, so a draft listed to
+    /// everyone would be offered to every developer.
+    #[tokio::test]
+    async fn a_draft_is_listed_to_its_key_alone_in_both_spellings() {
+        let ids = |listing: &serde_json::Value| -> Vec<String> {
+            listing["data"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|entry| entry["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (app, _, server) = draft_app().await;
+
+        let mining = ids(&models_via(app.clone(), MINING_KEY).await);
+        let developer = ids(&models_via(app, DEVELOPER_KEY).await);
+        assert_eq!(
+            mining[mining.len() - 4..],
+            [
+                "tuneloop-auto".to_string(),
+                "tuneloop-auto[1m]".to_string(),
+                DRAFT_ID.to_string(),
+                format!("{DRAFT_ID}[1m]"),
+            ],
+            "after the routed id, as the routed id is after the models"
+        );
+        assert!(
+            !developer.iter().any(|id| id.starts_with(DRAFT_ID)),
+            "{developer:?}"
+        );
+        assert_eq!(developer.len() + 2, mining.len());
+        server.abort();
+    }
 
     async fn ask_for(app: &Router, model: &str) -> StatusCode {
         use tower::ServiceExt;
