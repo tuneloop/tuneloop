@@ -335,12 +335,14 @@ def finish_prep(
     host: dict | None,
     error: str | None,
     reference: dict | None = None,
+    decisions: list[dict] | None = None,
 ) -> bool:
     """What the prep came to; False when the claim is no longer this worker's.
-    `reference` is the session's (`prep.reference`), with its flags."""
+    `reference` is the session's (`prep.reference`), with its flags, and
+    `decisions` its decision list (`decisions.extract`)."""
     row = conn.execute(
         "update session_prep set status = %s, snapshot_key = %s, sandbox = %s, host = %s, error = %s, "
-        "reference = %s, claimed_at = null, finished_at = now() "
+        "reference = %s, decisions = %s, claimed_at = null, finished_at = now() "
         "where org_id = %s and session_id = %s and version = %s and status = 'running' and attempts = %s returning 1",
         (
             status,
@@ -349,6 +351,7 @@ def finish_prep(
             _json(host),
             error,
             _json(reference),
+            _json(decisions),
             job.org_id,
             job.session_id,
             job.version,
