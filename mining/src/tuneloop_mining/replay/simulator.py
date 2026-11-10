@@ -208,7 +208,8 @@ def next_step(
     # Ordered by how rarely each part changes, so a decision reads what came before the newest part from the
     # cache: the session before the task never changes, and the task's turns grow one increment per message
     # (both hour-long entries: every model's cell of the task reads them); the re-run grows one block per
-    # agent run and is this cell's own.
+    # agent run and is this cell's own. It lives an hour too: an agent run between two decisions often outlasts
+    # 5 minutes, and a lapsed entry has the next decision write the whole re-run again.
     parts = [p for p in task_parts if p] or ["(nothing yet)"]
     runs = runs or ["(nothing yet)"]
     context = [
@@ -227,6 +228,6 @@ def next_step(
         effort="low",
         max_tokens=8000,
         marks=[0, last_part, len(context) - 1],
-        hour=frozenset({0, last_part}),
+        hour=frozenset({0, last_part, len(context) - 1}),
     )
     return res.data
