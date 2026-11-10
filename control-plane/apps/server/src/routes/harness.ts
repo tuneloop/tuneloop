@@ -65,6 +65,7 @@ const VOCABULARY: Vocabulary = {
     'conversation_summary',
     'away_notification',
     'guardian_review',
+    'background_event',
   ],
   wire: ['anthropic_messages', 'openai_responses', 'openai_chat_completions'],
   transport: ['http', 'bedrock'],

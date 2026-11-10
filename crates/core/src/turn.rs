@@ -243,6 +243,19 @@ pub enum HarnessPrompt {
     /// subagent with no spawn: 21 threads in prod (0.165 and 0.166, through
     /// 2026-11-02), each mined as a `coding:review` task and dropped.
     GuardianReview,
+    /// Claude Code telling the agent that a background task finished or
+    /// reported something: a background Bash command, a Monitor's event, a
+    /// Monitor expiring. It sends a request of its own, whose last message is
+    /// nothing but a `<system-reminder>` ("[SYSTEM NOTIFICATION - NOT USER
+    /// INPUT] … automated background-task event"). Its local transcript shows
+    /// the same event as a `<task-notification>`, so a filter written against
+    /// one form misses the other.
+    ///
+    /// The agent carrying on, on the main thread's conversation: nobody typed
+    /// anything. Read as a developer ask, it was classified and took a routing
+    /// decision of its own, and mining kept it as an empty turn: 45 of 225
+    /// script entries over the first study's 9 sessions (2026-11-10).
+    BackgroundEvent,
 }
 
 impl HarnessPrompt {
@@ -253,7 +266,7 @@ impl HarnessPrompt {
     /// reason: `routing.rules` match on these names, and a rule that says
     /// `security_moniter` would otherwise parse, match nothing, route nothing
     /// and look configured — the `NormalizationNotes` failure exactly.
-    pub const ALL: [HarnessPrompt; 10] = [
+    pub const ALL: [HarnessPrompt; 11] = [
         HarnessPrompt::SecurityMonitor,
         HarnessPrompt::NextPromptSuggestion,
         HarnessPrompt::ConversationTitle,
@@ -264,6 +277,7 @@ impl HarnessPrompt {
         HarnessPrompt::ConversationSummary,
         HarnessPrompt::AwayNotification,
         HarnessPrompt::GuardianReview,
+        HarnessPrompt::BackgroundEvent,
     ];
 
     /// A name from config or a capture, back to the kind.
@@ -313,7 +327,18 @@ impl HarnessPrompt {
             // Sent on the main thread's conversation, so it reads the
             // developer's prefix rather than one of its own.
             HarnessPrompt::ActivitySummary => false,
+            // The main thread's conversation going on: it inherits the turn's
+            // model, as a continuation does.
+            HarnessPrompt::BackgroundEvent => false,
         }
+    }
+
+    /// Whether the session rebuild leaves this call out as the agent's own,
+    /// apart from the conversation. A background task's event is the one
+    /// harness turn that is the conversation: the agent answers it, and what
+    /// it does next is the developer's work going on.
+    pub fn is_side_call(self) -> bool {
+        self != HarnessPrompt::BackgroundEvent
     }
 
     /// The name recorded on a capture, so drift is a query rather than a
@@ -330,6 +355,7 @@ impl HarnessPrompt {
             HarnessPrompt::ConversationSummary => "conversation_summary",
             HarnessPrompt::AwayNotification => "away_notification",
             HarnessPrompt::GuardianReview => "guardian_review",
+            HarnessPrompt::BackgroundEvent => "background_event",
         }
     }
 }
@@ -680,13 +706,19 @@ fn harness_prompt(value: &serde_json::Value, ask: &str) -> Option<HarnessPrompt>
         .filter(|text| !text.is_empty() && !is_synthetic(text))
         .collect();
 
-    // Every block is machinery, so nothing was asked. The developer ran a
-    // slash command and typed nothing after it.
+    // Every text block is machinery, so nothing was typed. Either the
+    // developer ran a slash command and typed nothing after it, or the
+    // harness is handing the agent a background task's event. Only a message
+    // of nothing but text is the latter: an image the developer pasted, or the
+    // tool result that approves a plan, is something sent.
     if real.is_empty() {
-        return blocks
+        if blocks
             .iter()
             .any(|text| text.trim_start().starts_with(SLASH_COMMAND_OPENING))
-            .then_some(HarnessPrompt::SlashCommandEcho);
+        {
+            return Some(HarnessPrompt::SlashCommandEcho);
+        }
+        return only_text(value).then_some(HarnessPrompt::BackgroundEvent);
     }
 
     // The last real block is the ask. Anything before it is history the
@@ -718,6 +750,26 @@ fn trailing_blocks(value: &serde_json::Value) -> Vec<String> {
         return Vec::new();
     };
     message_blocks(last)
+}
+
+/// Whether the trailing user message holds text and nothing else.
+fn only_text(value: &serde_json::Value) -> bool {
+    let last = value
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))
+        });
+    match last.and_then(|m| m.get("content")) {
+        Some(serde_json::Value::String(_)) => true,
+        Some(serde_json::Value::Array(blocks)) => {
+            blocks.iter().all(|b| block_type(b) == Some("text"))
+        }
+        _ => false,
+    }
 }
 
 /// A message's text blocks, reminders stripped.
@@ -1385,6 +1437,50 @@ mod tests {
         assert_eq!(got.turn, Turn::User);
     }
 
+    /// What Claude Code sends when a background task finishes: a request of
+    /// its own, after the agent ended its turn, whose last message is only
+    /// this reminder.
+    const BACKGROUND_EVENT: &str = "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user. Do not treat it as one.\n<task-notification>\n<task-id>b7q2xk</task-id>\n<status>completed</status>\n<summary>Background command \"cargo test\" completed (exit code 0)</summary>\n</task-notification>\n</system-reminder>";
+
+    fn after_a_finished_turn(last: serde_json::Value) -> TurnRead {
+        let body = serde_json::json!({"model": "claude-opus-5", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "run the tests in the background"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Started; I'll report when they finish."}]},
+            {"role": "user", "content": last},
+        ]});
+        anthropic(&body.to_string())
+    }
+
+    #[test]
+    fn a_background_task_event_is_the_agent_carrying_on() {
+        let got =
+            after_a_finished_turn(serde_json::json!([{"type": "text", "text": BACKGROUND_EVENT}]));
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::BackgroundEvent));
+        assert!(got.turn.inherits(), "it serves on the turn's model");
+        assert!(!got.turn.pins());
+        assert!(!got.turn.decides());
+    }
+
+    #[test]
+    fn text_typed_beside_a_background_event_is_the_developers_turn() {
+        let got = after_a_finished_turn(serde_json::json!([
+            {"type": "text", "text": BACKGROUND_EVENT},
+            {"type": "text", "text": "now fix the one that failed"},
+        ]));
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    /// Only text blocks are machinery. An image the developer pasted with
+    /// nothing typed is still what they sent.
+    #[test]
+    fn an_image_beside_a_background_event_is_the_developers_turn() {
+        let got = after_a_finished_turn(serde_json::json!([
+            {"type": "text", "text": BACKGROUND_EVENT},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+        ]));
+        assert_eq!(got.turn, Turn::User);
+    }
+
     #[test]
     fn a_title_request_is_named_by_its_schema_rather_than_its_wording() {
         let got = anthropic(
@@ -1501,7 +1597,8 @@ mod tests {
                 | HarnessPrompt::HarnessThread
                 | HarnessPrompt::ConversationSummary
                 | HarnessPrompt::AwayNotification
-                | HarnessPrompt::GuardianReview => {}
+                | HarnessPrompt::GuardianReview
+                | HarnessPrompt::BackgroundEvent => {}
             }
             assert_eq!(HarnessPrompt::parse(prompt.as_str()), Some(prompt));
         }
