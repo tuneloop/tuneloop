@@ -8,18 +8,16 @@
  * organization's task is.
  */
 import type { FastifyInstance } from 'fastify'
-import { BlobsUnavailable, type BlobReader } from '@tuneloop/cp-config'
+import type { BlobReader } from '@tuneloop/cp-config'
 import { canMineDatasets, loadTask, resultsOf, taskBlobDigests, type DB } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
+import { blobText, readBlob } from './blob-reads'
 
 export interface TaskDeps {
   db: DB
   /** The gateway's blob store; null when no gateway is configured. */
   blobs: BlobReader | null
 }
-
-/** The most of a blob a page is sent: a patch or an output longer than this is cut. */
-export const MAX_BLOB_CHARS = 1_000_000
 
 export function registerTaskRoutes(app: FastifyInstance, deps: TaskDeps): void {
   app.get<{ Params: { id: string } }>('/api/tasks/:id', async (request, reply) => {
@@ -41,25 +39,9 @@ export function registerTaskRoutes(app: FastifyInstance, deps: TaskDeps): void {
     const named = canMineDatasets({ userId: v.id, orgId: v.orgId, role: v.role })
       ? await taskBlobDigests(deps.db, v.orgId, request.params.id)
       : null
-    if (!named?.has(request.params.digest)) return reply.code(404).send({ error: 'no such blob for this task' })
-    if (!deps.blobs) {
-      return reply.code(503).send({ error: "the gateway's blob store is not configured: set TUNELOOP_GATEWAY_URL" })
-    }
-    try {
-      const bytes = await deps.blobs.read(request.params.digest)
-      if (!bytes) return reply.code(404).send({ error: 'the blob store no longer holds it' })
-      const text = bytes.toString('utf8')
-      return reply.send({
-        text: text.slice(0, MAX_BLOB_CHARS),
-        bytes: bytes.length,
-        truncated: text.length > MAX_BLOB_CHARS,
-      })
-    } catch (err) {
-      if (err instanceof BlobsUnavailable) {
-        request.log.warn({ err }, 'reading a blob from the gateway failed')
-        return reply.code(503).send({ error: `the gateway's blob store could not be read: ${err.message}` })
-      }
-      throw err
-    }
+    const digest = named?.has(request.params.digest) ? request.params.digest : null
+    const bytes = await readBlob(deps.blobs, request, reply, digest, 'no such blob for this task')
+    if (!bytes) return
+    return reply.send(blobText(bytes))
   })
 }

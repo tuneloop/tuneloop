@@ -9,24 +9,14 @@
  * each agent run, and the settings; the judge's comparisons with other sides
  * on the same task, each from this side's view.
  */
-import { useEffect, useRef, useState } from 'react'
-import {
-  ApiError,
-  cells as cellsApi,
-  type CellCheck,
-  type CellComparison,
-  type CellResult,
-  type TaskBlob,
-} from '@/lib/api'
+import { useEffect, useMemo, useState } from 'react'
+import { ApiError, cells as cellsApi, type CellCheck, type CellComparison, type CellResult } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { renderMd } from '@/sessions/markdown'
-import { transcriptBlocks, wireBlocks, type TurnMarks } from '@/sessions/drawer'
-import { decisionHtml, envBadges, replayTimeline, type EnvEntry, type SimDecision } from '@/sessions/replay-timeline'
-import '@/sessions/sessions.css'
 import { cn } from '@/lib/utils'
-import { DiffView } from './DiffView'
 import { SideName } from './Judging'
 import { HARNESS_NAMES } from './RunDialog'
+import { Changes, Replay, Settings, replaySub, type ReplayRun } from './replay-parts'
 import {
   OnThisPage,
   PageHead,
@@ -66,6 +56,18 @@ export function ResultPage({
   const [r, setR] = useState<CellResult | null>(null)
   const [missing, setMissing] = useState(false)
   const [failure, setFailure] = useState<Error | null>(null)
+  const run = useMemo<ReplayRun | null>(
+    () =>
+      r && {
+        detail: r.detail,
+        blobs: r.blobs,
+        harness: r.harness,
+        model: r.model,
+        blob: (name) => cellsApi.blob(r.cellId, name),
+        transcript: () => cellsApi.transcript(r.cellId),
+      },
+    [r],
+  )
 
   useEffect(() => {
     let live = true
@@ -95,7 +97,7 @@ export function ResultPage({
         ]
       : []),
   ]
-  if (!r) {
+  if (!r || !run) {
     return (
       <div className="flex flex-col gap-4">
         <PageHead
@@ -196,15 +198,15 @@ export function ResultPage({
       ) : null}
 
       <Section id="bmReplay" title="Replay" sub={replaySub(d)}>
-        <Replay cell={r} />
+        <Replay run={run} />
       </Section>
 
       <Section id="bmChanges" title="Changes">
-        <Changes cell={r} />
+        <Changes run={run} />
       </Section>
 
       <Section id="bmRuns" title="Runs and settings">
-        <Settings cell={r} />
+        <Settings run={run} />
       </Section>
     </div>
   )
@@ -569,194 +571,3 @@ function Comparisons({ list }: { list: CellComparison[] }) {
 }
 
 // ---- The replay --------------------------------------------------------------
-
-function replaySub(d: Any): string {
-  const sim = arr(d.simulator)
-  const env = arr(d.environment)
-  const count = (xs: Any[], key: string, v: string) => xs.filter((x) => x[key] === v).length
-  const sent = count(sim, 'action', 'send') + count(sim, 'action', 'rewrite') + count(sim, 'action', 'answer')
-  return [
-    plural(arr(d.runs).length, 'agent run'),
-    sent ? plural(sent, 'message') + ' sent' : '',
-    count(sim, 'action', 'skip') ? `${count(sim, 'action', 'skip')} skipped` : '',
-    count(env, 'decision', 'respond') ? `${plural(count(env, 'decision', 'respond'), 'call')} played back` : '',
-    count(env, 'decision', 'related') ? `${count(env, 'decision', 'related')} related` : '',
-    count(env, 'decision', 'no_access') ? `${count(env, 'decision', 'no_access')} refused` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ')
-}
-
-/** A blob of the cell's, read when asked for. */
-function useCellBlob(cell: CellResult, name: string, wanted = true) {
-  const [state, setState] = useState<TaskBlob | { error: string } | null>(null)
-  const has = cell.blobs.includes(name)
-  useEffect(() => {
-    if (!has || !wanted || state) return
-    let live = true
-    cellsApi
-      .blob(cell.cellId, name)
-      .then((b) => live && setState(b))
-      .catch((e) => live && setState({ error: (e as Error).message }))
-    return () => {
-      live = false
-    }
-  }, [cell.cellId, name, has, wanted, state])
-  return has ? state : { error: 'not kept' }
-}
-
-function Replay({ cell }: { cell: CellResult }) {
-  const box = useRef<HTMLDivElement>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [showHistory, setShowHistory] = useState(false)
-  const history = useCellBlob(cell, 'history', showHistory)
-
-  useEffect(() => {
-    let live = true
-    if (!cell.blobs.includes('transcript')) {
-      setError("The candidate's session was not kept.")
-      return
-    }
-    cellsApi
-      .transcript(cell.cellId)
-      .then((tx) => {
-        if (!live || !box.current) return
-        const d = cell.detail
-        const sent = arr(d.runs).map((r) => str(r.message))
-        const t = replayTimeline(tx.turns, sent, arr(d.simulator) as unknown as SimDecision[])
-        const blocks = transcriptBlocks(tx.subagents, envBadges(arr(d.environment) as unknown as EnvEntry[]))
-        const marks: TurnMarks = {
-          before: (gi) => t.before(gi).map(decisionHtml).join(''),
-          tag: t.tag,
-        }
-        box.current.innerHTML = t.items.length
-          ? blocks.scope(t.items, false, null, marks).blocksHtml + t.tail.map(decisionHtml).join('')
-          : '<div class="empty">The session has no transcript.</div>'
-        wireBlocks(box.current)
-      })
-      .catch((e) => live && setError((e as Error).message))
-    return () => {
-      live = false
-    }
-  }, [cell])
-
-  return (
-    <div className="flex flex-col gap-2">
-      {cell.blobs.includes('history') ? (
-        <div className="flex flex-col gap-1.5">
-          <button
-            type="button"
-            className="self-start text-[12.5px] text-muted-fg hover:text-primary"
-            onClick={() => setShowHistory((s) => !s)}
-          >
-            {showHistory ? '▾ Hide' : '▸ Show'} the conversation before the task, as the candidate got it
-          </button>
-          {showHistory ? (
-            !history ? (
-              <span className="text-[12.5px] italic text-muted-fg">Loading the history…</span>
-            ) : 'error' in history ? (
-              <span className="text-[12.5px] italic text-muted-fg">The history could not be read: {history.error}</span>
-            ) : (
-              <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded-panel border border-border bg-surface px-3 py-2 font-mono text-[12px]">
-                {history.text}
-              </pre>
-            )
-          ) : null}
-        </div>
-      ) : null}
-      <div className="tl-sx">
-        {error ? (
-          <p className="text-[13px] italic text-muted-fg">{error}</p>
-        ) : (
-          <div ref={box} className="tx-task-box">
-            <div className="empty">Loading the replay…</div>
-          </div>
-        )}
-      </div>
-    </div>
-  )
-}
-
-function Changes({ cell }: { cell: CellResult }) {
-  const patch = useCellBlob(cell, 'verifier/agent.patch')
-  if (!patch) return <p className="text-[13px] italic text-muted-fg">Loading the changes…</p>
-  if ('error' in patch) {
-    return (
-      <p className="text-[13px] italic text-muted-fg">
-        {patch.error === 'not kept' ? 'No changes.' : `The changes could not be read: ${patch.error}`}
-      </p>
-    )
-  }
-  if (!patch.text.trim()) return <p className="text-[13px] italic text-muted-fg">No changes.</p>
-  return (
-    <div className="flex flex-col gap-1.5">
-      <DiffView patch={patch.text} />
-      {patch.truncated ? (
-        <p className="text-[12.5px] italic text-muted-fg">The patch is cut at a million characters.</p>
-      ) : null}
-    </div>
-  )
-}
-
-function Settings({ cell }: { cell: CellResult }) {
-  const d = cell.detail
-  const runs = arr(d.runs)
-  const s = obj(d.settings)
-  const hist = obj(d.history)
-  const cut = Number(hist.results_cut ?? 0) + Number(hist.items_left_out ?? 0) + Number(hist.inputs_cut ?? 0)
-  const facts: Array<[string, string]> = [
-    ['Harness', HARNESS_NAMES[cell.harness]],
-    ['Model id', str(s.model_id) || cell.model],
-    ['Window', s.window ? `${Number(s.window).toLocaleString('en-US')} tokens` : '—'],
-    ['Effort', str(s.effort) || 'default'],
-    ['History', !Object.keys(hist).length ? 'none' : cut ? 'text, cut to fit' : 'text, whole'],
-    ['Test baseline', s.baseline ? 'yes' : 'no'],
-    // a test command per project (`workdir` empty for the root); a cell from before had one, `test_cmd`
-    ...(str(s.test_cmd) ? ([['Tests', str(s.test_cmd)]] as Array<[string, string]>) : []),
-    ...arr(s.tests).map(
-      (t) => ['Tests', str(t.workdir) ? `${str(t.workdir)}: ${str(t.command)}` : str(t.command)] as [string, string],
-    ),
-    ...Object.entries(obj(s.support_models)).map(([k, v]) => [words(k), String(v)] as [string, string]),
-  ]
-  return (
-    <div className="flex flex-col gap-3">
-      {runs.length ? (
-        <TableCard>
-          <table className="w-full border-collapse text-[13px]">
-            <thead>
-              <tr>
-                <th className={th}>Run</th>
-                <th className={cn(th, 'text-right')}>Time</th>
-                <th className={cn(th, 'text-right')}>API calls</th>
-                <th className={th}>Result</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((run, i) => (
-                <tr key={i} className="align-top [&:last-child>td]:border-b-0">
-                  <td className={cn(td, 'font-mono')}>{i + 1}</td>
-                  <td className={cn(td, 'text-right font-mono')}>{duration(Number(run.seconds))}</td>
-                  <td className={cn(td, 'text-right font-mono')}>
-                    {typeof run.api_calls === 'number' ? run.api_calls : '—'}
-                  </td>
-                  <td className={cn(td, 'max-w-[520px] text-[12.5px]', run.ok === false && 'text-danger')}>
-                    {run.ok === false ? str(run.error) || 'error' : str(run.reply).slice(0, 300)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </TableCard>
-      ) : (
-        <p className="text-[13px] italic text-muted-fg">No agent run.</p>
-      )}
-      <div className="flex flex-wrap gap-x-5 gap-y-1 text-[12.5px]">
-        {facts.map(([k, v]) => (
-          <span key={k}>
-            <span className="text-muted-fg">{k}</span> <span className="font-mono text-[12px]">{v}</span>
-          </span>
-        ))}
-      </div>
-    </div>
-  )
-}

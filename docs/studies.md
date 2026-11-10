@@ -321,12 +321,20 @@ Every query is scoped by organization. Making and cancelling a study need
   - its configs, each with its served id, its label, and the model each
     entry took;
   - its kept sessions, each with title (`first_prompt`), harness, repo,
-    start, turns, touched turns and its runs' statuses;
+    start, turns, touched turns and its run under each config (id, status,
+    why it stopped, time, agent runs, and its agent and support costs);
   - how many sessions were dropped, and why;
   - the spend so far, and the re-estimate.
 - **`POST /api/studies/:id/cancel`** marks the study `cancelled`, cancels its
   queued runs (a running one stops at its next lease renewal, as a cell
   does), and retires its drafts.
+- **`GET /api/study-runs/:id`** returns one run for its page: its study,
+  session and config, how it ended, its costs, its `detail` and the names of
+  its blobs. **`GET /api/study-runs/:id/blob?name=`** reads one of them as
+  text, and **`/transcript`** serves the candidate's session as the session
+  viewer's transcript. These are the replay-cell routes over `study_runs`,
+  sharing their blob reading (`routes/blob-reads.ts`): a blob is read only
+  when the run's own row names it.
 
 ### Pages
 
@@ -334,7 +342,8 @@ Every query is scoped by organization. Making and cancelling a study need
   `{path: '/benchmarks-v2', label: 'Benchmarks V2', admins: true}` in
   `App.tsx`'s `TABS`.
 - **Sub-routes by query, as `Benchmarks.tsx` does them:** `/benchmarks-v2`
-  is the list, and `?study=<id>` is a study.
+  is the list, `?study=<id>` is a study, `?study=<id>&session=<id>` one of
+  its sessions, and `?study=<id>&run=<id>` one run.
 - **Built from the Benchmarks parts:**
   - `pages/benchmarks/parts.tsx`: `PageHead`, `Section`, `TableCard`,
     `StatusBadge`, `rangeText`, `sessionHref` and `POLL_MS`;
@@ -390,6 +399,27 @@ as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
   exposure), and a status per config. Beneath: how many were dropped, by
   reason.
 - **Cancel.**
+
+**Session page,** opened from a session's title on the study page:
+
+- **Header:** the session's first prompt, its harness, repo, start, touched
+  turns and prep, and a link to the original in the Sessions view.
+- **Runs:** a row per config, the baseline first: status, why it stopped,
+  agent runs, time, and agent and support costs. A row opens its run.
+
+**Run page,** opened from a run's status on the study page or a row on the
+session page. It is a task replay's result page without the grade and the
+judge (pieces 5 to 8), and shares its sections
+(`pages/benchmarks/replay-parts.tsx`):
+
+- **Header:** the config, its status, harness, repo and served id; tiles for
+  time, agent runs, and agent and support costs; why it stopped.
+- **Replay:** the candidate's transcript as one timeline, with each of the
+  simulated user's decisions (send, rewrite, skip, answer, end) and the
+  environment agent's answers in place.
+- **Changes:** the candidate's patch.
+- **Runs and settings:** each agent run's time, API calls and reply, and the
+  run's settings.
 
 ## Order of work
 

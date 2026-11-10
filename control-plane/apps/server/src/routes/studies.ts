@@ -12,14 +12,20 @@
  * - `GET /api/studies` and `GET /api/studies/:id`: what the mining service has
  *   picked and run so far.
  * - `POST /api/studies/:id/cancel`: stop it, and retire its drafts.
+ * - `GET /api/study-runs/:id`: one session's run under one config, for its
+ *   page: how it ended, what it kept, and the names of its blobs.
+ * - `GET /api/study-runs/:id/blob?name=`: one of them as text, by name; and
+ *   `GET /api/study-runs/:id/transcript`, the candidate's session as the
+ *   session viewer's transcript. A blob is read only when the run's own row
+ *   names it, since the gateway cannot scope a read by organization itself.
  *
  * Making and cancelling need `canEditConfig`, as a routing draft does: a study
  * is routing that runs on the organization's providers and bills to it.
  * Reading needs `canMineDatasets`, as the Benchmarks tab does.
  */
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ValidatorUnavailable, type Validator } from '@tuneloop/cp-config'
+import { ValidatorUnavailable, type BlobReader, type Validator } from '@tuneloop/cp-config'
 import {
   MAX_PARALLEL,
   MAX_STUDY_RUNS,
@@ -30,16 +36,21 @@ import {
   createStudy,
   listStudies,
   readStudy,
+  readStudyRun,
   studyOptions,
+  studyRunBlobDigest,
   type DB,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
+import { blobText, readBlob, transcriptOf } from './blob-reads'
 import { parseOr400 } from './validate'
 
 export interface StudyDeps {
   db: DB
   /** Null when no gateway is configured: every create is then a 503. */
   validator: Validator | null
+  /** The gateway's blob store; null when no gateway is configured. */
+  blobs: BlobReader | null
 }
 
 const instant = z.string().datetime({ offset: true })
@@ -151,5 +162,39 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
       return reply.code(404).send({ error: 'no such study, or it is already over' })
     }
     return reply.send({ cancelled: true })
+  })
+
+  app.get<{ Params: { id: string } }>('/api/study-runs/:id', async (request, reply) => {
+    const v = viewer(request)
+    if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+    const run = await readStudyRun(deps.db, v.orgId, request.params.id)
+    if (!run) return reply.code(404).send({ error: 'no such run' })
+    return reply.send({ run })
+  })
+
+  /** A blob the run's row names, read from the gateway; null once the reply is sent when it can't be. */
+  async function runBlob(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, name: string) {
+    const v = viewer(request)
+    if (!canMineDatasets(v)) {
+      await reply.code(403).send({ error: 'not permitted' })
+      return null
+    }
+    const digest = await studyRunBlobDigest(deps.db, v.orgId, request.params.id, name)
+    return readBlob(deps.blobs, request, reply, digest, 'no such blob for this run')
+  }
+
+  app.get<{ Params: { id: string }; Querystring: { name?: string } }>(
+    '/api/study-runs/:id/blob',
+    async (request, reply) => {
+      const bytes = await runBlob(request, reply, String(request.query.name ?? ''))
+      if (!bytes) return
+      return reply.send(blobText(bytes))
+    },
+  )
+
+  app.get<{ Params: { id: string } }>('/api/study-runs/:id/transcript', async (request, reply) => {
+    const bytes = await runBlob(request, reply, 'transcript')
+    if (!bytes) return
+    return reply.send(transcriptOf(bytes))
   })
 }

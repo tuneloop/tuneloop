@@ -1,8 +1,9 @@
 /**
  * One study: what it is (its rule, baseline and range), how far it has got
  * (sessions picked of wanted, runs done, spend against the estimate), its
- * configs, and the sessions it kept with each config's run. Read again while
- * it is picking or running. Grading, judging and results are later pieces
+ * configs, and the sessions it kept with each config's run. A session opens
+ * its page, and a run's status its run's. Read again while it is picking or
+ * running. Grading, judging and results are later pieces
  * (docs/session-config-replay.md, 5 to 8).
  */
 import { useEffect, useState } from 'react'
@@ -21,22 +22,28 @@ import {
   money,
   plural,
   rangeText,
-  sessionHref,
   td,
   th,
   transient,
 } from '../benchmarks/parts'
-import { StudyStatusBadge, live, ruleText, shortModel } from './parts'
+import { Fact, StudyStatusBadge, live, ruleText, runTone, shortModel } from './parts'
 
 const DROPPED: Record<string, string> = {
   untouched: 'the rule changes none of their turns',
   no_start: 'their start would not resolve in your repos',
 }
 
-const runTone = (status: string): 'good' | 'mid' | 'bad' | 'none' =>
-  status === 'ok' ? 'good' : status === 'error' ? 'bad' : status === 'running' ? 'mid' : 'none'
-
-export function StudyPage({ id, onBack }: { id: string; onBack: () => void }) {
+export function StudyPage({
+  id,
+  onBack,
+  onSession,
+  onRun,
+}: {
+  id: string
+  onBack: () => void
+  onSession: (session: string) => void
+  onRun: (run: string) => void
+}) {
   const [study, setStudy] = useState<Study | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [cancelError, setCancelError] = useState<Error | null>(null)
@@ -190,13 +197,14 @@ export function StudyPage({ id, onBack }: { id: string; onBack: () => void }) {
                 {study.sessions.map((s) => (
                   <tr key={s.sessionId} className="[&:last-child>td]:border-b-0">
                     <td className={cn(td, 'max-w-[320px]')}>
-                      <a
-                        href={sessionHref(s.sessionId)}
-                        className="block truncate text-primary hover:underline"
+                      <button
+                        type="button"
+                        onClick={() => onSession(s.sessionId)}
+                        className="block max-w-full truncate text-left text-primary hover:underline"
                         title={s.title ?? s.sessionId}
                       >
                         {s.title || s.sessionId}
-                      </a>
+                      </button>
                     </td>
                     <td className={td}>{s.harness}</td>
                     <td className={cn(td, 'text-muted-fg')}>{s.repo ?? '—'}</td>
@@ -211,11 +219,18 @@ export function StudyPage({ id, onBack }: { id: string; onBack: () => void }) {
                       <Pill tone={runTone(s.prep === 'failed' ? 'error' : s.prep)}>{s.prep}</Pill>
                     </td>
                     {study.configs.map((c) => {
-                      const status = s.runs[c.id]
+                      const run = s.runs[c.id]
                       return (
                         <td key={c.id} className={td}>
-                          {status ? (
-                            <Pill tone={runTone(status)}>{status}</Pill>
+                          {run ? (
+                            <button
+                              type="button"
+                              onClick={() => onRun(run.id)}
+                              title={run.reason ?? undefined}
+                              className="hover:opacity-80"
+                            >
+                              <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                            </button>
                           ) : (
                             <span className="text-subtle">—</span>
                           )}
@@ -229,16 +244,6 @@ export function StudyPage({ id, onBack }: { id: string; onBack: () => void }) {
           </TableCard>
         )}
       </Section>
-    </div>
-  )
-}
-
-function Fact({ label, value, sub }: { label: string; value: string; sub: string }) {
-  return (
-    <div className="rounded-panel border border-border bg-surface px-4 py-3 shadow-card">
-      <div className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted-fg">{label}</div>
-      <div className="mt-0.5 font-mono text-[18px] font-semibold">{value}</div>
-      <div className="text-[12px] text-muted-fg">{sub}</div>
     </div>
   )
 }

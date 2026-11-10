@@ -13,9 +13,19 @@
 import { gzipSync } from 'node:zlib'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { publishSnapshot } from '@tuneloop/cp-store'
-import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
+import {
+  as,
+  createHarness,
+  fakeBlobs,
+  inviteAndAccept,
+  signup,
+  type FakeBlobs,
+  type Harness,
+  type Session,
+} from './harness'
 
 let h: Harness
+let blobs: FakeBlobs
 let owner: Session
 let member: Session
 let rival: Session
@@ -54,6 +64,32 @@ const COMPILED = {
     rank_prices: { [OPUS]: 25, [HAIKU]: 5 },
     use_subscription_models_first: true,
   },
+}
+
+const PATCH = 'a'.repeat(64)
+const TRANSCRIPT = 'b'.repeat(64)
+
+const USAGE = { input: 1, output: 1, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 }
+/** A run's candidate session, as the worker keeps it rebuilt from capture. */
+const DOC = {
+  id: 'cand',
+  sessionId: 'cand',
+  source: 'claude-code',
+  provider: 'tuneloop',
+  models: [SONNET],
+  tokens: USAGE,
+  events: [
+    {
+      kind: 'user',
+      isSidechain: false,
+      text: 'do the thing',
+      requestId: 'q1',
+      blocks: [{ type: 'text', text: 'do the thing' }],
+    },
+    { kind: 'assistant', isSidechain: false, blocks: [{ type: 'text', text: 'Done.' }], usage: USAGE },
+  ],
+  toolCalls: [],
+  subagents: [],
 }
 
 const PLAN = { task_type: ['coding:plan'] }
@@ -143,7 +179,11 @@ const PLANNING = {
 let validate: Harness['validator']['validate']
 
 beforeAll(async () => {
-  h = await createHarness({ sandboxProviders: ['kubernetes'] })
+  blobs = fakeBlobs({
+    [PATCH]: 'diff --git a/a.py b/a.py\n-x = 1\n+x = 2\n',
+    [TRANSCRIPT]: gzipSync(Buffer.from(JSON.stringify(DOC))),
+  })
+  h = await createHarness({ sandboxProviders: ['kubernetes'], blobs })
   validate = h.validator.validate
   owner = await signup(h.app, { email: 'owner@studies.test', orgName: 'Studies Co' })
   member = await inviteAndAccept(h.app, owner, { email: 'member@studies.test', role: 'member' })
@@ -465,9 +505,11 @@ describe('reading studies', () => {
     )
     await h.db.run(`UPDATE studies SET select_cost_usd = 0.25 WHERE org_id = $1 AND id = $2`, [owner.orgId, id])
     await h.db.run(
-      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, agent_cost_usd, replay_cost_usd)
-       VALUES ($1, 'srun_a', $2, 's-1', $3, 'claude-code', 'ok', 1.0, 0.5)`,
-      [owner.orgId, id, sonnet.id],
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, stopped_reason, seconds,
+                              agent_cost_usd, replay_cost_usd, detail)
+       VALUES ($1, 'srun_a', $2, 's-1', $3, 'claude-code', 'ok', 'the simulated user ended', 312.5, 1.0, 0.5, $4),
+              ($1, 'srun_b', $2, 's-1', $5, 'claude-code', 'error', 'agent error: 403', 20, 0, 0, '{}')`,
+      [owner.orgId, id, sonnet.id, JSON.stringify({ runs: [{}, {}] }), study.configs[0].id],
     )
   })
 
@@ -480,8 +522,9 @@ describe('reading studies', () => {
       configs: 3,
       sessionsKept: 1,
       sessionsWanted: 5,
-      runs: 1,
+      runs: 2,
       runsDone: 1,
+      runsFailed: 1,
       spentUsd: 1.75,
     })
   })
@@ -500,7 +543,18 @@ describe('reading studies', () => {
         touched: 4,
         prep: 'ok',
         prepError: null,
-        runs: { [study.configs[1].id]: 'ok' },
+        runs: {
+          [study.configs[1].id]: {
+            id: 'srun_a',
+            status: 'ok',
+            reason: 'the simulated user ended',
+            seconds: 312.5,
+            costs: { agent: 1, support: 0.5 },
+            agentRuns: 2,
+          },
+          // An error's reason is its error, as a cell's is.
+          [study.configs[0].id]: expect.objectContaining({ id: 'srun_b', status: 'error', agentRuns: 0 }),
+        },
       }),
     ])
     expect(study.dropped).toEqual({ untouched: 2 })
@@ -511,6 +565,110 @@ describe('reading studies', () => {
     expect((await read(rival, id)).statusCode).toBe(404)
     const listed = await as(h.app, rival, { method: 'GET', url: '/api/studies' })
     expect(listed.json().studies.find((s: any) => s.id === id)).toBeUndefined()
+  })
+})
+
+describe('a study run', () => {
+  let study: { id: string; label: string; configs: Array<{ id: string; label: string; servedAs: string }> }
+  const DETAIL = {
+    runs: [{ message: 'do the thing', reply: 'Done.', seconds: 30, api_calls: 3, ok: true }],
+    simulator: [{ action: 'end', message: '', why: 'done', script_index: null }],
+    settings: { model_id: 'tuneloop-auto-x' },
+  }
+  const runUrl = (id: string, rest = '') => `/api/study-runs/${id}${rest}`
+
+  beforeAll(async () => {
+    resetValidator()
+    study = (await create(owner, { ...PLANNING, label: 'to open' })).json().study
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at)
+       VALUES ($1, $2, 's-1', true, 10, 4, now())`,
+      [owner.orgId, study.id],
+    )
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, stopped_reason, seconds,
+                              agent_cost_usd, replay_cost_usd, detail, blobs, started_at, finished_at)
+       VALUES ($1, 'srun_open', $2, 's-1', $3, 'claude-code', 'ok', 'the simulated user ended', 312.5, 1.25, 0.5,
+               $4, $5, now() - interval '6 minutes', now()),
+              ($1, 'srun_queued', $2, 's-1', $6, 'claude-code', 'queued', null, null, null, null, '{}', '{}', null, null)`,
+      [
+        owner.orgId,
+        study.id,
+        study.configs[1]!.id,
+        JSON.stringify(DETAIL),
+        JSON.stringify({ 'verifier/agent.patch': PATCH, transcript: TRANSCRIPT }),
+        study.configs[0]!.id,
+      ],
+    )
+  })
+
+  it('has its study, session, config, outcome and detail, and names its blobs without their digests', async () => {
+    const res = await as(h.app, owner, { method: 'GET', url: runUrl('srun_open') })
+    expect(res.statusCode, res.body).toBe(200)
+    const { run } = res.json()
+    expect(run).toMatchObject({
+      id: 'srun_open',
+      studyId: study.id,
+      studyLabel: 'to open',
+      sessionId: 's-1',
+      title: 'do the thing in s-1',
+      repo: 'acme/app',
+      harness: 'claude-code',
+      config: {
+        id: study.configs[1]!.id,
+        role: 'candidate',
+        label: study.configs[1]!.label,
+        servedAs: study.configs[1]!.servedAs,
+      },
+      status: 'ok',
+      stoppedReason: 'the simulated user ended',
+      error: null,
+      seconds: 312.5,
+      costs: { agent: 1.25, support: 0.5 },
+      settings: { simulator: OPUS, environment: OPUS, grader: OPUS },
+      detail: DETAIL,
+    })
+    expect(run.blobs.sort()).toEqual(['transcript', 'verifier/agent.patch'])
+    expect(JSON.stringify(run)).not.toContain(PATCH)
+  })
+
+  it('reads a blob its row names, by name', async () => {
+    const got = await as(h.app, owner, {
+      method: 'GET',
+      url: runUrl('srun_open', `/blob?name=${encodeURIComponent('verifier/agent.patch')}`),
+    })
+    expect(got.statusCode, got.body).toBe(200)
+    expect(got.json()).toMatchObject({ text: 'diff --git a/a.py b/a.py\n-x = 1\n+x = 2\n', truncated: false })
+    const asked = blobs.asked.length
+    expect((await as(h.app, owner, { method: 'GET', url: runUrl('srun_open', '/blob?name=history') })).statusCode).toBe(
+      404,
+    )
+    expect(blobs.asked.length).toBe(asked)
+  })
+
+  it("serves the candidate's session as the viewer's transcript", async () => {
+    const got = await as(h.app, owner, { method: 'GET', url: runUrl('srun_open', '/transcript') })
+    expect(got.statusCode, got.body).toBe(200)
+    expect(got.json().turns.map((t: { role: string; text: string }) => [t.role, t.text])).toEqual([
+      ['user', 'do the thing'],
+      ['assistant', 'Done.'],
+    ])
+    expect((await as(h.app, owner, { method: 'GET', url: runUrl('srun_queued', '/transcript') })).statusCode).toBe(404)
+  })
+
+  it('is the organization’s own, and read by owners and admins', async () => {
+    expect((await as(h.app, owner, { method: 'GET', url: runUrl('srun_nope') })).statusCode).toBe(404)
+    expect((await as(h.app, rival, { method: 'GET', url: runUrl('srun_open') })).statusCode).toBe(404)
+    expect((await as(h.app, member, { method: 'GET', url: runUrl('srun_open') })).statusCode).toBe(403)
+    const asked = blobs.asked.length
+    for (const who of [rival, member]) {
+      expect((await as(h.app, who, { method: 'GET', url: runUrl('srun_open', '/transcript') })).statusCode).not.toBe(
+        200,
+      )
+      const blob = await as(h.app, who, { method: 'GET', url: runUrl('srun_open', '/blob?name=transcript') })
+      expect(blob.statusCode).not.toBe(200)
+    }
+    expect(blobs.asked.length).toBe(asked)
   })
 })
 
