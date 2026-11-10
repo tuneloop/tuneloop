@@ -40,8 +40,9 @@ from ..spec import TaskSpec
 from ..start import Checkout
 
 # 2: the session's reference, replayed, with its gates as flags; 3: the decision list; 4: a background task's event
-# opens no turn.
-VERSION = 4
+# opens no turn; 5: branches GitHub deleted before a sync saw them, from their pull requests, in the snapshot, and
+# refs it still lacks flagged (`missing_ref`).
+VERSION = 5
 
 
 def task_id(session_id: str) -> str:

@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import tarfile
 
 from tuneloop_mining import snapshot
@@ -322,3 +323,99 @@ def test_a_session_that_changed_nothing_has_an_empty_reference_saying_why():
         v = snapshot.verdict(session_plan(), ran_of(records, patches=()), None)
         assert v["status"] == "ok" and v["flags"] == []
         assert v["reference"] == {"patches": [], "empty": why}
+
+
+# What git says of a ref it lacks, by the command that names it, as the replay's diverged step keeps it.
+NAMING = [
+    ("git worktree add ../wt classifier-not-enough-data", "classifier-not-enough-data"),  # 826f2adf's start
+    ("git checkout feature-a", "feature-a"),
+    ("git switch -c mine origin/feature-b", "origin/feature-b"),
+    ("git log --oneline main..feature-c", "main..feature-c"),
+    ("git branch mine feature-d", "feature-d"),
+    ("git merge feature-e", "feature-e"),
+    ("git rebase feature-f", "feature-f"),
+    ("git show feature-g:docs/x.md", "feature-g"),
+    ("git cherry-pick feature-h", "feature-h"),
+    ("git checkout -b mine origin/feature-i", "origin/feature-i"),
+    ("cd /r && git diff feature-j --stat", "feature-j"),
+]
+
+
+def test_a_ref_the_sessions_own_git_commands_name_and_its_snapshot_lacks_is_a_missing_ref_flag(tmp_path):
+    """826f2adf (the first study, S6) began on a branch its snapshot didn't have, and no flag said so. A command of
+    the session's that succeeded when recorded and failed replayed, because git has no such ref, names it; git's
+    own words say which. The flag catches what recovering branches from pull requests can't: a branch never
+    pushed, or deleted with no pull request."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "a"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo), *args], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/acme/app.git"], check=True)
+    records = []
+    for n, (command, _) in enumerate(NAMING):
+        said = subprocess.run(command.replace("cd /r && ", ""), shell=True, cwd=repo, capture_output=True, text=True)
+        assert said.returncode, command
+        records.append(
+            {
+                "n": n,
+                "turn": 1,
+                "kind": "shell",
+                "status": "diverged",
+                "rc": said.returncode,
+                "why": f"exit {said.returncode}; the recording succeeded",
+                "command": command,
+                "out": said.stdout + said.stderr,
+            }
+        )
+    a_file = "error: pathspec 'a.txt' did not match any file(s) known to git\n"
+    records += [
+        # a file, not a ref: the same words as `git checkout <branch>`
+        {
+            "n": 20,
+            "turn": 2,
+            "kind": "shell",
+            "status": "diverged",
+            "rc": 1,
+            "command": "git checkout -- a.txt",
+            "out": a_file,
+        },
+        {
+            "n": 21,
+            "turn": 2,
+            "kind": "shell",
+            "status": "diverged",
+            "rc": 1,
+            "command": "git checkout a.txt b.txt",
+            "out": a_file,
+        },
+        # not git's words: a program's output that happens to read like them
+        {
+            "n": 22,
+            "turn": 2,
+            "kind": "shell",
+            "status": "diverged",
+            "rc": 2,
+            "command": "make",
+            "out": "invalid reference: x",
+        },
+        # timed out, with what it printed so far
+        {
+            "n": 23,
+            "turn": 2,
+            "kind": "shell",
+            "status": "diverged",
+            "rc": None,
+            "command": "git merge x",
+            "out": "merge: x - not something we can merge",
+        },
+    ]
+
+    v = snapshot.verdict(session_plan(), ran_of(records, patches=()), None)
+    assert v["status"] == "ok"
+    (flag,) = [f for f in v["flags"] if f["kind"] == "missing_ref"]
+    assert flag["refs"] == [name for _, name in NAMING]
+    assert [s["n"] for s in flag["steps"]] == list(range(len(NAMING)))[:12]
+    assert flag["why"].startswith("11 refs the session's git commands name are not in its snapshot: classifier-")
+
+    task = snapshot.verdict(session_plan(), ran_of(records, patches=()), "coding:implement")
+    assert "missing_ref" not in [f["kind"] for f in task["flags"]], "task mining's gates are unchanged"

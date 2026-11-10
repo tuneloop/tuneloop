@@ -142,11 +142,12 @@ class GitHub:
         with self._lock:
             if time.time() - self._synced.get(org, 0) < self.settings.mirror_every_s:
                 return
-            token = self._token(org)
-            repos = self._app(org).repos(token)
-            for repo, error in Mirrors(self.settings.mirror_dir, org, token.token).sync(repos):
+            token, app = self._token(org), self._app(org)
+            repos = app.repos(token)
+            pulls = lambda name, since: app.pulls(token, name, since)  # noqa: E731
+            for repo, error in Mirrors(self.settings.mirror_dir, org, token.token).sync(repos, pulls=pulls):
                 if error is not None:
-                    print(f"{org} {repo.full_name}: not mirrored: {error}", flush=True)
+                    print(f"{org} {repo.full_name}: {error}", flush=True)
             self._synced[org] = time.time()
 
     def keep_synced(self, sleep=time.sleep) -> None:

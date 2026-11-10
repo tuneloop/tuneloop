@@ -4,6 +4,7 @@ an installation token, and the repos the installation reaches."""
 import base64
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -107,6 +108,57 @@ def test_repos_are_read_a_page_at_a_time_until_the_last():
     assert http.asked[0][2]["authorization"] == "Bearer ghs_abc", "as the installation"
     with pytest.raises(github.GitHubError, match="no repositories"):
         app(Answers({"message": "Not Found"})).repos(github.Token("t", time.time() + 3600))
+
+
+def pull(n, updated, *, branch=None, closed=None, fork=False):
+    """A pull request as GitHub lists one: its head in the repo itself or in a fork."""
+    head_repo = {"id": 99 if fork else 7, "full_name": "someone/app" if fork else "acme/app"}
+    return {
+        "number": n,
+        "updated_at": updated,
+        "closed_at": closed,
+        "head": {"ref": branch or f"b{n}", "repo": head_repo},
+        "base": {"ref": "main", "repo": {"id": 7, "full_name": "acme/app"}},
+    }
+
+
+def test_pull_requests_are_read_newest_update_first_until_one_older_than_asked():
+    since = datetime(2026, 11, 1, tzinfo=UTC).timestamp()
+    page1 = [pull(200 - n, f"2026-11-0{9 - n // 25}T12:00:00Z") for n in range(100)]
+    page1[0] = pull(200, "2026-11-09T12:00:00Z", branch="classifier-not-enough-data", closed="2026-11-09T13:00:00Z")
+    page1[1] = pull(199, "2026-11-09T11:00:00Z", fork=True)
+    page1[2]["head"]["repo"] = None  # a fork deleted since: GitHub names no repo
+    page2 = [pull(100, "2026-11-01T00:00:00Z"), pull(99, "2026-10-31T23:59:59Z"), pull(98, "2026-10-30T00:00:00Z")]
+    http = Answers(page1, page2)
+    pulls = app(http).pulls(github.Token("ghs_abc", time.time() + 3600), "acme/app", since)
+    assert [u for _, u, _ in http.asked] == [
+        f"https://api.github.com/repos/acme/app/pulls?state=all&sort=updated&direction=desc&per_page=100&page={n}"
+        for n in (1, 2)
+    ]
+    assert http.asked[0][2]["authorization"] == "Bearer ghs_abc", "as the installation"
+    assert [p.number for p in pulls][-2:] == [101, 100], "up to the last updated at or after `since`"
+    assert len(pulls) == 101
+    assert pulls[0] == github.Pull(
+        200,
+        "classifier-not-enough-data",
+        True,
+        datetime(2026, 11, 9, 12, tzinfo=UTC).timestamp(),
+        datetime(2026, 11, 9, 13, tzinfo=UTC).timestamp(),
+    )
+    assert (pulls[1].same_repo, pulls[2].same_repo) == (False, False), "a fork's head, or one GitHub no longer names"
+    assert pulls[3].closed_at is None, "still open"
+
+
+def test_a_listing_of_pull_requests_stops_at_its_page_cap_or_its_last_page():
+    full = [pull(n, "2026-11-09T12:00:00Z") for n in range(100)]
+    http = Answers(*[full] * (github.MAX_PULL_PAGES + 1))
+    pulls = app(http).pulls(github.Token("t", time.time() + 3600), "acme/app", 0)
+    assert len(http.asked) == github.MAX_PULL_PAGES and len(pulls) == 100 * github.MAX_PULL_PAGES
+    http = Answers(full[:3])
+    assert len(app(http).pulls(github.Token("t", time.time() + 3600), "acme/app", 0)) == 3
+    assert len(http.asked) == 1, "a page short of full is the last"
+    with pytest.raises(github.GitHubError, match="no pull requests"):
+        app(Answers({"message": "Not Found"})).pulls(github.Token("t", time.time() + 3600), "acme/app", 0)
 
 
 def test_a_token_about_to_lapse_is_not_fresh():

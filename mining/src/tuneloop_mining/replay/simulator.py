@@ -1,8 +1,13 @@
 """
 The user simulator (docs/task-replay.md §5.4): after each stop of the agent under test (the candidate), decides
 what the user says next, one of the user's own later messages at a time. Enterprise's
-`eval/taskreplay/replay/simulator.py`, ported; its prompt, tools and decisions are unchanged. What changed:
+`eval/taskreplay/replay/simulator.py`, ported; its prompt, tools and decisions are unchanged but for one. What
+changed:
 
+  - a sixth decision, `blocked` (AL-214): the candidate can't go on without something its environment lacks, which
+    nothing the user said supplies (a branch GitHub deleted, a credential, an MCP server). Before it, such a
+    candidate asked again after each `answer` ("use your judgment"), a whole agent run each, until max_runs. The
+    cell also ends a run whose candidate it answered three times in a row (`cell.ANSWERS_BLOCKED`);
   - the original session is rendered from our session document, cut by request id (the task's first and the
     message being decided on), rather than by turn number;
   - the re-run is rendered from the candidate's own session, rebuilt from capture after each agent run
@@ -44,6 +49,7 @@ You get the original session up to that message (what the user had seen when the
 - rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for.
 - skip: the message no longer applies to the re-run (it corrects something the candidate did not do, or asks for something the candidate already did), or it is housekeeping the replay leaves out (commit, push, open a PR, deploy, run it locally).
 - answer: the candidate stopped to ask the user something that this message does not answer. Answer only from what the user said or decided earlier in the original session; if that does not settle it, say "use your judgment". The message stays for your next decision.
+- blocked: the candidate can't go on without something its environment lacks (a branch, a file, a credential, a tool or service), and nothing the user said or decided, nor this message, supplies it. The run ends there: choose this rather than answer the same blocker again. Say in why what it lacks.
 - end: no messages remain and the candidate is not waiting on the user.
 
 Rules: say only what the user said or plainly meant. Never add requirements, hints, file names, approaches or fixes that are not in the user's own words, and never pass on the original agent's text or work. Keep the user's voice and brevity."""
@@ -56,8 +62,8 @@ TOOL = {
         "additionalProperties": False,
         "required": ["action", "message", "why"],
         "properties": {
-            "action": {"type": "string", "enum": ["send", "rewrite", "skip", "answer", "end"]},
-            "message": {"type": "string", "description": "The text to send (empty for skip and end)."},
+            "action": {"type": "string", "enum": ["send", "rewrite", "skip", "answer", "blocked", "end"]},
+            "message": {"type": "string", "description": "The text to send (empty for skip, blocked and end)."},
             "why": {"type": "string"},
         },
     },

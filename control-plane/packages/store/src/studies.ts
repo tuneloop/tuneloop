@@ -106,17 +106,21 @@ export interface StudySession {
 /**
  * A gate that would drop a task, met by a whole session and recorded, never
  * acted on (`snapshot.verdict`): `misfit`, `diverged`, `unlanded`,
- * `unreplayable`, `still_wrong` or `start_missing`, with what it found.
+ * `unreplayable`, `still_wrong` or `start_missing`, with what it found; or
+ * `missing_ref`, a session's own (refs its git commands name that its
+ * snapshot lacks).
  */
 export interface StudyFlag {
   kind: string
   why: string
-  /** The steps it found (misfit, diverged): at most twelve. */
+  /** The steps it found (misfit, diverged, missing_ref): at most twelve. */
   steps?: Array<{ n: number | string; turn: number; kind: string; path?: string; command?: string; why?: string }>
   /** The calls left out (unreplayable). */
   calls?: Array<{ turn: number; agent: string; tool: string; why: string }>
   /** The files still wrong (still_wrong). */
   files?: string[]
+  /** The refs git said it lacks, as the commands named them (missing_ref). */
+  refs?: string[]
   /** The landed share and the changed lines it is of (unlanded). */
   kept?: number | null
   lines?: number | null

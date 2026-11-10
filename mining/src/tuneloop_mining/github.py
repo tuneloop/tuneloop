@@ -26,7 +26,8 @@ from .sealed import ConfigKey
 
 API = "https://api.github.com"  # a setting, for GitHub Enterprise Server later
 VERSION = "2026-03-10"  # the API version requests are written against
-PER_PAGE = 100  # repos per page: GitHub's maximum
+PER_PAGE = 100  # repos or pull requests per page: GitHub's maximum
+MAX_PULL_PAGES = 10  # a listing of one repo's pull requests reads at most this many pages: 1,000
 JWT_LIFETIME_S = 9 * 60  # GitHub refuses a JWT that expires more than ten minutes after it is issued
 CLOCK_DRIFT_S = 60  # `iat` this far in the past, against clocks disagreeing, as GitHub's guide asks
 
@@ -41,6 +42,21 @@ class Repo:
     default_branch: str
     clone_url: str
     archived: bool = False
+
+
+@dataclass(frozen=True)
+class Pull:
+    """A pull request, as far as recovering its branch needs (`mirror.Mirror.remember_pulls`)."""
+
+    number: int
+    branch: str  # its head's branch name
+    same_repo: bool  # its head is in the repo itself, not a fork (or one GitHub no longer names)
+    updated_at: float  # seconds since the epoch
+    closed_at: float | None  # None while it is open
+
+
+def _when(stamp: str) -> float:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
 @dataclass(frozen=True)
@@ -79,10 +95,10 @@ def app_jwt(client_id: str, pem: str, now: int) -> str:
 
 
 # How a request is sent: (method, url, headers) -> the JSON GitHub answered.
-Http = Callable[[str, str, dict], dict]
+Http = Callable[[str, str, dict], dict | list]
 
 
-def send(method: str, url: str, headers: dict) -> dict:
+def send(method: str, url: str, headers: dict) -> dict | list:
     r = requests.request(method, url, headers=headers, timeout=60)
     if not r.ok:
         raise GitHubError(f"{r.status_code}: {r.text.strip()[:300]}")
@@ -111,8 +127,7 @@ class App:
         answer = self.http("POST", f"{self.api}/app/installations/{self.installation_id}/access_tokens", _headers(jwt))
         if not isinstance(answer.get("token"), str) or not isinstance(answer.get("expires_at"), str):
             raise GitHubError(f"GitHub answered with no token: {json.dumps(answer)[:300]}")
-        expires = datetime.fromisoformat(answer["expires_at"].replace("Z", "+00:00")).timestamp()
-        return Token(answer["token"], expires)
+        return Token(answer["token"], _when(answer["expires_at"]))
 
     def repos(self, token: Token) -> list[Repo]:
         """Every repo the installation reaches, archived ones included."""
@@ -132,6 +147,37 @@ class App:
             if page * PER_PAGE >= int(answer.get("total_count") or 0):
                 return repos
             page += 1
+
+    def pulls(self, token: Token, full_name: str, since: float) -> list[Pull]:
+        """The repo's pull requests in every state updated at or after `since`, newest update first: a page at a
+        time until one updated before it, a page short of full, or MAX_PULL_PAGES pages."""
+        out = []
+        for page in range(1, MAX_PULL_PAGES + 1):
+            answer = self.http(
+                "GET",
+                f"{self.api}/repos/{full_name}/pulls?state=all&sort=updated&direction=desc&per_page={PER_PAGE}"
+                f"&page={page}",
+                _headers(token.token),
+            )
+            if not isinstance(answer, list):
+                raise GitHubError(f"GitHub answered with no pull requests: {json.dumps(answer)[:300]}")
+            for p in answer:
+                try:
+                    pull = Pull(
+                        p["number"],
+                        p["head"]["ref"],
+                        bool(p["head"].get("repo")) and p["head"]["repo"].get("id") == p["base"]["repo"].get("id"),
+                        _when(p["updated_at"]),
+                        _when(p["closed_at"]) if p.get("closed_at") else None,
+                    )
+                except (KeyError, TypeError) as e:
+                    raise GitHubError(f"a pull request with no `{e.args[0]}`") from None
+                if pull.updated_at < since:
+                    return out
+                out.append(pull)
+            if len(answer) < PER_PAGE:
+                return out
+        return out
 
 
 def installed(conn) -> list[str]:

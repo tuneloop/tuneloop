@@ -84,6 +84,7 @@ const SIM_WHAT: Record<string, string> = {
   rewrite: 'rewrites the next message',
   skip: 'skips a message',
   answer: 'answers the agent',
+  blocked: 'ends the session: the agent is blocked',
   end: 'ends the session',
 }
 

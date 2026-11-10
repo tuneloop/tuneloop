@@ -44,6 +44,9 @@ from . import task as task_mod
 
 PREP_VERSION = 3  # 2: the baseline runs with the stand-ins there; 3: a test command per project, as frozen
 MAX_RUNS = 8  # agent runs per cell, one per message the simulated user sends
+# The simulated user's answers in a row to one message that end the run as blocked, the third unsent: each is a
+# whole agent run, and a candidate that asks again after two is stuck on something answers don't supply.
+ANSWERS_BLOCKED = 3
 RUN_TIMEOUT_S = 30 * 60  # one agent run: one cut off ends its cell, graded on what it did
 SANDBOX_S = 3 * 3600
 COMPACT_AT = 0.8  # a text history's share of the candidate's window
@@ -605,11 +608,31 @@ def _runs(
         if not step or step["action"] in ("end", "skip"):
             stopped = "the simulated user ended" if step else "no step"
             break
+        if step["action"] == "answer" and _answers_in_a_row(decisions) >= ANSWERS_BLOCKED:
+            why = f"the simulated user answered the candidate {ANSWERS_BLOCKED} times in a row"
+            # as it came out: the run ends here, and this answer is never sent
+            decisions[-1] = {**decisions[-1], "action": "blocked", "message": "", "why": f"{why}; unsent: {step}"}
+            stopped = f"blocked: {why}"
+            break
+        if step["action"] == "blocked":
+            stopped = f"blocked: {(step.get('why') or '').strip()}"[:500]
+            break
         message = step["message"]
     out.stopped_reason = stopped
     out.detail["runs"] = runs
     out.detail["simulator"] = decisions
     out.detail["session_id"] = session_id
+
+
+def _answers_in_a_row(decisions: list[dict]) -> int:
+    """How many of the simulated user's last decisions answered the candidate about one message. An answer keeps
+    the message, so they run together; a send, rewrite or skip moves to the next."""
+    n = 0
+    for d in reversed(decisions):
+        if d["action"] != "answer" or d.get("script_index") != decisions[-1].get("script_index"):
+            break
+        n += 1
+    return n
 
 
 def _rerun(ctx: Context, cell, link, n: int, sent: list[str], runs: list[dict]) -> list[str]:

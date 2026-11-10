@@ -163,7 +163,7 @@ class Relay:
 
 
 class SimModel:
-    """The simulated user: sends the developer's next message once, then ends."""
+    """The simulated user: sends the developer's next message once, then ends; or takes the test's steps in turn."""
 
     def __init__(self, test, headers):
         self.test, self.headers = test, headers
@@ -171,8 +171,10 @@ class SimModel:
     def structured(self, system, context, prompt, tool, **kw):
         self.test.asked.append((self.headers["x-tuneloop-replay-cell"], tool["name"]))
         if tool["name"] == "waiting":
-            return Answer({"waiting": False, "why": "done"}, Usage())
+            return Answer({"waiting": self.test.waiting, "why": "asked" if self.test.waiting else "done"}, Usage())
         if tool["name"] == "next_step":
+            if self.test.steps:
+                return Answer(self.test.steps.pop(0), Usage())
             return Answer({"action": "send", "message": "use option 2", "why": "fits"}, Usage())
         return Answer({"decision": "no_access", "why": "-"}, Usage())
 
@@ -182,8 +184,10 @@ SUPPORT = ("bedrock/sim", "bedrock/env", "bedrock/grader")
 
 
 class Harness:
-    def __init__(self, conn, blobs, cancel_after=None, listed=None, grade=None):
+    def __init__(self, conn, blobs, cancel_after=None, listed=None, grade=None, steps=None, waiting=False):
         self.conn, self.blobs, self.cancel_after = conn, blobs, cancel_after
+        self.steps = list(steps or [])  # the simulated user's decisions, in turn
+        self.waiting = waiting  # whether the candidate's last reply waits on the user, once no message is left
         self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
         # the gateway's GET /v1/models, by id
         self.listed = {m: {"id": m} for m in (MODEL, *SUPPORT)} if listed is None else listed
@@ -532,6 +536,49 @@ def test_a_support_model_the_gateway_does_not_serve_is_an_error_before_any_sandb
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "error" and "bedrock/grader" in out.error
     assert h.provider.started == []
+
+
+def test_a_candidate_blocked_on_its_environment_is_ended_by_the_simulated_user(conn):
+    """826f2adf (the first study, S6): the candidate found no branch to start from and asked what to do; the
+    simulated user could only answer "use your judgment", again and again until max_runs. Blocked on something
+    nothing the user said would supply, it ends the run, with a reason of its own."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    why = "the candidate can't find the branch `x`, and nothing the user said supplies it"
+    h = Harness(conn, blobs, steps=[{"action": "blocked", "message": "", "why": why}])
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("ok", f"blocked: {why}")
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser"]
+    assert [(d["action"], d["script_index"]) for d in out.detail["simulator"]] == [("blocked", 0)]
+
+
+def test_the_third_answer_to_one_message_ends_the_run_as_blocked(conn):
+    """The backstop, should the simulated user keep answering: each answer is a whole agent run spent on one
+    blocker, so the third to one message ends the run, unsent."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    answer = lambda n: {"action": "answer", "message": f"use your judgment {n}", "why": "not settled"}  # noqa: E731
+    h = Harness(conn, blobs, steps=[answer(1), answer(2), answer(3)])
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok"
+    assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment 1", "use your judgment 2"]
+    assert [d["action"] for d in out.detail["simulator"]] == ["answer", "answer", "blocked"]
+    assert out.detail["simulator"][-1]["message"] == "", "the third answer, never sent"
+    assert "use your judgment 3" in out.detail["simulator"][-1]["why"]
+
+
+def test_answers_count_per_message_and_once_no_message_is_left(conn):
+    """A candidate that keeps asking once the session's messages are all sent loops the same way."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
+    send = {"action": "send", "message": "use option 2", "why": "fits"}
+    h = Harness(conn, blobs, steps=[answer, answer, send, answer, answer, answer], waiting=True)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
+    assert [d["script_index"] for d in out.detail["simulator"]] == [0, 0, 0, None, None, None]
+    assert len(out.detail["runs"]) == 6, "two answers to the session's message, then it, then two answers more"
 
 
 def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):

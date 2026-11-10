@@ -223,6 +223,12 @@ two loops the way task mining and replay split today:
   - as many agent runs as the session has user turns: the first message, then
     one per message in the simulated user's script. The simulated user may
     still end sooner. This replaces the cell's `MAX_RUNS` of 8.
+  - a candidate blocked on its environment (a branch, a credential, a tool
+    the sandbox lacks, which nothing the user said supplies) is ended by the
+    simulated user (`blocked`), or by the cell after its third answer in a
+    row to one message (`cell.ANSWERS_BLOCKED`, unsent). Either way the run
+    stops with a reason starting `blocked:` (AL-214). Before, 826f2adf's
+    candidate asked about its missing branch for all 13 of its agent runs.
   - generous time limits, since a whole session is longer than a task: 2
     hours per agent run (the cell's is 30 minutes) and a 24-hour sandbox (the
     cell's is 3 hours). Each is one constant. No session is dropped for its
@@ -289,6 +295,12 @@ that drops a task is recorded as a flag `{kind, why, …}`, with what it found:
   the calls of a subagent in a worktree of its own. The rest still replays.
 - `still_wrong` and `start_missing`, task mining's other start gates, can't
   fire with nothing before the session, but are kept as flags if they do.
+- `missing_ref` (AL-214), a session's own: refs its git commands named that
+  the snapshot lacks, from git's own words when a command that succeeded when
+  recorded fails replayed (`snapshot.missing_refs`), with the steps. It
+  catches the branches the mirror can't recover from pull requests
+  (`docs/replay-git-gaps.md` §1): never pushed, or deleted with no pull
+  request.
 
 A flag lists at most 12 steps. Task mining's `start_gate`, reasons and drops
 are unchanged; `verdict` returns the same flags for a task and drops it on
@@ -504,7 +516,7 @@ AL-212, in `grade-parts.tsx`):
 - **Header:** the config, its status, harness, repo and served id; tiles for
   time, agent runs, and agent and support costs; why it stopped.
 - **Replay:** the candidate's transcript as one timeline, with each of the
-  simulated user's decisions (send, rewrite, skip, answer, end) and the
+  simulated user's decisions (send, rewrite, skip, answer, blocked, end) and the
   environment agent's answers in place.
 - **Changes:** the candidate's patch.
 - **Runs and settings:** each agent run's time, API calls and reply, and the

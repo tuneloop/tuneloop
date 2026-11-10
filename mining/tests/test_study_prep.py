@@ -260,6 +260,35 @@ def test_a_session_a_task_would_be_dropped_for_is_kept_with_each_gate_as_a_flag(
     assert [s["tool"] for s in ran["steps"]] == ["Read", "Edit", "Agent"], "the rest still replays"
 
 
+def test_a_session_whose_git_names_a_branch_its_snapshot_lacks_is_flagged_missing_ref(conn, mirrors, tmp_path):  # noqa: F811
+    """826f2adf (the first study, S6) began "create a new worktree from the branch `classifier-not-enough-data`",
+    which its snapshot lacked; every run of it stopped there. Its prep is ok, and says so, naming the branch."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    replay = replayed(
+        [
+            {
+                "n": 0,
+                "turn": 1,
+                "kind": "shell",
+                "status": "diverged",
+                "rc": 128,
+                "why": "exit 128; the recording succeeded",
+                "command": "git worktree add ../router-ned classifier-not-enough-data",
+                "out": "fatal: invalid reference: classifier-not-enough-data\n",
+            },
+            {"n": 1, "turn": 2, "kind": "edit", "status": "ok", "path": f"{HOME}/a.py"},
+        ]
+    )
+    line = prep_one(conn, root, tmp_path, Recorded(), replay=replay)
+    assert "ok" in line, line
+    status, reference = conn.execute("select status, reference from session_prep").fetchone()
+    assert status == "ok"
+    (flag,) = [f for f in reference["flags"] if f["kind"] == "missing_ref"]
+    assert flag["refs"] == ["classifier-not-enough-data"]
+    assert [s["command"] for s in flag["steps"]] == ["git worktree add ../router-ned classifier-not-enough-data"]
+
+
 def test_a_replay_that_cannot_finish_fails_the_prep_to_be_tried_again(conn, mirrors, tmp_path):  # noqa: F811
     """Not a gate: the sandbox broke, so nothing is known about the session yet."""
     root, commit = mirrors

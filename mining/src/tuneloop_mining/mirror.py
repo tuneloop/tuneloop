@@ -11,7 +11,11 @@ A branch GitHub deletes (the user's cleanup once its pull request merges)
 goes from the mirror at the next fetch, which prunes. A session from before
 had it, so each sync first records every branch's tip under `SEEN`, which
 the fetch's refspecs leave alone: `tips_at` and a start's branch read a
-deleted branch there, and the ref keeps its commits from gc.
+deleted branch there, and the ref keeps its commits from gc. A branch
+deleted before any sync saw it (made and deleted between two syncs, or
+before the mirror's volume kept what it saw) is recovered from the pull
+request that had it: GitHub keeps each one's head under `refs/pull/<N>/head`,
+and its listing names the branch (`Mirror.remember_pulls`, in `PULLS`).
 
 Through the `git` command rather than a library: it is what developers'
 machines ran to make the history being read. The installation token
@@ -24,17 +28,26 @@ too, which is why every command carries it.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
 from pathlib import Path
+
+from .github import GitHubError, Pull
 
 # Each branch's tip when a sync last saw it, kept after GitHub deletes the branch.
 SEEN = "refs/tuneloop/seen/"
 # What a sync fetches: what GitHub serves. A `clone --mirror`'s own refspec, `+refs/*:refs/*`, has its `--prune`
 # remove every ref GitHub lacks, SEEN's included.
 REFSPECS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*", "+refs/pull/*:refs/pull/*"]
+# In a mirror's git dir: the branches recovered from pull requests, and how far its last listing of them read.
+PULLS = "tuneloop-pulls.json"
+# A mirror's first listing of its pull requests (the backfill) goes back this far.
+BACKFILL_S = 90 * 86400
 
 
 def repo_of_remote(remote: str | None) -> str | None:
@@ -92,20 +105,63 @@ class Mirror:
         """The branch the repo's `HEAD` names."""
         return self.git("symbolic-ref", "--short", "HEAD").strip() or None
 
-    def branches(self) -> dict[str, str]:
-        """{branch: its ref}: each branch GitHub has, and each one a sync saw that GitHub has deleted since (under
-        SEEN). A branch GitHub has wins over one of the same name it deleted before."""
+    def branches(self, at: float | None = None) -> dict[str, str]:
+        """{branch: its ref}: each branch GitHub has; each one a sync saw that GitHub has deleted since (under
+        SEEN); and each one GitHub deleted before any sync saw it, at the head of the pull request that had it
+        (`recovered`; of several, the one `pull_at` picks for the time `at`). Of one name, a branch GitHub has wins,
+        then a sync's record, then a pull request's."""
         out: dict[str, str] = {}
         for ref in self.git("for-each-ref", "--format=%(refname)", "refs/heads", SEEN.rstrip("/")).split():
             if ref.startswith("refs/heads/"):
                 out[ref.removeprefix("refs/heads/")] = ref
             else:
                 out.setdefault(ref.removeprefix(SEEN), ref)
+        for name, pulls in self.recovered().items():
+            out.setdefault(name, f"refs/pull/{pull_at(pulls, at)}/head")
         return out
 
-    def branch_ref(self, branch: str) -> str:
-        """The ref to read `branch` at: GitHub's, else where a sync last saw it, else the name as given."""
-        return self.branches().get(branch) or branch
+    def branch_ref(self, branch: str, at: float | None = None) -> str:
+        """The ref to read `branch` at (as `branches` picks it for `at`), else the name as given."""
+        return self.branches(at).get(branch) or branch
+
+    def _pulls(self) -> dict:
+        """PULLS: {"through": the newest update its last listing read, "branches": `recovered`}; empty when it has
+        none, or one that won't read, which the next listing writes afresh from the backfill."""
+        try:
+            record = json.loads((self.path / PULLS).read_text())
+        except (OSError, ValueError):
+            return {}
+        return record if isinstance(record, dict) else {}
+
+    def recovered(self) -> dict[str, list[list]]:
+        """{branch: [[pull request number, when it closed (None while open)], ...]}: each branch GitHub deleted
+        before a sync saw it, from the pull requests that had it (`remember_pulls`)."""
+        return self._pulls().get("branches") or {}
+
+    def pulls_since(self, now: float) -> float:
+        """Where its next listing of pull requests starts: the newest update the last one read, else BACKFILL_S
+        before `now`."""
+        through = self._pulls().get("through")
+        return through if isinstance(through, (int, float)) else now - BACKFILL_S
+
+    def remember_pulls(self, pulls: list[Pull]) -> None:
+        """Each listed pull request's branch, where GitHub no longer has it and no sync recorded it under SEEN: a
+        pull request from the repo itself (a fork's branch is another repo's), whose head the mirror holds. And the
+        newest update listed, where the next listing starts."""
+        record = self._pulls()
+        branches = record.get("branches") or {}
+        heads, seen, held = self._tips("refs/heads"), self._tips(SEEN), self._tips("refs/pull")
+        for p in pulls:
+            if not p.same_repo or p.branch in heads or p.branch in seen or f"{p.number}/head" not in held:
+                continue
+            kept = [e for e in branches.get(p.branch, []) if e[0] != p.number]  # a pull request listed again
+            branches[p.branch] = sorted([*kept, [p.number, p.closed_at]])
+        through = max(
+            [t for t in [record.get("through"), *(p.updated_at for p in pulls)] if t is not None], default=None
+        )
+        partial = self.path / f"{PULLS}.writing"
+        partial.write_text(json.dumps({"through": through, "branches": branches}, sort_keys=True))
+        os.replace(partial, self.path / PULLS)
 
     def remember_branches(self) -> None:
         """Every branch's tip under SEEN, before a fetch prunes the ones GitHub deleted. A record git can't keep
@@ -136,6 +192,19 @@ class Mirror:
         if r.returncode:
             raise MirrorError(f"git could not {what}: {r.stderr.strip()[-300:]}")
         return r.stdout
+
+
+def pull_at(pulls: list[list], at: float | None) -> int:
+    """Which of the pull requests that had one branch name (`Mirror.recovered`) the branch was at `at`: the first to
+    close at or after it (one still open closes last). A branch lives from before its pull request opens (pushed,
+    then proposed) until it closes, so that is the one open at `at` when one was, and else the one whose branch had
+    been pushed for it. Else, or with no `at`, the last to close."""
+    order = sorted(pulls, key=lambda p: (p[1] is None, p[1] or 0, p[0]))
+    if at is not None:
+        for number, closed in order:
+            if closed is None or closed >= at:
+                return number
+    return order[-1][0]
 
 
 class MirrorError(Exception):
@@ -196,12 +265,17 @@ class Mirrors:
             partial.path.rename(mirror.path)
         return mirror
 
-    def sync(self, repos) -> list[tuple]:
+    def sync(self, repos, pulls: Callable[[str, float], list[Pull]] | None = None) -> list[tuple]:
         """Bring the mirrors up to date: each repo (`github.Repo`) cloned if it
         is new here, fetched if not, and its default branch taken from
         GitHub's listing, since a fetch moves branches but not which one is
-        the default. One repo that will not clone does not stop the others:
-        each comes back with its error, or None."""
+        the default. With `pulls` (`github.App.pulls`: a repo's pull requests
+        updated since a time), each repo's pull requests since its last listing
+        are read, and the branches GitHub deleted before a sync saw them are
+        recovered from them (`Mirror.remember_pulls`). One repo that will not
+        clone does not stop the others: each comes back with its error, or
+        None. One whose pull requests GitHub won't list is synced still, and
+        comes back with that error."""
         out = []
         for repo in repos:
             try:
@@ -209,9 +283,16 @@ class Mirrors:
                 if not repo.default_branch:
                     raise MirrorError("no default branch to point the mirror at")
                 mirror.must("symbolic-ref", "HEAD", f"refs/heads/{repo.default_branch}", what="set the default branch")
-                out.append((repo, None))
             except MirrorError as e:
-                out.append((repo, e))
+                out.append((repo, MirrorError(f"not mirrored: {e}")))
+                continue
+            try:
+                if pulls is not None:
+                    mirror.remember_pulls(pulls(repo.full_name, mirror.pulls_since(time.time())))
+                out.append((repo, None))
+            except GitHubError as e:
+                why = f"mirrored, but its pull requests could not be listed, so no branch is recovered from them: {e}"
+                out.append((repo, MirrorError(why)))
         return out
 
     def tip_at(self, mirror: Mirror, branch: str | None, at: float) -> str | None:
@@ -219,7 +300,7 @@ class Mirrors:
         where a sync last saw it)."""
         if not branch:
             return None
-        ref = mirror.branch_ref(branch)
+        ref = mirror.branch_ref(branch, at)
         return mirror.git("rev-list", "-1", "--first-parent", f"--before={int(at)}", ref).strip() or None
 
 
