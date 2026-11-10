@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from .. import db as mining_db
+
 # Renewed after every agent run and grader turn. As long as a cell's sandbox lives (`cell.SANDBOX_S`): its test stages
 # run without a renewal (the baseline, every test command twice, before its first agent run; the verifier phase after
 # its last), and a lease that long can't lapse under a live cell however many commands it has.
@@ -103,8 +105,10 @@ _LEASES = {
 
 
 def claim_cell(conn, cap: int = MAX_ATTEMPTS) -> Cell | None:
-    """The next cell to run, claimed, and its run marked running; None when there is none."""
-    row = conn.execute(_CLAIM, {**_LEASES, "cap": cap}).fetchone()
+    """The next cell to run, claimed, and its run marked running; None when there is none. One claim at a time
+    among those held to the sandbox cap (`mining_db.claiming`)."""
+    with mining_db.claiming(conn):
+        row = conn.execute(_CLAIM, {**_LEASES, "cap": cap}).fetchone()
     if not row:
         return None
     org_id, cell_id, run_id, task_id, model, harness, attempts = row
@@ -415,7 +419,8 @@ returning c.org_id, c.id, c.run_id, c.task_id, c.cell_a, c.cell_b, c.side_a, c.s
 
 def claim_comparison(conn, cap: int = MAX_ATTEMPTS) -> Comparison | None:
     """The next comparison to judge, claimed; None when there is none."""
-    row = conn.execute(_CLAIM_COMPARISON, {**_LEASES, "cap": cap}).fetchone()
+    with mining_db.claiming(conn):
+        row = conn.execute(_CLAIM_COMPARISON, {**_LEASES, "cap": cap}).fetchone()
     return Comparison(*row) if row else None
 
 

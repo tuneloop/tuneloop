@@ -49,19 +49,36 @@ def touch(routes: dict[str, dict[str, list[str]]], base: str, candidates: list[s
 
 def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve) -> str:
     """Pick a claimed study's sessions until it has them or its range runs
-    out. A log line."""
+    out. A log line.
+
+    An organization that can't be labelled fails the study: no retry changes
+    that. Any other failure (a labelling crash or timeout, GitHub down while a
+    start is placed) is the study's, never the worker's: it is handed back for
+    another attempt, as a dataset is, and failed with the reason once its
+    attempts are spent. Sessions labelled before it stay as they were."""
     name = f"study {st.org_id} {st.id}"
+    try:
+        return _pick(conn, st, label, resolve, name)
+    except mine.Refused as e:
+        db.fail_study(conn, st, f"its sessions can't be labelled: {e}")
+        return f"{name}: failed ({e})"
+    except Exception as e:  # noqa: BLE001 - one study's failure, not the end of the worker's thread
+        why = f"{type(e).__name__}: {e}"[:500]
+        if st.attempts >= db.PICK_ATTEMPTS:
+            db.fail_study(conn, st, f"picking its sessions failed: {why}")
+            return f"{name}: failed ({why})"
+        db.release_study(conn, st)
+        return f"{name}: handed back for another attempt ({why})"
+
+
+def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) -> str:
     drafts = [st.base_draft_id, *st.candidates]
     kept = db.kept_count(conn, st)
     while kept < st.sessions_wanted:
         picked = db.pick_sessions(conn, st, BATCH)
         if not picked:
             break
-        try:
-            answer = label(st.org_id, picked, drafts)
-        except mine.Refused as e:
-            db.fail_study(conn, st, f"its sessions can't be labelled: {e}")
-            return f"{name}: failed ({e})"
+        answer = label(st.org_id, picked, drafts)
         for session_id in picked:
             if kept >= st.sessions_wanted:
                 break  # handed back below, never looked at

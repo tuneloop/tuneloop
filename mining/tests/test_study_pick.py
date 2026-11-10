@@ -37,13 +37,15 @@ class Labeller:
     """`router labels` as the study asks it: every session's turns routed by
     the drafts it names, here from a table of routes."""
 
-    def __init__(self, routes, spent=0.1, refused=None):
-        self.routes, self.spent, self.refused, self.asked = routes, spent, refused, []
+    def __init__(self, routes, spent=0.1, refused=None, error=None):
+        self.routes, self.spent, self.refused, self.error, self.asked = routes, spent, refused, error, []
 
     def __call__(self, org_id, sessions, drafts=()):
         self.asked.append((org_id, list(sessions), list(drafts)))
         if self.refused:
             raise mine.Refused(self.refused)
+        if self.error:
+            raise self.error
         return mine.Answer(
             "fp",
             {},
@@ -111,6 +113,40 @@ def test_a_session_with_no_turns_is_untouched(conn):  # noqa: F811
     pick.pick_one(conn, st, Labeller({}), resolver())
     assert kept_rows(conn) == [("s-empty", False, "untouched", None, 0, 0)]
     assert conn.execute("select status from studies").fetchone()[0] == "failed"
+
+
+def test_a_failure_that_may_pass_hands_the_study_back_for_another_attempt(conn):  # noqa: F811
+    """A labelling crash or timeout, or a GitHub error placing a start: said, not raised into the worker's loop,
+    where it ended the thread and every job it would have claimed."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn)
+    line = pick.pick_one(conn, st, Labeller({}, error=RuntimeError("router labels failed: timed out")), resolver())
+    assert "RuntimeError" in line
+    assert conn.execute("select status, claimed_at, error from studies").fetchone() == ("selecting", None, None)
+
+    again = db.claim_study(conn)
+    assert again.attempts == 2
+
+    def github_down(org_id, session_id):
+        raise ConnectionError("api.github.com is unreachable")
+
+    line = pick.pick_one(conn, again, Labeller({"s-1": TOUCHED}), github_down)
+    assert "ConnectionError" in line
+    assert conn.execute("select status, claimed_at from studies").fetchone() == ("selecting", None)
+    assert conn.execute("select labelled_at from study_sessions").fetchone() == (None,), "nothing half-written"
+
+
+def test_a_failure_on_the_last_attempt_fails_the_study_saying_why(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    conn.execute("update studies set attempts = %s", (db.PICK_ATTEMPTS - 1,))
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, Labeller({}, error=RuntimeError("router labels failed: timed out")), resolver())
+    status, error = conn.execute("select status, error from studies").fetchone()
+    assert status == "failed" and "timed out" in error
 
 
 def test_an_organization_that_cannot_be_labelled_fails_the_study(conn):  # noqa: F811

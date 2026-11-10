@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from test_replay_cell import HOME, MODEL, Blobs, Harness, conn  # noqa: F401  (the schema fixture)
+from test_replay_cell import HOME, MODEL, SUPPORT, Blobs, Harness, conn  # noqa: F401  (the schema fixture)
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.study import db as study_db
 from tuneloop_mining.study import prep
@@ -153,6 +153,23 @@ def test_a_run_waiting_on_its_harness_layer_is_handed_back(conn):  # noqa: F811
     line = study_run.run_one(SessionHarness(conn, blobs).context(), claimed)
     assert "waiting" in line
     assert conn.execute("select status, attempts from study_runs").fetchone() == ("queued", 0)
+
+
+def test_a_draft_the_gateway_has_not_loaded_yet_waits_and_one_that_never_loads_is_an_error(conn):  # noqa: F811
+    """The gateway loads drafts on its reconcile, every 30 seconds. A session prepped for an earlier study can
+    have its runs claimed sooner than that: the run waits, without spending an attempt, while its draft is new."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    unlisted = {m: {"id": m} for m in SUPPORT}  # the gateway lists the support models, not the draft yet
+    line = study_run.run_one(SessionHarness(conn, blobs, listed=unlisted).context(), claimed)
+    assert "waiting" in line
+    assert conn.execute("select status, attempts from study_runs").fetchone() == ("queued", 0)
+
+    conn.execute("update routing_drafts set created_at = now() - interval '1 hour'")  # it should have loaded by now
+    again = study_db.claim_run(conn, prep.VERSION)
+    study_run.run_one(SessionHarness(conn, blobs, listed=unlisted).context(), again)
+    status, error = conn.execute("select status, error from study_runs").fetchone()
+    assert status == "error" and "does not serve" in error
 
 
 def test_session_runs_are_given_longer_than_a_task_cell():

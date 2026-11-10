@@ -14,6 +14,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -111,6 +112,25 @@ _SANDBOXES = """(
   + (select count(*) from replay_comparisons j where j.org_id = d.org_id and j.status = 'running'
        and j.claimed_at > now() - interval '1 hour'))"""
 
+
+@contextmanager
+def claiming(conn: psycopg.Connection):
+    """One claim at a time, across every worker of both loops, among the
+    claims held to an organization's `max_sandboxes` (`_SANDBOXES` here and in
+    `replay.db`), and to a run's parallel setting.
+
+    Each such claim counts what is running, then takes a row it locks. Row
+    locks alone let two claims at once each count the other's row as not
+    running yet, and both start: past the cap, for as long as their sandboxes
+    live. So each claim is a transaction that first takes this one advisory
+    lock, released when it commits, and the next claim counts what the last
+    one started. A claim takes milliseconds, so they queue for no time worth
+    the name."""
+    with conn.transaction():
+        conn.execute("select pg_advisory_xact_lock(hashtextextended('tuneloop sandbox claims', 0))")
+        yield
+
+
 _CLAIM = (
     """
 with next as (
@@ -155,9 +175,10 @@ def claim_task(
     conn: psycopg.Connection, version: int, lease_s: int = LEASE_S, cap_attempts: int = MAX_ATTEMPTS
 ) -> Task | None:
     """The next task to snapshot, claimed; None when there is none."""
-    row = conn.execute(
-        _CLAIM, {"version": version, "lease": lease_s, "cap": cap_attempts, "verify_lease": LEASE_VERIFY_S}
-    ).fetchone()
+    with claiming(conn):
+        row = conn.execute(
+            _CLAIM, {"version": version, "lease": lease_s, "cap": cap_attempts, "verify_lease": LEASE_VERIFY_S}
+        ).fetchone()
     return Task(*row) if row else None
 
 
@@ -1063,17 +1084,18 @@ def claim_verify(
     dataset, not yet judged at this version on its snapshot (one judged on an
     earlier snapshot is judged again from the start), while its organization
     has a sandbox to spare."""
-    row = conn.execute(
-        _CLAIM_VERIFY,
-        {
-            "version": verify_version,
-            "drafts": draft_version,
-            "snapshots": snapshot_version,
-            "lease": lease_s,
-            "verify_lease": LEASE_VERIFY_S,
-            "cap": cap_attempts,
-        },
-    ).fetchone()
+    with claiming(conn):
+        row = conn.execute(
+            _CLAIM_VERIFY,
+            {
+                "version": verify_version,
+                "drafts": draft_version,
+                "snapshots": snapshot_version,
+                "lease": lease_s,
+                "verify_lease": LEASE_VERIFY_S,
+                "cap": cap_attempts,
+            },
+        ).fetchone()
     return VerifyJob(*row) if row else None
 
 

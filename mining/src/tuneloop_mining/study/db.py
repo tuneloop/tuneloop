@@ -231,6 +231,18 @@ def finish_picking(conn, st: Study) -> bool:
     return row is not None
 
 
+def release_study(conn, st: Study) -> bool:
+    """Hand a study back after a failure another attempt may not meet (a
+    labelling crash, GitHub down): claimed again on a later pass, the attempt
+    it spent counted. False when the lease had lapsed."""
+    row = conn.execute(
+        "update studies set claimed_at = null where org_id = %s and id = %s and claimed_at = %s "
+        "and status = 'selecting' returning 1",
+        (st.org_id, st.id, st.claimed_at),
+    ).fetchone()
+    return row is not None
+
+
 def fail_study(conn, st: Study, error: str) -> bool:
     """A study that can't pick: no retry would change it (its organization
     can't be labelled, or a draft won't load)."""
@@ -289,11 +301,13 @@ returning org_id, session_id, version, attempts
 
 def claim_prep(conn, version: int, lease_s: float = mining_db.LEASE_PREP_S, cap: int = PREP_ATTEMPTS) -> PrepJob | None:
     """A kept session of a live study with no prep at this version, claimed:
-    one prep for every study that runs the session."""
-    row = conn.execute(
-        _CLAIM_PREP,
-        {"version": version, "lease": lease_s, "cap": cap, "verify_lease": mining_db.LEASE_VERIFY_S},
-    ).fetchone()
+    one prep for every study that runs the session. One claim at a time among
+    those held to the sandbox cap (`mining_db.claiming`)."""
+    with mining_db.claiming(conn):
+        row = conn.execute(
+            _CLAIM_PREP,
+            {"version": version, "lease": lease_s, "cap": cap, "verify_lease": mining_db.LEASE_VERIFY_S},
+        ).fetchone()
     return PrepJob(*row) if row else None
 
 
@@ -369,6 +383,9 @@ class Run:
     # The model id its calls name: its config's draft's served id, or the one-model baseline's model.
     model: str
     settings: dict
+    # When its config's draft was made; None for the one-model baseline. The gateway loads a new draft on its
+    # next reconcile, so a run of a new draft may find it not served yet (`run.DRAFT_LOAD_WAIT_S`).
+    draft_created_at: datetime | None = None
 
 
 _CLAIM_RUN = (
@@ -407,19 +424,21 @@ returning c.org_id, c.id, c.study_id, c.session_id, c.config_id, c.harness, c.at
 def claim_run(conn, version: int, cap: int = RUN_ATTEMPTS) -> Run | None:
     """The next session run, claimed: of a live study, once its session is
     prepped at this version, while the organization runs fewer sandboxes than
-    its cap and the study fewer runs than its parallel setting."""
-    row = conn.execute(_CLAIM_RUN, {**replay_db._LEASES, "version": version, "cap": cap}).fetchone()
+    its cap and the study fewer runs than its parallel setting. One claim at a
+    time among those held to the sandbox cap (`mining_db.claiming`)."""
+    with mining_db.claiming(conn):
+        row = conn.execute(_CLAIM_RUN, {**replay_db._LEASES, "version": version, "cap": cap}).fetchone()
     if not row:
         return None
     org_id, id, study_id, session_id, config_id, harness, attempts = row
-    model, settings = conn.execute(
-        "select coalesce(k.model, d.routing ->> 'model_id'), s.settings from study_configs k "
+    model, settings, draft_created_at = conn.execute(
+        "select coalesce(k.model, d.routing ->> 'model_id'), s.settings, d.created_at from study_configs k "
         "join studies s on s.org_id = k.org_id and s.id = k.study_id "
         "left join routing_drafts d on d.org_id = k.org_id and d.id = k.draft_id "
         "where k.org_id = %s and k.study_id = %s and k.id = %s",
         (org_id, study_id, config_id),
     ).fetchone()
-    return Run(org_id, id, study_id, session_id, config_id, harness, attempts, model, settings)
+    return Run(org_id, id, study_id, session_id, config_id, harness, attempts, model, settings, draft_created_at)
 
 
 def renew_run(conn, run: Run) -> str:
@@ -486,10 +505,18 @@ def release_run(conn, run: Run, why: str) -> None:
 def close_studies(
     conn, version: int, prep_attempts: int = PREP_ATTEMPTS, run_attempts: int = RUN_ATTEMPTS
 ) -> list[tuple[str, str, str]]:
-    """Move studies along: a run whose session's prep failed for good, or
-    whose last attempt stopped without saying how it ended, is an error; a
-    study done picking with no run left to go is `done`. The studies that
-    ended, as (org, id, status)."""
+    """Move studies along: a prep whose last attempt stopped without saying
+    how it ended is failed, since no claim takes it again; a run whose
+    session's prep failed for good, or whose last attempt stopped without
+    saying how it ended, is an error; a study done picking with no run left to
+    go is `done`. The studies that ended, as (org, id, status)."""
+    conn.execute(
+        "update session_prep set status = 'failed', claimed_at = null, finished_at = now(), "
+        "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "
+        "where version = %s and status = 'running' and claimed_at < now() - make_interval(secs => %s) "
+        "and attempts >= %s",
+        (version, mining_db.LEASE_PREP_S, prep_attempts),
+    )
     conn.execute(
         "update study_runs r set status = 'error', finished_at = now(), "
         "error = 'its session could not be prepped: ' || coalesce(p.error, 'it failed') "

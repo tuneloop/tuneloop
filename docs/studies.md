@@ -454,6 +454,24 @@ Where the code decided something this design did not say.
   picking with no run left becomes `done`.
 - **The estimate's total** sums the parts with a mean, so before any replay it
   is the sessions' own cost, said as such.
+- **Combinations are counted before any is made.** The product of the
+  candidate counts is checked against the cap plus one in `checkStudyRule`,
+  in the server and the dialog alike. Making them first let one request run
+  the control plane out of memory.
+- **Claims held to the sandbox cap take turns** (`mining_db.claiming`): a
+  transaction holding one advisory lock, across both loops and every kind
+  (task snapshots, verifications, cells, comparisons, preps and study runs).
+  Row locks alone let two claims at once both pass a cap.
+- **A prep whose last attempt dies** is failed by `close_studies`, and its
+  runs with it, rather than staying `running` with no claim left to take it.
+- **A run whose draft the gateway hasn't loaded yet waits** for up to 10
+  minutes from the draft's creation (`run.DRAFT_LOAD_WAIT_S`). The gateway
+  loads drafts on its 30-second reconcile. After that, it is an error.
+- **Picking failures are the study's, never the worker's.** A labelling crash
+  or a GitHub error hands the study back for another attempt, and fails it
+  with the reason once its attempts are spent.
+- **The dialog leaves out an entry with nothing picked** (`ruleOf`), and any
+  entry can be removed, so a study can change the default alone.
 - **Readiness** (`unready`, and a 409 on create): something published that
   routes, a classifier, a sandbox setup with the mining model and its key, and
   an installed GitHub App.

@@ -13,11 +13,23 @@ run per user turn, long time limits, and the verifier phase but no task grader.
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime, timedelta
 
 from ..replay import cell as cell_mod
 from ..replay import db as replay_db
 from ..replay.task import ReplayTask
 from . import db, prep
+
+# How long a run waits for its draft to be served. The gateway loads a new draft on its next reconcile, every 30
+# seconds; past this, a draft it still doesn't serve is one it won't load, and the run is an error saying so.
+DRAFT_LOAD_WAIT_S = 10 * 60
+
+
+def draft_is_new(run: db.Run, now: datetime | None = None) -> bool:
+    """Whether the run's draft is recent enough that the gateway may not have loaded it yet."""
+    if run.draft_created_at is None:
+        return False
+    return (now or datetime.now(UTC)) - run.draft_created_at < timedelta(seconds=DRAFT_LOAD_WAIT_S)
 
 
 def as_cell(run: db.Run) -> replay_db.Cell:
@@ -44,6 +56,7 @@ def run_one(ctx: cell_mod.Context, run: db.Run, runner=cell_mod.run) -> str:
                 task=task,
                 limits=cell_mod.SESSION_LIMITS,
                 renew=lambda: db.renew_run(ctx.conn, run),
+                wait_unserved=draft_is_new(run),
             )
         except Exception as e:  # its own error, not the worker's: written, and the loop goes on
             out = cell_mod.Outcome("error", error=f"{type(e).__name__}: {e}"[:500])

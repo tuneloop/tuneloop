@@ -168,11 +168,14 @@ def run(
     task: task_mod.ReplayTask | None = None,
     limits: RunLimits = TASK_LIMITS,
     renew: Callable[[], str] | None = None,
+    wait_unserved: bool = False,
 ) -> Outcome:
     """The cell, end to end. Its row is the caller's to write.
 
     A replay cell runs its frozen task, held by its `replay_cells` lease. A study's session run
-    (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, and its own lease's renewal."""
+    (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, and its own lease's renewal; and
+    `wait_unserved` while its draft is new, since the gateway serves a draft only from its next reconcile: an
+    unserved model then waits rather than ending the run."""
     conn = ctx.conn
     setup = mining_db.setup(conn, cell.org_id)
     if setup is None or not setup.mining_key:
@@ -198,6 +201,8 @@ def run(
         return Outcome("error", error=f"the gateway's model listing: {type(e).__name__}: {e}"[:500])
     window = window_of(cell.model, listed)
     if window is None:
+        if wait_unserved:
+            return Outcome("waiting", error=f"the gateway has not loaded {cell.model} yet")
         return Outcome("error", error=f"the gateway does not serve {cell.model} to this organization")
     grader_model = cell.settings.get("grader") or setup.mining_model
     for role, m in (

@@ -4,10 +4,14 @@ mining worker makes, and the runs the replay loop claims."""
 
 import gzip
 import json
+import threading
 
+import psycopg
 import pytest
 
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
+from tuneloop_mining import db as mining_db
+from tuneloop_mining.replay import db as replay_db
 from tuneloop_mining.study import db
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -371,6 +375,84 @@ def test_closing_fails_the_runs_of_a_prep_that_failed_for_good_and_ends_a_study_
     ]
     assert closed == [("o1", "std_1", "done")]
     assert conn.execute("select status, finished_at is not null from studies").fetchone() == ("done", True)
+
+
+def test_closing_fails_a_prep_whose_last_attempt_stopped_without_finishing(conn):  # noqa: F811
+    """A worker that died mid-prep on its last attempt left it `running`, out of attempts: no claim takes it
+    again, so it is failed here, and its runs with it, or the study would wait on it forever."""
+    st = ready(conn, wanted=1)
+    db.finish_picking(conn, st)
+    for _ in range(db.PREP_ATTEMPTS):  # each attempt stops without a word
+        assert db.claim_prep(conn, VERSION) is not None
+        conn.execute("update session_prep set claimed_at = now() - interval '5 hours'")
+    assert db.claim_prep(conn, VERSION) is None, "out of attempts"
+    closed = db.close_studies(conn, VERSION)
+    assert conn.execute("select status, error from session_prep").fetchone() == (
+        "failed",
+        "the last of its 3 attempts stopped without finishing",
+    )
+    assert statuses(conn) == {"std_1-b": "error", "std_1-c": "error"}
+    assert closed == [("o1", "std_1", "done")]
+
+
+def test_a_prep_still_within_its_lease_is_left_alone(conn):  # noqa: F811
+    st = ready(conn, wanted=1)
+    db.finish_picking(conn, st)
+    for _ in range(db.PREP_ATTEMPTS):
+        db.claim_prep(conn, VERSION)
+        conn.execute("update session_prep set claimed_at = now() - interval '5 hours'")
+    conn.execute("update session_prep set claimed_at = now()")  # the last attempt is live
+    assert db.close_studies(conn, VERSION) == []
+    assert conn.execute("select status from session_prep").fetchone() == ("running",)
+
+
+# ---- claims take turns ----
+
+
+def other_connection(conn):  # noqa: F811
+    """A second worker's connection, on this test's schema."""
+    schema = conn.execute("select current_schema()").fetchone()[0]
+    return psycopg.connect(URL, autocommit=True, options=f"-c search_path={schema}")
+
+
+def test_two_claims_at_once_cannot_both_pass_a_studys_parallel_setting(conn):  # noqa: F811
+    """Each claim counts what is running and takes a row it locks. Two at once each counted none running, and
+    each took a row: both ran. They take turns now, so the second sees the first's."""
+    ready(conn, settings={**SETTINGS, "parallel": 1})
+    prep_done(conn, "o1", "s-1")
+    got = {}
+    with other_connection(conn) as other:
+        with conn.transaction():  # the first claim, not yet committed
+            got["first"] = db.claim_run(conn, VERSION)
+            second = threading.Thread(target=lambda: got.__setitem__("second", db.claim_run(other, VERSION)))
+            second.start()
+            second.join(1.0)
+            assert second.is_alive(), "the second claim waits for the first"
+        second.join(10)
+    assert got["first"] is not None and got["second"] is None
+
+
+CLAIMS_UNDER_THE_CAP = {
+    "task snapshot": lambda c: mining_db.claim_task(c, version=1),
+    "verification": lambda c: mining_db.claim_verify(c, verify_version=1, draft_version=1, snapshot_version=1),
+    "replay cell": lambda c: replay_db.claim_cell(c),
+    "comparison": lambda c: replay_db.claim_comparison(c),
+    "session prep": lambda c: db.claim_prep(c, VERSION),
+    "session run": lambda c: db.claim_run(c, VERSION),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(CLAIMS_UNDER_THE_CAP))
+def test_every_claim_held_to_the_sandbox_cap_takes_the_one_claims_lock(conn, kind):  # noqa: F811
+    """They share one cap, so they take turns with each other, not only among their own kind."""
+    done = threading.Event()
+    with other_connection(conn) as other:
+        with mining_db.claiming(conn):
+            t = threading.Thread(target=lambda: (CLAIMS_UNDER_THE_CAP[kind](other), done.set()))
+            t.start()
+            assert not done.wait(0.5), f"a {kind} claim waits while another claim holds the lock"
+        assert done.wait(10)
+        t.join()
 
 
 def test_a_study_still_picking_or_running_is_not_closed(conn):  # noqa: F811
