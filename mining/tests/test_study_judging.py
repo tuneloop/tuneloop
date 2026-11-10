@@ -6,6 +6,7 @@ left, the study is rated as one pool, its baseline at 1000, and it is done."""
 import gzip
 import json
 
+import psycopg
 import pytest
 
 from test_replay_cell import URL, Blobs, conn  # noqa: F401  (conn: the schema fixture)
@@ -164,6 +165,45 @@ def test_with_no_comparison_left_the_study_is_rated_as_one_pool_on_its_baseline_
     assert set(combined) == {"std_1-b", "std_1-c", "std_1-d"}
     assert combined["std_1-b"]["elo"] == 1000 and rows[0][4]["anchor"] == "std_1-b", "the baseline at 1000"
     assert combined["std_1-b"]["score"] == pytest.approx(0.9), "its runs' mean grade"
+
+
+def test_another_worker_never_sees_a_study_judging_before_its_comparisons_are_queued(conn, monkeypatch):  # noqa: F811
+    """Each of the replay loop's threads closes studies after every claim. One that looked while another was
+    queuing saw a judging study with nothing queued, and marked it done unjudged."""
+    seed(conn, Blobs())
+    schema = conn.execute("select current_schema()").fetchone()[0]
+    seen = []
+    queue = judging.queue
+
+    def racing(c, st):
+        with psycopg.connect(URL, autocommit=True, options=f"-c search_path={schema}") as other:
+            seen.extend(db.finish_judging(other))  # another thread's pass, mid-queue
+        return queue(c, st)
+
+    monkeypatch.setattr(judging, "queue", racing)
+    assert judging.close(conn)["judging"] == [("o1", "std_1")]
+    assert seen == [], "it saw the study still running"
+    assert conn.execute("select status from studies").fetchone() == ("judging",)
+    assert len(comparisons(conn)) == 6, "every two of its three configs, on each of its two sessions"
+
+
+def test_a_study_whose_rating_fails_stays_judging_to_be_rated_again(conn, monkeypatch):  # noqa: F811
+    seed(conn, Blobs())
+    judging.close(conn)
+    conn.execute("update study_comparisons set status = 'ok', preference = 'tie'")
+
+    def broken(*a, **kw):
+        raise RuntimeError("the worker died mid-rating")
+
+    with monkeypatch.context() as m:
+        m.setattr(judging.pairwise, "rated", broken)
+        with pytest.raises(RuntimeError):
+            judging.close(conn, boot=50)
+    assert conn.execute("select status, rated_at from studies").fetchone() == ("judging", None), (
+        "not done without its ratings"
+    )
+    assert judging.close(conn, boot=50)["done"] == [("o1", "std_1")]
+    assert conn.execute("select count(*) from replay_ratings").fetchone()[0] == 3
 
 
 def test_a_study_with_nothing_to_compare_is_rated_and_done_at_once(conn):  # noqa: F811

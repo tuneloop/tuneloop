@@ -96,14 +96,20 @@ def rate(conn, st: db.Judged, boot: int = routing.BOOT) -> None:
 def close(conn, version: int = prep.VERSION, boot: int = routing.BOOT) -> dict[str, list[tuple[str, str]]]:
     """Move studies along: those whose runs have all ended to judging, their comparisons queued; those judging with
     none left to done, rated. Each move is claimed by the update that makes it, so the worker's threads never queue
-    or rate a study twice. {judging: [(org, study)], done: [(org, study)]}."""
+    or rate a study twice. {judging: [(org, study)], done: [(org, study)]}.
+
+    Each move commits with its work: another thread never sees a study judging before its comparisons are queued
+    (it would find none left and mark it done unjudged), and a study is never done without its ratings (a rating
+    that fails leaves it judging, to be rated on a later pass)."""
     moved: dict[str, list[tuple[str, str]]] = {"judging": [], "done": []}
-    for org_id, study_id, _ in db.close_studies(conn, version):
-        queue(conn, db.judging_study(conn, org_id, study_id))
-        moved["judging"].append((org_id, study_id))
-    for st in db.finish_judging(conn):  # done first, then rated: a worker that dies between leaves the last ratings
-        rate(conn, st, boot=boot)
-        moved["done"].append((st.org_id, st.id))
+    with conn.transaction():
+        for org_id, study_id, _ in db.close_studies(conn, version):
+            queue(conn, db.judging_study(conn, org_id, study_id))
+            moved["judging"].append((org_id, study_id))
+    with conn.transaction():
+        for st in db.finish_judging(conn):
+            rate(conn, st, boot=boot)
+            moved["done"].append((st.org_id, st.id))
     return moved
 
 

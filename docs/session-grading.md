@@ -260,7 +260,11 @@ confirmed.
 - The judge's version is its own hash (prefixed `s`), so a change to the task
   judge's rules doesn't re-judge studies.
 - `studies` gained `judging` and `rated_at`. A study with nothing to compare
-  is rated and done in the same pass. Cancelling a judging study cancels its
+  is rated and done in the same pass. Each move commits with its work (review
+  of #150): a study turns `judging` in the same transaction that queues its
+  comparisons, so another thread never finds it judging with nothing queued,
+  and `done` in the one that saves its ratings, so a rating that fails leaves
+  it judging, to be rated again. Cancelling a judging study cancels its
   queued comparisons; one cancelled while judging is not rated (my call;
   task replay rates what it judged).
 
