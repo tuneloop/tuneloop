@@ -1,0 +1,432 @@
+/**
+ * Studies (docs/studies.md): a rule's candidates expanded into routing drafts,
+ * run over the sessions the rule touches.
+ *
+ * What is checked is the control plane's half: what the New study dialog is
+ * offered, and that creating a study validates every config's draft through
+ * the gateway before writing anything, then writes the drafts, the study and
+ * its configs together. A refusal at any point writes nothing. Reading lists
+ * what the mining service has picked and run; cancelling stops what hasn't
+ * started and retires the drafts. Owners and admins make and cancel, and only
+ * the organization's own studies are seen.
+ */
+import { gzipSync } from 'node:zlib'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { publishSnapshot } from '@tuneloop/cp-store'
+import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
+
+let h: Harness
+let owner: Session
+let member: Session
+let rival: Session
+let unclassified: Session
+
+const OPUS = 'bedrock/claude-opus-5-5'
+const SONNET = 'bedrock/claude-sonnet-5-5'
+const HAIKU = 'bedrock/claude-haiku-4-5'
+
+const credential = { kind: 'bedrock_bearer', token: { nonce: '00', ciphertext: '00', key_version: 1 } }
+
+/** A published snapshot that routes and classifies. */
+const COMPILED = {
+  providers: [
+    {
+      id: 'bedrock',
+      type: 'bedrock',
+      region: 'us-east-1',
+      credential,
+      models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5'],
+    },
+  ],
+  signals: [
+    {
+      name: 'task_type',
+      method: 'llm',
+      values: [{ name: 'coding:plan' }, { name: 'coding:implement' }, { name: 'coding:explore' }],
+    },
+  ],
+  classifier: { kind: 'anthropic', model: HAIKU, timeout_ms: 900 },
+  routing: {
+    model_id: 'tuneloop-auto',
+    default: [OPUS],
+    rules: [{ match: { task_type: ['coding:explore'] }, models: [HAIKU] }],
+    rank_prices: { [OPUS]: 25, [HAIKU]: 5 },
+    use_subscription_models_first: true,
+  },
+}
+
+const PLAN = { task_type: ['coding:plan'] }
+const EXPLORE = { task_type: ['coding:explore'] }
+
+async function connectGithub(orgId: string) {
+  const seal = (plain: string) => JSON.stringify(h.configKey.seal(plain, orgId))
+  await h.db.run(
+    `INSERT INTO org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type,
+                             private_key, client_secret, installation_id, installed_at, created_by)
+     VALUES ($1, 123, 'tuneloop-acme', 'Iv23liFake', 'acme', 'Organization', $2, $3, 9001, now(), 'u_test')`,
+    [orgId, seal('pem'), seal('client-secret')],
+  )
+}
+
+async function setUp(who: Session, compiled: Record<string, unknown> = COMPILED) {
+  await publishSnapshot(h.db, { orgId: who.orgId, compiled, publishedBy: who.userId, label: null })
+  await connectGithub(who.orgId)
+  const saved = await as(h.app, who, {
+    method: 'PUT',
+    url: '/api/sandbox',
+    payload: { provider: 'kubernetes', miningModel: OPUS },
+  })
+  expect(saved.statusCode).toBe(200)
+}
+
+/** A rebuilt session, as `router sessions` leaves one. */
+async function session(orgId: string, id: string, at: string, cost: number, source = 'claude-code') {
+  await h.db.run(
+    `INSERT INTO sessions (org_id, session_id, source, first_request_at, last_request_at, started_at, cost_usd,
+                           first_prompt, repo)
+     VALUES ($1, $2, $3, $4, $4, $4, $5, $6, 'acme/app')`,
+    [orgId, id, source, at, cost, `do the thing in ${id}`],
+  )
+  await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, $3)`, [orgId, id, gzipSync('{}')])
+}
+
+const options = (who: Session, query = '') => as(h.app, who, { method: 'GET', url: `/api/studies/options${query}` })
+const create = (who: Session, payload: Record<string, unknown>) =>
+  as(h.app, who, { method: 'POST', url: '/api/studies', payload })
+const read = (who: Session, id: string) => as(h.app, who, { method: 'GET', url: `/api/studies/${id}` })
+const cancel = (who: Session, id: string) =>
+  as(h.app, who, { method: 'POST', url: `/api/studies/${id}/cancel`, payload: {} })
+
+const count = async (table: string, orgId: string) =>
+  (await h.db.get<{ n: number }>(`SELECT count(*)::int AS n FROM ${table} WHERE org_id = $1`, [orgId]))!.n
+
+const PLANNING = {
+  label: 'planning on sonnet?',
+  rule: { rules: [{ match: PLAN, candidates: [SONNET, HAIKU] }], default: null },
+  baseline: { routing: true },
+  sessions: 5,
+}
+
+let validate: Harness['validator']['validate']
+
+beforeAll(async () => {
+  h = await createHarness({ sandboxProviders: ['kubernetes'] })
+  validate = h.validator.validate
+  owner = await signup(h.app, { email: 'owner@studies.test', orgName: 'Studies Co' })
+  member = await inviteAndAccept(h.app, owner, { email: 'member@studies.test', role: 'member' })
+  rival = await signup(h.app, { email: 'owner@rival-studies.test', orgName: 'Rival Studies Co' })
+  unclassified = await signup(h.app, { email: 'owner@unclassified-studies.test', orgName: 'Unclassified Co' })
+  await setUp(owner)
+  await setUp(rival)
+  const { classifier: _, ...noClassifier } = COMPILED
+  await setUp(unclassified, noClassifier)
+  await session(owner.orgId, 's-1', '2026-11-01T10:00:00Z', 1.5)
+  await session(owner.orgId, 's-2', '2026-11-02T10:00:00Z', 2.5)
+  // Not counted: a harness replay doesn't run, and a session from before the range.
+  await session(owner.orgId, 's-3', '2026-11-02T11:00:00Z', 9, 'hermes')
+  await session(owner.orgId, 's-0', '2026-10-01T10:00:00Z', 9)
+}, 120_000)
+
+afterAll(async () => {
+  await h.close()
+})
+
+/** The fake validator as it starts: accepting, reachable, having seen nothing. */
+function resetValidator() {
+  h.validator.validate = validate
+  h.validator.verdict = { ok: true, errors: [] }
+  h.validator.unavailable = false
+  h.validator.seen.length = 0
+}
+
+beforeEach(resetValidator)
+
+describe('what a study can be made with', () => {
+  it('offers the published signals, the models, the base routing, the defaults and the sessions in the range', async () => {
+    const res = await options(owner, '?since=2026-10-15T00:00:00Z')
+    expect(res.statusCode).toBe(200)
+    const body = res.json()
+    expect(body.unready).toBeNull()
+    expect(body.signals).toEqual([
+      { name: 'task_type', method: 'llm', values: ['coding:plan', 'coding:implement', 'coding:explore'] },
+    ])
+    expect(body.models).toEqual([HAIKU, OPUS, SONNET])
+    expect(body.base).toMatchObject({ default: [OPUS], rules: COMPILED.routing.rules })
+    expect(body.defaults).toEqual({
+      parallel: 4,
+      support: { grader: OPUS, simulator: OPUS, environment: OPUS },
+    })
+    expect(body.sessions).toEqual({ pickable: 2, meanCostUsd: 2 })
+    expect(body.limits).toEqual({ configs: 8, runs: 1000 })
+  })
+
+  it('says what is missing when the organization cannot run one', async () => {
+    const res = await options(unclassified)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().unready).toMatch(/classifier/)
+  })
+
+  it('is for owners and admins', async () => {
+    expect((await options(member)).statusCode).toBe(403)
+  })
+})
+
+describe('creating a study', () => {
+  it('validates the base and every config as a draft, then writes them, the study and its configs', async () => {
+    const res = await create(owner, { ...PLANNING, since: '2026-10-15T00:00:00Z' })
+    expect(res.statusCode).toBe(201)
+    const { study } = res.json()
+    expect(study).toMatchObject({
+      label: 'planning on sonnet?',
+      status: 'selecting',
+      sessionsWanted: 5,
+      since: '2026-10-15T00:00:00.000Z',
+      until: null,
+      baselineModel: null,
+      settings: { parallel: 4, grader: OPUS, simulator: OPUS, environment: OPUS },
+    })
+
+    // The base (the published routing, copied) and one draft per candidate.
+    expect(h.validator.seen).toHaveLength(3)
+    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
+    for (const routing of sent) {
+      expect(routing.model_id).toMatch(/^tuneloop-auto-[0-9a-z]{8}$/)
+      expect(routing.use_subscription_models_first).toBe(false)
+    }
+    expect(sent.map((r) => r.rules)).toEqual([
+      COMPILED.routing.rules,
+      [...COMPILED.routing.rules, { match: PLAN, models: [SONNET] }],
+      [...COMPILED.routing.rules, { match: PLAN, models: [HAIKU] }],
+    ])
+
+    expect(study.configs.map((c: any) => [c.role, c.label])).toEqual([
+      ['baseline', 'Published routing'],
+      ['candidate', `coding:plan: ${SONNET}`],
+      ['candidate', `coding:plan: ${HAIKU}`],
+    ])
+    const drafts = await h.db.all<{ id: string; routing: any; label: string; retired_at: Date | null }>(
+      `SELECT id, routing, label, retired_at FROM routing_drafts WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    expect(drafts).toHaveLength(3)
+    const baseline = study.configs[0]
+    expect(baseline.draftId).toBe(study.baseDraftId)
+    expect(baseline.servedAs).toBe(drafts.find((d) => d.id === study.baseDraftId)!.routing.model_id)
+    expect(study.configs[1].choice).toEqual({ rules: [SONNET], default: null })
+  })
+
+  it('drops a combination that is the published routing when that is the baseline', async () => {
+    const res = await create(owner, {
+      ...PLANNING,
+      rule: { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: null },
+    })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().study.configs.map((c: any) => c.label)).toEqual([
+      'Published routing',
+      `coding:explore: ${SONNET}`,
+    ])
+  })
+
+  it('with a one-model baseline, keeps the published routing as a config, on the base draft', async () => {
+    const res = await create(owner, {
+      ...PLANNING,
+      rule: { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: null },
+      baseline: { model: OPUS },
+    })
+    expect(res.statusCode).toBe(201)
+    const { study } = res.json()
+    expect(study.baselineModel).toBe(OPUS)
+    expect(study.configs.map((c: any) => [c.role, c.label, c.model])).toEqual([
+      ['baseline', OPUS, OPUS],
+      ['candidate', `coding:explore: ${HAIKU}`, null],
+      ['candidate', `coding:explore: ${SONNET}`, null],
+    ])
+    expect(study.configs[1].draftId).toBe(study.baseDraftId)
+    // The base, and the one combination that differs from it.
+    expect(h.validator.seen).toHaveLength(2)
+  })
+
+  it('sets the default with the published default behind each candidate', async () => {
+    const res = await create(owner, { ...PLANNING, rule: { rules: [], default: [SONNET] } })
+    expect(res.statusCode).toBe(201)
+    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
+    expect(sent[1].default).toEqual([SONNET, OPUS])
+    expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
+  })
+
+  it('is for owners and admins', async () => {
+    const before = await count('studies', owner.orgId)
+    expect((await create(member, PLANNING)).statusCode).toBe(403)
+    expect(await count('studies', owner.orgId)).toBe(before)
+  })
+
+  it.each([
+    [
+      'a value the signal does not have',
+      { rule: { rules: [{ match: { task_type: ['nope'] }, candidates: [SONNET] }] } },
+    ],
+    ['a model the organization does not serve', { rule: { rules: [{ match: PLAN, candidates: ['acme/x'] }] } }],
+    ['neither an entry nor a default', { rule: { rules: [], default: null } }],
+    ['a support model it does not serve', { settings: { grader: 'acme/x' } }],
+    ['a baseline model it does not serve', { baseline: { model: 'acme/x' } }],
+    [
+      'more than 8 configs',
+      {
+        rule: {
+          rules: [
+            { match: PLAN, candidates: [OPUS, SONNET, HAIKU] },
+            { match: { task_type: ['coding:implement'] }, candidates: [OPUS, SONNET, HAIKU] },
+          ],
+        },
+      },
+    ],
+    ['more than 1,000 runs', { sessions: 400 }],
+  ])('refuses %s with a 400, and writes nothing', async (_, change) => {
+    const before = [await count('studies', owner.orgId), await count('routing_drafts', owner.orgId)]
+    const res = await create(owner, { ...PLANNING, ...change })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toEqual(expect.any(String))
+    expect([await count('studies', owner.orgId), await count('routing_drafts', owner.orgId)]).toEqual(before)
+    expect(h.validator.seen).toHaveLength(0)
+  })
+
+  it('refuses an organization that cannot run one with a 409, and writes nothing', async () => {
+    const res = await create(unclassified, PLANNING)
+    expect(res.statusCode).toBe(409)
+    expect(res.json().error).toMatch(/classifier/)
+    expect(await count('routing_drafts', unclassified.orgId)).toBe(0)
+  })
+
+  it('writes no draft at all when the validator refuses one config, and names it', async () => {
+    const before = [await count('studies', owner.orgId), await count('routing_drafts', owner.orgId)]
+    h.validator.validate = async (compiled) => {
+      h.validator.seen.push(compiled)
+      const routing = (compiled as Record<string, any>).routing
+      const planOnHaiku = routing.rules.some(
+        (r: any) => r.match.task_type?.includes('coding:plan') && r.models.includes(HAIKU),
+      )
+      if (planOnHaiku) {
+        return { ok: false, errors: [{ kind: 'AmbiguousRules', message: 'rules 0 and 1 overlap' }] }
+      }
+      return { ok: true, errors: [], compiled: compiled as Record<string, unknown> }
+    }
+    const res = await create(owner, PLANNING)
+    expect(res.statusCode).toBe(422)
+    expect(res.json()).toMatchObject({
+      error: expect.stringContaining(`coding:plan: ${HAIKU}`),
+      errors: [{ kind: 'AmbiguousRules' }],
+    })
+    expect([await count('studies', owner.orgId), await count('routing_drafts', owner.orgId)]).toEqual(before)
+  })
+
+  it('is a 503 when the validator cannot be reached, and writes nothing', async () => {
+    const before = await count('routing_drafts', owner.orgId)
+    h.validator.unavailable = true
+    expect((await create(owner, PLANNING)).statusCode).toBe(503)
+    expect(await count('routing_drafts', owner.orgId)).toBe(before)
+  })
+})
+
+describe('reading studies', () => {
+  let id: string
+
+  beforeAll(async () => {
+    // Before the outer `beforeEach`, which runs for each test, not for this.
+    resetValidator()
+    const res = await create(owner, { ...PLANNING, label: 'to read' })
+    const { study } = res.json()
+    id = study.id
+    const sonnet = (study.configs as Array<{ id: string }>)[1]!
+    // What the mining service writes as it picks and runs.
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at, prep)
+       VALUES ($1, $2, 's-1', true, null, 10, 4, now(), 'ok'),
+              ($1, $2, 's-2', false, 'untouched', 6, 0, now(), null),
+              ($1, $2, 's-0', false, 'untouched', 3, 0, now(), null)`,
+      [owner.orgId, id],
+    )
+    await h.db.run(`UPDATE studies SET select_cost_usd = 0.25 WHERE org_id = $1 AND id = $2`, [owner.orgId, id])
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, agent_cost_usd, replay_cost_usd)
+       VALUES ($1, 'srun_a', $2, 's-1', $3, 'claude-code', 'ok', 1.0, 0.5)`,
+      [owner.orgId, id, sonnet.id],
+    )
+  })
+
+  it('lists them with what they hold so far', async () => {
+    const res = await as(h.app, owner, { method: 'GET', url: '/api/studies' })
+    expect(res.statusCode).toBe(200)
+    const row = res.json().studies.find((s: any) => s.id === id)
+    expect(row).toMatchObject({
+      label: 'to read',
+      configs: 3,
+      sessionsKept: 1,
+      sessionsWanted: 5,
+      runs: 1,
+      runsDone: 1,
+      spentUsd: 1.75,
+    })
+  })
+
+  it('shows its configs, its kept sessions with their runs, and what was dropped', async () => {
+    const res = await read(owner, id)
+    expect(res.statusCode).toBe(200)
+    const { study } = res.json()
+    expect(study.sessions).toEqual([
+      expect.objectContaining({
+        sessionId: 's-1',
+        title: 'do the thing in s-1',
+        harness: 'claude-code',
+        repo: 'acme/app',
+        turns: 10,
+        touched: 4,
+        prep: 'ok',
+        runs: { [study.configs[1].id]: 'ok' },
+      }),
+    ])
+    expect(study.dropped).toEqual({ untouched: 2 })
+    expect(study.spentUsd).toBe(1.75)
+  })
+
+  it('is the organization’s own', async () => {
+    expect((await read(rival, id)).statusCode).toBe(404)
+    const listed = await as(h.app, rival, { method: 'GET', url: '/api/studies' })
+    expect(listed.json().studies.find((s: any) => s.id === id)).toBeUndefined()
+  })
+})
+
+describe('cancelling a study', () => {
+  it('stops its queued runs and retires its drafts; once', async () => {
+    const { study } = (await create(owner, { ...PLANNING, label: 'to cancel' })).json()
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, prep) VALUES ($1, $2, 's-1', true, 'ok')`,
+      [owner.orgId, study.id],
+    )
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness)
+       VALUES ($1, 'srun_q', $2, 's-1', $3, 'claude-code')`,
+      [owner.orgId, study.id, study.configs[0].id],
+    )
+    expect((await cancel(member, study.id)).statusCode).toBe(403)
+    expect((await cancel(rival, study.id)).statusCode).toBe(404)
+
+    const res = await cancel(owner, study.id)
+    expect(res.statusCode).toBe(200)
+    const read_ = (await read(owner, study.id)).json().study
+    expect(read_.status).toBe('cancelled')
+    const run = await h.db.get<{ status: string }>(
+      `SELECT status FROM study_runs WHERE org_id = $1 AND id = 'srun_q'`,
+      [owner.orgId],
+    )
+    expect(run!.status).toBe('cancelled')
+    const live = await h.db.all(
+      `SELECT d.id FROM routing_drafts d
+        WHERE d.org_id = $1 AND d.retired_at IS NULL
+          AND (d.id = $2 OR d.id IN (SELECT draft_id FROM study_configs WHERE org_id = $1 AND study_id = $3))`,
+      [owner.orgId, study.baseDraftId, study.id],
+    )
+    expect(live).toHaveLength(0)
+
+    expect((await cancel(owner, study.id)).statusCode).toBe(404)
+  })
+})

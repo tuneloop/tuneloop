@@ -207,6 +207,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "048_request_config_version",
         include_str!("../../../migrations/048_request_config_version.sql"),
     ),
+    (
+        "049_studies",
+        include_str!("../../../migrations/049_studies.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the

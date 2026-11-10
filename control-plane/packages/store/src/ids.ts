@@ -51,6 +51,16 @@ export function newCellId(): string {
   return `cell_${token32(16)}`
 }
 
+/** A study (docs/studies.md). */
+export function newStudyId(): string {
+  return `std_${token32(16)}`
+}
+
+/** One of a study's configs: its baseline, or a combination of its candidates. */
+export function newStudyConfigId(): string {
+  return `cfg_${token32(16)}`
+}
+
 /**
  * A routing draft's id (docs/draft-routing-configs.md): 40 bits with no
  * prefix, since it is the tail of the model id the draft is served as,
