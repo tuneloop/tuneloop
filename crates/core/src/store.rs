@@ -199,6 +199,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "046_current_freezings",
         include_str!("../../../migrations/046_current_freezings.sql"),
     ),
+    (
+        "047_routing_drafts",
+        include_str!("../../../migrations/047_routing_drafts.sql"),
+    ),
+    (
+        "048_request_config_version",
+        include_str!("../../../migrations/048_request_config_version.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -312,6 +320,23 @@ pub struct Snapshot {
     pub org_id: String,
     pub version: i64,
     pub compiled: serde_json::Value,
+}
+
+/// One routing draft the gateway should serve (docs/draft-routing-configs.md).
+///
+/// `routing` is left as JSON for the reason [`Snapshot::compiled`] is: a
+/// draft that does not parse is that draft's failure, found when it is built
+/// against its organization's registry, and must not fail the query that
+/// fetched every other draft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutingDraft {
+    pub org_id: String,
+    /// Eight random characters; the draft is served as its routing block's
+    /// `model_id`, which ends in `-<id>`.
+    pub id: String,
+    /// The `api_keys` row it is served on, and the only one.
+    pub key_id: String,
+    pub routing: serde_json::Value,
 }
 
 /// One captured turn waiting to be labelled.
@@ -702,6 +727,7 @@ impl Store {
         all.push(&record.key_id);
         let recheck_attempt = record.recheck_attempt.map(|attempt| attempt as i32);
         all.push(&recheck_attempt);
+        all.push(&record.config_version);
 
         let written =
             self.client
@@ -1176,6 +1202,36 @@ impl Store {
             .collect())
     }
 
+    /// Every routing draft not yet retired, across every organization.
+    ///
+    /// Read on every pass, unlike snapshots: drafts are few, and a draft that
+    /// appears or retires changes what an organization serves without its
+    /// pointer moving. Rows are never updated, so a retired one keeps its
+    /// routing for the request rows that name it.
+    pub async fn live_routing_drafts(&self) -> Result<Vec<RoutingDraft>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "select org_id, id, key_id, routing
+                 from routing_drafts
+                 where retired_at is null
+                 order by org_id, id",
+                &[],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| RoutingDraft {
+                org_id: row.get(0),
+                id: row.get(1),
+                key_id: row.get(2),
+                routing: row.get(3),
+            })
+            .collect())
+    }
+
     // ---- sessions ----
 
     /// Note a request against its session: create the row, or move its newest
@@ -1550,7 +1606,8 @@ insert into requests (
     org_id,
     remedies_applied,
     key_id,
-    recheck_attempt
+    recheck_attempt,
+    config_version
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -1573,7 +1630,8 @@ insert into requests (
     $66,
     $67,
     $68,
-    $69
+    $69,
+    $70
 )
 on conflict (id) do nothing
 ";
@@ -2090,6 +2148,88 @@ mod postgres_backed {
         assert!(crossed.is_empty(), "beta has no version 2: {crossed:?}");
     }
 
+    /// A draft row as the control plane writes one (`routing-drafts.ts`).
+    async fn routing_draft(store: &Store, org_id: &str, id: &str, key_id: &str) {
+        store
+            .client
+            .execute(
+                "insert into routing_drafts (org_id, id, key_id, routing, label)
+                 values ($1, $2, $3, $4, 'planning: opus')",
+                &[
+                    &org_id,
+                    &id,
+                    &key_id,
+                    &serde_json::json!({ "model_id": format!("tuneloop-auto-{id}") }),
+                ],
+            )
+            .await
+            .expect("writing a draft");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn live_routing_drafts_are_every_draft_not_yet_retired() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        let mining = key(&store, "org_alpha", "mining").await.unwrap();
+        let theirs = key(&store, "org_beta", "theirs").await.unwrap();
+        routing_draft(&store, "org_alpha", "x7k2m9qd", &mining.id).await;
+        routing_draft(&store, "org_alpha", "retired1", &mining.id).await;
+        routing_draft(&store, "org_beta", "b3t4b3t4", &theirs.id).await;
+        store
+            .client
+            .execute(
+                "update routing_drafts set retired_at = now() where id = 'retired1'",
+                &[],
+            )
+            .await
+            .expect("retiring");
+
+        let mut live = store.live_routing_drafts().await.expect("reading drafts");
+        live.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(
+            live,
+            vec![
+                RoutingDraft {
+                    org_id: "org_beta".into(),
+                    id: "b3t4b3t4".into(),
+                    key_id: theirs.id.clone(),
+                    routing: serde_json::json!({ "model_id": "tuneloop-auto-b3t4b3t4" }),
+                },
+                RoutingDraft {
+                    org_id: "org_alpha".into(),
+                    id: "x7k2m9qd".into(),
+                    key_id: mining.id.clone(),
+                    routing: serde_json::json!({ "model_id": "tuneloop-auto-x7k2m9qd" }),
+                },
+            ],
+            "a retired draft is kept for the rows that name it, and not served"
+        );
+
+        // Bound to a key that exists, and gone with its organization.
+        let unbound = store
+            .client
+            .execute(
+                "insert into routing_drafts (org_id, id, key_id, routing)
+                 values ('org_alpha', 'nokey123', 'k_nobody', '{}')",
+                &[],
+            )
+            .await
+            .expect_err("a draft is served on a key");
+        assert_eq!(violated(&unbound), "routing_drafts_key_id_fkey");
+        store
+            .client
+            .execute("delete from organizations where id = 'org_alpha'", &[])
+            .await
+            .expect("deleting alpha");
+        let left = store.live_routing_drafts().await.expect("reading drafts");
+        assert_eq!(
+            left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["b3t4b3t4"]
+        );
+    }
+
     #[tokio::test]
     #[ignore = "needs a postgres; see the module doc"]
     async fn deleting_an_organization_takes_its_keys_and_its_versions_with_it() {
@@ -2165,6 +2305,26 @@ mod postgres_backed {
         for (id, expected) in [("redecided", Some(2)), ("plain", None)] {
             let row = store.client.query_one(select, &[&id]).await.unwrap();
             assert_eq!(row.get::<_, Option<i32>>(0), expected, "{id}");
+        }
+    }
+
+    /// 048's column: the snapshot a request was served under, so a study can
+    /// flag runs that a publish changed underneath (docs/draft-routing-
+    /// configs.md). Null for a gateway serving a file, which has no version.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_records_the_configuration_version_it_was_served_under() {
+        let (store, _schema) = migrated().await;
+        let mut published = crate::spool::tests::record("published", 1_791_564_306_163);
+        published.config_version = Some(7);
+        let from_a_file = crate::spool::tests::record("from_a_file", 1_791_564_306_164);
+        for record in [&published, &from_a_file] {
+            assert!(store.insert(record, None, None).await.expect("inserts"));
+        }
+        let select = "select config_version from requests where id = $1";
+        for (id, expected) in [("published", Some(7_i64)), ("from_a_file", None)] {
+            let row = store.client.query_one(select, &[&id]).await.unwrap();
+            assert_eq!(row.get::<_, Option<i64>>(0), expected, "{id}");
         }
     }
 

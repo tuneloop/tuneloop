@@ -30,6 +30,7 @@ import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
 import { registerReplayRoutes } from './routes/replay'
+import { registerRoutingDraftRoutes } from './routes/routing-drafts'
 import { registerSandboxRoutes } from './routes/sandbox'
 import { registerSessionRoutes } from './routes/sessions'
 import { registerUsageRoutes } from './routes/usage'
@@ -121,6 +122,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     validator: deps.validator ?? null,
     configKey: deps.configKey ?? null,
   })
+  registerRoutingDraftRoutes(app, { db: deps.db, validator: deps.validator ?? null })
 
   app.get('/api/health', async () => ({ ok: true }))
 

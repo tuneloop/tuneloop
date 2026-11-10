@@ -344,11 +344,29 @@ impl CacheScope {
     }
 
     pub fn new(tenant: &str, provider_id: &str, upstream_model: &str) -> Self {
+        Self::of_parts(&[tenant, provider_id, upstream_model])
+    }
+
+    /// The scope a request reads and writes for one model, in its partition.
+    ///
+    /// [`Partition::Org`] is [`CacheScope::new`]. [`Partition::Session`]
+    /// appends the session as a fourth part. Every part is length-prefixed, so
+    /// four parts never hash as three.
+    pub fn within(partition: Partition<'_>, provider_id: &str, upstream_model: &str) -> Self {
+        match partition {
+            Partition::Org(tenant) => Self::new(tenant, provider_id, upstream_model),
+            Partition::Session { org, session } => {
+                Self::of_parts(&[org, provider_id, upstream_model, session])
+            }
+        }
+    }
+
+    fn of_parts(parts: &[&str]) -> Self {
         let mut hasher = Sha256::new();
         // Length-prefixed, so a tenant named `a` with provider `bc` cannot
-        // hash to the same scope as tenant `ab` with provider `c`. All three
-        // are operator- or config-supplied strings.
-        for part in [tenant, provider_id, upstream_model] {
+        // hash to the same scope as tenant `ab` with provider `c`. All of them
+        // are operator-, config- or client-supplied strings.
+        for part in parts {
             hasher.update((part.len() as u64).to_le_bytes());
             hasher.update(part.as_bytes());
         }
@@ -357,6 +375,22 @@ impl CacheScope {
             digest[..16].try_into().unwrap_or([0; 16]),
         ))
     }
+}
+
+/// Whose entries in the prefix table a request reads and writes.
+///
+/// The organization's, as [`CacheScope`] argues: its sessions share a cache.
+/// Routing-draft traffic is the exception (docs/draft-routing-configs.md). A
+/// study replays one session under several drafts, and every run shares an
+/// opening, so a run that warmed a model at organization scope would make a
+/// downgrade to it look cheaper in every later run. The study's result would
+/// then depend on the order its runs went in. Partitioned by session, a run
+/// is credited only for what it warmed itself, subagents included, since
+/// they share the session id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Partition<'a> {
+    Org(&'a str),
+    Session { org: &'a str, session: &'a str },
 }
 
 /// Where the prefix table lives.
@@ -2097,6 +2131,41 @@ mod tests {
         assert_ne!(
             CacheScope::new("a", "bc", "m"),
             CacheScope::new("ab", "c", "m")
+        );
+    }
+
+    /// Draft traffic's entries are its session's alone: another session's,
+    /// and the organization's, are other scopes. And a session is still
+    /// inside its organization, so two tenants' sessions of one id are apart.
+    #[test]
+    fn a_session_partition_is_a_scope_of_its_own() {
+        let org = CacheScope::within(Partition::Org("org_a"), "anthropic", "m");
+        let run = |org: &'static str, session: &'static str| {
+            CacheScope::within(Partition::Session { org, session }, "anthropic", "m")
+        };
+        assert_eq!(org, CacheScope::new("org_a", "anthropic", "m"));
+        assert_ne!(run("org_a", "s1"), org);
+        assert_ne!(run("org_a", "s1"), run("org_a", "s2"));
+        assert_ne!(run("org_a", "s1"), run("org_b", "s1"));
+        assert_eq!(run("org_a", "s1"), run("org_a", "s1"));
+        // Framed like the rest: a session cannot borrow the model's bytes.
+        assert_ne!(
+            CacheScope::within(
+                Partition::Session {
+                    org: "o",
+                    session: "s"
+                },
+                "p",
+                "mx"
+            ),
+            CacheScope::within(
+                Partition::Session {
+                    org: "o",
+                    session: "xs"
+                },
+                "p",
+                "m"
+            ),
         );
     }
 }

@@ -22,7 +22,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tuneloop_core::cache::PrefixTable;
+use tuneloop_core::cache::{Partition, PrefixTable};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_HEALTH_COOLDOWN_MS;
 use tuneloop_core::health::{
@@ -170,6 +170,16 @@ pub struct InFlight {
     /// traffic nothing asks on this path and the shadow's own probe is the
     /// honest counterfactual, exactly as it is for the pin.
     pub warmth_probe: Option<tuneloop_core::routing::Probe>,
+    /// The routing draft that answered this request, by `routing_drafts.id`,
+    /// when one did (docs/draft-routing-configs.md). Not a column:
+    /// `model_requested` already holds the draft's served id. Carried because
+    /// the three places that read and write the prefix table must agree on
+    /// its partition ([`InFlight::partition`]), and one of them runs detached.
+    pub routing_draft: Option<String>,
+    /// The organization's snapshot version this request was served under,
+    /// taken where the request path holds the runtime. `None` for a gateway
+    /// serving a file. See `CaptureRecord::config_version`.
+    pub config_version: Option<i64>,
     /// What the request-path classifier produced, when one ran -- or, on a
     /// continuation a re-run rode, what the re-run produced, off the path and
     /// so with no `classifier_ms` (it is no part of `dispatch_ms`).
@@ -330,6 +340,12 @@ impl InFlight {
         self.response_wire.unwrap_or(self.wire)
     }
 
+    /// Whose prefix-table entries this request reads and writes. See
+    /// [`partition`].
+    pub fn partition(&self) -> Option<Partition<'_>> {
+        partition(&self.org_id, &self.lineage, self.routing_draft.is_some())
+    }
+
     pub fn begin(
         org_id: &str,
         key_id: &str,
@@ -376,6 +392,8 @@ impl InFlight {
             remedies_applied: Vec::new(),
             pin_read: None,
             warmth_probe: None,
+            routing_draft: None,
+            config_version: None,
             classified: None,
             header_labels: Default::default(),
             recheck: None,
@@ -913,6 +931,9 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     // on a turn §8 skipped, which `router classify` can label later and
     // merges into.
     record.signals = in_flight.labels();
+    // Here rather than in each of `assemble`'s two literals, so a row built
+    // either way names its snapshot.
+    record.config_version = in_flight.config_version;
     if let Some(PinRecheck::Redecided { attempt, .. }) = &in_flight.recheck {
         record.recheck_attempt = Some(*attempt);
     }
@@ -975,6 +996,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
         recheck_attempt: None,
+        config_version: None,
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -1161,6 +1183,31 @@ impl Drop for CaptureBody {
     }
 }
 
+/// Whose prefix-table entries a request reads and writes: its organization's,
+/// or for a routing draft's request its session's alone
+/// (`tuneloop_core::cache::Partition`).
+///
+/// `None` for a draft's request that names no session. It has no partition
+/// of its own, and the organization's is the one it must not touch. It has
+/// no pin either, so it never reaches a warmth read on the request path.
+///
+/// The one answer for the three places that build a scope: the incumbent's
+/// probe and the candidates' on the request path, and the shadow's after the
+/// response. A disagreement among them would write one partition and read
+/// another.
+pub fn partition<'a>(org_id: &'a str, lineage: &'a Lineage, draft: bool) -> Option<Partition<'a>> {
+    if !draft {
+        return Some(Partition::Org(org_id));
+    }
+    lineage
+        .session_id
+        .as_deref()
+        .map(|session| Partition::Session {
+            org: org_id,
+            session,
+        })
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1217,6 +1264,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
         recheck_attempt: None,
+        config_version: None,
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,
@@ -2143,6 +2191,15 @@ mod tests {
         );
 
         assert_eq!(build_record(&captured(false, b"{}")).recheck_attempt, None);
+    }
+
+    /// Every row names the snapshot it was served under, routed or not.
+    #[test]
+    fn a_row_names_the_configuration_version_it_was_served_under() {
+        let mut row = captured(false, b"{}");
+        row.in_flight.config_version = Some(7);
+        assert_eq!(build_record(&row).config_version, Some(7));
+        assert_eq!(build_record(&captured(false, b"{}")).config_version, None);
     }
 
     #[tokio::test]

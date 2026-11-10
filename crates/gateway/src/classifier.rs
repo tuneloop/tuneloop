@@ -114,8 +114,9 @@ impl PendingRecheck {
     ///
     /// Whether it resolved is decided here, where the organization's rules are
     /// in hand: every signal a rule reads has an answer other than
-    /// `not-enough-data`.
-    pub fn start(org: Arc<OrgRuntime>, due: RecheckDue) -> Self {
+    /// `not-enough-data`. The rules are those the continuation was routed by:
+    /// the published routing's, or `draft`'s (`OrgRuntime::routing_of`).
+    pub fn start(org: Arc<OrgRuntime>, draft: Option<String>, due: RecheckDue) -> Self {
         let RecheckDue {
             turn,
             attempt,
@@ -125,7 +126,7 @@ impl PendingRecheck {
         let task = tokio::spawn(async move {
             let classifier = org.classifier.as_ref()?;
             let outcome = classifier.reclassify(&context).await;
-            let resolved = match (&outcome.labels, &org.routing) {
+            let resolved = match (&outcome.labels, org.routing_of(draft.as_deref())) {
                 (Some(labels), Some(routing)) => !routing.lacks_data(labels),
                 _ => false,
             };

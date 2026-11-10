@@ -33,14 +33,16 @@ use std::collections::{HashMap, HashSet};
 
 use tuneloop_core::config::{self, Opener};
 use tuneloop_core::keys::KeyIdentity;
+use tuneloop_core::routing::Routing;
 use tuneloop_core::sealed::ConfigKey;
-use tuneloop_core::store::{OrgPointer, Snapshot, Store, StoreError};
-use tuneloop_core::Config;
+use tuneloop_core::signal::Signals;
+use tuneloop_core::store::{OrgPointer, RoutingDraft, Snapshot, Store, StoreError};
+use tuneloop_core::{Config, Registry};
 
 use crate::auth::KeySet;
 use crate::capture::now_ms;
 use crate::client::TransportClient;
-use crate::orgs::{OrgRuntime, OrgState, Orgs};
+use crate::orgs::{Draft, Drafts, OrgRuntime, OrgState, Orgs};
 
 /// Where a reconcile reads from.
 ///
@@ -52,6 +54,7 @@ pub trait ConfigSource {
     async fn org_pointers(&self) -> Result<Vec<OrgPointer>, StoreError>;
     async fn snapshots(&self, pairs: &[(String, i64)]) -> Result<Vec<Snapshot>, StoreError>;
     async fn active_keys(&self) -> Result<Vec<(String, KeyIdentity)>, StoreError>;
+    async fn routing_drafts(&self) -> Result<Vec<RoutingDraft>, StoreError>;
 }
 
 impl ConfigSource for Store {
@@ -63,6 +66,9 @@ impl ConfigSource for Store {
     }
     async fn active_keys(&self) -> Result<Vec<(String, KeyIdentity)>, StoreError> {
         Store::active_keys(self).await
+    }
+    async fn routing_drafts(&self) -> Result<Vec<RoutingDraft>, StoreError> {
+        Store::live_routing_drafts(self).await
     }
 }
 
@@ -83,6 +89,12 @@ pub struct Outcome {
     pub keys: Option<usize>,
     pub pointers_failed: bool,
     pub snapshots_failed: bool,
+    /// Routing drafts that would not build against their organization's
+    /// configuration on a runtime built this pass, so are not served.
+    pub drafts_refused: usize,
+    /// The draft query did not answer, so every organization kept the drafts
+    /// it had.
+    pub drafts_failed: bool,
 }
 
 /// One pass: what each organization should be running, what it is running, and
@@ -130,10 +142,40 @@ async fn reconcile_orgs<S: ConfigSource>(
     let live: HashSet<String> = pointers.iter().map(|p| p.org_id.clone()).collect();
     outcome.dropped = orgs.retain(&live);
 
+    // Routing drafts, read on every pass: one appearing or retiring changes
+    // what an organization serves without its pointer moving. A failure here
+    // fails open like every other refresh, and it must not hold a publish
+    // back either -- so with no answer, each organization is built with the
+    // drafts it already has.
+    let live_drafts: Option<HashMap<String, Vec<RoutingDraft>>> =
+        match source.routing_drafts().await {
+            Ok(rows) => {
+                let mut by_org: HashMap<String, Vec<RoutingDraft>> = HashMap::new();
+                for row in rows {
+                    by_org.entry(row.org_id.clone()).or_default().push(row);
+                }
+                for rows in by_org.values_mut() {
+                    rows.sort_by(|a, b| a.id.cmp(&b.id));
+                }
+                Some(by_org)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read routing drafts; keeping the ones loaded");
+                outcome.drafts_failed = true;
+                None
+            }
+        };
+    let drafts_for = |org_id: &str, current: Option<&std::sync::Arc<OrgRuntime>>| match &live_drafts
+    {
+        Some(by_org) => by_org.get(org_id).cloned().unwrap_or_default(),
+        None => current.map_or_else(Vec::new, |runtime| runtime.drafts.rows().to_vec()),
+    };
+
     // Only what changed. In steady state this is empty and the second query
     // never runs -- which is the property that makes a 30-second poll against a
     // shared database reasonable at all.
     let mut wanted: Vec<(String, i64)> = Vec::new();
+    let mut wanted_drafts: HashMap<String, Vec<RoutingDraft>> = HashMap::new();
     for pointer in &pointers {
         match pointer.active_config_version {
             None => {
@@ -160,7 +202,11 @@ async fn reconcile_orgs<S: ConfigSource>(
             }
             Some(version) => {
                 let current = orgs.servable(&pointer.org_id);
-                if current.as_ref().is_some_and(|r| r.version == Some(version)) {
+                let drafts = drafts_for(&pointer.org_id, current.as_ref());
+                if current
+                    .as_ref()
+                    .is_some_and(|r| r.version == Some(version) && r.drafts.rows() == drafts)
+                {
                     // Already running it. This also covers the rollback case:
                     // an organization held `Stale` on version 3 while pointing
                     // at a broken 4 becomes `Live` again the moment the pointer
@@ -170,7 +216,12 @@ async fn reconcile_orgs<S: ConfigSource>(
                     }
                     continue;
                 }
+                // A version to load, or the same version with different
+                // drafts: a draft is built against its organization's
+                // registry, so either way the runtime is built again. A
+                // `Stale` organization's drafts change once its publish loads.
                 wanted.push((pointer.org_id.clone(), version));
+                wanted_drafts.insert(pointer.org_id.clone(), drafts);
             }
         }
     }
@@ -201,8 +252,9 @@ async fn reconcile_orgs<S: ConfigSource>(
     }
 
     for (org_id, version) in &wanted {
+        let drafts = wanted_drafts.remove(org_id).unwrap_or_default();
         let outcome_of = match by_pair.get(&(org_id.as_str(), *version)) {
-            Some(snapshot) => build(org_id, *version, snapshot, config_key, client),
+            Some(snapshot) => build(org_id, *version, snapshot, drafts, config_key, client),
             // The pointer names a version the table does not hold. The
             // composite foreign key makes this impossible to *write*, so it
             // means the row was deleted between the two queries -- rare, and
@@ -214,9 +266,11 @@ async fn reconcile_orgs<S: ConfigSource>(
 
         match outcome_of {
             Ok(runtime) => {
+                let drafts = runtime.drafts.served().len();
+                outcome.drafts_refused += runtime.drafts.rows().len() - drafts;
                 orgs.set(org_id, OrgState::Live(std::sync::Arc::new(runtime)));
                 outcome.loaded += 1;
-                tracing::info!(org_id = %org_id, version, "configuration loaded");
+                tracing::info!(org_id = %org_id, version, drafts, "configuration loaded");
             }
             Err(error) => match orgs.servable(org_id) {
                 Some(runtime) => {
@@ -297,6 +351,7 @@ fn build(
     org_id: &str,
     version: i64,
     snapshot: &Snapshot,
+    drafts: Vec<RoutingDraft>,
     config_key: &ConfigKey,
     client: &TransportClient,
 ) -> Result<OrgRuntime, String> {
@@ -313,8 +368,14 @@ fn build(
     // one organization instead of stopping the process.
     config.check_models(&registry).map_err(|e| e.to_string())?;
 
-    let classifier = match (&routing, &config.classifier) {
-        (Some(_), Some(configured)) => {
+    let drafts = build_drafts(org_id, drafts, &config.signals(), &registry);
+
+    // Built for anything that routes: the published routing, or a served
+    // draft, which routes with this classifier and has none of its own. With
+    // neither, nothing would ask it.
+    let routes = routing.is_some() || !drafts.served().is_empty();
+    let classifier = match &config.classifier {
+        Some(configured) if routes => {
             let resolved = registry
                 .resolve_for_classifier(&configured.model)
                 .map_err(|e| {
@@ -355,7 +416,82 @@ fn build(
         registry,
         routing,
         classifier,
+        drafts,
     })
+}
+
+/// Each draft against the configuration it is served with. One that fails is
+/// logged and left out: there is no older version of a draft to fall back to,
+/// and one bad draft is not a reason to stop serving anything else.
+///
+/// Logged once per build rather than once per pass, since a build happens
+/// only when the snapshot or the drafts change.
+fn build_drafts(
+    org_id: &str,
+    rows: Vec<RoutingDraft>,
+    signals: &Signals,
+    registry: &Registry,
+) -> Drafts {
+    let mut served = Vec::new();
+    for row in &rows {
+        match build_draft(row, signals, registry) {
+            Ok(routing) => served.push(Draft {
+                id: row.id.clone(),
+                key_id: row.key_id.clone(),
+                routing,
+            }),
+            Err(error) => tracing::warn!(
+                org_id = %org_id,
+                draft = %row.id,
+                %error,
+                "routing draft will not load against this configuration; not serving it"
+            ),
+        }
+    }
+    Drafts::new(rows, served)
+}
+
+/// One draft's routing block, checked as the published one is
+/// (`Config::check_models`) and held to the two things only a draft must be.
+fn build_draft(
+    row: &RoutingDraft,
+    signals: &Signals,
+    registry: &Registry,
+) -> Result<Routing, String> {
+    let mut routing: Routing = serde_json::from_value(row.routing.clone())
+        .map_err(|e| format!("not a routing block: {e}"))?;
+    // A draft has no signals of its own, so its rules are checked against,
+    // and matched on, the organization's -- the hand-over `Config::linked`
+    // does for the published block.
+    routing.signals = signals.clone();
+    if routing.use_subscription_models_first {
+        return Err(
+            "`use_subscription_models_first` is on. A draft is served on the Mining \
+                    key, and with it on, a list would climb to that key's owner's subscription \
+                    models, so a run would measure something other than the draft"
+                .to_string(),
+        );
+    }
+    // Served as `<model_id>-<id>`. Holding the served id to the row's own id
+    // is what makes two drafts of one organization unable to share one, since
+    // the id is the table's key.
+    let named = routing
+        .model_id
+        .strip_suffix(&format!("-{}", row.id))
+        .is_some_and(|base| !base.is_empty());
+    if !named {
+        return Err(format!(
+            "it is served as `{}`, which does not end in its own id `-{}`",
+            routing.model_id, row.id
+        ));
+    }
+    routing.check().map_err(|e| e.to_string())?;
+    // Refuses, among the rest, a served id a provider model or alias already
+    // uses (`ModelIdIsAProviderModel`), as it refuses `model_id` itself.
+    routing
+        .check_servable(registry)
+        .map_err(|e| e.to_string())?;
+    Ok(routing)
 }
 
 #[cfg(test)]
@@ -375,6 +511,11 @@ mod tests {
         snapshots: Vec<Snapshot>,
         keys: Option<Vec<(String, KeyIdentity)>>,
         fail_snapshots: bool,
+        drafts: Vec<RoutingDraft>,
+        fail_drafts: bool,
+        /// How many times the snapshot query ran, to tell a rebuild from a
+        /// pass that changed nothing.
+        snapshot_reads: std::sync::atomic::AtomicUsize,
     }
 
     fn failure() -> StoreError {
@@ -391,6 +532,8 @@ mod tests {
             self.pointers.clone().ok_or_else(failure)
         }
         async fn snapshots(&self, pairs: &[(String, i64)]) -> Result<Vec<Snapshot>, StoreError> {
+            self.snapshot_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.fail_snapshots {
                 return Err(failure());
             }
@@ -408,6 +551,12 @@ mod tests {
         async fn active_keys(&self) -> Result<Vec<(String, KeyIdentity)>, StoreError> {
             self.keys.clone().ok_or_else(failure)
         }
+        async fn routing_drafts(&self) -> Result<Vec<RoutingDraft>, StoreError> {
+            if self.fail_drafts {
+                return Err(failure());
+            }
+            Ok(self.drafts.clone())
+        }
     }
 
     fn key() -> ConfigKey {
@@ -420,6 +569,11 @@ mod tests {
 
     /// A snapshot naming one provider, with its credential sealed for `org_id`.
     fn snapshot(org_id: &str, version: i64, model: &str) -> Snapshot {
+        snapshot_of(org_id, version, &[model])
+    }
+
+    /// The same, with the provider serving every model in `models`.
+    fn snapshot_of(org_id: &str, version: i64, models: &[&str]) -> Snapshot {
         let sealed = key().seal("test-credential", org_id).expect("seals");
         Snapshot {
             org_id: org_id.to_string(),
@@ -430,10 +584,52 @@ mod tests {
                     "wire": "anthropic_messages",
                     "base_url": "https://api.anthropic.com",
                     "credential": { "kind": "api_key", "key": sealed },
-                    "models": [model],
+                    "models": models,
                 }]
             }),
         }
+    }
+
+    const MINING_KEY: &str = "k_mining";
+
+    /// A draft of `ORG`'s on the Mining key, routing everything to `models`,
+    /// shaped as the control plane writes one: served as `<model_id>-<id>`,
+    /// ranked, and with subscription-first off.
+    fn draft(id: &str, models: &[&str]) -> RoutingDraft {
+        let ranks: serde_json::Map<String, serde_json::Value> = models
+            .iter()
+            .map(|model| (model.to_string(), serde_json::json!(25.0)))
+            .collect();
+        RoutingDraft {
+            org_id: ORG.to_string(),
+            id: id.to_string(),
+            key_id: MINING_KEY.to_string(),
+            routing: serde_json::json!({
+                "model_id": format!("tuneloop-auto-{id}"),
+                "default": models,
+                "rank_prices": ranks,
+                "use_subscription_models_first": false,
+            }),
+        }
+    }
+
+    /// The ids of the drafts `ORG` is serving, sorted.
+    fn served_drafts(orgs: &Orgs) -> Vec<String> {
+        let runtime = orgs.runtime(ORG).expect("serving");
+        let mut ids: Vec<String> = runtime
+            .drafts
+            .served()
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn reads(source: &Faked) -> usize {
+        source
+            .snapshot_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn pointer(org_id: &str, version: Option<i64>) -> OrgPointer {
@@ -524,13 +720,11 @@ mod tests {
         // The steady state, and the reason a 30-second poll against a shared
         // database is affordable: the expensive query is not made at all.
         let stopped = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: Vec::new(),
+            keys: Some(vec![identity(ORG)]),
             fail_snapshots: true,
-            ..Faked {
-                pointers: Some(vec![pointer(ORG, Some(1))]),
-                snapshots: Vec::new(),
-                keys: Some(vec![identity(ORG)]),
-                fail_snapshots: true,
-            }
+            ..Default::default()
         };
         let outcome = pass(&stopped, &orgs, &keys).await;
         assert!(
@@ -587,12 +781,9 @@ mod tests {
 
         let forward = Faked {
             pointers: Some(vec![pointer(ORG, Some(2))]),
-            ..Faked {
-                pointers: None,
-                snapshots: source.snapshots.clone(),
-                keys: Some(vec![identity(ORG)]),
-                fail_snapshots: false,
-            }
+            snapshots: source.snapshots.clone(),
+            keys: Some(vec![identity(ORG)]),
+            ..Default::default()
         };
         assert_eq!(pass(&forward, &orgs, &keys).await.stale, 1);
         assert_eq!(orgs.counts().stale, 1);
@@ -734,6 +925,308 @@ mod tests {
         let outcome = pass(&gone, &orgs, &keys).await;
         assert_eq!(outcome.dropped, 1);
         assert_eq!(orgs.len(), 0);
+    }
+
+    // --- routing drafts (docs/draft-routing-configs.md) ---------------------
+
+    #[tokio::test]
+    async fn a_live_draft_is_built_beside_the_published_configuration() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let source = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot_of(ORG, 1, &["claude-opus-5", "claude-haiku-4-5"])],
+            keys: Some(vec![identity(ORG)]),
+            drafts: vec![draft("x7k2m9qd", &["claude-haiku-4-5"])],
+            ..Default::default()
+        };
+
+        let outcome = pass(&source, &orgs, &keys).await;
+        assert_eq!(outcome.loaded, 1);
+        assert_eq!(outcome.drafts_refused, 0);
+        assert_eq!(served_drafts(&orgs), ["x7k2m9qd"]);
+        let runtime = orgs.runtime(ORG).expect("serving");
+        let built = &runtime.drafts.served()[0];
+        assert_eq!(built.key_id, MINING_KEY);
+        assert_eq!(built.routing.model_id, "tuneloop-auto-x7k2m9qd");
+        assert_eq!(built.routing.default, ["claude-haiku-4-5"]);
+    }
+
+    /// A draft has no signals of its own: its rules are checked against, and
+    /// later matched on, the organization's.
+    #[tokio::test]
+    async fn a_draft_is_checked_against_the_organizations_signals() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let mut declared = snapshot_of(ORG, 1, &["claude-opus-5", "claude-haiku-4-5"]);
+        declared.compiled["signals"] = serde_json::json!([{ "name": "repo", "method": "header" }]);
+        let mut on_repo = draft("r3p0r3p0", &["claude-opus-5"]);
+        on_repo.routing["rules"] = serde_json::json!([
+            { "match": { "repo": ["acme/web"] }, "models": ["claude-haiku-4-5"] },
+        ]);
+        on_repo.routing["rank_prices"]["claude-haiku-4-5"] = serde_json::json!(5.0);
+        let source = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![declared],
+            keys: Some(vec![identity(ORG)]),
+            drafts: vec![on_repo],
+            ..Default::default()
+        };
+
+        pass(&source, &orgs, &keys).await;
+        assert_eq!(
+            served_drafts(&orgs),
+            ["r3p0r3p0"],
+            "`repo` is not a seed signal, so only the organization's list knows it"
+        );
+    }
+
+    /// A draft routes with the organization's classifier, so a configuration
+    /// that classifies routes through drafts alone gets one: without it a
+    /// draft's rule on an `llm` signal never fires, and every candidate in a
+    /// study lands on its default list. With nothing routing at all, still
+    /// none, since nothing would ask.
+    #[tokio::test]
+    async fn a_classifier_is_built_when_only_drafts_route() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let mut classifying = snapshot_of(ORG, 1, &["claude-opus-5", "claude-haiku-4-5"]);
+        classifying.compiled["classifier"] = serde_json::json!({ "model": "claude-haiku-4-5" });
+
+        let unrouted = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![classifying.clone()],
+            keys: Some(vec![identity(ORG)]),
+            ..Default::default()
+        };
+        assert_eq!(pass(&unrouted, &orgs, &keys).await.loaded, 1);
+        assert!(orgs.runtime(ORG).unwrap().classifier.is_none());
+
+        let drafted = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![classifying],
+            keys: Some(vec![identity(ORG)]),
+            drafts: vec![draft("x7k2m9qd", &["claude-opus-5"])],
+            ..Default::default()
+        };
+        pass(&drafted, &orgs, &keys).await;
+        assert_eq!(served_drafts(&orgs), ["x7k2m9qd"]);
+        assert!(
+            orgs.runtime(ORG).unwrap().classifier.is_some(),
+            "the draft asks the organization's classifier"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_will_not_build_is_refused_alone() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let mut subscription_first = draft("subfirst", &["claude-opus-5"]);
+        subscription_first.routing["use_subscription_models_first"] = serde_json::json!(true);
+        let mut misnamed = draft("misname1", &["claude-opus-5"]);
+        misnamed.routing["model_id"] = serde_json::json!("tuneloop-auto-someoneelse");
+        let mut collides = draft("collide1", &["claude-opus-5"]);
+        collides.routing["model_id"] = serde_json::json!("claude-opus-5-collide1");
+        let source = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot_of(
+                ORG,
+                1,
+                &[
+                    "claude-opus-5",
+                    "claude-haiku-4-5",
+                    "claude-opus-5-collide1",
+                ],
+            )],
+            keys: Some(vec![identity(ORG)]),
+            drafts: vec![
+                draft("good0001", &["claude-opus-5"]),
+                // Names a model the organization does not serve.
+                draft("glm00001", &["glm-5.3"]),
+                // Unranked: compile wrote no price for it.
+                RoutingDraft {
+                    routing: serde_json::json!({
+                        "model_id": "tuneloop-auto-unranked",
+                        "default": ["claude-opus-5"],
+                    }),
+                    ..draft("unranked", &[])
+                },
+                // Would climb to the Mining key owner's subscription.
+                subscription_first,
+                // Served as something other than its own id.
+                misnamed,
+                // Served as an id a provider already serves.
+                collides,
+                // A list with nothing in it, which only `check` refuses.
+                draft("empty001", &[]),
+                // Not a routing block at all.
+                RoutingDraft {
+                    routing: serde_json::json!({ "tiers": [] }),
+                    ..draft("garbage1", &[])
+                },
+            ],
+            ..Default::default()
+        };
+
+        let outcome = pass(&source, &orgs, &keys).await;
+        assert_eq!(outcome.loaded, 1, "a bad draft is not a bad publish");
+        assert_eq!(outcome.drafts_refused, 7);
+        assert_eq!(served_drafts(&orgs), ["good0001"]);
+    }
+
+    #[tokio::test]
+    async fn a_draft_on_an_unchanged_version_is_picked_up_and_retired() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let before = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot(ORG, 1, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            ..Default::default()
+        };
+        pass(&before, &orgs, &keys).await;
+        assert!(served_drafts(&orgs).is_empty());
+
+        let made = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot(ORG, 1, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            drafts: vec![draft("x7k2m9qd", &["claude-opus-5"])],
+            ..Default::default()
+        };
+        let outcome = pass(&made, &orgs, &keys).await;
+        assert_eq!(
+            outcome.loaded, 1,
+            "rebuilt with the draft, on the same version"
+        );
+        assert_eq!(served_drafts(&orgs), ["x7k2m9qd"]);
+        assert_eq!(orgs.runtime(ORG).unwrap().version, Some(1));
+
+        // Steady state again: the same drafts and the same version fetch
+        // nothing, a refused draft included -- it was seen, so it is not new.
+        let both = || {
+            vec![
+                draft("x7k2m9qd", &["claude-opus-5"]),
+                draft("glm00001", &["glm-5.3"]),
+            ]
+        };
+        let refused = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot(ORG, 1, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            drafts: both(),
+            ..Default::default()
+        };
+        assert_eq!(pass(&refused, &orgs, &keys).await.drafts_refused, 1);
+        let unchanged = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            keys: Some(vec![identity(ORG)]),
+            fail_snapshots: true,
+            drafts: both(),
+            ..Default::default()
+        };
+        let outcome = pass(&unchanged, &orgs, &keys).await;
+        assert_eq!(
+            reads(&unchanged),
+            0,
+            "nothing changed, so nothing is fetched"
+        );
+        assert!(!outcome.snapshots_failed);
+        assert_eq!(served_drafts(&orgs), ["x7k2m9qd"]);
+
+        let retired = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot(ORG, 1, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            ..Default::default()
+        };
+        pass(&retired, &orgs, &keys).await;
+        assert!(
+            served_drafts(&orgs).is_empty(),
+            "a retired draft stops being served"
+        );
+    }
+
+    /// A publish that drops a model a draft names orphans the draft. It is
+    /// refused against the new registry, and the publish still lands.
+    #[tokio::test]
+    async fn a_publish_rebuilds_every_draft_against_the_new_registry() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let drafts = vec![
+            draft("onhaiku1", &["claude-haiku-4-5"]),
+            draft("onopus01", &["claude-opus-5"]),
+        ];
+        let first = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot_of(ORG, 1, &["claude-opus-5", "claude-haiku-4-5"])],
+            keys: Some(vec![identity(ORG)]),
+            drafts: drafts.clone(),
+            ..Default::default()
+        };
+        pass(&first, &orgs, &keys).await;
+        assert_eq!(served_drafts(&orgs), ["onhaiku1", "onopus01"]);
+
+        let dropped = Faked {
+            pointers: Some(vec![pointer(ORG, Some(2))]),
+            snapshots: vec![snapshot(ORG, 2, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            drafts,
+            ..Default::default()
+        };
+        let outcome = pass(&dropped, &orgs, &keys).await;
+        assert_eq!(outcome.loaded, 1);
+        assert_eq!(outcome.drafts_refused, 1);
+        assert_eq!(orgs.runtime(ORG).unwrap().version, Some(2));
+        assert_eq!(served_drafts(&orgs), ["onopus01"]);
+    }
+
+    /// A failed draft query is a refresh failing, so it fails open: every
+    /// organization keeps the drafts it has, and a publish that lands on the
+    /// same pass is built with them.
+    #[tokio::test]
+    async fn a_failed_draft_query_keeps_every_draft_and_lets_a_publish_land() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let first = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot(ORG, 1, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            drafts: vec![draft("x7k2m9qd", &["claude-opus-5"])],
+            ..Default::default()
+        };
+        pass(&first, &orgs, &keys).await;
+
+        let down = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            keys: Some(vec![identity(ORG)]),
+            fail_drafts: true,
+            fail_snapshots: true,
+            ..Default::default()
+        };
+        let outcome = pass(&down, &orgs, &keys).await;
+        assert!(outcome.drafts_failed);
+        assert_eq!(reads(&down), 0, "not knowing the drafts is not a change");
+        assert_eq!(served_drafts(&orgs), ["x7k2m9qd"]);
+
+        let published = Faked {
+            pointers: Some(vec![pointer(ORG, Some(2))]),
+            snapshots: vec![snapshot(ORG, 2, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            fail_drafts: true,
+            ..Default::default()
+        };
+        let outcome = pass(&published, &orgs, &keys).await;
+        assert_eq!(
+            outcome.loaded, 1,
+            "the draft query must not hold a publish back"
+        );
+        assert_eq!(orgs.runtime(ORG).unwrap().version, Some(2));
+        assert_eq!(
+            served_drafts(&orgs),
+            ["x7k2m9qd"],
+            "carried onto the new version"
+        );
     }
 
     // --- the failure matrix ------------------------------------------------

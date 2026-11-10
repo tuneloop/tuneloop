@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use tuneloop_core::routing::Routing;
+use tuneloop_core::store::RoutingDraft;
 use tuneloop_core::Registry;
 
 use crate::classifier::Classifier;
@@ -59,6 +60,50 @@ pub struct OrgRuntime {
     /// routes nothing — either way every decision is the default tier and no
     /// call is made.
     pub classifier: Option<Classifier>,
+    /// The organization's routing drafts, built against this registry and
+    /// these signals (docs/draft-routing-configs.md). Held here rather than
+    /// beside the runtime so that a draft is never served against a registry
+    /// other than the one it was checked against: a publish rebuilds both.
+    pub drafts: Drafts,
+}
+
+/// A routing block served on one key beside the published configuration.
+///
+/// It routes with the organization's providers, classifier and signals, and
+/// differs from [`OrgRuntime::routing`] only in its lists and settings.
+pub struct Draft {
+    /// `routing_drafts.id`. The draft is served as `routing.model_id`, which
+    /// ends in `-<id>`.
+    pub id: String,
+    /// The one key it is served on.
+    pub key_id: String,
+    pub routing: Routing,
+}
+
+/// An organization's live drafts: the rows they came from, and the ones that
+/// built.
+#[derive(Default)]
+pub struct Drafts {
+    /// Every row this runtime was built with, served or refused. What the
+    /// next reconcile compares the table against, so a refused draft is not
+    /// rebuilt on every pass; and what a publish is built with when the draft
+    /// query does not answer.
+    rows: Vec<RoutingDraft>,
+    served: Vec<Draft>,
+}
+
+impl Drafts {
+    pub fn new(rows: Vec<RoutingDraft>, served: Vec<Draft>) -> Self {
+        Self { rows, served }
+    }
+
+    pub fn rows(&self) -> &[RoutingDraft] {
+        &self.rows
+    }
+
+    pub fn served(&self) -> &[Draft] {
+        &self.served
+    }
 }
 
 impl std::fmt::Debug for OrgRuntime {
@@ -73,12 +118,21 @@ impl std::fmt::Debug for OrgRuntime {
             .field("models", &self.registry.advertised_models().len())
             .field("routes", &self.routing.is_some())
             .field("classifies", &self.classifier.is_some())
+            .field("drafts", &self.drafts.served.len())
             .finish()
     }
 }
 
+/// The routing that answers a request, and whether it is a draft's.
+#[derive(Debug, Clone, Copy)]
+pub struct Routed<'a> {
+    pub routing: &'a Routing,
+    /// `routing_drafts.id`, when a draft answers.
+    pub draft: Option<&'a str>,
+}
+
 impl OrgRuntime {
-    /// The tier ladder, when this organization routes the id the client named.
+    /// The routing that answers this key naming this id, when one does.
     ///
     /// One place answers "is this request ours to decide", for the two handlers
     /// that ask -- `proxy`, which decides, and `count_tokens`, which inherits.
@@ -86,10 +140,53 @@ impl OrgRuntime {
     /// already-proven `&Routing` to whatever it calls next, instead of that
     /// function re-deriving it and needing a branch for a case the caller has
     /// ruled out.
-    pub fn routing_for(&self, model: &str) -> Option<&Routing> {
-        self.routing
-            .as_ref()
-            .filter(|routing| routing.routes(model))
+    ///
+    /// A question about the key as well as the model, for drafts
+    /// (docs/draft-routing-configs.md): the published `model_id` is the
+    /// organization's on every key, and a draft's served id is routed on the
+    /// one key it is bound to. On any other key it is `None`, so the request
+    /// takes the named-model path and 404s as an unknown model would: another
+    /// key cannot tell that a draft exists.
+    pub fn routing_for(&self, key_id: &str, model: &str) -> Option<Routed<'_>> {
+        if let Some(routing) = self.routing.as_ref().filter(|r| r.routes(model)) {
+            return Some(Routed {
+                routing,
+                draft: None,
+            });
+        }
+        self.drafts
+            .served
+            .iter()
+            .find(|draft| draft.key_id == key_id && draft.routing.routes(model))
+            .map(|draft| Routed {
+                routing: &draft.routing,
+                draft: Some(&draft.id),
+            })
+    }
+
+    /// The routing a request was decided under, by the draft it named: the
+    /// published one for `None`. For what runs after the decision and has
+    /// only the request's record to go on -- a re-run's `lacks_data`.
+    pub fn routing_of(&self, draft: Option<&str>) -> Option<&Routing> {
+        match draft {
+            None => self.routing.as_ref(),
+            Some(id) => self
+                .drafts
+                .served
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| &d.routing),
+        }
+    }
+
+    /// The ids this key may route beyond the published `model_id`: the served
+    /// ids of the drafts bound to it.
+    pub fn draft_ids_for<'a>(&'a self, key_id: &'a str) -> impl Iterator<Item = &'a str> {
+        self.drafts
+            .served
+            .iter()
+            .filter(move |draft| draft.key_id == key_id)
+            .map(|draft| draft.routing.model_id.as_str())
     }
 
     /// How long this organization avoids a model that refused, when the upstream
@@ -402,6 +499,7 @@ mod tests {
             registry: Registry::build(Vec::new()).expect("an empty registry"),
             routing: None,
             classifier: None,
+            drafts: Drafts::default(),
         }
     }
 

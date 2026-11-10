@@ -326,6 +326,7 @@ pub(crate) mod tests {
             predicted_model: None,
             target_prefix_tokens: None,
             recheck_attempt: None,
+            config_version: None,
         }
     }
 
