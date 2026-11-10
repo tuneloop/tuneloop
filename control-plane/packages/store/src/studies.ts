@@ -3,16 +3,19 @@
  * `study_sessions` and `study_runs` (repo-root migrations/049_studies.sql).
  *
  * A study is made here in one go: its rule checked, expanded into configs over
- * the published routing (`study-rule.ts`), and every config's routing draft
+ * the base routing (`study-rule.ts`), and every config's routing draft
  * validated by the gateway before anything is written. Then the drafts, the
  * study and its configs are written in one transaction, so a refusal at any
  * point leaves nothing behind.
  *
- * - **The base is always a draft**: the published routing, copied. With the
- *   published-routing baseline it is the baseline's config, and a combination
- *   whose routing is the base's own is that baseline, so it is not made twice.
- *   With a one-model baseline it is kept for picking sessions, which compares
- *   each config with it, and a combination equal to it runs on it.
+ * - **The base is always a draft**: the published routing, with its lists
+ *   replaced by the study's own when it gives them. With the base-routing
+ *   baseline it is the baseline's config, and a combination whose routing is
+ *   the base's own is that baseline, so it is not made twice. With a
+ *   one-model baseline it is kept for picking sessions, which compares each
+ *   config with it, and a combination equal to it runs on it.
+ * - **Every model in every config's lists must be one the Mining key is
+ *   served**, the base's included: its runs call on that key alone.
  * - **Nothing runs here.** The mining service claims the study, picks and
  *   preps its sessions and queues their runs; the replay loop runs them.
  *   Cancelling stops what hasn't started, and retires the study's drafts.
@@ -39,8 +42,10 @@ import {
   checkStudyRule,
   expandStudy,
   studyEstimate,
+  unservedModels,
   type Choice,
   type RoutingBlock,
+  type StudyBase,
   type StudyEstimate,
   type StudyRule,
 } from './study-rule'
@@ -129,8 +134,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
 export interface StudyOptions {
   signals: PoolSignal[]
   models: string[]
-  /** The published routing's lists, which every config is built on; null when it does not route. */
-  base: RoutingBlock | null
+  /** The published routing's lists, which every config is built on unless the study gives its own; null when it does not route. */
+  base: StudyBase | null
   defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
   /** Sessions in the range a study could pick, and their mean cost. */
   sessions: { pickable: number; meanCostUsd: number | null }
@@ -144,6 +149,8 @@ export interface NewStudy {
   orgId: string
   label: string
   rule: StudyRule
+  /** The lists every config is built from, in place of the published routing's; null keeps those. */
+  base: StudyBase | null
   baseline: StudyBaseline
   sessions: number
   since: Date | null
@@ -224,7 +231,7 @@ async function supportMeans(db: DB, orgId: string) {
   return { gradeUsd: planning.gradeCost, replayUsd: planning.replayCost }
 }
 
-const lists = (routing: RoutingBlock | null): RoutingBlock | null =>
+const lists = (routing: RoutingBlock | null): StudyBase | null =>
   routing ? { default: routing.default ?? [], rules: routing.rules ?? [] } : null
 
 export async function studyOptions(
@@ -292,12 +299,19 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
     if (error instanceof RoutingDraftRefused) throw new StudyRefused(409, error.message)
     throw error
   }
+  // The published block, with the study's lists in place of its own: its EV
+  // settings and `model_id` stay the published ones.
+  const published = base.active as RoutingBlock
+  const baseRouting: RoutingBlock = input.base
+    ? { ...published, default: input.base.default, rules: input.base.rules }
+    : published
   const routingBaseline = 'routing' in input.baseline
-  const planned = expandStudy(base.active as RoutingBlock, rule).configs.filter(
-    (c) => !(routingBaseline && c.sameAsBase),
-  )
+  const expanded = expandStudy(baseRouting, rule).configs
+  const unserved = unservedModels([baseRouting, ...expanded.map((c) => c.routing)], offered)
+  if (unserved) throw new StudyRefused(400, unserved)
+  const planned = expanded.filter((c) => !(routingBaseline && c.sameAsBase))
   if (planned.length === 0) {
-    throw new StudyRefused(400, 'every combination is the published routing, which is the baseline: nothing to compare')
+    throw new StudyRefused(400, 'every combination is the base routing, which is the baseline: nothing to compare')
   }
   if (planned.length > MAX_STUDY_CONFIGS) {
     throw new StudyRefused(
@@ -312,7 +326,7 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
 
   // Every draft validated before any is written, one at a time, so the first
   // refusal stops the rest.
-  const validate = async (routing: RoutingBlock | null, label: string): Promise<ValidatedDraft> => {
+  const validate = async (routing: RoutingBlock, label: string): Promise<ValidatedDraft> => {
     try {
       return await validateRoutingDraft(validator, base, routing)
     } catch (error) {
@@ -322,7 +336,7 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
       throw error
     }
   }
-  const baseDraft = await validate(null, 'the published routing')
+  const baseDraft = await validate(baseRouting, 'the base routing')
   const drafts = new Map<number, ValidatedDraft>()
   for (const [i, config] of planned.entries()) {
     if (!config.sameAsBase) drafts.set(i, await validate(config.routing, `the config ${config.label}`))
@@ -330,7 +344,7 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
 
   const id = newStudyId()
   await db.tx(async (tx) => {
-    await insertRoutingDraft(tx, base, baseDraft, `${input.label} · published routing`, input.createdBy)
+    await insertRoutingDraft(tx, base, baseDraft, `${input.label} · base routing`, input.createdBy)
     for (const [i, draft] of drafts) {
       await insertRoutingDraft(tx, base, draft, `${input.label} · ${planned[i]!.label}`, input.createdBy)
     }
@@ -375,7 +389,7 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
           position,
         ],
       )
-    if (routingBaseline) await insertConfig(0, 'baseline', 'Published routing', baseDraft.id, null, null)
+    if (routingBaseline) await insertConfig(0, 'baseline', 'Base routing', baseDraft.id, null, null)
     else {
       const model = (input.baseline as { model: string }).model
       await insertConfig(0, 'baseline', model, null, model, null)

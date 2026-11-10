@@ -3,10 +3,12 @@
  *
  * - `GET /api/studies/options?since&until`: what the New study dialog offers,
  *   and what must be done before one can be made.
- * - `POST /api/studies`: make one. Every config's routing draft is validated
- *   by the gateway before anything is written; a refusal writes nothing (400
- *   for what was asked, 409 for what the organization must do first, 422 with
- *   the validator's errors, 503 when it cannot be reached).
+ * - `POST /api/studies`: make one, on the published routing or on a `base`
+ *   given in its place. Every config's routing draft is validated by the
+ *   gateway before anything is written; a refusal writes nothing (400 for what
+ *   was asked, a model the Mining key can't be served among them, 409 for what
+ *   the organization must do first, 422 with the validator's errors, 503 when
+ *   it cannot be reached).
  * - `GET /api/studies` and `GET /api/studies/:id`: what the mining service has
  *   picked and run so far.
  * - `POST /api/studies/:id/cancel`: stop it, and retire its drafts.
@@ -54,6 +56,16 @@ const createSchema = z.object({
     rules: z.array(entrySchema).max(8).default([]),
     default: z.array(model).max(20).nullable().default(null),
   }),
+  /** The lists every config is built from, in place of the published routing's; validated as a draft. */
+  base: z
+    .object({
+      default: z.array(model).max(20),
+      rules: z
+        .array(z.object({ match: z.record(z.array(z.string()).max(50)), models: z.array(model).max(20) }))
+        .max(100),
+    })
+    .nullable()
+    .default(null),
   baseline: z.union([z.object({ routing: z.literal(true) }), z.object({ model })]),
   sessions: z.number().int().min(1).max(MAX_STUDY_RUNS),
   /** Sessions started in [since, until); open at an end left out. */
@@ -100,6 +112,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         orgId: v.orgId,
         label: body.label,
         rule: body.rule,
+        base: body.base,
         baseline: body.baseline,
         sessions: body.sessions,
         since: dateOf(body.since),

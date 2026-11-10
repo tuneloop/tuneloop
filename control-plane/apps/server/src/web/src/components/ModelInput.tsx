@@ -137,6 +137,8 @@ export function ModelInput({
             pick(shown[index]!.ref)
           } else if (e.key === 'Escape' && open) {
             e.preventDefault()
+            // The list's, not a dialog's around it: `Dialog` closes on any Escape that reaches the window.
+            e.stopPropagation()
             close()
           }
         }}

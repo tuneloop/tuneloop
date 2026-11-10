@@ -20,6 +20,7 @@ let owner: Session
 let member: Session
 let rival: Session
 let unclassified: Session
+let subscribed: Session
 
 const OPUS = 'bedrock/claude-opus-5-5'
 const SONNET = 'bedrock/claude-sonnet-5-5'
@@ -57,6 +58,38 @@ const COMPILED = {
 
 const PLAN = { task_type: ['coding:plan'] }
 const EXPLORE = { task_type: ['coding:explore'] }
+const REVIEW = { task_type: ['coding:review'] }
+const IMPLEMENT = { task_type: ['coding:implement'] }
+
+const SUB_OPUS = 'anthropic-subscription/claude-opus-5-5'
+const SUB_SONNET = 'anthropic-subscription/claude-sonnet-5-5'
+const SUB_HAIKU = 'anthropic-subscription/claude-haiku-5-5'
+
+/**
+ * Routing on subscription models alone. Their provider only passes each
+ * caller's own login through, so it holds no credential, and the Mining key,
+ * which has no login, can't be served its models.
+ */
+const SUBSCRIBED = {
+  ...COMPILED,
+  providers: [
+    ...COMPILED.providers,
+    {
+      id: 'anthropic-subscription',
+      type: 'anthropic-subscription',
+      models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    },
+  ],
+  signals: [{ name: 'task_type', method: 'llm', values: [{ name: 'coding:review' }, { name: 'coding:implement' }] }],
+  routing: {
+    ...COMPILED.routing,
+    default: [SUB_OPUS],
+    rules: [
+      { match: REVIEW, models: [SUB_HAIKU] },
+      { match: IMPLEMENT, models: [SUB_SONNET, SUB_OPUS] },
+    ],
+  },
+}
 
 async function connectGithub(orgId: string) {
   const seal = (plain: string) => JSON.stringify(h.configKey.seal(plain, orgId))
@@ -116,10 +149,12 @@ beforeAll(async () => {
   member = await inviteAndAccept(h.app, owner, { email: 'member@studies.test', role: 'member' })
   rival = await signup(h.app, { email: 'owner@rival-studies.test', orgName: 'Rival Studies Co' })
   unclassified = await signup(h.app, { email: 'owner@unclassified-studies.test', orgName: 'Unclassified Co' })
+  subscribed = await signup(h.app, { email: 'owner@subscribed-studies.test', orgName: 'Subscribed Co' })
   await setUp(owner)
   await setUp(rival)
   const { classifier: _, ...noClassifier } = COMPILED
   await setUp(unclassified, noClassifier)
+  await setUp(subscribed, SUBSCRIBED)
   await session(owner.orgId, 's-1', '2026-11-01T10:00:00Z', 1.5)
   await session(owner.orgId, 's-2', '2026-11-02T10:00:00Z', 2.5)
   // Not counted: a harness replay doesn't run, and a session from before the range.
@@ -200,7 +235,7 @@ describe('creating a study', () => {
     ])
 
     expect(study.configs.map((c: any) => [c.role, c.label])).toEqual([
-      ['baseline', 'Published routing'],
+      ['baseline', 'Base routing'],
       ['candidate', `coding:plan: ${SONNET}`],
       ['candidate', `coding:plan: ${HAIKU}`],
     ])
@@ -221,10 +256,7 @@ describe('creating a study', () => {
       rule: { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: null },
     })
     expect(res.statusCode).toBe(201)
-    expect(res.json().study.configs.map((c: any) => c.label)).toEqual([
-      'Published routing',
-      `coding:explore: ${SONNET}`,
-    ])
+    expect(res.json().study.configs.map((c: any) => c.label)).toEqual(['Base routing', `coding:explore: ${SONNET}`])
   })
 
   it('with a one-model baseline, keeps the published routing as a config, on the base draft', async () => {
@@ -324,6 +356,86 @@ describe('creating a study', () => {
     h.validator.unavailable = true
     expect((await create(owner, PLANNING)).statusCode).toBe(503)
     expect(await count('routing_drafts', owner.orgId)).toBe(before)
+  })
+})
+
+describe('the base routing, and models the Mining key cannot be served', () => {
+  const REVIEWING = {
+    label: 'reviews on sonnet?',
+    rule: { rules: [{ match: REVIEW, candidates: [HAIKU, SONNET] }], default: null },
+    baseline: { routing: true },
+    sessions: 5,
+  }
+  /** The published lists, each subscription model swapped for Bedrock's. */
+  const BEDROCK_BASE = {
+    default: [OPUS],
+    rules: [
+      { match: REVIEW, models: [HAIKU] },
+      { match: IMPLEMENT, models: [SONNET] },
+    ],
+  }
+
+  const written = async () => [
+    await count('studies', subscribed.orgId),
+    await count('routing_drafts', subscribed.orgId),
+  ]
+
+  it('refuses a study on a published routing that names them, saying each and where it sits, and writes nothing', async () => {
+    const before = await written()
+    const res = await create(subscribed, REVIEWING)
+    expect(res.statusCode).toBe(400)
+    const { error } = res.json()
+    expect(error).toMatch(/Mining key/)
+    // The base's own lists are checked, a rule the entry takes the place of included.
+    expect(error).toContain(`${SUB_OPUS} (default, rule coding:implement)`)
+    expect(error).toContain(`${SUB_HAIKU} (rule coding:review)`)
+    expect(error).toContain(`${SUB_SONNET} (rule coding:implement)`)
+    expect(await written()).toEqual(before)
+    expect(h.validator.seen).toHaveLength(0)
+  })
+
+  it('builds the baseline and every candidate on a base given in their place', async () => {
+    const res = await create(subscribed, { ...REVIEWING, base: BEDROCK_BASE })
+    expect(res.statusCode).toBe(201)
+    const { study } = res.json()
+    // Haiku is the base's own for reviews, so that combination is the baseline, not made twice.
+    expect(study.configs.map((c: any) => [c.role, c.label])).toEqual([
+      ['baseline', 'Base routing'],
+      ['candidate', `coding:review: ${SONNET}`],
+    ])
+
+    const candidate = { default: [OPUS], rules: [{ match: REVIEW, models: [SONNET] }, BEDROCK_BASE.rules[1]] }
+    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
+    expect(sent.map((r) => ({ default: r.default, rules: r.rules }))).toEqual([BEDROCK_BASE, candidate])
+    // The rest of the block is the published one's, served as a draft.
+    expect(sent[0].model_id).toMatch(/^tuneloop-auto-[0-9a-z]{8}$/)
+    expect(sent[0].use_subscription_models_first).toBe(false)
+
+    const drafts = new Map(
+      (
+        await h.db.all<{ id: string; routing: any }>(`SELECT id, routing FROM routing_drafts WHERE org_id = $1`, [
+          subscribed.orgId,
+        ])
+      ).map((d) => [d.id, d.routing]),
+    )
+    expect(study.configs[0].draftId).toBe(study.baseDraftId)
+    expect(drafts.get(study.baseDraftId)).toMatchObject(BEDROCK_BASE)
+    expect(drafts.get(study.configs[1].draftId)).toMatchObject(candidate)
+  })
+
+  it('refuses a base that names one the same way', async () => {
+    const before = await written()
+    const res = await create(subscribed, {
+      ...REVIEWING,
+      base: { ...BEDROCK_BASE, rules: [BEDROCK_BASE.rules[0], { match: IMPLEMENT, models: [SUB_SONNET] }] },
+    })
+    expect(res.statusCode).toBe(400)
+    const { error } = res.json()
+    expect(error).toContain(`${SUB_SONNET} (rule coding:implement)`)
+    // The base given, not the published one.
+    expect(error).not.toContain(SUB_OPUS)
+    expect(await written()).toEqual(before)
+    expect(h.validator.seen).toHaveLength(0)
   })
 })
 

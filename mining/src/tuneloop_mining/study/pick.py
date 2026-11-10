@@ -39,7 +39,7 @@ class Touch:
 def touch(routes: dict[str, dict[str, list[str]]], base: str, candidates: list[str]) -> Touch:
     """A session's turns, and those some config routes to other models than
     the base does. With no config but the base (a one-model baseline against
-    the published routing), the rule changes nothing in the routing, and every
+    the base routing), the rule changes nothing in the routing, and every
     turn is one to compare."""
     if not candidates:
         return Touch(len(routes), len(routes))

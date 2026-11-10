@@ -94,7 +94,7 @@ export function StudyPage({ id, onBack }: { id: string; onBack: () => void }) {
         }
         facts={[
           ruleText(study.rule),
-          study.baselineModel ? `baseline ${shortModel(study.baselineModel)}` : 'baseline: the published routing',
+          study.baselineModel ? `baseline ${shortModel(study.baselineModel)}` : 'baseline: the base routing',
           rangeText(study.since, study.until),
           `created ${day(study.createdAt)}`,
         ]}

@@ -1,5 +1,6 @@
 /**
- * "+ New study" (docs/studies.md): a rule's entries, each a match on the
+ * "+ New study" (docs/studies.md): the base routing every config is built on,
+ * starting as the published lists; a rule's entries, each a match on the
  * published signals and the models to try for it, and optionally models to
  * try for everything else (the default); a baseline; how many sessions, and
  * from when; and the settings the runs take. Starting it picks the sessions
@@ -10,7 +11,19 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type StudyOptions } from '@/lib/api'
-import { checkStudyRule, expandStudy, ruleOf, studyEstimate, type StudyEntry, type StudyRule } from '@/lib/study-rule'
+import { modelList } from '@/lib/model-suggest'
+import {
+  checkStudyRule,
+  entryName,
+  expandStudy,
+  ruleOf,
+  studyEstimate,
+  unservedModels,
+  type StudyBase,
+  type StudyEntry,
+  type StudyRule,
+} from '@/lib/study-rule'
+import { ModelInput } from '@/components/ModelInput'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
@@ -32,14 +45,26 @@ const ROLES: ReadonlyArray<[Role, string]> = [
 
 type Baseline = 'routing' | 'model'
 const BASELINES: ReadonlyArray<{ value: Baseline; label: string }> = [
-  { value: 'routing', label: 'Published routing' },
+  { value: 'routing', label: 'Base routing' },
   { value: 'model', label: 'One model' },
 ]
 
 const EMPTY_ENTRY: StudyEntry = { match: {}, candidates: [] }
 
+/** The base's lists as edited: each a comma-separated field, in fallback order, as the Routing page's are. */
+interface BaseText {
+  default: string
+  rules: Array<{ match: Record<string, string[]>; models: string }>
+}
+
+const textOf = (base: StudyBase): BaseText => ({
+  default: base.default.join(', '),
+  rules: base.rules.map((r) => ({ match: r.match, models: r.models.join(', ') })),
+})
+
 export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
   const [name, setName] = useState('')
+  const [baseText, setBaseText] = useState<BaseText | null>(null)
   const [entries, setEntries] = useState<StudyEntry[]>([EMPTY_ENTRY])
   const [fallback, setFallback] = useState<string[]>([])
   const [baseline, setBaseline] = useState<Baseline>('routing')
@@ -67,6 +92,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         setParallel((p) => p || String(o.defaults.parallel))
         setSupport((s) => (s.grader || !o.defaults.support ? s : o.defaults.support))
         setBaselineModel((m) => m || o.models[0] || '')
+        setBaseText((b) => b ?? (o.base ? textOf(o.base) : null))
       })
       .catch((e) => on && setLoadError(e as Error))
     return () => {
@@ -79,10 +105,23 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
   // An entry with nothing picked is left out, so a study can change the default alone.
   const rule: StudyRule = useMemo(() => ruleOf(entries, fallback), [entries, fallback])
   const checked = useMemo(() => (data ? checkStudyRule(rule, data.signals, data.models) : null), [data, rule])
+  const base: StudyBase | null = useMemo(
+    () =>
+      baseText && {
+        default: modelList(baseText.default),
+        rules: baseText.rules.map((r) => ({ match: r.match, models: modelList(r.models) })),
+      },
+    [baseText],
+  )
   const planned = useMemo(() => {
-    if (!data?.base || !checked || 'error' in checked) return null
-    return expandStudy(data.base, checked.rule).configs
-  }, [data, checked])
+    if (!base || !checked || 'error' in checked) return null
+    return expandStudy(base, checked.rule).configs
+  }, [base, checked])
+  // As the server checks it: the base's lists, and every config's.
+  const unserved = useMemo(
+    () => (data && base && planned ? unservedModels([base, ...planned.map((c) => c.routing)], data.models) : null),
+    [data, base, planned],
+  )
   const runsOn = planned ? planned.filter((c) => !(baseline === 'routing' && c.sameAsBase)) : []
   const wanted = Math.round(Number(sessions))
   const configs = runsOn.length + 1 // the baseline too
@@ -109,29 +148,32 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
           : data.unready
             ? data.unready
             : checked && 'error' in checked
-              ? `${checked.error[0]!.toUpperCase()}${checked.error.slice(1)}.`
-              : !runsOn.length
-                ? 'Every combination is the published routing, which is the baseline: try other models.'
-                : runsOn.length > data.limits.configs
-                  ? `${runsOn.length} configs: a study runs at most ${data.limits.configs} besides its baseline.`
-                  : !(wanted >= 1)
-                    ? 'Ask for at least one session.'
-                    : wanted * configs > data.limits.runs
-                      ? `${wanted * configs} runs: a study runs at most ${data.limits.runs}.`
-                      : baseline === 'model' && !baselineModel
-                        ? 'Pick the baseline’s model.'
-                        : !(parallelN >= 1)
-                          ? 'Run at least one at a time.'
-                          : null
+              ? sentence(checked.error)
+              : unserved
+                ? sentence(unserved)
+                : !runsOn.length
+                  ? 'Every combination is the base routing, which is the baseline: try other models.'
+                  : runsOn.length > data.limits.configs
+                    ? `${runsOn.length} configs: a study runs at most ${data.limits.configs} besides its baseline.`
+                    : !(wanted >= 1)
+                      ? 'Ask for at least one session.'
+                      : wanted * configs > data.limits.runs
+                        ? `${wanted * configs} runs: a study runs at most ${data.limits.runs}.`
+                        : baseline === 'model' && !baselineModel
+                          ? 'Pick the baseline’s model.'
+                          : !(parallelN >= 1)
+                            ? 'Run at least one at a time.'
+                            : null
 
   async function submit() {
-    if (why || !checked || 'error' in checked) return
+    if (why || !checked || 'error' in checked || !base) return
     setBusy(true)
     setError(null)
     try {
       const { study } = await studiesApi.create({
         label: name.trim(),
         rule: checked.rule,
+        base,
         baseline: baseline === 'routing' ? { routing: true } : { model: baselineModel },
         sessions: wanted,
         ...sessionRange.range,
@@ -146,6 +188,8 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
 
   const setEntry = (i: number, next: StudyEntry) => setEntries((es) => es.map((e, j) => (j === i ? next : e)))
   const models = (data?.models ?? []).map((m) => ({ value: m, label: m }))
+  const choices = useMemo(() => (data?.models ?? []).map((ref) => ({ ref })), [data])
+  const servable = useMemo(() => new Set(data?.models ?? []), [data])
   const refused =
     error instanceof ApiError && Array.isArray(error.payload.errors)
       ? (error.payload.errors as Array<{ message?: string }>)
@@ -185,6 +229,37 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         <Field label="Name">
           <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Plans on Sonnet?" autoFocus />
         </Field>
+
+        {baseText ? (
+          <div className="flex flex-col gap-2">
+            <Label>Base routing</Label>
+            <p className="-mt-1 text-[12px] text-muted-fg">
+              Every config is this routing with the rule&rsquo;s entries in place. It starts as the published one; its
+              runs call on the Mining key, so every model must be one that key is served.
+            </p>
+            <div className="flex flex-col gap-2.5 rounded-control border border-border px-3 py-3">
+              {baseText.rules.map((r, i) => (
+                <BaseList
+                  key={i}
+                  label={entryName(r.match)}
+                  value={r.models}
+                  onChange={(models) =>
+                    setBaseText((b) => b && { ...b, rules: b.rules.map((x, j) => (j === i ? { ...x, models } : x)) })
+                  }
+                  choices={choices}
+                  servable={servable}
+                />
+              ))}
+              <BaseList
+                label="Everything else"
+                value={baseText.default}
+                onChange={(text) => setBaseText((b) => b && { ...b, default: text })}
+                choices={choices}
+                servable={servable}
+              />
+            </div>
+          </div>
+        ) : null}
 
         <div className="flex flex-col gap-3">
           <Label>Rule</Label>
@@ -227,14 +302,14 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
               Everything else <span className="font-normal normal-case tracking-normal">(the default list)</span>
             </div>
             <MultiSelect
-              all="The published default"
+              all="The base default"
               noun="models"
               options={models}
               value={fallback}
               onChange={setFallback}
             />
             <p className="text-[12px] text-muted-fg">
-              Each goes first, with the published default behind it for the requests it can&rsquo;t serve.
+              Each goes first, with the base default behind it for the requests it can&rsquo;t serve.
             </p>
           </div>
         </div>
@@ -320,7 +395,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
                 <span className="font-medium">Baseline</span>
                 <span className="text-muted-fg">
                   {' '}
-                  · {baseline === 'routing' ? 'the published routing' : baselineModel || 'pick a model'}
+                  · {baseline === 'routing' ? 'the base routing' : baselineModel || 'pick a model'}
                 </span>
               </li>
               {planned.map((c) => {
@@ -359,5 +434,39 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         </TileGrid>
       </div>
     </Dialog>
+  )
+}
+
+const sentence = (s: string) => `${s[0]!.toUpperCase()}${s.slice(1)}.`
+
+/** One of the base's lists: what it is for, its models in fallback order, and those the Mining key can't be served. */
+function BaseList({
+  label,
+  value,
+  onChange,
+  choices,
+  servable,
+}: {
+  label: string
+  value: string
+  onChange: (value: string) => void
+  choices: Array<{ ref: string }>
+  servable: Set<string>
+}) {
+  const unserved = modelList(value).filter((m) => !servable.has(m))
+  return (
+    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[180px_1fr] sm:items-start sm:gap-3">
+      <div className="truncate pt-2 text-[13px] text-muted-fg" title={label}>
+        {label}
+      </div>
+      <div className="flex flex-col gap-1">
+        <ModelInput list value={value} onChange={onChange} choices={choices} />
+        {unserved.length ? (
+          <p className="text-[12px] text-danger">
+            The Mining key can&rsquo;t be served <span className="font-mono">{unserved.join(', ')}</span>
+          </p>
+        ) : null}
+      </div>
+    </div>
   )
 }

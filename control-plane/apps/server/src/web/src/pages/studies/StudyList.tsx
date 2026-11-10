@@ -96,7 +96,7 @@ export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
                   <td className={cn(td, 'max-w-[340px] truncate text-muted-fg')} title={ruleText(s.rule)}>
                     {ruleText(s.rule)}
                   </td>
-                  <td className={td}>{s.baselineModel ? shortModel(s.baselineModel) : 'Published routing'}</td>
+                  <td className={td}>{s.baselineModel ? shortModel(s.baselineModel) : 'Base routing'}</td>
                   <td className={cn(td, 'text-right font-mono')}>{s.configs}</td>
                   <td className={cn(td, 'text-right font-mono')}>
                     {s.sessionsKept} / {s.sessionsWanted}
