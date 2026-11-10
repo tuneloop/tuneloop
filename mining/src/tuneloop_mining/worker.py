@@ -74,6 +74,9 @@ from .sealed import ConfigKey
 from .session import Document, SpanError, unix
 from .spec import SPEC_VERSION, Provenance, Reference, load_spec
 from .start import StartError, home_of, resolve
+from .study import db as study_db
+from .study import pick as study_pick
+from .study import prep as study_prep
 
 VERSION = snapshot.VERSION
 VERIFY_VERSION = verify.VERSION
@@ -242,7 +245,9 @@ def snapshot_one(
         base = (setup.base_image if setup else None) or settings.base_image
         tips = image.tips_at(start.mirror, started)
         session_key = _session_key(setup, base, start, tips)
-        made, session_ref = _session_snapshot(conn, task, provider, base, start, started, session_key)
+        made, session_ref = _session_snapshot(
+            conn, task.org_id, task.session_id, task.provider, provider, base, start, started, session_key
+        )
         if made == "waiting":
             # Not a failure: the claim leaves the session's tasks alone until it's made.
             db.release_task(conn, task, "waiting for its session's snapshot, which another worker is making")
@@ -292,17 +297,19 @@ def snapshot_one(
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
 
-def _session_snapshot(conn, task, provider, base, start, started, key) -> tuple[str, str | list[str] | None]:
+def _session_snapshot(
+    conn, org_id, session_id, provider_name, provider, base, start, started, key
+) -> tuple[str, str | list[str] | None]:
     """The session's snapshot, made now if no one has: `("ok", ref)`;
     `("waiting", None)` while another worker makes it; `("failed", reasons)`
-    when it can't be made, its attempts spent, so its tasks fail too rather
-    than wait on what no one will make."""
-    held = db.session_snapshot(conn, task.org_id, key)
+    when it can't be made, its attempts spent, so what waits on it (a task, a
+    study's session prep) fails too rather than wait on what no one will make."""
+    held = db.session_snapshot(conn, org_id, key)
     if held and held[0] == "ok":
         return "ok", held[1]
     checkouts = [{"path": start.path, "repo": start.repo, "commit": start.commit}]
-    if not db.claim_session_snapshot(conn, task.org_id, key, task.session_id, task.provider, checkouts):
-        held = db.session_snapshot(conn, task.org_id, key)
+    if not db.claim_session_snapshot(conn, org_id, key, session_id, provider_name, checkouts):
+        held = db.session_snapshot(conn, org_id, key)
         if held and held[0] == "ok":
             return "ok", held[1]
         if held and held[0] == "failed":
@@ -310,11 +317,11 @@ def _session_snapshot(conn, task, provider, base, start, started, key) -> tuple[
         return "waiting", None
     t0 = time.time()
     try:
-        ref, made = image.session_snapshot(provider, base, start, started, labels={"tuneloop.dev/org": task.org_id})
+        ref, made = image.session_snapshot(provider, base, start, started, labels={"tuneloop.dev/org": org_id})
     except Exception as e:
         db.finish_session_snapshot(
             conn,
-            task.org_id,
+            org_id,
             key,
             status="failed",
             ref=None,
@@ -322,10 +329,117 @@ def _session_snapshot(conn, task, provider, base, start, started, key) -> tuple[
             seconds=round(time.time() - t0, 1),
         )
         raise
-    db.finish_session_snapshot(
-        conn, task.org_id, key, status="ok", ref=ref, reasons=made["failed"], seconds=made["seconds"]
-    )
+    db.finish_session_snapshot(conn, org_id, key, status="ok", ref=ref, reasons=made["failed"], seconds=made["seconds"])
     return "ok", ref
+
+
+def start_resolver(conn, github, settings: Settings) -> study_pick.Resolve:
+    """Whether a session's start places in its organization's mirror
+    (`start.resolve`), for picking: a touched session with no start can't be
+    run, so it isn't kept. Raises `StartError` with the reason."""
+
+    def resolve_start(org_id: str, session_id: str) -> None:
+        raw = db.document(conn, org_id, session_id)
+        if raw is None:
+            raise StartError("the session's document is gone")
+        doc = Document(raw)
+        started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None)
+        github.sync(org_id)
+        resolve(doc, Mirrors(settings.mirror_dir, org_id, github.token(org_id)), started)
+
+    return resolve_start
+
+
+def prep_one(
+    conn,
+    job: study_db.PrepJob,
+    settings: Settings,
+    github,
+    blobs: Blobs,
+    key: ConfigKey | None,
+    provider_of=provider_for_setup,
+    model_of=None,
+) -> str:
+    """A study's kept session prepped (`study/prep.py`): its session snapshot,
+    then `draft.draft` over its whole main thread against it, kept as the
+    halves its runs read. A log line."""
+    model_of = model_of or model_for_setup
+    name = f"session prep {job.org_id} {job.session_id}"
+
+    def fail(why: str) -> str:
+        study_db.finish_prep(conn, job, status="failed", snapshot_key=None, sandbox=None, host=None, error=why[:500])
+        return f"{name}: failed ({why[:200]})"
+
+    try:
+        raw = db.document(conn, job.org_id, job.session_id)
+        if raw is None:
+            return fail("the session's document is gone")
+        doc = Document(raw)
+        openings = _openings(conn, job.org_id, doc)
+        cand = study_prep.candidate(doc, openings, job.session_id)
+        started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None)
+        github.sync(job.org_id)
+        start = resolve(doc, Mirrors(settings.mirror_dir, job.org_id, github.token(job.org_id)), started)
+    except (SpanError, StartError) as e:
+        return fail(str(e))
+    except Exception as e:  # one session's failure is reported, not the end of the others
+        return fail(f"{type(e).__name__}: {e}")
+
+    try:
+        setup = db.setup(conn, job.org_id)
+        provider = provider_of(setup, key)
+        base = (setup.base_image if setup else None) or settings.base_image
+        tips = image.tips_at(start.mirror, started)
+        session_key = _session_key(setup, base, start, tips)
+        try:
+            made, ref = _session_snapshot(
+                conn, job.org_id, job.session_id, setup.provider, provider, base, start, started, session_key
+            )
+        except Exception as e:
+            return fail(f"its session's snapshot could not be made: {type(e).__name__}: {e}")
+        if made == "waiting":
+            study_db.release_prep(conn, job, "waiting for its session's snapshot, which another worker is making")
+            return f"{name}: waiting for its session's snapshot"
+        if made == "failed":
+            return fail(f"its session's snapshot could not be made: {'; '.join(ref)}")
+
+        snap = study_prep.snapshot_of(doc, session_key, start.repo, start.path)
+        # Trees only, which a partial clone holds whole: nothing is fetched.
+        present = lambda base, rel: bool(start.mirror.git("ls-tree", base, "--", rel).strip())  # noqa: E731
+        model = model_of(setup, key, settings, None)
+        with db.session_lock(conn, job.org_id, job.session_id):
+            have = db.findings(conn, job.org_id, job.session_id)
+            found = outside.classify(
+                model,
+                outside.Project(sorted(snap.checkouts), home_of(snap.root), snap.cwd, snap.repo),
+                doc.calls,
+                have.classified,
+                have.judged,
+            )
+            db.save_findings(conn, job.org_id, job.session_id, setup.mining_model, found)
+        if found.failed:
+            return fail("classify-calls: " + "; ".join(found.failed[:3]))
+        have = db.findings(conn, job.org_id, job.session_id)
+        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes)
+        sandbox, host = study_prep.halves(
+            spec,
+            raw,
+            openings,
+            provider=setup.provider,
+            ref=ref,
+            start={"path": start.path, "repo": start.repo, "commit": start.commit},
+            started=started,
+            blobs=blobs,
+        )
+    except (SpanError, ModelError) as e:
+        return fail(str(e))
+    except Exception as e:
+        return fail(f"{type(e).__name__}: {e}")
+    if not study_db.finish_prep(
+        conn, job, status="ok", snapshot_key=session_key, sandbox=sandbox, host=host, error=None
+    ):
+        return f"{name}: lost its lease"
+    return f"{name}: ok"
 
 
 def model_for_setup(setup: db.Setup | None, key: ConfigKey | None, settings: Settings, dataset: str | None) -> Model:
@@ -776,7 +890,22 @@ def run(
             )
             if fixing is not None:
                 print(fix_one(conn, fixing, settings, blobs, key), flush=True)
-            idle = ds is None and task is None and job is None and judged is None and fixing is None
+            # Studies (docs/studies.md): sessions picked, then each kept one prepped for its runs.
+            st = study_db.claim_study(conn)
+            if st is not None:
+                print(study_pick.pick_one(conn, st, label, start_resolver(conn, github, settings)), flush=True)
+            prepping = study_db.claim_prep(conn, study_prep.VERSION) if settings.gateway_url else None
+            if prepping is not None:
+                print(prep_one(conn, prepping, settings, github, blobs, key), flush=True)
+            idle = (
+                ds is None
+                and task is None
+                and job is None
+                and judged is None
+                and fixing is None
+                and st is None
+                and prepping is None
+            )
             tidy(conn, idle)
             if idle:
                 if once:

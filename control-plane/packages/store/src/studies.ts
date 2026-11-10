@@ -81,7 +81,8 @@ export interface StudySession {
   startedAt: string | null
   turns: number | null
   touched: number | null
-  prep: 'queued' | 'running' | 'ok' | 'failed' | null
+  /** Its prep (the session snapshot and what its runs read): queued until the mining service takes it up. */
+  prep: 'queued' | 'running' | 'ok' | 'failed'
   prepError: string | null
   /** Each config's run, by config id: its status. */
   runs: Record<string, string>
@@ -495,10 +496,19 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       prep: StudySession['prep']
       prepError: string | null
     }>(
+      // The session's latest prep: shared by every study that runs it, and
+      // made again under a newer prep version, which only the mining service
+      // knows.
       `SELECT x.session_id AS "sessionId", s.first_prompt AS title, s.source AS harness, s.repo,
-              s.started_at AS "startedAt", x.turns, x.touched, x.prep, x.prep_error AS "prepError"
+              s.started_at AS "startedAt", x.turns, x.touched,
+              coalesce(p.status, 'queued') AS prep, p.error AS "prepError"
          FROM study_sessions x
          LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+         LEFT JOIN LATERAL (
+           SELECT status, error FROM session_prep sp
+            WHERE sp.org_id = x.org_id AND sp.session_id = x.session_id
+            ORDER BY sp.version DESC LIMIT 1
+         ) p ON true
         WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept
         ORDER BY x.labelled_at, x.session_id`,
       [orgId, id],

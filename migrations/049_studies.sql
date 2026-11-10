@@ -65,46 +65,44 @@ create table if not exists study_configs (
     check ((draft_id is null) <> (model is null))
 );
 
--- Every session a study picked, kept or not, so that none is picked twice;
--- and, for a kept one, its prep: the session snapshot and the halves its
--- runs read, made by the mining worker.
+-- Every session a study picked, kept or not, so that none is picked twice.
 create table if not exists study_sessions (
     org_id         text        not null,
     study_id       text        not null,
     session_id     text        not null,
     -- Null until labelled.
     kept           boolean,
-    -- Why it wasn't kept: the rule changes none of its turns, or its start
-    -- would not resolve.
+    -- Why it wasn't kept: `untouched` (the rule changes none of its turns) or
+    -- `no_start` (its start would not resolve), and the detail.
     dropped        text,
+    dropped_detail text,
     turns          integer,
     touched        integer,
     picked_at      timestamptz not null default now(),
     labelled_at    timestamptz,
-    -- A kept session's prep: queued → running → ok | failed.
-    prep           text        check (prep in ('queued', 'running', 'ok', 'failed')),
-    prep_error     text,
-    prep_attempts  integer     not null default 0,
-    prep_claimed_at timestamptz,
-    -- The session_prep row its runs read, once made.
-    prep_version   integer,
     primary key (org_id, study_id, session_id),
     foreign key (org_id, study_id) references studies (org_id, id) on delete cascade
 );
-create index if not exists study_sessions_prep on study_sessions (org_id, study_id) where prep in ('queued', 'running');
 
 -- A session's prep (`draft.draft` over its main thread, against its session
 -- snapshot): the two halves a run reads, as a frozen task's are
--- (`replay/task.py`). Made once, for every study that runs the session.
+-- (`replay/task.py`). Made once per prep version by the mining worker, for
+-- every study that runs the session; the row is its own claim, as a session
+-- snapshot's is.
 create table if not exists session_prep (
     org_id       text        not null,
     session_id   text        not null,
     version      integer     not null,
+    status       text        not null check (status in ('running', 'ok', 'failed')),
     -- tr_session_snapshots.key: the start it was drafted against.
-    snapshot_key text        not null,
-    sandbox      jsonb       not null,
-    host         jsonb       not null,
+    snapshot_key text,
+    sandbox      jsonb,
+    host         jsonb,
+    error        text,
+    attempts     integer     not null default 0,
+    claimed_at   timestamptz,
     created_at   timestamptz not null default now(),
+    finished_at  timestamptz,
     primary key (org_id, session_id, version)
 );
 

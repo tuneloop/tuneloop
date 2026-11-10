@@ -1,0 +1,124 @@
+"""Picking a study's sessions (docs/studies.md, "Picking sessions"): label
+them, route every turn with every draft, and keep those the rule touches whose
+start resolves."""
+
+import pytest
+
+from test_db import URL, conn  # noqa: F401  (the schema fixture)
+from test_study_db import org, session, study
+from tuneloop_mining import mine
+from tuneloop_mining.start import StartError
+from tuneloop_mining.study import db, pick
+
+OPUS, SONNET = ["bedrock/claude-opus-5-5"], ["bedrock/claude-sonnet-5-5"]
+
+
+def lists(base, cand):
+    return {"base1": base, "cand1": cand}
+
+
+def test_a_turn_is_touched_when_a_config_routes_it_to_other_models_than_the_base():
+    routes = {
+        "r1": lists(OPUS, SONNET),  # the rule moves it
+        "r2": lists(OPUS, OPUS),  # the rule doesn't reach it
+        "r3": lists(SONNET, SONNET),
+    }
+    assert pick.touch(routes, "base1", ["cand1"]) == pick.Touch(turns=3, touched=1)
+    assert pick.touch({}, "base1", ["cand1"]) == pick.Touch(turns=0, touched=0)
+
+
+def test_with_no_config_but_the_base_every_turn_counts():
+    """A one-model baseline against the published routing alone: the rule
+    changes nothing in the routing, and every session is one to compare."""
+    assert pick.touch({"r1": {"base1": OPUS}, "r2": {"base1": OPUS}}, "base1", []) == pick.Touch(2, 2)
+
+
+class Labeller:
+    """`router labels` as the study asks it: every session's turns routed by
+    the drafts it names, here from a table of routes."""
+
+    def __init__(self, routes, spent=0.1, refused=None):
+        self.routes, self.spent, self.refused, self.asked = routes, spent, refused, []
+
+    def __call__(self, org_id, sessions, drafts=()):
+        self.asked.append((org_id, list(sessions), list(drafts)))
+        if self.refused:
+            raise mine.Refused(self.refused)
+        return mine.Answer(
+            "fp",
+            {},
+            self.spent,
+            {},
+            routes={s: self.routes[s] for s in sessions if s in self.routes},
+        )
+
+
+def resolver(fails=()):
+    def resolve(org_id, session_id):
+        if session_id in fails:
+            raise StartError(f"acme/app has no commit for {session_id}")
+
+    return resolve
+
+
+def kept_rows(c):
+    return c.execute(
+        "select session_id, kept, dropped, dropped_detail, turns, touched from study_sessions order by session_id"
+    ).fetchall()
+
+
+TOUCHED = {"r1": lists(OPUS, SONNET), "r2": lists(OPUS, OPUS)}
+UNTOUCHED = {"r1": lists(OPUS, OPUS)}
+
+
+def test_it_keeps_the_touched_sessions_whose_start_resolves_and_drops_the_rest_saying_why(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=5)
+    for s in ("s-a", "s-b", "s-c"):
+        session(conn, "o1", s)
+    label = Labeller({"s-a": TOUCHED, "s-b": UNTOUCHED, "s-c": TOUCHED})
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, label, resolver(fails={"s-c"}))
+    assert label.asked[0][2] == ["base1", "cand1"], "the base first, then every candidate's draft"
+    assert kept_rows(conn) == [
+        ("s-a", True, None, None, 2, 1),
+        ("s-b", False, "untouched", None, 1, 0),
+        ("s-c", False, "no_start", "acme/app has no commit for s-c", 2, 1),
+    ]
+    assert conn.execute("select count(*) from study_runs where session_id = 's-a'").fetchone()[0] == 2
+    status, short, spent = conn.execute("select status, short_reason, select_cost_usd from studies").fetchone()
+    assert (status, short) == ("running", "1 of 5: its range has no more sessions its rule touches")
+    assert float(spent) == pytest.approx(0.1)
+
+
+def test_it_stops_at_the_sessions_it_wants_and_hands_back_the_rest_of_a_batch(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=2)
+    for n in range(6):
+        session(conn, "o1", f"s-{n}")
+    label = Labeller({f"s-{n}": TOUCHED for n in range(6)})
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, label, resolver())
+    assert [r[1] for r in kept_rows(conn)] == [True, True], "two kept, and the rest never looked at"
+    assert conn.execute("select status, short_reason from studies").fetchone() == ("running", None)
+
+
+def test_a_session_with_no_turns_is_untouched(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=1)
+    session(conn, "o1", "s-empty")
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, Labeller({}), resolver())
+    assert kept_rows(conn) == [("s-empty", False, "untouched", None, 0, 0)]
+    assert conn.execute("select status from studies").fetchone()[0] == "failed"
+
+
+def test_an_organization_that_cannot_be_labelled_fails_the_study(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, Labeller({}, refused="the organization publishes no classifier"), resolver())
+    status, error = conn.execute("select status, error from studies").fetchone()
+    assert status == "failed" and "no classifier" in error
+    assert conn.execute("select count(*) from study_runs").fetchone()[0] == 0

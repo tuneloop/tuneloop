@@ -339,11 +339,17 @@ describe('reading studies', () => {
     const sonnet = (study.configs as Array<{ id: string }>)[1]!
     // What the mining service writes as it picks and runs.
     await h.db.run(
-      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at, prep)
-       VALUES ($1, $2, 's-1', true, null, 10, 4, now(), 'ok'),
-              ($1, $2, 's-2', false, 'untouched', 6, 0, now(), null),
-              ($1, $2, 's-0', false, 'untouched', 3, 0, now(), null)`,
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at)
+       VALUES ($1, $2, 's-1', true, null, 10, 4, now()),
+              ($1, $2, 's-2', false, 'untouched', 6, 0, now()),
+              ($1, $2, 's-0', false, 'untouched', 3, 0, now())`,
       [owner.orgId, id],
+    )
+    // Its prep, shared by every study that runs the session: the latest version is what is shown.
+    await h.db.run(
+      `INSERT INTO session_prep (org_id, session_id, version, status, error)
+       VALUES ($1, 's-1', 1, 'failed', 'an old prep'), ($1, 's-1', 2, 'ok', null)`,
+      [owner.orgId],
     )
     await h.db.run(`UPDATE studies SET select_cost_usd = 0.25 WHERE org_id = $1 AND id = $2`, [owner.orgId, id])
     await h.db.run(
@@ -381,6 +387,7 @@ describe('reading studies', () => {
         turns: 10,
         touched: 4,
         prep: 'ok',
+        prepError: null,
         runs: { [study.configs[1].id]: 'ok' },
       }),
     ])
@@ -399,7 +406,7 @@ describe('cancelling a study', () => {
   it('stops its queued runs and retires its drafts; once', async () => {
     const { study } = (await create(owner, { ...PLANNING, label: 'to cancel' })).json()
     await h.db.run(
-      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, prep) VALUES ($1, $2, 's-1', true, 'ok')`,
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept) VALUES ($1, $2, 's-1', true)`,
       [owner.orgId, study.id],
     )
     await h.db.run(

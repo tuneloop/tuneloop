@@ -86,19 +86,28 @@ def task_key(session_id: str, agent_id: str, first_request_id: str, last_request
 LEASE_VERIFY_S = 2 * 3600  # a verifier's turns; its sandbox lives longer (3h)
 LEASE_DRAFT_S = 3600  # a draft's calls to the mining model, no sandbox
 LEASE_FIX_S = 3600  # likewise a fix's
+# A study's picking (docs/studies.md): renewed after every batch of sessions labelled.
+LEASE_STUDY_S = 30 * 60
+# A session's prep: its session snapshot, as a task snapshot's lease, then the mining model's calls.
+LEASE_PREP_S = LEASE_S
 
 # The sandboxes an organization has running: snapshots being made, tasks
-# being verified, and replay's harness layers and cells, while their leases
-# hold (replay's leases are `replay.db`'s, written here to keep one cap).
+# being verified, sessions being prepped for a study, and replay's harness
+# layers, cells and study runs, while their leases hold (replay's leases are
+# `replay.db`'s, written here to keep one cap).
 _SANDBOXES = """(
     (select count(*) from tr_snapshots r where r.org_id = d.org_id and r.status = 'running'
        and r.claimed_at > now() - make_interval(secs => %(lease)s))
   + (select count(*) from tr_verifications v where v.org_id = d.org_id and v.status = 'running'
        and v.claimed_at > now() - make_interval(secs => %(verify_lease)s))
+  + (select count(*) from session_prep p where p.org_id = d.org_id and p.status = 'running'
+       and p.claimed_at > now() - make_interval(secs => %(lease)s))
   + (select count(*) from replay_images i where i.org_id = d.org_id and i.status = 'running'
        and i.claimed_at > now() - interval '1 hour')
   + (select count(*) from replay_cells x where x.org_id = d.org_id and x.status = 'running'
        and x.claimed_at > now() - interval '45 minutes')
+  + (select count(*) from study_runs y where y.org_id = d.org_id and y.status = 'running'
+       and y.claimed_at > now() - interval '4 hours')
   + (select count(*) from replay_comparisons j where j.org_id = d.org_id and j.status = 'running'
        and j.claimed_at > now() - interval '1 hour'))"""
 
@@ -1599,14 +1608,17 @@ def attach_frozen(conn: psycopg.Connection) -> list[str]:
     return [d for org, task_id, key, _ in rows for d in add_to_datasets(conn, org, task_id, key)]
 
 
-# Each step's claims, by the lease its claim takes them with.
+# Each step's claims, by the lease its claim takes them with, and the status a
+# claimed one has.
 _IN_FLIGHT = [
-    ("datasets", "datasets", LEASE_DATASET_S),
-    ("snapshots", "tr_snapshots", LEASE_S),
-    ("session snapshots", "tr_session_snapshots", LEASE_S),
-    ("drafts", "tr_draft_jobs", LEASE_DRAFT_S),
-    ("verifications", "tr_verifications", LEASE_VERIFY_S),
-    ("fixes", "tr_llm_fixes", LEASE_FIX_S),
+    ("datasets", "datasets", LEASE_DATASET_S, "running"),
+    ("snapshots", "tr_snapshots", LEASE_S, "running"),
+    ("session snapshots", "tr_session_snapshots", LEASE_S, "running"),
+    ("drafts", "tr_draft_jobs", LEASE_DRAFT_S, "running"),
+    ("verifications", "tr_verifications", LEASE_VERIFY_S, "running"),
+    ("fixes", "tr_llm_fixes", LEASE_FIX_S, "running"),
+    ("study picks", "studies", LEASE_STUDY_S, "selecting"),
+    ("session preps", "session_prep", LEASE_PREP_S, "running"),
 ]
 
 
@@ -1615,10 +1627,10 @@ def in_flight(conn: psycopg.Connection) -> dict[str, int]:
     what a worker is in the middle of. A worker that stops holding one leaves
     it to wait out its lease before another takes it over."""
     held = {}
-    for step, table, lease_s in _IN_FLIGHT:
+    for step, table, lease_s, status in _IN_FLIGHT:
         n = conn.execute(
-            f"select count(*) from {table} where status = 'running' and claimed_at > now() - make_interval(secs => %s)",
-            (lease_s,),
+            f"select count(*) from {table} where status = %s and claimed_at > now() - make_interval(secs => %s)",
+            (status, lease_s),
         ).fetchone()[0]
         if n:
             held[step] = n

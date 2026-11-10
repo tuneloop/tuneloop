@@ -27,6 +27,9 @@ LAYER_LEASE_S = 3600
 MAX_ATTEMPTS = 2  # a cell whose worker died this often is an error
 LAYER_ATTEMPTS = 3
 SNAPSHOT_LEASE_S, VERIFY_LEASE_S = 4 * 3600, 2 * 3600  # mining's (`tuneloop_mining.db`)
+# A study's session run (docs/studies.md): renewed after every agent run, of at most `cell.SESSION_LIMITS`' two hours,
+# and long enough for the test stages around them.
+STUDY_RUN_LEASE_S = 4 * 3600
 _PART = "record -> 'request_headers' ->> 'x-tuneloop-replay-cell'"
 
 
@@ -53,6 +56,10 @@ _SANDBOXES = """(
        and i.claimed_at > now() - make_interval(secs => %(layer_lease)s))
   + (select count(*) from replay_cells x where x.org_id = c.org_id and x.status = 'running'
        and x.claimed_at > now() - make_interval(secs => %(lease)s))
+  + (select count(*) from session_prep p where p.org_id = c.org_id and p.status = 'running'
+       and p.claimed_at > now() - make_interval(secs => %(snapshot_lease)s))
+  + (select count(*) from study_runs y where y.org_id = c.org_id and y.status = 'running'
+       and y.claimed_at > now() - make_interval(secs => %(study_lease)s))
   + (select count(*) from replay_comparisons j where j.org_id = c.org_id and j.status = 'running'
        and j.claimed_at > now() - make_interval(secs => %(judge_lease)s)))"""
 
@@ -91,6 +98,7 @@ _LEASES = {
     "snapshot_lease": SNAPSHOT_LEASE_S,
     "verify_lease": VERIFY_LEASE_S,
     "judge_lease": JUDGE_LEASE_S,
+    "study_lease": STUDY_RUN_LEASE_S,
 }
 
 
@@ -634,6 +642,7 @@ _IN_FLIGHT = [
     ("cells", "replay_cells", LEASE_S),
     ("comparisons", "replay_comparisons", JUDGE_LEASE_S),
     ("harness layers", "replay_images", LAYER_LEASE_S),
+    ("study runs", "study_runs", STUDY_RUN_LEASE_S),
 ]
 
 

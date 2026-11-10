@@ -65,6 +65,9 @@ class Answer:
     sessions: dict[str, dict[str, dict | None]]  # each session's turns, by the request that opened them
     # Each signal's description and its values', which the mining model types tasks by.
     definitions: dict[str, dict] = field(default_factory=dict)
+    # With drafts asked for (a study's, docs/studies.md): each session's turns, by request, with the models of the
+    # list each draft's routing picks for it, by draft id.
+    routes: dict[str, dict[str, dict[str, list[str]]]] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, out: str) -> Answer:
@@ -77,10 +80,12 @@ class Answer:
             float(data.get("spent_usd") or 0.0),
             data.get("sessions") or {},
             data.get("definitions") or {},
+            data.get("routes") or {},
         )
 
 
-Label = Callable[[str, list[str]], Answer]
+# (org, sessions, drafts) -> the answer; drafts left out for a dataset's labelling.
+Label = Callable[..., Answer]
 
 # The organization's mining model, made for one of its datasets: (org, dataset) -> a model.
 ModelOf = Callable[[str, str], object]
@@ -107,8 +112,10 @@ def router_labels(router: str, database_url: str) -> Label:
     """`router labels`, as a function: an organization's sessions labelled,
     or with none, only its question."""
 
-    def label(org_id: str, sessions: list[str]) -> Answer:
+    def label(org_id: str, sessions: list[str], drafts: list[str] = ()) -> Answer:
         args = [router, "labels", "--org", org_id] + (["--sessions", ",".join(sessions)] if sessions else [])
+        if drafts:
+            args += ["--drafts", ",".join(drafts)]
         r = subprocess.run(
             args, capture_output=True, text=True, env={**os.environ, "DATABASE_URL": database_url}, timeout=3600
         )

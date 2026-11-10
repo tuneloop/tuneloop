@@ -53,6 +53,23 @@ LONG_WINDOW = 1_000_000  # an id the gateway lists as `[1m]`
 _HERE = Path(__file__).resolve().parent
 
 
+@dataclass(frozen=True)
+class RunLimits:
+    """How long a cell may go. A task cell's are the constants above. A study's session run
+    (docs/studies.md) sends every user turn of the session, so it is given far more."""
+
+    max_runs: int | None  # agent runs; None: one per user turn (the first message, then each in the script)
+    run_timeout_s: int  # one agent run
+    sandbox_s: int  # the sandbox's life
+    grade: bool  # whether the task grader runs after the verifier phase
+
+
+TASK_LIMITS = RunLimits(MAX_RUNS, RUN_TIMEOUT_S, SANDBOX_S, grade=True)
+# Generous on purpose: no session is dropped for its length (docs/studies.md, decisions). The session grader replaces
+# the task grader, so none runs here.
+SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=False)
+
+
 def gateway_listing(gateway_url: str, key: str) -> dict[str, dict]:
     """The models the key's organization serves, by id, as the gateway's `GET /v1/models` lists them: a model with
     a million-token window as `<id>[1m]`, and its declared window, when it declares one, as `max_input_tokens`."""
@@ -145,17 +162,28 @@ def _model(ctx: Context, key: str, model: str, cell: db.Cell, part: str) -> Mode
     return make(ctx.gateway_url, key, model, headers)
 
 
-def run(ctx: Context, cell: db.Cell) -> Outcome:
-    """The cell, end to end. Its row is the caller's to write."""
+def run(
+    ctx: Context,
+    cell: db.Cell,
+    task: task_mod.ReplayTask | None = None,
+    limits: RunLimits = TASK_LIMITS,
+    renew: Callable[[], str] | None = None,
+) -> Outcome:
+    """The cell, end to end. Its row is the caller's to write.
+
+    A replay cell runs its frozen task, held by its `replay_cells` lease. A study's session run
+    (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, and its own lease's renewal."""
     conn = ctx.conn
     setup = mining_db.setup(conn, cell.org_id)
     if setup is None or not setup.mining_key:
         return Outcome("error", error="no sandbox setup, or no mining model chosen")
     adapter = harness.ADAPTERS[cell.harness]  # replay_runs' check holds the harness to one of them
-    try:
-        task = task_mod.load(conn, cell.org_id, cell.task_id)
-    except LookupError as e:
-        return Outcome("error", error=str(e))
+    if task is None:
+        try:
+            task = task_mod.load(conn, cell.org_id, cell.task_id)
+        except LookupError as e:
+            return Outcome("error", error=str(e))
+    renew = renew or (lambda: db.renew(conn, cell))
     snapshot = task.sandbox.get("snapshot") or {}
     if snapshot.get("provider") != setup.provider:
         return Outcome(
@@ -188,7 +216,7 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
     sb = provider.start(
         ref,
         network=False,
-        limits=Limits(cpu=2, memory_mb=8192, timeout_s=SANDBOX_S),
+        limits=Limits(cpu=2, memory_mb=8192, timeout_s=limits.sandbox_s),
         labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"},
     )
     out = Outcome("ok")
@@ -196,7 +224,7 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
     grader_id = harness.CLAUDE_CODE.model_id(grader_model, listed)  # the grader is always Claude Code
     seen: dict = {}  # the candidate's rebuilt session, once the grader has read it
     try:
-        _replay(ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen)
+        _replay(ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew)
     except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
@@ -216,6 +244,8 @@ def _replay(
     key: str,
     out: Outcome,
     seen: dict,
+    limits: RunLimits,
+    renew: Callable[[], str],
 ) -> None:
     conn, settings, model = ctx.conn, cell.settings, cell.model
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
@@ -268,28 +298,30 @@ def _replay(
     stood = verifier.record(sb, home or cwd, dev_home)
     link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
     try:
-        _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part)
+        _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew)
         if out.status == "ok":
             found = verifier.run(sb, home or cwd, tests, dev_home, stood=stood)
             out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat")}
             for name, data in found["files"].items():
                 out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)
-            part[0] = "grader"
-            _grade(
-                ctx,
-                cell,
-                task,
-                grader_id,
-                candidate,
-                sb,
-                link,
-                env.log,
-                found["files"],
-                baseline,
-                home or cwd,
-                out,
-                seen,
-            )
+            if limits.grade:
+                part[0] = "grader"
+                _grade(
+                    ctx,
+                    cell,
+                    task,
+                    grader_id,
+                    candidate,
+                    sb,
+                    link,
+                    env.log,
+                    found["files"],
+                    baseline,
+                    home or cwd,
+                    out,
+                    seen,
+                    renew,
+                )
     finally:
         link.close()
         agents = f"{cell.id}/agent-"
@@ -322,10 +354,11 @@ def _grade(
     work: str,
     out: Outcome,
     seen: dict,
+    renew: Callable[[], str],
 ) -> None:
     """The grader phase, in the same sandbox, then the score (§5.7): the grader's answer composed with the
     verifier's gates. A grader with no answer leaves the cell ungraded, never scored 0."""
-    held = db.renew(ctx.conn, cell)  # the grader can take most of a lease
+    held = renew()  # the grader can take most of a lease
     if held != "mine":
         out.status = held
         out.stopped_reason = (
@@ -387,9 +420,23 @@ def _grade(
 
 
 def _runs(
-    ctx: Context, cell, task, adapter, candidate: Candidate, sb, link, env, cwd, dev_home, out: Outcome, set_part
+    ctx: Context,
+    cell,
+    task,
+    adapter,
+    candidate: Candidate,
+    sb,
+    link,
+    env,
+    cwd,
+    dev_home,
+    out: Outcome,
+    set_part,
+    limits: RunLimits = TASK_LIMITS,
+    renew: Callable[[], str] | None = None,
 ) -> None:
-    conn, settings = ctx.conn, cell.settings
+    renew = renew or (lambda: db.renew(ctx.conn, cell))
+    settings = cell.settings
     key = link.key
     sim = _model(ctx, key, settings.get("simulator") or cell.model, cell, "simulator")
 
@@ -420,13 +467,14 @@ def _runs(
     runs, decisions, sent, session_id = [], [], [], None
     message, k = first_message, 0
     stopped = "max_runs"
-    for n in range(1, MAX_RUNS + 1):
+    max_runs = limits.max_runs or len(script) + 1  # a session run: one per user turn
+    for n in range(1, max_runs + 1):
         set_part(n)
         when = clock[0] + (ctx.clock() - clock[1]) if clock[0] else None
         shown = task.sandbox.get("input") if n == 1 else message  # what the user said, never the history atop it
         sent.append(stamped(shown, when))
         sb.put(harness.MESSAGE, stamped(message, when).encode())
-        limit = int(min(RUN_TIMEOUT_S, max(60, SANDBOX_S - (ctx.clock() - t0) - 900)))
+        limit = int(min(limits.run_timeout_s, max(60, limits.sandbox_s - (ctx.clock() - t0) - 900)))
         t1 = ctx.clock()
         got = sb.exec(
             adapter.command(
@@ -454,7 +502,7 @@ def _runs(
                 "api_calls": sum(1 for c in link.calls if c["part"] == f"{cell.id}/agent-{n}"),
             }
         )
-        held = db.renew(conn, cell)
+        held = renew()
         if held == "lost":
             out.status, stopped = "lost", "its lease lapsed and another worker has it"
             break
