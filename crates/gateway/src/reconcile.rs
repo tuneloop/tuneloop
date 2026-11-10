@@ -33,7 +33,6 @@ use std::collections::{HashMap, HashSet};
 
 use tuneloop_core::config::{self, Opener};
 use tuneloop_core::keys::KeyIdentity;
-use tuneloop_core::routing::Routing;
 use tuneloop_core::sealed::ConfigKey;
 use tuneloop_core::signal::Signals;
 use tuneloop_core::store::{OrgPointer, RoutingDraft, Snapshot, Store, StoreError};
@@ -429,7 +428,7 @@ fn build_drafts(
 ) -> Drafts {
     let mut served = Vec::new();
     for row in &rows {
-        match build_draft(row, signals, registry) {
+        match row.build(signals, registry) {
             Ok(routing) => served.push(Draft {
                 id: row.id.clone(),
                 key_id: row.key_id.clone(),
@@ -444,49 +443,6 @@ fn build_drafts(
         }
     }
     Drafts::new(rows, served)
-}
-
-/// One draft's routing block, checked as the published one is
-/// (`Config::check_models`) and held to the two things only a draft must be.
-fn build_draft(
-    row: &RoutingDraft,
-    signals: &Signals,
-    registry: &Registry,
-) -> Result<Routing, String> {
-    let mut routing: Routing = serde_json::from_value(row.routing.clone())
-        .map_err(|e| format!("not a routing block: {e}"))?;
-    // A draft has no signals of its own, so its rules are checked against,
-    // and matched on, the organization's -- the hand-over `Config::linked`
-    // does for the published block.
-    routing.signals = signals.clone();
-    if routing.use_subscription_models_first {
-        return Err(
-            "`use_subscription_models_first` is on. A draft is served on the Mining \
-                    key, and with it on, a list would climb to that key's owner's subscription \
-                    models, so a run would measure something other than the draft"
-                .to_string(),
-        );
-    }
-    // Served as `<model_id>-<id>`. Holding the served id to the row's own id
-    // is what makes two drafts of one organization unable to share one, since
-    // the id is the table's key.
-    let named = routing
-        .model_id
-        .strip_suffix(&format!("-{}", row.id))
-        .is_some_and(|base| !base.is_empty());
-    if !named {
-        return Err(format!(
-            "it is served as `{}`, which does not end in its own id `-{}`",
-            routing.model_id, row.id
-        ));
-    }
-    routing.check().map_err(|e| e.to_string())?;
-    // Refuses, among the rest, a served id a provider model or alias already
-    // uses (`ModelIdIsAProviderModel`), as it refuses `model_id` itself.
-    routing
-        .check_servable(registry)
-        .map_err(|e| e.to_string())?;
-    Ok(routing)
 }
 
 #[cfg(test)]

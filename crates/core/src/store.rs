@@ -343,6 +343,54 @@ pub struct RoutingDraft {
     pub routing: serde_json::Value,
 }
 
+impl RoutingDraft {
+    /// The draft's routing, checked as the published block is
+    /// (`Config::check_models`) and held to the two things only a draft must
+    /// be. One definition for both readers: the gateway, which serves it, and
+    /// `router labels --drafts`, which routes a study's turns with it to find
+    /// the sessions its rule touches (docs/studies.md).
+    pub fn build(
+        &self,
+        signals: &crate::signal::Signals,
+        registry: &crate::Registry,
+    ) -> Result<crate::routing::Routing, String> {
+        let mut routing: crate::routing::Routing = serde_json::from_value(self.routing.clone())
+            .map_err(|e| format!("not a routing block: {e}"))?;
+        // A draft has no signals of its own, so its rules are checked against,
+        // and matched on, the organization's -- the hand-over `Config::linked`
+        // does for the published block.
+        routing.signals = signals.clone();
+        if routing.use_subscription_models_first {
+            return Err(
+                "`use_subscription_models_first` is on. A draft is served on the Mining \
+                 key, and with it on, a list would climb to that key's owner's subscription \
+                 models, so a run would measure something other than the draft"
+                    .to_string(),
+            );
+        }
+        // Served as `<model_id>-<id>`. Holding the served id to the row's own id
+        // is what makes two drafts of one organization unable to share one, since
+        // the id is the table's key.
+        let named = routing
+            .model_id
+            .strip_suffix(&format!("-{}", self.id))
+            .is_some_and(|base| !base.is_empty());
+        if !named {
+            return Err(format!(
+                "it is served as `{}`, which does not end in its own id `-{}`",
+                routing.model_id, self.id
+            ));
+        }
+        routing.check().map_err(|e| e.to_string())?;
+        // Refuses, among the rest, a served id a provider model or alias already
+        // uses (`ModelIdIsAProviderModel`), as it refuses `model_id` itself.
+        routing
+            .check_servable(registry)
+            .map_err(|e| e.to_string())?;
+        Ok(routing)
+    }
+}
+
 /// One captured turn waiting to be labelled.
 ///
 /// Shaped by what the classifier reads rather than by the table: the route that
@@ -1221,6 +1269,37 @@ impl Store {
                  where retired_at is null
                  order by org_id, id",
                 &[],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| RoutingDraft {
+                org_id: row.get(0),
+                id: row.get(1),
+                key_id: row.get(2),
+                routing: row.get(3),
+            })
+            .collect())
+    }
+
+    /// These drafts of one organization, retired or not, by id: what
+    /// `router labels --drafts` routes a study's turns with
+    /// (docs/studies.md). An id the organization doesn't have is left out.
+    pub async fn routing_drafts_of(
+        &self,
+        org_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<RoutingDraft>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "select org_id, id, key_id, routing
+                 from routing_drafts
+                 where org_id = $1 and id = any($2)
+                 order by id",
+                &[&org_id, &ids],
             )
             .await
             .map_err(StoreError::Query)?;
@@ -2231,6 +2310,48 @@ mod postgres_backed {
         assert_eq!(
             left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
             ["b3t4b3t4"]
+        );
+    }
+
+    /// `router labels --drafts` routes a study's turns with the drafts it
+    /// names: the organization's own, retired or not, and no other's.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn routing_drafts_of_are_the_organizations_own_by_id() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        let mining = key(&store, "org_alpha", "mining").await.unwrap();
+        let theirs = key(&store, "org_beta", "theirs").await.unwrap();
+        routing_draft(&store, "org_alpha", "x7k2m9qd", &mining.id).await;
+        routing_draft(&store, "org_alpha", "retired1", &mining.id).await;
+        routing_draft(&store, "org_alpha", "unasked1", &mining.id).await;
+        routing_draft(&store, "org_beta", "b3t4b3t4", &theirs.id).await;
+        store
+            .client
+            .execute(
+                "update routing_drafts set retired_at = now() where id = 'retired1'",
+                &[],
+            )
+            .await
+            .expect("retiring");
+
+        let asked: Vec<String> = ["x7k2m9qd", "retired1", "b3t4b3t4", "missing1"]
+            .map(String::from)
+            .to_vec();
+        let found = store
+            .routing_drafts_of("org_alpha", &asked)
+            .await
+            .expect("reading drafts");
+        assert_eq!(
+            found.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["retired1", "x7k2m9qd"],
+            "the organization's own, by id, retired or not"
+        );
+        assert_eq!(found[1].key_id, mining.id);
+        assert_eq!(
+            found[1].routing,
+            serde_json::json!({ "model_id": "tuneloop-auto-x7k2m9qd" })
         );
     }
 

@@ -209,6 +209,11 @@ enum Command {
         /// Its sessions to label, comma-separated.
         #[arg(long, value_delimiter = ',')]
         sessions: Vec<String>,
+        /// Its routing drafts to route each labelled turn with,
+        /// comma-separated: printed as `routes`, for a study to find the
+        /// sessions its rule touches (docs/studies.md).
+        #[arg(long, value_delimiter = ',')]
+        drafts: Vec<String>,
     },
     /// Rebuild one session now and write its document to stdout, gzipped as
     /// `session_blobs` keeps it. Written nowhere else, and no claim taken: a
@@ -353,6 +358,7 @@ async fn main() -> Result<()> {
         blobs,
         org,
         sessions,
+        drafts,
     } = &cli.command
     {
         // Required, as for `classify`: the classifier credentials labelling
@@ -362,7 +368,7 @@ async fn main() -> Result<()> {
         })?;
         let store = Arc::new(Store::connect(database_url).await?);
         let blobs = Arc::new(open_blobs(blobs).await?);
-        return labels::run(store, blobs, config_key, org, sessions).await;
+        return labels::run(store, blobs, config_key, org, sessions, drafts).await;
     }
 
     if let Command::SessionDoc {
