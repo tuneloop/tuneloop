@@ -7,6 +7,7 @@ model at a time.
   [draft-routing-configs.md](draft-routing-configs.md).
 - Pieces 2 and 3, and piece 4 up to the run, are built as studies:
   [studies.md](studies.md).
+- Pieces 5 to 8 are planned in [session-grading.md](session-grading.md).
 
 ## Idea
 
@@ -36,8 +37,12 @@ model at a time.
 
 - **Baselines:** the current auto-routing config, or one model for the
   whole session.
-- **The original is re-run fresh.** Candidates are compared with that
-  re-run, not with the prod session.
+- **Runs are graded against the session's reference** (changed
+  2026-11-10): the patch the prod session's own calls made, rebuilt at prep
+  time, and a decision list taken from the prod transcript. The baseline is
+  one more config, graded and judged like the candidates. This replaces "the
+  original is re-run fresh, and candidates are compared with that re-run".
+  See [session-grading.md](session-grading.md).
 - **The router runs live.** The classifier labels the replayed trajectory,
   and models are picked from a candidate config, never pinned.
 - **Routing is tier-free.** Rules name model lists and rank comes from price,

@@ -4,7 +4,8 @@ Status (2026-11-09): built on branch `studies`, off `draft-routing-configs`.
 See [Implementation notes](#implementation-notes) for the calls the design left
 open. It covers pieces 2 and 3 of
 [session-config-replay.md](session-config-replay.md), and piece 4 up to the
-run. Grading, judging and results (pieces 5 to 8) come later.
+run. Grading, judging and results (pieces 5 to 8) come later, planned in
+[session-grading.md](session-grading.md).
 
 - **One action.** A study is created with a number of sessions and its run
   settings. It then picks its sessions and runs them under every config, with
@@ -562,5 +563,5 @@ Where the code decided something this design did not say.
 ## Out of scope
 
 - The session grader, its inputs, the pairwise judge, and results with the
-  chart: pieces 5 to 8.
+  chart: pieces 5 to 8, planned in [session-grading.md](session-grading.md).
 - Running a candidate more than once, and combination pruning.
