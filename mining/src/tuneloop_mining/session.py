@@ -112,6 +112,16 @@ def unwrap_mid_turn(text: str) -> str:
     return text[len(_MID_TURN_OPENING) :].split(_MID_TURN_CLOSING, 1)[0].strip()
 
 
+def sent(event: dict) -> bool:
+    """Whether a user message holds something the developer sent: text once the harness's reminders are out, or any
+    block that isn't text (the tool result approving a plan; an image, when the document keeps it). A message of
+    reminders alone is the harness's, as `crates/core/src/turn.rs` reads a background task's event."""
+    return any(
+        b.get("type") != "text" or unwrap_mid_turn(strip_reminders(b.get("text") or ""))
+        for b in event.get("blocks") or []
+    )
+
+
 def text_of(event: dict) -> str:
     """An event's text blocks, as the rebuild joins them."""
     return "\n".join(b.get("text") or "" for b in event.get("blocks") or [] if b.get("type") == "text")
@@ -316,6 +326,19 @@ class Document:
                 if command := running.pop((c.agent, str(c.input.get("session_id"))), None):
                     command.exit_code, command.is_error = c.exit_code, c.exit_code != 0
                     command.polled, command.left_running = True, False
+
+    def asks(self, openings: set[str]) -> set[str]:
+        """The openings a developer sent something in (`sent`), for a reading whose turns, spans and script must
+        agree. A Claude Code background task's event is a request of its own whose message is only a reminder, and
+        rows the gateway read before it knew them (AL-213) are `user` turns: left out, its events are the turn
+        before's. A request that placed several messages is one turn, kept when any of them holds something; an
+        opening with no main-thread message (a subagent's) is kept as it is."""
+        said: dict[str, bool] = {}
+        for e in self.events:
+            request = e.get("requestId")
+            if e.get("kind") == "user" and not e.get("agentId") and request in openings:
+                said[request] = said.get(request, False) or sent(e)
+        return {o for o in openings if said.get(o, True)}
 
     def turns(self, openings: set[str]) -> list[Turn]:
         """The main thread's turns. One opens at a developer's message: a

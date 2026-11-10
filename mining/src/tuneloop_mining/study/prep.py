@@ -39,8 +39,9 @@ from ..session import Document, SpanError
 from ..spec import TaskSpec
 from ..start import Checkout
 
-# 2: the session's reference, replayed, with its gates as flags; 3: the decision list.
-VERSION = 3
+# 2: the session's reference, replayed, with its gates as flags; 3: the decision list; 4: a background task's event
+# opens no turn.
+VERSION = 4
 
 
 def task_id(session_id: str) -> str:

@@ -11,7 +11,7 @@ import pytest
 from test_db import URL, conn, seed  # noqa: F401  (the schema fixture)
 from test_outside import Scripted as ScriptedModel
 from test_snapshot import Scripted as ScriptedDriver
-from test_worker import KEY_HEX, GitHub, document, mirrors, requested, stored, with_mining_model  # noqa: F401
+from test_worker import KEY_HEX, GitHub, at, document, mirrors, requested, stored, with_mining_model  # noqa: F401
 from tuneloop_mining import worker
 from tuneloop_mining.blobs import LocalBlobs
 from tuneloop_mining.sandbox.base import Exec, Recorded
@@ -170,6 +170,24 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
 
     # Prepped once, for every study that runs it.
     assert study_db.claim_prep(conn, prep.VERSION) is None
+
+
+def test_a_background_tasks_event_is_no_message_of_the_simulated_users(conn, mirrors, tmp_path):  # noqa: F811
+    """A row the gateway read before AL-213 holds a Claude Code background task's event as a developer's turn: a
+    message that is only a reminder. It is not in the script, so the run asks for one agent run fewer."""
+    root, commit = mirrors
+    doc = talked(commit)
+    event = "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nA background-task event.\n</system-reminder>"
+    doc["events"][2:2] = [
+        {"kind": "user", "requestId": "s1-rb", "ts": at(5), "blocks": [{"type": "text", "text": event}]},
+        {"kind": "assistant", "ts": at(6), "blocks": [{"type": "text", "text": "The read finished."}]},
+    ]
+    kept_in_a_study(conn, commit, doc)
+    requested(conn, ("s1-rb",))
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert "ok" in line, line
+    host = conn.execute("select host from session_prep").fetchone()[0]
+    assert [m["user"] for m in host["replay"]] == ["now set x to 2"]
 
 
 def test_a_session_a_task_would_be_dropped_for_is_kept_with_each_gate_as_a_flag(conn, mirrors, tmp_path):  # noqa: F811
