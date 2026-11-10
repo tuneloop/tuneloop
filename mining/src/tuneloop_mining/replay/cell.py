@@ -518,9 +518,13 @@ def _runs(
             stopped = f"timeout: the run passed {limit // 60} minutes"
             break
         if not result.ok:
-            # no call reached the model (a gateway or provider failure): an error to redo, not an answer to grade
-            out.status = "ok" if runs[-1]["api_calls"] else "error"
-            stopped = f"{'agent' if runs[-1]['api_calls'] else 'cell'} error: {(result.error or '')[-300:]}"
+            # no call reached the model (none made, or the gateway refused each, as for a key it won't serve):
+            # an error to redo, not an answer to grade
+            served = any(
+                c["part"] == f"{cell.id}/agent-{n}" and 200 <= (c.get("status") or 0) < 300 for c in link.calls
+            )
+            out.status = "ok" if served else "error"
+            stopped = f"{'agent' if served else 'cell'} error: {(result.error or '')[-300:]}"
             if out.status == "error":
                 out.error = stopped
             break
