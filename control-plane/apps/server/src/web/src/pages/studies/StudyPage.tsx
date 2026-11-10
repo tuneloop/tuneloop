@@ -1,16 +1,18 @@
 /**
  * One study: what it is (its rule, baseline and range), how far it has got
- * (sessions picked of wanted, runs done, spend against the estimate), its
- * configs, and the sessions it kept with their references' flags and each
- * config's run. A session opens its page, and a run's status its run's. Read again while it is picking or
- * running. Grading, judging and results are later pieces
- * (docs/session-config-replay.md, 5 to 8).
+ * (sessions picked of wanted, runs done, comparisons judged, spend against
+ * the estimate), its results once rated (each candidate against the
+ * baseline, quality against cost, the leaderboard, as a dataset's page has
+ * them), its configs, and the sessions it kept with their references' flags
+ * and each config's run and score. A session opens its page, and a run's
+ * cell its run's. Read again while it is picking, running or judging.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { studies as studiesApi, type Study } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { ConfirmButton } from '@/components/ui/confirm-button'
 import { cn } from '@/lib/utils'
+import { Leaderboard, QualityCost, pct, signed } from '../benchmarks/Judging'
 import {
   PageHead,
   Pill,
@@ -22,11 +24,13 @@ import {
   money,
   plural,
   rangeText,
+  scoreTone,
   td,
   th,
   transient,
 } from '../benchmarks/parts'
 import { Fact, StudyStatusBadge, flagName, live, ruleText, runTone, shortModel } from './parts'
+import { againstBaseline, studyView, type AgainstBaseline } from './results'
 
 const DROPPED: Record<string, string> = {
   untouched: 'the rule changes none of their turns',
@@ -83,10 +87,12 @@ export function StudyPage({
     }
   }
 
-  if (!study) {
+  const v = useMemo(() => (study ? studyView(study) : null), [study])
+  if (!study || !v) {
     return error ? <Alert>{error.message}</Alert> : <div className="text-sm text-muted-fg">Loading…</div>
   }
   const candidates = study.configs.filter((c) => c.role === 'candidate')
+  const rated = Object.keys(v.combined).length > 0
   const dropped = Object.entries(study.dropped)
   return (
     <div className="flex flex-col gap-6">
@@ -119,7 +125,7 @@ export function StudyPage({
         </div>
       ) : null}
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         <Fact
           label="Sessions"
           value={`${study.sessionsKept} / ${study.sessionsWanted}`}
@@ -135,8 +141,38 @@ export function StudyPage({
           value={money(study.spentUsd)}
           sub={study.estimate.totalUsd !== null ? `of ~${money(study.estimate.totalUsd)}` : 'no estimate yet'}
         />
+        <Fact
+          label="Judged"
+          value={`${study.judging.judged} / ${study.judging.comparisons}`}
+          sub={
+            study.judging.failed
+              ? `${study.judging.failed} failed · ${money(study.judging.costUsd)}`
+              : study.judging.comparisons
+                ? `${money(study.judging.costUsd)} judging`
+                : study.status === 'judging' || study.status === 'done'
+                  ? 'nothing to compare'
+                  : 'once its runs end'
+          }
+        />
         <Fact label="Labelling" value={money(study.selectCostUsd)} sub="picking its sessions" />
       </div>
+
+      {rated || study.results.stats.length ? (
+        <>
+          <Section
+            title="Against the baseline"
+            sub={rated ? 'combined rating, the baseline at 1000, with the 90% interval' : 'not rated yet'}
+          >
+            <Against rows={againstBaseline(study)} />
+          </Section>
+          <Section title="Quality against cost" sub="combined rating against agent cost per session">
+            <QualityCost v={v} />
+          </Section>
+          <Section title="Leaderboard" sub="sortable · click a header">
+            <Leaderboard v={v} />
+          </Section>
+        </>
+      ) : null}
 
       <Section title="Configs" sub={plural(candidates.length, 'candidate') + ' and the baseline'}>
         <TableCard>
@@ -230,10 +266,14 @@ export function StudyPage({
                             <button
                               type="button"
                               onClick={() => onRun(run.id)}
-                              title={run.reason ?? undefined}
+                              title={[run.verdict, run.reason].filter(Boolean).join(' · ') || undefined}
                               className="hover:opacity-80"
                             >
-                              <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                              {run.score !== null ? (
+                                <Pill tone={scoreTone(run.score)}>{Math.round(run.score * 100)}</Pill>
+                              ) : (
+                                <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                              )}
                             </button>
                           ) : (
                             <span className="text-subtle">—</span>
@@ -272,5 +312,55 @@ function ReferenceMark({ reference: ref }: { reference: Study['sessions'][number
         </span>
       ))}
     </span>
+  )
+}
+
+const CALL: Record<AgainstBaseline['call'], [string, 'good' | 'mid' | 'bad' | 'none']> = {
+  better: ['better', 'good'],
+  worse: ['worse', 'bad'],
+  unclear: ['no clear difference', 'mid'],
+  unrated: ['not rated', 'none'],
+}
+
+/** Each candidate against the baseline: its rating's distance with the interval, and its agent's cost beside it. */
+function Against({ rows }: { rows: AgainstBaseline[] }) {
+  return (
+    <TableCard>
+      <table className="w-full border-collapse text-[13.5px]">
+        <thead>
+          <tr>
+            <th className={th}>Config</th>
+            <th className={th}>Against the baseline</th>
+            <th className={cn(th, 'text-right')}>Rating</th>
+            <th className={cn(th, 'text-right')}>90% interval</th>
+            <th className={cn(th, 'text-right')}>Agent cost / session</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => {
+            const [text, tone] = CALL[r.call]
+            return (
+              <tr key={r.config} className="[&:last-child>td]:border-b-0">
+                <td className={td}>{r.name}</td>
+                <td className={td}>
+                  <Pill tone={tone}>{text}</Pill>
+                </td>
+                <td className={cn(td, 'text-right font-mono')}>{r.gap !== null ? signed(r.gap) : '—'}</td>
+                <td className={cn(td, 'text-right font-mono text-muted-fg')}>
+                  {r.low !== null && r.high !== null ? `[${signed(r.low)}, ${signed(r.high)}]` : '—'}
+                </td>
+                <td className={cn(td, 'text-right font-mono')}>
+                  {r.savings === null
+                    ? '—'
+                    : r.savings >= 0
+                      ? `${pct(r.savings)} cheaper`
+                      : `${pct(-r.savings)} dearer`}
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </TableCard>
   )
 }

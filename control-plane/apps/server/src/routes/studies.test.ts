@@ -506,11 +506,40 @@ describe('reading studies', () => {
     await h.db.run(`UPDATE studies SET select_cost_usd = 0.25 WHERE org_id = $1 AND id = $2`, [owner.orgId, id])
     await h.db.run(
       `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, stopped_reason, seconds,
-                              agent_cost_usd, replay_cost_usd, detail)
-       VALUES ($1, 'srun_a', $2, 's-1', $3, 'claude-code', 'ok', 'the simulated user ended', 312.5, 1.0, 0.5, $4),
-              ($1, 'srun_b', $2, 's-1', $5, 'claude-code', 'error', 'agent error: 403', 20, 0, 0, '{}')`,
+                              agent_cost_usd, replay_cost_usd, grade_cost_usd, score, verdict, detail)
+       VALUES ($1, 'srun_a', $2, 's-1', $3, 'claude-code', 'ok', 'the simulated user ended', 312.5, 1.0, 0.5, 0.2,
+               0.75, 'partial', $4),
+              ($1, 'srun_b', $2, 's-1', $5, 'claude-code', 'error', 'agent error: 403', 20, 0, 0, null, null, null,
+               '{}')`,
       [owner.orgId, id, sonnet.id, JSON.stringify({ runs: [{}, {}] }), study.configs[0].id],
     )
+    // What judging writes: a comparison of two runs, and the study's pool rated.
+    await h.db.run(
+      `INSERT INTO study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model,
+         judge_version, status, preference, cost_usd)
+       VALUES ($1, 'scmp_1', $2, 's-1', 'srun_a', 'srun_b', $3, $4, 'j', 'v', 'ok', 'A_slightly', 0.3)`,
+      [owner.orgId, id, sonnet.id, study.configs[0].id],
+    )
+    const rating = (elo: number) => ({ elo, low: elo - 40, high: elo + 40, wins: 1, ties: 0, losses: 0 })
+    for (const [metric, at] of [
+      ['combined', "now() - interval '1 hour'"],
+      ['combined', 'now()'],
+      ['pairwise', 'now()'],
+    ]) {
+      await h.db.run(
+        `INSERT INTO replay_ratings (org_id, pool, metric, scope, ratings, comparisons, tasks, method, computed_at)
+         VALUES ($1, $2, $3, 'overall', $4, 1, 1, '{}', ${at})`,
+        [
+          owner.orgId,
+          `study:${id}`,
+          metric,
+          JSON.stringify({
+            [study.configs[0].id]: rating(1000),
+            [sonnet.id]: rating(at === 'now()' ? 1080 : 900),
+          }),
+        ],
+      )
+    }
   })
 
   it('lists them with what they hold so far', async () => {
@@ -525,7 +554,8 @@ describe('reading studies', () => {
       runs: 2,
       runsDone: 1,
       runsFailed: 1,
-      spentUsd: 1.75,
+      // the runs' calls (the candidate's, the support agents', the grader's), the judge's and the labelling
+      spentUsd: 2.25,
     })
   })
 
@@ -549,8 +579,10 @@ describe('reading studies', () => {
             status: 'ok',
             reason: 'the simulated user ended',
             seconds: 312.5,
-            costs: { agent: 1, support: 0.5 },
+            costs: { agent: 1, support: 0.5, grade: 0.2 },
             agentRuns: 2,
+            score: 0.75,
+            verdict: 'partial',
           },
           // An error's reason is its error, as a cell's is.
           [study.configs[0].id]: expect.objectContaining({ id: 'srun_b', status: 'error', agentRuns: 0 }),
@@ -558,7 +590,19 @@ describe('reading studies', () => {
       }),
     ])
     expect(study.dropped).toEqual({ untouched: 2 })
-    expect(study.spentUsd).toBe(1.75)
+    expect(study.spentUsd).toBe(2.25)
+  })
+
+  it("has its results: the latest ratings of its pool, each config's own numbers, and its judging", async () => {
+    const { study } = (await read(owner, id)).json()
+    const [base, sonnet] = study.configs as Array<{ id: string }>
+    expect(study.results.ratings.combined.overall[sonnet!.id].elo).toBe(1080)
+    expect(study.results.ratings.pairwise.overall[base!.id].elo).toBe(1000)
+    // over its graded runs: an error is no grade
+    expect(study.results.stats).toEqual([
+      { config: sonnet!.id, sessions: 1, meanScore: 0.75, costPerSession: 1, secondsPerSession: 312.5 },
+    ])
+    expect(study.judging).toEqual({ comparisons: 1, judged: 1, failed: 0, costUsd: 0.3 })
   })
 
   it('is the organization’s own', async () => {
@@ -576,6 +620,10 @@ describe('a study run', () => {
     settings: { model_id: 'tuneloop-auto-x' },
   }
   const runUrl = (id: string, rest = '') => `/api/study-runs/${id}${rest}`
+  const CHECKS = [
+    { name: 'patch_nonempty', kind: 'deterministic', score: 1, weight: 0, passed: true, detail: '2 changed line(s)' },
+  ]
+  const DECISIONS = [{ id: 'D1', turn: 2, decided: 'x is set in a.py', made: 'reply' }]
 
   beforeAll(async () => {
     resetValidator()
@@ -587,10 +635,12 @@ describe('a study run', () => {
     )
     await h.db.run(
       `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, stopped_reason, seconds,
-                              agent_cost_usd, replay_cost_usd, detail, blobs, started_at, finished_at)
+                              agent_cost_usd, replay_cost_usd, grade_cost_usd, score, verdict, checks, detail, blobs,
+                              started_at, finished_at)
        VALUES ($1, 'srun_open', $2, 's-1', $3, 'claude-code', 'ok', 'the simulated user ended', 312.5, 1.25, 0.5,
-               $4, $5, now() - interval '6 minutes', now()),
-              ($1, 'srun_queued', $2, 's-1', $6, 'claude-code', 'queued', null, null, null, null, '{}', '{}', null, null)`,
+               0.4, 0.8, 'resolved', $7, $4, $5, now() - interval '6 minutes', now()),
+              ($1, 'srun_queued', $2, 's-1', $6, 'claude-code', 'queued', null, null, null, null, null, null, null,
+               '[]', '{}', '{}', null, null)`,
       [
         owner.orgId,
         study.id,
@@ -598,8 +648,47 @@ describe('a study run', () => {
         JSON.stringify(DETAIL),
         JSON.stringify({ 'verifier/agent.patch': PATCH, transcript: TRANSCRIPT }),
         study.configs[0]!.id,
+        JSON.stringify(CHECKS),
       ],
     )
+    // Its session's decisions, from the latest prep; and a comparison it is B in.
+    await h.db.run(
+      `INSERT INTO session_prep (org_id, session_id, version, status, decisions)
+       VALUES ($1, 's-1', 3, 'ok', $2), ($1, 's-1', 4, 'ok', $3)`,
+      [owner.orgId, JSON.stringify([{ id: 'D9' }]), JSON.stringify(DECISIONS)],
+    )
+    await h.db.run(
+      `INSERT INTO study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model,
+         judge_version, status, preference, criteria, analysis, finished_at)
+       VALUES ($1, 'scmp_o', $2, 's-1', 'srun_queued', 'srun_open', $3, $4, 'bedrock/judge', 'v', 'ok', 'A_slightly',
+               $5, 'A kept to D1.', now()),
+              ($1, 'scmp_q', $2, 's-1', 'srun_queued', 'srun_open', $3, $4, 'bedrock/judge', 'v2', 'queued', null,
+               null, null, null)`,
+      [
+        owner.orgId,
+        study.id,
+        study.configs[0]!.id,
+        study.configs[1]!.id,
+        JSON.stringify({ outcome: { preference: 'A', evidence: 'A set x' } }),
+      ],
+    )
+  })
+
+  it("has its grade, its session's decisions and its comparisons from its side", async () => {
+    const { run } = (await as(h.app, owner, { method: 'GET', url: runUrl('srun_open') })).json()
+    expect(run).toMatchObject({ score: 0.8, verdict: 'resolved', checks: CHECKS, decisions: DECISIONS })
+    expect(run.costs).toEqual({ agent: 1.25, support: 0.5, grade: 0.4 })
+    expect(run.comparisons).toEqual([
+      {
+        id: 'scmp_o',
+        other: { config: study.configs[0]!.id, label: study.configs[0]!.label, run: 'srun_queued' },
+        side: 'B',
+        preference: 'slightly_other',
+        criteria: { outcome: { preference: 'A', evidence: 'A set x' } },
+        analysis: 'A kept to D1.',
+        judgeModel: 'bedrock/judge',
+      },
+    ])
   })
 
   it('has its study, session, config, outcome and detail, and names its blobs without their digests', async () => {
@@ -624,7 +713,7 @@ describe('a study run', () => {
       stoppedReason: 'the simulated user ended',
       error: null,
       seconds: 312.5,
-      costs: { agent: 1.25, support: 0.5 },
+      costs: { agent: 1.25, support: 0.5, grade: 0.4 },
       settings: { simulator: OPUS, environment: OPUS, grader: OPUS },
       detail: DETAIL,
     })
@@ -880,7 +969,7 @@ describe('cancelling a study', () => {
     }
     await h.db.run(
       `INSERT INTO study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model,
-         judge_version) VALUES ($1, 'scmp_q', $2, 's-1', 'srun_ja', 'srun_jb', $3, $4, 'j', 'v')`,
+         judge_version) VALUES ($1, 'scmp_cancel', $2, 's-1', 'srun_ja', 'srun_jb', $3, $4, 'j', 'v')`,
       [owner.orgId, study.id, study.configs[0].id, study.configs[1].id],
     )
     await h.db.run(`UPDATE studies SET status = 'judging' WHERE org_id = $1 AND id = $2`, [owner.orgId, study.id])
@@ -888,7 +977,7 @@ describe('cancelling a study', () => {
     expect((await cancel(owner, study.id)).statusCode).toBe(200)
     expect((await read(owner, study.id)).json().study.status).toBe('cancelled')
     const cmp = await h.db.get<{ status: string }>(
-      `SELECT status FROM study_comparisons WHERE org_id = $1 AND id = 'scmp_q'`,
+      `SELECT status FROM study_comparisons WHERE org_id = $1 AND id = 'scmp_cancel'`,
       [owner.orgId],
     )
     expect(cmp!.status).toBe('cancelled')

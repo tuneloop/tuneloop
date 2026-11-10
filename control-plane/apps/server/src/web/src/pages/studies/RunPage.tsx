@@ -1,31 +1,41 @@
 /**
  * One study run: a kept session re-run under one config, as a task replay's
- * result page shows a cell (`benchmarks/ResultPage`): how it ended and what it
- * cost, the replay as one timeline (each message the simulated user sent,
- * what the candidate did, where the environment answered a call), the
- * candidate's changes, and its agent runs and settings. Grading is a later
- * piece (docs/session-config-replay.md, 5 to 8), so there is no score yet.
+ * result page shows a cell (`benchmarks/ResultPage`): how it ended, its score
+ * and what it cost; its grade against the session's reference and decisions
+ * (the gates, the rubric's criteria with their evidence, each decision
+ * marked); the judge's comparisons with the other configs' runs of the
+ * session, each from this run's side; the replay as one timeline (each
+ * message the simulated user sent, what the candidate did, where the
+ * environment answered a call); the candidate's changes, a patch per place;
+ * and its agent runs and settings.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studyRuns as runsApi, type StudyRunResult } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
+import { Comparisons, Grade, ScoreBadge } from '../benchmarks/grade-parts'
 import { HARNESS_NAMES } from '../benchmarks/RunDialog'
-import { OnThisPage, PageHead, Pill, Section, Tag, duration, money, transient } from '../benchmarks/parts'
+import { OnThisPage, PageHead, Pill, Section, Tag, duration, money, plural, transient } from '../benchmarks/parts'
 import { Changes, Replay, Settings, replaySub, type ReplayRun } from '../benchmarks/replay-parts'
 import type { Harness } from '@/lib/api'
 import { Fact, runTone } from './parts'
+
+type Any = Record<string, unknown>
+const obj = (x: unknown): Any => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Any) : {})
+const str = (x: unknown) => (typeof x === 'string' ? x : '')
 
 export function RunPage({
   id,
   onBenchmarks,
   onStudy,
   onSession,
+  onRun,
 }: {
   id: string
   onBenchmarks: () => void
   onStudy: (study: string) => void
   onSession: (study: string, session: string) => void
+  onRun: (study: string, run: string) => void
 }) {
   const [r, setR] = useState<StudyRunResult | null>(null)
   const [missing, setMissing] = useState(false)
@@ -89,6 +99,7 @@ export function RunPage({
   }
 
   const agentRuns = Array.isArray(r.detail.runs) ? r.detail.runs.length : 0
+  const grade = obj(r.detail.grade)
   return (
     <div className="flex flex-col gap-7">
       <div className="flex flex-col gap-3">
@@ -101,6 +112,7 @@ export function RunPage({
               {r.config.role === 'baseline' ? <Tag>baseline</Tag> : null}
             </>
           }
+          actions={r.score !== null ? <ScoreBadge score={r.score} verdict={r.verdict} /> : null}
           facts={[
             HARNESS_NAMES[r.harness as Harness] ?? r.harness,
             r.repo ?? 'no repo',
@@ -111,6 +123,8 @@ export function RunPage({
         />
         <OnThisPage
           sections={[
+            ['bmGrade', 'Grade'],
+            ...(r.comparisons.length ? ([['bmJudge', 'Judge']] as Array<[string, string]>) : []),
             ['bmReplay', 'Replay'],
             ['bmChanges', 'Changes'],
             ['bmRuns', 'Runs and settings'],
@@ -118,11 +132,20 @@ export function RunPage({
         />
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <Fact
+          label="Score"
+          value={r.score !== null ? String(Math.round(r.score * 100)) : '—'}
+          sub={r.verdict ?? (r.status === 'ok' ? 'not graded yet' : r.status)}
+        />
         <Fact label="Time" value={duration(r.seconds)} sub={r.status} />
         <Fact label="Agent runs" value={String(agentRuns)} sub="the harness, once per message sent" />
         <Fact label="Agent" value={money(r.costs.agent)} sub="the candidate's calls" />
-        <Fact label="Support" value={money(r.costs.support)} sub="simulated user and environment" />
+        <Fact
+          label="Support"
+          value={money(r.costs.support + r.costs.grade)}
+          sub={`grading ${money(r.costs.grade)} · simulated user and environment ${money(r.costs.support)}`}
+        />
       </div>
 
       {r.stoppedReason || r.error ? (
@@ -134,6 +157,40 @@ export function RunPage({
         >
           {r.status === 'error' ? (r.error ?? r.stoppedReason) : r.stoppedReason}
         </div>
+      ) : null}
+
+      <Section
+        id="bmGrade"
+        title="Grade"
+        sub={
+          [
+            'against the session’s reference and decisions',
+            str(grade.rubric) && `${str(grade.rubric).replace(/_/g, ' ')} rubric`,
+            str(grade.model),
+            grade.turns ? `${String(grade.turns)} turns` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ') || undefined
+        }
+      >
+        <Grade grade={grade} checks={r.checks} decisions={r.decisions} />
+      </Section>
+
+      {r.comparisons.length ? (
+        <Section id="bmJudge" title="Judge" sub={plural(r.comparisons.length, 'comparison')}>
+          <Comparisons
+            list={r.comparisons}
+            against={(c) => (
+              <button
+                type="button"
+                className="text-left text-primary hover:underline"
+                onClick={() => onRun(r.studyId, c.other.run)}
+              >
+                {c.other.label}
+              </button>
+            )}
+          />
+        </Section>
       ) : null}
 
       <Section id="bmReplay" title="Replay" sub={replaySub(r.detail)}>

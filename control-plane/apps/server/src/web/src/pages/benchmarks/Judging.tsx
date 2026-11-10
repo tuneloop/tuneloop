@@ -8,7 +8,7 @@
  * for repaints without a fetch. A side is a model in a harness.
  */
 import { useMemo, useState } from 'react'
-import type { DatasetReplay, RoutingEvidence, SideRating, SideStat } from '@/lib/api'
+import type { DatasetReplay, RoutingEvidence, SideRating } from '@/lib/api'
 import {
   DEFAULT_MARGIN,
   DEFAULT_MIN_SAVINGS,
@@ -56,9 +56,31 @@ export function SideName({ side, color, compact }: { side: string; color?: strin
   )
 }
 
+/** A side's own numbers, as the leaderboard and the chart read them: per task, or per session for a study. */
+export interface ViewStat {
+  tasks: number
+  meanScore: number | null
+  costPerTask: number | null
+  secondsPerTask: number | null
+}
+
+/** What the results sections draw from: a pool's fit and its sides' stats. */
+export interface View {
+  combined: Record<string, SideRating>
+  pairwise: Record<string, SideRating>
+  perCell: Record<string, SideRating>
+  stats: Map<string, ViewStat>
+  sides: string[]
+  colors: Map<string, string>
+  /** A study's sides are its configs, named here; a dataset's are named by their model and harness. */
+  names?: Map<string, string>
+  /** What a side's numbers are per: a dataset's task, or a study's session. */
+  unit?: 'task' | 'session'
+}
+
 /** Everything the dataset's sections draw from, over every task or one complexity's: its fit and the sides' stats.
  *  A side keeps its colour whatever the filter. */
-export function view(replay: DatasetReplay, cx: string) {
+export function view(replay: DatasetReplay, cx: string): View {
   const scope = cx ? `complexity:${cx}` : 'overall'
   const combined: Record<string, SideRating> = replay.ratings.combined?.[scope] ?? {}
   const statsList = cx ? (replay.stats.byComplexity[cx] ?? []) : replay.stats.overall
@@ -78,7 +100,6 @@ export function view(replay: DatasetReplay, cx: string) {
     colors: sideColors(all),
   }
 }
-export type View = ReturnType<typeof view>
 
 export interface RouteSettings {
   baseline: string
@@ -357,6 +378,7 @@ function Strip({ gap, bound, margin }: { gap: number; bound: number; margin: num
 /** Each side at its agent cost per task and its combined rating, with its 90% interval; the frontier dashed and its
  *  sides ringed with Pareto on. Cost is on a log scale: the sides compared cost tens of times apart. */
 export function QualityCost({ v }: { v: View }) {
+  const unit = v.unit ?? 'task'
   const [pareto, setPareto] = useState(true)
   const [labels, setLabels] = useState(true)
   const points: ChartPoint[] = v.sides
@@ -385,7 +407,7 @@ export function QualityCost({ v }: { v: View }) {
         {points.length < 2 ? (
           <p className="px-2 py-6 text-center text-[13px] italic text-muted-fg">Needs two rated sides.</p>
         ) : (
-          <Scatter points={points} colors={v.colors} pareto={pareto} labels={labels} />
+          <Scatter points={points} colors={v.colors} pareto={pareto} labels={labels} names={v.names} unit={unit} />
         )}
       </div>
     </div>
@@ -397,11 +419,15 @@ function Scatter({
   colors,
   pareto,
   labels,
+  names: given,
+  unit,
 }: {
   points: ChartPoint[]
   colors: Map<string, string>
   pareto: boolean
   labels: boolean
+  names?: Map<string, string>
+  unit: 'task' | 'session'
 }) {
   const W = 960
   const H = 300
@@ -423,7 +449,7 @@ function Scatter({
   const front = frontier(points)
   const ringed = (p: ChartPoint) => pareto && front.has(p.side)
   const r = 10
-  const names = shortNames(points.map((p) => p.side))
+  const names = given ?? shortNames(points.map((p) => p.side))
   const taken: Box[] = []
   for (const p of points) {
     const cx = sx(p.cost)
@@ -451,7 +477,7 @@ function Scatter({
         viewBox={`0 0 ${W} ${H}`}
         className="h-auto w-full"
         role="img"
-        aria-label="Rating against agent cost per task"
+        aria-label={`Rating against agent cost per ${unit}`}
       >
         {ys.map((yv) => (
           <g key={yv}>
@@ -470,7 +496,7 @@ function Scatter({
           </g>
         ))}
         <text x={padL + pw / 2} y={H - 6} textAnchor="middle" className="fill-muted-fg text-[12px]">
-          Agent cost / task (log) →
+          Agent cost / {unit} (log) →
         </text>
         <text
           x={14}
@@ -515,7 +541,7 @@ function Scatter({
               ) : null}
               <circle cx={cx} cy={cy} r={r} fill={c}>
                 <title>
-                  {`${names.get(p.side)}\nrating ${Math.round(p.elo)}${p.low != null && p.high != null && p.high > p.low ? ` [${p.low}, ${p.high}]` : ''} · ${money(p.cost)} / task · ${p.tasks} tasks`}
+                  {`${names.get(p.side)}\nrating ${Math.round(p.elo)}${p.low != null && p.high != null && p.high > p.low ? ` [${p.low}, ${p.high}]` : ''} · ${money(p.cost)} / ${unit} · ${p.tasks} ${unit}s`}
                 </title>
               </circle>
               {ringed(p) ? (
@@ -557,12 +583,12 @@ function Scatter({
 }
 
 type SortKey = 'elo' | 'score' | 'cost' | 'time' | 'tasks'
-const COLS: { key: SortKey; label: string; get: (s: string, v: View) => number | null }[] = [
-  { key: 'elo', label: 'Rating', get: (s, v) => v.combined[s]?.elo ?? null },
-  { key: 'score', label: 'Own score', get: (s, v) => v.stats.get(s)?.meanScore ?? null },
-  { key: 'cost', label: '$/task', get: (s, v) => v.stats.get(s)?.costPerTask ?? null },
-  { key: 'time', label: 'Time', get: (s, v) => v.stats.get(s)?.secondsPerTask ?? null },
-  { key: 'tasks', label: 'Tasks', get: (s, v) => v.stats.get(s)?.tasks ?? null },
+const COLS: { key: SortKey; label: (unit: string) => string; get: (s: string, v: View) => number | null }[] = [
+  { key: 'elo', label: () => 'Rating', get: (s, v) => v.combined[s]?.elo ?? null },
+  { key: 'score', label: () => 'Own score', get: (s, v) => v.stats.get(s)?.meanScore ?? null },
+  { key: 'cost', label: (u) => `$/${u}`, get: (s, v) => v.stats.get(s)?.costPerTask ?? null },
+  { key: 'time', label: () => 'Time', get: (s, v) => v.stats.get(s)?.secondsPerTask ?? null },
+  { key: 'tasks', label: (u) => `${u[0]!.toUpperCase()}${u.slice(1)}s`, get: (s, v) => v.stats.get(s)?.tasks ?? null },
 ]
 
 /** The sides, sortable: the combined rating with its interval (judge only and own scores only beside it), the mean
@@ -576,7 +602,8 @@ export function Leaderboard({ v }: { v: View }) {
     [v, col, dir],
   )
   const elo = (r: SideRating | undefined) => (r ? String(Math.round(r.elo)) : '—')
-  const stat = (s: string): SideStat | undefined => v.stats.get(s)
+  const stat = (s: string): ViewStat | undefined => v.stats.get(s)
+  const unit = v.unit ?? 'task'
   const cell = (key: SortKey, s: string): React.ReactNode => {
     if (key === 'elo') {
       const r = v.combined[s]
@@ -607,7 +634,7 @@ export function Leaderboard({ v }: { v: View }) {
         <thead>
           <tr>
             <th className={cn(th, 'w-10')}>#</th>
-            <th className={th}>Model</th>
+            <th className={th}>{v.names ? 'Config' : 'Model'}</th>
             {COLS.map((c) => (
               <th
                 key={c.key}
@@ -622,7 +649,7 @@ export function Leaderboard({ v }: { v: View }) {
                   setSort(c.key)
                 }}
               >
-                {c.label} {c.key === sort ? (dir < 0 ? '▼' : '▲') : ''}
+                {c.label(unit)} {c.key === sort ? (dir < 0 ? '▼' : '▲') : ''}
               </th>
             ))}
           </tr>
@@ -632,7 +659,17 @@ export function Leaderboard({ v }: { v: View }) {
             <tr key={s} className="[&:last-child>td]:border-b-0">
               <td className={cn(td, 'font-mono text-muted-fg')}>{i + 1}</td>
               <td className={td}>
-                <SideName side={s} color={v.colors.get(s)} />
+                {v.names ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="inline-block h-2 w-2 shrink-0 rounded-full"
+                      style={{ background: v.colors.get(s) }}
+                    />
+                    {v.names.get(s) ?? s}
+                  </span>
+                ) : (
+                  <SideName side={s} color={v.colors.get(s)} />
+                )}
               </td>
               {COLS.map((c) => (
                 <td key={c.key} className={cn(td, c.key !== 'score' && 'text-right font-mono')}>

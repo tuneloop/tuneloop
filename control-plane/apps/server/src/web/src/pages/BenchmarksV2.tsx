@@ -63,6 +63,7 @@ export function BenchmarksV2() {
         onBenchmarks={home}
         onStudy={(study) => go({ study })}
         onSession={(study, session) => go({ study, session })}
+        onRun={(study, run) => go({ study, run })}
       />
     )
   }

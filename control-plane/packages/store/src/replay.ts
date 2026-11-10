@@ -860,7 +860,8 @@ export interface CellComparison {
   judgeModel: string
 }
 
-const FROM_SIDE: Record<string, [string, string]> = {
+/** A judge's preference from each side's view, A's then B's. */
+export const FROM_SIDE: Record<string, [string, string]> = {
   A_clearly: ['clearly', 'clearly_other'],
   A_slightly: ['slightly', 'slightly_other'],
   tie: ['tie', 'tie'],
