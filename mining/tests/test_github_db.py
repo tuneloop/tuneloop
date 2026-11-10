@@ -7,7 +7,7 @@ import json
 import pytest
 
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
-from test_github import TEST_KEY, Answers
+from test_github import TEST_KEY, Answers, pull
 from test_mirror import Upstream, git
 from test_worker import KEY_HEX, sealed
 from tuneloop_mining import worker
@@ -50,6 +50,7 @@ def test_syncing_mirrors_the_repos_the_installation_reaches(conn, tmp_path, caps
     connected(conn)
     up = Upstream(tmp_path, "router")
     tip = up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "update-ref", "refs/pull/3/head", tip)  # its branch, `old`, deleted before any sync saw it
     repos = {
         "total_count": 2,
         "repositories": [
@@ -57,7 +58,9 @@ def test_syncing_mirrors_the_repos_the_installation_reaches(conn, tmp_path, caps
             {"full_name": "acme/gone", "default_branch": "main", "clone_url": f"file://{tmp_path}/nowhere"},
         ],
     }
-    gh = github_for(conn, tmp_path, Answers(TOKEN, repos))
+    pulls = [pull(3, "2026-11-02T22:09:15Z", branch="old", closed="2026-11-02T22:09:15Z")]
+    http = Answers(TOKEN, repos, pulls)
+    gh = github_for(conn, tmp_path, http)
 
     gh.sync("org_alpha")
     gh.sync("org_alpha")  # not due again yet: nothing more asked of GitHub
@@ -65,6 +68,10 @@ def test_syncing_mirrors_the_repos_the_installation_reaches(conn, tmp_path, caps
     assert [m.name for m in mirrors.all()] == ["acme/router"]
     assert mirrors.named("acme/router").full_sha("main") == tip
     assert "acme/gone: not mirrored" in capsys.readouterr().out
+    method, url, headers = http.asked[2]
+    assert url.startswith("https://api.github.com/repos/acme/router/pulls?state=all")
+    assert headers["authorization"] == "Bearer ghs_abc", "as the installation"
+    assert mirrors.named("acme/router").branches()["old"] == "refs/pull/3/head"
 
 
 class Stop(Exception):
@@ -91,6 +98,8 @@ def test_mirrors_sync_in_the_background_so_a_branch_deleted_before_any_snapshot_
     def http(method, url, headers):
         if url.endswith("/app/installations/999/access_tokens"):
             raise GitHubError("401: Bad credentials")
+        if "/pulls?" in url:
+            return []
         return TOKEN if url.endswith("/access_tokens") else listing
 
     gh = github_for(conn, tmp_path, http)
@@ -134,7 +143,8 @@ def test_mirror_by_hand_syncs_now_and_says_what_each_repo_holds(conn, tmp_path):
         "repositories": [{"full_name": "acme/router", "default_branch": "main", "clone_url": up.url}],
     }
     gh = github_for(conn, tmp_path, None)
-    lines = mirror(gh.settings, gh.key, "org_alpha", tip[:7], http=Answers(TOKEN, repos))
+    lines = mirror(gh.settings, gh.key, "org_alpha", tip[:7], http=Answers(TOKEN, repos, []))
     assert lines[0] == "org_alpha: the GitHub App reaches 1 repo(s)"
     assert lines[1].startswith(f"  acme/router  main at {tip}")
+    assert lines[1].endswith("0 deleted branch(es) recovered from pull requests")
     assert lines[2] == f"{tip[:7]} is {tip}, in acme/router"

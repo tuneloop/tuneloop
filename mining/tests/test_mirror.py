@@ -9,8 +9,9 @@ import time
 
 import pytest
 
-from tuneloop_mining.github import Repo
-from tuneloop_mining.mirror import Mirrors
+from tuneloop_mining import image
+from tuneloop_mining.github import GitHubError, Pull, Repo
+from tuneloop_mining.mirror import BACKFILL_S, Mirrors
 
 
 def git(d, *a, when=1_790_000_000):
@@ -183,6 +184,146 @@ def test_a_branch_named_where_a_deleted_one_was_a_folder_still_syncs(tmp_path, u
     mirror = mirrors.open("tuneloop/router", up.url)
     assert mirror.full_sha("refs/heads/fix/x") and mirror.full_sha("refs/tuneloop/seen/fix/x")
     assert mirror.full_sha("refs/tuneloop/seen/fix") is None
+
+
+class Pulls:
+    """GitHub's listing of a repo's pull requests, played: one answer per sync, and the `since` each asked from."""
+
+    def __init__(self, *answers):
+        self.answers, self.asked = list(answers), []
+
+    def __call__(self, full_name, since):
+        self.asked.append((full_name, since))
+        return self.answers.pop(0) if self.answers else []
+
+
+def test_a_branch_github_deleted_before_a_sync_saw_it_is_recovered_from_its_pull_request(tmp_path, up):
+    """826f2adf (the first study, S6) began "create a new worktree from the branch `classifier-not-enough-data`": PR
+    #114's branch, merged and deleted before the mirror kept what it saw, so its snapshot had no such branch. GitHub
+    keeps every pull request's head under refs/pull/<N>/head, and its listing names the branch."""
+    up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "checkout", "-q", "-b", "feature")
+    design = up.commit("docs/design.md", 1_790_001_000)
+    tip = up.commit("src/b.rs", 1_790_009_000)  # the session's own work, after it began
+    git(up.dir, "update-ref", "refs/pull/114/head", tip)
+    git(up.dir, "checkout", "-q", "main")
+    git(up.dir, "branch", "-q", "-D", "feature")
+
+    listed = Pulls([Pull(114, "feature", True, 1_790_020_000, 1_790_020_000)])
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    assert mirrors.sync([up.repo("acme/router")], pulls=listed)[0][1] is None
+    ((name, since),) = listed.asked
+    assert name == "acme/router" and since == pytest.approx(time.time() - BACKFILL_S, abs=60), "the backfill"
+    mirror = mirrors.named("acme/router")
+    assert mirror.branches()["feature"] == "refs/pull/114/head"
+    assert image.tips_at(mirror, 1_790_005_000)["feature"] == design, "wound back to the session's start"
+    assert mirrors.tip_at(mirror, "feature", 1_790_005_000) == design
+
+    assert mirrors.sync([up.repo("acme/router")], pulls=listed)[0][1] is None
+    assert listed.asked[1] == ("acme/router", 1_790_020_000), "from the newest update the last listing read"
+    assert mirrors.named("acme/router").branches()["feature"] == "refs/pull/114/head", "kept by listings after"
+
+
+def test_a_name_two_pull_requests_used_is_the_one_whose_pull_request_closed_first_after_the_start(tmp_path, up):
+    """worktree-decision-warmth was PR #18's branch, then PR #20's. A session gets the one whose pull request closed
+    first at or after it began: the one open then, or else the one whose branch was pushed before its pull request
+    was opened. A session after both, or a read with no time, gets the last to close."""
+    up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "checkout", "-q", "-b", "x")
+    first = up.commit("src/b.rs", 1_790_001_000)
+    git(up.dir, "update-ref", "refs/pull/18/head", first)
+    git(up.dir, "checkout", "-q", "main")
+    git(up.dir, "branch", "-q", "-D", "x")
+    git(up.dir, "checkout", "-q", "-b", "x")
+    second = up.commit("src/c.rs", 1_790_005_000)  # pushed; its pull request opened at 1_790_006_000
+    git(up.dir, "update-ref", "refs/pull/20/head", second)
+    git(up.dir, "checkout", "-q", "main")
+    git(up.dir, "branch", "-q", "-D", "x")
+
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    listed = Pulls(
+        [Pull(18, "x", True, 1_790_002_000, 1_790_002_000)], [Pull(20, "x", True, 1_790_008_000, 1_790_008_000)]
+    )
+    mirrors.sync([up.repo("acme/router")], pulls=listed)
+    mirrors.sync([up.repo("acme/router")], pulls=listed)
+    mirror = mirrors.named("acme/router")
+    assert image.tips_at(mirror, 1_790_001_500)["x"] == first, "PR #18 open then"
+    assert image.tips_at(mirror, 1_790_005_500)["x"] == second, "PR #20's branch, pushed before PR #20 opened"
+    assert image.tips_at(mirror, 1_790_009_000)["x"] == second
+    assert mirror.branches()["x"] == "refs/pull/20/head"
+
+
+def test_a_pull_request_from_a_fork_or_for_a_branch_the_mirror_has_records_nothing(tmp_path, up):
+    """Only a branch GitHub no longer has, of which no sync kept a record, and only from the repo itself: a fork's
+    branch name is another repo's."""
+    up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "checkout", "-q", "-b", "live")
+    on_live = up.commit("src/b.rs", 1_790_001_000)
+    git(up.dir, "checkout", "-q", "main")
+    git(up.dir, "branch", "gone")
+    for n in (1, 2, 3):
+        git(up.dir, "update-ref", f"refs/pull/{n}/head", on_live)
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    mirrors.sync([up.repo("acme/router")])
+    mirrors.sync([up.repo("acme/router")])  # seen/gone recorded
+    git(up.dir, "branch", "-q", "-D", "gone")
+
+    listed = Pulls(
+        [
+            Pull(1, "live", True, 1_790_002_000, None),
+            Pull(2, "gone", True, 1_790_002_000, 1_790_002_000),
+            Pull(3, "theirs", False, 1_790_002_000, 1_790_002_000),
+            Pull(4, "headless", True, 1_790_002_000, 1_790_002_000),  # no refs/pull/4/head in the mirror
+        ]
+    )
+    mirrors.sync([up.repo("acme/router")], pulls=listed)
+    branches = mirrors.named("acme/router").branches()
+    assert (branches["live"], branches["gone"]) == ("refs/heads/live", "refs/tuneloop/seen/gone")
+    assert "theirs" not in branches and "headless" not in branches
+    assert mirrors.named("acme/router").recovered() == {}
+
+
+def test_a_recovered_name_git_cant_hold_beside_another_branch_gives_way(tmp_path, up):
+    """`fix` recovered while `fix/x` is GitHub's, or `release` and `release/1.2` both recovered: a checkout can't hold
+    origin/fix and origin/fix/x, so building any of the repo's session snapshots would fail (PR #152 review). A
+    branch GitHub has or a sync recorded wins, as `remember_branches` has it; of two recovered, the later to close."""
+    up.commit("src/a.rs", 1_790_000_000)
+    for n, branch in ((1, "fix"), (2, "release"), (3, "release/1.2")):
+        git(up.dir, "checkout", "-q", "-b", branch)
+        git(up.dir, "update-ref", f"refs/pull/{n}/head", up.commit(f"src/{n}.rs", 1_790_000_000 + n))
+        git(up.dir, "checkout", "-q", "main")
+        git(up.dir, "branch", "-q", "-D", branch)
+    git(up.dir, "branch", "fix/x")
+    listed = Pulls(
+        [
+            Pull(1, "fix", True, 1_790_005_000, 1_790_001_000),
+            Pull(2, "release", True, 1_790_005_000, 1_790_002_000),
+            Pull(3, "release/1.2", True, 1_790_005_000, 1_790_003_000),
+        ]
+    )
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    mirrors.sync([up.repo("acme/router")], pulls=listed)
+    mirror = mirrors.named("acme/router")
+    assert set(mirror.recovered()) == {"fix", "release", "release/1.2"}, "kept, in case the other goes"
+    branches = mirror.branches()
+    assert branches["fix/x"] == "refs/heads/fix/x" and "fix" not in branches
+    assert branches["release/1.2"] == "refs/pull/3/head" and "release" not in branches
+    assert "fix" not in image.tips_at(mirror, 1_790_009_000)
+
+
+def test_pull_requests_github_wont_list_leave_the_mirror_synced_and_say_so(tmp_path, up):
+    tip = up.commit("src/a.rs", 1_790_000_000)
+
+    def refused(full_name, since):
+        raise GitHubError("403: Resource not accessible by integration")
+
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    ((_, error),) = mirrors.sync([up.repo("acme/router")], pulls=refused)
+    assert "pull requests" in str(error) and "403" in str(error)
+    assert mirrors.named("acme/router").full_sha("main") == tip
+    listed = Pulls()
+    mirrors.sync([up.repo("acme/router")], pulls=listed)
+    assert listed.asked[0][1] == pytest.approx(time.time() - BACKFILL_S, abs=60), "the backfill, still to do"
 
 
 def test_syncing_mirrors_every_repo_and_says_which_would_not_clone(tmp_path):

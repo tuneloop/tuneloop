@@ -56,13 +56,17 @@ def mirror(
     repos = app.repos(token)
     mirrors = Mirrors(settings.mirror_dir, org, token.token)
     lines = [f"{org}: the GitHub App reaches {len(repos)} repo(s)"]
-    for repo, error in mirrors.sync(repos):
+    for repo, error in mirrors.sync(repos, pulls=lambda name, since: app.pulls(token, name, since)):
         if error is not None:
-            lines.append(f"  {repo.full_name}  not mirrored: {error}")
+            lines.append(f"  {repo.full_name}  {error}")
             continue
         m = mirrors.named(repo.full_name)
         branch = m.default_branch() or repo.default_branch
-        lines.append(f"  {repo.full_name}  {branch} at {m.full_sha(branch) or '(empty)'}  {m.path}")
+        recovered = len(m.recovered())
+        lines.append(
+            f"  {repo.full_name}  {branch} at {m.full_sha(branch) or '(empty)'}  {m.path}"
+            f"  {recovered} deleted branch(es) recovered from pull requests"
+        )
     if commit:
         held = mirrors.holding(commit)
         lines.append(f"{commit} is {held[1]}, in {held[0].name}" if held else f"{commit}: no mirrored repo holds it")

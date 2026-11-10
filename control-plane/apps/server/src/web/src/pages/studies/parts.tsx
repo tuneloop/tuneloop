@@ -34,6 +34,7 @@ export const FLAGS: Record<string, { short: string; long: string }> = {
   unreplayable: { short: 'calls left out', long: "Calls the replay can't take, left out" },
   still_wrong: { short: 'still wrong', long: 'Files it works on that are still wrong' },
   start_missing: { short: 'no start', long: "Its start commit isn't in the sandbox" },
+  missing_ref: { short: 'missing ref', long: 'Refs its git commands name that its snapshot lacks' },
 }
 
 export const flagName = (kind: string, size: 'short' | 'long' = 'short') => FLAGS[kind]?.[size] ?? kind

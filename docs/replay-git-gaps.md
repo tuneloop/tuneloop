@@ -1,10 +1,11 @@
 # Replay: git state it can't rebuild
 
-Status (2026-11-09): the known gaps in how task replay handles git, after PR #132
-(AL-196). These come from reading the code and from the first prod smoke test's
-cells (2026-11-05/06). #132's commit and push handling is covered by unit tests,
-and the planner was run on a real session's document. No session's driver has
-run end to end in Docker with it yet.
+Status (2026-11-10): the known gaps in how task replay handles git, after PR #132
+(AL-196) and AL-214 (deleted branches from their pull requests). These come
+from reading the code and from the first prod smoke test's cells
+(2026-11-05/06). #132's commit and push handling is covered by unit tests, and
+the planner was run on a real session's document. No session's driver has run
+end to end in Docker with it yet.
 
 Replay touches git in three places, and each has its own gaps:
 
@@ -19,16 +20,45 @@ and the start gate (section 2) doesn't notice.
 
 Commit contents are mostly there. What's wrong or missing is the names that point at them.
 
-- **Short-lived deleted branches are lost.** The mirror knows only GitHub's
-  current branches. Since #127 it keeps each branch's last-seen tip under
-  `refs/tuneloop/seen/` (`mirror.SEEN`). Since AL-200 the mirror is on a
-  persistent volume, and every installed organization syncs in the background
-  every `mirror_every_s` (10 minutes; `worker.GitHub.keep_synced`). Lost still:
-  - a branch made and deleted between two syncs;
-  - a branch deleted before the first sync on the persistent volume.
+- **Deleted branches.** The mirror knows only GitHub's current branches. Since
+  #127 it keeps each branch's last-seen tip under `refs/tuneloop/seen/`
+  (`mirror.SEEN`). Since AL-200 the mirror is on a persistent volume, and every
+  installed organization syncs in the background every `mirror_every_s` (10
+  minutes; `worker.GitHub.keep_synced`).
 
-  The only recovery for those is `plan.shown_refs`. It works when the session's
-  own output printed the branch's commit and the mirror still holds that commit.
+  A branch no sync saw (made and deleted between two syncs, or deleted before
+  the first sync on the persistent volume) is recovered from its pull request
+  since AL-214. Each sync lists the repo's pull requests in every state,
+  updated since the last listing, through the installation's API
+  (`github.App.pulls`, sorted by update, at most 10 pages, so 1,000 pull
+  requests per sync). The first listing goes back 90 days (`mirror.BACKFILL_S`)
+  and is the backfill. For a pull request from the repo itself (not a fork),
+  whose branch GitHub no longer has and no sync recorded under SEEN, its number
+  and close time go in `tuneloop-pulls.json` in the mirror. `Mirror.branches`
+  then names the branch at `refs/pull/<N>/head`, which the mirror fetches, and
+  `tips_at` winds it back to the session's start. A file and not a ref because
+  a name several pull requests used needs each one's close time. The session
+  gets the first to close at or after its start (`mirror.pull_at`): the one open
+  then, or the one whose branch was pushed before its pull request opened, as
+  826f2adf's was. A session after them all gets the last.
+
+  Lost still:
+  - a branch that was never pushed, or was deleted with no pull request;
+  - a pull request beyond a listing's 10 pages, or last updated more than 90
+    days before the mirror's first listing;
+  - a deleted branch whose name a later branch reuses once a sync has seen the
+    later one: the SEEN record wins for every session;
+  - a recovered name a checkout can't hold beside another branch (`fix` beside
+    `fix/x`): the branch GitHub has or a sync recorded wins, and of two
+    recovered, the one whose pull request closed later;
+  - a pull request whose branch was force-pushed or rebased after the session
+    started: `refs/pull/<N>/head` is its last head, and winding back by commit
+    date may miss the tip the developer had (the same gap `tips_at` has for
+    live branches).
+
+  For those, `plan.shown_refs` recovers a branch when the session's own output
+  printed its commit and the mirror still holds that commit. A study's prep
+  flags what is still missing (`missing_ref`, below).
 - **`origin/*` is GitHub's view, not the developer's.** `image.tips_at` winds each
   branch back to the session's start by commit date (`rev-list --first-parent
   --before`). That is wrong after a force-push or rebase, or when a commit was
@@ -43,7 +73,15 @@ Commit contents are mostly there. What's wrong or missing is the names that poin
 - **No tags.** The checkout is fetched with `--no-tags`, and nothing copies `refs/tags`,
   so `git describe`, `git show v1.2` and `git log v1..` all fail.
 - **Commits reachable only from `refs/pull/*`**, or from a deleted branch whose
-  history never reached the default branch, are missing.
+  history never reached the default branch, are missing, unless the branch is
+  recovered from its pull request (above).
+- **Flagged, not fixed, for a study's sessions** (AL-214). When a session's own
+  git command succeeded when it was recorded, but failed in the prep's replay
+  with git's words for a ref it lacks ("invalid reference: X", "unknown
+  revision", and so on), the session's reference gets a `missing_ref` flag that
+  names the refs (`snapshot.missing_refs`). A `git checkout X` pathspec error
+  counts only when X is checkout's only argument and the line has no ` -- `,
+  because git says the same of a missing file.
 
 Every commit reachable from the start commit or from a branch tip at the session's start is
 in the sandbox, file contents included. The checkout is not a partial clone, so

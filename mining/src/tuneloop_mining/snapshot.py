@@ -298,6 +298,45 @@ _WRITES = ("edit", "write", "patch", "program")
 _LABEL = ("checkout", "branch", "from", "base", "files")
 
 
+# What git says of a ref it doesn't have (2.39), by the commands that say it: `missing_refs` reads the name.
+_MISSING_REF = [
+    re.compile(r"invalid reference: (\S+)"),  # worktree add, switch, switch -c, checkout <ref> -- <path>
+    re.compile(r"ambiguous argument '([^']+)': unknown revision"),  # log, diff, rev-list, rev-parse, reset
+    re.compile(r"'([^']+)' is not a commit and a branch '[^']+' cannot be created from it"),  # checkout -b
+    re.compile(r"not a valid object name: '([^']+)'"),  # branch <new> <ref>, worktree add -b
+    re.compile(r"merge: (\S+) - not something we can merge"),
+    re.compile(r"invalid upstream '([^']+)'"),  # rebase
+    re.compile(r"invalid object name '([^']+)'"),  # show <ref>:<path>
+    re.compile(r"bad revision '([^']+)'"),  # cherry-pick
+]
+# `git checkout <branch>`'s words, which `git checkout <file>` says of a file too.
+_PATHSPEC = re.compile(r"pathspec '([^']+)' did not match any file\(s\) known to git")
+
+
+def missing_refs(recs: list[dict]) -> tuple[list[str], list[dict]]:
+    """(the refs the session's own git commands named and its replay lacked, the steps that named them): each git
+    command that succeeded when recorded and failed replayed (diverged, a nonzero exit), with git's words for a ref
+    it doesn't have (`_MISSING_REF`). `git checkout <x>`'s pathspec error counts only when `x` is checkout's one
+    argument and the line has no ` -- `: the same words name a file, and `git checkout a.py` (a file put back)
+    still reads as a branch."""
+    names, steps = [], []
+    for r in recs:
+        command, out = r.get("command") or "", r.get("out") or ""
+        if r["kind"] != "shell" or r["status"] != "diverged" or not r.get("rc") or not re.search(r"\bgit\b", command):
+            continue
+        found = [m for p in _MISSING_REF for m in p.findall(out)]
+        found += [
+            m
+            for m in _PATHSPEC.findall(out)
+            if " -- " not in command
+            and re.search(rf"\bcheckout(?:\s+-\S+)*\s+['\"]?{re.escape(m)}['\"]?(?=[ \t]*(?:$|[\n;&|)]))", command)
+        ]
+        if found:
+            steps.append(r)
+            names += [m for m in found if m not in names]
+    return names, steps
+
+
 def _steps(recs: list[dict]) -> list[dict]:
     return [{k: r[k] for k in ("n", "turn", "kind", "path", "why", "command") if r.get(k) is not None} for r in recs][
         :_FLAG_STEPS
@@ -384,6 +423,13 @@ def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None) -> d
         flags.append({"kind": "misfit", "why": _misfit_why(misfits, of), "steps": _steps(misfits)})
     if wrong:
         flags.append({"kind": "still_wrong", "why": _wrong_why(wrong, of), "files": wrong})
+    if task_type is None and (missing := missing_refs(recs))[0]:
+        names, steps = missing
+        why = (
+            f"{len(names)} ref{'s' * (len(names) != 1)} the session's git commands name "
+            f"{'are' if len(names) != 1 else 'is'} not in its snapshot: {', '.join(names)}"
+        )
+        flags.append({"kind": "missing_ref", "why": why, "refs": names, "steps": _steps(steps)})
     patch = ran["task"].get("reference.patch", b"").decode(errors="replace")
     reference, ev = None, None
     if task_type is None:

@@ -54,10 +54,10 @@ def _git(repo: Path, *args: str, env: dict | None = None, check: bool = True) ->
 
 def tips_at(mirror: Mirror, started: float) -> dict[str, str]:
     """Each branch where it stood when the session started, one GitHub
-    deleted since included (`Mirror.branches`); a branch made later is left
-    out."""
+    deleted since included (`Mirror.branches`, which picks a reused name's
+    pull request by the start); a branch made later is left out."""
     out = {}
-    for branch, ref in mirror.branches().items():
+    for branch, ref in mirror.branches(started).items():
         tip = mirror.git("rev-list", "-1", "--first-parent", f"--before={int(started)}", ref).strip()
         if tip:
             out[branch] = tip
