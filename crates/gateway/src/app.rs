@@ -1336,6 +1336,10 @@ async fn proxy(
     // seconds would re-probe an exhausted five-hour window three hundred times. An R7
     // refusal generated here carries no upstream headers, reads as `None`, and
     // lands on the configured value — as does every Bedrock 503.
+    //
+    // The organization's value, not `routing`'s, on a draft's request too: the
+    // memo is shared with every developer on the organization, and the writer
+    // parks a model for the organization's value on every other path.
     let now = now_ms();
     let cooldown = cooldown_ms(
         recovers_at_ms(
@@ -1343,7 +1347,7 @@ async fn proxy(
             &refused.captured.response_body,
         ),
         now,
-        routing.health_cooldown_ms,
+        key.org.health_cooldown_ms(),
     );
     // Whose quota this refusal is about. A subscription 429 belongs to the
     // caller whose credential was forwarded and to nobody else -- and since the
@@ -6361,20 +6365,45 @@ providers:
         tokio::task::JoinHandle<std::io::Result<()>>,
         tokio::sync::mpsc::Receiver<crate::capture::Captured>,
     ) {
+        let draft = serde_json::json!({
+            "model_id": DRAFT_ID,
+            "default": ["b/m"],
+            "rank_prices": {"b/m": 1.0},
+        });
+        let (app, asked, server, records, _) = draft_app_over(StatusCode::OK, draft).await;
+        (app, asked, server, records)
+    }
+
+    /// The draft app, with `a` answering `a_status`, the draft's routing
+    /// block given, and the health memo handed back.
+    async fn draft_app_over(
+        a_status: StatusCode,
+        draft: serde_json::Value,
+    ) -> (
+        Router,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        tokio::sync::mpsc::Receiver<crate::capture::Captured>,
+        Arc<LocalHealth>,
+    ) {
         let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-        let answer = |who: &'static str, asked: Arc<std::sync::Mutex<Vec<String>>>| {
-            post(move || async move {
-                asked.lock().unwrap().push(who.into());
-                axum::Json(serde_json::json!({
-                    "id": "msg", "type": "message", "role": "assistant",
-                    "content": [], "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 1, "output_tokens": 1},
-                }))
-            })
-        };
+        let answer =
+            |who: &'static str, status: StatusCode, asked: Arc<std::sync::Mutex<Vec<String>>>| {
+                post(move || async move {
+                    asked.lock().unwrap().push(who.into());
+                    (
+                        status,
+                        axum::Json(serde_json::json!({
+                            "id": "msg", "type": "message", "role": "assistant",
+                            "content": [], "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 1, "output_tokens": 1},
+                        })),
+                    )
+                })
+            };
         let stub = Router::new()
-            .route("/a/v1/messages", answer("a", asked.clone()))
-            .route("/b/v1/messages", answer("b", asked.clone()));
+            .route("/a/v1/messages", answer("a", a_status, asked.clone()))
+            .route("/b/v1/messages", answer("b", StatusCode::OK, asked.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move { axum::serve(listener, stub).await });
@@ -6390,12 +6419,7 @@ providers:
             .clone()
             .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
-        let routing: Routing = serde_json::from_value(serde_json::json!({
-            "model_id": DRAFT_ID,
-            "default": ["b/m"],
-            "rank_prices": {"b/m": 1.0},
-        }))
-        .expect("a routing block");
+        let routing: Routing = serde_json::from_value(draft).expect("a routing block");
         let draft = crate::orgs::Draft {
             id: "x7k2m9qd".into(),
             key_id: "k_mining".into(),
@@ -6424,6 +6448,7 @@ providers:
             identity(DEVELOPER_KEY, "k_developer"),
         ]);
         let (capture, records) = crate::capture::for_test();
+        let health = Arc::new(LocalHealth::new());
         let app = router(AppState {
             orgs: Orgs::of_one(TENANT, org),
             pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
@@ -6431,11 +6456,43 @@ providers:
             client: crate::client::build(),
             keys,
             capture: Some(capture),
-            health: Arc::new(LocalHealth::new()),
+            health: health.clone(),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
             blobs: None,
         });
-        (app, asked, server, records)
+        (app, asked, server, records, health)
+    }
+
+    /// The health memo is the organization's, shared with every developer on
+    /// it, so how long a refusal parks a model is the organization's number on
+    /// every path. A draft's own `health_cooldown_ms` does not reach it: the
+    /// failover would otherwise park a shared model for the draft's time,
+    /// while the writer parks it for the organization's.
+    #[tokio::test]
+    async fn a_drafts_failover_parks_a_model_for_the_organizations_cooldown() {
+        let draft = serde_json::json!({
+            "model_id": DRAFT_ID,
+            "default": ["a/m", "b/m"],
+            "rank_prices": {"a/m": 1.0, "b/m": 1.0},
+            "health_cooldown_ms": 1_234,
+        });
+        let (app, asked, server, _records, health) =
+            draft_app_over(StatusCode::TOO_MANY_REQUESTS, draft).await;
+
+        assert_eq!(ask_on(&app, MINING_KEY, DRAFT_ID).await, StatusCode::OK);
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            ["a", "b"],
+            "it failed over"
+        );
+        assert!(
+            health.is_down(
+                &health_key(CredentialScope::Shared, "a/m"),
+                now_ms() + 30_000
+            ),
+            "parked for the organization's minute, not the draft's 1.2 seconds"
+        );
+        server.abort();
     }
 
     /// The record names the draft, which is what puts the shadow's observe in

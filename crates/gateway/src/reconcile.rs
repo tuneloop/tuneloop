@@ -368,8 +368,14 @@ fn build(
     // one organization instead of stopping the process.
     config.check_models(&registry).map_err(|e| e.to_string())?;
 
-    let classifier = match (&routing, &config.classifier) {
-        (Some(_), Some(configured)) => {
+    let drafts = build_drafts(org_id, drafts, &config.signals(), &registry);
+
+    // Built for anything that routes: the published routing, or a served
+    // draft, which routes with this classifier and has none of its own. With
+    // neither, nothing would ask it.
+    let routes = routing.is_some() || !drafts.served().is_empty();
+    let classifier = match &config.classifier {
+        Some(configured) if routes => {
             let resolved = registry
                 .resolve_for_classifier(&configured.model)
                 .map_err(|e| {
@@ -405,7 +411,6 @@ fn build(
         _ => None,
     };
 
-    let drafts = build_drafts(org_id, drafts, &config.signals(), &registry);
     Ok(OrgRuntime {
         version: Some(version),
         registry,
@@ -973,6 +978,42 @@ mod tests {
             served_drafts(&orgs),
             ["r3p0r3p0"],
             "`repo` is not a seed signal, so only the organization's list knows it"
+        );
+    }
+
+    /// A draft routes with the organization's classifier, so a configuration
+    /// that classifies routes through drafts alone gets one: without it a
+    /// draft's rule on an `llm` signal never fires, and every candidate in a
+    /// study lands on its default list. With nothing routing at all, still
+    /// none, since nothing would ask.
+    #[tokio::test]
+    async fn a_classifier_is_built_when_only_drafts_route() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let mut classifying = snapshot_of(ORG, 1, &["claude-opus-5", "claude-haiku-4-5"]);
+        classifying.compiled["classifier"] = serde_json::json!({ "model": "claude-haiku-4-5" });
+
+        let unrouted = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![classifying.clone()],
+            keys: Some(vec![identity(ORG)]),
+            ..Default::default()
+        };
+        assert_eq!(pass(&unrouted, &orgs, &keys).await.loaded, 1);
+        assert!(orgs.runtime(ORG).unwrap().classifier.is_none());
+
+        let drafted = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![classifying],
+            keys: Some(vec![identity(ORG)]),
+            drafts: vec![draft("x7k2m9qd", &["claude-opus-5"])],
+            ..Default::default()
+        };
+        pass(&drafted, &orgs, &keys).await;
+        assert_eq!(served_drafts(&orgs), ["x7k2m9qd"]);
+        assert!(
+            orgs.runtime(ORG).unwrap().classifier.is_some(),
+            "the draft asks the organization's classifier"
         );
     }
 

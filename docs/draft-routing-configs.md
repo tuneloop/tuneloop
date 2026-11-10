@@ -197,6 +197,13 @@ Where the code decided something this design did not say.
   `lacks_data` (`PendingRecheck::start` takes the draft id). `/v1/route` still
   ranks against the published routing. It serves developers' statuslines,
   and replays have none.
+- **A draft's `health_cooldown_ms` is ignored.** The health memo is shared
+  with every developer in the organization, so a refusal parks a model for
+  the organization's cooldown on every path, a draft's failover included.
+- **The classifier is built when a draft routes**, not only when the
+  published configuration does. A draft routes with the organization's
+  classifier, so without it a draft's rule on an `llm` signal would never
+  fire.
 - **A draft request with no session** has no partition
   (`capture::partition`). The request path never probes for it, since it has
   no pin, and the shadow neither probes nor writes, so its `cache_warmth` is
