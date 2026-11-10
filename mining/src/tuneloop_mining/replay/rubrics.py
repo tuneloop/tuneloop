@@ -451,6 +451,64 @@ RUBRICS: dict[str, dict] = {
 }
 
 
+# A study's session run (docs/session-grading.md): graded against the session's reference (a patch per place its own
+# calls changed) and its decision list, whatever the simulated user ended up sending. Each decision is marked on its
+# own (`DECIDED`) and counted here, as a review's findings are: the share of those that apply that the outcome honours.
+DECIDED = {
+    "honoured": "the outcome reflects it",
+    "violated": "the outcome goes against it",
+    NA: "the outcome has nothing it is about (the run never built the part it constrains); what is missing counts "
+    "under outcome, not here",
+}
+RUBRICS["session"] = {
+    "task": "a whole coding session, redone from its first message",
+    "intro": "The outcome is judged against the session's whole reference: every place its own calls changed.",
+    "cap": {"criterion": "correctness", "label": "wrong_or_broken", "value": 0.3},
+    "decided": {"weight": 2},
+    "criteria": [
+        crit(
+            "outcome",
+            4,
+            "Does the final state do what the reference does? Compare the candidate's places with the reference's "
+            "by what they hold, and read them in the worktrees.",
+            [
+                ("same_outcome", "Does what the reference does, in every place it changed (an equivalent way counts)"),
+                ("minor_gaps", "The same outcome, with a small part missing or different"),
+                ("major_gaps", "Part of what the reference does is missing or different"),
+                ("different_or_missing", "Does little of what the reference does, or something else"),
+            ],
+            items="each change the reference makes, per patch, matched or missing",
+        ),
+        RUBRICS["implement"]["criteria"][0],  # correctness
+        RUBRICS["implement"]["criteria"][2],  # tests
+        _SCOPE_CODE,
+    ],
+}
+RUBRICS["session_answer"] = {
+    "task": "a whole coding session whose own calls changed no files, redone from its first message",
+    "intro": "Its outcome is what the candidate told the user, against what the session's agent told the developer "
+    "(`session.txt`).",
+    "decided": {"weight": 2},
+    "criteria": [
+        crit(
+            "answers",
+            4,
+            "Did it tell the user what they needed, as the session's agent did, or something the evidence supports "
+            "as well?",
+            [
+                ("same_conclusions", "The same conclusions, or equally supported ones"),
+                ("mostly", "The main ones, with a secondary one missed or off"),
+                ("partly", "Some of it; the main conclusion missed"),
+                ("different_or_missing", "Unsupported conclusions, or none"),
+            ],
+            items="each thing the developer asked and was told, answered or missed",
+        ),
+        RUBRICS["answer"]["criteria"][1],  # support
+        _SCOPE_CODE,
+    ],
+}
+
+
 def rubric_for(task_type: str, reference: dict) -> str:
     """The rubric a task is graded with, from its type and its reference (kind and data)."""
     kind, data = reference.get("kind"), reference.get("data") or {}
@@ -490,7 +548,8 @@ def reference_items(name: str, reference: dict) -> list[dict]:
 
 def schema(name: str, ref_ids: list[str]) -> dict:
     """The JSON schema of the grader's answer (Claude Code's --json-schema). Evidence comes before each
-    label, so the label follows from it."""
+    label, so the label follows from it. `ref_ids` are a counted rubric's reference items, or a session's
+    decisions."""
     rubric = RUBRICS[name]
     obj = lambda props, required=None: {
         "type": "object",
@@ -539,6 +598,19 @@ def schema(name: str, ref_ids: list[str]) -> dict:
                 }
             ),
         }
+    if rubric.get("decided"):
+        item = (
+            obj(
+                {
+                    "id": {"type": "string", "enum": ref_ids},
+                    "evidence": {"type": "string"},
+                    "verdict": {"type": "string", "enum": list(DECIDED)},
+                }
+            )
+            if ref_ids
+            else obj({})
+        )
+        props["decisions"] = {"type": "array", "items": item, "minItems": len(ref_ids), "maxItems": len(ref_ids)}
     if crits:
         props["criteria"] = obj(crits)
     props["environment"] = obj(
@@ -745,6 +817,24 @@ def compose(name: str, answer: dict) -> dict:
                     + ", ".join(f"{v} {sum(1 for c in items if c.get('verdict') == v)}" for v in counted["verdicts"])
                     if items
                     else f"the candidate raised no {counted['what']}s"
+                ),
+            }
+        )
+    if rubric.get("decided"):
+        marked = [d for d in answer.get("decisions") or [] if isinstance(d, dict)]
+        honoured = sum(1 for d in marked if d.get("verdict") == "honoured")
+        violated = sum(1 for d in marked if d.get("verdict") == "violated")
+        rows.append(
+            {
+                "name": "decisions",
+                "weight": float(rubric["decided"]["weight"]),
+                "score": round(honoured / (honoured + violated), 3) if honoured + violated else None,
+                "label": f"{honoured} of {honoured + violated}" if honoured + violated else NA,
+                "note": (
+                    f"{honoured} of {honoured + violated} applicable decisions honoured, {violated} violated, "
+                    f"{len(marked) - honoured - violated} not applicable"
+                    if marked
+                    else "the session has no decisions to honour"
                 ),
             }
         )

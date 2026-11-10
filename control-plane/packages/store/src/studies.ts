@@ -27,7 +27,7 @@ import { publishedSignals, type PoolSignal } from './datasets'
 import type { DB } from './db'
 import { githubConnection } from './github'
 import { newStudyConfigId, newStudyId } from './ids'
-import { HARNESSES, MAX_PARALLEL, planningOf } from './replay'
+import { FROM_SIDE, HARNESSES, MAX_PARALLEL, planningOf, ratingsOf, type CellCheck, type Ratings } from './replay'
 import {
   RoutingDraftRefused,
   draftBase,
@@ -50,7 +50,7 @@ import {
   type StudyRule,
 } from './study-rule'
 
-export type StudyStatus = 'selecting' | 'running' | 'done' | 'failed' | 'cancelled'
+export type StudyStatus = 'selecting' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
 
 /** A replay run's settings, without effort: a session's harness sends what it sends. */
 export interface StudySettings {
@@ -163,10 +163,50 @@ export interface StudyRunSummary {
   /** Why it stopped; an error's is its error, as a cell's is. */
   reason: string | null
   seconds: number | null
-  /** The candidate's calls, and the simulated user's and environment agent's together. */
-  costs: { agent: number; support: number }
+  /** The candidate's calls, the simulated user's and environment agent's together, and the grader's. */
+  costs: { agent: number; support: number; grade: number }
   /** How many times the harness ran: the first message, then each the simulated user sent. */
   agentRuns: number
+  /** Its grade (`study/grade.py`); null when it has none yet, or its grader gave no answer. */
+  score: number | null
+  verdict: string | null
+}
+
+/** One of a session's decisions (`study/decisions.py`), which every run of it is graded against. */
+export interface StudyDecision {
+  id: string
+  /** The turn of the session it was made in, as the grader's `session.txt` numbers them. */
+  turn: number | null
+  decided: string
+  made: 'unprompted' | 'reply'
+}
+
+/** One judge's verdict on a run, from its side: it was A or B, and the judge preferred it clearly, slightly, not at
+ *  all (`tie`), or the other (`slightly_other`, `clearly_other`). */
+export interface StudyRunComparison {
+  id: string
+  other: { config: string; label: string; run: string }
+  side: 'A' | 'B'
+  preference: string | null
+  criteria: Record<string, { preference: string | null; evidence: string | null }> | null
+  analysis: string | null
+  judgeModel: string
+}
+
+/** A config's own numbers over its graded runs: one per session. */
+export interface StudyConfigStat {
+  config: string
+  sessions: number
+  meanScore: number | null
+  costPerSession: number | null
+  secondsPerSession: number | null
+}
+
+/** What judging and rating a study's runs come to. */
+export interface StudyResults {
+  /** The latest ratings of its pool (`study:<id>`): {metric: {scope: {config: rating}}}, overall only. */
+  ratings: Ratings
+  stats: StudyConfigStat[]
 }
 
 /** One run, for its page: what it ran, how it ended, and what it kept (`replay/cell.py`). */
@@ -184,15 +224,23 @@ export interface StudyRunResult {
   stoppedReason: string | null
   error: string | null
   seconds: number | null
-  costs: { agent: number; support: number }
+  costs: { agent: number; support: number; grade: number }
+  score: number | null
+  verdict: string | null
+  /** The grade's gates and criteria, as a cell's are. */
+  checks: CellCheck[]
   startedAt: string | null
   finishedAt: string | null
   /** The study's support models. */
   settings: StudySettings
-  /** What the run kept: runs, simulator, environment, verifier, settings. */
+  /** What the run kept: runs, simulator, environment, verifier, settings, grade. */
   detail: Record<string, unknown>
   /** The names of its blobs; read one by name. */
   blobs: string[]
+  /** Its session's decisions, from its latest prep: what its grade marks. */
+  decisions: StudyDecision[]
+  /** The judge's verdicts on it against the study's other configs' runs of the session. */
+  comparisons: StudyRunComparison[]
 }
 
 export interface StudyListItem {
@@ -207,7 +255,7 @@ export interface StudyListItem {
   runs: number
   runsDone: number
   runsFailed: number
-  /** The runs' calls and the labelling, so far. */
+  /** The runs' calls (the candidate's, the support agents', the grader's), the judge's and the labelling, so far. */
   spentUsd: number
   createdAt: string
 }
@@ -230,6 +278,9 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   dropped: Record<string, number>
   /** From the kept sessions' own costs once there are any; else from the range's. */
   estimate: StudyEstimate
+  /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
+  judging: { comparisons: number; judged: number; failed: number; costUsd: number }
+  results: StudyResults
 }
 
 /** What the New study dialog is offered. */
@@ -527,6 +578,10 @@ interface StudyRow {
   runsDone: number
   runsFailed: number
   runCostUsd: string | number | null
+  comparisons: number
+  judged: number
+  judgeFailed: number
+  judgeCostUsd: string | number | null
 }
 
 const STUDY_COLUMNS = `
@@ -537,7 +592,8 @@ const STUDY_COLUMNS = `
   (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs,
   (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.kept)
     AS "sessionsKept",
-  r.runs, r.done AS "runsDone", r.failed AS "runsFailed", r.cost AS "runCostUsd"`
+  r.runs, r.done AS "runsDone", r.failed AS "runsFailed", r.cost AS "runCostUsd",
+  j.comparisons, j.judged, j.failed AS "judgeFailed", j.cost AS "judgeCostUsd"`
 
 const STUDY_FROM = `
   FROM studies s
@@ -545,9 +601,16 @@ const STUDY_FROM = `
     SELECT count(*)::int AS runs,
            count(*) FILTER (WHERE status = 'ok')::int AS done,
            count(*) FILTER (WHERE status = 'error')::int AS failed,
-           sum(coalesce(agent_cost_usd, 0) + coalesce(replay_cost_usd, 0)) AS cost
+           sum(coalesce(agent_cost_usd, 0) + coalesce(replay_cost_usd, 0) + coalesce(grade_cost_usd, 0)) AS cost
       FROM study_runs u WHERE u.org_id = s.org_id AND u.study_id = s.id
-  ) r ON true`
+  ) r ON true
+  LEFT JOIN LATERAL (
+    SELECT count(*) FILTER (WHERE status <> 'cancelled')::int AS comparisons,
+           count(*) FILTER (WHERE status = 'ok')::int AS judged,
+           count(*) FILTER (WHERE status = 'error')::int AS failed,
+           sum(coalesce(cost_usd, 0)) AS cost
+      FROM study_comparisons k WHERE k.org_id = s.org_id AND k.study_id = s.id
+  ) j ON true`
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
 
@@ -564,7 +627,7 @@ function listItem(row: StudyRow): StudyListItem {
     runs: row.runs,
     runsDone: row.runsDone,
     runsFailed: row.runsFailed,
-    spentUsd: Number(row.runCostUsd ?? 0) + Number(row.selectCostUsd),
+    spentUsd: Number(row.runCostUsd ?? 0) + Number(row.judgeCostUsd ?? 0) + Number(row.selectCostUsd),
     createdAt: iso(row.createdAt)!,
   }
 }
@@ -595,7 +658,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     id,
   ])
   if (!row) return undefined
-  const [configs, sessions, runs, counts, keptCost] = await Promise.all([
+  const [configs, sessions, runs, counts, keptCost, ratings, stats] = await Promise.all([
     db.all<{
       id: string
       role: 'baseline' | 'candidate'
@@ -660,6 +723,21 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept`,
       [orgId, id],
     ),
+    ratingsOf(db, orgId, `study:${id}`),
+    db.all<{
+      config: string
+      sessions: number
+      meanScore: string | number | null
+      costPerSession: string | number | null
+      secondsPerSession: string | number | null
+    }>(
+      // Over its graded runs: a run that ended in an error, or that no grader answered for, has no grade.
+      `SELECT config_id AS config, count(*)::int AS sessions, avg(score) AS "meanScore",
+              avg(agent_cost_usd) AS "costPerSession", avg(seconds) AS "secondsPerSession"
+         FROM study_runs WHERE org_id = $1 AND study_id = $2 AND status = 'ok' AND score IS NOT NULL
+        GROUP BY config_id ORDER BY avg(score) DESC, config_id`,
+      [orgId, id],
+    ),
   ])
   const byRun = new Map<string, Record<string, StudyRunSummary>>()
   for (const r of runs) {
@@ -698,8 +776,26 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       gradeUsd: support.gradeUsd,
       replayUsd: support.replayUsd,
     }),
+    judging: {
+      comparisons: row.comparisons,
+      judged: row.judged,
+      failed: row.judgeFailed,
+      costUsd: Number(row.judgeCostUsd ?? 0),
+    },
+    results: {
+      ratings,
+      stats: stats.map((x) => ({
+        config: x.config,
+        sessions: x.sessions,
+        meanScore: rounded(num(x.meanScore), 4),
+        costPerSession: rounded(num(x.costPerSession), 4),
+        secondsPerSession: rounded(num(x.secondsPerSession), 1),
+      })),
+    },
   }
 }
+
+const rounded = (x: number | null, n: number) => (x === null ? null : Math.round(x * 10 ** n) / 10 ** n)
 
 interface RunSummaryRow {
   id: string
@@ -709,12 +805,15 @@ interface RunSummaryRow {
   seconds: string | number | null
   agent: string | number | null
   support: string | number | null
+  grade: string | number | null
   agentRuns: number
+  score: number | null
+  verdict: string | null
 }
 
 /** A run's summary columns, from `study_runs` under the alias `r`. */
 const RUN_SUMMARY = `r.id, r.status, r.stopped_reason AS "stoppedReason", r.error, r.seconds,
-  r.agent_cost_usd AS agent, r.replay_cost_usd AS support,
+  r.agent_cost_usd AS agent, r.replay_cost_usd AS support, r.grade_cost_usd AS grade, r.score, r.verdict,
   coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(r.detail -> 'runs') = 'array' THEN r.detail -> 'runs' END), 0)
     AS "agentRuns"`
 
@@ -726,8 +825,10 @@ function runSummary(r: RunSummaryRow): StudyRunSummary {
     status: r.status,
     reason: r.status === 'error' ? (r.error ?? r.stoppedReason) : r.stoppedReason,
     seconds: num(r.seconds),
-    costs: { agent: Number(r.agent ?? 0), support: Number(r.support ?? 0) },
+    costs: { agent: Number(r.agent ?? 0), support: Number(r.support ?? 0), grade: Number(r.grade ?? 0) },
     agentRuns: r.agentRuns,
+    score: r.score === null ? null : Number(r.score),
+    verdict: r.verdict,
   }
 }
 
@@ -750,9 +851,13 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
       settings: StudySettings
       detail: Record<string, unknown> | null
       blobs: Record<string, string> | null
+      checks: CellCheck[] | null
+      decisions: StudyDecision[] | null
     }
   >(
-    `SELECT ${RUN_SUMMARY},
+    `SELECT ${RUN_SUMMARY}, r.checks,
+            (SELECT p.decisions FROM session_prep p WHERE p.org_id = r.org_id AND p.session_id = r.session_id
+              ORDER BY p.version DESC LIMIT 1) AS decisions,
             r.study_id AS "studyId", s.label AS "studyLabel", r.session_id AS "sessionId",
             x.first_prompt AS title, x.repo, r.harness, c.id AS "configId", c.role, c.label AS "configLabel",
             coalesce(c.model, d.routing ->> 'model_id') AS "servedAs", r.started_at AS "startedAt",
@@ -766,6 +871,44 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     [orgId, id],
   )
   if (!row) return undefined
+  const judged = await db.all<{
+    id: string
+    run_a: string
+    run_b: string
+    side_a: string
+    side_b: string
+    label_a: string
+    label_b: string
+    preference: string | null
+    criteria: StudyRunComparison['criteria']
+    analysis: string | null
+    judge_model: string
+  }>(
+    `SELECT j.id, j.run_a, j.run_b, j.side_a, j.side_b, a.label AS label_a, b.label AS label_b, j.preference,
+            j.criteria, j.analysis, j.judge_model
+       FROM study_comparisons j
+       JOIN study_configs a ON a.org_id = j.org_id AND a.study_id = j.study_id AND a.id = j.side_a
+       JOIN study_configs b ON b.org_id = j.org_id AND b.study_id = j.study_id AND b.id = j.side_b
+      WHERE j.org_id = $1 AND (j.run_a = $2 OR j.run_b = $2) AND j.status = 'ok'
+      ORDER BY j.finished_at, j.id`,
+    [orgId, id],
+  )
+  const comparisons = judged.map((c): StudyRunComparison => {
+    const mine = c.run_a === id ? 0 : 1
+    return {
+      id: c.id,
+      other:
+        mine === 0
+          ? { config: c.side_b, label: c.label_b, run: c.run_b }
+          : { config: c.side_a, label: c.label_a, run: c.run_a },
+      side: mine === 0 ? 'A' : 'B',
+      preference: c.preference ? (FROM_SIDE[c.preference]?.[mine] ?? null) : null,
+      criteria: c.criteria,
+      analysis: c.analysis,
+      judgeModel: c.judge_model,
+    }
+  })
+  const summary = runSummary(row)
   return {
     id: row.id,
     studyId: row.studyId,
@@ -779,12 +922,17 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     stoppedReason: row.stoppedReason,
     error: row.error,
     seconds: num(row.seconds),
-    costs: runSummary(row).costs,
+    costs: summary.costs,
+    score: summary.score,
+    verdict: summary.verdict,
+    checks: row.checks ?? [],
     startedAt: iso(row.startedAt),
     finishedAt: iso(row.finishedAt),
     settings: row.settings,
     detail: row.detail ?? {},
     blobs: Object.keys(row.blobs ?? {}),
+    decisions: Array.isArray(row.decisions) ? row.decisions : [],
+    comparisons,
   }
 }
 
@@ -880,13 +1028,18 @@ export async function cancelStudy(db: DB, orgId: string, id: string): Promise<bo
   return db.tx(async (tx) => {
     const study = await tx.get<{ base: string }>(
       `UPDATE studies SET status = 'cancelled', finished_at = now()
-        WHERE org_id = $1 AND id = $2 AND status IN ('selecting', 'running')
+        WHERE org_id = $1 AND id = $2 AND status IN ('selecting', 'running', 'judging')
         RETURNING base_draft_id AS base`,
       [orgId, id],
     )
     if (!study) return false
     await tx.run(
       `UPDATE study_runs SET status = 'cancelled', finished_at = now()
+        WHERE org_id = $1 AND study_id = $2 AND status = 'queued'`,
+      [orgId, id],
+    )
+    await tx.run(
+      `UPDATE study_comparisons SET status = 'cancelled', finished_at = now()
         WHERE org_id = $1 AND study_id = $2 AND status = 'queued'`,
       [orgId, id],
     )

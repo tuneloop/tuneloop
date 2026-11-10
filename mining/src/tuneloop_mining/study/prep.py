@@ -16,7 +16,10 @@ exists rather than a pipeline of its own:
   from the session snapshot, as a task's own calls are (`snapshot.py`), with
   nothing before it. What its calls changed is what a run is graded against.
   The gates that drop a task are flags here: the session is kept whatever
-  they say, so we learn how often each happens.
+  they say, so we learn how often each happens;
+- its decision list (`decisions.py`): the developer's choices, extracted by
+  the mining model from the session's conversation, which every run is graded
+  against too.
 
 There is no task snapshot: a run starts where the session did, and its
 candidate makes its own worktrees, branches and commits.
@@ -36,8 +39,8 @@ from ..session import Document, SpanError
 from ..spec import TaskSpec
 from ..start import Checkout
 
-# 2: the session's reference, replayed, with its gates as flags.
-VERSION = 2
+# 2: the session's reference, replayed, with its gates as flags; 3: the decision list.
+VERSION = 3
 
 
 def task_id(session_id: str) -> str:

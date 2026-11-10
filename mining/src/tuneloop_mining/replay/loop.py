@@ -5,11 +5,12 @@ holds a thread for an hour never stalls mining. Each pass claims a cell
 (`db.claim_cell`), runs it (`cell.run`) and writes what came of it, with its
 costs summed from the gateway's requests; with no cell waiting, it claims a
 comparison and judges it (`judging.judge_one`); with neither, a study's
-session run (`study/run.py`). Then it moves runs along: those whose cells
-have all ended to judging, and those with nothing left to judge to done, their
-pools rated (`judging.close`); and studies with no run left to done
-(`study.db.close_studies`). A cell, comparison or session run waiting on
-another worker's harness layer is handed back without spending an attempt.
+session run (`study/run.py`), then a study's comparison (`study/judging.py`).
+Then it moves runs along: those whose cells have all ended to judging, and
+those with nothing left to judge to done, their pools rated (`judging.close`);
+and studies the same way, from running to judging to done
+(`study.judging.close`). A cell, comparison or session run waiting on another
+worker's harness layer is handed back without spending an attempt.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import time
 from .. import db as mining_db
 from ..sealed import ConfigKey
 from ..study import db as study_db
+from ..study import judging as study_judging
 from ..study import prep as study_prep
 from ..study import run as study_run
 from . import cell as cell_mod
@@ -104,11 +106,16 @@ def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: in
                     claimed = study_db.claim_run(conn, study_prep.VERSION)
                     if claimed is not None:
                         print(study_run.run_one(ctx, claimed), flush=True)
+                    else:
+                        claimed = study_db.claim_comparison(conn)
+                        if claimed is not None:
+                            print(study_judging.judge_one(ctx, claimed), flush=True)
             for state, runs in close(conn).items():
                 for org, run_id in runs:
                     print(f"run {org} {run_id}: {state}", flush=True)
-            for org, study_id, state in study_db.close_studies(conn, study_prep.VERSION):
-                print(f"study {org} {study_id}: {state}", flush=True)
+            for state, studies in study_judging.close(conn, study_prep.VERSION).items():
+                for org, study_id in studies:
+                    print(f"study {org} {study_id}: {state}", flush=True)
             if claimed is None:
                 if once:
                     return

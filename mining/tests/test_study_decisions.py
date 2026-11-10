@@ -1,0 +1,103 @@
+"""A session's decision list (docs/session-grading.md, "The decision list"): the developer's choices in the prod
+session, extracted once at prep time by the mining model, from the session's conversation as the grader reads it."""
+
+import pytest
+
+from test_outside import Scripted
+from tuneloop_mining.messages import ModelError
+from tuneloop_mining.study import decisions
+
+ASKED = {"questions": [{"question": "Which store?", "options": [{"label": "sqlite"}, {"label": "postgres"}]}]}
+SESSION = {
+    "events": [
+        {"kind": "user", "requestId": "r0", "text": "before the session's first turn"},
+        {"kind": "user", "requestId": "r1", "text": "add a cache to the loader"},
+        {
+            "kind": "assistant",
+            "blocks": [
+                {"type": "thinking", "thinking": "hidden"},
+                {"type": "text", "text": "Two ways: sqlite or postgres."},
+                {"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": ASKED},
+            ],
+        },
+        {
+            "kind": "user",
+            "blocks": [
+                {"type": "tool_result", "toolUseId": "q1", "content": 'User answered: "Which store?"="postgres"'}
+            ],
+        },
+        {
+            "kind": "assistant",
+            "blocks": [{"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "/a"}}],
+        },
+        {"kind": "user", "blocks": [{"type": "tool_result", "toolUseId": "r", "content": "the whole file"}]},
+        {
+            "kind": "assistant",
+            "blocks": [{"type": "tool_use", "id": "e", "name": "Edit", "input": {"file_path": "/s"}}],
+        },
+        {
+            "kind": "user",
+            "blocks": [
+                {
+                    "type": "tool_result",
+                    "toolUseId": "e",
+                    "isError": True,
+                    "content": "The user doesn't want to proceed with this tool use. The user said: not the schema",
+                }
+            ],
+        },
+        {"kind": "assistant", "isSidechain": True, "blocks": [{"type": "text", "text": "a subagent's own step"}]},
+        {"kind": "user", "requestId": "r2", "text": "<system-reminder>x</system-reminder>keep it in one file"},
+        {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}]},
+    ],
+    "toolCalls": [],
+}
+
+
+def test_the_conversation_numbers_the_developers_turns_and_keeps_their_answers_and_rejections():
+    text = decisions.conversation(SESSION, "r1")
+    assert text.split("\n\n") == [
+        "[turn 1] USER: add a cache to the loader",
+        "AGENT: Two ways: sqlite or postgres.",
+        f"AGENT ASKED (AskUserQuestion): {decisions.json.dumps(ASKED, ensure_ascii=False)}",
+        'USER ANSWERED: User answered: "Which store?"="postgres"',
+        "USER REJECTED the agent's Edit of /s: The user doesn't want to proceed with this tool use. The user said: "
+        "not the schema",
+        "[turn 2] USER: keep it in one file",
+        "AGENT: Done.",
+    ], "from the session's first turn; other tool calls, thinking and subagents' steps are left out"
+
+
+def test_a_long_agent_reply_is_cut_in_the_middle_for_the_extraction_and_kept_whole_for_the_grader():
+    long = {"events": [{"kind": "user", "requestId": "r1", "text": "go"}, {"kind": "assistant", "blocks": [
+        {"type": "text", "text": "a" * 5000 + "THE END"}]}]}  # fmt: skip
+    assert "THE END" in decisions.conversation(long, "r1", agent_clip=1000)
+    assert "characters cut" in decisions.conversation(long, "r1", agent_clip=1000)
+    assert "characters cut" not in decisions.conversation(long, "r1")
+
+
+def test_the_mining_model_lists_the_decisions_each_with_an_id_a_turn_and_how_it_was_made():
+    model = Scripted(
+        {
+            "decisions": [
+                {"turn": 1, "decided": "The cache is kept in postgres, not sqlite.", "made": "reply"},
+                {"turn": 1, "decided": "The schema is not changed.", "made": "unprompted"},
+                {"turn": 9, "decided": "Everything is in one file.", "made": "unprompted"},
+                {"turn": 2, "decided": " ", "made": "unprompted"},
+            ]
+        }
+    )
+    got = decisions.extract(model, SESSION, "r1")
+    assert got == [
+        {"id": "D1", "turn": 1, "decided": "The cache is kept in postgres, not sqlite.", "made": "reply"},
+        {"id": "D2", "turn": 1, "decided": "The schema is not changed.", "made": "unprompted"},
+        {"id": "D3", "turn": None, "decided": "Everything is in one file.", "made": "unprompted"},
+    ], "a turn the session doesn't have is unknown; one with nothing decided is left out"
+    (asked,) = model.asked
+    assert asked["tool"] == "decisions"
+    assert asked["context"] == [decisions.conversation(SESSION, "r1", agent_clip=decisions.AGENT_CLIP)]
+
+
+def test_a_model_that_gives_no_answer_fails_the_extraction():
+    with pytest.raises(ModelError):
+        decisions.extract(Scripted(ModelError("no answer")), SESSION, "r1")

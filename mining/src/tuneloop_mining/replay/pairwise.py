@@ -426,9 +426,9 @@ def scope_keys(x: dict) -> list[str]:
     return [x["task_type"]] + (["complexity:" + x["complexity"]] if x.get("complexity") else [])
 
 
-def ratings(judgments: list[dict], boot: int = 1000, seed: int = 7, scoped: bool = True) -> dict:
+def ratings(judgments: list[dict], boot: int = 1000, seed: int = 7, scoped: bool = True, anchor: str = ANCHOR) -> dict:
     """{scope: {elo, interval (5%-95% over resampled tasks), record {side: [wins, ties, losses]}, n, tasks}} overall
-    and (`scoped`) per task type and complexity (scope_keys)."""
+    and (`scoped`) per task type and complexity (scope_keys), the side `anchor` names rated 1000."""
     ok = [j for j in judgments if j.get("ok")]
     scopes = {"overall": ok}
     for key in sorted({k for j in ok for k in scope_keys(j)}) if scoped else ():
@@ -442,7 +442,7 @@ def ratings(judgments: list[dict], boot: int = 1000, seed: int = 7, scoped: bool
         games = [(j["A"]["model"], j["B"]["model"], a_score(j)) for j in js]
         if not games:
             continue
-        point = elo(bradley_terry(games))
+        point = elo(bradley_terry(games), anchor)
         by_task: dict[str, list] = defaultdict(list)
         for j, g in zip(js, games):
             by_task[j["task"]].append(g)
@@ -451,7 +451,7 @@ def ratings(judgments: list[dict], boot: int = 1000, seed: int = 7, scoped: bool
         for _ in range(boot):
             pick = [g for t in (rng.choice(tasks) for _ in tasks) for g in by_task[t]]
             if len({p for a, b, _ in pick for p in (a, b)}) == len(point):
-                for k, v in elo(bradley_terry(pick, iters=200)).items():
+                for k, v in elo(bradley_terry(pick, iters=200), anchor).items():
                     samples[k].append(v)
         record = {m: [0, 0, 0] for m in point}
         for a, b, s in games:
@@ -522,10 +522,17 @@ def mean_scores(cells: list[dict]) -> dict[str, dict[str, float]]:
     return {s: {m: round(sum(v) / len(v), 4) for m, v in ms.items()} for s, ms in acc.items()}
 
 
-def rated(judgments: list[dict], cells: list[dict], panel: list[str], boot: int = 1000) -> list[dict]:
+def rated(
+    judgments: list[dict],
+    cells: list[dict],
+    panel: list[str],
+    boot: int = 1000,
+    anchor: str = ANCHOR,
+    scoped: bool = True,
+) -> list[dict]:
     """A pool's ratings as `replay_ratings` rows: {metric, scope, ratings, comparisons, tasks, method}. The judge's
     comparisons (pairwise), the cells' own scores as synthetic matches (per-cell), and both in one fit (combined, the
-    headline)."""
+    headline). `anchor` names the side rated 1000; a study's pool is its baseline, rated overall only (`scoped`)."""
     synthetic = score_matches(cells)
     sets = {"pairwise": list(judgments), "per-cell": synthetic, "combined": list(judgments) + synthetic}
     versions = sorted({j.get("judge_version") for j in judgments if j.get("judge_version")})
@@ -537,7 +544,7 @@ def rated(judgments: list[dict], cells: list[dict], panel: list[str], boot: int 
     for metric in METRICS:
         if not sets[metric]:
             continue
-        method = {"model": "bradley-terry", "ties": "half", "anchor": ANCHOR, "bootstrap": boot, "prior": PRIOR}
+        method = {"model": "bradley-terry", "ties": "half", "anchor": anchor, "bootstrap": boot, "prior": PRIOR}
         if metric != "per-cell":
             method |= {
                 "judge_panel": panel,
@@ -548,7 +555,7 @@ def rated(judgments: list[dict], cells: list[dict], panel: list[str], boot: int 
             }
         if metric != "pairwise":
             method |= {"per_cell": "0.5 + (a - b) / 2"}
-        for scope, v in ratings(sets[metric], boot=boot).items():
+        for scope, v in ratings(sets[metric], boot=boot, scoped=scoped, anchor=anchor).items():
             out = {
                 m: {
                     "elo": e,

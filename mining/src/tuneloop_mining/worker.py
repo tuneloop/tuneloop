@@ -75,6 +75,7 @@ from .session import Document, SpanError, unix
 from .spec import SPEC_VERSION, Provenance, Reference, load_spec
 from .start import StartError, home_of, resolve
 from .study import db as study_db
+from .study import decisions as study_decisions
 from .study import pick as study_pick
 from .study import prep as study_prep
 
@@ -362,8 +363,9 @@ def prep_one(
 ) -> str:
     """A study's kept session prepped (`study/prep.py`): its session snapshot,
     then `draft.draft` over its whole main thread against it, kept as the
-    halves its runs read, then its reference, replayed from the snapshot. A
-    replay that doesn't finish fails the prep, to be tried again. A log line."""
+    halves its runs read, then its reference, replayed from the snapshot, and
+    its decision list. A replay that doesn't finish, or a mining model that
+    gives no list, fails the prep, to be tried again. A log line."""
     model_of = model_of or model_for_setup
     name = f"session prep {job.org_id} {job.session_id}"
 
@@ -443,6 +445,7 @@ def prep_one(
             blobs=blobs,
             labels={"tuneloop.dev/org": job.org_id},
         )
+        decided = study_decisions.extract(model, raw, cand.first_request_id)
     except snapshot.RunError as e:
         return fail(f"its replay did not finish: {e}")
     except (SpanError, ModelError) as e:
@@ -450,7 +453,15 @@ def prep_one(
     except Exception as e:
         return fail(f"{type(e).__name__}: {e}")
     if not study_db.finish_prep(
-        conn, job, status="ok", snapshot_key=session_key, sandbox=sandbox, host=host, error=None, reference=reference
+        conn,
+        job,
+        status="ok",
+        snapshot_key=session_key,
+        sandbox=sandbox,
+        host=host,
+        error=None,
+        reference=reference,
+        decisions=decided,
     ):
         return f"{name}: lost its lease"
     return f"{name}: ok"

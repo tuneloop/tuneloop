@@ -1,9 +1,12 @@
 # Session grading
 
-Status (2026-11-10): a plan. It covers pieces 5 to 8 of
+Status (2026-11-10): built under AL-212, a commit per step of the order of
+work below. It covers pieces 5 to 8 of
 [session-config-replay.md](session-config-replay.md) for studies
 ([studies.md](studies.md)): the grader's inputs, the session grader, the
-pairwise judge, and results. Nothing here is built yet.
+pairwise judge, and results. See [Implementation notes](#implementation-notes)
+for the calls made while building. Not yet run against a real gateway,
+sandbox or models.
 
 Each study run is graded as a task replay's cell is, then judged pairwise
 against the other configs' runs of the same session. The two combine into one
@@ -188,6 +191,93 @@ Test first throughout.
 3. The session rubric and the grader phase in a study run.
 4. Study comparisons: queue, judge, rate; the study closes after rating.
 5. The pages: the run page's Grade and Judge, and the study page's results.
+
+## Implementation notes
+
+Built 2026-11-10 (AL-212). Where the plan left a call open, or the code
+needed one, this is what was done. "(my call)" marks those not yet
+confirmed.
+
+**Several places (step 1).**
+
+- `changes.py pick` writes a patch per place with changes to `patches/`,
+  labelled in `patches.json` (`{checkout, branch, from, base, files,
+  file}`): `checkout` is null for a branch no worktree has; `from` is
+  `start` (a worktree's tree at the record, or a branch's old tip) or `made`
+  (the commit it was made at). `base` is a commit: the worktree's HEAD at
+  the record (`record` now keeps each HEAD), the old tip, or the commit it
+  was made at.
+- `agent.patch` is still the place with the most files, and the tests and
+  fail-on-base run there, so task replay grades as before. The labels are in
+  the cell's `detail.verifier.patches`, each patch a blob,
+  `verifier/patches/<file>`.
+
+**The decision list (step 2).**
+
+- `study/decisions.py`: one structured call, effort medium, over the prod
+  conversation as `conversation()` renders it: the developer's messages
+  headed by `[turn N]`, the agent's text, AskUserQuestion and ExitPlanMode
+  with the answers, and calls the developer refused, with what they said.
+  Other tool calls are left out. Agent replies are cut to 3,000 characters
+  and the whole to 400,000 for the extraction (my call); the grader's
+  `session.txt` is the same text, whole, so a decision's turn is the one it
+  reads.
+- Each decision is `{id, turn, decided, made}`. A turn the session doesn't
+  have is kept as null; one with nothing decided is dropped.
+- Kept in `session_prep.decisions` (051). Prep VERSION 3, so live studies'
+  sessions are prepped again. A model that gives no list fails the prep.
+
+**The grader (step 3).**
+
+- Rubrics `session` (outcome 4, correctness 2, tests 1 or n/a, scope 1, and
+  decisions 2) and `session_answer` for an empty reference (answers 4,
+  support 2, scope 1, decisions 2). The weights are my call. A
+  `wrong_or_broken` correctness caps the score at 0.3, as for implement.
+- Decisions are marked honoured, violated or n/a, and scored on the host as
+  honoured over honoured plus violated. N/a is defined as "the outcome has
+  nothing it is about", so a run that never built a part loses under
+  outcome, not twice.
+- Gates: a session whose reference has patches is gated as an implement cell
+  is (changed files, existing tests). An empty one is gated on output only.
+- `cell.run` takes the grader phase as `grade`, and `SESSION_LIMITS.grade` is
+  now true. The study's grader gets the reference and decisions on its
+  task's host (`host.study`).
+- `study_runs` gained score, verdict, checks and grade_cost_usd (051);
+  `replay_cost_usd` no longer includes the grader's spend.
+- `simulator.txt` names each message by its place in the session's script
+  (message k+2), not by `session.txt`'s turn: the two can differ (my call).
+
+**The judge (step 4).**
+
+- `study_comparisons` (051). Ratings go to `replay_ratings` under pool
+  `study:<id>` rather than a table of their own (my call), with the baseline
+  config as the anchor and overall scope only.
+- Only graded runs are sides, as task replay judges only graded cells.
+- A place's worktree is made at `start` for the session's own checkout as it
+  started; otherwise at `base` when the repo has it, else `start`. A patch
+  that doesn't apply whole is applied with `--reject` and noted
+  (`detail.patch_notes`), as task replay does.
+- The judge's version is its own hash (prefixed `s`), so a change to the task
+  judge's rules doesn't re-judge studies.
+- `studies` gained `judging` and `rated_at`. A study with nothing to compare
+  is rated and done in the same pass. Each move commits with its work (review
+  of #150): a study turns `judging` in the same transaction that queues its
+  comparisons, so another thread never finds it judging with nothing queued,
+  and `done` in the one that saves its ratings, so a rating that fails leaves
+  it judging, to be rated again. Cancelling a judging study cancels its
+  queued comparisons; one cancelled while judging is not rated (my call;
+  task replay rates what it judged).
+
+**The pages (step 5).**
+
+- The verdict per candidate (my call): its combined rating minus the
+  baseline's, with the 90% interval. It is `better` when the interval's low
+  end is above the baseline, `worse` when its high end is below, and
+  otherwise `no clear difference`. Its agent's cost per session against the
+  baseline's is shown beside it. Each bootstrap resample is anchored on the
+  baseline, so the interval is the distance from it.
+- Configs are named `Baseline` and `#n label`, as the configs table numbers
+  them.
 
 ## Later
 

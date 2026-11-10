@@ -142,8 +142,71 @@ export function Replay({ run }: { run: ReplayRun }) {
   )
 }
 
+/** One place the candidate changed, as the verifier phase labels it (`changes.py pick`). */
+export interface PlacePatch {
+  /** The worktree; null for a branch no worktree has. */
+  checkout: string | null
+  branch: string | null
+  /** `start`: diffed from where it stood when the run started; `made`: from the commit it was made at. */
+  from: 'start' | 'made'
+  base: string | null
+  files: string[]
+  /** Its patch, `verifier/patches/<file>` among the run's blobs. */
+  file: string
+}
+
+/** The places a run's candidate changed, each labelled: none on a run from before they were kept. */
+export function placesOf(d: Any): PlacePatch[] {
+  return arr(obj(d.verifier).patches).filter((p) => typeof p.file === 'string') as unknown as PlacePatch[]
+}
+
+/**
+ * The candidate's changes: a patch per worktree or branch it changed, each
+ * with where it is and what it was diffed from. A run from before those were
+ * kept shows the one patch it kept, of the place with the most files.
+ */
 export function Changes({ run }: { run: ReplayRun }) {
-  const patch = useRunBlob(run, 'verifier/agent.patch')
+  const places = placesOf(run.detail)
+  if (!places.length) return <OnePatch run={run} name="verifier/agent.patch" />
+  return (
+    <div className="flex flex-col gap-4">
+      {places.map((p) => (
+        <div key={p.file} className="flex flex-col gap-1.5">
+          <PlaceHead place={p} />
+          <OnePatch run={run} name={`verifier/patches/${p.file}`} />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function PlaceHead({ place: p }: { place: PlacePatch }) {
+  const base = p.base ? p.base.slice(0, 9) : 'an unknown commit'
+  const what = p.checkout === null ? 'a branch' : 'a worktree'
+  const from = p.from === 'made' ? `${what} made at ${base}` : `from where it stood when the run started, at ${base}`
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[13px]">
+      <span className="font-mono text-[12.5px] font-medium">{p.checkout ?? `branch ${p.branch ?? '?'}`}</span>
+      <span className="text-muted-fg">
+        {p.checkout !== null ? (
+          p.branch ? (
+            <>
+              on <span className="font-mono text-[12px]">{p.branch}</span> ·{' '}
+            </>
+          ) : (
+            'detached · '
+          )
+        ) : (
+          'no worktree · '
+        )}
+        {from} · {plural(p.files.length, 'file')}
+      </span>
+    </div>
+  )
+}
+
+function OnePatch({ run, name }: { run: ReplayRun; name: string }) {
+  const patch = useRunBlob(run, name)
   if (!patch) return <p className="text-[13px] italic text-muted-fg">Loading the changes…</p>
   if ('error' in patch) {
     return (

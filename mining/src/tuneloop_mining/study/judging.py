@@ -1,0 +1,223 @@
+"""A study's judging, and what comes of it (docs/session-grading.md, "The pairwise judge"): task replay's
+(`replay/judging.py`), with a study's configs as the sides and its sessions as the tasks.
+
+  queue   when a study's runs have all ended: every two configs' graded runs of each session, the baseline's
+          included, not yet compared under this judge version, each with its A and B and its judge drawn per pair
+          (`pairwise.assign`, `pairwise.judge_of`); the study is judging
+  judge   a comparison, claimed as a replay's is: Claude Code on the judge's model in a sandbox started from the
+          session's harness layer, the one its runs used, with no network, its calls through the relay as
+          `<comparison>/judge` (`judge.run`)
+  rate    when a judging study has no comparison left: one pool, `study:<id>`, overall only (a session has no
+          single task type to slice by), its baseline rated 1000 (`pairwise.rated`); the study is done
+"""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+
+from .. import db as mining_db
+from ..replay import cell as cell_mod
+from ..replay import db as replay_db
+from ..replay import harness, layer, pairwise, relay, routing
+from ..replay.judging import panel_of
+from ..replay.task import ReplayTask
+from ..sandbox import Limits, Provider, SandboxError
+from . import db, grade, judge, prep
+
+SANDBOX_S = 2 * 3600
+
+
+def pool(study_id: str) -> str:
+    """A study's ratings pool in `replay_ratings`."""
+    return f"study:{study_id}"
+
+
+def _task(conn, org_id: str, session_id: str) -> ReplayTask | None:
+    """A session's prep as the judge reads it: its halves, with its reference and decisions on the host."""
+    made = db.prep_of(conn, org_id, session_id, prep.VERSION)
+    if made is None:
+        return None
+    sandbox, host, reference, decisions = made
+    return ReplayTask(
+        prep.task_id(session_id), sandbox, {**host, "study": {"reference": reference, "decisions": decisions}}
+    )
+
+
+def queue(conn, st: db.Judged) -> int:
+    """Queue the comparisons a study's ending asks for; how many."""
+    panel = panel_of(mining_db.setup(conn, st.org_id))
+    by_session: dict[str, list[dict]] = defaultdict(list)
+    for r in db.graded_runs(conn, st.org_id, st.id):
+        by_session[r["task"]].append(r)
+    if not panel:
+        return 0
+    done = db.judged(conn, st.org_id, st.id)
+    queued = 0
+    for session_id, sides in sorted(by_session.items()):
+        if len(sides) < 2:
+            continue
+        task = _task(conn, st.org_id, session_id)
+        if task is None:
+            continue
+        rubric = grade.rubric_of(task.host["study"]["reference"])
+        version = judge.version(rubric)
+        sides = sorted(sides, key=lambda r: r["model"])
+        for i, x in enumerate(sides):
+            for y in sides[i + 1 :]:
+                if (frozenset((x["id"], y["id"])), version) in done:
+                    continue
+                a_side, _ = pairwise.assign(task.id, x["model"], y["model"])
+                a, b = (x, y) if a_side == x["model"] else (y, x)
+                db.queue_comparison(
+                    conn,
+                    st,
+                    session_id=session_id,
+                    run_a=a["id"],
+                    run_b=b["id"],
+                    side_a=a["model"],
+                    side_b=b["model"],
+                    judge_model=pairwise.judge_of(task.id, x["model"], y["model"], panel),
+                    judge_version=version,
+                    rubric=rubric,
+                )
+                queued += 1
+    return queued
+
+
+def rate(conn, st: db.Judged, boot: int = routing.BOOT) -> None:
+    """The study's ratings: its comparisons and its runs' own grades, one pool, the baseline at 1000."""
+    panel = panel_of(mining_db.setup(conn, st.org_id))
+    js, runs = db.judgments(conn, st.org_id, st.id), db.graded_runs(conn, st.org_id, st.id)
+    rows = pairwise.rated(js, runs, panel, boot=boot, anchor=st.baseline or pairwise.ANCHOR, scoped=False)
+    replay_db.save_ratings(conn, st.org_id, pool(st.id), rows)
+
+
+def close(conn, version: int = prep.VERSION, boot: int = routing.BOOT) -> dict[str, list[tuple[str, str]]]:
+    """Move studies along: those whose runs have all ended to judging, their comparisons queued; those judging with
+    none left to done, rated. Each move is claimed by the update that makes it, so the worker's threads never queue
+    or rate a study twice. {judging: [(org, study)], done: [(org, study)]}.
+
+    Each move commits with its work: another thread never sees a study judging before its comparisons are queued
+    (it would find none left and mark it done unjudged), and a study is never done without its ratings (a rating
+    that fails leaves it judging, to be rated on a later pass)."""
+    moved: dict[str, list[tuple[str, str]]] = {"judging": [], "done": []}
+    with conn.transaction():
+        for org_id, study_id, _ in db.close_studies(conn, version):
+            queue(conn, db.judging_study(conn, org_id, study_id))
+            moved["judging"].append((org_id, study_id))
+    with conn.transaction():
+        for st in db.finish_judging(conn):
+            rate(conn, st, boot=boot)
+            moved["done"].append((st.org_id, st.id))
+    return moved
+
+
+def judge_one(ctx: cell_mod.Context, cmp: db.Comparison) -> str:
+    """Judge one claimed comparison and write what came of it. A log line."""
+    name = f"study comparison {cmp.org_id} {cmp.id}"
+    t0 = time.time()
+    try:
+        out = _judge(ctx, cmp)
+    except Exception as e:  # its own error, not the worker's: written, and the loop goes on
+        out = {"status": "error", "error": f"{type(e).__name__}: {e}"[:500]}
+    if out["status"] == "waiting":
+        db.release_comparison(ctx.conn, cmp, out["error"])
+        return f"{name}: waiting ({out['error']})"
+    written = db.finish_comparison(
+        ctx.conn,
+        cmp,
+        status=out["status"],
+        preference=out.get("preference"),
+        criteria=out.get("criteria"),
+        analysis=out.get("analysis"),
+        error=out.get("error"),
+        turns=out.get("turns"),
+        rubric=out.get("rubric"),
+        blobs=out.get("blobs"),
+        detail=out.get("detail"),
+        cost=replay_db.part_spend(ctx.conn, cmp.org_id, f"{cmp.id}/judge"),
+    )
+    return (
+        f"{name}: {out['status']}"
+        + (f" {out['preference']}" if out.get("preference") else "")
+        + (f" ({out['error']})" if out.get("error") else "")
+        + f" in {round(time.time() - t0)}s"
+        + ("" if written else ", but its lease lapsed first")
+    )
+
+
+def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
+    conn = ctx.conn
+    setup = mining_db.setup(conn, cmp.org_id)
+    if setup is None or not setup.mining_key:
+        return {"status": "error", "error": "no sandbox setup, or no mining model chosen"}
+    task = _task(conn, cmp.org_id, cmp.session_id)
+    if task is None:
+        return {"status": "error", "error": "its session's prep is gone"}
+    snapshot = task.sandbox.get("snapshot") or {}
+    if snapshot.get("provider") != setup.provider:
+        return {
+            "status": "error",
+            "error": f"the session was prepped on {snapshot.get('provider')} sandboxes, and the "
+            f"organization now runs {setup.provider}",
+        }
+    key = ctx.mining_key_of(setup)
+    listed = ctx.listing_of(ctx.gateway_url, key)
+    if cell_mod.window_of(cmp.judge_model, listed) is None:
+        return {
+            "status": "error",
+            "error": f"the gateway does not serve the judge's model, {cmp.judge_model}, to this organization",
+        }
+    runs = db.runs_of(conn, cmp.org_id, [cmp.run_a, cmp.run_b])
+    if len(runs) < 2:
+        return {"status": "error", "error": "a run it compares is gone"}
+    provider: Provider = ctx.provider_of(setup)
+    state, ref = layer.ensure(conn, provider, cmp.org_id, snapshot)
+    if state == "wait":
+        return {"status": "waiting", "error": "its harness layer is being made"}
+    if state != "ok":
+        return {"status": "error", "error": f"its harness layer could not be made: {ref}"}
+    sb = provider.start(
+        ref,
+        network=False,
+        limits=Limits(cpu=2, memory_mb=8192, timeout_s=SANDBOX_S),
+        labels={"tuneloop.dev/org": cmp.org_id, "tuneloop.dev/kind": "study-judge"},
+    )
+    try:
+        link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cmp.id}/judge", None)
+        try:
+            got = judge.run(
+                sb,
+                ctx.blobs.get,
+                task,
+                harness.CLAUDE_CODE.model_id(cmp.judge_model, listed),
+                runs[cmp.run_a],
+                runs[cmp.run_b],
+            )
+        finally:
+            link.close()
+    except (SandboxError, relay.RelayError, OSError) as e:
+        return {"status": "error", "error": f"{type(e).__name__}: {e}"[:500]}
+    finally:
+        sb.close()
+    answer = got["answer"]
+    criteria = (
+        {
+            k: {"preference": v.get("preference"), "evidence": v.get("evidence")}
+            for k, v in (answer or {}).get("criteria", {}).items()
+        }
+        if answer
+        else None
+    )
+    return {
+        "status": "ok" if answer else "error",
+        "rubric": got["rubric"],
+        "turns": got["turns"],
+        "blobs": {"session": ctx.blobs.put(got["stream"].encode()), "judge": ctx.blobs.put(got["judge_md"].encode())},
+        "detail": {"patch_notes": got["patch_notes"]},
+        "preference": (answer or {}).get("overall", {}).get("preference") if answer else None,
+        "criteria": criteria,
+        "analysis": (answer or {}).get("analysis") if answer else None,
+        "error": got["error"],
+    }

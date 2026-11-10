@@ -1,0 +1,317 @@
+"""A study's comparisons (docs/session-grading.md, "The pairwise judge"), against a real Postgres: once its runs
+have all ended, every two configs' graded runs of each session are queued and it is judging; each is judged in a
+sandbox from the session's harness layer (fakes here), with a worktree per place each side changed; once none is
+left, the study is rated as one pool, its baseline at 1000, and it is done."""
+
+import gzip
+import json
+
+import psycopg
+import pytest
+
+from test_replay_cell import URL, Blobs, conn  # noqa: F401  (conn: the schema fixture)
+from test_replay_judging import Judge, JudgeSandbox
+from tuneloop_mining.replay import pairwise
+from tuneloop_mining.sandbox.base import Exec
+from tuneloop_mining.study import db, judge, judging, prep
+
+pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
+JUDGES = ["bedrock/judge-a", "bedrock/judge-b"]
+HOME = "/Users/dev/app"
+PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+OTHER = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n"
+DECISIONS = [{"id": "D1", "turn": 1, "decided": "x is 2", "made": "unprompted"}]
+
+
+def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1", "s2")):
+    """A study done running: its configs' runs of each session, graded unless `ungraded` names them."""
+    conn.execute(
+        "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges) "
+        "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u', %s)",
+        (JUDGES,),
+    )
+    conn.execute("insert into organizations (id, name, slug) values ('o1', 'o1', 'o1')")
+    conn.execute(
+        "insert into api_keys (id, org_id, user_id, name, prefix, hash) values ('k1', 'o1', 'u', 'm', 'p', 'h')"
+    )
+    conn.execute("insert into routing_drafts (org_id, id, key_id, routing) values ('o1', 'base1', 'k1', '{}')")
+    conn.execute(
+        "insert into studies (org_id, id, label, rule, base_draft_id, sessions_wanted, settings, created_by, status) "
+        "values ('o1', 'std_1', 'l', '{}', 'base1', 2, '{\"parallel\": 4}', 'u', 'running')"
+    )
+    for n, c in enumerate(configs):
+        conn.execute(
+            "insert into study_configs (org_id, study_id, id, role, model, label, position) "
+            "values ('o1', 'std_1', %s, %s, %s, %s, %s)",
+            (c, "baseline" if n == 0 else "candidate", f"bedrock/m{n}", c, n),
+        )
+    doc = {
+        "sessionId": "cand",
+        "events": [
+            {"kind": "user", "text": "set x", "requestId": "q", "blocks": []},
+            {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}]},
+        ],
+        "toolCalls": [],
+    }
+    places = [
+        {"checkout": HOME, "branch": "main", "from": "start", "base": "a1", "files": ["a.py"], "file": "patch-0.patch"},
+        {"checkout": f"{HOME}/.claude/worktrees/w", "branch": "w", "from": "made", "base": "b2", "files": ["b.py"],
+         "file": "patch-1.patch"},
+    ]  # fmt: skip
+    kept = {
+        "transcript": blobs.put(gzip.compress(json.dumps(doc).encode())),
+        "verifier/patches/patch-0.patch": blobs.put(PATCH.encode()),
+        "verifier/patches/patch-1.patch": blobs.put(OTHER.encode()),
+        "verifier/agent.patch": blobs.put(PATCH.encode()),
+    }
+    session_doc = {"events": [{"kind": "user", "requestId": "r1", "text": "set x"}], "toolCalls": []}
+    for s in sessions:
+        conn.execute(
+            "insert into sessions (org_id, session_id, source, first_request_at, last_request_at) "
+            "values ('o1', %s, 'claude-code', now(), now())",
+            (s,),
+        )
+        conn.execute(
+            "insert into study_sessions (org_id, study_id, session_id, kept, labelled_at) "
+            "values ('o1', 'std_1', %s, true, now())",
+            (s,),
+        )
+        sandbox = {
+            "snapshot": {"provider": "docker", "ref": f"img-{s}", "key": f"sk-{s}"},
+            "input": "set x",
+            "cwd": HOME,
+            "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}],
+        }
+        host = {
+            "session": {"blob": blobs.put(json.dumps(session_doc).encode())},
+            "source": {"first_request_id": "r1"},
+            "replay": [],
+            "captured_calls": [],
+        }
+        # s1's calls changed a.py; s2's changed nothing
+        reference = {
+            "patches": [{"checkout": HOME, "branch": "main", "from": "start", "base": "a1", "files": ["a.py"],
+                         "patch_blob": blobs.put(PATCH.encode()), "evidence": None, "files_without_evidence": []}]
+            if s == "s1" else [],
+            "empty": None if s == "s1" else "its calls changed nothing",
+            "flags": [],
+            "summary": {},
+        }  # fmt: skip
+        conn.execute(
+            "insert into session_prep (org_id, session_id, version, status, snapshot_key, sandbox, host, attempts, "
+            "reference, decisions) values ('o1', %s, %s, 'ok', %s, %s, %s, 1, %s, %s)",
+            (s, prep.VERSION, f"sk-{s}", json.dumps(sandbox), json.dumps(host), json.dumps(reference),
+             json.dumps(DECISIONS)),
+        )  # fmt: skip
+        for n, c in enumerate(configs):
+            conn.execute(
+                "insert into study_runs (org_id, id, study_id, session_id, config_id, harness, status, score, "
+                "agent_cost_usd, seconds, detail, blobs, finished_at) values ('o1', %s, 'std_1', %s, %s, "
+                "'claude-code', 'ok', %s, 1.5, 90, %s, %s, now())",
+                (
+                    f"srun_{s}_{c[-1]}",
+                    s,
+                    c,
+                    0.9 - 0.2 * n,
+                    json.dumps({"runs": [{"message": "set x", "reply": "Done."}], "verifier": {"patches": places}}),
+                    json.dumps(kept),
+                ),
+            )
+    return places
+
+
+def comparisons(conn):
+    return conn.execute(
+        "select session_id, side_a, side_b, run_a, run_b, judge_model, rubric, status from study_comparisons "
+        "order by session_id, side_a, side_b"
+    ).fetchall()
+
+
+def test_when_a_studys_runs_end_every_two_configs_graded_runs_of_each_session_are_queued(conn):  # noqa: F811
+    seed(conn, Blobs())
+    conn.execute("update study_runs set score = null where id = 'srun_s2_d'")  # ungraded: no side
+    assert judging.close(conn) == {"judging": [("o1", "std_1")], "done": []}
+    assert conn.execute("select status from studies").fetchone() == ("judging",)
+    got = comparisons(conn)
+    assert {(s, frozenset((a, b))) for s, a, b, *_ in got} == {
+        ("s1", frozenset(("std_1-b", "std_1-c"))),
+        ("s1", frozenset(("std_1-b", "std_1-d"))),
+        ("s1", frozenset(("std_1-c", "std_1-d"))),
+        ("s2", frozenset(("std_1-b", "std_1-c"))),
+    }, "the baseline is one more config; an ungraded run is no side"
+    for s, a, b, run_a, run_b, who, rubric, status in got:
+        task = prep.task_id(s)
+        assert (a, b) == pairwise.assign(task, a, b), "A and B as drawn"
+        assert who == pairwise.judge_of(task, a, b, JUDGES), "the judge from the panel"
+        assert (run_a, run_b) == (f"srun_{s}_{a[-1]}", f"srun_{s}_{b[-1]}")
+        assert rubric == ("session" if s == "s1" else "session_answer"), "a session whose calls changed nothing"
+        assert status == "queued"
+    assert judging.close(conn) == {"judging": [], "done": []}, "queued once"
+
+
+def test_with_no_comparison_left_the_study_is_rated_as_one_pool_on_its_baseline_and_done(conn):  # noqa: F811
+    seed(conn, Blobs())
+    judging.close(conn)
+    conn.execute("update study_comparisons set status = 'ok', preference = 'A_clearly'")
+    assert judging.close(conn, boot=50) == {"judging": [], "done": [("o1", "std_1")]}
+    assert conn.execute("select status, rated_at is not null from studies").fetchone() == ("done", True)
+    rows = conn.execute("select pool, metric, scope, ratings, method from replay_ratings order by metric").fetchall()
+    assert [(p, m, s) for p, m, s, *_ in rows] == [
+        ("study:std_1", "combined", "overall"),
+        ("study:std_1", "pairwise", "overall"),
+        ("study:std_1", "per-cell", "overall"),
+    ], "one pool per study, overall only"
+    combined = rows[0][3]
+    assert set(combined) == {"std_1-b", "std_1-c", "std_1-d"}
+    assert combined["std_1-b"]["elo"] == 1000 and rows[0][4]["anchor"] == "std_1-b", "the baseline at 1000"
+    assert combined["std_1-b"]["score"] == pytest.approx(0.9), "its runs' mean grade"
+
+
+def test_another_worker_never_sees_a_study_judging_before_its_comparisons_are_queued(conn, monkeypatch):  # noqa: F811
+    """Each of the replay loop's threads closes studies after every claim. One that looked while another was
+    queuing saw a judging study with nothing queued, and marked it done unjudged."""
+    seed(conn, Blobs())
+    schema = conn.execute("select current_schema()").fetchone()[0]
+    seen = []
+    queue = judging.queue
+
+    def racing(c, st):
+        with psycopg.connect(URL, autocommit=True, options=f"-c search_path={schema}") as other:
+            seen.extend(db.finish_judging(other))  # another thread's pass, mid-queue
+        return queue(c, st)
+
+    monkeypatch.setattr(judging, "queue", racing)
+    assert judging.close(conn)["judging"] == [("o1", "std_1")]
+    assert seen == [], "it saw the study still running"
+    assert conn.execute("select status from studies").fetchone() == ("judging",)
+    assert len(comparisons(conn)) == 6, "every two of its three configs, on each of its two sessions"
+
+
+def test_a_study_whose_rating_fails_stays_judging_to_be_rated_again(conn, monkeypatch):  # noqa: F811
+    seed(conn, Blobs())
+    judging.close(conn)
+    conn.execute("update study_comparisons set status = 'ok', preference = 'tie'")
+
+    def broken(*a, **kw):
+        raise RuntimeError("the worker died mid-rating")
+
+    with monkeypatch.context() as m:
+        m.setattr(judging.pairwise, "rated", broken)
+        with pytest.raises(RuntimeError):
+            judging.close(conn, boot=50)
+    assert conn.execute("select status, rated_at from studies").fetchone() == ("judging", None), (
+        "not done without its ratings"
+    )
+    assert judging.close(conn, boot=50)["done"] == [("o1", "std_1")]
+    assert conn.execute("select count(*) from replay_ratings").fetchone()[0] == 3
+
+
+def test_a_study_with_nothing_to_compare_is_rated_and_done_at_once(conn):  # noqa: F811
+    seed(conn, Blobs(), configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    conn.execute("update study_runs set status = 'error', score = null where config_id = 'std_1-c'")
+    assert judging.close(conn) == {"judging": [("o1", "std_1")], "done": [("o1", "std_1")]}
+    assert conn.execute("select status from studies").fetchone() == ("done",)
+
+
+class SessionJudge(Judge):
+    """The judge's fakes, answering with the session pair rubric's criteria."""
+
+    def context(self, conn, blobs):
+        ctx = super().context(conn, blobs)
+        ctx.listing_of = lambda u, k: {m: {"id": m} for m in JUDGES}
+        provider = ctx.provider_of(None)
+        test = self
+
+        class Provider:
+            name = "docker"
+
+            def start(self, image, *, network=False, limits=None, labels=None):
+                if network:
+                    return provider.start(image, network=network, limits=limits, labels=labels)
+                sb = SessionSandbox(test)
+                test.started.append((image, network, labels, sb))
+                return sb
+
+        ctx.provider_of = lambda s: Provider()
+        return ctx
+
+
+class SessionSandbox(JudgeSandbox):
+    def exec(self, command, *, timeout, env=None):
+        if "claude -p" in command:
+            self.commands.append(command)
+            self.envs.append(env)
+            self.test.parts.append(self.test.relay.tag())
+            answer = {
+                "criteria": {c: {"evidence": "e", "preference": "B"} for c, _ in judge.CRITERIA["session"]},
+                "overall": {"evidence": "e", "preference": "B_slightly"},
+                "analysis": "B kept to the decisions.",
+            }
+            final = {"type": "result", "subtype": "success", "num_turns": 7, "structured_output": answer}
+            return Exec(0, json.dumps(final), "")
+        if "git apply --whitespace=nowarn /tmp/b-1.patch" in command:
+            self.commands.append(command)
+            return Exec(1, "", "error: patch failed: b.py:1")
+        return super().exec(command, timeout=timeout, env=env)
+
+
+def test_a_comparison_is_judged_in_the_sessions_harness_layer_with_a_worktree_per_place_per_side(conn):  # noqa: F811
+    blobs = Blobs()
+    seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    judging.close(conn)
+    cmp = db.claim_comparison(conn)
+    assert cmp is not None
+    conn.execute(
+        "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+        "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+        "cost_usd, record) values ('qj', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
+        "'gateway', 1, 1, 0.4, %s)",
+        (json.dumps({"request_headers": {"x-tuneloop-replay-cell": f"{cmp.id}/judge"}}),),
+    )
+    j = SessionJudge()
+    line = judging.judge_one(j.context(conn, blobs), cmp)
+    assert "ok" in line, line
+    image, network, labels, sb = j.started[-1]
+    assert (image, network, labels["tuneloop.dev/kind"]) == ("recorded-1", False, "study-judge"), (
+        "the session's harness layer, the one its runs used, with no network"
+    )
+    assert j.parts == [f"{cmp.id}/judge"]
+    worktrees = [c for c in sb.commands if "worktree add" in c]
+    assert worktrees == [
+        f"mkdir -p /judge/{k} && git -C {HOME} worktree add --detach /judge/{k}/place-{i} {base}"
+        for k in ("a", "b")
+        for i, base in ((0, "start"), (1, "b2"))
+    ], "a worktree per place per side: the session's checkout at start, a worktree at the commit it was made at"
+    assert sb.files["/tmp/a-1.patch"].decode() == OTHER
+    md = sb.files["/judge/JUDGE.md"].decode()
+    assert "whole coding session" in md and "/judge/a/place-1" in md and "D1" not in md
+    assert sb.files["/judge/reference/patch-0.patch"].decode() == PATCH
+    assert json.loads(sb.files["/judge/decisions.json"]) == DECISIONS
+    assert sb.files["/judge/session.txt"].decode().startswith("[turn 1] USER: set x")
+    assert "/judge/a/conversation.txt" in sb.files and "/judge/b/simulator.txt" in sb.files
+    row = conn.execute(
+        "select status, preference, criteria, analysis, cost_usd, turns, rubric, blobs, detail from study_comparisons"
+    ).fetchone()
+    status, preference, criteria, analysis, cost, turns, rubric, kept, detail = row
+    assert (status, preference, analysis, float(cost), turns, rubric) == (
+        "ok",
+        "B_slightly",
+        "B kept to the decisions.",
+        0.4,
+        7,
+        "session",
+    )
+    assert criteria["outcome"] == {"preference": "B", "evidence": "e"}
+    assert set(kept) == {"session", "judge"}
+    assert "part of its patches did not apply" in detail["patch_notes"]["b"]
+
+
+def test_a_judge_the_gateway_does_not_serve_is_an_error(conn):  # noqa: F811
+    blobs = Blobs()
+    seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    judging.close(conn)
+    ctx = SessionJudge().context(conn, blobs)
+    ctx.listing_of = lambda u, k: {}
+    line = judging.judge_one(ctx, db.claim_comparison(conn))
+    assert "error" in line
+    assert "does not serve the judge" in conn.execute("select error from study_comparisons").fetchone()[0]

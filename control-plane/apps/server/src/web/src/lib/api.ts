@@ -1333,7 +1333,7 @@ export const sandbox = {
 // ---- Studies ----------------------------------------------------------------
 // The server's `packages/store/src/studies.ts` (docs/studies.md).
 
-export type StudyStatus = 'selecting' | 'running' | 'done' | 'failed' | 'cancelled'
+export type StudyStatus = 'selecting' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
 
 export interface StudySettings {
   parallel: number
@@ -1412,10 +1412,41 @@ export interface StudyRunSummary {
   /** Why it stopped; an error's is its error. */
   reason: string | null
   seconds: number | null
-  /** The candidate's calls, and the simulated user's and environment agent's together. */
-  costs: { agent: number; support: number }
+  /** The candidate's calls, the simulated user's and environment agent's together, and the grader's. */
+  costs: { agent: number; support: number; grade: number }
   /** How many times the harness ran. */
   agentRuns: number
+  /** Its grade; null when it has none yet, or its grader gave no answer. */
+  score: number | null
+  verdict: string | null
+}
+
+/** One of a session's decisions, which every run of it is graded against. */
+export interface StudyDecision {
+  id: string
+  turn: number | null
+  decided: string
+  made: 'unprompted' | 'reply'
+}
+
+/** One judge's verdict on a run, from its side (as a cell's `CellComparison`). */
+export interface StudyRunComparison {
+  id: string
+  other: { config: string; label: string; run: string }
+  side: 'A' | 'B'
+  preference: string | null
+  criteria: Record<string, { preference: string | null; evidence: string | null }> | null
+  analysis: string | null
+  judgeModel: string
+}
+
+/** A config's own numbers over its graded runs: one per session. */
+export interface StudyConfigStat {
+  config: string
+  sessions: number
+  meanScore: number | null
+  costPerSession: number | null
+  secondsPerSession: number | null
 }
 
 /** One run, for its page: what it ran, how it ended, and what it kept (`replay/cell.py`). */
@@ -1433,12 +1464,18 @@ export interface StudyRunResult {
   stoppedReason: string | null
   error: string | null
   seconds: number | null
-  costs: { agent: number; support: number }
+  costs: { agent: number; support: number; grade: number }
+  score: number | null
+  verdict: string | null
+  checks: CellCheck[]
   startedAt: string | null
   finishedAt: string | null
   settings: StudySettings
   detail: Record<string, unknown>
   blobs: string[]
+  /** Its session's decisions: what its grade marks. */
+  decisions: StudyDecision[]
+  comparisons: StudyRunComparison[]
 }
 
 export interface StudyListItem {
@@ -1472,6 +1509,13 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   sessionsLabelled: number
   dropped: Record<string, number>
   estimate: StudyEstimate
+  /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
+  judging: { comparisons: number; judged: number; failed: number; costUsd: number }
+  results: {
+    /** {metric: {scope: {config: rating}}}, overall only. */
+    ratings: Record<string, Record<string, Record<string, SideRating>>>
+    stats: StudyConfigStat[]
+  }
 }
 
 export interface StudyOptions {

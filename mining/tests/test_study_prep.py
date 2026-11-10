@@ -96,6 +96,9 @@ class Provider:
         return self.box if network else self.replay
 
 
+NO_DECISIONS = {"decisions": []}
+
+
 def prep_one(conn, root, tmp_path, box, model=None, replay=None):  # noqa: F811
     job = study_db.claim_prep(conn, prep.VERSION)
     assert job is not None
@@ -108,7 +111,7 @@ def prep_one(conn, root, tmp_path, box, model=None, replay=None):  # noqa: F811
         LocalBlobs(tmp_path / "blobs"),
         ConfigKey.from_hex(KEY_HEX),
         provider_of=lambda setup, key: Provider(box, replay),
-        model_of=lambda setup, key, settings, dataset: model or ScriptedModel(),
+        model_of=lambda setup, key, settings, dataset: model or ScriptedModel(NO_DECISIONS),
     )
 
 
@@ -116,7 +119,9 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
     root, commit = mirrors
     kept_in_a_study(conn, commit, talked(commit))
     box, replay = Recorded(), replayed()
-    line = prep_one(conn, root, tmp_path, box, replay=replay)
+    decided = {"turn": 2, "decided": "x is 2", "made": "unprompted"}
+    model = ScriptedModel({"decisions": [decided]})
+    line = prep_one(conn, root, tmp_path, box, model=model, replay=replay)
     assert "ok" in line, line
     assert box.snapshots == 1, "the session snapshot"
     assert replay.snapped == 0, "and no task snapshot after it: the session snapshot is the runs' image"
@@ -155,6 +160,13 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
     assert [m["user"] for m in host["replay"]] == ["now set x to 2"]
     assert (host["source"]["first_request_id"], host["source"]["last_request_id"]) == ("s1-r1", "s1-r2")
     assert host["prepared_by"] == f"session prep v{prep.VERSION}"
+
+    # The developer's decisions, from the prod session's conversation, by the mining model: one call.
+    (asked,) = model.asked
+    assert asked["tool"] == "decisions"
+    assert "[turn 1] USER: read a.py" in asked["context"][0] and "[turn 2] USER: now set x to 2" in asked["context"][0]
+    kept = conn.execute("select decisions from session_prep where session_id = 's1'").fetchone()[0]
+    assert kept == [{"id": "D1", **decided}]
 
     # Prepped once, for every study that runs it.
     assert study_db.claim_prep(conn, prep.VERSION) is None

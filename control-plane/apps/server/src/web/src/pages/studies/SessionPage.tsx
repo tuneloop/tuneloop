@@ -117,11 +117,13 @@ export function SessionPage({
               <tr>
                 <th className={th}>Config</th>
                 <th className={th}>Status</th>
+                <th className={cn(th, 'text-right')}>Score</th>
                 <th className={th}>Why it stopped</th>
                 <th className={cn(th, 'text-right')}>Agent runs</th>
                 <th className={cn(th, 'text-right')}>Time</th>
                 <th className={cn(th, 'text-right')}>Agent</th>
                 <th className={cn(th, 'text-right')}>Support</th>
+                <th className={cn(th, 'text-right')}>Grading</th>
               </tr>
             </thead>
             <tbody>
@@ -144,6 +146,9 @@ export function SessionPage({
                         <span className="text-subtle">—</span>
                       )}
                     </td>
+                    <td className={cn(td, 'text-right font-mono')} title={run?.verdict ?? undefined}>
+                      {run?.score != null ? Math.round(run.score * 100) : ''}
+                    </td>
                     <td className={cn(td, 'max-w-[420px] text-[12.5px]', run?.status === 'error' && 'text-danger')}>
                       {run?.reason ?? ''}
                     </td>
@@ -153,6 +158,7 @@ export function SessionPage({
                     </td>
                     <td className={cn(td, 'text-right font-mono')}>{run ? money(run.costs.agent) : ''}</td>
                     <td className={cn(td, 'text-right font-mono')}>{run ? money(run.costs.support) : ''}</td>
+                    <td className={cn(td, 'text-right font-mono')}>{run ? money(run.costs.grade) : ''}</td>
                   </tr>
                 )
               })}

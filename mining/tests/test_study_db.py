@@ -372,8 +372,8 @@ def test_closing_fails_the_runs_of_a_prep_that_failed_for_good_and_ends_a_study_
     assert conn.execute("select distinct error from study_runs").fetchall() == [
         ("its session could not be prepped: no commit abc in acme/app",)
     ]
-    assert closed == [("o1", "std_1", "done")]
-    assert conn.execute("select status, finished_at is not null from studies").fetchone() == ("done", True)
+    assert closed == [("o1", "std_1", "judging")]
+    assert conn.execute("select status, finished_at from studies").fetchone() == ("judging", None)
 
 
 def test_closing_fails_a_prep_whose_last_attempt_stopped_without_finishing(conn):  # noqa: F811
@@ -391,7 +391,7 @@ def test_closing_fails_a_prep_whose_last_attempt_stopped_without_finishing(conn)
         "the last of its 3 attempts stopped without finishing",
     )
     assert statuses(conn) == {"std_1-b": "error", "std_1-c": "error"}
-    assert closed == [("o1", "std_1", "done")]
+    assert closed == [("o1", "std_1", "judging")]
 
 
 def test_a_prep_still_within_its_lease_is_left_alone(conn):  # noqa: F811
@@ -436,6 +436,7 @@ CLAIMS_UNDER_THE_CAP = {
     "verification": lambda c: mining_db.claim_verify(c, verify_version=1, draft_version=1, snapshot_version=1),
     "replay cell": lambda c: replay_db.claim_cell(c),
     "comparison": lambda c: replay_db.claim_comparison(c),
+    "study comparison": lambda c: db.claim_comparison(c),
     "session prep": lambda c: db.claim_prep(c, VERSION),
     "session run": lambda c: db.claim_run(c, VERSION),
 }
@@ -464,4 +465,129 @@ def test_a_study_still_picking_or_running_is_not_closed(conn):  # noqa: F811
     assert db.close_studies(conn, VERSION, prep_attempts=3) == [], "a run is still queued"
     other = db.claim_run(conn, VERSION)
     db.finish_run(conn, other, status="error", seconds=1.0, error="boom")
-    assert db.close_studies(conn, VERSION, prep_attempts=3) == [("o1", "std_1", "done")]
+    assert db.close_studies(conn, VERSION, prep_attempts=3) == [("o1", "std_1", "judging")], "judged, then rated"
+    assert db.close_studies(conn, VERSION, prep_attempts=3) == [], "once"
+
+
+# ---- judging ----
+
+
+def judged_ready(conn, configs=2, scores=(0.8, 0.5)):  # noqa: F811
+    """A study done running: session s-1 kept, a graded run per config, its comparisons not yet queued."""
+    st = ready(conn, wanted=1)
+    for n in range(2, configs):
+        draft(conn, "o1", f"cand{n}")
+        conn.execute(
+            "insert into study_configs (org_id, study_id, id, role, draft_id, label, position) "
+            "values ('o1', 'std_1', %s, 'candidate', %s, 'more', %s)",
+            (f"std_1-c{n}", f"cand{n}", n),
+        )
+        conn.execute(
+            "insert into study_runs (org_id, id, study_id, session_id, config_id, harness) "
+            "values ('o1', %s, 'std_1', 's-1', %s, 'claude-code')",
+            (f"srun_c{n}", f"std_1-c{n}"),
+        )
+    db.finish_picking(conn, st)
+    prep_done(conn, "o1", "s-1")
+    for score in [*scores, *[0.6] * (configs - len(scores))]:
+        run = db.claim_run(conn, VERSION)
+        db.finish_run(conn, run, status="ok", seconds=60.0, costs={"agent": 2.0}, score=score, verdict="partial")
+    assert db.close_studies(conn, VERSION) == [("o1", "std_1", "judging")]
+    return db.judging_study(conn, "o1", "std_1")
+
+
+def queue_all(conn, st):  # noqa: F811
+    runs = db.graded_runs(conn, st.org_id, st.id)
+    for i, x in enumerate(runs):
+        for y in runs[i + 1 :]:
+            db.queue_comparison(
+                conn, st, session_id="s-1", run_a=x["id"], run_b=y["id"], side_a=x["model"], side_b=y["model"],
+                judge_model="j", judge_version="v1", rubric="session",
+            )  # fmt: skip
+    return runs
+
+
+def test_a_judging_study_names_its_baseline_and_its_graded_runs_by_config(conn):  # noqa: F811
+    st = judged_ready(conn)
+    assert (st.org_id, st.id, st.baseline) == ("o1", "std_1", "std_1-b")
+    runs = db.graded_runs(conn, "o1", "std_1")
+    assert {(r["task"], r["task_type"], r["model"]) for r in runs} == {
+        ("s-1", "session", "std_1-b"),
+        ("s-1", "session", "std_1-c"),
+    }, "a side is its config; a session is the task it is matched on"
+    assert sorted(r["score"] for r in runs) == [0.5, 0.8]
+    assert {(r["cost"], r["seconds"]) for r in runs} == {(2.0, 60.0)}
+
+
+def test_comparisons_are_claimed_while_the_study_judges_and_kept_once_judged(conn):  # noqa: F811
+    st = judged_ready(conn)
+    queue_all(conn, st)
+    cmp = db.claim_comparison(conn)
+    assert (cmp.study_id, cmp.session_id, cmp.judge_model, cmp.attempts) == ("std_1", "s-1", "j", 1)
+    assert db.claim_comparison(conn) is None, "one pair"
+    assert db.finish_comparison(
+        conn, cmp, status="ok", preference="A_slightly", criteria={"outcome": {"preference": "A"}}, analysis="A.",
+        cost=0.4, turns=9, rubric="session", blobs={"judge": "j1"}, detail={"patch_notes": {}},
+    )  # fmt: skip
+    assert db.judgments(conn, "o1", "std_1") == [
+        {
+            "ok": True,
+            "task": "s-1",
+            "task_type": "session",
+            "complexity": "",
+            "A": {"model": cmp.side_a},
+            "B": {"model": cmp.side_b},
+            "answer": {"overall": {"preference": "A_slightly"}},
+            "judge_version": "v1",
+            "judge": "j",
+        }
+    ]
+    assert db.judged(conn, "o1", "std_1") == {(frozenset((cmp.run_a, cmp.run_b)), "v1")}
+
+
+def test_a_failed_comparison_is_queued_again_and_a_released_one_spends_no_attempt(conn):  # noqa: F811
+    st = judged_ready(conn)
+    queue_all(conn, st)
+    cmp = db.claim_comparison(conn)
+    db.release_comparison(conn, cmp, "its harness layer is being made")
+    cmp = db.claim_comparison(conn)
+    assert cmp.attempts == 1
+    db.finish_comparison(conn, cmp, status="error", error="no judgment")
+    queue_all(conn, st)
+    assert db.claim_comparison(conn) is not None, "an error is judged again"
+
+
+def test_no_comparison_is_claimed_for_a_study_not_judging(conn):  # noqa: F811
+    st = judged_ready(conn)
+    queue_all(conn, st)
+    conn.execute("update studies set status = 'cancelled'")
+    assert db.claim_comparison(conn) is None
+
+
+def test_a_judging_study_with_no_comparison_left_is_done_once(conn):  # noqa: F811
+    st = judged_ready(conn)
+    queue_all(conn, st)
+    assert db.finish_judging(conn) == [], "a comparison is still queued"
+    cmp = db.claim_comparison(conn)
+    db.finish_comparison(conn, cmp, status="ok", preference="tie")
+    (done,) = db.finish_judging(conn)
+    assert (done.id, done.baseline) == ("std_1", "std_1-b")
+    assert conn.execute("select status, finished_at is not null, rated_at is not null from studies").fetchone() == (
+        "done",
+        True,
+        True,
+    )
+    assert db.finish_judging(conn) == []
+
+
+def test_a_comparison_whose_worker_died_on_its_last_attempt_ends_and_lets_the_study_finish(conn):  # noqa: F811
+    st = judged_ready(conn)
+    queue_all(conn, st)
+    for _ in range(replay_db.MAX_ATTEMPTS):
+        db.claim_comparison(conn)
+        conn.execute("update study_comparisons set claimed_at = now() - interval '2 hours'")
+    (done,) = db.finish_judging(conn)
+    assert conn.execute("select status, error from study_comparisons").fetchone() == (
+        "error",
+        "its worker stopped answering, 2 times",
+    )

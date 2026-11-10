@@ -63,7 +63,9 @@ _SANDBOXES = """(
   + (select count(*) from study_runs y where y.org_id = c.org_id and y.status = 'running'
        and y.claimed_at > now() - make_interval(secs => %(study_lease)s))
   + (select count(*) from replay_comparisons j where j.org_id = c.org_id and j.status = 'running'
-       and j.claimed_at > now() - make_interval(secs => %(judge_lease)s)))"""
+       and j.claimed_at > now() - make_interval(secs => %(judge_lease)s))
+  + (select count(*) from study_comparisons k where k.org_id = c.org_id and k.status = 'running'
+       and k.claimed_at > now() - make_interval(secs => %(judge_lease)s)))"""
 
 _CLAIM = (
     """
@@ -648,6 +650,7 @@ _IN_FLIGHT = [
     ("comparisons", "replay_comparisons", JUDGE_LEASE_S),
     ("harness layers", "replay_images", LAYER_LEASE_S),
     ("study runs", "study_runs", STUDY_RUN_LEASE_S),
+    ("study comparisons", "study_comparisons", JUDGE_LEASE_S),
 ]
 
 

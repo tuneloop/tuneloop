@@ -3,11 +3,18 @@ import type { StudyStatus } from '@/lib/api'
 import { entryName, type StudyRule } from '@/lib/study-rule'
 import { Badge } from '@/components/ui/misc'
 
-/** Whether a study is still picking or running: its pages read it again. */
-export const live = (status: StudyStatus) => status === 'selecting' || status === 'running'
+/** Whether a study is still picking, running or judging: its pages read it again. */
+export const live = (status: StudyStatus) => status === 'selecting' || status === 'running' || status === 'judging'
 
 export function StudyStatusBadge({ status }: { status: StudyStatus }) {
-  const tone = { selecting: 'warn', running: 'warn', done: 'primary', failed: 'danger', cancelled: 'muted' } as const
+  const tone = {
+    selecting: 'warn',
+    running: 'warn',
+    judging: 'warn',
+    done: 'primary',
+    failed: 'danger',
+    cancelled: 'muted',
+  } as const
   return <Badge tone={tone[status]}>{status === 'selecting' ? 'picking sessions' : status}</Badge>
 }
 

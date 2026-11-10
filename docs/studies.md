@@ -4,8 +4,8 @@ Status (2026-11-09): built on branch `studies`, off `draft-routing-configs`.
 See [Implementation notes](#implementation-notes) for the calls the design left
 open. It covers pieces 2 and 3 of
 [session-config-replay.md](session-config-replay.md), and piece 4 up to the
-run. Grading, judging and results (pieces 5 to 8) come later, planned in
-[session-grading.md](session-grading.md).
+run. Grading, judging and results (pieces 5 to 8) are in
+[session-grading.md](session-grading.md), built under AL-212.
 
 - **One action.** A study is created with a number of sessions and its run
   settings. It then picks its sessions and runs them under every config, with
@@ -226,10 +226,9 @@ two loops the way task mining and replay split today:
     length. The lease stays at 3 hours: it is renewed after every agent run,
     so it outlasts any one run.
 
-  - the verifier phase runs: the candidate's patch, and the tests on the
-    final tree, which piece 5 hands the grader. The task grader does not run,
-    because piece 6's session grader replaces it. Until then, a run is `ok`
-    and ungraded.
+  - the verifier phase runs: the candidate's patches, and the tests on the
+    final tree, which piece 5 hands the grader. The task grader does not run:
+    the session grader replaces it ([session-grading.md](session-grading.md)).
 
   Per-run files are written as today. The candidate makes its own worktrees,
   branches and commits.
@@ -268,8 +267,8 @@ Each patch goes to the blob store. `session_prep.reference` (migration 050)
 keeps `{patches: [{checkout, branch, from, base, files, patch_blob,
 evidence, files_without_evidence}], empty, flags, summary}`, the summary as
 `tr_snapshots` keeps it (steps by kind and status, first divergences,
-seconds). The run's own patch (`changes.py pick`) gets the same change with
-the grading work.
+seconds). The run's own patches (`changes.py pick`) are kept the same way,
+a patch per place, since AL-212.
 
 **Gates are flags, never drops.** Every kept session is run. Each condition
 that drops a task is recorded as a flag `{kind, why, …}`, with what it found:
@@ -333,7 +332,8 @@ rows and the mining service works them. The migration is
 - **`studies`**: the rule as authored, the base draft, the baseline's model
   (null for the published routing), sessions wanted, the range, the run
   settings, the status (`selecting` → `running` → `done`; `failed`;
-  `cancelled`), the shortfall, labelling spend, and the picking's lease.
+  `cancelled`; `judging` comes between running and done since 051), the
+  shortfall, labelling spend, and the picking's lease.
 - **`study_configs`**: the baseline and each combination, each on a draft or
   (the one-model baseline) a model, with what each entry took, a label and a
   position.
@@ -494,9 +494,9 @@ as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
   agent runs, time, and agent and support costs. A row opens its run.
 
 **Run page,** opened from a run's status on the study page or a row on the
-session page. It is a task replay's result page without the grade and the
-judge (pieces 5 to 8), and shares its sections
-(`pages/benchmarks/replay-parts.tsx`):
+session page. It is a task replay's result page, and shares its sections
+(`pages/benchmarks/replay-parts.tsx`; the grade and the judge, added by
+AL-212, in `grade-parts.tsx`):
 
 - **Header:** the config, its status, harness, repo and served id; tiles for
   time, agent runs, and agent and support costs; why it stopped.
@@ -601,12 +601,14 @@ Where the code decided something this design did not say.
 - **`cell.run` takes `task`, `limits` and `renew`.** Replay cells pass none
   and keep `TASK_LIMITS` (8 runs, 30 minutes, 3 hours, graded). Study runs
   pass the prep, `SESSION_LIMITS` (one run per user turn, 2 hours a run, a
-  24-hour sandbox, no task grader) and their own lease, `STUDY_RUN_LEASE_S`
+  24-hour sandbox, no task grader; the session grader since AL-212) and their
+  own lease, `STUDY_RUN_LEASE_S`
   (4 hours). Effort is the harness's own, since the settings carry none.
 - **Closing** happens in the replay loop's pass (`db.close_studies`). The
   queued runs of a session whose prep failed for good, and runs whose last
   attempt stopped without finishing, become errors. A study that is done
-  picking with no run left becomes `done`.
+  picking with no run left becomes `done` (`judging` since AL-212, then
+  `done` once rated: [session-grading.md](session-grading.md)).
 - **The estimate's total** sums the parts with a mean, so before any replay it
   is the sessions' own cost, said as such.
 - **Combinations are counted before any is made.** The product of the
@@ -647,6 +649,4 @@ Where the code decided something this design did not say.
 
 ## Out of scope
 
-- The session grader, its inputs, the pairwise judge, and results with the
-  chart: pieces 5 to 8, planned in [session-grading.md](session-grading.md).
 - Running a candidate more than once, and combination pruning.
