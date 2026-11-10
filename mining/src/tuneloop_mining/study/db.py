@@ -537,7 +537,8 @@ def close_studies(
     how it ended is failed, since no claim takes it again; a run whose
     session's prep failed for good, or whose last attempt stopped without
     saying how it ended, is an error; a study done picking with no run left to
-    go is `done`. The studies that ended, as (org, id, status)."""
+    go is `judging`, its comparisons next (`judging.py`). The studies that
+    moved, as (org, id, status)."""
     conn.execute(
         "update session_prep set status = 'failed', claimed_at = null, finished_at = now(), "
         "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "
@@ -560,12 +561,255 @@ def close_studies(
         (replay_db.STUDY_RUN_LEASE_S, run_attempts),
     )
     rows = conn.execute(
-        "update studies s set status = 'done', finished_at = now() "
+        "update studies s set status = 'judging' "
         "where s.status = 'running' and not exists (select 1 from study_runs r where r.org_id = s.org_id "
         "and r.study_id = s.id and r.status in ('queued', 'running')) "
         "returning s.org_id, s.id, s.status"
     ).fetchall()
-    return [tuple(r) for r in rows]
+    return sorted(tuple(r) for r in rows)
+
+
+# ---- judging ----
+#
+# A study whose runs have all ended judges every two configs' runs of each session (`judging.py`): the update that
+# moves it to `judging` is the claim, so one worker queues its comparisons. Each comparison is claimed as a replay
+# run's is; a study with none left is rated and `done`.
+
+
+@dataclass
+class Judged:
+    """A study being judged, or done judging, as its queue and its ratings read it."""
+
+    org_id: str
+    id: str
+    # Its baseline config: rated 1000, the others against it.
+    baseline: str
+
+
+def _judged(conn, rows) -> list[Judged]:
+    out = []
+    for org_id, id in rows:
+        (baseline,) = conn.execute(
+            "select id from study_configs where org_id = %s and study_id = %s and role = 'baseline' "
+            "order by position limit 1",
+            (org_id, id),
+        ).fetchone() or (None,)
+        out.append(Judged(org_id, id, baseline))
+    return sorted(out, key=lambda j: (j.org_id, j.id))
+
+
+def judging_study(conn, org_id: str, id: str) -> Judged:
+    return _judged(conn, [(org_id, id)])[0]
+
+
+def graded_runs(conn, org_id: str, study_id: str) -> list[dict]:
+    """The study's graded runs as `pairwise.score_matches` reads cells, a session as the task and the config as
+    the side: {id, task, task_type, complexity, model, score, cost, seconds}."""
+    rows = conn.execute(
+        "select id, session_id, config_id, score, agent_cost_usd, seconds from study_runs "
+        "where org_id = %s and study_id = %s and status = 'ok' and score is not null order by session_id, config_id",
+        (org_id, study_id),
+    ).fetchall()
+    return [
+        {
+            "id": i,
+            "task": session,
+            "task_type": "session",
+            "complexity": "",
+            "model": config,
+            "score": float(score),
+            "cost": float(cost) if cost is not None else None,
+            "seconds": float(seconds) if seconds is not None else None,
+        }
+        for i, session, config, score, cost, seconds in rows
+    ]
+
+
+def judged(conn, org_id: str, study_id: str) -> set[tuple[frozenset, str]]:
+    """(the two runs, judge version) of every comparison of the study that is done or on its way."""
+    rows = conn.execute(
+        "select run_a, run_b, judge_version from study_comparisons where org_id = %s and study_id = %s "
+        "and status in ('ok', 'queued', 'running')",
+        (org_id, study_id),
+    ).fetchall()
+    return {(frozenset((a, b)), v) for a, b, v in rows}
+
+
+def queue_comparison(
+    conn,
+    st: Judged,
+    *,
+    session_id: str,
+    run_a: str,
+    run_b: str,
+    side_a: str,
+    side_b: str,
+    judge_model: str,
+    judge_version: str,
+    rubric: str,
+) -> None:
+    """Queue a comparison of two runs; one that failed before under the same judge is queued again."""
+    conn.execute(
+        "insert into study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model, "
+        "judge_version, rubric) values (%s, 'scmp_' || substr(md5(random()::text || clock_timestamp()::text), 1, 16), "
+        "%s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict (org_id, run_a, run_b, judge_model, judge_version) do update "
+        "set status = 'queued', attempts = 0, error = null, claimed_at = null "
+        "where study_comparisons.status in ('error', 'cancelled')",
+        (st.org_id, st.id, session_id, run_a, run_b, side_a, side_b, judge_model, judge_version, rubric),
+    )
+
+
+@dataclass
+class Comparison:
+    org_id: str
+    id: str
+    study_id: str
+    session_id: str
+    run_a: str
+    run_b: str
+    side_a: str
+    side_b: str
+    judge_model: str
+    attempts: int
+
+
+_CLAIM_COMPARISON = (
+    """
+with next as (
+    select c.org_id, c.id
+      from study_comparisons c
+      join studies s on s.org_id = c.org_id and s.id = c.study_id
+      join org_sandbox o on o.org_id = c.org_id
+     where s.status = 'judging'
+       and (c.status = 'queued'
+            or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(judge_lease)s)))
+       and c.attempts < %(cap)s
+       and """
+    + replay_db._SANDBOXES
+    + """ < o.max_sandboxes
+       and (select count(*) from study_comparisons x where x.org_id = c.org_id and x.study_id = c.study_id
+              and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(judge_lease)s))
+           < coalesce((s.settings ->> 'parallel')::int, 1)
+     order by s.created_at, c.created_at, c.id
+     limit 1
+     for update of c skip locked
+)
+update study_comparisons c
+   set status = 'running', claimed_at = now(), attempts = c.attempts + 1, error = null
+  from next
+ where c.org_id = next.org_id and c.id = next.id
+returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, c.side_b, c.judge_model, c.attempts
+"""
+)
+
+
+def claim_comparison(conn, cap: int = RUN_ATTEMPTS) -> Comparison | None:
+    """The next comparison to judge, of a judging study, claimed while the organization runs fewer sandboxes than
+    its cap and the study fewer comparisons than its parallel setting; None when there is none."""
+    with mining_db.claiming(conn):
+        row = conn.execute(_CLAIM_COMPARISON, {**replay_db._LEASES, "cap": cap}).fetchone()
+    return Comparison(*row) if row else None
+
+
+def finish_comparison(
+    conn,
+    cmp: Comparison,
+    *,
+    status: str,
+    preference: str | None = None,
+    criteria: dict | None = None,
+    analysis: str | None = None,
+    error: str | None = None,
+    cost: float | None = None,
+    turns: int | None = None,
+    rubric: str | None = None,
+    blobs: dict | None = None,
+    detail: dict | None = None,
+) -> bool:
+    """What the judge said; False when the claim is no longer this worker's."""
+    row = conn.execute(
+        "update study_comparisons set status = %s, preference = %s, criteria = %s, analysis = %s, error = %s, "
+        "cost_usd = %s, turns = %s, rubric = coalesce(%s, rubric), blobs = coalesce(%s::jsonb, blobs), "
+        "detail = coalesce(%s::jsonb, detail), finished_at = now(), claimed_at = null "
+        "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
+        (
+            status,
+            preference,
+            _json(criteria),
+            analysis,
+            error,
+            cost,
+            turns,
+            rubric,
+            _json(blobs),
+            _json(detail),
+            cmp.org_id,
+            cmp.id,
+            cmp.attempts,
+        ),
+    ).fetchone()
+    return row is not None
+
+
+def release_comparison(conn, cmp: Comparison, why: str) -> None:
+    """Hand a claim back without spending an attempt: its session's harness layer is being made."""
+    conn.execute(
+        "update study_comparisons set status = 'queued', claimed_at = null, attempts = greatest(attempts - 1, 0), "
+        "error = %s where org_id = %s and id = %s and attempts = %s",
+        (why, cmp.org_id, cmp.id, cmp.attempts),
+    )
+
+
+def judgments(conn, org_id: str, study_id: str) -> list[dict]:
+    """The study's ok comparisons between two of its graded runs, as `pairwise.ratings` reads them."""
+    rows = conn.execute(
+        "select j.session_id, j.side_a, j.side_b, j.preference, j.judge_version, j.judge_model "
+        "from study_comparisons j "
+        "join study_runs a on a.org_id = j.org_id and a.id = j.run_a and a.status = 'ok' and a.score is not null "
+        "join study_runs b on b.org_id = j.org_id and b.id = j.run_b and b.status = 'ok' and b.score is not null "
+        "where j.org_id = %s and j.study_id = %s and j.status = 'ok' order by j.session_id, j.id",
+        (org_id, study_id),
+    ).fetchall()
+    return [
+        {
+            "ok": True,
+            "task": session,
+            "task_type": "session",
+            "complexity": "",
+            "A": {"model": a},
+            "B": {"model": b},
+            "answer": {"overall": {"preference": p}},
+            "judge_version": v,
+            "judge": who,
+        }
+        for session, a, b, p, v, who in rows
+    ]
+
+
+def runs_of(conn, org_id: str, ids: list[str]) -> dict[str, dict]:
+    """Runs as the judge reads them: {id: {detail, blobs}}."""
+    rows = conn.execute(
+        "select id, detail, blobs from study_runs where org_id = %s and id = any(%s)", (org_id, ids)
+    ).fetchall()
+    return {i: {"detail": d, "blobs": b} for i, d, b in rows}
+
+
+def finish_judging(conn) -> list[Judged]:
+    """Judging studies with no comparison left, marked done: the update is the claim, so one worker rates each.
+    A comparison whose worker died on its last attempt has ended too, in an error."""
+    conn.execute(
+        "update study_comparisons set status = 'error', finished_at = now(), "
+        "error = 'its worker stopped answering, ' || attempts || ' times' "
+        "where status = 'running' and claimed_at <= now() - make_interval(secs => %s) and attempts >= %s",
+        (replay_db.JUDGE_LEASE_S, RUN_ATTEMPTS),
+    )
+    rows = conn.execute(
+        "update studies s set status = 'done', finished_at = now(), rated_at = now() "
+        "where s.status = 'judging' and not exists (select 1 from study_comparisons j "
+        "where j.org_id = s.org_id and j.study_id = s.id and j.status in ('queued', 'running')) "
+        "returning s.org_id, s.id"
+    ).fetchall()
+    return _judged(conn, rows)
 
 
 def _json(value) -> str | None:

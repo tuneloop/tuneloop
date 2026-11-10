@@ -1333,7 +1333,7 @@ export const sandbox = {
 // ---- Studies ----------------------------------------------------------------
 // The server's `packages/store/src/studies.ts` (docs/studies.md).
 
-export type StudyStatus = 'selecting' | 'running' | 'done' | 'failed' | 'cancelled'
+export type StudyStatus = 'selecting' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
 
 export interface StudySettings {
   parallel: number

@@ -50,7 +50,7 @@ import {
   type StudyRule,
 } from './study-rule'
 
-export type StudyStatus = 'selecting' | 'running' | 'done' | 'failed' | 'cancelled'
+export type StudyStatus = 'selecting' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
 
 /** A replay run's settings, without effort: a session's harness sends what it sends. */
 export interface StudySettings {
@@ -880,13 +880,18 @@ export async function cancelStudy(db: DB, orgId: string, id: string): Promise<bo
   return db.tx(async (tx) => {
     const study = await tx.get<{ base: string }>(
       `UPDATE studies SET status = 'cancelled', finished_at = now()
-        WHERE org_id = $1 AND id = $2 AND status IN ('selecting', 'running')
+        WHERE org_id = $1 AND id = $2 AND status IN ('selecting', 'running', 'judging')
         RETURNING base_draft_id AS base`,
       [orgId, id],
     )
     if (!study) return false
     await tx.run(
       `UPDATE study_runs SET status = 'cancelled', finished_at = now()
+        WHERE org_id = $1 AND study_id = $2 AND status = 'queued'`,
+      [orgId, id],
+    )
+    await tx.run(
+      `UPDATE study_comparisons SET status = 'cancelled', finished_at = now()
         WHERE org_id = $1 AND study_id = $2 AND status = 'queued'`,
       [orgId, id],
     )

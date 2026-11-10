@@ -262,3 +262,24 @@ class Routing(unittest.TestCase):
         self.assertLessEqual(everything["quantiles"]["0.05"], everything["gap"])
         self.assertEqual(everything["cost"]["savings"], 0.75)
         self.assertEqual(everything["parts"]["judge"], {"wins": 0, "ties": 9, "losses": 3})
+
+
+def test_a_pool_can_be_anchored_on_any_side_and_rated_overall_only():
+    """A study's pool: its baseline config is rated 1000, and a session has no task type to slice by."""
+    judgments = [
+        {"ok": True, "task": t, "task_type": "session", "A": {"model": "cfg_c"}, "B": {"model": "cfg_b"},
+         "answer": {"overall": {"preference": "A_clearly"}}, "judge": "j", "judge_version": "v"}
+        for t in ("s1", "s2", "s3")
+    ]  # fmt: skip
+    cells = [
+        {"task": t, "task_type": "session", "model": m, "score": s}
+        for t in ("s1", "s2", "s3")
+        for m, s in (("cfg_b", 0.4), ("cfg_c", 0.9))
+    ]
+    rows = pairwise.rated(judgments, cells, ["j"], boot=50, anchor="cfg_b", scoped=False)
+    assert {(r["metric"], r["scope"]) for r in rows} == {("pairwise", "overall"), ("per-cell", "overall"),
+                                                         ("combined", "overall")}  # fmt: skip
+    combined = next(r for r in rows if r["metric"] == "combined")
+    assert combined["ratings"]["cfg_b"]["elo"] == 1000 and combined["ratings"]["cfg_c"]["elo"] > 1000
+    assert combined["ratings"]["cfg_c"]["score"] == 0.9
+    assert combined["method"]["anchor"] == "cfg_b"

@@ -861,4 +861,36 @@ describe('cancelling a study', () => {
 
     expect((await cancel(owner, study.id)).statusCode).toBe(404)
   })
+
+  it("stops a judging study's queued comparisons", async () => {
+    const { study } = (await create(owner, { ...PLANNING, label: 'judging' })).json()
+    await h.db.run(`INSERT INTO study_sessions (org_id, study_id, session_id, kept) VALUES ($1, $2, 's-1', true)`, [
+      owner.orgId,
+      study.id,
+    ])
+    for (const [id, config] of [
+      ['srun_ja', study.configs[0].id],
+      ['srun_jb', study.configs[1].id],
+    ]) {
+      await h.db.run(
+        `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status)
+         VALUES ($1, $2, $3, 's-1', $4, 'claude-code', 'ok')`,
+        [owner.orgId, id, study.id, config],
+      )
+    }
+    await h.db.run(
+      `INSERT INTO study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model,
+         judge_version) VALUES ($1, 'scmp_q', $2, 's-1', 'srun_ja', 'srun_jb', $3, $4, 'j', 'v')`,
+      [owner.orgId, study.id, study.configs[0].id, study.configs[1].id],
+    )
+    await h.db.run(`UPDATE studies SET status = 'judging' WHERE org_id = $1 AND id = $2`, [owner.orgId, study.id])
+
+    expect((await cancel(owner, study.id)).statusCode).toBe(200)
+    expect((await read(owner, study.id)).json().study.status).toBe('cancelled')
+    const cmp = await h.db.get<{ status: string }>(
+      `SELECT status FROM study_comparisons WHERE org_id = $1 AND id = 'scmp_q'`,
+      [owner.orgId],
+    )
+    expect(cmp!.status).toBe('cancelled')
+  })
 })

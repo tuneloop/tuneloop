@@ -110,7 +110,9 @@ _SANDBOXES = """(
   + (select count(*) from study_runs y where y.org_id = d.org_id and y.status = 'running'
        and y.claimed_at > now() - interval '4 hours')
   + (select count(*) from replay_comparisons j where j.org_id = d.org_id and j.status = 'running'
-       and j.claimed_at > now() - interval '1 hour'))"""
+       and j.claimed_at > now() - interval '1 hour')
+  + (select count(*) from study_comparisons k where k.org_id = d.org_id and k.status = 'running'
+       and k.claimed_at > now() - interval '1 hour'))"""
 
 
 @contextmanager
