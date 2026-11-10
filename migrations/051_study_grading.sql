@@ -11,3 +11,12 @@ alter table session_prep add column if not exists decisions jsonb;
 comment on column session_prep.decisions is
     'The developer''s decisions in the prod session, [{id, turn, decided, made}]; null before 051 and on a failed '
     'prep. Added by 051.';
+
+-- A study run's grade (`study/grade.py`), as a replay cell's: an `ok` run
+-- with no score is ungraded. The grader's spend is kept apart from the
+-- simulated user's and the environment agent's (`replay_cost_usd`).
+alter table study_runs add column if not exists score real;
+alter table study_runs add column if not exists verdict text;
+-- The grade's gates and criteria, `[{name, kind, score, weight, passed, detail, informational}]`.
+alter table study_runs add column if not exists checks jsonb not null default '[]';
+alter table study_runs add column if not exists grade_cost_usd numeric;

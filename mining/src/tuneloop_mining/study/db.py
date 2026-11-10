@@ -376,14 +376,14 @@ def release_prep(conn, job: PrepJob, why: str) -> None:
         )
 
 
-def prep_of(conn, org_id: str, session_id: str, version: int) -> tuple[dict, dict] | None:
-    """A session's prep at this version, as `(sandbox, host)`; None until it is made."""
+def prep_of(conn, org_id: str, session_id: str, version: int) -> tuple[dict, dict, dict | None, list[dict]] | None:
+    """A session's prep at this version, as `(sandbox, host, reference, decisions)`; None until it is made."""
     row = conn.execute(
-        "select sandbox, host from session_prep where org_id = %s and session_id = %s and version = %s "
-        "and status = 'ok'",
+        "select sandbox, host, reference, decisions from session_prep where org_id = %s and session_id = %s "
+        "and version = %s and status = 'ok'",
         (org_id, session_id, version),
     ).fetchone()
-    return (row[0], row[1]) if row else None
+    return (row[0], row[1], row[2], row[3] or []) if row else None
 
 
 # ---- runs ----
@@ -485,13 +485,17 @@ def finish_run(
     detail: dict | None = None,
     blobs: dict | None = None,
     costs: dict | None = None,
+    score: float | None = None,
+    verdict: str | None = None,
+    checks: list | None = None,
 ) -> bool:
-    """What the run came to; False when the claim is no longer this worker's."""
+    """What the run came to, and its grade; False when the claim is no longer this worker's."""
     costs = costs or {}
     row = conn.execute(
         "update study_runs set status = %s, seconds = %s, stopped_reason = %s, error = %s, "
         "detail = coalesce(%s::jsonb, detail), blobs = coalesce(%s::jsonb, blobs), "
-        "agent_cost_usd = %s, replay_cost_usd = %s, finished_at = now(), claimed_at = null "
+        "agent_cost_usd = %s, grade_cost_usd = %s, replay_cost_usd = %s, score = %s, verdict = %s, "
+        "checks = %s, finished_at = now(), claimed_at = null "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
         (
             status,
@@ -501,7 +505,11 @@ def finish_run(
             _json(detail),
             _json(blobs),
             costs.get("agent"),
-            (costs.get("replay") or 0) + (costs.get("grade") or 0) if costs else None,
+            costs.get("grade"),
+            costs.get("replay"),
+            score,
+            verdict,
+            json.dumps(checks or []),
             run.org_id,
             run.id,
             run.attempts,

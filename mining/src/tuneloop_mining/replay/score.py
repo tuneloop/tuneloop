@@ -281,8 +281,10 @@ _validate_specs()
 
 
 def spec_for(task: dict) -> dict:
+    """A task type's checks. A study's session run (`session`) is gated as an implement cell is when its session's
+    reference has patches: a run that changed nothing, or broke a passing test, is not scored."""
     ttype = task.get("type")
-    if ttype == "coding:implement":
+    if ttype == "coding:implement" or (ttype == "session" and task.get("gt_git")):
         return GRADER_SPECS["implement"]
     code = ttype in ("coding:debug", "coding:testing") and bool(task.get("gt_git"))
     return GRADER_SPECS["code" if code else "text"]

@@ -420,6 +420,15 @@ def run(
     name, items, files, wrote = inputs(
         read, task, doc, sent, replies, entries, work_dir=work_dir, has_tests=has_tests, baseline=baseline, notes=notes
     )
+    got = ask(sb, files, model_id, wrote)
+    got["grade"] = {"rubric": name, **got["grade"], "reference_items": [it["id"] for it in items]}
+    return got
+
+
+def ask(sb, files: dict[str, str], model_id: str, wrote: list[str]) -> dict:
+    """`files` under /grader, the files the candidate wrote outside the checkouts kept, then one Claude Code run over
+    them: a task's grader and a study's session grader (`study/grade.py`). {grade: {model, harness, effort, ok, error,
+    environment, turns, answer}, stream, written}."""
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())
     kept = keep_written(sb, wrote) if wrote else {}
@@ -428,7 +437,6 @@ def run(
     answer = parsed["answer"]
     error = None if answer else f"no grade: {parsed['error']}"
     grade = {
-        "rubric": name,
         "model": model_id,
         "harness": "claude-code",
         "effort": EFFORT,
@@ -436,7 +444,6 @@ def run(
         "error": error,
         "environment": (answer or {}).get("environment"),
         "turns": parsed["turns"],
-        "reference_items": [it["id"] for it in items],
         "answer": answer,
     }
     return {"grade": grade, "stream": got.stdout, "written": kept}

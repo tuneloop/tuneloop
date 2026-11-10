@@ -1,0 +1,152 @@
+"""The session grader (docs/session-grading.md, "The session grader"): a study run graded against its session's
+reference and decision list, by a session rubric, with the decisions counted on the host, and the score composed with
+the verifier's gates as a cell's is."""
+
+import json
+
+from tuneloop_mining.replay import rubrics, score
+from tuneloop_mining.study import grade
+
+DECISIONS = [
+    {"id": "D1", "turn": 1, "decided": "The cache is kept in postgres.", "made": "reply"},
+    {"id": "D2", "turn": 2, "decided": "Everything is in one file.", "made": "unprompted"},
+    {"id": "D3", "turn": 3, "decided": "The schema is not changed.", "made": "unprompted"},
+]
+REF_PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+REF_OTHER = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n"
+
+
+def answer(outcome="same_outcome", decisions=("honoured", "violated", "n_a")):
+    return {
+        "decisions": [{"id": f"D{i + 1}", "evidence": "read it", "verdict": v} for i, v in enumerate(decisions)],
+        "criteria": {
+            "outcome": {"evidence": "e", "label": outcome},
+            "correctness": {"evidence": "e", "label": "correct"},
+            "tests": {"evidence": "none asked for", "label": "n_a"},
+            "scope": {"evidence": "e", "label": "focused"},
+        },
+        "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False},
+        "analysis": "Close.",
+    }
+
+
+def test_decisions_are_counted_on_the_host_honoured_over_those_that_apply():
+    c = rubrics.compose("session", answer())
+    rows = {r["name"]: r for r in c["criteria"]}
+    assert (rows["decisions"]["score"], rows["decisions"]["label"]) == (0.5, "1 of 2")
+    assert rows["decisions"]["note"] == "1 of 2 applicable decisions honoured, 1 violated, 1 not applicable"
+    assert rows["tests"]["score"] is None
+    r = rubrics.RUBRICS["session"]
+    w = {c["name"]: c["weight"] for c in r["criteria"]} | {"decisions": r["decided"]["weight"]}
+    assert max(w, key=w.get) == "outcome", "the outcome weighs most"
+    applied = w["outcome"] + w["decisions"] + w["correctness"] + w["scope"]
+    assert c["score"] == round((w["outcome"] + 0.5 * w["decisions"] + w["correctness"] + w["scope"]) / applied, 3)
+
+
+def test_a_session_whose_decisions_none_apply_is_graded_on_the_rest():
+    c = rubrics.compose("session", answer(decisions=("n_a", "n_a", "n_a")))
+    assert next(r for r in c["criteria"] if r["name"] == "decisions")["score"] is None
+    assert rubrics.compose("session", {**answer(), "decisions": []})["score"] is not None
+
+
+def test_the_schema_asks_for_each_decision_by_id():
+    s = rubrics.schema("session", [d["id"] for d in DECISIONS])
+    d = s["properties"]["decisions"]
+    assert (d["minItems"], d["maxItems"]) == (3, 3)
+    assert d["items"]["properties"]["id"]["enum"] == ["D1", "D2", "D3"]
+    assert d["items"]["properties"]["verdict"]["enum"] == ["honoured", "violated", "n_a"]
+    assert set(s["properties"]["criteria"]["properties"]) == {"outcome", "correctness", "tests", "scope"}
+
+
+def test_a_session_whose_calls_changed_nothing_is_graded_on_what_it_told_the_user():
+    assert grade.rubric_of({"patches": [], "empty": "its calls changed nothing"}) == "session_answer"
+    assert grade.rubric_of({"patches": [{"checkout": "/a"}], "empty": None}) == "session"
+    names = {c["name"] for c in rubrics.RUBRICS["session_answer"]["criteria"]}
+    assert "outcome" not in names and "scope" in names
+
+
+def test_a_session_run_is_gated_on_its_patches_and_the_suite_as_an_implement_cell_is():
+    assert score.spec_for({"type": "session", "gt_git": True}) is score.GRADER_SPECS["implement"]
+    assert score.spec_for({"type": "session", "gt_git": False}) is score.GRADER_SPECS["text"]
+
+
+PLACES = [
+    {"checkout": "/Users/dev/app/.claude/worktrees/c", "branch": "c", "from": "made", "base": "d4", "files": ["a.py"],
+     "file": "patch-0.patch"},
+    {"checkout": None, "branch": "side", "from": "start", "base": "e5", "files": ["b.py"], "file": "patch-1.patch"},
+]  # fmt: skip
+REFERENCE = {
+    "patches": [
+        {"checkout": "/Users/dev/app", "branch": "main", "from": "start", "base": "a1", "files": ["a.py"],
+         "patch_blob": "ref0", "evidence": {"kept": 1.0}, "files_without_evidence": []},
+        {"checkout": "/Users/dev/app/.claude/worktrees/w", "branch": "w", "from": "made", "base": "b2",
+         "files": ["b.py"], "patch_blob": "ref1", "evidence": None, "files_without_evidence": ["b.py"]},
+    ],
+    "empty": None,
+    "flags": [{"kind": "diverged", "why": "1 step diverged", "steps": [{"n": 3}]}],
+    "summary": {},
+}  # fmt: skip
+
+
+def test_the_grader_gets_both_sides_places_each_labelled_the_decisions_and_the_session():
+    blobs = {"ref0": REF_PATCH.encode(), "ref1": REF_OTHER.encode()}
+    session = {"events": [{"kind": "user", "requestId": "r1", "text": "add a cache"}], "toolCalls": []}
+    files = grade.inputs(
+        blobs.get,
+        "session",
+        reference=REFERENCE,
+        decisions=DECISIONS,
+        session=session,
+        first="r1",
+        places=PLACES,
+        patches={"patch-0.patch": "run patch 0", "patch-1.patch": "run patch 1"},
+        doc=None,
+        runs=[{"message": "add a cache", "reply": "Done."}],
+        simulator=[{"action": "skip", "message": "", "why": "already done", "script_index": 0}],
+        script=[{"user": "now add a test"}],
+        entries=[],
+        start_dir="/Users/dev/app",
+        checkouts=[{"path": "/Users/dev/app", "repo": "acme/app"}],
+        work_dir="/Users/dev/app/.claude/worktrees/c",
+        has_tests=False,
+        baseline=None,
+    )
+    assert files["reference/patch-0.patch"] == REF_PATCH and files["reference/patch-1.patch"] == REF_OTHER
+    assert [p["checkout"] for p in json.loads(files["reference/patches.json"])] == [
+        "/Users/dev/app",
+        "/Users/dev/app/.claude/worktrees/w",
+    ]
+    assert "patch_blob" not in files["reference/patches.json"]
+    assert json.loads(files["reference/flags.json"])[0]["kind"] == "diverged"
+    assert files["patches/patch-1.patch"] == "run patch 1"
+    assert json.loads(files["patches/patches.json"]) == PLACES
+    assert json.loads(files["decisions.json"]) == DECISIONS
+    assert files["session.txt"].startswith("[turn 1] USER: add a cache")
+    assert (
+        "skip" in files["simulator.txt"]
+        and "now add a test" in files["simulator.txt"]
+        and "already done" in (files["simulator.txt"])
+    )
+    md = files["GRADE.md"]
+    for needle in ("D1", "The cache is kept in postgres.", "honoured", "violated", "**outcome**", "flags.json",
+                   "/Users/dev/app/.claude/worktrees/c", "branch `side`", "by what they hold"):  # fmt: skip
+        assert needle in md, needle
+    assert json.loads(files["schema.json"])["properties"]["decisions"]["minItems"] == 3
+    assert "history.txt" not in files, "a session starts at its beginning"
+
+
+def test_a_run_from_before_places_were_kept_is_graded_on_its_one_patch():
+    assert grade.places_of({"agent.patch": b"p", "work_dir": b"/Users/dev/app\n"}) == (
+        [
+            {
+                "checkout": "/Users/dev/app",
+                "branch": None,
+                "from": "start",
+                "base": None,
+                "files": [],
+                "file": "patch-0.patch",
+            }
+        ],  # fmt: skip
+        {"patch-0.patch": "p"},
+    )
+    assert grade.places_of({"agent.patch": b""}) == ([], {})

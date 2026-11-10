@@ -9,7 +9,8 @@ harness, in a sandbox started from the task's harness layer. Enterprise's
   runs       up to MAX_RUNS agent runs, one per message: the first is the task's first message with the
              session before it as text above it; after each, the simulated user decides what comes next
   verifier   the candidate's own patch (from what stood before its first run), the repo's tests, fail-on-base
-  grader     Claude Code on the run's grader model, in the same sandbox, then the score (`grader.py`, `score.py`)
+  grader     Claude Code on the run's grader model, in the same sandbox, then the score (`grader.py`, `score.py`);
+             a study's session run passes its own (`study/grade.py`)
   outputs    blobs: the patch, the candidate's rebuilt session, the environment's log, each run's own output,
              the grader's; the cell's row: what came of it, its score, its costs as the gateway priced them
 
@@ -61,13 +62,13 @@ class RunLimits:
     max_runs: int | None  # agent runs; None: one per user turn (the first message, then each in the script)
     run_timeout_s: int  # one agent run
     sandbox_s: int  # the sandbox's life
-    grade: bool  # whether the task grader runs after the verifier phase
+    grade: bool  # whether the grader phase runs after the verifier phase
 
 
 TASK_LIMITS = RunLimits(MAX_RUNS, RUN_TIMEOUT_S, SANDBOX_S, grade=True)
-# Generous on purpose: no session is dropped for its length (docs/studies.md, decisions). The session grader replaces
-# the task grader, so none runs here.
-SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=False)
+# Generous on purpose: no session is dropped for its length (docs/studies.md, decisions). Graded by the session
+# grader its run passes (`study/grade.py`).
+SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=True)
 
 
 def gateway_listing(gateway_url: str, key: str) -> dict[str, dict]:
@@ -113,6 +114,25 @@ class Candidate:
 
     model_id: str
     window: int
+
+
+@dataclass
+class ToGrade:
+    """What a grader phase reads once the candidate is done: its sandbox, its rebuilt session, and what its runs and
+    the verifier phase left. A task's is `grade_task`; a study's session run passes its own (`study/grade.py`)."""
+
+    sb: object
+    read: Callable[[str], bytes | None]
+    task: task_mod.ReplayTask
+    model_id: str  # the grader's, as Claude Code names it
+    doc: dict | None  # the candidate's session, rebuilt from capture
+    runs: list[dict]
+    entries: list[dict]  # the environment agent's log
+    files: dict[str, bytes]  # what the verifier phase left
+    baseline: dict | None
+    work_dir: str
+    notes: list[str]
+    detail: dict  # the cell's detail so far: its simulated user's decisions, its verifier phase
 
 
 @dataclass
@@ -169,13 +189,15 @@ def run(
     limits: RunLimits = TASK_LIMITS,
     renew: Callable[[], str] | None = None,
     wait_unserved: bool = False,
+    grade: Callable | None = None,
 ) -> Outcome:
     """The cell, end to end. Its row is the caller's to write.
 
     A replay cell runs its frozen task, held by its `replay_cells` lease. A study's session run
-    (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, and its own lease's renewal; and
-    `wait_unserved` while its draft is new, since the gateway serves a draft only from its next reconcile: an
-    unserved model then waits rather than ending the run."""
+    (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, its own lease's renewal and its own
+    grader phase (`grade`: `(ToGrade, Outcome, put) -> None`, in place of `grade_task`); and `wait_unserved`
+    while its draft is new, since the gateway serves a draft only from its next reconcile: an unserved model then
+    waits rather than ending the run."""
     conn = ctx.conn
     setup = mining_db.setup(conn, cell.org_id)
     if setup is None or not setup.mining_key:
@@ -229,7 +251,7 @@ def run(
     grader_id = harness.CLAUDE_CODE.model_id(grader_model, listed)  # the grader is always Claude Code
     seen: dict = {}  # the candidate's rebuilt session, once the grader has read it
     try:
-        _replay(ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew)
+        _replay(ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade or grade_task)
     except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
@@ -251,6 +273,7 @@ def _replay(
     seen: dict,
     limits: RunLimits,
     renew: Callable[[], str],
+    grade: Callable,
 ) -> None:
     conn, settings, model = ctx.conn, cell.settings, cell.model
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
@@ -326,6 +349,7 @@ def _replay(
                     out,
                     seen,
                     renew,
+                    grade,
                 )
     finally:
         link.close()
@@ -360,9 +384,10 @@ def _grade(
     out: Outcome,
     seen: dict,
     renew: Callable[[], str],
+    grade: Callable,
 ) -> None:
-    """The grader phase, in the same sandbox, then the score (§5.7): the grader's answer composed with the
-    verifier's gates. A grader with no answer leaves the cell ungraded, never scored 0."""
+    """The grader phase, in the same sandbox, then the score (§5.7), once the candidate's session holds every call
+    of its last run: `grade`, a task's (`grade_task`) or a study's session run's."""
     held = renew()  # the grader can take most of a lease
     if held != "mine":
         out.status = held
@@ -383,33 +408,54 @@ def _grade(
         _wait_captured(ctx, cell, link, f"agent-{last}")
     seen["doc"] = doc = _candidate_document(ctx, cell, out)
     notes = grader.history_notes(out.detail.get("history"), candidate.window) if out.detail.get("history") else []
+    g = ToGrade(
+        sb=sb,
+        read=ctx.blobs.get,
+        task=task,
+        model_id=grader_id,
+        doc=doc,
+        runs=runs,
+        entries=entries,
+        files=files,
+        baseline=baseline,
+        work_dir=(files.get("work_dir") or b"").decode(errors="replace").strip() or work,
+        notes=notes,
+        detail=out.detail,
+    )
+    grade(g, out, ctx.blobs.put)
+
+
+def grade_task(g: ToGrade, out: Outcome, put: Callable[[bytes], str]) -> None:
+    """A task's grader, in the cell's sandbox, then the score: the grader's answer composed with the verifier's
+    gates. A grader with no answer leaves the cell ungraded, never scored 0."""
+    task, files, runs = g.task, g.files, g.runs
     got = grader.run(
-        sb,
-        ctx.blobs.get,
+        g.sb,
+        g.read,
         task,
-        grader_id,
-        doc,
+        g.model_id,
+        g.doc,
         [r["message"] for r in runs],
         [r.get("reply") or "" for r in runs],
-        entries,
-        work_dir=(files.get("work_dir") or b"").decode(errors="replace").strip() or work,
+        g.entries,
+        work_dir=g.work_dir,
         has_tests=any(re.fullmatch(r"tests/\d+/exit", name) for name in files),
-        baseline=baseline,
-        notes=notes,
+        baseline=g.baseline,
+        notes=g.notes,
     )
-    out.blobs["grader/session"] = ctx.blobs.put(got["stream"].encode())
+    out.blobs["grader/session"] = put(got["stream"].encode())
     if got["written"]:
-        out.blobs["grader/written"] = ctx.blobs.put(json.dumps(got["written"]).encode())
+        out.blobs["grader/written"] = put(json.dumps(got["written"]).encode())
 
     ref = task.host.get("reference") or {}
     data = ref.get("data") or {}
-    patch = task_mod.text(ctx.blobs.get, data.get("patch_blob")) if data.get("patch_blob") else ""
+    patch = task_mod.text(g.read, data.get("patch_blob")) if data.get("patch_blob") else ""
     with tempfile.TemporaryDirectory() as d:  # the cell's files where the checks read them
         trial = Path(d)
         (trial / "grader").mkdir()
         (trial / "grader" / "grade.json").write_text(json.dumps(got["grade"]))
-        if baseline is not None:
-            (trial / "baseline.json").write_text(json.dumps(baseline))
+        if g.baseline is not None:
+            (trial / "baseline.json").write_text(json.dumps(g.baseline))
         for name, blob in files.items():
             (trial / "verifier" / name).parent.mkdir(parents=True, exist_ok=True)
             (trial / "verifier" / name).write_bytes(blob)

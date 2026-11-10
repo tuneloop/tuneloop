@@ -20,12 +20,28 @@ from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
     conn,
 )
 from tuneloop_mining.replay import cell as cell_mod
+from tuneloop_mining.replay import rubrics
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db as study_db
 from tuneloop_mining.study import prep
 from tuneloop_mining.study import run as study_run
 
 LATER = [f"and now step {n}" for n in range(1, 11)]  # ten later messages: more than a task cell's MAX_RUNS
+REFERENCE_PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 3\n"
+DECISIONS = [{"id": "D1", "turn": 2, "decided": "x is set in a.py", "made": "reply"}]
+
+
+def session_marks() -> dict:
+    """The session grader's answer: every criterion at its best, the decision honoured."""
+    return {
+        "decisions": [{"id": "D1", "evidence": "a.py sets x", "verdict": "honoured"}],
+        "criteria": {
+            c["name"]: {"evidence": "checked", "label": c["labels"][0]["label"]}
+            for c in rubrics.RUBRICS["session"]["criteria"]
+        },
+        "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False},
+        "analysis": "Good.",
+    }
 
 
 def seed(conn, blobs, later=LATER):  # noqa: F811
@@ -89,10 +105,19 @@ def seed(conn, blobs, later=LATER):  # noqa: F811
         "captured_calls": [],
         "reference": {"kind": "text", "status": "raw", "data": {}},
     }
+    reference = {
+        "patches": [
+            {"checkout": HOME, "branch": "main", "from": "start", "base": "abc", "files": ["a.py"],
+             "patch_blob": blobs.put(REFERENCE_PATCH.encode()), "evidence": None, "files_without_evidence": []}
+        ],
+        "empty": None,
+        "flags": [],
+        "summary": {},
+    }  # fmt: skip
     conn.execute(
-        "insert into session_prep (org_id, session_id, version, status, snapshot_key, sandbox, host, attempts) "
-        "values ('o1', 's1', %s, 'ok', 'sk', %s, %s, 1)",
-        (prep.VERSION, json.dumps(sandbox), json.dumps(host)),
+        "insert into session_prep (org_id, session_id, version, status, snapshot_key, sandbox, host, attempts, "
+        "reference, decisions) values ('o1', 's1', %s, 'ok', 'sk', %s, %s, 1, %s, %s)",
+        (prep.VERSION, json.dumps(sandbox), json.dumps(host), json.dumps(reference), json.dumps(DECISIONS)),
     )
     conn.execute(
         "insert into study_runs (org_id, id, study_id, session_id, config_id, harness) "
@@ -127,8 +152,9 @@ class FailingHarness(SessionHarness):
     def harness_run(self, command):
         self.runs += 1
         part = self.relay.tag()
-        for status in self.statuses:
+        for n, status in enumerate(self.statuses):
             self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": status})
+            self._capture(f"req-{self.runs}-{n}", part, "cand-sess", 0.0)  # the gateway keeps each, refused or not
         result = {"type": "result", "subtype": "success", "is_error": True, "result": REFUSED, "session_id": "s"}
         return Exec(0, json.dumps(result), "")
 
@@ -153,10 +179,10 @@ def test_an_agent_run_that_failed_after_a_call_the_gateway_served_is_the_configs
     assert stopped.startswith("agent error: ") and REFUSED in stopped
 
 
-def test_a_session_runs_from_its_start_one_agent_run_per_user_turn_and_is_not_task_graded(conn):  # noqa: F811
+def test_a_session_runs_from_its_start_one_agent_run_per_user_turn(conn):  # noqa: F811
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    h = SessionHarness(conn, blobs)
+    h = SessionHarness(conn, blobs, grade=session_marks())
     line = study_run.run_one(h.context(), claimed)
     assert "ok" in line, line
 
@@ -167,7 +193,6 @@ def test_a_session_runs_from_its_start_one_agent_run_per_user_turn_and_is_not_ta
     assert len(runs) == 1 + len(LATER), "the first message, then every later one the simulated user sent"
     assert f"--model {MODEL} " in runs[0], "the config's served id: the draft routes its calls"
     assert "--effort" not in runs[0], "a session's harness sends what it sends"
-    assert not [c for c in sb.commands if "--json-schema" in c], "no task grader: the session grader replaces it"
     assert any(c.startswith("bash /tr/verify.sh") for c in sb.commands), "the verifier phase still ran"
     assert ("srun_1/simulator", "next_step") in h.asked, "its calls are tagged with the run, so costs sum by it"
 
@@ -181,6 +206,42 @@ def test_a_session_runs_from_its_start_one_agent_run_per_user_turn_and_is_not_ta
     assert [d["script_index"] for d in detail["simulator"] if d["action"] == "send"] == list(range(len(LATER)))
     assert "history" not in detail, "it starts where the session did"
     assert conn.execute("select count(*) from replay_task_prep where task_id = 'ses:s1'").fetchone()[0] == 1
+
+
+def test_a_run_is_graded_against_its_sessions_reference_and_decisions_after_the_verifier(conn):  # noqa: F811
+    blobs = Blobs()
+    h = SessionHarness(conn, blobs, grade=session_marks())
+    study_run.run_one(h.context(), seed(conn, blobs))
+    (_, _, sb) = h.provider.started[-1]
+    (graded,) = [c for c in sb.commands if "--json-schema" in c]
+    assert sb.commands.index(graded) > next(i for i, c in enumerate(sb.commands) if c.startswith("bash /tr/verify")), (
+        "after the verifier phase, in the run's own sandbox"
+    )
+    assert "--model bedrock/grader " in graded, "on the study's grader model"
+    assert h.grader_parts == ["srun_1/grader"], "its calls tagged as the run's grader part"
+    md = sb.files["/grader/GRADE.md"].decode()
+    assert "whole session" in md and "D1 (turn 2, a reply): x is set in a.py" in md
+    assert sb.files["/grader/reference/patch-0.patch"].decode() == REFERENCE_PATCH
+    assert sb.files["/grader/patches/patch-1.patch"].decode() == OTHER_PATCH, "every place the candidate changed"
+    assert json.loads(sb.files["/grader/decisions.json"]) == DECISIONS
+    assert sb.files["/grader/session.txt"].decode().startswith("[turn 1] USER: add a parser")
+    assert "use option 2" in sb.files["/grader/simulator.txt"].decode()
+
+    got, verdict, checks, detail, grade_cost, replay_cost = conn.execute(
+        "select score, verdict, checks, detail, grade_cost_usd, replay_cost_usd from study_runs where id = 'srun_1'"
+    ).fetchone()
+    assert (got, verdict) == (1.0, "resolved")
+    assert {c["name"] for c in checks} >= {"patch_nonempty", "tests_p2p", "grader:session", "decisions", "outcome"}
+    assert detail["grade"]["rubric"] == "session" and detail["grade"]["reference_items"] == ["D1"]
+    assert float(grade_cost) == pytest.approx(0.25), "the grader's spend, apart from the simulated user's"
+    assert float(replay_cost) == 0
+
+
+def test_a_grader_with_no_answer_leaves_the_run_ungraded_not_zero(conn):  # noqa: F811
+    blobs = Blobs()
+    study_run.run_one(SessionHarness(conn, blobs, grade=False).context(), seed(conn, blobs))
+    status, got, verdict = conn.execute("select status, score, verdict from study_runs").fetchone()
+    assert (status, got, verdict) == ("ok", None, "ungraded")
 
 
 def test_a_run_keeps_every_place_its_candidate_changed_each_labelled(conn):  # noqa: F811
@@ -235,5 +296,5 @@ def test_session_runs_are_given_longer_than_a_task_cell():
     assert cell_mod.SESSION_LIMITS.max_runs is None, "as many agent runs as the session has user turns"
     assert cell_mod.SESSION_LIMITS.run_timeout_s > cell_mod.TASK_LIMITS.run_timeout_s
     assert cell_mod.SESSION_LIMITS.sandbox_s > cell_mod.TASK_LIMITS.sandbox_s
-    assert not cell_mod.SESSION_LIMITS.grade and cell_mod.TASK_LIMITS.grade
+    assert cell_mod.SESSION_LIMITS.grade, "by the session grader its run passes"
     assert study_db.replay_db.STUDY_RUN_LEASE_S > cell_mod.SESSION_LIMITS.run_timeout_s
