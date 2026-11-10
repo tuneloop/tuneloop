@@ -10,6 +10,7 @@ import pytest
 
 from test_replay_cell import HOME, MODEL, SUPPORT, Blobs, Harness, conn  # noqa: F401  (the schema fixture)
 from tuneloop_mining.replay import cell as cell_mod
+from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db as study_db
 from tuneloop_mining.study import prep
 from tuneloop_mining.study import run as study_run
@@ -100,6 +101,46 @@ class SessionHarness(Harness):
         if cancel and self.runs >= cancel:
             self.conn.execute("update studies set status = 'cancelled'")
         return got
+
+
+REFUSED = "Failed to authenticate. API Error: 403 provider `anthropic-subscription` serves subscription callers only"
+
+
+class FailingHarness(SessionHarness):
+    """The agent run's calls, answered with these statuses by the gateway, and then the agent fails, as Claude
+    Code does when the gateway refuses it."""
+
+    def __init__(self, conn, blobs, statuses):
+        super().__init__(conn, blobs)
+        self.statuses = statuses
+
+    def harness_run(self, command):
+        self.runs += 1
+        part = self.relay.tag()
+        for status in self.statuses:
+            self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": status})
+        result = {"type": "result", "subtype": "success", "is_error": True, "result": REFUSED, "session_id": "s"}
+        return Exec(0, json.dumps(result), "")
+
+
+def test_an_agent_run_whose_every_call_the_gateway_refused_is_an_error_not_the_configs_result(conn):  # noqa: F811
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = FailingHarness(conn, blobs, statuses=[403])
+    study_run.run_one(h.context(), claimed)
+    status, error = conn.execute("select status, error from study_runs").fetchone()
+    assert status == "error", "the gateway answered no call: nothing of the config was measured"
+    assert REFUSED in error
+    assert h.runs == 1
+
+
+def test_an_agent_run_that_failed_after_a_call_the_gateway_served_is_the_configs_result(conn):  # noqa: F811
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    study_run.run_one(FailingHarness(conn, blobs, statuses=[400, 200, 403]).context(), claimed)
+    status, stopped = conn.execute("select status, stopped_reason from study_runs").fetchone()
+    assert status == "ok", "a call reached the model (a refusal, then its retry served): the run is the config's"
+    assert stopped.startswith("agent error: ") and REFUSED in stopped
 
 
 def test_a_session_runs_from_its_start_one_agent_run_per_user_turn_and_is_not_task_graded(conn):  # noqa: F811
