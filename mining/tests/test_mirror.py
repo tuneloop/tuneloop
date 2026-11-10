@@ -283,6 +283,34 @@ def test_a_pull_request_from_a_fork_or_for_a_branch_the_mirror_has_records_nothi
     assert mirrors.named("acme/router").recovered() == {}
 
 
+def test_a_recovered_name_git_cant_hold_beside_another_branch_gives_way(tmp_path, up):
+    """`fix` recovered while `fix/x` is GitHub's, or `release` and `release/1.2` both recovered: a checkout can't hold
+    origin/fix and origin/fix/x, so building any of the repo's session snapshots would fail (PR #152 review). A
+    branch GitHub has or a sync recorded wins, as `remember_branches` has it; of two recovered, the later to close."""
+    up.commit("src/a.rs", 1_790_000_000)
+    for n, branch in ((1, "fix"), (2, "release"), (3, "release/1.2")):
+        git(up.dir, "checkout", "-q", "-b", branch)
+        git(up.dir, "update-ref", f"refs/pull/{n}/head", up.commit(f"src/{n}.rs", 1_790_000_000 + n))
+        git(up.dir, "checkout", "-q", "main")
+        git(up.dir, "branch", "-q", "-D", branch)
+    git(up.dir, "branch", "fix/x")
+    listed = Pulls(
+        [
+            Pull(1, "fix", True, 1_790_005_000, 1_790_001_000),
+            Pull(2, "release", True, 1_790_005_000, 1_790_002_000),
+            Pull(3, "release/1.2", True, 1_790_005_000, 1_790_003_000),
+        ]
+    )
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    mirrors.sync([up.repo("acme/router")], pulls=listed)
+    mirror = mirrors.named("acme/router")
+    assert set(mirror.recovered()) == {"fix", "release", "release/1.2"}, "kept, in case the other goes"
+    branches = mirror.branches()
+    assert branches["fix/x"] == "refs/heads/fix/x" and "fix" not in branches
+    assert branches["release/1.2"] == "refs/pull/3/head" and "release" not in branches
+    assert "fix" not in image.tips_at(mirror, 1_790_009_000)
+
+
 def test_pull_requests_github_wont_list_leave_the_mirror_synced_and_say_so(tmp_path, up):
     tip = up.commit("src/a.rs", 1_790_000_000)
 

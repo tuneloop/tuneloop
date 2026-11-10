@@ -48,6 +48,9 @@ Commit contents are mostly there. What's wrong or missing is the names that poin
     days before the mirror's first listing;
   - a deleted branch whose name a later branch reuses once a sync has seen the
     later one: the SEEN record wins for every session;
+  - a recovered name a checkout can't hold beside another branch (`fix` beside
+    `fix/x`): the branch GitHub has or a sync recorded wins, and of two
+    recovered, the one whose pull request closed later;
   - a pull request whose branch was force-pushed or rebased after the session
     started: `refs/pull/<N>/head` is its last head, and winding back by commit
     date may miss the tip the developer had (the same gap `tips_at` has for

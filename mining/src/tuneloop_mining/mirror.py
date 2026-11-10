@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import shutil
@@ -109,15 +110,19 @@ class Mirror:
         """{branch: its ref}: each branch GitHub has; each one a sync saw that GitHub has deleted since (under
         SEEN); and each one GitHub deleted before any sync saw it, at the head of the pull request that had it
         (`recovered`; of several, the one `pull_at` picks for the time `at`). Of one name, a branch GitHub has wins,
-        then a sync's record, then a pull request's."""
+        then a sync's record, then a pull request's. A recovered name a checkout can't hold beside one already here
+        (`fix` beside `fix/x`, or the reverse) is left out, as `remember_branches` drops such a record: of two
+        recovered, the one whose pull request closed later stays."""
         out: dict[str, str] = {}
         for ref in self.git("for-each-ref", "--format=%(refname)", "refs/heads", SEEN.rstrip("/")).split():
             if ref.startswith("refs/heads/"):
                 out[ref.removeprefix("refs/heads/")] = ref
             else:
                 out.setdefault(ref.removeprefix(SEEN), ref)
-        for name, pulls in self.recovered().items():
-            out.setdefault(name, f"refs/pull/{pull_at(pulls, at)}/head")
+        last_closed = lambda pulls: max(math.inf if c is None else c for _, c in pulls)  # noqa: E731
+        for name, pulls in sorted(self.recovered().items(), key=lambda kv: (-last_closed(kv[1]), kv[0])):
+            if not any(name == n or n.startswith(name + "/") or name.startswith(n + "/") for n in out):
+                out[name] = f"refs/pull/{pull_at(pulls, at)}/head"
         return out
 
     def branch_ref(self, branch: str, at: float | None = None) -> str:
