@@ -79,6 +79,9 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
         if not picked:
             break
         answer = label(st.org_id, picked, drafts)
+        db.add_select_cost(conn, st, answer.spent_usd)
+        if not db.renew_study(conn, st):
+            return f"{name}: lost its lease"
         for session_id in picked:
             if kept >= st.sessions_wanted:
                 break  # handed back below, never looked at
@@ -103,8 +106,6 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
             ):
                 return f"{name}: lost its lease"
             kept += dropped is None
-        if not db.renew_study(conn, st, answer.spent_usd):
-            return f"{name}: lost its lease"
     db.unpick(conn, st)
     if not db.finish_picking(conn, st):
         return f"{name}: lost its lease"

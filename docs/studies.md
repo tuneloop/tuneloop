@@ -470,6 +470,13 @@ Where the code decided something this design did not say.
 - **Picking failures are the study's, never the worker's.** A labelling crash
   or a GitHub error hands the study back for another attempt, and fails it
   with the reason once its attempts are spent.
+- **A kept session and its runs are one write** (`db.record_session`). A
+  session kept without its runs was counted as kept and never looked at
+  again, so its study could end done with no run.
+- **Labelling's spend is added as soon as labelling returns**
+  (`db.add_select_cost`), before any start is resolved and whether or not the
+  lease still holds. A retry's labels come from the cache at no cost, so
+  spend not added then was lost.
 - **The dialog leaves out an entry with nothing picked** (`ruleOf`), and any
   entry can be removed, so a study can change the default alone.
 - **Readiness** (`unready`, and a 409 on create): something published that

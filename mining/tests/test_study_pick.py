@@ -138,6 +138,59 @@ def test_a_failure_that_may_pass_hands_the_study_back_for_another_attempt(conn):
     assert conn.execute("select labelled_at from study_sessions").fetchone() == (None,), "nothing half-written"
 
 
+def test_a_session_whose_runs_failed_to_queue_is_looked_at_again(conn):  # noqa: F811
+    """Kept, and its runs never queued: counted as kept, never revisited, and the study ended done with no run."""
+    org(conn)
+    study(conn, wanted=1)
+    session(conn, "o1", "s-1")
+    conn.execute(
+        "create function refuse_runs() returns trigger language plpgsql as "
+        "$$ begin raise exception 'the database went away'; end $$"
+    )
+    conn.execute(
+        "create trigger refuse_runs before insert on study_runs for each statement execute function refuse_runs()"
+    )
+    line = pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}), resolver())
+    assert "handed back" in line
+    assert conn.execute("select kept, labelled_at from study_sessions").fetchone() == (None, None)
+
+    conn.execute("drop trigger refuse_runs on study_runs")
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}), resolver())
+    assert conn.execute("select count(*) from study_runs where session_id = 's-1'").fetchone()[0] == 2
+
+
+def test_what_labelling_spent_is_kept_when_placing_a_start_then_fails(conn):  # noqa: F811
+    """A retry's labels come from the cache and cost nothing, so a first attempt's spend not kept is lost."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+
+    def github_down(org_id, session_id):
+        raise ConnectionError("api.github.com is unreachable")
+
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}, spent=0.25), github_down)
+    assert float(conn.execute("select select_cost_usd from studies").fetchone()[0]) == pytest.approx(0.25)
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}, spent=0.0), resolver())
+    assert float(conn.execute("select select_cost_usd from studies").fetchone()[0]) == pytest.approx(0.25)
+
+
+def test_what_labelling_spent_is_kept_when_the_lease_lapsed_meanwhile(conn):  # noqa: F811
+    """The worker stops, its lease gone, but the classifier was paid either way."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    labelled = Labeller({"s-1": TOUCHED}, spent=0.25)
+
+    def slow_label(org_id, sessions, drafts=()):
+        conn.execute("update studies set claimed_at = now() - interval '1 hour'")
+        assert db.claim_study(conn) is not None, "another worker takes it over"
+        return labelled(org_id, sessions, drafts)
+
+    assert "lost its lease" in pick.pick_one(conn, db.claim_study(conn), slow_label, resolver())
+    assert float(conn.execute("select select_cost_usd from studies").fetchone()[0]) == pytest.approx(0.25)
+    assert conn.execute("select labelled_at from study_sessions").fetchone() == (None,)
+
+
 def test_a_failure_on_the_last_attempt_fails_the_study_saying_why(conn):  # noqa: F811
     org(conn)
     study(conn)

@@ -112,9 +112,8 @@ def test_a_selecting_study_is_claimed_once_and_a_lapsed_claim_is_taken_over(conn
     conn.execute("update studies set claimed_at = now() - interval '1 hour'")
     again = db.claim_study(conn, lease_s=300)
     assert again.attempts == 2
-    assert not db.renew_study(conn, st, 0.0), "the first worker lost it"
-    assert db.renew_study(conn, again, 0.5)
-    assert conn.execute("select select_cost_usd from studies").fetchone()[0] == pytest.approx(0.5)
+    assert not db.renew_study(conn, st), "the first worker lost it"
+    assert db.renew_study(conn, again)
 
 
 def test_a_study_whose_attempts_all_stopped_is_failed(conn):  # noqa: F811

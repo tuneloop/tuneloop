@@ -86,13 +86,23 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
     return Study(org_id, id, base, candidates, wanted, since, until, attempts, claimed_at)
 
 
-def renew_study(conn, st: Study, spent_usd: float) -> bool:
-    """Move the lease on, adding what labelling spent since. False when the
-    lease had lapsed: another worker may have the study, and this one stops."""
+def add_select_cost(conn, st: Study, spent_usd: float) -> None:
+    """Add what labelling spent, as soon as it is known and whether or not the
+    lease still holds: the classifier was paid either way, and a retry's labels
+    come from the cache at no cost, so spend not kept now is lost."""
+    conn.execute(
+        "update studies set select_cost_usd = select_cost_usd + %s where org_id = %s and id = %s",
+        (spent_usd, st.org_id, st.id),
+    )
+
+
+def renew_study(conn, st: Study) -> bool:
+    """Move the lease on. False when the lease had lapsed: another worker may
+    have the study, and this one stops."""
     row = conn.execute(
-        "update studies set claimed_at = now(), select_cost_usd = select_cost_usd + %s "
+        "update studies set claimed_at = now() "
         "where org_id = %s and id = %s and claimed_at = %s and status = 'selecting' returning claimed_at",
-        (spent_usd, st.org_id, st.id, st.claimed_at),
+        (st.org_id, st.id, st.claimed_at),
     ).fetchone()
     if row is None:
         return False
@@ -170,25 +180,29 @@ def record_session(
 ) -> bool:
     """What labelling a picked session found: kept, with a run queued per
     config, or dropped and why. False when the lease had lapsed: nothing is
-    written."""
-    row = conn.execute(
-        _RECORD,
-        {
-            "org": st.org_id,
-            "id": st.id,
-            "claimed": st.claimed_at,
-            "session": session_id,
-            "kept": kept,
-            "dropped": dropped,
-            "detail": detail,
-            "turns": turns,
-            "touched": touched,
-        },
-    ).fetchone()
-    if row is None:
-        return False
-    if kept:
-        conn.execute(_QUEUE_RUNS, {"org": st.org_id, "id": st.id, "session": session_id})
+    written.
+
+    One transaction: a session kept without its runs would be counted as kept
+    and never looked at again, and its study would end with none of them."""
+    with conn.transaction():
+        row = conn.execute(
+            _RECORD,
+            {
+                "org": st.org_id,
+                "id": st.id,
+                "claimed": st.claimed_at,
+                "session": session_id,
+                "kept": kept,
+                "dropped": dropped,
+                "detail": detail,
+                "turns": turns,
+                "touched": touched,
+            },
+        ).fetchone()
+        if row is None:
+            return False
+        if kept:
+            conn.execute(_QUEUE_RUNS, {"org": st.org_id, "id": st.id, "session": session_id})
     return True
 
 
