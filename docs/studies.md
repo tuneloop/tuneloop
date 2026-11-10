@@ -190,7 +190,10 @@ two loops the way task mining and replay split today:
     byte-identical across arms, which is what a comparison needs.
 - **The session's prep, made once and kept per session:**
   - `draft.draft` over the whole main thread, from its first user turn to its
-    last, against the session snapshot. It gives:
+    last, against the session snapshot. A user turn is one the developer sent
+    something in (`Document.asks`): a Claude Code background task's event,
+    which older rows record as a `user` turn, is part of the turn before. It
+    gives:
     - the first message;
     - the simulated user's script (every later message, with the answers the
       developer gave);

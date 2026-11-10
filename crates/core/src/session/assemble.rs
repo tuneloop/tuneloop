@@ -1468,6 +1468,48 @@ mod tests {
         );
     }
 
+    /// A background task's event is the harness's, and still the main
+    /// thread's conversation: the agent answers it, and that reply is the
+    /// request's own. Rows captured before the gateway read these as a
+    /// developer's turn are tagged `user`; later ones `background_event`.
+    #[test]
+    fn a_background_task_event_is_the_conversation() {
+        let event = "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n</system-reminder>";
+        for tag in [None, Some("background_event")] {
+            let mut turns = two_turns();
+            let reply_copy =
+                json!({"role": "assistant", "content": [{"type": "text", "text": "Fixed."}]});
+            let mut notified = turn(
+                4_000,
+                json!([ask(), reading_copy(), tool_result(), reply_copy,
+                       {"role": "user", "content": [{"type": "text", "text": event}]}]),
+                &reply(json!([{"type": "text", "text": "The tests passed."}])),
+            );
+            if let Some(kind) = tag {
+                notified.turn_kind = Some("harness".into());
+                notified.harness_prompt_kind = Some(kind.into());
+            }
+            assert!(notified.is_read(), "tagged {tag:?}");
+            turns.push(notified);
+
+            let session = rebuild("claude-code", "s1", &turns).unwrap();
+            assert_eq!(
+                kinds(&session),
+                [
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant"
+                ],
+                "tagged {tag:?}"
+            );
+            assert_eq!(user(&session, 2).request_id.as_deref(), Some("r4000"));
+            assert_eq!(session.tokens.input, 300, "tagged {tag:?}");
+        }
+    }
+
     /// A subagent is its own thread in the same session: placed apart from
     /// the main thread, marked as a sidechain, and linked to the `Agent` call
     /// that spawned it. Its result here does not name it, so the link is the

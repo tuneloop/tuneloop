@@ -43,7 +43,7 @@ pub fn request(turn: &Turn) -> Result<Request, RebuildError> {
     let header = |name: &str| turn.request_headers.get(name).and_then(Value::as_str);
     let side_call = matches!(
         crate::turn::read_of(wire, header, &body).turn,
-        crate::turn::Turn::Harness(_)
+        crate::turn::Turn::Harness(prompt) if prompt.is_side_call()
     );
     Ok(Request {
         history: history.ok_or(RebuildError::BadRequestBody)?,

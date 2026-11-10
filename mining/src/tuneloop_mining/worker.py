@@ -378,7 +378,9 @@ def prep_one(
         if raw is None:
             return fail("the session's document is gone")
         doc = Document(raw)
-        openings = _openings(conn, job.org_id, doc)
+        # Only what the developer sent opens a turn, for every part of the prep: a background task's event the
+        # gateway read as a turn would be an empty message in the script, and the end of a span.
+        openings = doc.asks(_openings(conn, job.org_id, doc))
         cand = study_prep.candidate(doc, openings, job.session_id)
         started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None)
         github.sync(job.org_id)

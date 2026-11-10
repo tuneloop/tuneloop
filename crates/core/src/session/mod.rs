@@ -40,6 +40,7 @@ use model::{ContentBlock, TokenUsage};
 
 use crate::config::Wire;
 use crate::store::SessionOutcome;
+use crate::turn::HarnessPrompt;
 
 /// Bumped whenever the same captured requests would rebuild into a different
 /// session. Stored per session, so a bump rebuilds every one of them.
@@ -89,7 +90,13 @@ impl Turn {
     /// that needs no body; [`read`] looks again at the body for what the tag
     /// misses.
     pub fn is_read(&self) -> bool {
-        self.turn_kind.as_deref() != Some("harness") && !self.path.ends_with("/count_tokens")
+        let side_call = self.turn_kind.as_deref() == Some("harness")
+            && self
+                .harness_prompt_kind
+                .as_deref()
+                .and_then(HarnessPrompt::parse)
+                .is_none_or(HarnessPrompt::is_side_call);
+        !side_call && !self.path.ends_with("/count_tokens")
     }
 
     /// The format the client sent, from the path the gateway routed it on.

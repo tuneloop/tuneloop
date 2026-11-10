@@ -213,6 +213,58 @@ def test_a_message_that_opens_no_turn_or_that_a_rewind_left_is_not_a_turn():
     assert [t.request_id for t in Document(d).turns(OPENINGS)] == ["r1", "r3"]
 
 
+EVENT = (
+    "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n"
+    "This is an automated background-task event, NOT a message from the user.\n</system-reminder>"
+)
+
+
+def with_an_event():
+    """The document with a background task's event after the second turn, as a row the gateway read before AL-213
+    opens one: a message that is only a reminder, and the agent's call answering it."""
+    d = document()
+    d["events"][6:6] = [
+        {
+            "kind": "user",
+            "requestId": "rb",
+            "ts": ts(15),
+            "isSidechain": False,
+            "blocks": [{"type": "text", "text": EVENT}],
+        },
+        {
+            "kind": "assistant",
+            "ts": ts(16),
+            "isSidechain": False,
+            "blocks": [tool_use("c6", "Bash", {"command": "cat o"})],
+        },
+    ]
+    d["toolCalls"].insert(3, call("c6", "Bash", "shell", {"command": "cat o"}, "ok", 16))
+    return d
+
+
+def test_an_opening_with_nothing_sent_in_it_is_no_ask():
+    assert Document(with_an_event()).asks(OPENINGS | {"rb"}) == OPENINGS, "and a subagent's opening is its own"
+
+
+def test_a_message_with_anything_but_text_is_an_ask_however_little_it_says():
+    d = with_an_event()
+    d["events"][6]["blocks"].append({"type": "image"})
+    assert "rb" in Document(d).asks(OPENINGS | {"rb"}), "an image the developer pasted"
+    d["events"][6]["blocks"] = [
+        {"type": "tool_result", "toolUseId": "p1", "isError": False, "content": "User has approved your plan."}
+    ]
+    assert "rb" in Document(d).asks(OPENINGS | {"rb"}), "the tool result approving a plan"
+
+
+def test_a_background_events_calls_are_the_turn_befores_and_its_task_runs_on_to_the_next_ask():
+    doc = Document(with_an_event())
+    asks = doc.asks(OPENINGS | {"rb"})
+    turns = doc.turns(asks)
+    assert [(t.request_id, t.user) for t in turns] == [("r1", "look"), ("r2", "fix it"), ("r3", "docs")]
+    assert ids(turns[1].calls) == ["c2", "c3", "c6"]
+    assert ids(doc.span("main", "r2", "r2", asks).task) == ["c2", "c3", "c4", "c6"]
+
+
 def test_a_subagents_run_is_its_brief_its_calls_and_its_report():
     d = document()
     d["events"].insert(
