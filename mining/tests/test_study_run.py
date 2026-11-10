@@ -8,7 +8,17 @@ import json
 
 import pytest
 
-from test_replay_cell import HOME, MODEL, SUPPORT, Blobs, Harness, conn  # noqa: F401  (the schema fixture)
+from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
+    HOME,
+    MODEL,
+    OTHER_PATCH,
+    PATCH,
+    PATCHES,
+    SUPPORT,
+    Blobs,
+    Harness,
+    conn,
+)
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db as study_db
@@ -171,6 +181,14 @@ def test_a_session_runs_from_its_start_one_agent_run_per_user_turn_and_is_not_ta
     assert [d["script_index"] for d in detail["simulator"] if d["action"] == "send"] == list(range(len(LATER)))
     assert "history" not in detail, "it starts where the session did"
     assert conn.execute("select count(*) from replay_task_prep where task_id = 'ses:s1'").fetchone()[0] == 1
+
+
+def test_a_run_keeps_every_place_its_candidate_changed_each_labelled(conn):  # noqa: F811
+    blobs = Blobs()
+    study_run.run_one(SessionHarness(conn, blobs).context(), seed(conn, blobs))
+    detail, kept = conn.execute("select detail, blobs from study_runs where id = 'srun_1'").fetchone()
+    assert detail["verifier"]["patches"] == PATCHES, "each place, labelled as the session's reference is"
+    assert [blobs.get(kept[f"verifier/patches/{p['file']}"]).decode() for p in PATCHES] == [PATCH, OTHER_PATCH]
 
 
 def test_a_cancelled_study_stops_its_run_after_the_agent_run_in_progress(conn):  # noqa: F811

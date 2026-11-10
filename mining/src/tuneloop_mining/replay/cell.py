@@ -306,7 +306,7 @@ def _replay(
         _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew)
         if out.status == "ok":
             found = verifier.run(sb, home or cwd, tests, dev_home, stood=stood)
-            out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat")}
+            out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat", "patches")}
             for name, data in found["files"].items():
                 out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)
             if limits.grade:

@@ -67,11 +67,28 @@ PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n
 STOOD = {"worktrees": {"/Users/dev/app": "4b825dc6"}, "branches": {"refs/heads/main": "a1b2c3"}}
 
 
+# `changes.py pick`'s labels for each place the candidate changed, the first also agent.patch
+PATCHES = [
+    {"checkout": "/Users/dev/app", "branch": "main", "from": "start", "base": "a1b2c3", "files": ["a.py"],
+     "file": "patch-0.patch"},
+    {"checkout": "/Users/dev/app/.claude/worktrees/x", "branch": "x", "from": "made", "base": "d4e5f6",
+     "files": ["b.py"], "file": "patch-1.patch"},
+]  # fmt: skip
+OTHER_PATCH = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n"
+
+
 def verifier_tar() -> bytes:
-    """What the verifier phase leaves in /logs/verifier: the candidate's patch."""
+    """What the verifier phase leaves in /logs/verifier: the candidate's patches."""
     buf = io.BytesIO()
+    kept = {
+        "agent.patch": PATCH.encode(),
+        "agent.diffstat": b" a.py | 2 +-",
+        "patches.json": json.dumps(PATCHES).encode(),
+        "patches/patch-0.patch": PATCH.encode(),
+        "patches/patch-1.patch": OTHER_PATCH.encode(),
+    }
     with tarfile.open(fileobj=buf, mode="w") as t:
-        for name, data in {"agent.patch": PATCH.encode(), "agent.diffstat": b" a.py | 2 +-"}.items():
+        for name, data in kept.items():
             info = tarfile.TarInfo(f"./{name}")
             info.size = len(data)
             t.addfile(info, io.BytesIO(data))

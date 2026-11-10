@@ -145,3 +145,63 @@ def test_a_folder_that_is_not_a_repo_has_no_change(tmp_path):
     (tmp_path / "plain").mkdir()
     stood = record(tmp_path / "plain")
     assert pick(tmp_path / "plain", stood, tmp_path) == ("", str(tmp_path / "plain"), "")
+
+
+def patches(tmp_path):
+    """patches.json, each entry with its patch read in."""
+    out = tmp_path / "verifier"
+    kept = json.loads((out / "patches.json").read_text())
+    return [{**p, "patch": (out / "patches" / p["file"]).read_text()} for p in kept]
+
+
+def test_every_worktree_and_branch_the_candidate_changed_is_kept_each_labelled(sandbox, tmp_path):
+    head = git(sandbox, "rev-parse", "HEAD")
+    old_tip = git(sandbox, "rev-parse", "synthetic-traffic")
+    stood = record(sandbox)
+    (sandbox / "a.py").write_text("a = 'home'\n")
+    new = sandbox / ".claude/worktrees/cand"
+    git(sandbox, "worktree", "add", "-q", str(new), "-b", "worktree-cand", "origin/main")
+    (new / "m0.py").write_text("m = 'edited'\n")
+    (new / "added.py").write_text("x = 1\n")
+    gone = sandbox.parent / "wt"
+    git(sandbox, "worktree", "add", "-q", str(gone), "synthetic-traffic")
+    commit(gone, {f"s{i}.py": f"s = 'moved {i}'\n" for i in range(3)}, "the candidate's commit on the session's branch")
+    git(sandbox, "worktree", "remove", str(gone))
+    git(sandbox, "branch", "-q", "fresh", "main")
+    patch, work_dir, _ = pick(sandbox, stood, tmp_path)
+
+    got = patches(tmp_path)
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files", "file")} for p in got] == [
+        {
+            "checkout": None,
+            "branch": "synthetic-traffic",
+            "from": "start",
+            "base": old_tip,
+            "files": ["s0.py", "s1.py", "s2.py"],
+            "file": "patch-0.patch",
+        },
+        {
+            "checkout": str(new),
+            "branch": "worktree-cand",
+            "from": "made",
+            "base": git(sandbox, "rev-parse", "origin/main"),
+            "files": ["added.py", "m0.py"],
+            "file": "patch-1.patch",
+        },
+        {
+            "checkout": str(sandbox),
+            "branch": "feature",
+            "from": "start",
+            "base": head,
+            "files": ["a.py"],
+            "file": "patch-2.patch",
+        },
+    ], "most files first; a new branch that holds nothing new is no one's work"
+    assert [files_of(p["patch"]) for p in got] == [p["files"] for p in got]
+    assert got[0]["patch"] == patch, "agent.patch is still the one with the most files, where the tests run"
+    assert work_dir == str(sandbox), "a branch no worktree has is the checkout's"
+
+
+def test_a_candidate_that_changed_nothing_has_no_patches(sandbox, tmp_path):
+    pick(sandbox, record(sandbox), tmp_path)
+    assert patches(tmp_path) == []

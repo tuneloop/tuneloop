@@ -4,23 +4,27 @@ on the image's python3 (standard library only), for the repo of the task's check
 
   python3 changes.py record <home>                 before the candidate's first run: each worktree's tree and
                                                    each branch's tip, as JSON on stdout
-  python3 changes.py pick <home> <record> <out>    after its last: <out>/agent.patch and <out>/work_dir, and the
-                                                   tree the patch is from on stdout
+  python3 changes.py pick <home> <record> <out>    after its last: <out>/agent.patch, <out>/work_dir, a patch
+                                                   per place in <out>/patches/ listed in <out>/patches.json, and
+                                                   the tree agent.patch is from on stdout
 
 `pick` looks only at what is new or moved since the record, each from where it stood:
 
-  a worktree there at the record   from its tree then
+  a worktree there at the record   from its tree then (`start`, its HEAD then the base)
   a new worktree                   from the commit it was made at (its HEAD's oldest reflog entry), as mining's
-                                   driver diffs a worktree the task made
-  a moved branch                   from its old tip
-  a new branch                     from the commit it was made at
+                                   driver diffs a worktree the task made (`made`)
+  a moved branch                   from its old tip (`start`)
+  a new branch                     from the commit it was made at (`made`)
   (a branch a worktree has checked out is that worktree's)
 
-Of those it keeps the one with the most files changed, a worktree over a branch and then the deeper worktree on a
-tie, as the driver picks the reference's checkout. So a worktree made from origin/main reads as the candidate's
-edits alone, and neither a branch the session left in the sandbox nor a local `main` ahead of `start` is anyone's
-work. It stages the worktree it keeps: fail-on-base puts the candidate's tree back from a stash, which holds a new
-file only once it is in the index.
+Each place with changes is kept as a patch of its own (`patch-<n>.patch`), labelled in patches.json as a session's
+reference is: its checkout (null for a branch no worktree has), its branch, what it was diffed from (`start` or
+`made`) and the commit there (`base`), and its files. A whole session often works in several places, and a run is
+graded on all of them. The most files changed come first, a worktree over a branch and then the deeper worktree on
+a tie, as the driver picks the reference's checkout; that first one is also agent.patch, where the tests run. So a
+worktree made from origin/main reads as the candidate's edits alone, and neither a branch the session left in the
+sandbox nor a local `main` ahead of `start` is anyone's work. It stages the worktree agent.patch is from:
+fail-on-base puts the candidate's tree back from a stash, which holds a new file only once it is in the index.
 
 A worktree's tree is what git would commit there, read through a scratch index so the worktree's own is left alone,
 without the worktrees inside it, which `git add -A` would take as embedded repositories.
@@ -107,20 +111,52 @@ def record(home):
     if not is_repo(home):
         return {"worktrees": {}, "branches": {}}
     held = worktrees(home)
-    return {"worktrees": {p: tree(p, held) for p in held}, "branches": branches(home)}
+    return {
+        "worktrees": {p: tree(p, held) for p in held},
+        "heads": {p: git(p, "rev-parse", "-q", "--verify", "HEAD") for p in held},
+        "branches": branches(home),
+    }
+
+
+def short(ref):
+    """A branch's name, from its ref; None when detached."""
+    return (ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref) or None
 
 
 def options(home, stood):
-    """[(files changed, where (None: a branch no worktree has), from, to)] for what is new or moved."""
+    """[{n: files changed, checkout (None: a branch no worktree has), branch, from, base, a, b}] for what is new or
+    moved: each place, diffed from tree `a` (where it stood, `start`, or the commit it was made at, `made`; `base`
+    the commit there) to tree `b`."""
     held = worktrees(home)
     found = []
-    for path in held:
-        found.append((path, stood["worktrees"].get(path) or tree_of(path, made_at(path, "HEAD")), tree(path, held)))
+    for path, ref in held.items():
+        if stood["worktrees"].get(path):
+            at, base, a = "start", (stood.get("heads") or {}).get(path) or None, stood["worktrees"][path]
+        else:
+            at, base = "made", made_at(path, "HEAD") or None
+            a = tree_of(path, base)
+        found.append({"checkout": path, "branch": short(ref), "from": at, "base": base, "a": a, "b": tree(path, held)})
     for ref, tip in branches(home).items():
         if ref in held.values():
             continue
-        found.append((None, tree_of(home, stood["branches"].get(ref) or made_at(home, ref)), tree_of(home, tip)))
-    return [(len(changed(home, a, b)), where, a, b) for where, a, b in found if a and b and a != b]
+        old = stood["branches"].get(ref)
+        at, base = ("start", old) if old else ("made", made_at(home, ref) or None)
+        found.append(
+            {
+                "checkout": None,
+                "branch": short(ref),
+                "from": at,
+                "base": base,
+                "a": tree_of(home, base),
+                "b": tree_of(home, tip),
+            }
+        )
+    return [{**o, "n": len(changed(home, o["a"], o["b"]))} for o in found if o["a"] and o["b"] and o["a"] != o["b"]]
+
+
+def rank(o):
+    """The most files changed first, then a worktree over a branch, then the deeper worktree."""
+    return (-o["n"], o["checkout"] is None, -len(o["checkout"] or ""), o["checkout"] or "", o["branch"] or "")
 
 
 def changed(home, a, b):
@@ -129,14 +165,30 @@ def changed(home, a, b):
 
 
 def pick(home, stood, out):
-    """Writes the candidate's patch and where its work is; returns the tree the patch is from ("" for none)."""
-    found = options(home, stood) if is_repo(home) else []
-    best = max(found, key=lambda o: (o[0], o[1] is not None, len(o[1] or "")), default=None)
+    """Writes the candidate's patches, the first of them again as agent.patch, and where that one's work is; returns
+    the tree agent.patch is from ("" for none)."""
+    found = sorted((o for o in options(home, stood) if o["n"]), key=rank) if is_repo(home) else []
+    os.makedirs(os.path.join(out, "patches"), exist_ok=True)
+    kept = []
+    for i, o in enumerate(found):
+        name = f"patch-{i}.patch"
+        # the developer's config is in effect
+        o["patch"] = raw(home, "diff", "--no-color", "--no-ext-diff", o["a"], o["b"])
+        with open(os.path.join(out, "patches", name), "w") as f:
+            f.write(o["patch"])
+        kept.append(
+            {k: o[k] for k in ("checkout", "branch", "from", "base")}
+            | {
+                "files": changed(home, o["a"], o["b"]),
+                "file": name,
+            }
+        )
+    with open(os.path.join(out, "patches.json"), "w") as f:
+        json.dump(kept, f)
     patch, where, base = "", home, ""
-    if best and best[0]:
-        _, held, base, now = best
-        patch = raw(home, "diff", "--no-color", "--no-ext-diff", base, now)  # the developer's config is in effect
-        where = held or home
+    if found:
+        best = found[0]
+        patch, where, base = best["patch"], best["checkout"] or home, best["a"]
         add_all(where, worktrees(home))
     with open(os.path.join(out, "agent.patch"), "w") as f:
         f.write(patch)

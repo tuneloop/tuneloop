@@ -51,7 +51,9 @@ if [ -n "${TR_SOURCE:-}" ] && ! git -C "$HOME_DIR" rev-parse --git-dir >/dev/nul
 # work in a worktree (`git worktree add`, EnterWorktree from origin/main), so the
 # change can be anywhere in the repo; diffing from `start` instead would credit the
 # candidate with a worktree's base and with branches already in the sandbox. It writes
-# agent.patch and work_dir, and prints the tree the patch is from, which fail-on-base
+# a patch per place with changes (patches/, labelled in patches.json), for the grader
+# and the judge, and the one with the most files again as agent.patch, with work_dir,
+# where the tests run; it prints the tree agent.patch is from, which fail-on-base
 # reverts the candidate's source to.
 FROM=$(python3 /tr/changes.py pick "$HOME_DIR" /tr/stood.json /logs/verifier)
 BEST_DIR=$(cat /logs/verifier/work_dir 2>/dev/null)
@@ -178,10 +180,11 @@ def record(sb: Sandbox, home: str, user_home: str | None = None) -> dict:
 
 
 def run(sb: Sandbox, home: str, tests: list[dict], user_home: str | None = None, *, stood: dict) -> dict:
-    """{exit, log, tests, diffstat, files: {name: bytes}}: what the phase left in /logs/verifier. `home` is the
-    task's checkout; `tests` its test commands ([{workdir, command}], prep's); `user_home` the developer's, where the
-    session snapshot's install left the tools' caches under `~` (corepack's pnpm): the tests run there, as the
-    candidate's runs did; `stood`, `record`'s."""
+    """{exit, log, tests, diffstat, patches, files: {name: bytes}}: what the phase left in /logs/verifier, `patches`
+    the labels of each place the candidate changed (`changes.py pick`; each patch is in `files` as
+    `patches/<file>`). `home` is the task's checkout; `tests` its test commands ([{workdir, command}], prep's);
+    `user_home` the developer's, where the session snapshot's install left the tools' caches under `~` (corepack's
+    pnpm): the tests run there, as the candidate's runs did; `stood`, `record`'s."""
     sb.put("/tr/verify.sh", VERIFIER_SH.encode(), mode=0o755)
     sb.put(CHANGES, _SCRIPT, mode=0o755)
     sb.put(STOOD, json.dumps(stood).encode())
@@ -197,8 +200,17 @@ def run(sb: Sandbox, home: str, tests: list[dict], user_home: str | None = None,
         "log": (ran.stdout + ran.stderr)[-2000:],
         "tests": bool(tests),
         "diffstat": files.get("agent.diffstat", b"").decode(errors="replace").strip(),
+        "patches": _labels(files.get("patches.json")),
         "files": files,
     }
+
+
+def _labels(data: bytes | None) -> list[dict]:
+    try:
+        got = json.loads(data) if data else []
+    except ValueError:
+        return []
+    return [p for p in got if isinstance(p, dict)] if isinstance(got, list) else []
 
 
 def _files(tar: bytes) -> dict[str, bytes]:
