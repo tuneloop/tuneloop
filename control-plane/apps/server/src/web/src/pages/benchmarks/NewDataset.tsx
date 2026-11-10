@@ -18,41 +18,14 @@ import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Alert, Field } from '@/components/ui/misc'
-import { MultiSelect } from '@/components/ui/multi-select'
-import { Seg } from '@/components/ui/seg'
 import { Tile, TileGrid } from '@/components/ui/tile'
 import { DEFAULT_SD, SLICE_MIN, halfWidth, labelsMatch, slices, spread } from '@/lib/spread'
 import { cn } from '@/lib/utils'
-import { OVERSAMPLE, TableCard, TypeDot, plural, td, th, typeName, typeOrder } from './parts'
+import { OVERSAMPLE, TableCard, TypeDot, plural, td, th, typeOrder } from './parts'
+import { SessionRangeField, useSessionRange } from './session-range'
+import { SignalPicker, valueLabel, words } from './signal-picker'
 
 const SIZES = [30, 60, 120, 240]
-const DAY = 86_400_000
-
-type Preset = '7' | '30' | '90' | 'all' | 'custom'
-const PRESETS: ReadonlyArray<{ value: Preset; label: string }> = [
-  { value: '7', label: '7d' },
-  { value: '30', label: '30d' },
-  { value: '90', label: '90d' },
-  { value: 'all', label: 'All' },
-  { value: 'custom', label: 'Custom' },
-]
-
-/** A `yyyy-mm-dd` date's local midnight, `days` later, as an instant. */
-function midnight(date: string, days = 0): string {
-  const [y, m, d] = date.split('-').map(Number)
-  return new Date(y!, m! - 1, d! + days).toISOString()
-}
-
-/** How a signal reads in the dialog: the task type by its short names, any other as it is. */
-const SIGNAL_WORDS: Record<string, { all: string; noun: string; short: string }> = {
-  task_type: { all: 'All task types', noun: 'types', short: 'type' },
-  complexity: { all: 'All complexities', noun: 'levels', short: 'complexity' },
-}
-const words = (name: string) => {
-  const plain = name.replace(/_/g, ' ')
-  return SIGNAL_WORDS[name] ?? { all: `Any ${plain}`, noun: 'values', short: plain }
-}
-const valueLabel = (signal: string, value: string) => (signal === 'task_type' ? typeName(value) : value)
 
 export function NewDataset({
   mineBlocked,
@@ -65,11 +38,8 @@ export function NewDataset({
   onCreated: (id: string) => void
 }) {
   const [name, setName] = useState('')
-  const [preset, setPreset] = useState<Preset>('30')
-  const [from, setFrom] = useState('')
-  const [to, setTo] = useState('')
-  // Presets count back from when the dialog opened, so the range holds still while it is open.
-  const [opened] = useState(() => Date.now())
+  const sessionRange = useSessionRange()
+  const { range, key: rangeKey, bad: badRange } = sessionRange
   const [filters, setFilters] = useState<Record<string, string[]>>({})
   const [size, setSize] = useState(60)
   // The last pool loaded, and the range it is for: shown while another range's loads, but only the
@@ -81,16 +51,6 @@ export function NewDataset({
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const range = useMemo((): { since?: string; until?: string } => {
-    if (preset === 'all') return {}
-    if (preset === 'custom') {
-      return { ...(from ? { since: midnight(from) } : {}), ...(to ? { until: midnight(to, 1) } : {}) }
-    }
-    return { since: new Date(opened - Number(preset) * DAY).toISOString() }
-  }, [preset, from, to, opened])
-  const badRange = Boolean(range.since && range.until && range.until <= range.since)
-
-  const rangeKey = JSON.stringify(range)
   useEffect(() => {
     if (badRange) return
     // The range by value: a new object with the same ends is the same range, so this keys on the
@@ -182,42 +142,9 @@ export function NewDataset({
           />
         </Field>
 
-        <Field label="Sessions started">
-          <div className="flex flex-wrap items-center gap-3">
-            <Seg options={PRESETS} value={preset} onChange={setPreset} />
-            {preset === 'custom' ? (
-              <div className="flex items-center gap-2 text-[13px] text-muted-fg">
-                <Input type="date" className="w-[150px]" value={from} onChange={(e) => setFrom(e.target.value)} />
-                to
-                <Input type="date" className="w-[150px]" value={to} onChange={(e) => setTo(e.target.value)} />
-                {!to ? <span className="text-[12px]">(open: sessions to come count too)</span> : null}
-              </div>
-            ) : null}
-          </div>
-        </Field>
+        <SessionRangeField state={sessionRange} />
 
-        {signals.length ? (
-          <div className="flex flex-wrap items-end gap-3">
-            {llm.map((s) => (
-              <div key={s.name} className="w-[210px]">
-                <MultiSelect
-                  all={words(s.name).all}
-                  noun={words(s.name).noun}
-                  options={s.values.map((v) => ({ value: v, label: valueLabel(s.name, v) }))}
-                  value={filters[s.name] ?? []}
-                  onChange={(v) => setFilter(s.name, v)}
-                />
-              </div>
-            ))}
-            {signals
-              .filter((s) => s.method === 'header')
-              .map((s) => (
-                <div key={s.name} className="min-w-[260px] flex-1">
-                  <TypedValues signal={s} values={filters[s.name] ?? []} onChange={(v) => setFilter(s.name, v)} />
-                </div>
-              ))}
-          </div>
-        ) : null}
+        <SignalPicker signals={signals} value={filters} onChange={setFilter} />
 
         <div className="rounded-control border border-border bg-muted px-4 py-2.5 text-[13px] text-muted-fg">
           {poolError && !loading ? (
@@ -309,70 +236,6 @@ export function NewDataset({
 function sliceWords(strata: string[]): string {
   const [first, ...others] = strata.map((s) => words(s).short)
   return [...(first ? [first] : []), ...others, 'repo', ...others.map((o) => `${first} × ${o}`)].join(', ')
-}
-
-/**
- * A header signal's values, typed in full: Enter adds one, Backspace on an
- * empty field takes the last back. None is any value.
- */
-function TypedValues({
-  signal,
-  values,
-  onChange,
-}: {
-  signal: PoolSignal
-  values: string[]
-  onChange: (values: string[]) => void
-}) {
-  const [draft, setDraft] = useState('')
-  const add = () => {
-    const v = draft.trim()
-    if (v && !values.includes(v)) onChange([...values, v])
-    setDraft('')
-  }
-  const plain = signal.name.replace(/_/g, ' ')
-  return (
-    <div
-      className={cn(
-        'flex min-h-9 flex-wrap items-center gap-1.5 rounded-control border bg-surface px-2 py-1',
-        values.length ? 'border-primary' : 'border-border',
-      )}
-    >
-      {values.map((v) => (
-        <span
-          key={v}
-          className="inline-flex items-center gap-1 rounded-full border border-primary bg-tint-success px-2 py-px text-[12px] text-primary"
-        >
-          {v}
-          <button
-            type="button"
-            aria-label={`Remove ${v}`}
-            className="hover:text-fg"
-            onClick={() => onChange(values.filter((x) => x !== v))}
-          >
-            ×
-          </button>
-        </span>
-      ))}
-      <input
-        aria-label={plain}
-        value={draft}
-        maxLength={200}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault()
-            add()
-          } else if (e.key === 'Backspace' && !draft && values.length) {
-            onChange(values.slice(0, -1))
-          }
-        }}
-        onBlur={add}
-        placeholder={values.length ? `another ${plain}` : `Any ${plain}: type one in full, then Enter`}
-        className="h-7 min-w-[160px] flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-subtle"
-      />
-    </div>
-  )
 }
 
 /** The reused sample's make-up: task type by its second signal (complexity), with its repos and sessions. */

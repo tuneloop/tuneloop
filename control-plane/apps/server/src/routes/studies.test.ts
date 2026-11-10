@@ -405,10 +405,10 @@ describe('reading studies', () => {
 describe('cancelling a study', () => {
   it('stops its queued runs and retires its drafts; once', async () => {
     const { study } = (await create(owner, { ...PLANNING, label: 'to cancel' })).json()
-    await h.db.run(
-      `INSERT INTO study_sessions (org_id, study_id, session_id, kept) VALUES ($1, $2, 's-1', true)`,
-      [owner.orgId, study.id],
-    )
+    await h.db.run(`INSERT INTO study_sessions (org_id, study_id, session_id, kept) VALUES ($1, $2, 's-1', true)`, [
+      owner.orgId,
+      study.id,
+    ])
     await h.db.run(
       `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness)
        VALUES ($1, 'srun_q', $2, 's-1', $3, 'claude-code')`,
