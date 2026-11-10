@@ -5,10 +5,11 @@
  *
  * A rule is entries, each a `match` and the candidate models for it, and
  * optionally candidates for the default. Every combination of one candidate
- * per entry (and one for the default) is a config: the base routing, the
- * published block when the study is made, with the entries put in place. So
+ * per entry (and one for the default) is a config: the base routing with the
+ * entries put in place. The base is the published block when the study is
+ * made, with its lists replaced by the study's own when it gives them. So
  * configs differ from the base, and from one another, only where the rule
- * says, and each is what publishing the rule would serve.
+ * says, and each is what publishing the rule over the base would serve.
  *
  * - An entry whose `match` is a base rule's (the same signals and values, in
  *   any order) takes that rule's place; any other is added. Narrowest match
@@ -49,7 +50,7 @@ export interface Choice {
   default: string | null
 }
 
-interface RoutingRule {
+export interface RoutingRule {
   match: Record<string, string[]>
   models: string[]
 }
@@ -58,6 +59,12 @@ interface RoutingRule {
 export type RoutingBlock = Record<string, unknown> & {
   default?: string[]
   rules?: RoutingRule[]
+}
+
+/** The lists every config of a study is built from: the published routing's, unless the study gives its own. */
+export type StudyBase = {
+  default: string[]
+  rules: RoutingRule[]
 }
 
 export interface PlannedConfig {
@@ -133,6 +140,31 @@ export function expandStudy(base: RoutingBlock, rule: StudyRule): { configs: Pla
       return { choice, routing, label: labelOf(rule, choice), sameAsBase: sameRouting(routing, base) }
     }),
   }
+}
+
+/**
+ * Why configs can't run on the Mining key, or null: each model in their lists
+ * that is not `offered`, with where it sits (`default`, `rule coding:review`).
+ * `offered` is `miningModels`, the models of providers with a credential of
+ * their own. A provider that only passes each caller's own through (a
+ * subscription) serves the Mining key nothing, so a run would be refused
+ * every turn routed there.
+ */
+export function unservedModels(blocks: RoutingBlock[], offered: string[]): string | null {
+  const served = new Set(offered)
+  const places = new Map<string, Set<string>>()
+  const note = (models: string[] | undefined, where: string) => {
+    for (const m of models ?? []) {
+      if (!served.has(m)) places.set(m, (places.get(m) ?? new Set()).add(where))
+    }
+  }
+  for (const block of blocks) {
+    note(block.default, 'default')
+    for (const r of block.rules ?? []) note(r.models, `rule ${entryName(r.match)}`)
+  }
+  if (places.size === 0) return null
+  const named = [...places].map(([m, where]) => `${m} (${[...where].join(', ')})`).join('; ')
+  return `the Mining key can’t be served ${places.size === 1 ? 'this model' : 'these models'}, so its runs would be refused: ${named}`
 }
 
 /**

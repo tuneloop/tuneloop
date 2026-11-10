@@ -39,6 +39,14 @@ export function entryAt(value: string, caret: number): Entry {
   return { start, end, text: value.slice(start, end).trim(), others }
 }
 
+/** A list's models field, as the ids it names. */
+export function modelList(models: string): string[] {
+  return models
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean)
+}
+
 /**
  * `ref` in place of the entry under the caret, and where the caret goes after.
  * In a list, completing the last entry adds the separator, so the next model

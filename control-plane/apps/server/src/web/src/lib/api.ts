@@ -13,7 +13,7 @@
  */
 
 import type { Headline, Planning, RoutingEvidence } from './replay-rules'
-import type { Choice, RoutingBlock, StudyEstimate, StudyRule } from './study-rule'
+import type { Choice, StudyBase, StudyEstimate, StudyRule } from './study-rule'
 export type { Headline, RoutingEvidence, Slice } from './replay-rules'
 export interface FieldProblem {
   path: string
@@ -1403,7 +1403,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
 export interface StudyOptions {
   signals: PoolSignal[]
   models: string[]
-  base: RoutingBlock | null
+  /** The published routing's lists: what the dialog's base starts as. */
+  base: StudyBase | null
   defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
   sessions: { pickable: number; meanCostUsd: number | null }
   planning: { gradeUsd: number | null; replayUsd: number | null }
@@ -1414,6 +1415,8 @@ export interface StudyOptions {
 export interface NewStudy {
   label: string
   rule: StudyRule
+  /** The lists every config is built from; left out, the published routing's. */
+  base?: StudyBase
   baseline: { routing: true } | { model: string }
   sessions: number
   since?: string

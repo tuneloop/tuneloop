@@ -24,7 +24,11 @@ run. Grading, judging and results (pieces 5 to 8) come later.
   mirrors a routing block:
   `{rules: [{match, candidates}], default: [candidates] | null}`. A study
   sets at least one entry, or the default.
-- **A baseline:** the published routing, or one model for the whole session.
+- **A base:** the lists every config is built from,
+  `{default: [models], rules: [{match, models}]}`. It is the published
+  routing's unless the study gives its own, for instance with subscription
+  models swapped for Bedrock ones.
+- **A baseline:** the base routing, or one model for the whole session.
 - **Sessions:** how many, and a range on session start. The study picks them:
   sessions in the range that the rule touches. There are no signal filters,
   since the rule decides which sessions it touches.
@@ -38,9 +42,22 @@ run. Grading, judging and results (pieces 5 to 8) come later.
 ## The rule becomes configs
 
 - **The base** is the published routing block at the moment the study is
-  made. Every config is the base with the rule's entries put in place, so
-  configs differ from the base, and from one another, only where the rule
-  says.
+  made. When the study gives a base, its default and rules take the place of
+  the published ones, and the rest of the block (`model_id`, the EV settings)
+  stays the published one. Every config is the base with the rule's entries
+  put in place, so configs differ from the base, and from one another, only
+  where the rule says. The baseline and the candidates are built on the same
+  base. If only the baseline were swapped, the candidates would keep the
+  published lists, and the comparison would mix the swap with the rule's
+  change.
+- **Every model in every config's lists must be one the Mining key is
+  served** (`miningModels`), the base's lists included. A study's runs call
+  on that key alone. A provider that only passes the caller's own login
+  through (`anthropic-subscription`) holds no credential to serve it with, so
+  the gateway answers 403 for every turn routed there. Once a session has an
+  incumbent, those turns hold on it through `target_unavailable` instead. The
+  study is refused with a 400 that names each such model and where it sits:
+  `anthropic-subscription/claude-opus-5-5 (default, rule coding:review)`.
 - **A combination** picks one candidate per entry, and one for the default if
   the study sets it. Every combination is a config. Two entries with two
   candidates each make four. A default with two candidates on top makes
@@ -70,9 +87,9 @@ run. Grading, judging and results (pieces 5 to 8) come later.
 - **A combination equal to the base** is one where every rule's candidate is
   the model the base already names, and the default's candidate, if any, is
   already the base default's first model. It is the baseline when the
-  baseline is the published routing. It is not made twice, and the dialog shows it as "same as
+  baseline is the base routing. It is not made twice, and the dialog shows it as "same as
   baseline". With a one-model baseline it is a config like any other: the
-  routing in prod, compared with the one model.
+  base routing, compared with the one model.
 - **Limits:**
   - at most 8 configs besides the baseline;
   - at most 1,000 runs (sessions × configs, the baseline included), the same
@@ -82,10 +99,9 @@ run. Grading, judging and results (pieces 5 to 8) come later.
 
 ## Drafts
 
-- **The base is always frozen as a draft** (`routing: null`, which copies the
-  published block), even with a one-model baseline, because picking sessions
-  compares each config with it. With the published-routing baseline, that
-  draft is the baseline's config.
+- **The base is always frozen as a draft**, even with a one-model baseline,
+  because picking sessions compares each config with it. With the
+  base-routing baseline, that draft is the baseline's config.
 - **Each combination is a draft**, labelled for the UI:
   `planning: opus · implement: deepseek · default: sonnet`.
 - **Nothing is written until every draft has validated.** `createRoutingDraft`
@@ -284,12 +300,14 @@ Every query is scoped by organization. Making and cancelling a study need
   - `unready`, a sentence or null: nothing published, no routing, no
     classifier, no working Mining key, or no sandbox setup (`unreadyFor`).
 - **`POST /api/studies`** takes
-  `{label, rule, baseline: {routing: true} | {model}, sessions, since, until, settings}`
-  and answers 201 with `{study}`.
+  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, since, until, settings}`
+  and answers 201 with `{study}`. Without `base`, the published routing's
+  lists are the base.
   - It is a **400** when the body is malformed, when an entry's `match` fails
     `checkFilters` (`datasets.ts:377`: an `llm` signal takes only its
     declared values, and a header signal printable text), when the rule sets
-    neither an entry nor the default, when a model is not offered, or when a
+    neither an entry nor the default, when a model is not offered, when a
+    config's lists name a model the Mining key can't be served, or when a
     limit is passed.
   - It is a **409** for an organization that is `unready`.
   - It is a **422** with the validator's errors, naming the combination
@@ -326,13 +344,18 @@ Every query is scoped by organization. Making and cancelling a study need
 - **Polling:** pages poll while a study is live, as `DatasetList` does.
 
 **Studies list.** Columns: Name; Rule (`planning: opus | sol · implement:
-deepseek`); Baseline (Published routing, or the model); Configs; Sessions,
+deepseek`); Baseline (Base routing, or the model); Configs; Sessions,
 as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
 "+ New study" button.
 
 **New study dialog:**
 
 - **Name.**
+- **Base routing:** a row per published rule, its match and then its models,
+  and an Everything else row for the default. Each list is one
+  comma-separated field in fallback order, as on the Routing page. The lists
+  start as the published ones. Beneath each list, the models the Mining key
+  can't be served are marked.
 - **Rule:** a row per entry, and "+ Add entry".
   - **When:** the dataset dialog's signal widgets. An `llm` signal is a
     multi-select of its declared values, and a header signal is a text field
@@ -340,9 +363,9 @@ as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
   - **Try:** a multi-select of the models offered.
 
   Below the entries is an **Everything else** row, with Try alone. Left
-  empty, the default stays the published one. If the When widgets are inline
+  empty, the default stays the base's. If the When widgets are inline
   in `NewDataset.tsx`, they are lifted out so both dialogs share them.
-- **Baseline:** Published routing, or One model with a model picker.
+- **Baseline:** Base routing, or One model with a model picker.
 - **Sessions:** a count, and a range on session start. The range is the
   dataset dialog's control: presets, or a custom from–to. Beneath it: "312
   sessions started in this range".
@@ -425,12 +448,28 @@ Where the code decided something this design did not say.
   never keeps a session for it alone.
 - **With a one-model baseline, a combination equal to the base runs on the
   base draft.** No second, identical draft is made.
-- **With no config but the base** (a one-model baseline against the published
+- **With no config but the base** (a one-model baseline against the base
   routing alone), every labelled turn counts as touched, since the comparison
   is the whole routing against one model.
 - **Drafts are labelled** `<study> · <config>`, and the base
-  `<study> · published routing`. A failed or finished study keeps its drafts.
-  Only cancelling retires them.
+  `<study> · base routing` (`published routing` before AL-209). A failed or
+  finished study keeps its drafts. Only cancelling retires them.
+- **The Mining key check** (`unservedModels`, in `study-rule.ts`, so the
+  dialog says the same before anything is sent) runs over the base and every
+  combination, before any draft is validated. The candidates add nothing to
+  it, since each is already one of `miningModels`. What it catches is the
+  base's lists that survive into some config. The base is checked even with
+  a one-model baseline, where only a combination equal to the base runs on
+  it, because "the base's included" is the simpler rule and the dialog shows
+  it either way.
+- **The dialog always sends its base**, the published lists unless edited, so
+  what the preview expanded is what is made even if a publish lands between
+  loading the dialog and starting the study. A base that differs from the
+  published routing has nothing of its own on the study page yet. The base
+  draft holds its lists.
+- **A swapped base is not quite what the organization runs.** Subscription
+  Opus and Bedrock Opus are the same model on different providers, so
+  caching and latency may differ.
 - **Picking** labels 5 sessions at a time. Once the study has its sessions,
   the rest of a batch is handed back unlabelled (`db.unpick`), so it isn't
   counted as dropped. Kept sessions can't exceed the wanted count.

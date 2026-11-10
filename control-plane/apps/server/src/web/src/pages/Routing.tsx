@@ -30,7 +30,7 @@ import { ModelInput } from '@/components/ModelInput'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 import { groupModels } from '@/lib/model-families'
-import type { ModelChoice } from '@/lib/model-suggest'
+import { modelList, type ModelChoice } from '@/lib/model-suggest'
 import { isReady, typeOf } from '@/lib/providers'
 import { cn } from '@/lib/utils'
 
@@ -1050,14 +1050,6 @@ function RoutingSettings({
       </CardBody>
     </Card>
   )
-}
-
-/** A list's models field, as the ids it names. */
-function modelList(models: string): string[] {
-  return models
-    .split(',')
-    .map((m) => m.trim())
-    .filter(Boolean)
 }
 
 /**
