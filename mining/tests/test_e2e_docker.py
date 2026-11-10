@@ -217,3 +217,82 @@ def test_a_task_in_a_worktree_the_session_entered_has_its_reference_from_there(t
         assert box.exec("cat /home/dev/router/a.py", timeout=30).stdout == "x = 1\n"
     finally:
         box.close()
+
+
+def test_a_whole_sessions_reference_is_what_its_calls_changed_where_they_made_it(tmp_path, base_image):
+    """A study's session prep (`study/prep.py`): its whole main thread replayed from the session snapshot. Its
+    first turn edits the checkout; its second makes a worktree with a command and edits there. The reference keeps
+    both, a patch per checkout labelled by where it is and what it was diffed from, and nothing is flagged."""
+    from tuneloop_mining.blobs import LocalBlobs
+    from tuneloop_mining.sandbox import provider_for
+    from tuneloop_mining.study import prep
+
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "a.py").write_text("x = 1\n")
+    git(work, "add", "-A")
+    git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "one")
+    commit = git(work, "rev-parse", "HEAD")
+    (tmp_path / "m" / "o1" / "acme").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
+
+    home, wt = "/home/dev/router", "/home/dev/router-wt"
+
+    def call(id, second, name, action, inp, raw="ok"):
+        return {"id": id, "name": name, "action": action, "input": inp, "result": {"raw": raw}, "ts": at(second)}
+
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s1",
+            "startedAt": at(0),
+            "project": {"cwd": home},
+            "git": {"start": {"source": "claude_code_git_status", "cwd": home, "branch": "main", "commit": commit[:7]}},
+            "events": [
+                {"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
+                {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
+                {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
+                *(
+                    {"kind": "assistant", "ts": at(s), "blocks": [{"type": "tool_use", "id": c}]}
+                    for c, s in (("c2", 11), ("c3", 12), ("c4", 13))
+                ),
+            ],
+            "toolCalls": [
+                call(
+                    "c1",
+                    2,
+                    "Edit",
+                    "file_write",
+                    {"file_path": f"{home}/a.py", "old_string": "x = 1", "new_string": "x = 2"},
+                ),
+                call("c2", 11, "Bash", "shell", {"command": f"git worktree add -q -b wt {wt}"}, ""),
+                call("c3", 12, "Write", "file_write", {"file_path": f"{wt}/b.py", "content": "b = 1\n"}),
+                call(
+                    "c4",
+                    13,
+                    "Edit",
+                    "file_write",
+                    {"file_path": f"{wt}/a.py", "old_string": "x = 1", "new_string": "x = 3"},
+                ),
+            ],
+        }
+    )
+    openings = {"r1", "r2"}
+    start = resolve(doc, Mirrors(tmp_path / "m", "o1"), started=1761730000)
+    provider = provider_for("docker")
+    session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000)
+    blobs = LocalBlobs(tmp_path / "blobs")
+
+    got = prep.reference(
+        doc, prep.candidate(doc, openings, "s1"), openings, start, provider, session_ref, [start.commit], blobs
+    )
+    assert got["flags"] == [], got["flags"]
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in got["patches"]] == [
+        {"checkout": wt, "branch": "wt", "from": "made", "base": commit, "files": ["a.py", "b.py"]},
+        {"checkout": home, "branch": "main", "from": "start", "base": commit, "files": ["a.py"]},
+    ]
+    fix, main = (blobs.get(p["patch_blob"]).decode() for p in got["patches"])
+    assert "-x = 1\n+x = 3\n" in fix and "+b = 1\n" in fix and "+x = 2" not in fix, fix
+    assert "-x = 1\n+x = 2\n" in main and "b.py" not in main, main
+    assert got["summary"]["steps"] == {"before": 0, "task": 4}

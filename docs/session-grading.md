@@ -51,9 +51,13 @@ side keeps only one place's changes:
 That fit a task, which works in one place. Under these decisions a run is
 graded on the whole outcome, so a dropped worktree would mis-grade it.
 
-- **Building the reference (AL-211):** keep a patch per worktree or branch
-  the session's calls changed, each labelled by where it was made and what it
-  was diffed from.
+- **Building the reference (AL-211, built):** a patch per worktree or branch
+  the session's calls changed, each labelled by where it was made (checkout,
+  branch) and what it was diffed from (where it stood at the session's start,
+  or the commit a worktree was made at). The driver writes them
+  (`write_patches`); the shape is in [studies.md](studies.md), "The session's
+  reference". Two branches worked on in turn in one checkout are still one
+  patch, and an isolated subagent's worktree is left out and flagged.
 - **The run's patch:** `pick` keeps every worktree and branch with changes,
   labelled the same way, not only the largest. The verifier's tests still run
   in one tree, the one with the most changes, as today (my call).

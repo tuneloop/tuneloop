@@ -15,6 +15,22 @@ export function StudyStatusBadge({ status }: { status: StudyStatus }) {
 export const runTone = (status: string): 'good' | 'mid' | 'bad' | 'none' =>
   status === 'ok' ? 'good' : status === 'error' ? 'bad' : status === 'running' ? 'mid' : 'none'
 
+/**
+ * What each flag on a session's reference says (`snapshot.verdict`): a gate
+ * that would drop a task, recorded and never acted on. Short, as the study
+ * page marks a session, and long, as the session page heads its detail.
+ */
+export const FLAGS: Record<string, { short: string; long: string }> = {
+  misfit: { short: 'misfit', long: "Reads or edits that don't fit where the session started" },
+  diverged: { short: 'diverged', long: 'Steps that diverged in its checkouts' },
+  unlanded: { short: 'unlanded', long: 'Changed lines no later commit holds' },
+  unreplayable: { short: 'calls left out', long: "Calls the replay can't take, left out" },
+  still_wrong: { short: 'still wrong', long: 'Files it works on that are still wrong' },
+  start_missing: { short: 'no start', long: "Its start commit isn't in the sandbox" },
+}
+
+export const flagName = (kind: string, size: 'short' | 'long' = 'short') => FLAGS[kind]?.[size] ?? kind
+
 /** A model id without its provider, as a label reads it: `claude-opus-5-5`. */
 export const shortModel = (model: string) => model.slice(model.indexOf('/') + 1)
 

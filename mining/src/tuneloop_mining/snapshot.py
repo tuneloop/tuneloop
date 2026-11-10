@@ -99,8 +99,11 @@ def run(
     pack: bytes = b"",
     timeout: int = 3 * 3600,
     labels: dict[str, str] | None = None,
+    task_image: bool = True,
 ) -> dict:
-    """Both phases in one sandbox, the snapshot between them."""
+    """Both phases in one sandbox, the snapshot between them. With no
+    `task_image` (a whole session, whose image is its session snapshot) there
+    is no snapshot, and `ref` is None."""
     t0 = time.time()
     env = {"HOME": plan["user_home"]} if plan.get("user_home") else None
     box = provider.start(session_ref, network=False, limits=Limits(timeout_s=timeout), labels=labels)
@@ -119,7 +122,7 @@ def run(
         after = json.loads(before["before.json"])
         # Nothing of the replay's own stays in the task's image: its scratch, the plan, the shims.
         box.exec("rm -rf /rerun /tmp/tr_message.txt", timeout=120)
-        ref = box.snapshot()
+        ref = box.snapshot() if task_image else None
         _setup(box)
         # Where phase before left the shell, and the checkout it is in: a worktree the session entered or made.
         ran, task = _phase(box, plan, "task", after.get("cwd") or plan["cwd"], env, timeout, after.get("task_checkout"))
@@ -239,8 +242,32 @@ def start_gate(recs: list[dict], home: str) -> tuple[bool, list[str], list[str]]
     task reads or edits fails it, as does a read or edit of the task's own that
     doesn't fit before the task wrote the file. A wrong file the task never
     touches is kept, listed as uncertain."""
-    mine = lambda r: str(r.get("path") or "").startswith(home.rstrip("/") + "/")
-    rel = lambda p: p[len(home.rstrip("/")) + 1 :]
+    misfits, wrong, uncertain = _start_check(recs, [home])
+    why = []
+    if misfits:
+        why.append(_misfit_why(misfits, "task"))
+    if wrong:
+        why.append(_wrong_why(wrong, "task"))
+    return not why, why, uncertain
+
+
+# Each gate's reason, of a task or of a whole session (`verdict`).
+_misfit_why = lambda misfits, of: f"{len(misfits)} of the {of}'s own reads or edits do not fit the starting tree"  # noqa: E731
+_wrong_why = lambda wrong, of: f"files the {of} works on are still wrong: {wrong[:5]}"  # noqa: E731
+
+
+def _holder(path, homes: list[str]) -> str | None:
+    """The deepest of `homes` (checkouts) that holds `path`, or None."""
+    held = [h for h in homes if str(path or "").startswith(h.rstrip("/") + "/")]
+    return max(held, key=len, default=None)
+
+
+def _start_check(recs: list[dict], homes: list[str]) -> tuple[list[dict], list[str], list[str]]:
+    """What `start_gate` judges by, in the checkouts `homes`: (the task's own
+    reads or edits that don't fit, the files it works on that are still wrong,
+    the files left uncertain), each file relative to its checkout."""
+    mine = lambda r: _holder(r.get("path"), homes) is not None  # noqa: E731
+    rel = lambda p: p[len(_holder(p, homes).rstrip("/")) + 1 :]  # noqa: E731
     wrong: set[str] = set()
     for r in (r for r in recs if not r.get("in_task")):
         if r.get("path") and mine(r):
@@ -263,47 +290,122 @@ def start_gate(recs: list[dict], home: str) -> tuple[bool, list[str], list[str]]
         if r["kind"] in ("edit", "write", "patch") and r.get("path"):
             written.add(r["path"])
         written.update(_changed_paths(r))
-    why = []
-    if misfits:
-        why.append(f"{len(misfits)} of the task's own reads or edits do not fit the starting tree")
-    if wrong & touched:
-        why.append(f"files the task works on are still wrong: {sorted(rel(x) for x in wrong & touched)[:5]}")
-    return not why, why, sorted(rel(x) for x in wrong - touched)
+    return misfits, sorted(rel(x) for x in wrong & touched), sorted(rel(x) for x in wrong - touched)
 
 
-def verdict(plan: dict, ran: dict, task_type: str, evidence_of=None) -> dict:
-    """The gates on what the run did: {status (ok | dropped), reasons,
-    reference ({patch, files, evidence} or None), summary}."""
+_FLAG_STEPS = 12  # the steps a flag lists, at most
+_WRITES = ("edit", "write", "patch", "program")
+_LABEL = ("checkout", "branch", "from", "base", "files")
+
+
+def _steps(recs: list[dict]) -> list[dict]:
+    return [{k: r[k] for k in ("n", "turn", "kind", "path", "why", "command") if r.get(k) is not None} for r in recs][
+        :_FLAG_STEPS
+    ]
+
+
+def _unevidenced(ev: dict) -> list[str]:
+    """The files of a patch none of whose changed lines a commit holds."""
+    return sorted(f for f, d in (ev.get("files") or {}).items() if d["lines"] and not d["kept"])
+
+
+def _total(evs: list[dict]) -> dict:
+    """Landing evidence over several patches, as `evidence` gives it for one:
+    the share of all their changed lines a commit holds. A patch whose lines
+    couldn't be checked is left out; when none could be, the first's why."""
+    checked = [ev for ev in evs if ev.get("lines") is not None]
+    if not checked:
+        return evs[0] if evs else {"kept": None, "why": "no patch"}
+    lines = sum(ev["lines"] for ev in checked)
+    kept = sum(d["kept"] for ev in checked for d in (ev.get("files") or {}).values())
+    return {"kept": round(kept / lines, 2) if lines else None, "lines": lines}
+
+
+def _session_reference(ran: dict, done: dict, recs: list[dict], evidence_of) -> dict:
+    """A whole session's reference: `{patches, empty}`. A patch per checkout its
+    calls changed (the driver's `patches`, the most changed first), each with
+    its label, its own landing evidence and the files with none. With none,
+    `empty` says why."""
+    patches = []
+    for label in done.get("patches") or []:
+        text = ran["task"].get(label["file"], b"").decode(errors="replace")
+        ev = evidence_of(patch_lines(text))
+        patches.append(
+            {
+                **{k: label.get(k) for k in _LABEL},
+                "patch": text,
+                "evidence": ev,
+                "files_without_evidence": _unevidenced(ev),
+            }
+        )
+    empty = None
+    if not patches:
+        if "patches" not in done:
+            empty = "the replay kept no diff of its checkouts"
+        elif any(r.get("in_task") and (r["kind"] in _WRITES or r.get("changed")) for r in recs):
+            empty = "its calls left its checkouts as they started"
+        else:
+            empty = "the session's calls write no files"
+    return {"patches": patches, "empty": empty}
+
+
+def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None) -> dict:
+    """The gates on what the run did: {status (ok | dropped), reasons, flags,
+    reference, summary}.
+
+    Each gate that fails is a flag, `{kind, why, …what it found}`, and its
+    `why` is a reason: a task is dropped on any. A code task's reference is
+    `{patch, files, evidence, files_without_evidence}`, of its checkout.
+
+    `task_type` None is a whole session (a study's prep, `study/prep.py`),
+    which is never dropped: its flags are kept, its gates look in every
+    checkout it worked in, and its reference is `{patches, empty}`, a patch
+    per checkout its calls changed whatever it did (`_session_reference`),
+    with the landing gate over all of them."""
     recs, head = _records(ran)
+    of = "task" if task_type is not None else "session"
+    done = json.loads(ran["task"].get("task.json") or b"{}")
     # The checkout the task worked in, as the run found it (a worktree is the driver's to find).
-    home = json.loads(ran["task"].get("task.json") or b"{}").get("checkout") or plan["task_checkout"]
-    reasons = [n for n in head.get("prepare") or [] if n.startswith(home) and "not in the sandbox's history" in n][:1]
-    _, why, uncertain = start_gate(recs, home)
-    reasons += why
+    home = done.get("checkout") or plan["task_checkout"]
+    # Where its own steps are judged: a task's checkout, or every checkout a session's run saw.
+    homes = (
+        [home]
+        if task_type is not None
+        else sorted({home, plan["task_checkout"], *(done.get("start") or {}), *(done.get("end") or {})})
+    )
+    evidence_of = evidence_of or (lambda files: {"kept": None, "why": "no repo"})
+    flags = [
+        {"kind": "start_missing", "why": n}
+        for n in head.get("prepare") or []
+        if n.startswith(home) and "not in the sandbox's history" in n
+    ][:1]
+    misfits, wrong, uncertain = _start_check(recs, homes)
+    if misfits:
+        flags.append({"kind": "misfit", "why": _misfit_why(misfits, of), "steps": _steps(misfits)})
+    if wrong:
+        flags.append({"kind": "still_wrong", "why": _wrong_why(wrong, of), "files": wrong})
     patch = ran["task"].get("reference.patch", b"").decode(errors="replace")
-    mine = patch_lines(patch)
-    reference = None
-    if task_type in CODE_TYPES and patch.strip():
-        ev = (evidence_of or (lambda files: {"kept": None, "why": "no repo"}))(mine)
-        misfits = [
-            r
-            for r in recs
-            if r.get("in_task")
-            and r["status"] == "diverged"
-            and str(r.get("path") or "").startswith(home.rstrip("/") + "/")
-        ]
-        if misfits:
-            reasons.append(f"{len(misfits)} of the task's own steps diverged in its checkout")
+    reference, ev = None, None
+    if task_type is None:
+        reference = _session_reference(ran, done, recs, evidence_of)
+        if reference["patches"]:
+            ev = _total([p["evidence"] for p in reference["patches"]])
+    elif task_type in CODE_TYPES and patch.strip():
+        mine = patch_lines(patch)
+        ev = evidence_of(mine)
+        reference = {"patch": patch, "files": sorted(mine), "evidence": ev, "files_without_evidence": _unevidenced(ev)}
+    if ev is not None:
+        diverged = [r for r in recs if r.get("in_task") and r["status"] == "diverged" and _holder(r.get("path"), homes)]
+        if diverged:
+            where = "its checkout" if len(homes) == 1 else "its checkouts"
+            why = f"{len(diverged)} of the {of}'s own steps diverged in {where}"
+            flags.append({"kind": "diverged", "why": why, "steps": _steps(diverged)})
         if why := unlanded(ev):
-            reasons.append(why)
-        reference = {
-            "patch": patch,
-            "files": sorted(mine),
-            "evidence": ev,
-            "files_without_evidence": sorted(
-                f for f, d in (ev.get("files") or {}).items() if d["lines"] and not d["kept"]
-            ),
-        }
+            flags.append({"kind": "unlanded", "why": why, "kept": ev.get("kept"), "lines": ev.get("lines")})
+    if skipped := plan.get("skipped"):
+        why = f"{len(skipped)} call{'s' * (len(skipped) != 1)} the replay can't take left out"
+        flags.append({"kind": "unreplayable", "why": why, "calls": skipped})
+    reasons = [f["why"] for f in flags]
     diverged = [r for r in recs if r["status"] == "diverged"]
     summary = {
         "started": plan["started"],
@@ -327,7 +429,8 @@ def verdict(plan: dict, ran: dict, task_type: str, evidence_of=None) -> dict:
         "uncertain_files": uncertain,
         "shell_secs": round(sum(r.get("secs") or 0 for r in recs if r["kind"] in ("shell", "program")), 1),
     }
-    return {"status": "dropped" if reasons else "ok", "reasons": reasons, "reference": reference, "summary": summary}
+    status = "dropped" if reasons and task_type is not None else "ok"
+    return {"status": status, "reasons": reasons, "flags": flags, "reference": reference, "summary": summary}
 
 
 def state_of(ran: dict, blobs: Blobs) -> dict:

@@ -11,10 +11,15 @@ exists rather than a pipeline of its own:
   later message, and the environment agent's captured calls. The session's calls
   are classified first, and kept per session (`db.findings`);
 - `freeze.halves` over that spec, with no verification: there is no verifier,
-  and a run guesses its test command from the checkout (`replay/prep.py`).
+  and a run guesses its test command from the checkout (`replay/prep.py`);
+- its reference (`reference`): the whole main thread replayed by the driver
+  from the session snapshot, as a task's own calls are (`snapshot.py`), with
+  nothing before it. What its calls changed is what a run is graded against.
+  The gates that drop a task are flags here: the session is kept whatever
+  they say, so we learn how often each happens.
 
-There is no task snapshot, driver, start gate or pack: a run starts where the
-session did, and its candidate makes its own worktrees, branches and commits.
+There is no task snapshot: a run starts where the session did, and its
+candidate makes its own worktrees, branches and commits.
 
 The orchestration is `worker.prep_one`, beside the task stages, since it needs
 the worker's mirrors, sandbox provider and mining model.
@@ -22,12 +27,17 @@ the worker's mirrors, sandbox provider and mining model.
 
 from __future__ import annotations
 
+from .. import image, snapshot
+from ..blobs import Blobs
 from ..draft import DRAFT_VERSION, Candidate, Snapshot
 from ..freeze import halves as frozen_halves
+from ..plan import build_plan
 from ..session import Document, SpanError
 from ..spec import TaskSpec
+from ..start import Checkout
 
-VERSION = 1
+# 2: the session's reference, replayed, with its gates as flags.
+VERSION = 2
 
 
 def task_id(session_id: str) -> str:
@@ -70,3 +80,42 @@ def halves(
     host.pop("frozen_by", None)
     host["prepared_by"] = f"session prep v{VERSION}"
     return sandbox, host
+
+
+def reference(
+    doc: Document,
+    cand: Candidate,
+    openings: set[str],
+    start: Checkout,
+    provider,
+    session_ref: str,
+    have: list[str],
+    blobs: Blobs,
+    labels: dict[str, str] | None = None,
+) -> dict:
+    """The session's reference, as its prep keeps it: every call of its main
+    thread replayed in order from the session snapshot (`build_plan` with
+    `skip`, so a call the replay can't take is left out and flagged), and
+    `snapshot.verdict` of what came out, whatever the session's labels: a
+    patch per checkout its calls changed, each into the blob store and kept
+    with its label (checkout, branch, what it was diffed from), files and
+    landing evidence. `have` are the commits the snapshot holds. Raises
+    `snapshot.RunError` when the run doesn't finish."""
+    span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
+    plan = build_plan(doc, span, start, skip=True)
+    if plan.get("drop"):
+        raise SpanError(plan["drop"])
+    pack = image.needs_pack(start.mirror, plan["needs"], have=have)
+    ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False)
+    v = snapshot.verdict(
+        plan, ran, None, evidence_of=lambda files: snapshot.evidence(start.mirror, files, plan["started"])
+    )
+    r = v["reference"]
+    return {
+        "patches": [
+            {**{k: p[k] for k in p if k != "patch"}, "patch_blob": blobs.put(p["patch"].encode())} for p in r["patches"]
+        ],
+        "empty": r["empty"],
+        "flags": v["flags"],
+        "summary": {**v["summary"], "seconds": ran["seconds"]},
+    }

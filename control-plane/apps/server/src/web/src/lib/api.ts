@@ -1363,8 +1363,46 @@ export interface StudySession {
   touched: number | null
   prep: 'queued' | 'running' | 'ok' | 'failed'
   prepError: string | null
+  /** What its prep's reference holds, as the study page marks it; null until a prep that made one. */
+  reference: {
+    checkouts: number
+    files: number
+    empty: string | null
+    flags: Array<Pick<StudyFlag, 'kind' | 'why'>>
+  } | null
   /** Each config's run, by config id. */
   runs: Record<string, StudyRunSummary>
+}
+
+/** A gate that would drop a task, met by a whole session and recorded, never acted on. */
+export interface StudyFlag {
+  kind: string
+  why: string
+  steps?: Array<{ n: number | string; turn: number; kind: string; path?: string; command?: string; why?: string }>
+  calls?: Array<{ turn: number; agent: string; tool: string; why: string }>
+  files?: string[]
+  kept?: number | null
+  lines?: number | null
+}
+
+/** One checkout's patch in a session's reference: where it was made and what it was diffed from. */
+export interface StudyReferencePatch {
+  checkout: string
+  branch: string | null
+  /** `start`: from where it stood when the session started; `made`: from the commit a worktree was made at. */
+  from: 'start' | 'made'
+  base: string | null
+  files: string[]
+  evidence: { kept: number | null; lines?: number; why?: string } | null
+  filesWithoutEvidence: string[]
+}
+
+/** A kept session's reference: the prod session's own changes, replayed, a patch per checkout it changed. */
+export interface StudySessionReference {
+  patches: StudyReferencePatch[]
+  empty: string | null
+  flags: StudyFlag[]
+  summary: Record<string, unknown>
 }
 
 /** A session's run under one config. */
@@ -1469,6 +1507,14 @@ export const studies = {
   },
   create: (input: NewStudy) => api.post<{ study: Study }>('/api/studies', input),
   cancel: (id: string) => api.post<{ cancelled: true }>(`/api/studies/${encodeURIComponent(id)}/cancel`),
+  reference: (id: string, session: string) =>
+    api.get<{ reference: StudySessionReference | null }>(
+      `/api/studies/${encodeURIComponent(id)}/sessions/${encodeURIComponent(session)}/reference`,
+    ),
+  referencePatch: (id: string, session: string, n: number) =>
+    api.get<TaskBlob>(
+      `/api/studies/${encodeURIComponent(id)}/sessions/${encodeURIComponent(session)}/reference/patches/${n}`,
+    ),
 }
 
 export const studyRuns = {

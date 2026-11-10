@@ -18,6 +18,11 @@
  *   `GET /api/study-runs/:id/transcript`, the candidate's session as the
  *   session viewer's transcript. A blob is read only when the run's own row
  *   names it, since the gateway cannot scope a read by organization itself.
+ * - `GET /api/studies/:id/sessions/:session/reference`: a kept session's
+ *   reference (the prod session's changes, replayed: a patch per checkout
+ *   its calls changed, each labelled) and its flags, from its latest prep;
+ *   null until a prep makes one. `…/reference/patches/:n` is the nth patch
+ *   as text, read when the session's prep names it.
  *
  * Making and cancelling need `canEditConfig`, as a routing draft does: a study
  * is routing that runs on the organization's providers and bills to it.
@@ -37,8 +42,10 @@ import {
   listStudies,
   readStudy,
   readStudyRun,
+  readStudySessionReference,
   studyOptions,
   studyRunBlobDigest,
+  studySessionPatchDigest,
   type DB,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
@@ -197,4 +204,30 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     if (!bytes) return
     return reply.send(transcriptOf(bytes))
   })
+
+  app.get<{ Params: { id: string; session: string } }>(
+    '/api/studies/:id/sessions/:session/reference',
+    async (request, reply) => {
+      const v = viewer(request)
+      if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+      const { id, session } = request.params
+      const reference = await readStudySessionReference(deps.db, v.orgId, id, session)
+      if (reference === undefined) return reply.code(404).send({ error: 'no such session in this study' })
+      return reply.send({ reference })
+    },
+  )
+
+  app.get<{ Params: { id: string; session: string; n: string } }>(
+    '/api/studies/:id/sessions/:session/reference/patches/:n',
+    async (request, reply) => {
+      const v = viewer(request)
+      if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+      const { id, session, n } = request.params
+      const at = /^\d{1,4}$/.test(n) ? Number(n) : null
+      const digest = at === null ? null : await studySessionPatchDigest(deps.db, v.orgId, id, session, at)
+      const bytes = await readBlob(deps.blobs, request, reply, digest, 'no reference patch for this session')
+      if (!bytes) return
+      return reply.send(blobText(bytes))
+    },
+  )
 }

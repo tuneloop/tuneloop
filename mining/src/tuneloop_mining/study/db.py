@@ -334,11 +334,13 @@ def finish_prep(
     sandbox: dict | None,
     host: dict | None,
     error: str | None,
+    reference: dict | None = None,
 ) -> bool:
-    """What the prep came to; False when the claim is no longer this worker's."""
+    """What the prep came to; False when the claim is no longer this worker's.
+    `reference` is the session's (`prep.reference`), with its flags."""
     row = conn.execute(
         "update session_prep set status = %s, snapshot_key = %s, sandbox = %s, host = %s, error = %s, "
-        "claimed_at = null, finished_at = now() "
+        "reference = %s, claimed_at = null, finished_at = now() "
         "where org_id = %s and session_id = %s and version = %s and status = 'running' and attempts = %s returning 1",
         (
             status,
@@ -346,6 +348,7 @@ def finish_prep(
             _json(sandbox),
             _json(host),
             error,
+            _json(reference),
             job.org_id,
             job.session_id,
             job.version,

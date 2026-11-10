@@ -228,3 +228,97 @@ def test_a_credentials_file_the_task_left_is_never_kept(tmp_path):
         },
     }
     assert list(snapshot.ended_of(ran, LocalBlobs(tmp_path))) == ["docs/a.md"]
+
+
+# --- a whole session (a study's prep) ----------------------------------------------------------
+
+MAIN = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+FIX = (
+    "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 3\n"
+    "diff --git a/c.py b/c.py\n--- /dev/null\n+++ b/c.py\n@@ -0,0 +1 @@\n+c = 1\n"
+)
+FIX_LABEL = {"checkout": "/r-fix", "branch": "fix", "from": "made", "base": "f" * 40, "files": ["a.py", "c.py"]}
+MAIN_LABEL = {"checkout": "/r", "branch": "main", "from": "start", "base": "b" * 40, "files": ["a.py"]}
+
+
+def ran_of(records, patches=((FIX_LABEL, FIX), (MAIN_LABEL, MAIN))):
+    """A session's run as the driver leaves it: no step before, its whole main thread as phase task, and a
+    labelled patch per checkout its calls changed, the most changed first (`reference.patch`)."""
+    log = [json.dumps({"phase": "task"}), *(json.dumps({"in_task": True, **r}) for r in records)]
+    labels = [{**label, "file": f"patch-{i}.patch"} for i, (label, _) in enumerate(patches)]
+    done = {"checkout": labels[0]["checkout"] if labels else "/r", "start": {"/r": "t0"}, "patches": labels}
+    task = {"log-task.jsonl": ("\n".join(log) + "\n").encode(), "task.json": json.dumps(done).encode()}
+    task["reference.patch"] = (patches[0][1] if patches else "").encode()
+    for label, (_, text) in zip(labels, patches, strict=True):
+        task[label["file"]] = text.encode()
+    return {"before": {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}).encode()}, "task": task}
+
+
+def session_plan(skipped=()):
+    return {"before": [], "task": [{"n": 0}], "task_checkout": "/r", "started": 1, "skipped": list(skipped)}
+
+
+def landed(files):
+    """Landing evidence by patch: the worktree's lines mostly unlanded, the checkout's half."""
+    if "c.py" in files:
+        return {"kept": 0.1, "lines": 10, "files": {"a.py": {"lines": 4, "kept": 1}, "c.py": {"lines": 6, "kept": 0}}}
+    return {"kept": 0.5, "lines": 10, "files": {"a.py": {"lines": 10, "kept": 5}}}
+
+
+def test_a_sessions_reference_is_a_patch_per_checkout_it_changed_whatever_it_did_and_its_gates_are_flags():
+    """A session (`task_type` None) is never dropped: each gate a task would be dropped by is a flag, with what it
+    found, in any checkout it worked in. Its reference keeps every checkout's patch, labelled, even where a task
+    of its kind would have none: a dropped worktree would mis-grade every run of the session."""
+    records = [
+        {"n": 0, "turn": 1, "kind": "read", "status": "diverged", "path": "/r/a.py", "why": "its lines differ"},
+        {"n": 1, "turn": 1, "kind": "edit", "status": "ok", "path": "/r/a.py"},
+        {"n": 2, "turn": 2, "kind": "shell", "status": "diverged", "command": "make", "why": "exit 2, recorded 0"},
+        {"n": 3, "turn": 2, "kind": "read", "status": "diverged", "path": "/r-fix/b.py", "why": "its lines differ"},
+        {"n": 4, "turn": 2, "kind": "patch", "status": "diverged", "path": "/r-fix/c.py", "why": "no context"},
+    ]
+    skipped = [{"turn": 2, "agent": "ag1", "tool": "Write", "why": "a subagent in a worktree of its own"}]
+    ran = ran_of(records)
+    ran["task"]["task.json"] = json.dumps(
+        {**json.loads(ran["task"]["task.json"]), "end": {"/r": "t1", "/r-fix": "t2"}}
+    ).encode()
+
+    v = snapshot.verdict(session_plan(skipped), ran, None, evidence_of=landed)
+    assert v["status"] == "ok"
+    ref = v["reference"]
+    assert [{k: p[k] for k in FIX_LABEL} for p in ref["patches"]] == [FIX_LABEL, MAIN_LABEL]
+    fix, main = ref["patches"]
+    assert (fix["patch"], main["patch"]) == (FIX, MAIN)
+    assert (fix["evidence"]["kept"], main["evidence"]["kept"]) == (0.1, 0.5)
+    assert (fix["files_without_evidence"], main["files_without_evidence"]) == (["c.py"], [])
+    assert ref["empty"] is None
+
+    assert [f["kind"] for f in v["flags"]] == ["misfit", "diverged", "unlanded", "unreplayable"]
+    misfit, diverged, unlanded, unreplayable = v["flags"]
+    assert [s["path"] for s in misfit["steps"]] == ["/r/a.py", "/r-fix/b.py"], "in every checkout it worked in"
+    assert [s["n"] for s in diverged["steps"]] == [0, 3, 4], "in its checkouts: a command's exit is not a file's"
+    assert (unlanded["kept"], unlanded["lines"]) == (0.3, 20), "over every patch: 6 of their 20 lines"
+    assert "0.3 of its 20" in unlanded["why"]
+    assert unreplayable["calls"] == skipped and "1 call" in unreplayable["why"]
+    assert v["reasons"] == [f["why"] for f in v["flags"]]
+    assert "of the session's own" in misfit["why"] and "of the session's own" in diverged["why"]
+
+    # The same run as a task: one patch, its checkout's, as task mining keeps it; misfits only there.
+    task = snapshot.verdict(session_plan(), ran, "coding:implement", evidence_of=landed)
+    assert task["status"] == "dropped" and task["reference"]["patch"] == FIX
+    assert "patches" not in task["reference"]
+    assert [s["path"] for s in task["flags"][0]["steps"]] == ["/r-fix/b.py"]
+    review = snapshot.verdict(session_plan(), ran, "coding:review", evidence_of=landed)
+    assert (review["status"], review["reference"]) == ("dropped", None)
+    assert review["reasons"] == ["1 of the task's own reads or edits do not fit the starting tree"]
+
+
+def test_a_session_that_changed_nothing_has_an_empty_reference_saying_why():
+    read = {"n": 0, "turn": 1, "kind": "read", "status": "ok", "path": "/r/a.py"}
+    edit = {"n": 1, "turn": 1, "kind": "edit", "status": "ok", "path": "/r/a.py"}
+    for records, why in (
+        ([read], "the session's calls write no files"),
+        ([read, edit], "its calls left its checkouts as they started"),
+    ):
+        v = snapshot.verdict(session_plan(), ran_of(records, patches=()), None)
+        assert v["status"] == "ok" and v["flags"] == []
+        assert v["reference"] == {"patches": [], "empty": why}

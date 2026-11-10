@@ -1049,13 +1049,22 @@ def _typed(call: Call) -> bool:
     return bool(chars) and chars != _INTERRUPT
 
 
-def build_plan(doc, span, start, checks: bool = False) -> dict:
+_ISOLATED_WHY = "a subagent in a worktree of its own, which the wire doesn't place"
+
+
+def build_plan(doc, span, start, checks: bool = False, skip: bool = False) -> dict:
     """The driver's plans for a task (`session.Span`) from where its session
     started (`start.Checkout`): the checkout, the steps before the task and
     the task's own, and the commits the sandbox needs beyond the session
-    snapshot's history (`needs`). `{"drop": why}` when it can't be replayed."""
+    snapshot's history (`needs`). `{"drop": why}` when it can't be replayed.
+
+    With `skip` (a whole session: a study's prep) nothing is dropped. A call
+    the replay can't take is left out and listed in `skipped` as `{turn,
+    agent, tool, why}` (a program run whole is one entry), and the rest
+    replays. The calls of a subagent in a worktree of its own are left out too,
+    since its edits never touched the session's checkout."""
     if span.isolated:
-        return {"drop": "a subagent in a worktree of its own, which the wire doesn't place"}
+        return {"drop": _ISOLATED_WHY}
     # Subagents in worktrees of their own: their edits never touched the session's checkout.
     isolated = {
         s.get("agentId")
@@ -1063,16 +1072,23 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
         for c in doc.calls
         if c.id == s.get("toolUseId") and isinstance(c.input, dict) and c.input.get("isolation") == "worktree"
     }
+    # What `skip` leaves out: a call's id, or a program's run whole, and why.
+    left_out = {c.id: _ISOLATED_WHY for c in span.task if c.agent in isolated} if skip else {}
     run: set[str] = set()
     if doc.source == "codex":
-        calls = [c for c in span.before if c.agent not in isolated] + span.task
+        calls = [c for c in span.before if c.agent not in isolated] + [c for c in span.task if c.id not in left_out]
         run = _runnable(doc, calls)
         for c in calls:
             if (c.parent or c.id) in run:  # run whole, in node: only what the driver can't do there refuses it
                 if _types_in_program(c):
-                    return {"drop": _TYPED_WHY}
+                    if not skip:
+                        return {"drop": _TYPED_WHY}
+                    left_out.setdefault(c.parent or c.id, _TYPED_WHY)
             elif why := _unread(c):
-                return {"drop": why}
+                if not skip:
+                    return {"drop": why}
+                left_out[c.id] = why
+    gone = lambda c: c.id if c.id in left_out else c.parent if c.parent in left_out else None  # noqa: E731
     ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
     openings = sorted(
         t
@@ -1103,8 +1119,14 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
             )
         return out
 
-    before = steps([c for c in span.before if c.agent not in isolated], 0)
-    task = steps(span.task, len(before))
+    skipped, listed = [], set()
+    for c in span.before + span.task:
+        if (key := gone(c)) and key not in listed:
+            listed.add(key)
+            tool = c.name if key == c.id else "exec"  # the program, for its calls
+            skipped.append({"turn": turn(c.ts), "agent": c.agent or "main", "tool": tool, "why": left_out[key]})
+    before = steps([c for c in span.before if c.agent not in isolated and not gone(c)], 0)
+    task = steps([c for c in span.task if not gone(c)], len(before))
     cap_timeouts(before)
     cap_timeouts(task)
 
@@ -1152,4 +1174,5 @@ def build_plan(doc, span, start, checks: bool = False) -> dict:
         "redact": rules.SECRET_TEXT.pattern,
         "user_home": start.home,
         "needs": sorted(needs),
+        "skipped": skipped,
     }

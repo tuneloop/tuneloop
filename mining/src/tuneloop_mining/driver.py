@@ -24,13 +24,14 @@ sandbox. It runs only with a plan, which only the host puts there. For tests, TU
 
 Reads /rerun/plan.json, and puts /rerun/shims (the host writes them: shims.py) first on every command's PATH; writes
 /rerun/out/: log-<phase>.jsonl (a header line, then a line per step), and before.json, state.json and state/ (phase
-before) or task.json and reference.patch (phase task).
+before) or task.json, reference.patch and patch-<n>.patch (phase task).
 
 Worktrees are found, not planned: after every step that can make one (EnterWorktree, any command) each checkout's
 `git worktree list` names the new ones, which become checkouts from then on. before.json says which checkout the
 shell is in when the task starts (`task_checkout`); task.json says which one the task's calls changed the most
-(`checkout`), and reference.patch is of that one. A worktree the task itself made is diffed from the commit it was
-made at. One removed before the run ends (the developer's cleanup, `git worktree remove`, ExitWorktree) is still a
+(`checkout`), and reference.patch is of that one. Every checkout the calls changed also has a patch of its own,
+patch-<n>.patch, which task.json's `patches` labels (`write_patches`): a whole session often changes several. A
+worktree the task itself made is diffed from the commit it was made at. One removed before the run ends (the developer's cleanup, `git worktree remove`, ExitWorktree) is still a
 checkout: its tree as last seen, read through the repo it was a worktree of, which holds its objects.
 
 The plan (JSON) is the contract with the host's planner. A field marked "recorded" the driver does not read: it is
@@ -175,6 +176,11 @@ def made_at(worktree):
     return oldest[-1] if oldest else git(worktree, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
 
 
+def branch_of(root):
+    """The branch a checkout is on; None when its HEAD is detached."""
+    return git(root, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip() or None
+
+
 class Trees:
     """Each checkout's working tree as git would commit it (ignored files left out), through a
     scratch index per checkout, so the checkout's own index is never touched."""
@@ -189,6 +195,8 @@ class Trees:
         self.repo_of = {}
         os.makedirs(IDX, exist_ok=True)
         self.last = {}
+        # Each checkout's branch when its tree last changed: a worktree removed by the end keeps the one it had.
+        self.branches = {}
 
     def discover(self):
         """Each checkout's worktrees that aren't checkouts here yet, however they were made: a command that runs
@@ -239,6 +247,7 @@ class Trees:
                     "\n"
                 )[:200]
                 out[root] = [x.replace("\t", " ") for x in out[root] if x]
+                self.branches[root] = branch_of(root)
             self.last[root] = now
         return out
 
@@ -1100,6 +1109,7 @@ def main():
         )
         if phase == "task":
             start = {root: trees.tree(root) for root in trees.roots}
+            heads = {root: git(root, "rev-parse", "-q", "--verify", "HEAD").stdout.strip() for root in trees.roots}
         outside = run_steps(plan, plan["steps"], state, trees, log, phase, faketime)
     trees.roots = [
         r for r in dict.fromkeys([*trees.roots, *[c["path"] for c in plan["checkouts"]]]) if os.path.isdir(r)
@@ -1138,6 +1148,7 @@ def main():
         for root in end
         if root != home and start.get(root) and start[root] != end[root]
     }
+    patches = write_patches(start, end, home, there, heads, made, trees)
     json.dump(
         {
             "cwd": state["cwd"],
@@ -1146,10 +1157,41 @@ def main():
             "start": start,
             "end": end,
             "other_checkouts_changed": others,
+            "patches": patches,
         },
         open(os.path.join(OUT, "task.json"), "w"),
         indent=1,
     )
+
+
+def write_patches(start, end, home, there, heads, made, trees):
+    """A patch per checkout the task's calls changed, as `patch-<n>.patch`, the task's checkout first, then by files
+    changed: a whole session often works in several worktrees, one per change. Each is labelled: its checkout, its
+    branch, its files, and what it was diffed from: `start`, where the checkout stood when the phase started (`base`
+    its HEAD then, its uncommitted work included), or `made`, the commit a worktree the task made was made at."""
+    changed = {
+        root: changed_names(trees.at(root), start[root], end[root])
+        for root in end
+        if start.get(root) and end[root] and start[root] != end[root]
+    }
+    out = []
+    for i, root in enumerate(sorted(changed, key=lambda r: (r != home, -len(changed[r]), r))):
+        name = f"patch-{i}.patch"
+        with open(os.path.join(OUT, name), "w") as f:
+            f.write(
+                git(trees.at(root), "diff", "--binary", "--no-color", "--no-renames", start[root], end[root]).stdout
+            )
+        out.append(
+            {
+                "checkout": root,
+                "branch": branch_of(root) if os.path.isdir(root) else trees.branches.get(root),
+                "from": "start" if root in there else "made",
+                "base": (heads.get(root) if root in there else made.get(root)) or None,
+                "files": changed[root],
+                "file": name,
+            }
+        )
+    return out
 
 
 def task_checkout(plan, start, end, at=lambda root: root):
