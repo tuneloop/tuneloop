@@ -364,40 +364,9 @@ export async function publishedSignals(db: DB, orgId: string): Promise<PoolSigna
   }))
 }
 
-/** The longest header value the gateway records (signals.md §7). */
-const HEADER_VALUE_MAX = 200
-
-/**
- * A dataset's filters as kept, or why they are refused: only published
- * signals; for an `llm` one, only its declared values; for a header one, any
- * value typed in full, under the rule the gateway records the header by
- * (trimmed, at most 200 printable ASCII characters), since no other could
- * ever match. Each signal needs at least one value.
- */
-export function checkFilters(
-  filters: DatasetFilters,
-  signals: PoolSignal[],
-): { filters: DatasetFilters | null } | { error: string } {
-  const out: DatasetFilters = {}
-  for (const [name, values] of Object.entries(filters)) {
-    const signal = signals.find((s) => s.name === name)
-    if (!signal) return { error: `\`${name}\` is not a signal your published configuration labels with` }
-    const kept = signal.method === 'llm' ? values : values.map((v) => v.trim())
-    if (kept.length === 0) return { error: `\`${name}\` needs at least one value` }
-    for (const value of kept) {
-      if (signal.method === 'llm' && !signal.values.includes(value)) {
-        return { error: `\`${value}\` is not one of \`${name}\`'s values` }
-      }
-      if (signal.method === 'header' && (value.length > HEADER_VALUE_MAX || !/^[\x20-\x7e]+$/.test(value))) {
-        return {
-          error: `\`${name}\` values are header values: 1 to ${HEADER_VALUE_MAX} printable ASCII characters`,
-        }
-      }
-    }
-    out[name] = [...new Set(kept)]
-  }
-  return { filters: Object.keys(out).length > 0 ? out : null }
-}
+// In a module of its own, with no imports, so a study's rule is checked by the
+// same function in the browser and here (study-rule.ts).
+export { checkFilters } from './signal-filters'
 
 /**
  * What a dataset being made is built from: the frozen tasks whose sessions

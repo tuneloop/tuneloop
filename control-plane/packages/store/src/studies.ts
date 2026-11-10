@@ -1,0 +1,599 @@
+/**
+ * Studies (docs/studies.md), in the gateway's `studies`, `study_configs`,
+ * `study_sessions` and `study_runs` (repo-root migrations/049_studies.sql).
+ *
+ * A study is made here in one go: its rule checked, expanded into configs over
+ * the published routing (`study-rule.ts`), and every config's routing draft
+ * validated by the gateway before anything is written. Then the drafts, the
+ * study and its configs are written in one transaction, so a refusal at any
+ * point leaves nothing behind.
+ *
+ * - **The base is always a draft**: the published routing, copied. With the
+ *   published-routing baseline it is the baseline's config, and a combination
+ *   whose routing is the base's own is that baseline, so it is not made twice.
+ *   With a one-model baseline it is kept for picking sessions, which compares
+ *   each config with it, and a combination equal to it runs on it.
+ * - **Nothing runs here.** The mining service claims the study, picks and
+ *   preps its sessions and queues their runs; the replay loop runs them.
+ *   Cancelling stops what hasn't started, and retires the study's drafts.
+ *
+ * Every query is scoped by organization as well as by id.
+ */
+import type { ValidationError, Validator } from '@tuneloop/cp-config'
+import { publishedSignals, type PoolSignal } from './datasets'
+import type { DB } from './db'
+import { githubConnection } from './github'
+import { newStudyConfigId, newStudyId } from './ids'
+import { HARNESSES, MAX_PARALLEL, planningOf } from './replay'
+import {
+  RoutingDraftRefused,
+  draftBase,
+  insertRoutingDraft,
+  validateRoutingDraft,
+  type ValidatedDraft,
+} from './routing-drafts'
+import { miningModels, sandboxSetup } from './sandbox'
+import {
+  MAX_STUDY_CONFIGS,
+  MAX_STUDY_RUNS,
+  checkStudyRule,
+  expandStudy,
+  studyEstimate,
+  type Choice,
+  type RoutingBlock,
+  type StudyEstimate,
+  type StudyRule,
+} from './study-rule'
+
+export type StudyStatus = 'selecting' | 'running' | 'done' | 'failed' | 'cancelled'
+
+/** A replay run's settings, without effort: a session's harness sends what it sends. */
+export interface StudySettings {
+  /** Runs it runs at once. */
+  parallel: number
+  /** The support agents' gateway models. */
+  grader: string
+  simulator: string
+  environment: string
+}
+
+export type StudyBaseline = { routing: true } | { model: string }
+
+export interface StudyConfig {
+  id: string
+  role: 'baseline' | 'candidate'
+  label: string
+  /** The draft it runs on; null for a one-model baseline. */
+  draftId: string | null
+  /** The one-model baseline's model; null for a draft. */
+  model: string | null
+  /** The model id its runs name: the draft's served id, or the model. */
+  servedAs: string
+  /** What each entry took; null for the baseline. */
+  choice: Choice | null
+}
+
+export interface StudySession {
+  sessionId: string
+  title: string | null
+  harness: string
+  repo: string | null
+  startedAt: string | null
+  turns: number | null
+  touched: number | null
+  /** Its prep (the session snapshot and what its runs read): queued until the mining service takes it up. */
+  prep: 'queued' | 'running' | 'ok' | 'failed'
+  prepError: string | null
+  /** Each config's run, by config id: its status. */
+  runs: Record<string, string>
+}
+
+export interface StudyListItem {
+  id: string
+  label: string
+  status: StudyStatus
+  rule: StudyRule
+  baselineModel: string | null
+  configs: number
+  sessionsWanted: number
+  sessionsKept: number
+  runs: number
+  runsDone: number
+  runsFailed: number
+  /** The runs' calls and the labelling, so far. */
+  spentUsd: number
+  createdAt: string
+}
+
+export interface Study extends Omit<StudyListItem, 'configs'> {
+  baseDraftId: string
+  since: string | null
+  until: string | null
+  settings: StudySettings
+  shortReason: string | null
+  error: string | null
+  selectCostUsd: number
+  finishedAt: string | null
+  createdBy: string
+  configs: StudyConfig[]
+  sessions: StudySession[]
+  /** Sessions labelled so far, kept or not. */
+  sessionsLabelled: number
+  /** Sessions labelled and not kept, by why. */
+  dropped: Record<string, number>
+  /** From the kept sessions' own costs once there are any; else from the range's. */
+  estimate: StudyEstimate
+}
+
+/** What the New study dialog is offered. */
+export interface StudyOptions {
+  signals: PoolSignal[]
+  models: string[]
+  /** The published routing's lists, which every config is built on; null when it does not route. */
+  base: RoutingBlock | null
+  defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
+  /** Sessions in the range a study could pick, and their mean cost. */
+  sessions: { pickable: number; meanCostUsd: number | null }
+  /** Replay's means per cell, for the support agents' part of the estimate. */
+  planning: { gradeUsd: number | null; replayUsd: number | null }
+  limits: { configs: number; runs: number }
+  unready: string | null
+}
+
+export interface NewStudy {
+  orgId: string
+  label: string
+  rule: StudyRule
+  baseline: StudyBaseline
+  sessions: number
+  since: Date | null
+  until: Date | null
+  /** Any left out: the organization's mining model, and its `max_sandboxes`. */
+  settings: Partial<StudySettings>
+  createdBy: string
+}
+
+/** Why a study could not be made: a 400 for what was asked, a 409 for what the organization must do first, a 422 for a config the gateway refused. */
+export class StudyRefused extends Error {
+  constructor(
+    readonly status: 400 | 409 | 422,
+    message: string,
+    readonly errors: ValidationError[] = [],
+  ) {
+    super(message)
+    this.name = 'StudyRefused'
+  }
+}
+
+const NOT_PUBLISHED =
+  'Publish a configuration before making a study: its configs are routing drafts, served with your providers.'
+const NO_ROUTING = 'Your published configuration does not route: a study’s configs are made from its routing.'
+const NO_CLASSIFIER =
+  'Your published configuration has no classifier: a study picks the sessions its rule touches by labelling their turns with it.'
+const NO_SETUP = 'Choose how sandboxes run, and the mining model, on the Benchmarks tab before making a study.'
+const NO_MINING_MODEL =
+  'Choose the mining model on the Benchmarks tab before making a study: its runs call models on its key.'
+const NO_GITHUB =
+  'Install your GitHub App (Settings → GitHub) before making a study: each session starts from your repo’s history.'
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+async function readiness(db: DB, orgId: string) {
+  const [published, setup, github] = await Promise.all([
+    db.get<{ compiled: Record<string, unknown> }>(
+      `SELECT v.compiled FROM organizations o
+         JOIN org_config_versions v ON v.org_id = o.id AND v.version = o.active_config_version
+        WHERE o.id = $1`,
+      [orgId],
+    ),
+    sandboxSetup(db, orgId),
+    githubConnection(db, orgId),
+  ])
+  const routing = isObject(published?.compiled.routing) ? (published!.compiled.routing as RoutingBlock) : null
+  const why = !published
+    ? NOT_PUBLISHED
+    : !routing
+      ? NO_ROUTING
+      : !isObject(published.compiled.classifier)
+        ? NO_CLASSIFIER
+        : !setup
+          ? NO_SETUP
+          : !setup.miningModel || !setup.hasMiningKey
+            ? NO_MINING_MODEL
+            : !github?.installed
+              ? NO_GITHUB
+              : null
+  return { why, setup, routing }
+}
+
+/** Sessions a study could pick in the range: mineable (`tr_mineable_sessions`), in a harness replay runs. */
+async function pickable(db: DB, orgId: string, since: Date | null, until: Date | null) {
+  const row = await db.get<{ n: number; mean: string | number | null }>(
+    `SELECT count(*)::int AS n, avg(s.cost_usd) AS mean
+       FROM tr_mineable_sessions($1, $2, $3) m
+       JOIN sessions s ON s.org_id = $1 AND s.session_id = m.session_id
+      WHERE s.source = ANY($4)`,
+    [orgId, since, until, [...HARNESSES]],
+  )
+  return { pickable: row?.n ?? 0, meanCostUsd: row?.mean == null ? null : Number(row.mean) }
+}
+
+async function supportMeans(db: DB, orgId: string) {
+  const planning = await planningOf(db, orgId)
+  return { gradeUsd: planning.gradeCost, replayUsd: planning.replayCost }
+}
+
+const lists = (routing: RoutingBlock | null): RoutingBlock | null =>
+  routing ? { default: routing.default ?? [], rules: routing.rules ?? [] } : null
+
+export async function studyOptions(
+  db: DB,
+  orgId: string,
+  since: Date | null,
+  until: Date | null,
+): Promise<StudyOptions> {
+  const { why, setup, routing } = await readiness(db, orgId)
+  const [signals, models, sessions, planning] = await Promise.all([
+    publishedSignals(db, orgId),
+    miningModels(db, orgId),
+    pickable(db, orgId, since, until),
+    supportMeans(db, orgId),
+  ])
+  const m = setup?.miningModel ?? null
+  return {
+    signals,
+    models,
+    base: lists(routing),
+    defaults: {
+      parallel: Math.min(setup?.maxSandboxes ?? 4, MAX_PARALLEL),
+      support: m ? { grader: m, simulator: m, environment: m } : null,
+    },
+    sessions,
+    planning,
+    limits: { configs: MAX_STUDY_CONFIGS, runs: MAX_STUDY_RUNS },
+    unready: why,
+  }
+}
+
+/**
+ * Make a study: check it, validate every config's draft, then write the
+ * drafts, the study and its configs together. Throws `StudyRefused`;
+ * `ValidatorUnavailable` passes through, and nothing is written either way.
+ */
+export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>, input: NewStudy): Promise<Study> {
+  const { why, setup } = await readiness(db, input.orgId)
+  if (why) throw new StudyRefused(409, why)
+  const offered = await miningModels(db, input.orgId)
+  const served = new Set(offered)
+  const checked = checkStudyRule(input.rule, await publishedSignals(db, input.orgId), offered)
+  if ('error' in checked) throw new StudyRefused(400, checked.error)
+  const rule = checked.rule
+  if ('model' in input.baseline && !served.has(input.baseline.model)) {
+    throw new StudyRefused(400, `the baseline's model is not one this organization serves: ${input.baseline.model}`)
+  }
+  const m = setup!.miningModel!
+  const settings: StudySettings = {
+    parallel: input.settings.parallel ?? Math.min(setup!.maxSandboxes, MAX_PARALLEL),
+    grader: input.settings.grader ?? m,
+    simulator: input.settings.simulator ?? m,
+    environment: input.settings.environment ?? m,
+  }
+  for (const role of ['grader', 'simulator', 'environment'] as const) {
+    if (!served.has(settings[role])) {
+      throw new StudyRefused(400, `the ${role}'s model is not one this organization serves: ${settings[role]}`)
+    }
+  }
+
+  let base
+  try {
+    base = await draftBase(db, input.orgId)
+  } catch (error) {
+    if (error instanceof RoutingDraftRefused) throw new StudyRefused(409, error.message)
+    throw error
+  }
+  const routingBaseline = 'routing' in input.baseline
+  const planned = expandStudy(base.active as RoutingBlock, rule).configs.filter(
+    (c) => !(routingBaseline && c.sameAsBase),
+  )
+  if (planned.length === 0) {
+    throw new StudyRefused(400, 'every combination is the published routing, which is the baseline: nothing to compare')
+  }
+  if (planned.length > MAX_STUDY_CONFIGS) {
+    throw new StudyRefused(
+      400,
+      `${planned.length} configs: a study runs at most ${MAX_STUDY_CONFIGS} besides its baseline`,
+    )
+  }
+  const runs = input.sessions * (planned.length + 1)
+  if (runs > MAX_STUDY_RUNS) {
+    throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
+  }
+
+  // Every draft validated before any is written, one at a time, so the first
+  // refusal stops the rest.
+  const validate = async (routing: RoutingBlock | null, label: string): Promise<ValidatedDraft> => {
+    try {
+      return await validateRoutingDraft(validator, base, routing)
+    } catch (error) {
+      if (error instanceof RoutingDraftRefused) {
+        throw new StudyRefused(error.reason === 'invalid' ? 422 : 409, `${label}: ${error.message}`, error.errors)
+      }
+      throw error
+    }
+  }
+  const baseDraft = await validate(null, 'the published routing')
+  const drafts = new Map<number, ValidatedDraft>()
+  for (const [i, config] of planned.entries()) {
+    if (!config.sameAsBase) drafts.set(i, await validate(config.routing, `the config ${config.label}`))
+  }
+
+  const id = newStudyId()
+  await db.tx(async (tx) => {
+    await insertRoutingDraft(tx, base, baseDraft, `${input.label} · published routing`, input.createdBy)
+    for (const [i, draft] of drafts) {
+      await insertRoutingDraft(tx, base, draft, `${input.label} · ${planned[i]!.label}`, input.createdBy)
+    }
+    await tx.run(
+      `INSERT INTO studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, until,
+                            settings, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        input.orgId,
+        id,
+        input.label,
+        JSON.stringify(rule),
+        baseDraft.id,
+        routingBaseline ? null : (input.baseline as { model: string }).model,
+        input.sessions,
+        input.since,
+        input.until,
+        JSON.stringify(settings),
+        input.createdBy,
+      ],
+    )
+    const insertConfig = (
+      position: number,
+      role: 'baseline' | 'candidate',
+      label: string,
+      draftId: string | null,
+      model: string | null,
+      choice: Choice | null,
+    ) =>
+      tx.run(
+        `INSERT INTO study_configs (org_id, study_id, id, role, draft_id, model, choice, label, position)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          input.orgId,
+          id,
+          newStudyConfigId(),
+          role,
+          draftId,
+          model,
+          choice ? JSON.stringify(choice) : null,
+          label,
+          position,
+        ],
+      )
+    if (routingBaseline) await insertConfig(0, 'baseline', 'Published routing', baseDraft.id, null, null)
+    else {
+      const model = (input.baseline as { model: string }).model
+      await insertConfig(0, 'baseline', model, null, model, null)
+    }
+    for (const [i, config] of planned.entries()) {
+      const draftId = config.sameAsBase ? baseDraft.id : drafts.get(i)!.id
+      await insertConfig(i + 1, 'candidate', config.label, draftId, null, config.choice)
+    }
+  })
+  return (await readStudy(db, input.orgId, id))!
+}
+
+interface StudyRow {
+  id: string
+  label: string
+  status: StudyStatus
+  rule: StudyRule
+  baseDraftId: string
+  baselineModel: string | null
+  sessionsWanted: number
+  since: Date | null
+  until: Date | null
+  settings: StudySettings
+  shortReason: string | null
+  error: string | null
+  selectCostUsd: string | number
+  createdBy: string
+  createdAt: Date
+  finishedAt: Date | null
+  configs: number
+  sessionsKept: number
+  runs: number
+  runsDone: number
+  runsFailed: number
+  runCostUsd: string | number | null
+}
+
+const STUDY_COLUMNS = `
+  s.id, s.label, s.status, s.rule, s.base_draft_id AS "baseDraftId", s.baseline_model AS "baselineModel",
+  s.sessions_wanted AS "sessionsWanted", s.since, s.until, s.settings, s.short_reason AS "shortReason", s.error,
+  s.select_cost_usd AS "selectCostUsd", s.created_by AS "createdBy", s.created_at AS "createdAt",
+  s.finished_at AS "finishedAt",
+  (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs,
+  (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.kept)
+    AS "sessionsKept",
+  r.runs, r.done AS "runsDone", r.failed AS "runsFailed", r.cost AS "runCostUsd"`
+
+const STUDY_FROM = `
+  FROM studies s
+  LEFT JOIN LATERAL (
+    SELECT count(*)::int AS runs,
+           count(*) FILTER (WHERE status = 'ok')::int AS done,
+           count(*) FILTER (WHERE status = 'error')::int AS failed,
+           sum(coalesce(agent_cost_usd, 0) + coalesce(replay_cost_usd, 0)) AS cost
+      FROM study_runs u WHERE u.org_id = s.org_id AND u.study_id = s.id
+  ) r ON true`
+
+const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
+
+function listItem(row: StudyRow): StudyListItem {
+  return {
+    id: row.id,
+    label: row.label,
+    status: row.status,
+    rule: row.rule,
+    baselineModel: row.baselineModel,
+    configs: row.configs,
+    sessionsWanted: row.sessionsWanted,
+    sessionsKept: row.sessionsKept,
+    runs: row.runs,
+    runsDone: row.runsDone,
+    runsFailed: row.runsFailed,
+    spentUsd: Number(row.runCostUsd ?? 0) + Number(row.selectCostUsd),
+    createdAt: iso(row.createdAt)!,
+  }
+}
+
+export async function listStudies(db: DB, orgId: string): Promise<StudyListItem[]> {
+  const rows = await db.all<StudyRow>(
+    `SELECT ${STUDY_COLUMNS} ${STUDY_FROM} WHERE s.org_id = $1 ORDER BY s.created_at DESC, s.id`,
+    [orgId],
+  )
+  return rows.map(listItem)
+}
+
+/** One study, with its configs, its kept sessions and their runs; undefined for one the organization doesn't have. */
+export async function readStudy(db: DB, orgId: string, id: string): Promise<Study | undefined> {
+  const row = await db.get<StudyRow>(`SELECT ${STUDY_COLUMNS} ${STUDY_FROM} WHERE s.org_id = $1 AND s.id = $2`, [
+    orgId,
+    id,
+  ])
+  if (!row) return undefined
+  const [configs, sessions, runs, counts, keptCost] = await Promise.all([
+    db.all<{
+      id: string
+      role: 'baseline' | 'candidate'
+      label: string
+      draftId: string | null
+      model: string | null
+      servedAs: string | null
+      choice: Choice | null
+    }>(
+      `SELECT c.id, c.role, c.label, c.draft_id AS "draftId", c.model, c.choice, d.routing ->> 'model_id' AS "servedAs"
+         FROM study_configs c
+         LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
+        WHERE c.org_id = $1 AND c.study_id = $2
+        ORDER BY c.position`,
+      [orgId, id],
+    ),
+    db.all<{
+      sessionId: string
+      title: string | null
+      harness: string | null
+      repo: string | null
+      startedAt: Date | null
+      turns: number | null
+      touched: number | null
+      prep: StudySession['prep']
+      prepError: string | null
+    }>(
+      // The session's latest prep: shared by every study that runs it, and
+      // made again under a newer prep version, which only the mining service
+      // knows.
+      `SELECT x.session_id AS "sessionId", s.first_prompt AS title, s.source AS harness, s.repo,
+              s.started_at AS "startedAt", x.turns, x.touched,
+              coalesce(p.status, 'queued') AS prep, p.error AS "prepError"
+         FROM study_sessions x
+         LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+         LEFT JOIN LATERAL (
+           SELECT status, error FROM session_prep sp
+            WHERE sp.org_id = x.org_id AND sp.session_id = x.session_id
+            ORDER BY sp.version DESC LIMIT 1
+         ) p ON true
+        WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept
+        ORDER BY x.labelled_at, x.session_id`,
+      [orgId, id],
+    ),
+    db.all<{ sessionId: string; configId: string; status: string }>(
+      `SELECT session_id AS "sessionId", config_id AS "configId", status FROM study_runs
+        WHERE org_id = $1 AND study_id = $2`,
+      [orgId, id],
+    ),
+    db.all<{ dropped: string | null; kept: boolean | null; n: number }>(
+      `SELECT dropped, kept, count(*)::int AS n FROM study_sessions
+        WHERE org_id = $1 AND study_id = $2 AND labelled_at IS NOT NULL
+        GROUP BY dropped, kept`,
+      [orgId, id],
+    ),
+    db.get<{ mean: string | number | null }>(
+      `SELECT avg(s.cost_usd) AS mean FROM study_sessions x
+         JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+        WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept`,
+      [orgId, id],
+    ),
+  ])
+  const byRun = new Map<string, Record<string, string>>()
+  for (const r of runs) (byRun.get(r.sessionId) ?? byRun.set(r.sessionId, {}).get(r.sessionId)!)[r.configId] = r.status
+  const dropped: Record<string, number> = {}
+  for (const c of counts)
+    if (c.kept === false) dropped[c.dropped ?? 'dropped'] = (dropped[c.dropped ?? 'dropped'] ?? 0) + c.n
+  const mean =
+    keptCost?.mean != null ? Number(keptCost.mean) : (await pickable(db, orgId, row.since, row.until)).meanCostUsd
+  const support = await supportMeans(db, orgId)
+  return {
+    ...listItem(row),
+    baseDraftId: row.baseDraftId,
+    since: iso(row.since),
+    until: iso(row.until),
+    settings: row.settings,
+    shortReason: row.shortReason,
+    error: row.error,
+    selectCostUsd: Number(row.selectCostUsd),
+    finishedAt: iso(row.finishedAt),
+    createdBy: row.createdBy,
+    configs: configs.map((c) => ({ ...c, servedAs: c.model ?? c.servedAs ?? '' })),
+    sessions: sessions.map((s) => ({
+      ...s,
+      harness: s.harness ?? 'unknown',
+      startedAt: iso(s.startedAt),
+      runs: byRun.get(s.sessionId) ?? {},
+    })),
+    sessionsLabelled: counts.reduce((n, c) => n + c.n, 0),
+    dropped,
+    estimate: studyEstimate({
+      meanSessionUsd: mean,
+      sessions: row.sessionsWanted,
+      configs: configs.length,
+      gradeUsd: support.gradeUsd,
+      replayUsd: support.replayUsd,
+    }),
+  }
+}
+
+/**
+ * Cancel a live study: its queued runs too, and its drafts retired. A running
+ * run sees the cancel at its next lease renewal and stops. False for a study
+ * the organization doesn't have, or one already over.
+ */
+export async function cancelStudy(db: DB, orgId: string, id: string): Promise<boolean> {
+  return db.tx(async (tx) => {
+    const study = await tx.get<{ base: string }>(
+      `UPDATE studies SET status = 'cancelled', finished_at = now()
+        WHERE org_id = $1 AND id = $2 AND status IN ('selecting', 'running')
+        RETURNING base_draft_id AS base`,
+      [orgId, id],
+    )
+    if (!study) return false
+    await tx.run(
+      `UPDATE study_runs SET status = 'cancelled', finished_at = now()
+        WHERE org_id = $1 AND study_id = $2 AND status = 'queued'`,
+      [orgId, id],
+    )
+    await tx.run(
+      `UPDATE routing_drafts SET retired_at = now()
+        WHERE org_id = $1 AND retired_at IS NULL
+          AND (id = $2 OR id IN (SELECT draft_id FROM study_configs WHERE org_id = $1 AND study_id = $3))`,
+      [orgId, study.base, id],
+    )
+    return true
+  })
+}

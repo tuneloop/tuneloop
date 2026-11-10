@@ -1,0 +1,467 @@
+"""A study's work in Postgres (docs/studies.md), against a real one
+(TUNELOOP_TEST_DATABASE_URL): picking its sessions, the per-session prep the
+mining worker makes, and the runs the replay loop claims."""
+
+import gzip
+import json
+import threading
+
+import psycopg
+import pytest
+
+from test_db import URL, conn  # noqa: F401  (the schema fixture)
+from tuneloop_mining import db as mining_db
+from tuneloop_mining.replay import db as replay_db
+from tuneloop_mining.study import db
+
+pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
+
+VERSION = 1  # the prep version these tests claim at
+SETTINGS = {"parallel": 2, "grader": "g", "simulator": "s", "environment": "e"}
+
+
+def org(c, id="o1", cap=4):
+    c.execute("insert into organizations (id, name, slug) values (%s, %s, %s)", (id, id, id))
+    c.execute(
+        "insert into api_keys (id, org_id, user_id, name, prefix, hash) values (%s, %s, 'u', 'mining', %s, %s)",
+        (f"k-{id}", id, f"p-{id}", f"h-{id}"),
+    )
+    c.execute(
+        "insert into org_sandbox (org_id, provider, max_sandboxes, updated_by) values (%s, 'docker', %s, 'u')",
+        (id, cap),
+    )
+
+
+def draft(c, org_id, id):
+    c.execute(
+        "insert into routing_drafts (org_id, id, key_id, routing) values (%s, %s, %s, %s)",
+        (org_id, id, f"k-{org_id}", json.dumps({"model_id": f"tuneloop-auto-{id}"})),
+    )
+
+
+def study(c, org_id="o1", id="std_1", wanted=2, since_days=30, baseline_model=None, settings=SETTINGS):
+    """A study as the control plane makes one: its base draft, a candidate on a
+    draft of its own, and its baseline (the base, or one model)."""
+    draft(c, org_id, f"base{id[-1]}")
+    draft(c, org_id, f"cand{id[-1]}")
+    c.execute(
+        "insert into studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, "
+        "settings, created_by) values (%s, %s, 'l', '{}', %s, %s, %s, now() - make_interval(days => %s), %s, 'u')",
+        (org_id, id, f"base{id[-1]}", baseline_model, wanted, since_days, json.dumps(settings)),
+    )
+    if baseline_model:
+        c.execute(
+            "insert into study_configs (org_id, study_id, id, role, model, label, position) "
+            "values (%s, %s, %s, 'baseline', %s, %s, 0)",
+            (org_id, id, f"{id}-b", baseline_model, baseline_model),
+        )
+    else:
+        c.execute(
+            "insert into study_configs (org_id, study_id, id, role, draft_id, label, position) "
+            "values (%s, %s, %s, 'baseline', %s, 'Published routing', 0)",
+            (org_id, id, f"{id}-b", f"base{id[-1]}"),
+        )
+    c.execute(
+        "insert into study_configs (org_id, study_id, id, role, draft_id, label, position) "
+        "values (%s, %s, %s, 'candidate', %s, 'planning: sonnet', 1)",
+        (org_id, id, f"{id}-c", f"cand{id[-1]}"),
+    )
+
+
+def session(c, org_id, id, days=1, source="claude-code", doc=True, synthetic=None):
+    c.execute(
+        "insert into sessions (org_id, session_id, source, first_request_at, last_request_at, started_at, synthetic) "
+        "values (%s, %s, %s, now() - make_interval(days => %s), now() - make_interval(days => %s), "
+        "now() - make_interval(days => %s), %s)",
+        (org_id, id, source, days, days, days, synthetic),
+    )
+    if doc:
+        c.execute(
+            "insert into session_blobs (org_id, session_id, gz) values (%s, %s, %s)",
+            (org_id, id, gzip.compress(json.dumps({"sessionId": id, "events": []}).encode())),
+        )
+
+
+def kept(c, st, session_id, turns=10, touched=3):
+    assert db.record_session(c, st, session_id, kept=True, dropped=None, detail=None, turns=turns, touched=touched)
+
+
+def prep_done(c, org_id, session_id, version=VERSION, status="ok", error=None):
+    c.execute(
+        "insert into session_prep (org_id, session_id, version, status, snapshot_key, sandbox, host, error, attempts) "
+        "values (%s, %s, %s, %s, 'sk', '{}', '{}', %s, 1)",
+        (org_id, session_id, version, status, error),
+    )
+
+
+def statuses(c, study_id="std_1"):
+    return dict(c.execute("select config_id, status from study_runs where study_id = %s", (study_id,)).fetchall())
+
+
+# ---- picking ----
+
+
+def test_a_selecting_study_is_claimed_once_and_a_lapsed_claim_is_taken_over(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    st = db.claim_study(conn, lease_s=300)
+    assert (st.org_id, st.id, st.base_draft_id, st.sessions_wanted, st.attempts) == ("o1", "std_1", "base1", 2, 1)
+    assert st.candidates == ["cand1"]
+    assert db.claim_study(conn, lease_s=300) is None
+
+    conn.execute("update studies set claimed_at = now() - interval '1 hour'")
+    again = db.claim_study(conn, lease_s=300)
+    assert again.attempts == 2
+    assert not db.renew_study(conn, st), "the first worker lost it"
+    assert db.renew_study(conn, again)
+
+
+def test_a_study_whose_attempts_all_stopped_is_failed(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    conn.execute("update studies set attempts = 3, claimed_at = now() - interval '1 hour'")
+    assert db.claim_study(conn, lease_s=300, max_attempts=3) is None
+    assert conn.execute("select status, error is not null from studies").fetchone() == ("failed", True)
+
+
+def test_sessions_are_picked_in_its_range_in_a_harness_replay_runs_and_never_twice(conn):  # noqa: F811
+    org(conn)
+    study(conn, since_days=30)
+    session(conn, "o1", "s-in")
+    session(conn, "o1", "s-codex", source="codex")
+    session(conn, "o1", "s-old", days=60)
+    session(conn, "o1", "s-hermes", source="hermes")
+    session(conn, "o1", "s-replay", synthetic="mining")
+    session(conn, "o1", "s-unbuilt", doc=False)
+    st = db.claim_study(conn, lease_s=300)
+    assert sorted(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
+    # Picked and not yet labelled: handed back first, and nothing new.
+    assert sorted(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
+    kept(conn, st, "s-in")
+    assert db.record_session(conn, st, "s-codex", kept=False, dropped="untouched", detail=None, turns=4, touched=0)
+    assert db.pick_sessions(conn, st, 10) == []
+
+
+def test_a_kept_session_queues_a_run_per_config_in_its_own_harness(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1", source="codex")
+    session(conn, "o1", "s-2")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1", turns=10, touched=3)
+    assert db.record_session(
+        conn, st, "s-2", kept=False, dropped="no_start", detail="no commit abc", turns=5, touched=2
+    )
+    assert conn.execute(
+        "select session_id, config_id, harness, status from study_runs order by session_id, config_id"
+    ).fetchall() == [("s-1", "std_1-b", "codex", "queued"), ("s-1", "std_1-c", "codex", "queued")]
+    assert conn.execute(
+        "select session_id, kept, dropped, dropped_detail, turns, touched, labelled_at is not null "
+        "from study_sessions order by session_id"
+    ).fetchall() == [("s-1", True, None, None, 10, 3, True), ("s-2", False, "no_start", "no commit abc", 5, 2, True)]
+    assert db.kept_count(conn, st) == 1
+
+
+def test_a_worker_that_lost_its_lease_writes_no_session(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    conn.execute("update studies set claimed_at = now() - interval '1 hour'")
+    db.claim_study(conn, lease_s=300)
+    assert not db.record_session(conn, st, "s-1", kept=True, dropped=None, detail=None, turns=1, touched=1)
+    assert conn.execute("select count(*) from study_runs").fetchone()[0] == 0
+
+
+def test_picking_ends_running_short_or_failed_with_none(conn):  # noqa: F811
+    org(conn)
+    study(conn, id="std_1", wanted=3)
+    study(conn, id="std_2", wanted=3)
+    session(conn, "o1", "s-1")
+    one = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, one, 10)
+    kept(conn, one, "s-1")
+    assert db.finish_picking(conn, one)
+    assert conn.execute("select status, short_reason, claimed_at from studies where id = 'std_1'").fetchone() == (
+        "running",
+        "1 of 3: its range has no more sessions its rule touches",
+        None,
+    )
+    none = db.claim_study(conn, lease_s=300)
+    assert none.id == "std_2"
+    assert db.finish_picking(conn, none)
+    status, error = conn.execute("select status, error from studies where id = 'std_2'").fetchone()
+    assert status == "failed" and "no session" in error
+
+
+def test_unpicking_hands_back_sessions_never_labelled(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    session(conn, "o1", "s-2")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    db.unpick(conn, st)
+    assert conn.execute("select session_id from study_sessions").fetchall() == [("s-1",)]
+
+
+# ---- prep ----
+
+
+def test_a_kept_session_is_prepped_once_for_every_study_that_runs_it(conn):  # noqa: F811
+    org(conn)
+    study(conn, id="std_1")
+    study(conn, id="std_2")
+    session(conn, "o1", "s-1")
+    for st in (db.claim_study(conn, lease_s=300), db.claim_study(conn, lease_s=300)):
+        db.pick_sessions(conn, st, 10)
+        kept(conn, st, "s-1")
+    job = db.claim_prep(conn, VERSION)
+    assert (job.org_id, job.session_id, job.version, job.attempts) == ("o1", "s-1", VERSION, 1)
+    assert db.claim_prep(conn, VERSION) is None, "one prep, whichever study asked"
+    assert db.finish_prep(conn, job, status="ok", snapshot_key="sk", sandbox={"input": "hi"}, host={}, error=None)
+    assert db.claim_prep(conn, VERSION) is None
+    # A newer prep version makes it again.
+    assert db.claim_prep(conn, VERSION + 1).version == VERSION + 1
+
+
+def test_no_prep_for_a_cancelled_study_or_a_dropped_session(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    session(conn, "o1", "s-2")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    db.record_session(conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0)
+    kept(conn, st, "s-1")
+    conn.execute("update studies set status = 'cancelled'")
+    assert db.claim_prep(conn, VERSION) is None
+
+
+def test_a_released_prep_is_claimed_again_without_spending_an_attempt(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    job = db.claim_prep(conn, VERSION)
+    db.release_prep(conn, job, "waiting for its session's snapshot")
+    again = db.claim_prep(conn, VERSION)
+    assert again.attempts == 1
+
+
+# ---- runs ----
+
+
+def ready(conn, wanted=2, **kw):
+    """A study with session s-1 kept and its runs queued."""
+    org(conn, cap=kw.pop("cap", 4))
+    study(conn, wanted=wanted, **kw)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    return st
+
+
+def test_a_run_waits_for_its_sessions_prep_then_names_its_configs_model(conn):  # noqa: F811
+    ready(conn)
+    assert db.claim_run(conn, VERSION) is None, "no prep yet"
+    prep_done(conn, "o1", "s-1", version=VERSION - 1)
+    assert db.claim_run(conn, VERSION) is None, "a prep of another version is not its"
+    prep_done(conn, "o1", "s-1")
+    runs = [db.claim_run(conn, VERSION), db.claim_run(conn, VERSION)]
+    assert {r.model for r in runs} == {"tuneloop-auto-base1", "tuneloop-auto-cand1"}
+    run = runs[0]
+    assert (run.org_id, run.study_id, run.session_id, run.harness, run.attempts) == (
+        "o1",
+        "std_1",
+        "s-1",
+        "claude-code",
+        1,
+    )
+    assert run.settings == SETTINGS
+    assert db.claim_run(conn, VERSION) is None
+
+
+def test_a_one_model_baseline_runs_on_its_model(conn):  # noqa: F811
+    ready(conn, baseline_model="bedrock/claude-opus-5-5")
+    prep_done(conn, "o1", "s-1")
+    models = {db.claim_run(conn, VERSION).model, db.claim_run(conn, VERSION).model}
+    assert models == {"bedrock/claude-opus-5-5", "tuneloop-auto-cand1"}
+
+
+def test_a_study_runs_no_more_at_once_than_its_parallel_setting_or_the_sandbox_cap(conn):  # noqa: F811
+    ready(conn, settings={**SETTINGS, "parallel": 1})
+    prep_done(conn, "o1", "s-1")
+    assert db.claim_run(conn, VERSION) is not None
+    assert db.claim_run(conn, VERSION) is None, "parallel 1"
+
+    conn.execute("update studies set settings = jsonb_set(settings, '{parallel}', '4')")
+    conn.execute("update org_sandbox set max_sandboxes = 1")
+    assert db.claim_run(conn, VERSION) is None, "the organization's cap counts study runs"
+    conn.execute("update org_sandbox set max_sandboxes = 2")
+    assert db.claim_run(conn, VERSION) is not None
+
+
+def test_a_running_run_sees_its_study_cancelled_and_a_lapsed_one_is_lost(conn):  # noqa: F811
+    ready(conn)
+    prep_done(conn, "o1", "s-1")
+    run = db.claim_run(conn, VERSION)
+    assert db.renew_run(conn, run) == "mine"
+    conn.execute("update studies set status = 'cancelled'")
+    assert db.renew_run(conn, run) == "cancelled"
+    assert db.claim_run(conn, VERSION) is None, "nothing more runs for a cancelled study"
+    conn.execute("update studies set status = 'running'")
+    conn.execute("update study_runs set claimed_at = now() - interval '5 hours' where id = %s", (run.id,))
+    taken = db.claim_run(conn, VERSION)
+    assert taken.id == run.id and taken.attempts == 2
+    assert db.renew_run(conn, run) == "lost"
+    assert not db.finish_run(conn, run, status="ok", seconds=1.0)
+
+
+def test_a_finished_run_keeps_what_came_of_it(conn):  # noqa: F811
+    ready(conn)
+    prep_done(conn, "o1", "s-1")
+    run = db.claim_run(conn, VERSION)
+    assert db.finish_run(
+        conn,
+        run,
+        status="ok",
+        seconds=12.5,
+        stopped_reason="the simulated user ended",
+        detail={"runs": []},
+        blobs={"patch": "abc"},
+        costs={"agent": 1.25, "replay": 0.5},
+    )
+    row = conn.execute(
+        "select status, seconds, stopped_reason, agent_cost_usd, replay_cost_usd, blobs, claimed_at "
+        "from study_runs where id = %s",
+        (run.id,),
+    ).fetchone()
+    assert row == (
+        "ok",
+        12.5,
+        "the simulated user ended",
+        pytest.approx(1.25),
+        pytest.approx(0.5),
+        {"patch": "abc"},
+        None,
+    )
+
+
+def test_a_released_run_is_claimed_again_without_spending_an_attempt(conn):  # noqa: F811
+    ready(conn)
+    prep_done(conn, "o1", "s-1")
+    run = db.claim_run(conn, VERSION)
+    db.release_run(conn, run, "its harness layer is being made")
+    assert db.claim_run(conn, VERSION).attempts == 1
+
+
+def test_closing_fails_the_runs_of_a_prep_that_failed_for_good_and_ends_a_study_with_none_left(conn):  # noqa: F811
+    st = ready(conn, wanted=1)
+    db.finish_picking(conn, st)
+    prep_done(conn, "o1", "s-1", status="failed", error="no commit abc in acme/app")
+    conn.execute("update session_prep set attempts = 3")
+    closed = db.close_studies(conn, VERSION, prep_attempts=3)
+    assert statuses(conn) == {"std_1-b": "error", "std_1-c": "error"}
+    assert conn.execute("select distinct error from study_runs").fetchall() == [
+        ("its session could not be prepped: no commit abc in acme/app",)
+    ]
+    assert closed == [("o1", "std_1", "done")]
+    assert conn.execute("select status, finished_at is not null from studies").fetchone() == ("done", True)
+
+
+def test_closing_fails_a_prep_whose_last_attempt_stopped_without_finishing(conn):  # noqa: F811
+    """A worker that died mid-prep on its last attempt left it `running`, out of attempts: no claim takes it
+    again, so it is failed here, and its runs with it, or the study would wait on it forever."""
+    st = ready(conn, wanted=1)
+    db.finish_picking(conn, st)
+    for _ in range(db.PREP_ATTEMPTS):  # each attempt stops without a word
+        assert db.claim_prep(conn, VERSION) is not None
+        conn.execute("update session_prep set claimed_at = now() - interval '5 hours'")
+    assert db.claim_prep(conn, VERSION) is None, "out of attempts"
+    closed = db.close_studies(conn, VERSION)
+    assert conn.execute("select status, error from session_prep").fetchone() == (
+        "failed",
+        "the last of its 3 attempts stopped without finishing",
+    )
+    assert statuses(conn) == {"std_1-b": "error", "std_1-c": "error"}
+    assert closed == [("o1", "std_1", "done")]
+
+
+def test_a_prep_still_within_its_lease_is_left_alone(conn):  # noqa: F811
+    st = ready(conn, wanted=1)
+    db.finish_picking(conn, st)
+    for _ in range(db.PREP_ATTEMPTS):
+        db.claim_prep(conn, VERSION)
+        conn.execute("update session_prep set claimed_at = now() - interval '5 hours'")
+    conn.execute("update session_prep set claimed_at = now()")  # the last attempt is live
+    assert db.close_studies(conn, VERSION) == []
+    assert conn.execute("select status from session_prep").fetchone() == ("running",)
+
+
+# ---- claims take turns ----
+
+
+def other_connection(conn):  # noqa: F811
+    """A second worker's connection, on this test's schema."""
+    schema = conn.execute("select current_schema()").fetchone()[0]
+    return psycopg.connect(URL, autocommit=True, options=f"-c search_path={schema}")
+
+
+def test_two_claims_at_once_cannot_both_pass_a_studys_parallel_setting(conn):  # noqa: F811
+    """Each claim counts what is running and takes a row it locks. Two at once each counted none running, and
+    each took a row: both ran. They take turns now, so the second sees the first's."""
+    ready(conn, settings={**SETTINGS, "parallel": 1})
+    prep_done(conn, "o1", "s-1")
+    got = {}
+    with other_connection(conn) as other:
+        with conn.transaction():  # the first claim, not yet committed
+            got["first"] = db.claim_run(conn, VERSION)
+            second = threading.Thread(target=lambda: got.__setitem__("second", db.claim_run(other, VERSION)))
+            second.start()
+            second.join(1.0)
+            assert second.is_alive(), "the second claim waits for the first"
+        second.join(10)
+    assert got["first"] is not None and got["second"] is None
+
+
+CLAIMS_UNDER_THE_CAP = {
+    "task snapshot": lambda c: mining_db.claim_task(c, version=1),
+    "verification": lambda c: mining_db.claim_verify(c, verify_version=1, draft_version=1, snapshot_version=1),
+    "replay cell": lambda c: replay_db.claim_cell(c),
+    "comparison": lambda c: replay_db.claim_comparison(c),
+    "session prep": lambda c: db.claim_prep(c, VERSION),
+    "session run": lambda c: db.claim_run(c, VERSION),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(CLAIMS_UNDER_THE_CAP))
+def test_every_claim_held_to_the_sandbox_cap_takes_the_one_claims_lock(conn, kind):  # noqa: F811
+    """They share one cap, so they take turns with each other, not only among their own kind."""
+    done = threading.Event()
+    with other_connection(conn) as other:
+        with mining_db.claiming(conn):
+            t = threading.Thread(target=lambda: (CLAIMS_UNDER_THE_CAP[kind](other), done.set()))
+            t.start()
+            assert not done.wait(0.5), f"a {kind} claim waits while another claim holds the lock"
+        assert done.wait(10)
+        t.join()
+
+
+def test_a_study_still_picking_or_running_is_not_closed(conn):  # noqa: F811
+    st = ready(conn, wanted=1)
+    prep_done(conn, "o1", "s-1")
+    run = db.claim_run(conn, VERSION)
+    db.finish_run(conn, run, status="ok", seconds=1.0)
+    assert db.close_studies(conn, VERSION, prep_attempts=3) == [], "still picking"
+    db.finish_picking(conn, st)
+    assert db.close_studies(conn, VERSION, prep_attempts=3) == [], "a run is still queued"
+    other = db.claim_run(conn, VERSION)
+    db.finish_run(conn, other, status="error", seconds=1.0, error="boom")
+    assert db.close_studies(conn, VERSION, prep_attempts=3) == [("o1", "std_1", "done")]

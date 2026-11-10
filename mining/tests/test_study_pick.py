@@ -1,0 +1,213 @@
+"""Picking a study's sessions (docs/studies.md, "Picking sessions"): label
+them, route every turn with every draft, and keep those the rule touches whose
+start resolves."""
+
+import pytest
+
+from test_db import URL, conn  # noqa: F401  (the schema fixture)
+from test_study_db import org, session, study
+from tuneloop_mining import mine
+from tuneloop_mining.start import StartError
+from tuneloop_mining.study import db, pick
+
+OPUS, SONNET = ["bedrock/claude-opus-5-5"], ["bedrock/claude-sonnet-5-5"]
+
+
+def lists(base, cand):
+    return {"base1": base, "cand1": cand}
+
+
+def test_a_turn_is_touched_when_a_config_routes_it_to_other_models_than_the_base():
+    routes = {
+        "r1": lists(OPUS, SONNET),  # the rule moves it
+        "r2": lists(OPUS, OPUS),  # the rule doesn't reach it
+        "r3": lists(SONNET, SONNET),
+    }
+    assert pick.touch(routes, "base1", ["cand1"]) == pick.Touch(turns=3, touched=1)
+    assert pick.touch({}, "base1", ["cand1"]) == pick.Touch(turns=0, touched=0)
+
+
+def test_with_no_config_but_the_base_every_turn_counts():
+    """A one-model baseline against the published routing alone: the rule
+    changes nothing in the routing, and every session is one to compare."""
+    assert pick.touch({"r1": {"base1": OPUS}, "r2": {"base1": OPUS}}, "base1", []) == pick.Touch(2, 2)
+
+
+class Labeller:
+    """`router labels` as the study asks it: every session's turns routed by
+    the drafts it names, here from a table of routes."""
+
+    def __init__(self, routes, spent=0.1, refused=None, error=None):
+        self.routes, self.spent, self.refused, self.error, self.asked = routes, spent, refused, error, []
+
+    def __call__(self, org_id, sessions, drafts=()):
+        self.asked.append((org_id, list(sessions), list(drafts)))
+        if self.refused:
+            raise mine.Refused(self.refused)
+        if self.error:
+            raise self.error
+        return mine.Answer(
+            "fp",
+            {},
+            self.spent,
+            {},
+            routes={s: self.routes[s] for s in sessions if s in self.routes},
+        )
+
+
+def resolver(fails=()):
+    def resolve(org_id, session_id):
+        if session_id in fails:
+            raise StartError(f"acme/app has no commit for {session_id}")
+
+    return resolve
+
+
+def kept_rows(c):
+    return c.execute(
+        "select session_id, kept, dropped, dropped_detail, turns, touched from study_sessions order by session_id"
+    ).fetchall()
+
+
+TOUCHED = {"r1": lists(OPUS, SONNET), "r2": lists(OPUS, OPUS)}
+UNTOUCHED = {"r1": lists(OPUS, OPUS)}
+
+
+def test_it_keeps_the_touched_sessions_whose_start_resolves_and_drops_the_rest_saying_why(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=5)
+    for s in ("s-a", "s-b", "s-c"):
+        session(conn, "o1", s)
+    label = Labeller({"s-a": TOUCHED, "s-b": UNTOUCHED, "s-c": TOUCHED})
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, label, resolver(fails={"s-c"}))
+    assert label.asked[0][2] == ["base1", "cand1"], "the base first, then every candidate's draft"
+    assert kept_rows(conn) == [
+        ("s-a", True, None, None, 2, 1),
+        ("s-b", False, "untouched", None, 1, 0),
+        ("s-c", False, "no_start", "acme/app has no commit for s-c", 2, 1),
+    ]
+    assert conn.execute("select count(*) from study_runs where session_id = 's-a'").fetchone()[0] == 2
+    status, short, spent = conn.execute("select status, short_reason, select_cost_usd from studies").fetchone()
+    assert (status, short) == ("running", "1 of 5: its range has no more sessions its rule touches")
+    assert float(spent) == pytest.approx(0.1)
+
+
+def test_it_stops_at_the_sessions_it_wants_and_hands_back_the_rest_of_a_batch(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=2)
+    for n in range(6):
+        session(conn, "o1", f"s-{n}")
+    label = Labeller({f"s-{n}": TOUCHED for n in range(6)})
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, label, resolver())
+    assert [r[1] for r in kept_rows(conn)] == [True, True], "two kept, and the rest never looked at"
+    assert conn.execute("select status, short_reason from studies").fetchone() == ("running", None)
+
+
+def test_a_session_with_no_turns_is_untouched(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=1)
+    session(conn, "o1", "s-empty")
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, Labeller({}), resolver())
+    assert kept_rows(conn) == [("s-empty", False, "untouched", None, 0, 0)]
+    assert conn.execute("select status from studies").fetchone()[0] == "failed"
+
+
+def test_a_failure_that_may_pass_hands_the_study_back_for_another_attempt(conn):  # noqa: F811
+    """A labelling crash or timeout, or a GitHub error placing a start: said, not raised into the worker's loop,
+    where it ended the thread and every job it would have claimed."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn)
+    line = pick.pick_one(conn, st, Labeller({}, error=RuntimeError("router labels failed: timed out")), resolver())
+    assert "RuntimeError" in line
+    assert conn.execute("select status, claimed_at, error from studies").fetchone() == ("selecting", None, None)
+
+    again = db.claim_study(conn)
+    assert again.attempts == 2
+
+    def github_down(org_id, session_id):
+        raise ConnectionError("api.github.com is unreachable")
+
+    line = pick.pick_one(conn, again, Labeller({"s-1": TOUCHED}), github_down)
+    assert "ConnectionError" in line
+    assert conn.execute("select status, claimed_at from studies").fetchone() == ("selecting", None)
+    assert conn.execute("select labelled_at from study_sessions").fetchone() == (None,), "nothing half-written"
+
+
+def test_a_session_whose_runs_failed_to_queue_is_looked_at_again(conn):  # noqa: F811
+    """Kept, and its runs never queued: counted as kept, never revisited, and the study ended done with no run."""
+    org(conn)
+    study(conn, wanted=1)
+    session(conn, "o1", "s-1")
+    conn.execute(
+        "create function refuse_runs() returns trigger language plpgsql as "
+        "$$ begin raise exception 'the database went away'; end $$"
+    )
+    conn.execute(
+        "create trigger refuse_runs before insert on study_runs for each statement execute function refuse_runs()"
+    )
+    line = pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}), resolver())
+    assert "handed back" in line
+    assert conn.execute("select kept, labelled_at from study_sessions").fetchone() == (None, None)
+
+    conn.execute("drop trigger refuse_runs on study_runs")
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}), resolver())
+    assert conn.execute("select count(*) from study_runs where session_id = 's-1'").fetchone()[0] == 2
+
+
+def test_what_labelling_spent_is_kept_when_placing_a_start_then_fails(conn):  # noqa: F811
+    """A retry's labels come from the cache and cost nothing, so a first attempt's spend not kept is lost."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+
+    def github_down(org_id, session_id):
+        raise ConnectionError("api.github.com is unreachable")
+
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}, spent=0.25), github_down)
+    assert float(conn.execute("select select_cost_usd from studies").fetchone()[0]) == pytest.approx(0.25)
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-1": TOUCHED}, spent=0.0), resolver())
+    assert float(conn.execute("select select_cost_usd from studies").fetchone()[0]) == pytest.approx(0.25)
+
+
+def test_what_labelling_spent_is_kept_when_the_lease_lapsed_meanwhile(conn):  # noqa: F811
+    """The worker stops, its lease gone, but the classifier was paid either way."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    labelled = Labeller({"s-1": TOUCHED}, spent=0.25)
+
+    def slow_label(org_id, sessions, drafts=()):
+        conn.execute("update studies set claimed_at = now() - interval '1 hour'")
+        assert db.claim_study(conn) is not None, "another worker takes it over"
+        return labelled(org_id, sessions, drafts)
+
+    assert "lost its lease" in pick.pick_one(conn, db.claim_study(conn), slow_label, resolver())
+    assert float(conn.execute("select select_cost_usd from studies").fetchone()[0]) == pytest.approx(0.25)
+    assert conn.execute("select labelled_at from study_sessions").fetchone() == (None,)
+
+
+def test_a_failure_on_the_last_attempt_fails_the_study_saying_why(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    conn.execute("update studies set attempts = %s", (db.PICK_ATTEMPTS - 1,))
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, Labeller({}, error=RuntimeError("router labels failed: timed out")), resolver())
+    status, error = conn.execute("select status, error from studies").fetchone()
+    assert status == "failed" and "timed out" in error
+
+
+def test_an_organization_that_cannot_be_labelled_fails_the_study(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn)
+    pick.pick_one(conn, st, Labeller({}, refused="the organization publishes no classifier"), resolver())
+    status, error = conn.execute("select status, error from studies").fetchone()
+    assert status == "failed" and "no classifier" in error
+    assert conn.execute("select count(*) from study_runs").fetchone()[0] == 0

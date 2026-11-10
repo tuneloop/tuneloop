@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from .. import db as mining_db
+
 # Renewed after every agent run and grader turn. As long as a cell's sandbox lives (`cell.SANDBOX_S`): its test stages
 # run without a renewal (the baseline, every test command twice, before its first agent run; the verifier phase after
 # its last), and a lease that long can't lapse under a live cell however many commands it has.
@@ -27,6 +29,9 @@ LAYER_LEASE_S = 3600
 MAX_ATTEMPTS = 2  # a cell whose worker died this often is an error
 LAYER_ATTEMPTS = 3
 SNAPSHOT_LEASE_S, VERIFY_LEASE_S = 4 * 3600, 2 * 3600  # mining's (`tuneloop_mining.db`)
+# A study's session run (docs/studies.md): renewed after every agent run, of at most `cell.SESSION_LIMITS`' two hours,
+# and long enough for the test stages around them.
+STUDY_RUN_LEASE_S = 4 * 3600
 _PART = "record -> 'request_headers' ->> 'x-tuneloop-replay-cell'"
 
 
@@ -53,6 +58,10 @@ _SANDBOXES = """(
        and i.claimed_at > now() - make_interval(secs => %(layer_lease)s))
   + (select count(*) from replay_cells x where x.org_id = c.org_id and x.status = 'running'
        and x.claimed_at > now() - make_interval(secs => %(lease)s))
+  + (select count(*) from session_prep p where p.org_id = c.org_id and p.status = 'running'
+       and p.claimed_at > now() - make_interval(secs => %(snapshot_lease)s))
+  + (select count(*) from study_runs y where y.org_id = c.org_id and y.status = 'running'
+       and y.claimed_at > now() - make_interval(secs => %(study_lease)s))
   + (select count(*) from replay_comparisons j where j.org_id = c.org_id and j.status = 'running'
        and j.claimed_at > now() - make_interval(secs => %(judge_lease)s)))"""
 
@@ -91,12 +100,15 @@ _LEASES = {
     "snapshot_lease": SNAPSHOT_LEASE_S,
     "verify_lease": VERIFY_LEASE_S,
     "judge_lease": JUDGE_LEASE_S,
+    "study_lease": STUDY_RUN_LEASE_S,
 }
 
 
 def claim_cell(conn, cap: int = MAX_ATTEMPTS) -> Cell | None:
-    """The next cell to run, claimed, and its run marked running; None when there is none."""
-    row = conn.execute(_CLAIM, {**_LEASES, "cap": cap}).fetchone()
+    """The next cell to run, claimed, and its run marked running; None when there is none. One claim at a time
+    among those held to the sandbox cap (`mining_db.claiming`)."""
+    with mining_db.claiming(conn):
+        row = conn.execute(_CLAIM, {**_LEASES, "cap": cap}).fetchone()
     if not row:
         return None
     org_id, cell_id, run_id, task_id, model, harness, attempts = row
@@ -407,7 +419,8 @@ returning c.org_id, c.id, c.run_id, c.task_id, c.cell_a, c.cell_b, c.side_a, c.s
 
 def claim_comparison(conn, cap: int = MAX_ATTEMPTS) -> Comparison | None:
     """The next comparison to judge, claimed; None when there is none."""
-    row = conn.execute(_CLAIM_COMPARISON, {**_LEASES, "cap": cap}).fetchone()
+    with mining_db.claiming(conn):
+        row = conn.execute(_CLAIM_COMPARISON, {**_LEASES, "cap": cap}).fetchone()
     return Comparison(*row) if row else None
 
 
@@ -634,6 +647,7 @@ _IN_FLIGHT = [
     ("cells", "replay_cells", LEASE_S),
     ("comparisons", "replay_comparisons", JUDGE_LEASE_S),
     ("harness layers", "replay_images", LAYER_LEASE_S),
+    ("study runs", "study_runs", STUDY_RUN_LEASE_S),
 ]
 
 

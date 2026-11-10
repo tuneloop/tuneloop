@@ -17,6 +17,7 @@ import { Providers } from '@/pages/Providers'
 import { Publish } from '@/pages/Publish'
 import { Routing } from '@/pages/Routing'
 import { Benchmarks } from '@/pages/Benchmarks'
+import { BenchmarksV2 } from '@/pages/BenchmarksV2'
 import { GithubInstalled } from '@/pages/GithubInstalled'
 import { GithubSetup } from '@/pages/GithubSetup'
 import { Sessions } from '@/pages/Sessions'
@@ -37,6 +38,8 @@ const TABS = [
   // Owners and admins only, as the server decides: a dataset is mined from
   // everyone's sessions.
   { path: '/benchmarks', label: 'Benchmarks', admins: true },
+  // Studies (docs/studies.md): a rule's candidates run over whole sessions.
+  { path: '/benchmarks-v2', label: 'Benchmarks V2', admins: true },
   { path: '/keys', label: 'Keys' },
   { path: '/settings', label: 'Settings' },
 ]
@@ -145,6 +148,8 @@ export function App() {
           <Sessions />
         ) : tab === '/benchmarks' ? (
           <Benchmarks />
+        ) : tab === '/benchmarks-v2' ? (
+          <BenchmarksV2 />
         ) : tab === '/keys' ? (
           <Keys />
         ) : (

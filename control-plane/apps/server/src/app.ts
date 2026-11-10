@@ -33,6 +33,7 @@ import { registerReplayRoutes } from './routes/replay'
 import { registerRoutingDraftRoutes } from './routes/routing-drafts'
 import { registerSandboxRoutes } from './routes/sandbox'
 import { registerSessionRoutes } from './routes/sessions'
+import { registerStudyRoutes } from './routes/studies'
 import { registerUsageRoutes } from './routes/usage'
 
 export interface AppDeps {
@@ -123,6 +124,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     configKey: deps.configKey ?? null,
   })
   registerRoutingDraftRoutes(app, { db: deps.db, validator: deps.validator ?? null })
+  registerStudyRoutes(app, { db: deps.db, validator: deps.validator ?? null })
 
   app.get('/api/health', async () => ({ ok: true }))
 

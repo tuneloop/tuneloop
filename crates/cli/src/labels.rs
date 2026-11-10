@@ -22,7 +22,12 @@
 //!   their labels or `null` ([`Store::turn_labels`]): a turn's last
 //!   classification, which for a turn short of data may be a re-run on one of
 //!   its continuations ([`crate::classify::Worker::recheck`]);
-//! - `spent_usd`, `labelled`, `failed`: what labelling them did.
+//! - `spent_usd`, `labelled`, `failed`: what labelling them did;
+//! - `routes`, only with `--drafts`: each turn's list under each draft, by
+//!   draft id, as the gateway would route it ([`routes`]). A study compares
+//!   each config's lists with its base's to find the sessions its rule
+//!   touches (docs/studies.md). A draft that won't load against the published
+//!   configuration is refused before anything is labelled.
 //!
 //! Or `{"refused": reason}` when the organization can't be labelled for: no
 //! published configuration, no classifier, or one that won't build. With no
@@ -39,11 +44,12 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use tuneloop_core::blob::AnyBlobStore;
-use tuneloop_core::config::Config;
+use tuneloop_core::config::{self, Config, Opener};
 use tuneloop_core::recheck::Recheck;
+use tuneloop_core::routing::Routing;
 use tuneloop_core::sealed::ConfigKey;
 use tuneloop_core::signal::{Labels, Method, Signals};
-use tuneloop_core::store::{ClassifyScope, Store};
+use tuneloop_core::store::{ClassifyScope, Snapshot, Store};
 
 use crate::classify::Pass;
 use crate::http;
@@ -51,16 +57,88 @@ use crate::http;
 /// Each session's turns, by the request that opened them, with their labels.
 type SessionLabels = BTreeMap<String, BTreeMap<String, Option<Labels>>>;
 
+/// Each session's turns, by the request that opened them, with the models of
+/// the list each draft's routing picks for it, by draft id.
+type Routes = BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<String>>>>;
+
 pub async fn run(
     store: Arc<Store>,
     blobs: Arc<AnyBlobStore>,
     config_key: ConfigKey,
     org_id: &str,
     sessions: &[String],
+    drafts: &[String],
 ) -> Result<()> {
-    let answer = label(&store, &blobs, &config_key, org_id, sessions).await?;
+    let answer = label(&store, &blobs, &config_key, org_id, sessions, drafts).await?;
     println!("{answer}");
     Ok(())
+}
+
+/// The drafts asked for, each built as the gateway serves it
+/// ([`tuneloop_core::store::RoutingDraft::build`]) against the published
+/// configuration: its signals and its registry. `Err` is the reason to refuse.
+async fn built_drafts(
+    store: &Store,
+    snapshot: &Snapshot,
+    config: &Config,
+    config_key: &ConfigKey,
+    ids: &[String],
+) -> Result<Result<Vec<(String, Routing)>, String>> {
+    let rows = store.routing_drafts_of(&snapshot.org_id, ids).await?;
+    if let Some(missing) = ids.iter().find(|id| !rows.iter().any(|r| &r.id == *id)) {
+        return Ok(Err(format!(
+            "the organization has no routing draft `{missing}`"
+        )));
+    }
+    // The same opener the gateway reads a snapshot with (`build_worker`).
+    let open: Opener<'_> = &config::snapshot_opener(config_key, &snapshot.org_id);
+    let providers = match config.clone().resolve(open) {
+        Ok(providers) => providers,
+        Err(e) => return Ok(Err(format!("its providers will not load: {e}"))),
+    };
+    let registry = match config.registry(providers) {
+        Ok(registry) => registry,
+        Err(e) => return Ok(Err(format!("its providers will not load: {e}"))),
+    };
+    let signals = config.signals();
+    let mut built = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row = rows.iter().find(|r| &r.id == id).expect("checked above");
+        match row.build(&signals, &registry) {
+            Ok(routing) => built.push((id.clone(), routing)),
+            Err(e) => {
+                return Ok(Err(format!(
+                    "routing draft `{id}` will not load against the published configuration: {e}"
+                )))
+            }
+        }
+    }
+    Ok(Ok(built))
+}
+
+/// Every turn routed by every draft: the models of the list its rules pick
+/// for the turn's labels ([`Routing::list_for`]), narrowest match and all.
+/// A turn with no labels gets each draft's default, as it would online.
+fn routes(drafts: &[(String, Routing)], sessions: &SessionLabels) -> Routes {
+    sessions
+        .iter()
+        .map(|(session, turns)| {
+            let turns = turns
+                .iter()
+                .map(|(request, labels)| {
+                    let lists = drafts
+                        .iter()
+                        .map(|(id, routing)| {
+                            let list = routing.list_for(labels.as_ref(), None);
+                            (id.clone(), routing.list(list).to_vec())
+                        })
+                        .collect();
+                    (request.clone(), lists)
+                })
+                .collect();
+            (session.clone(), turns)
+        })
+        .collect()
 }
 
 async fn label(
@@ -69,6 +147,7 @@ async fn label(
     config_key: &ConfigKey,
     org_id: &str,
     sessions: &[String],
+    drafts: &[String],
 ) -> Result<Value> {
     let refused = |reason: &str| Ok(json!({ "refused": reason }));
     // The organization's published question, model and credential: the
@@ -96,6 +175,16 @@ async fn label(
         Ok(Some(worker)) => worker,
         Ok(None) => return refused("the organization publishes no classifier"),
         Err(reason) => return refused(&reason),
+    };
+    // Built before anything is labelled, so a draft that won't load costs no
+    // classifier call.
+    let routings = if drafts.is_empty() {
+        None
+    } else {
+        match built_drafts(store, &snapshot, &config, config_key, drafts).await? {
+            Ok(built) => Some(built),
+            Err(reason) => return refused(&reason),
+        }
     };
 
     let mut pass = Pass::default();
@@ -144,7 +233,14 @@ async fn label(
             labels.insert(session.clone(), turns);
         }
     }
-    Ok(render(worker.fingerprint(), &signals, &pass, &labels))
+    let routed = routings.map(|built| routes(&built, &labels));
+    Ok(render(
+        worker.fingerprint(),
+        &signals,
+        &pass,
+        &labels,
+        routed.as_ref(),
+    ))
 }
 
 /// When a turn short of data is classified again, and for which signals: the
@@ -162,8 +258,15 @@ pub(crate) fn reruns(config: &Config) -> Option<(Recheck, Vec<String>)> {
     Some((schedule, signals.llm().map(|s| s.name.clone()).collect()))
 }
 
-/// What `router labels` prints when it labelled.
-fn render(fingerprint: &str, signals: &Signals, pass: &Pass, sessions: &SessionLabels) -> Value {
+/// What `router labels` prints when it labelled; with drafts asked for, each
+/// turn's lists under them too (`routes`).
+fn render(
+    fingerprint: &str,
+    signals: &Signals,
+    pass: &Pass,
+    sessions: &SessionLabels,
+    routes: Option<&Routes>,
+) -> Value {
     let declared: serde_json::Map<String, Value> = signals
         .iter()
         .map(|signal| {
@@ -187,7 +290,7 @@ fn render(fingerprint: &str, signals: &Signals, pass: &Pass, sessions: &SessionL
             )
         })
         .collect();
-    json!({
+    let mut out = json!({
         "fingerprint": fingerprint,
         "signals": declared,
         "definitions": definitions,
@@ -195,7 +298,11 @@ fn render(fingerprint: &str, signals: &Signals, pass: &Pass, sessions: &SessionL
         "labelled": pass.labelled,
         "failed": pass.failed,
         "sessions": sessions,
-    })
+    });
+    if let Some(routes) = routes {
+        out["routes"] = json!(routes);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -261,6 +368,81 @@ mod tests {
         assert!(reruns(&published(false, true)).is_none());
     }
 
+    /// A published configuration's routing, with these rules on `task_type`.
+    fn routing_with(rules: &str) -> Routing {
+        let yaml = format!(
+            "providers: []\nrouting:\n  model_id: tuneloop-auto\n  default: [m]\n  rules: {rules}\n"
+        );
+        Config::from_yaml(&yaml, "test").unwrap().routing.unwrap()
+    }
+
+    fn turn(task_type: &str) -> Option<Labels> {
+        Some(Labels::from([(
+            "task_type".to_string(),
+            task_type.to_string(),
+        )]))
+    }
+
+    /// A study picks the sessions its rule touches by routing each labelled
+    /// turn with each of its drafts (docs/studies.md): every turn gets the
+    /// models of the list each draft's own rules pick, narrowest match and
+    /// all, and a turn with no labels gets each one's default.
+    #[test]
+    fn each_turn_is_routed_by_each_draft() {
+        let base = routing_with("[{match: {task_type: [coding:review]}, models: [m]}]");
+        let draft = routing_with(
+            "[{match: {task_type: [coding:review]}, models: [m]}, \
+              {match: {task_type: [coding:implement]}, models: [n, m]}]",
+        );
+        let sessions = SessionLabels::from([(
+            "s1".to_string(),
+            BTreeMap::from([
+                ("r1".to_string(), turn("coding:implement")),
+                ("r2".to_string(), None),
+                ("r3".to_string(), turn("coding:review")),
+            ]),
+        )]);
+        let drafts = vec![("base".to_string(), base), ("d1".to_string(), draft)];
+        let got = routes(&drafts, &sessions);
+        let lists = |base: &[&str], d1: &[&str]| {
+            BTreeMap::from([
+                (
+                    "base".to_string(),
+                    base.iter().map(|m| m.to_string()).collect(),
+                ),
+                ("d1".to_string(), d1.iter().map(|m| m.to_string()).collect()),
+            ])
+        };
+        assert_eq!(
+            got,
+            Routes::from([(
+                "s1".to_string(),
+                BTreeMap::from([
+                    ("r1".to_string(), lists(&["m"], &["n", "m"])),
+                    ("r2".to_string(), lists(&["m"], &["m"])),
+                    ("r3".to_string(), lists(&["m"], &["m"])),
+                ]),
+            )])
+        );
+    }
+
+    /// The routes are a key of their own, printed only when drafts were asked
+    /// for: what dataset mining reads (the fixture below) stays as it was.
+    #[test]
+    fn routes_are_printed_only_when_drafts_are_asked_for() {
+        let signals = Signals(vec![signal("task_type", Method::Llm, &["coding:review"])]);
+        let pass = Pass::default();
+        let sessions = SessionLabels::new();
+        assert!(render("fp", &signals, &pass, &sessions, None)
+            .get("routes")
+            .is_none());
+        let routed = Routes::from([("s1".to_string(), BTreeMap::new())]);
+        assert_eq!(
+            render("fp", &signals, &pass, &sessions, Some(&routed))["routes"],
+            serde_json::json!({ "s1": {} })
+        );
+    }
+
     /// The mining service's tests read the same file, so a change to what
     /// this prints fails on one side or the other.
     #[test]
@@ -298,6 +480,6 @@ mod tests {
             "s1".to_string(),
             BTreeMap::from([("r1".to_string(), Some(opened)), ("r2".to_string(), None)]),
         )]);
-        assert_eq!(render("fp_1", &signals, &pass, &sessions), fixture);
+        assert_eq!(render("fp_1", &signals, &pass, &sessions, None), fixture);
     }
 }

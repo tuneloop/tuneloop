@@ -13,6 +13,7 @@
  */
 
 import type { Headline, Planning, RoutingEvidence } from './replay-rules'
+import type { Choice, RoutingBlock, StudyEstimate, StudyRule } from './study-rule'
 export type { Headline, RoutingEvidence, Slice } from './replay-rules'
 export interface FieldProblem {
   path: string
@@ -1327,4 +1328,106 @@ export const sandbox = {
   /** Choose or change the setup. Every save clears the last check: the mining service checks again. */
   save: (input: SandboxInput) => api.put<SandboxShown>('/api/sandbox', input),
   remove: () => api.del<{ deleted: boolean }>('/api/sandbox'),
+}
+
+// ---- Studies ----------------------------------------------------------------
+// The server's `packages/store/src/studies.ts` (docs/studies.md).
+
+export type StudyStatus = 'selecting' | 'running' | 'done' | 'failed' | 'cancelled'
+
+export interface StudySettings {
+  parallel: number
+  grader: string
+  simulator: string
+  environment: string
+}
+
+export interface StudyConfig {
+  id: string
+  role: 'baseline' | 'candidate'
+  label: string
+  draftId: string | null
+  model: string | null
+  /** The model id its runs name: a draft's served id, or the one-model baseline's model. */
+  servedAs: string
+  choice: Choice | null
+}
+
+export interface StudySession {
+  sessionId: string
+  title: string | null
+  harness: string
+  repo: string | null
+  startedAt: string | null
+  turns: number | null
+  touched: number | null
+  prep: 'queued' | 'running' | 'ok' | 'failed'
+  prepError: string | null
+  /** Each config's run's status, by config id. */
+  runs: Record<string, string>
+}
+
+export interface StudyListItem {
+  id: string
+  label: string
+  status: StudyStatus
+  rule: StudyRule
+  baselineModel: string | null
+  configs: number
+  sessionsWanted: number
+  sessionsKept: number
+  runs: number
+  runsDone: number
+  runsFailed: number
+  spentUsd: number
+  createdAt: string
+}
+
+export interface Study extends Omit<StudyListItem, 'configs'> {
+  baseDraftId: string
+  since: string | null
+  until: string | null
+  settings: StudySettings
+  shortReason: string | null
+  error: string | null
+  selectCostUsd: number
+  finishedAt: string | null
+  createdBy: string
+  configs: StudyConfig[]
+  sessions: StudySession[]
+  sessionsLabelled: number
+  dropped: Record<string, number>
+  estimate: StudyEstimate
+}
+
+export interface StudyOptions {
+  signals: PoolSignal[]
+  models: string[]
+  base: RoutingBlock | null
+  defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
+  sessions: { pickable: number; meanCostUsd: number | null }
+  planning: { gradeUsd: number | null; replayUsd: number | null }
+  limits: { configs: number; runs: number }
+  unready: string | null
+}
+
+export interface NewStudy {
+  label: string
+  rule: StudyRule
+  baseline: { routing: true } | { model: string }
+  sessions: number
+  since?: string
+  until?: string
+  settings?: Partial<StudySettings>
+}
+
+export const studies = {
+  list: () => api.get<{ studies: StudyListItem[] }>('/api/studies'),
+  get: (id: string) => api.get<{ study: Study }>(`/api/studies/${encodeURIComponent(id)}`),
+  options: (range: { since?: string; until?: string } = {}) => {
+    const query = new URLSearchParams(Object.entries(range).filter((e): e is [string, string] => !!e[1]))
+    return api.get<StudyOptions>(`/api/studies/options${query.size ? `?${query}` : ''}`)
+  },
+  create: (input: NewStudy) => api.post<{ study: Study }>('/api/studies', input),
+  cancel: (id: string) => api.post<{ cancelled: true }>(`/api/studies/${encodeURIComponent(id)}/cancel`),
 }

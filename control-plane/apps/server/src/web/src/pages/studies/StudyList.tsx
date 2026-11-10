@@ -1,0 +1,121 @@
+/** The studies, newest first, and "+ New study". Read again while any is picking or running. */
+import { useEffect, useState } from 'react'
+import { studies as studiesApi, type StudyListItem } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import { Alert } from '@/components/ui/misc'
+import { cn } from '@/lib/utils'
+import { POLL_MS, Reconnecting, TableCard, day, money, td, th, transient } from '../benchmarks/parts'
+import { NewStudy } from './NewStudy'
+import { StudyStatusBadge, live, ruleText, shortModel } from './parts'
+
+export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
+  const [rows, setRows] = useState<StudyListItem[] | null>(null)
+  const [error, setError] = useState<Error | null>(null)
+  const [creating, setCreating] = useState(false)
+
+  useEffect(() => {
+    let on = true
+    let timer: number | undefined
+    const load = () =>
+      studiesApi
+        .list()
+        .then((res) => {
+          if (!on) return
+          setRows(res.studies)
+          setError(null)
+          if (res.studies.some((s) => live(s.status))) timer = window.setTimeout(load, POLL_MS)
+        })
+        .catch((e) => {
+          if (!on) return
+          setError(e as Error)
+          if (transient(e)) timer = window.setTimeout(load, POLL_MS)
+        })
+    void load()
+    return () => {
+      on = false
+      window.clearTimeout(timer)
+    }
+  }, [])
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-y-2">
+        <h2 className="font-heading text-[19px] font-semibold">Benchmarks V2</h2>
+        {rows && error && transient(error) ? (
+          <span className="ml-3">
+            <Reconnecting />
+          </span>
+        ) : null}
+        <div className="ml-auto">
+          <Button size="sm" onClick={() => setCreating(true)}>
+            + New study
+          </Button>
+        </div>
+      </div>
+      <p className="max-w-[760px] text-[13.5px] text-muted-fg">
+        A study runs a routing rule&rsquo;s candidates over whole sessions the rule touches: every combination is a
+        routing config, and each session is replayed from its start under every config and the baseline.
+      </p>
+      {creating ? <NewStudy onClose={() => setCreating(false)} onCreated={onOpen} /> : null}
+      {error && !(rows && transient(error)) ? (
+        <Alert>
+          {error.message}
+          {transient(error) ? ' — trying again…' : ''}
+        </Alert>
+      ) : null}
+      {!rows ? (
+        error ? null : (
+          <div className="text-sm text-muted-fg">Loading…</div>
+        )
+      ) : !rows.length ? (
+        <p className="py-6 text-center text-sm italic text-muted-fg">No studies yet.</p>
+      ) : (
+        <TableCard>
+          <table className="w-full border-collapse text-[13.5px]">
+            <thead>
+              <tr>
+                <th className={th}>Study</th>
+                <th className={th}>Rule</th>
+                <th className={th}>Baseline</th>
+                <th className={cn(th, 'text-right')}>Configs</th>
+                <th className={cn(th, 'text-right')}>Sessions</th>
+                <th className={cn(th, 'text-right')}>Runs</th>
+                <th className={cn(th, 'text-right')}>Spent</th>
+                <th className={th}>Status</th>
+                <th className={th}>Created</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((s) => (
+                <tr
+                  key={s.id}
+                  className="cursor-pointer hover:bg-muted [&:last-child>td]:border-b-0"
+                  onClick={() => onOpen(s.id)}
+                >
+                  <td className={cn(td, 'font-medium text-primary')}>{s.label}</td>
+                  <td className={cn(td, 'max-w-[340px] truncate text-muted-fg')} title={ruleText(s.rule)}>
+                    {ruleText(s.rule)}
+                  </td>
+                  <td className={td}>{s.baselineModel ? shortModel(s.baselineModel) : 'Published routing'}</td>
+                  <td className={cn(td, 'text-right font-mono')}>{s.configs}</td>
+                  <td className={cn(td, 'text-right font-mono')}>
+                    {s.sessionsKept} / {s.sessionsWanted}
+                  </td>
+                  <td className={cn(td, 'text-right font-mono')}>
+                    {s.runsDone} / {s.runs}
+                    {s.runsFailed ? <span className="text-danger"> · {s.runsFailed} failed</span> : null}
+                  </td>
+                  <td className={cn(td, 'text-right font-mono')}>{money(s.spentUsd)}</td>
+                  <td className={td}>
+                    <StudyStatusBadge status={s.status} />
+                  </td>
+                  <td className={cn(td, 'whitespace-nowrap text-muted-fg')}>{day(s.createdAt)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableCard>
+      )}
+    </div>
+  )
+}

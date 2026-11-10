@@ -99,23 +99,38 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /**
- * Make a draft: validate it through the gateway, then keep it.
- *
- * Throws `RoutingDraftRefused` for an organization with nothing published or
- * no working Mining key, for no `model_id` to serve it under, and for a block
- * the validator refuses. `ValidatorUnavailable` passes through: an
- * unreachable gateway is an outage, not a refusal.
+ * What every draft of an organization is made against, read once: its
+ * published snapshot, the routing block in it, and the Mining key the draft is
+ * served on. A study reads it once for all its drafts, so they are validated
+ * against one snapshot.
  */
-export async function createRoutingDraft(
-  db: DB,
-  validator: Pick<Validator, 'validate'>,
-  input: RoutingDraftInput,
-): Promise<RoutingDraft> {
+export interface DraftBase {
+  orgId: string
+  /** The active snapshot, as compiled. */
+  compiled: Record<string, unknown>
+  /** Its routing block; null when it does not route. */
+  active: Record<string, unknown> | null
+  keyId: string
+}
+
+/** A draft the validator accepted, not yet kept. */
+export interface ValidatedDraft {
+  id: string
+  /** The compiled block, as the validator returned it. */
+  routing: Record<string, unknown>
+}
+
+/**
+ * The organization's published snapshot and Mining key. Throws
+ * `RoutingDraftRefused` when nothing is published or there is no working
+ * Mining key.
+ */
+export async function draftBase(db: DB, orgId: string): Promise<DraftBase> {
   const published = await db.get<{ compiled: Record<string, unknown> }>(
     `SELECT v.compiled FROM organizations o
        JOIN org_config_versions v ON v.org_id = o.id AND v.version = o.active_config_version
       WHERE o.id = $1`,
-    [input.orgId],
+    [orgId],
   )
   if (!published) {
     throw new RoutingDraftRefused(
@@ -128,7 +143,7 @@ export async function createRoutingDraft(
     `SELECT s.mining_key_id AS "keyId" FROM org_sandbox s
        JOIN api_keys k ON k.id = s.mining_key_id AND k.org_id = s.org_id
       WHERE s.org_id = $1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())`,
-    [input.orgId],
+    [orgId],
   )
   if (!key) {
     throw new RoutingDraftRefused(
@@ -136,17 +151,32 @@ export async function createRoutingDraft(
       'a draft is served on the Mining key, and this organization has no working one; save its sandbox setup on the Benchmarks tab to mint one',
     )
   }
-
   const active = isObject(published.compiled.routing) ? published.compiled.routing : null
-  const block = input.routing ?? active
+  return { orgId, compiled: published.compiled, active, keyId: key.keyId }
+}
+
+/**
+ * Validate a block as the published snapshot with it in place of the
+ * published routing, under an id drawn now: served as `<model_id>-<id>`, with
+ * subscription-first off. Nothing is written. Null copies the published block.
+ *
+ * Throws `RoutingDraftRefused` for no `model_id` to serve it under and for a
+ * block the validator refuses; `ValidatorUnavailable` passes through.
+ */
+export async function validateRoutingDraft(
+  validator: Pick<Validator, 'validate'>,
+  base: DraftBase,
+  routing: Record<string, unknown> | null,
+): Promise<ValidatedDraft> {
+  const block = routing ?? base.active
   if (!block) {
     throw new RoutingDraftRefused(
       'no_model_id',
       'the published configuration does not route, so there is no routing to copy; give the draft a routing block',
     )
   }
-  const base = active?.model_id ?? block.model_id
-  if (typeof base !== 'string' || base === '') {
+  const served = base.active?.model_id ?? block.model_id
+  if (typeof served !== 'string' || served === '') {
     throw new RoutingDraftRefused(
       'no_model_id',
       'the published configuration does not route, so the draft needs a `model_id` to be served under',
@@ -157,8 +187,8 @@ export async function createRoutingDraft(
   // `rank_prices` is never authored: compiling writes it from the price table.
   const { rank_prices: _authored, ...rest } = block
   const candidate = {
-    ...published.compiled,
-    routing: { ...rest, model_id: `${base}-${id}`, use_subscription_models_first: false },
+    ...base.compiled,
+    routing: { ...rest, model_id: `${served}-${id}`, use_subscription_models_first: false },
   }
   const report = await validator.validate(candidate)
   if (!report.ok) {
@@ -170,14 +200,42 @@ export async function createRoutingDraft(
       'the gateway accepted the draft but returned no compiled routing; it is older than this control plane',
     )
   }
+  return { id, routing: compiled }
+}
 
+/** Keep a validated draft, bound to the base's Mining key. */
+export async function insertRoutingDraft(
+  db: DB,
+  base: DraftBase,
+  draft: ValidatedDraft,
+  label: string | null,
+  createdBy: string | null,
+): Promise<RoutingDraft> {
   const row = await db.get<Row>(
     `INSERT INTO routing_drafts (org_id, id, key_id, routing, label, created_by)
      VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING ${COLUMNS}`,
-    [input.orgId, id, key.keyId, JSON.stringify(compiled), input.label, input.createdBy],
+    [base.orgId, draft.id, base.keyId, JSON.stringify(draft.routing), label, createdBy],
   )
   return shown(row!)
+}
+
+/**
+ * Make a draft: validate it through the gateway, then keep it.
+ *
+ * Throws `RoutingDraftRefused` for an organization with nothing published or
+ * no working Mining key, for no `model_id` to serve it under, and for a block
+ * the validator refuses. `ValidatorUnavailable` passes through: an
+ * unreachable gateway is an outage, not a refusal.
+ */
+export async function createRoutingDraft(
+  db: DB,
+  validator: Pick<Validator, 'validate'>,
+  input: RoutingDraftInput,
+): Promise<RoutingDraft> {
+  const base = await draftBase(db, input.orgId)
+  const draft = await validateRoutingDraft(validator, base, input.routing)
+  return insertRoutingDraft(db, base, draft, input.label, input.createdBy)
 }
 
 /**
