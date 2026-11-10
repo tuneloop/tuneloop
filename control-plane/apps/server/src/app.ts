@@ -124,7 +124,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     configKey: deps.configKey ?? null,
   })
   registerRoutingDraftRoutes(app, { db: deps.db, validator: deps.validator ?? null })
-  registerStudyRoutes(app, { db: deps.db, validator: deps.validator ?? null })
+  registerStudyRoutes(app, { db: deps.db, validator: deps.validator ?? null, blobs: deps.blobs ?? null })
 
   app.get('/api/health', async () => ({ ok: true }))
 

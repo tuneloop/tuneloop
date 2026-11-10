@@ -11,6 +11,10 @@ export function StudyStatusBadge({ status }: { status: StudyStatus }) {
   return <Badge tone={tone[status]}>{status === 'selecting' ? 'picking sessions' : status}</Badge>
 }
 
+/** How a run's or a prep's status reads: ok, error, running, or anything else (queued, cancelled). */
+export const runTone = (status: string): 'good' | 'mid' | 'bad' | 'none' =>
+  status === 'ok' ? 'good' : status === 'error' ? 'bad' : status === 'running' ? 'mid' : 'none'
+
 /** A model id without its provider, as a label reads it: `claude-opus-5-5`. */
 export const shortModel = (model: string) => model.slice(model.indexOf('/') + 1)
 
@@ -19,4 +23,15 @@ export function ruleText(rule: StudyRule): string {
   const parts = rule.rules.map((e) => `${entryName(e.match)}: ${e.candidates.map(shortModel).join(' | ')}`)
   if (rule.default?.length) parts.push(`everything else: ${rule.default.map(shortModel).join(' | ')}`)
   return parts.join(' · ')
+}
+
+/** A figure in a page's head: Sessions, Runs, Spent; Time, Agent runs, Cost. */
+export function Fact({ label, value, sub }: { label: string; value: string; sub: string }) {
+  return (
+    <div className="rounded-panel border border-border bg-surface px-4 py-3 shadow-card">
+      <div className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted-fg">{label}</div>
+      <div className="mt-0.5 font-mono text-[18px] font-semibold">{value}</div>
+      <div className="text-[12px] text-muted-fg">{sub}</div>
+    </div>
+  )
 }

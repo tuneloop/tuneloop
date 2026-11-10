@@ -84,8 +84,47 @@ export interface StudySession {
   /** Its prep (the session snapshot and what its runs read): queued until the mining service takes it up. */
   prep: 'queued' | 'running' | 'ok' | 'failed'
   prepError: string | null
-  /** Each config's run, by config id: its status. */
-  runs: Record<string, string>
+  /** Each config's run, by config id. */
+  runs: Record<string, StudyRunSummary>
+}
+
+/** A session's run under one config, as the study and session pages list it. */
+export interface StudyRunSummary {
+  id: string
+  status: string
+  /** Why it stopped; an error's is its error, as a cell's is. */
+  reason: string | null
+  seconds: number | null
+  /** The candidate's calls, and the simulated user's and environment agent's together. */
+  costs: { agent: number; support: number }
+  /** How many times the harness ran: the first message, then each the simulated user sent. */
+  agentRuns: number
+}
+
+/** One run, for its page: what it ran, how it ended, and what it kept (`replay/cell.py`). */
+export interface StudyRunResult {
+  id: string
+  studyId: string
+  studyLabel: string
+  sessionId: string
+  /** The session's first prompt. */
+  title: string | null
+  repo: string | null
+  harness: string
+  config: Pick<StudyConfig, 'id' | 'role' | 'label' | 'servedAs'>
+  status: string
+  stoppedReason: string | null
+  error: string | null
+  seconds: number | null
+  costs: { agent: number; support: number }
+  startedAt: string | null
+  finishedAt: string | null
+  /** The study's support models. */
+  settings: StudySettings
+  /** What the run kept: runs, simulator, environment, verifier, settings. */
+  detail: Record<string, unknown>
+  /** The names of its blobs; read one by name. */
+  blobs: string[]
 }
 
 export interface StudyListItem {
@@ -513,9 +552,9 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         ORDER BY x.labelled_at, x.session_id`,
       [orgId, id],
     ),
-    db.all<{ sessionId: string; configId: string; status: string }>(
-      `SELECT session_id AS "sessionId", config_id AS "configId", status FROM study_runs
-        WHERE org_id = $1 AND study_id = $2`,
+    db.all<RunSummaryRow & { sessionId: string; configId: string }>(
+      `SELECT r.session_id AS "sessionId", r.config_id AS "configId", ${RUN_SUMMARY} FROM study_runs r
+        WHERE r.org_id = $1 AND r.study_id = $2`,
       [orgId, id],
     ),
     db.all<{ dropped: string | null; kept: boolean | null; n: number }>(
@@ -531,8 +570,10 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       [orgId, id],
     ),
   ])
-  const byRun = new Map<string, Record<string, string>>()
-  for (const r of runs) (byRun.get(r.sessionId) ?? byRun.set(r.sessionId, {}).get(r.sessionId)!)[r.configId] = r.status
+  const byRun = new Map<string, Record<string, StudyRunSummary>>()
+  for (const r of runs) {
+    ;(byRun.get(r.sessionId) ?? byRun.set(r.sessionId, {}).get(r.sessionId)!)[r.configId] = runSummary(r)
+  }
   const dropped: Record<string, number> = {}
   for (const c of counts)
     if (c.kept === false) dropped[c.dropped ?? 'dropped'] = (dropped[c.dropped ?? 'dropped'] ?? 0) + c.n
@@ -567,6 +608,102 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       replayUsd: support.replayUsd,
     }),
   }
+}
+
+interface RunSummaryRow {
+  id: string
+  status: string
+  stoppedReason: string | null
+  error: string | null
+  seconds: string | number | null
+  agent: string | number | null
+  support: string | number | null
+  agentRuns: number
+}
+
+/** A run's summary columns, from `study_runs` under the alias `r`. */
+const RUN_SUMMARY = `r.id, r.status, r.stopped_reason AS "stoppedReason", r.error, r.seconds,
+  r.agent_cost_usd AS agent, r.replay_cost_usd AS support,
+  coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(r.detail -> 'runs') = 'array' THEN r.detail -> 'runs' END), 0)
+    AS "agentRuns"`
+
+const num = (x: string | number | null) => (x == null ? null : Number(x))
+
+function runSummary(r: RunSummaryRow): StudyRunSummary {
+  return {
+    id: r.id,
+    status: r.status,
+    reason: r.status === 'error' ? (r.error ?? r.stoppedReason) : r.stoppedReason,
+    seconds: num(r.seconds),
+    costs: { agent: Number(r.agent ?? 0), support: Number(r.support ?? 0) },
+    agentRuns: r.agentRuns,
+  }
+}
+
+/** One run of the organization's, for its page; undefined when it has none by that id. */
+export async function readStudyRun(db: DB, orgId: string, id: string): Promise<StudyRunResult | undefined> {
+  const row = await db.get<
+    RunSummaryRow & {
+      studyId: string
+      studyLabel: string
+      sessionId: string
+      title: string | null
+      repo: string | null
+      harness: string
+      configId: string
+      role: 'baseline' | 'candidate'
+      configLabel: string
+      servedAs: string | null
+      startedAt: Date | null
+      finishedAt: Date | null
+      settings: StudySettings
+      detail: Record<string, unknown> | null
+      blobs: Record<string, string> | null
+    }
+  >(
+    `SELECT ${RUN_SUMMARY},
+            r.study_id AS "studyId", s.label AS "studyLabel", r.session_id AS "sessionId",
+            x.first_prompt AS title, x.repo, r.harness, c.id AS "configId", c.role, c.label AS "configLabel",
+            coalesce(c.model, d.routing ->> 'model_id') AS "servedAs", r.started_at AS "startedAt",
+            r.finished_at AS "finishedAt", s.settings, r.detail, r.blobs
+       FROM study_runs r
+       JOIN studies s ON s.org_id = r.org_id AND s.id = r.study_id
+       JOIN study_configs c ON c.org_id = r.org_id AND c.study_id = r.study_id AND c.id = r.config_id
+       LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
+       LEFT JOIN sessions x ON x.org_id = r.org_id AND x.session_id = r.session_id
+      WHERE r.org_id = $1 AND r.id = $2`,
+    [orgId, id],
+  )
+  if (!row) return undefined
+  return {
+    id: row.id,
+    studyId: row.studyId,
+    studyLabel: row.studyLabel,
+    sessionId: row.sessionId,
+    title: row.title,
+    repo: row.repo,
+    harness: row.harness,
+    config: { id: row.configId, role: row.role, label: row.configLabel, servedAs: row.servedAs ?? '' },
+    status: row.status,
+    stoppedReason: row.stoppedReason,
+    error: row.error,
+    seconds: num(row.seconds),
+    costs: runSummary(row).costs,
+    startedAt: iso(row.startedAt),
+    finishedAt: iso(row.finishedAt),
+    settings: row.settings,
+    detail: row.detail ?? {},
+    blobs: Object.keys(row.blobs ?? {}),
+  }
+}
+
+/** The digest of a blob a run's row names; null when it names none by that name, or there is no such run. */
+export async function studyRunBlobDigest(db: DB, orgId: string, id: string, name: string): Promise<string | null> {
+  const row = await db.get<{ digest: string | null }>(
+    `SELECT blobs ->> $3 AS digest FROM study_runs WHERE org_id = $1 AND id = $2`,
+    [orgId, id, name],
+  )
+  return row?.digest ?? null
 }
 
 /**

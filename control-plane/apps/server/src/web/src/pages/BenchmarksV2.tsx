@@ -5,32 +5,88 @@
  * draft, and each picked session runs under each, and under the baseline.
  *
  * It shares what it can with Benchmarks (`pages/benchmarks/parts.tsx`, the
- * range and signal pickers), which stays as it is until this works out.
- * Owners and admins only, as the server decides. Every page is a URL:
+ * range and signal pickers, a result's replay sections), which stays as it is
+ * until this works out. Owners and admins only, as the server decides. Every
+ * page is a URL, and opening one pushes a history entry, so Back returns:
  *
- *   /benchmarks-v2               the studies
- *   /benchmarks-v2?study=<id>    one study
+ *   /benchmarks-v2                              the studies
+ *   /benchmarks-v2?study=<id>                   one study
+ *   /benchmarks-v2?study=<id>&session=<id>      one of its sessions, with its run under each config
+ *   /benchmarks-v2?study=<id>&run=<srun id>     one run
  */
 import { useEffect, useState } from 'react'
+import { RunPage } from './studies/RunPage'
+import { SessionPage } from './studies/SessionPage'
 import { StudyList } from './studies/StudyList'
 import { StudyPage } from './studies/StudyPage'
 
-const studyOfUrl = () => new URLSearchParams(window.location.search).get('study')
+interface Place {
+  study: string | null
+  session?: string | null
+  run?: string | null
+}
+
+function placeOfUrl(): Place {
+  const q = new URLSearchParams(window.location.search)
+  return { study: q.get('study'), session: q.get('session'), run: q.get('run') }
+}
+
+function urlOf(p: Place): string {
+  const q = new URLSearchParams()
+  if (p.study) q.set('study', p.study)
+  if (p.session) q.set('session', p.session)
+  if (p.run) q.set('run', p.run)
+  const s = q.toString()
+  return s ? `/benchmarks-v2?${s}` : '/benchmarks-v2'
+}
 
 export function BenchmarksV2() {
-  const [study, setStudy] = useState<string | null>(studyOfUrl)
+  const [place, setPlace] = useState<Place>(placeOfUrl)
 
   useEffect(() => {
-    const onPop = () => setStudy(studyOfUrl())
+    const onPop = () => setPlace(placeOfUrl())
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
 
-  function go(next: string | null) {
-    setStudy(next)
-    window.history.pushState({}, '', next ? `/benchmarks-v2?study=${encodeURIComponent(next)}` : '/benchmarks-v2')
+  function go(next: Place) {
+    setPlace(next)
+    window.history.pushState({}, '', urlOf(next))
     window.scrollTo(0, 0)
   }
 
-  return study ? <StudyPage id={study} onBack={() => go(null)} /> : <StudyList onOpen={go} />
+  const home = () => go({ study: null })
+  if (place.run) {
+    return (
+      <RunPage
+        id={place.run}
+        onBenchmarks={home}
+        onStudy={(study) => go({ study })}
+        onSession={(study, session) => go({ study, session })}
+      />
+    )
+  }
+  const study = place.study
+  if (study && place.session) {
+    return (
+      <SessionPage
+        study={study}
+        session={place.session}
+        onBenchmarks={home}
+        onStudy={() => go({ study })}
+        onRun={(run) => go({ study, run })}
+      />
+    )
+  }
+  if (study) {
+    return (
+      <StudyPage
+        id={study}
+        onBack={home}
+        onSession={(session) => go({ study, session })}
+        onRun={(run) => go({ study, run })}
+      />
+    )
+  }
+  return <StudyList onOpen={(id) => go({ study: id })} />
 }

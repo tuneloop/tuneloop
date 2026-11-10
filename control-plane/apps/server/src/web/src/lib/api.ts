@@ -1363,8 +1363,44 @@ export interface StudySession {
   touched: number | null
   prep: 'queued' | 'running' | 'ok' | 'failed'
   prepError: string | null
-  /** Each config's run's status, by config id. */
-  runs: Record<string, string>
+  /** Each config's run, by config id. */
+  runs: Record<string, StudyRunSummary>
+}
+
+/** A session's run under one config. */
+export interface StudyRunSummary {
+  id: string
+  status: string
+  /** Why it stopped; an error's is its error. */
+  reason: string | null
+  seconds: number | null
+  /** The candidate's calls, and the simulated user's and environment agent's together. */
+  costs: { agent: number; support: number }
+  /** How many times the harness ran. */
+  agentRuns: number
+}
+
+/** One run, for its page: what it ran, how it ended, and what it kept (`replay/cell.py`). */
+export interface StudyRunResult {
+  id: string
+  studyId: string
+  studyLabel: string
+  sessionId: string
+  /** The session's first prompt. */
+  title: string | null
+  repo: string | null
+  harness: string
+  config: Pick<StudyConfig, 'id' | 'role' | 'label' | 'servedAs'>
+  status: string
+  stoppedReason: string | null
+  error: string | null
+  seconds: number | null
+  costs: { agent: number; support: number }
+  startedAt: string | null
+  finishedAt: string | null
+  settings: StudySettings
+  detail: Record<string, unknown>
+  blobs: string[]
 }
 
 export interface StudyListItem {
@@ -1430,4 +1466,14 @@ export const studies = {
   },
   create: (input: NewStudy) => api.post<{ study: Study }>('/api/studies', input),
   cancel: (id: string) => api.post<{ cancelled: true }>(`/api/studies/${encodeURIComponent(id)}/cancel`),
+}
+
+export const studyRuns = {
+  get: (id: string) => api.get<{ run: StudyRunResult }>(`/api/study-runs/${encodeURIComponent(id)}`),
+  blob: (id: string, name: string) =>
+    api.get<TaskBlob>(`/api/study-runs/${encodeURIComponent(id)}/blob?name=${encodeURIComponent(name)}`),
+  transcript: (id: string) =>
+    api.get<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>(
+      `/api/study-runs/${encodeURIComponent(id)}/transcript`,
+    ),
 }

@@ -22,16 +22,14 @@
  * when the cell's own row names it, since the gateway cannot scope a read by
  * organization itself.
  */
-import { gunzipSync } from 'node:zlib'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { BlobsUnavailable, type BlobReader } from '@tuneloop/cp-config'
+import type { BlobReader } from '@tuneloop/cp-config'
 import {
   EFFORTS,
   HARNESSES,
   MAX_PARALLEL,
   RunRefused,
-  buildTranscript,
   canMineDatasets,
   cancelRun,
   cellBlobDigest,
@@ -41,10 +39,9 @@ import {
   startRuns,
   type DB,
   type RunUnchanged,
-  type SessionDoc,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
-import { MAX_BLOB_CHARS } from './tasks'
+import { blobText, readBlob, transcriptOf } from './blob-reads'
 import { parseOr400 } from './validate'
 
 export interface ReplayDeps {
@@ -140,28 +137,11 @@ export function registerReplayRoutes(app: FastifyInstance, deps: ReplayDeps): vo
     })
   }
 
-  /** A blob the cell's row names, read from the gateway; the reply sent when it can't be. */
+  /** A blob the cell's row names, read from the gateway; null once the reply is sent when it can't be. */
   async function cellBlob(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, name: string) {
     const v = viewer(request)
     const digest = canMineDatasets(v) ? await cellBlobDigest(deps.db, v.orgId, request.params.id, name) : null
-    if (!digest) {
-      await reply.code(404).send({ error: 'no such blob for this cell' })
-      return null
-    }
-    if (!deps.blobs) {
-      await reply.code(503).send({ error: "the gateway's blob store is not configured: set TUNELOOP_GATEWAY_URL" })
-      return null
-    }
-    try {
-      const bytes = await deps.blobs.read(digest)
-      if (!bytes) await reply.code(404).send({ error: 'the blob store no longer holds it' })
-      return bytes
-    } catch (err) {
-      if (!(err instanceof BlobsUnavailable)) throw err
-      request.log.warn({ err }, 'reading a blob from the gateway failed')
-      await reply.code(503).send({ error: `the gateway's blob store could not be read: ${err.message}` })
-      return null
-    }
+    return readBlob(deps.blobs, request, reply, digest, 'no such blob for this cell')
   }
 
   app.get<{ Params: { id: string } }>('/api/replay-cells/:id', async (request, reply) => {
@@ -176,20 +156,13 @@ export function registerReplayRoutes(app: FastifyInstance, deps: ReplayDeps): vo
     async (request, reply) => {
       const bytes = await cellBlob(request, reply, String(request.query.name ?? ''))
       if (!bytes) return
-      const text = bytes.toString('utf8')
-      return reply.send({
-        text: text.slice(0, MAX_BLOB_CHARS),
-        bytes: bytes.length,
-        truncated: text.length > MAX_BLOB_CHARS,
-      })
+      return reply.send(blobText(bytes))
     },
   )
 
   app.get<{ Params: { id: string } }>('/api/replay-cells/:id/transcript', async (request, reply) => {
     const bytes = await cellBlob(request, reply, 'transcript')
     if (!bytes) return
-    // The worker keeps the rebuilt document gzipped, as the gateway's own session blobs are.
-    const raw = bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes
-    return reply.send(buildTranscript(JSON.parse(raw.toString('utf8')) as SessionDoc))
+    return reply.send(transcriptOf(bytes))
   })
 }
