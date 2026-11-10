@@ -100,7 +100,9 @@ def test_what_changes_least_comes_first_and_the_session_lives_an_hour():
     simulator.next_step(m, "BEFORE", ["UP TO 1", "TO 2"], None, 0, ["RUN 1", "RUN 2"])
     seen = m.seen[0]
     assert [c.split(":")[-1].strip() for c in seen["context"]] == ["BEFORE", "UP TO 1", "TO 2", "RUN 1", "RUN 2"]
-    assert (seen["marks"], seen["hour"]) == ([0, 2, 4], frozenset({0, 2}))
+    assert seen["marks"] == [0, 2, 4]
+    # the re-run too: a session's agent run often outlasts 5 minutes, and then each decision wrote all of it again
+    assert seen["hour"] == frozenset({0, 2, 4})
     assert "RUN" not in seen["prompt"]
     assert seen["tool"]["name"] == "next_step"
 
