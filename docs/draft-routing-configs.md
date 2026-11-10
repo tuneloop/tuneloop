@@ -226,3 +226,10 @@ Where the code decided something this design did not say.
   environment agent's models explicitly. Both default to `cell.model` today
   (`cell.py`), and with a draft id there, their calls would be routed,
   classified and billed to the draft.
+
+All three are built in [studies.md](studies.md). A study's settings always
+name the simulated user's and the environment agent's models (the mining
+model by default). `createRoutingDraft` is split there into `draftBase`,
+`validateRoutingDraft` and `insertRoutingDraft`, so a study validates all its
+drafts before writing any. `build_draft` moved to core as
+`RoutingDraft::build`, for `router labels --drafts`.

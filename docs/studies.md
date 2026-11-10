@@ -1,6 +1,8 @@
 # Studies: a rule, the sessions it touches, and a run of each under each config
 
-Status (2026-11-09): design, not built. It covers pieces 2 and 3 of
+Status (2026-11-09): built on branch `studies`, off `draft-routing-configs`.
+See [Implementation notes](#implementation-notes) for the calls the design left
+open. It covers pieces 2 and 3 of
 [session-config-replay.md](session-config-replay.md), and piece 4 up to the
 run. Grading, judging and results (pieces 5 to 8) come later.
 
@@ -242,123 +244,26 @@ what has been spent.
 ## Storage: migration 049
 
 Gateway ledger, as datasets and replay runs are: the control plane creates the
-rows and the mining service works them. The migration is listed in
-`MIGRATIONS` (`crates/core/src/store.rs`).
+rows and the mining service works them. The migration is
+`migrations/049_studies.sql`, listed in `MIGRATIONS`
+(`crates/core/src/store.rs`). It holds:
 
-```sql
-create table if not exists studies (
-    org_id          text        not null,
-    id              text        not null,
-    label           text        not null,
-    -- As authored: {rules: [{match: {signal: [value]}, candidates: [model]}],
-    -- default: [model] | null}.
-    rule            jsonb       not null,
-    -- The published routing, frozen (routing_drafts.id). Every config is compared with it.
-    base_draft_id   text        not null,
-    -- Null: the base is the baseline. Otherwise the one model the baseline runs.
-    baseline_model  text,
-    sessions_wanted integer     not null check (sessions_wanted > 0),
-    -- On sessions.started_at, as tr_mineable_sessions takes them.
-    since           timestamptz,
-    until           timestamptz,
-    -- {parallel, grader, simulator, environment}: a replay run's, without effort.
-    settings        jsonb       not null,
-    -- selecting → running → done; failed; cancelled. Pieces 5 on add judging.
-    status          text        not null default 'selecting'
-                    check (status in ('selecting', 'running', 'done', 'failed', 'cancelled')),
-    short_reason    text,
-    error           text,
-    -- What labelling the picked sessions spent: router labels' spent_usd, summed.
-    select_cost_usd numeric     not null default 0,
-    attempts        integer     not null default 0,
-    claimed_at      timestamptz,
-    created_by      text        not null,
-    created_at      timestamptz not null default now(),
-    finished_at     timestamptz,
-    primary key (org_id, id),
-    foreign key (org_id, base_draft_id) references routing_drafts (org_id, id)
-);
-
--- What a study runs: the baseline and each combination.
-create table if not exists study_configs (
-    org_id   text not null,
-    study_id text not null,
-    id       text not null,
-    role     text not null check (role in ('baseline', 'candidate')),
-    -- Exactly one: a draft, or the one-model baseline's model.
-    draft_id text,
-    model    text,
-    -- {rules: [model per entry, in order], default: model | null}. Null for the baseline.
-    choice   jsonb,
-    label    text not null,
-    primary key (org_id, study_id, id),
-    foreign key (org_id, study_id) references studies (org_id, id) on delete cascade,
-    foreign key (org_id, draft_id) references routing_drafts (org_id, id),
-    check ((draft_id is null) <> (model is null))
-);
-
--- Every session a study picked, kept or not, so that none is picked twice.
-create table if not exists study_sessions (
-    org_id      text        not null,
-    study_id    text        not null,
-    session_id  text        not null,
-    -- Null until labelled.
-    kept        boolean,
-    -- Why it wasn't kept: untouched, or its start would not resolve.
-    dropped     text,
-    turns       integer,
-    touched     integer,
-    picked_at   timestamptz not null default now(),
-    labelled_at timestamptz,
-    primary key (org_id, study_id, session_id),
-    foreign key (org_id, study_id) references studies (org_id, id) on delete cascade
-);
-
--- A session's prep (`draft.draft` over its main thread): the two halves a
--- run reads, made by its first run, for every study that runs it.
-create table if not exists session_prep (
-    org_id     text        not null,
-    session_id text        not null,
-    version    integer     not null,
-    -- tr_session_snapshots.key: the start it is drafted against.
-    snapshot_key text      not null,
-    sandbox    jsonb       not null,
-    host       jsonb       not null,
-    test_cmd   text,
-    baseline   jsonb,
-    created_at timestamptz not null default now(),
-    primary key (org_id, session_id, version)
-);
-
--- One session run under one config, and what came of it: a cell's columns,
--- without a task.
-create table if not exists study_runs (
-    org_id          text        not null,
-    id              text        not null,
-    study_id        text        not null,
-    session_id      text        not null,
-    config_id       text        not null,
-    harness         text        not null,
-    status          text        not null default 'queued'
-                    check (status in ('queued', 'running', 'ok', 'error', 'cancelled')),
-    stopped_reason  text,
-    seconds         real,
-    agent_cost_usd  numeric,
-    replay_cost_usd numeric,
-    detail          jsonb       not null default '{}',
-    blobs           jsonb       not null default '{}',
-    error           text,
-    attempts        integer     not null default 0,
-    claimed_at      timestamptz,
-    created_at      timestamptz not null default now(),
-    started_at      timestamptz,
-    finished_at     timestamptz,
-    primary key (org_id, id),
-    unique (org_id, study_id, session_id, config_id),
-    foreign key (org_id, study_id) references studies (org_id, id) on delete cascade,
-    foreign key (org_id, study_id, config_id) references study_configs (org_id, study_id, id)
-);
-```
+- **`studies`**: the rule as authored, the base draft, the baseline's model
+  (null for the published routing), sessions wanted, the range, the run
+  settings, the status (`selecting` → `running` → `done`; `failed`;
+  `cancelled`), the shortfall, labelling spend, and the picking's lease.
+- **`study_configs`**: the baseline and each combination, each on a draft or
+  (the one-model baseline) a model, with what each entry took, a label and a
+  position.
+- **`study_sessions`**: every session picked, kept or not, with why it was
+  dropped (`untouched` or `no_start`, plus the detail), its turns and its
+  touched turns.
+- **`session_prep`**: a session's prep per version, shared by every study:
+  the snapshot key and the two halves. The row is its own claim (status,
+  lease, attempts), as a session snapshot's is.
+- **`study_runs`**: one per kept session and config, with a cell's result
+  columns (status, why it stopped, seconds, costs, detail, blobs) and its
+  lease.
 
 ## Control plane
 
@@ -497,6 +402,68 @@ Test first throughout.
 - **A rule's candidate is one model,** not a fallback list.
 - **A study can set the default** too. Keeping the base's default behind the
   candidate is my call; the reason is above.
+
+## Implementation notes
+
+Where the code decided something this design did not say.
+
+- **Where things live.**
+  - The control plane: `packages/store/src/studies.ts`, `study-rule.ts`
+    and `signal-filters.ts`, and `apps/server/src/routes/studies.ts`.
+  - Mining: `mining/src/tuneloop_mining/study/` (`db.py`, `pick.py`,
+    `prep.py`, `run.py`), with `worker.prep_one` and
+    `worker.start_resolver` beside the task stages.
+  - The UI: `web/src/pages/BenchmarksV2.tsx` and `pages/studies/`.
+- **`study-rule.ts` is the one expansion.** The dialog imports it
+  (`web/src/lib/study-rule.ts`, as `replay-rules` is shared), so the preview,
+  the checks and the estimate are the server's own.
+- **Configs over the cap** are counted after the combination equal to the
+  base is dropped.
+- **"Equal to the base" is block equality**: the same default and the same
+  rules, matches compared as sets. An entry added with the model the default
+  would have picked anyway is a config. Its runs touch nothing, so picking
+  never keeps a session for it alone.
+- **With a one-model baseline, a combination equal to the base runs on the
+  base draft.** No second, identical draft is made.
+- **With no config but the base** (a one-model baseline against the published
+  routing alone), every labelled turn counts as touched, since the comparison
+  is the whole routing against one model.
+- **Drafts are labelled** `<study> · <config>`, and the base
+  `<study> · published routing`. A failed or finished study keeps its drafts.
+  Only cancelling retires them.
+- **Picking** labels 5 sessions at a time. Once the study has its sessions,
+  the rest of a batch is handed back unlabelled (`db.unpick`), so it isn't
+  counted as dropped. Kept sessions can't exceed the wanted count.
+- **Run ids** are the (study, session, config) hashed, so keeping a session
+  twice queues nothing new.
+- **The prep is its own claimable row**, so the mining worker's and the
+  replay loop's sandbox caps (`_SANDBOXES`, in both `db.py`s) and both busy
+  guards count preps and study runs. A prep waiting on another worker's
+  session snapshot is handed back without spending an attempt.
+- **A prep's task id is `ses:<session id>`**, so `replay_task_prep` (tests
+  and baseline) and `replay_env_cache` (the environment agent's decisions)
+  serve every run of a session unchanged.
+- **`cell.run` takes `task`, `limits` and `renew`.** Replay cells pass none
+  and keep `TASK_LIMITS` (8 runs, 30 minutes, 3 hours, graded). Study runs
+  pass the prep, `SESSION_LIMITS` (one run per user turn, 2 hours a run, a
+  24-hour sandbox, no task grader) and their own lease, `STUDY_RUN_LEASE_S`
+  (4 hours). Effort is the harness's own, since the settings carry none.
+- **Closing** happens in the replay loop's pass (`db.close_studies`). The
+  queued runs of a session whose prep failed for good, and runs whose last
+  attempt stopped without finishing, become errors. A study that is done
+  picking with no run left becomes `done`.
+- **The estimate's total** sums the parts with a mean, so before any replay it
+  is the sessions' own cost, said as such.
+- **Readiness** (`unready`, and a 409 on create): something published that
+  routes, a classifier, a sandbox setup with the mining model and its key, and
+  an installed GitHub App.
+- **Checked in a browser** against a local control plane, with a stub
+  validator and seeded rows: the New study dialog (entries, the default,
+  preview, estimate, create), the study page with picked sessions, preps and
+  runs in every state, and Cancel.
+- **Not run yet:** a study against a real gateway, sandbox and models. The
+  picking, prep and run code is covered by Postgres-backed tests with scripted
+  labelling, sandboxes and harnesses. The Docker cell tests run in CI.
 
 ## Out of scope
 

@@ -1,9 +1,12 @@
 # Session config replay
 
-Status (2026-11-09): proposal. An alternative to mining tasks and replaying
-them one model at a time. Pieces 0 and 1 are designed, for implementation
-on branch `tierless-routing`: [tierless-routing.md](tierless-routing.md) and
-[draft-routing-configs.md](draft-routing-configs.md).
+Status (2026-11-09): an alternative to mining tasks and replaying them one
+model at a time.
+
+- Pieces 0 and 1 are built: [tierless-routing.md](tierless-routing.md) and
+  [draft-routing-configs.md](draft-routing-configs.md).
+- Pieces 2 and 3, and piece 4 up to the run, are built as studies:
+  [studies.md](studies.md).
 
 ## Idea
 
