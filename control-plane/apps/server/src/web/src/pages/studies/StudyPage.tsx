@@ -95,7 +95,7 @@ export function StudyPage({ id, onBack }: { id: string; onBack: () => void }) {
         facts={[
           ruleText(study.rule),
           study.baselineModel ? `baseline ${shortModel(study.baselineModel)}` : 'baseline: the published routing',
-          `sessions started ${rangeText(study.since, study.until)}`,
+          rangeText(study.since, study.until),
           `created ${day(study.createdAt)}`,
         ]}
         actions={
@@ -141,10 +141,11 @@ export function StudyPage({ id, onBack }: { id: string; onBack: () => void }) {
               </tr>
             </thead>
             <tbody>
-              {study.configs.map((c) => (
+              {study.configs.map((c, i) => (
                 <tr key={c.id} className="[&:last-child>td]:border-b-0">
                   <td className={td}>
-                    {c.role === 'baseline' ? <span className="mr-2 font-medium">Baseline</span> : null}
+                    {/* The number the sessions table heads this config's runs with. */}
+                    <span className="mr-2 font-medium">{c.role === 'baseline' ? 'Baseline' : `#${i}`}</span>
                     <span className={cn(c.role === 'baseline' && 'text-muted-fg')}>{c.label}</span>
                   </td>
                   <td className={cn(td, 'font-mono text-[12.5px] text-muted-fg')}>{c.servedAs}</td>

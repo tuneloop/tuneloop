@@ -348,8 +348,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         ) : null}
 
         <TileGrid>
-          <Tile label="Configs" value={configs} sub="the baseline included" />
-          <Tile label="Runs" value={estimate?.runs ?? 0} sub="sessions × configs" />
+          <Tile label="Runs" value={estimate?.runs ?? 0} sub={`sessions × ${plural(configs, 'config')}`} />
           <Tile
             label="Agents"
             value={estimate?.agentsUsd != null ? money(estimate.agentsUsd) : '—'}
@@ -364,7 +363,9 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             label="Total"
             tone="primary"
             value={estimate?.totalUsd != null ? `~${money(estimate.totalUsd)}` : '—'}
-            sub="estimated"
+            sub={
+              estimate?.supportUsd == null && estimate?.agentsUsd != null ? 'the agents alone, for now' : 'estimated'
+            }
           />
         </TileGrid>
       </div>

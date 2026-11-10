@@ -190,7 +190,9 @@ export interface StudyEstimate {
 /**
  * What a study will cost, before it runs: every run (sessions × configs, the
  * baseline included) costs a mean session's own, plus replay's support agents
- * and grading per cell. A part with no mean is left out, and so is the total.
+ * and grading per cell. A part with no mean is left out of the total, which
+ * is null only with neither: before any replay, the sessions' own cost is the
+ * estimate.
  */
 export function studyEstimate(input: {
   meanSessionUsd: number | null
@@ -205,6 +207,6 @@ export function studyEstimate(input: {
   const perRun =
     input.gradeUsd === null && input.replayUsd === null ? null : (input.gradeUsd ?? 0) + (input.replayUsd ?? 0)
   const supportUsd = perRun === null ? null : perRun * runs
-  const totalUsd = agentsUsd === null || supportUsd === null ? null : agentsUsd + supportUsd
+  const totalUsd = agentsUsd === null && supportUsd === null ? null : (agentsUsd ?? 0) + (supportUsd ?? 0)
   return { runs, agentsUsd, supportUsd, totalUsd }
 }

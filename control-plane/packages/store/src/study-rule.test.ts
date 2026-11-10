@@ -197,12 +197,19 @@ describe('the estimate', () => {
     })
   })
 
-  it('leaves out what it has no mean for', () => {
+  it('leaves out what it has no mean for, and totals what it has', () => {
     expect(studyEstimate({ meanSessionUsd: null, sessions: 10, configs: 3, gradeUsd: null, replayUsd: null })).toEqual({
       runs: 30,
       agentsUsd: null,
       supportUsd: null,
       totalUsd: null,
+    })
+    // No replay yet to take the support agents' means from: the sessions' own cost is the estimate.
+    expect(studyEstimate({ meanSessionUsd: 2, sessions: 10, configs: 3, gradeUsd: null, replayUsd: null })).toEqual({
+      runs: 30,
+      agentsUsd: 60,
+      supportUsd: null,
+      totalUsd: 60,
     })
   })
 })
