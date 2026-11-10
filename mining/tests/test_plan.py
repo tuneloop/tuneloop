@@ -774,6 +774,32 @@ def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):
     assert [s["tool"] for s in later["before"]] == ["Agent"], "its own worktree's edits stay off the checkout"
 
 
+def test_a_whole_session_leaves_out_an_isolated_subagents_calls_and_says_so(tmp_path):
+    """A study's session (`skip`): the whole main thread is the task, so a subagent in a worktree of its own is in
+    it. Its calls are left out and listed, and the rest replays."""
+    repo, commits = tiny_repo(tmp_path)
+    doc = session(
+        [
+            raw_call("c1", "Agent", "task_spawn", {"isolation": "worktree"}, "done", 2),
+            raw_call("c2", "Write", "file_write", {"file_path": "/r/x", "content": ""}, "ok", 3),
+            raw_call("c3", "Write", "file_write", {"file_path": "/r/y", "content": "y\n"}, "ok", 4),
+        ],
+        [user("r1", 1), said("c1", 2), said("c2", 3, agent="ag1"), said("c3", 4)],
+        subagents=[{"agentId": "ag1", "toolUseId": "c1"}],
+    )
+    p = plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]), skip=True)
+    assert "drop" not in p
+    assert [(s["tool"], s.get("path")) for s in p["task"]] == [("Agent", None), ("Write", "/r/y")]
+    assert p["skipped"] == [
+        {
+            "turn": 1,
+            "agent": "ag1",
+            "tool": "Write",
+            "why": "a subagent in a worktree of its own, which the wire doesn't place",
+        }
+    ]
+
+
 # --- Codex: the calls in its `exec` programs ---------------------------------
 
 CODEX = plan.Context(source="codex", cwd="/r")
@@ -940,3 +966,22 @@ def test_a_codex_program_run_whole_that_types_into_a_command_is_still_dropped(tm
     )
     assert "input" in whole["drop"], "a program left whole: its source says what it types"
     assert "drop" not in planned(whole='await tools.write_stdin({session_id: 1, chars: ""})')
+
+
+def test_a_whole_session_leaves_out_the_codex_calls_its_replay_cant_take_and_runs_the_rest(tmp_path):
+    """A study's session (`skip`): a call a task would be dropped for is left out, with why. A program run whole
+    that types into a command is left out whole: its calls are one step."""
+    repo, commits = tiny_repo(tmp_path)
+    typing = 'await tools.exec_command({cmd: "python3 -i"})\nawait tools.write_stdin({session_id: 1, chars: "q\\n"})'
+    made = [
+        {**raw_call("e1:0", "exec_command", "other", {"_raw": "{cmd}"}, "", 2), "parentId": "e1"},
+        raw_call("e2", "exec_command", "shell", {"cmd": "ls"}, "", 3),
+        raw_call("e3", "exec", "other", typing, "", 4),
+        raw_call("e4", "exec_command", "shell", {"cmd": "make"}, "", 5),
+    ]
+    doc = session(made, [user("r1", 1), said("e1", 2), said("e2", 3), said("e3", 4), said("e4", 5)], source="codex")
+    p = plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]), skip=True)
+    assert "drop" not in p
+    assert [s["command"] for s in p["task"]] == ["ls", "make"]
+    assert [(s["tool"], s["turn"]) for s in p["skipped"]] == [("exec_command", 1), ("exec", 1)]
+    assert "computes its input" in p["skipped"][0]["why"] and "input" in p["skipped"][1]["why"]

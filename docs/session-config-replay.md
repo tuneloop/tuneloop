@@ -23,8 +23,8 @@ model at a time.
 
 ## What changes from today
 
-- **Gone:** task mining. No segmenting sessions into tasks, no snapshot per
-  task, no references per task.
+- **Gone:** task mining. No segmenting sessions into tasks, and no snapshot
+  per task. Each session gets one reference instead (below).
 - **Gone:** drift between the mined task's labels and what the router
   labels and does online.
 - **Kept:** the sandbox, the environment agent, the simulated user, the
@@ -43,6 +43,16 @@ model at a time.
   one more config, graded and judged like the candidates. This replaces "the
   original is re-run fresh, and candidates are compared with that re-run".
   See [session-grading.md](session-grading.md).
+  - The patch is rebuilt by replaying the session's calls from its start, as
+    task mining's snapshot stage replays a task's ([studies.md](studies.md),
+    "The session's reference"). It is a patch per worktree or branch the
+    session changed, each labelled by where it was made and what it was
+    diffed from, and runs are graded against all of it.
+- **Gates are flags, never drops.** Every kept session is run. Each
+  condition that drops a task in task mining (reads or edits that don't fit
+  the start, diverged steps, unlanded lines, a call the replay can't take)
+  is recorded on the session, so we learn how often each happens over whole
+  sessions.
 - **The router runs live.** The classifier labels the replayed trajectory,
   and models are picked from a candidate config, never pinned.
 - **Routing is tier-free.** Rules name model lists and rank comes from price,
@@ -92,8 +102,8 @@ model at a time.
    also names its baseline and its sessions.
 3. **Session selection:** label candidate sessions with the classifier and
    keep those the rule touches.
-4. **Session runs:** a run per session and config, plus the fresh re-run of
-   the baseline.
+4. **Session runs:** a run per session and config, the baseline included,
+   and the session's reference from its prep.
    - The sandbox starts at the session's start.
    - The harness runs the whole session, driven by the simulated user.
    - The environment agent works as today.

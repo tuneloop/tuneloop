@@ -362,7 +362,8 @@ def prep_one(
 ) -> str:
     """A study's kept session prepped (`study/prep.py`): its session snapshot,
     then `draft.draft` over its whole main thread against it, kept as the
-    halves its runs read. A log line."""
+    halves its runs read, then its reference, replayed from the snapshot. A
+    replay that doesn't finish fails the prep, to be tried again. A log line."""
     model_of = model_of or model_for_setup
     name = f"session prep {job.org_id} {job.session_id}"
 
@@ -431,12 +432,25 @@ def prep_one(
             started=started,
             blobs=blobs,
         )
+        reference = study_prep.reference(
+            doc,
+            cand,
+            openings,
+            start,
+            provider,
+            ref,
+            have=[start.commit, *tips.values()],
+            blobs=blobs,
+            labels={"tuneloop.dev/org": job.org_id},
+        )
+    except snapshot.RunError as e:
+        return fail(f"its replay did not finish: {e}")
     except (SpanError, ModelError) as e:
         return fail(str(e))
     except Exception as e:
         return fail(f"{type(e).__name__}: {e}")
     if not study_db.finish_prep(
-        conn, job, status="ok", snapshot_key=session_key, sandbox=sandbox, host=host, error=None
+        conn, job, status="ok", snapshot_key=session_key, sandbox=sandbox, host=host, error=None, reference=reference
     ):
         return f"{name}: lost its lease"
     return f"{name}: ok"

@@ -207,6 +207,9 @@ two loops the way task mining and replay split today:
     (`replay_task_prep` for the tests and their baseline, `replay_env_cache`
     for the environment agent's decisions) then serve every run of the
     session unchanged.
+  - Its reference, below, made last. A replay that can't finish (a sandbox
+    failure, `snapshot.RunError`) fails the prep, which is tried again, as
+    any prep failure is.
 - **The run** is the cell, with the session's prep in place of a frozen task:
   - no history, since it starts where the session started;
   - the session's own harness (`sessions.source`);
@@ -231,15 +234,77 @@ two loops the way task mining and replay split today:
   Per-run files are written as today. The candidate makes its own worktrees,
   branches and commits.
 
-**Not used by studies:** task snapshots (`tr_snapshots`, `snapshot.run`), the
-driver (`driver.py`) and the planner's steps (`plan.py`), `start_gate` and
-`unlanded`, per-task packs (`image.needs_pack`), segmenting, and mining's
-verify, fix and freeze stages.
+### The session's reference
+
+What a run is graded against (the user, 2026-11-10): the prod session's own
+changes, rebuilt by replaying its calls. It replaces comparing each run with
+a fresh re-run of the original. The prep (`study/prep.py`'s `reference`)
+runs task mining's snapshot step over the **whole main thread**:
+
+- `build_plan` over the span the prep already drafts, from its first turn to
+  its last, from the session's start. Every call replays in order: shell
+  commands with their `cd`s, worktrees, edits and reads, so each edit lands
+  in the directory the session made it in.
+- `image.needs_pack` and `snapshot.run` from the session snapshot. There is
+  no "before" phase: the session starts where the snapshot does. Nothing is
+  snapshotted after the replay (`task_image=False`), because a run starts
+  from the session snapshot.
+- `snapshot.verdict` with no task type: **a patch per checkout the calls
+  changed** (the user, 2026-11-10, on the ticket: a developer often makes a
+  worktree or branch per change, and a dropped worktree would mis-grade every
+  run of the session). The driver writes one per changed checkout
+  (`write_patches`: `patch-<n>.patch`, labelled in `task.json`'s `patches`),
+  the most changed first. Each is labelled by where it was made (its
+  checkout, its branch) and what it was diffed from: `start`, where the
+  checkout stood when the session started (`base`, its HEAD then), or
+  `made`, the commit a worktree the session made was made at. Each has its
+  files and its own landing evidence (`snapshot.evidence`). Patches are kept
+  whatever the session's labels; task mining keeps one only for its code
+  types, of one checkout, and is unchanged. A session that changed nothing
+  gets an empty reference saying why (`empty`). Several repos are left for
+  later.
+
+Each patch goes to the blob store. `session_prep.reference` (migration 050)
+keeps `{patches: [{checkout, branch, from, base, files, patch_blob,
+evidence, files_without_evidence}], empty, flags, summary}`, the summary as
+`tr_snapshots` keeps it (steps by kind and status, first divergences,
+seconds). The run's own patch (`changes.py pick`) gets the same change with
+the grading work.
+
+**Gates are flags, never drops.** Every kept session is run. Each condition
+that drops a task is recorded as a flag `{kind, why, …}`, with what it found:
+
+- `misfit`: the session's own reads or edits that don't fit the tree before
+  it wrote the file (`start_gate`'s), in any checkout the replay saw, with
+  the steps;
+- `diverged`: its own steps that diverged in any of its checkouts, with the
+  steps;
+- `unlanded`: too few of its changed lines, over every patch, are in a
+  commit within 14 days (`unlanded`), with the share and the line count;
+- `unreplayable`: calls the plan can't replay, which `build_plan(…,
+  skip=True)` leaves out and lists rather than dropping the session: some
+  Codex programs and calls (`_unread`, `write_stdin` that types input), and
+  the calls of a subagent in a worktree of its own. The rest still replays.
+- `still_wrong` and `start_missing`, task mining's other start gates, can't
+  fire with nothing before the session, but are kept as flags if they do.
+
+A flag lists at most 12 steps. Task mining's `start_gate`, reasons and drops
+are unchanged; `verdict` returns the same flags for a task and drops it on
+any.
+
+**Baseline from task snapshots in prod:** 63 ok, 36 dropped (14 misfit, 9
+unlanded, 7 diverged, 4 still wrong, the rest unreplayable calls). The 18
+start failures came from replaying the steps before a task, which a whole
+session doesn't have, so they should be rarer here. The flags will show it.
+
+**Not used by studies:** task snapshots (`tr_snapshots`, the snapshot taken
+between the phases), per-task spans and segmenting, and mining's verify, fix
+and freeze stages.
 
 - Far fewer images are kept, which shrinks the snapshot-retention follow-up.
-- Rebuilding the session's git state was most of the driver's work, and most
-  of the gaps in [replay-git-gaps.md](replay-git-gaps.md). Section 3 of that
-  doc, the candidate's run, still applies.
+- The driver and the planner are used once per session, for the reference.
+  Section 3 of [replay-git-gaps.md](replay-git-gaps.md), the candidate's run,
+  still applies.
 - These stages stay in the code for the Benchmarks tab, which keeps working
   as it does. Nothing is deleted here.
 
@@ -276,8 +341,12 @@ rows and the mining service works them. The migration is
   dropped (`untouched` or `no_start`, plus the detail), its turns and its
   touched turns.
 - **`session_prep`**: a session's prep per version, shared by every study:
-  the snapshot key and the two halves. The row is its own claim (status,
-  lease, attempts), as a session snapshot's is.
+  the snapshot key, the two halves and (migration 050) its reference, a
+  patch per checkout, with its flags. The row is its own claim (status, lease, attempts), as a
+  session snapshot's is. Prep version 2 added the reference, so a session
+  kept by a live study is prepped again. A finished study's sessions keep
+  their version 1 prep and show no reference (the user, 2026-11-10: only
+  live studies' sessions are prepped).
 - **`study_runs`**: one per kept session and config, with a cell's result
   columns (status, why it stopped, seconds, costs, detail, blobs) and its
   lease.
@@ -322,8 +391,11 @@ Every query is scoped by organization. Making and cancelling a study need
   - its configs, each with its served id, its label, and the model each
     entry took;
   - its kept sessions, each with title (`first_prompt`), harness, repo,
-    start, turns, touched turns and its run under each config (id, status,
-    why it stopped, time, agent runs, and its agent and support costs);
+    start, turns, touched turns, its reference in brief (checkouts changed,
+    files across them, why it's empty, and each flag's kind and why; null
+    until a prep makes one)
+    and its run under each config (id, status, why it stopped, time, agent
+    runs, and its agent and support costs);
   - how many sessions were dropped, and why;
   - the spend so far, and the re-estimate.
 - **`POST /api/studies/:id/cancel`** marks the study `cancelled`, cancels its
@@ -336,6 +408,12 @@ Every query is scoped by organization. Making and cancelling a study need
   viewer's transcript. These are the replay-cell routes over `study_runs`,
   sharing their blob reading (`routes/blob-reads.ts`): a blob is read only
   when the run's own row names it.
+- **`GET /api/studies/:id/sessions/:session/reference`** returns a kept
+  session's reference from its latest prep: each patch's label, files and
+  evidence, and each flag with its detail; or `null` when that prep made
+  none (running, failed, or from before references). It is a 404 for a
+  session the study didn't keep. **`…/reference/patches/:n`** reads the nth
+  patch as text, when the prep names one.
 
 ### Pages
 
@@ -397,7 +475,8 @@ as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
   first.
 - **Sessions,** the kept ones: Session (its first prompt, linking to the
   Sessions drawer), Harness, Repo, Started, Turns, Touched (as a count and as
-  exposure), and a status per config. Beneath: how many were dropped, by
+  exposure), Prep, Reference (each flag as a pill, its why on hover; else the
+  file count and checkouts, or "no changes"), and a status per config. Beneath: how many were dropped, by
   reason.
 - **Cancel.**
 
@@ -405,6 +484,12 @@ as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
 
 - **Header:** the session's first prompt, its harness, repo, start, touched
   turns and prep, and a link to the original in the Sessions view.
+- **Reference** (`pages/studies/Reference.tsx`): the checkouts changed, the
+  files and the replay's steps, divergences and time; each flag, headed by
+  what it means, with its steps or calls as a table; then each checkout's
+  patch: its checkout, branch, what it was diffed from, files and landed
+  share, the files no commit holds, and the diff (`DiffView`). Or why there
+  is none.
 - **Runs:** a row per config, the baseline first: status, why it stopped,
   agent runs, time, and agent and support costs. A row opens its run.
 

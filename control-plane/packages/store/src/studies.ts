@@ -89,8 +89,71 @@ export interface StudySession {
   /** Its prep (the session snapshot and what its runs read): queued until the mining service takes it up. */
   prep: 'queued' | 'running' | 'ok' | 'failed'
   prepError: string | null
+  /**
+   * What its prep's reference holds, as the study page marks it: how many checkouts its calls changed and files
+   * across them, why it is empty, and its flags. Null until a prep that made one.
+   */
+  reference: {
+    checkouts: number
+    files: number
+    empty: string | null
+    flags: Array<Pick<StudyFlag, 'kind' | 'why'>>
+  } | null
   /** Each config's run, by config id. */
   runs: Record<string, StudyRunSummary>
+}
+
+/**
+ * A gate that would drop a task, met by a whole session and recorded, never
+ * acted on (`snapshot.verdict`): `misfit`, `diverged`, `unlanded`,
+ * `unreplayable`, `still_wrong` or `start_missing`, with what it found.
+ */
+export interface StudyFlag {
+  kind: string
+  why: string
+  /** The steps it found (misfit, diverged): at most twelve. */
+  steps?: Array<{ n: number | string; turn: number; kind: string; path?: string; command?: string; why?: string }>
+  /** The calls left out (unreplayable). */
+  calls?: Array<{ turn: number; agent: string; tool: string; why: string }>
+  /** The files still wrong (still_wrong). */
+  files?: string[]
+  /** The landed share and the changed lines it is of (unlanded). */
+  kept?: number | null
+  lines?: number | null
+}
+
+/**
+ * One checkout's patch in a session's reference: where it was made and what
+ * it was diffed from. The patch itself is read by itself, by its place.
+ */
+export interface StudyReferencePatch {
+  /** The checkout, as on the developer's machine: where the session started, or a worktree it worked in. */
+  checkout: string
+  /** Its branch when the replay ended (or when last changed, for a worktree removed); null when detached. */
+  branch: string | null
+  /** `start`: diffed from where it stood when the session started; `made`: from the commit a worktree was made at. */
+  from: 'start' | 'made'
+  /** That commit: its HEAD at the session's start, or the commit the worktree was made at. */
+  base: string | null
+  files: string[]
+  /** How much of the patch a commit also holds (`kept` of `lines`), or why that couldn't be checked. */
+  evidence: { kept: number | null; lines?: number; why?: string } | null
+  filesWithoutEvidence: string[]
+}
+
+/**
+ * A kept session's reference, for its page: the prod session's own changes,
+ * rebuilt by replaying its whole main thread from where it started, as a
+ * patch per checkout its calls changed (the most changed first). What a run
+ * is graded against, all of it.
+ */
+export interface StudySessionReference {
+  patches: StudyReferencePatch[]
+  /** Why there is no patch: its calls changed nothing. Null when there is one. */
+  empty: string | null
+  flags: StudyFlag[]
+  /** The replay: steps by kind and status, its first divergences, how long it took. */
+  summary: Record<string, unknown>
 }
 
 /** A session's run under one config, as the study and session pages list it. */
@@ -514,6 +577,17 @@ export async function listStudies(db: DB, orgId: string): Promise<StudyListItem[
   return rows.map(listItem)
 }
 
+/**
+ * The latest prep of the kept session `x` (`study_sessions`), as `p`: shared
+ * by every study that runs the session, and made again under a newer prep
+ * version, which only the mining service knows.
+ */
+const LATEST_PREP = `LEFT JOIN LATERAL (
+           SELECT status, error, reference FROM session_prep sp
+            WHERE sp.org_id = x.org_id AND sp.session_id = x.session_id
+            ORDER BY sp.version DESC LIMIT 1
+         ) p ON true`
+
 /** One study, with its configs, its kept sessions and their runs; undefined for one the organization doesn't have. */
 export async function readStudy(db: DB, orgId: string, id: string): Promise<Study | undefined> {
   const row = await db.get<StudyRow>(`SELECT ${STUDY_COLUMNS} ${STUDY_FROM} WHERE s.org_id = $1 AND s.id = $2`, [
@@ -548,20 +622,23 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       touched: number | null
       prep: StudySession['prep']
       prepError: string | null
+      reference: StudySession['reference']
     }>(
-      // The session's latest prep: shared by every study that runs it, and
-      // made again under a newer prep version, which only the mining service
-      // knows.
+      // Its flags without their detail, which the session's own page reads.
       `SELECT x.session_id AS "sessionId", s.first_prompt AS title, s.source AS harness, s.repo,
               s.started_at AS "startedAt", x.turns, x.touched,
-              coalesce(p.status, 'queued') AS prep, p.error AS "prepError"
+              coalesce(p.status, 'queued') AS prep, p.error AS "prepError",
+              CASE WHEN p.reference IS NOT NULL THEN jsonb_build_object(
+                'checkouts', jsonb_array_length(coalesce(p.reference -> 'patches', '[]')),
+                'files', (SELECT coalesce(sum(jsonb_array_length(coalesce(c -> 'files', '[]'))), 0)::int
+                            FROM jsonb_array_elements(coalesce(p.reference -> 'patches', '[]')) c),
+                'empty', p.reference -> 'empty',
+                'flags', coalesce((SELECT jsonb_agg(jsonb_build_object('kind', f -> 'kind', 'why', f -> 'why'))
+                                     FROM jsonb_array_elements(p.reference -> 'flags') f), '[]')
+              ) END AS reference
          FROM study_sessions x
          LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
-         LEFT JOIN LATERAL (
-           SELECT status, error FROM session_prep sp
-            WHERE sp.org_id = x.org_id AND sp.session_id = x.session_id
-            ORDER BY sp.version DESC LIMIT 1
-         ) p ON true
+         ${LATEST_PREP}
         WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept
         ORDER BY x.labelled_at, x.session_id`,
       [orgId, id],
@@ -716,6 +793,80 @@ export async function studyRunBlobDigest(db: DB, orgId: string, id: string, name
   const row = await db.get<{ digest: string | null }>(
     `SELECT blobs ->> $3 AS digest FROM study_runs WHERE org_id = $1 AND id = $2`,
     [orgId, id, name],
+  )
+  return row?.digest ?? null
+}
+
+/** What the mining service's prep keeps in `session_prep.reference` (`study/prep.py`). */
+interface StoredReference {
+  patches?: Array<{
+    checkout: string
+    branch?: string | null
+    from: 'start' | 'made'
+    base?: string | null
+    files?: string[]
+    evidence?: StudyReferencePatch['evidence']
+    files_without_evidence?: string[]
+    patch_blob?: string
+  }>
+  empty?: string | null
+  flags?: StudyFlag[]
+  summary?: Record<string, unknown>
+}
+
+const KEPT_SESSION = `FROM study_sessions x ${LATEST_PREP}
+  WHERE x.org_id = $1 AND x.study_id = $2 AND x.session_id = $3 AND x.kept`
+
+/**
+ * A kept session's reference, from its latest prep; null when that prep made
+ * none (it is running, failed, or is from before references), undefined when
+ * the study did not keep the session or the organization has no such study.
+ */
+export async function readStudySessionReference(
+  db: DB,
+  orgId: string,
+  studyId: string,
+  sessionId: string,
+): Promise<StudySessionReference | null | undefined> {
+  const row = await db.get<{ reference: StoredReference | null }>(`SELECT p.reference ${KEPT_SESSION}`, [
+    orgId,
+    studyId,
+    sessionId,
+  ])
+  if (!row) return undefined
+  const r = row.reference
+  if (!r) return null
+  return {
+    patches: (r.patches ?? []).map((c) => ({
+      checkout: c.checkout,
+      branch: c.branch ?? null,
+      from: c.from,
+      base: c.base ?? null,
+      files: c.files ?? [],
+      evidence: c.evidence ?? null,
+      filesWithoutEvidence: c.files_without_evidence ?? [],
+    })),
+    empty: r.empty ?? null,
+    flags: r.flags ?? [],
+    summary: r.summary ?? {},
+  }
+}
+
+/**
+ * The digest of one of a kept session's reference patches, by its place
+ * (`patches[n]`); null when there is none there, or the study did not keep
+ * the session.
+ */
+export async function studySessionPatchDigest(
+  db: DB,
+  orgId: string,
+  studyId: string,
+  sessionId: string,
+  n: number,
+): Promise<string | null> {
+  const row = await db.get<{ digest: string | null }>(
+    `SELECT p.reference -> 'patches' -> $4::int ->> 'patch_blob' AS digest ${KEPT_SESSION}`,
+    [orgId, studyId, sessionId, n],
   )
   return row?.digest ?? null
 }

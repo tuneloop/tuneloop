@@ -1,12 +1,16 @@
 """A kept session's prep (docs/studies.md, "From a kept session to its runs"):
-its session snapshot, made as task mining makes one, and `draft.draft` over
-its whole main thread, frozen into the halves a run reads. Real Postgres and
-git; a scripted sandbox and mining model."""
+its session snapshot, made as task mining makes one, `draft.draft` over its
+whole main thread, frozen into the halves a run reads, and its reference: the
+whole main thread replayed from the session snapshot. Real Postgres and git; a
+scripted sandbox and mining model."""
+
+import json
 
 import pytest
 
 from test_db import URL, conn, seed  # noqa: F401  (the schema fixture)
 from test_outside import Scripted as ScriptedModel
+from test_snapshot import Scripted as ScriptedDriver
 from test_worker import KEY_HEX, GitHub, document, mirrors, requested, stored, with_mining_model  # noqa: F401
 from tuneloop_mining import worker
 from tuneloop_mining.blobs import LocalBlobs
@@ -49,17 +53,50 @@ def talked(commit):
     return doc
 
 
+PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+HOME = "/Users/b/router"
+
+
+def replayed(records=(), patch=PATCH, files=("a.py",)):
+    """The driver's two phases for a whole session: nothing before it, then its calls, which changed the checkout
+    it started in (`patch`, labelled)."""
+    before = {
+        "log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+        "before.json": json.dumps({"cwd": HOME, "task_checkout": HOME}),
+        "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []}),
+    }
+    log = [json.dumps({"phase": "task"}), *(json.dumps({"in_task": True, **r}) for r in records)]
+    task = {
+        "log-task.jsonl": "\n".join(log) + "\n",
+        "task.json": json.dumps(
+            {
+                "checkout": HOME,
+                "start": {HOME: "t0"},
+                "patches": [
+                    {"checkout": HOME, "branch": "main", "from": "start", "base": "b" * 40, "files": list(files)}
+                    | {"file": "patch-0.patch"}
+                ],
+            }
+        ),
+        "reference.patch": patch,
+        "patch-0.patch": patch,
+    }
+    return ScriptedDriver([before, task])
+
+
 class Provider:
+    """The session snapshot is made in `box` (with network), the replay in `replay` (without)."""
+
     name = "docker"
 
-    def __init__(self, box):
-        self.box = box
+    def __init__(self, box, replay=None):
+        self.box, self.replay = box, replay or replayed()
 
     def start(self, image, *, network=False, limits=None, labels=None):
-        return self.box
+        return self.box if network else self.replay
 
 
-def prep_one(conn, root, tmp_path, box, model=None):  # noqa: F811
+def prep_one(conn, root, tmp_path, box, model=None, replay=None):  # noqa: F811
     job = study_db.claim_prep(conn, prep.VERSION)
     assert job is not None
     settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1", gateway_url="http://gw")
@@ -70,7 +107,7 @@ def prep_one(conn, root, tmp_path, box, model=None):  # noqa: F811
         GitHub(),
         LocalBlobs(tmp_path / "blobs"),
         ConfigKey.from_hex(KEY_HEX),
-        provider_of=lambda setup, key: Provider(box),
+        provider_of=lambda setup, key: Provider(box, replay),
         model_of=lambda setup, key, settings, dataset: model or ScriptedModel(),
     )
 
@@ -78,16 +115,32 @@ def prep_one(conn, root, tmp_path, box, model=None):  # noqa: F811
 def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main_thread(conn, mirrors, tmp_path):  # noqa: F811
     root, commit = mirrors
     kept_in_a_study(conn, commit, talked(commit))
-    box = Recorded()
-    line = prep_one(conn, root, tmp_path, box)
+    box, replay = Recorded(), replayed()
+    line = prep_one(conn, root, tmp_path, box, replay=replay)
     assert "ok" in line, line
-    assert box.snapshots == 1, "the session snapshot, and no task snapshot after it"
+    assert box.snapshots == 1, "the session snapshot"
+    assert replay.snapped == 0, "and no task snapshot after it: the session snapshot is the runs' image"
 
-    status, snapshot_key, sandbox, host = conn.execute(
-        "select status, snapshot_key, sandbox, host from session_prep where session_id = 's1' and version = %s",
+    status, snapshot_key, sandbox, host, reference = conn.execute(
+        "select status, snapshot_key, sandbox, host, reference from session_prep "
+        "where session_id = 's1' and version = %s",
         (prep.VERSION,),
     ).fetchone()
     assert status == "ok"
+    # Its reference: every call of its main thread replayed, from where the session started, with none before.
+    ran = json.loads(replay.files["/rerun/plan.json"])
+    assert (ran["phase"], ran["cwd"], [s["kind"] for s in ran["steps"]]) == ("task", HOME, ["read", "edit"])
+    (patch,) = reference["patches"]
+    assert LocalBlobs(tmp_path / "blobs").get(patch["patch_blob"]) == PATCH.encode()
+    assert {k: patch[k] for k in ("checkout", "branch", "from", "base", "files")} == {
+        "checkout": HOME,
+        "branch": "main",
+        "from": "start",
+        "base": "b" * 40,
+        "files": ["a.py"],
+    }
+    assert (reference["empty"], reference["flags"]) == (None, [])
+    assert reference["summary"]["steps"] == {"before": 0, "task": 2}
     made = conn.execute("select key, ref from tr_session_snapshots").fetchone()
     assert snapshot_key == made[0]
     # What a run starts from: the session snapshot, at the session's start, with no history above it.
@@ -105,6 +158,89 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
 
     # Prepped once, for every study that runs it.
     assert study_db.claim_prep(conn, prep.VERSION) is None
+
+
+def test_a_session_a_task_would_be_dropped_for_is_kept_with_each_gate_as_a_flag(conn, mirrors, tmp_path):  # noqa: F811
+    """A misfit read, a diverged step, unlanded lines and a call the replay can't take: each is recorded on the
+    prep, which is ok, so we learn how often each happens over whole sessions."""
+    root, commit = mirrors
+    doc = talked(commit)
+    # A subagent in a worktree of its own, after the edit: its Write is left out.
+    doc["events"] += [
+        {"kind": "assistant", "ts": "2025-10-29T10:00:12.000Z", "blocks": [{"type": "tool_use", "id": "c3"}]},
+        {
+            "kind": "assistant",
+            "agentId": "ag1",
+            "ts": "2025-10-29T10:00:13.000Z",
+            "blocks": [{"type": "tool_use", "id": "c4"}],
+        },
+    ]
+    doc["toolCalls"] += [
+        {
+            "id": "c3",
+            "name": "Agent",
+            "action": "task_spawn",
+            "input": {"isolation": "worktree", "prompt": "try it elsewhere"},
+            "result": {"raw": "done"},
+            "ts": "2025-10-29T10:00:12.000Z",
+        },
+        {
+            "id": "c4",
+            "name": "Write",
+            "action": "file_write",
+            "input": {"file_path": "/elsewhere/b.py", "content": "b = 1\n"},
+            "result": {"raw": "ok"},
+            "ts": "2025-10-29T10:00:13.000Z",
+        },
+    ]
+    doc["subagents"] = [{"agentId": "ag1", "toolUseId": "c3"}]
+    kept_in_a_study(conn, commit, doc)
+    # Ten lines no commit holds, and the session's first read not as the snapshot has the file.
+    unlanded = "diff --git a/n.py b/n.py\n--- /dev/null\n+++ b/n.py\n@@ -0,0 +1,10 @@\n" + "".join(
+        f"+n{i} = {i}\n" for i in range(10)
+    )
+    replay = replayed(
+        [
+            {"n": 0, "turn": 1, "kind": "read", "status": "diverged", "path": f"{HOME}/a.py", "why": "lines differ"},
+            {"n": 1, "turn": 2, "kind": "edit", "status": "ok", "path": f"{HOME}/a.py"},
+        ],
+        patch=unlanded,
+        files=("n.py",),
+    )
+    line = prep_one(conn, root, tmp_path, Recorded(), replay=replay)
+    assert "ok" in line, line
+
+    status, reference = conn.execute("select status, reference from session_prep").fetchone()
+    assert status == "ok"
+    assert [f["kind"] for f in reference["flags"]] == ["misfit", "diverged", "unlanded", "unreplayable"]
+    assert reference["flags"][0]["steps"] == [
+        {"n": 0, "turn": 1, "kind": "read", "path": f"{HOME}/a.py", "why": "lines differ"}
+    ]
+    assert reference["flags"][2]["lines"] == 10 and reference["flags"][2]["kept"] == 0
+    assert reference["flags"][3]["calls"] == [
+        {
+            "turn": 2,
+            "agent": "ag1",
+            "tool": "Write",
+            "why": "a subagent in a worktree of its own, which the wire doesn't place",
+        }
+    ]
+    assert [p["files"] for p in reference["patches"]] == [["n.py"]]
+    ran = json.loads(replay.files["/rerun/plan.json"])
+    assert [s["tool"] for s in ran["steps"]] == ["Read", "Edit", "Agent"], "the rest still replays"
+
+
+def test_a_replay_that_cannot_finish_fails_the_prep_to_be_tried_again(conn, mirrors, tmp_path):  # noqa: F811
+    """Not a gate: the sandbox broke, so nothing is known about the session yet."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    broken = ScriptedDriver([{"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n"}])
+    line = prep_one(conn, root, tmp_path, Recorded(), replay=broken)
+    assert "failed" in line
+    status, error, reference = conn.execute("select status, error, reference from session_prep").fetchone()
+    assert (status, reference) == ("failed", None)
+    assert "driver failed before the task" in error
+    assert study_db.claim_prep(conn, prep.VERSION) is not None, "tried again"
 
 
 def test_a_session_whose_start_cannot_be_placed_fails_its_prep_saying_why(conn, mirrors, tmp_path):  # noqa: F811

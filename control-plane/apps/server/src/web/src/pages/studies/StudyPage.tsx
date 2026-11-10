@@ -1,8 +1,8 @@
 /**
  * One study: what it is (its rule, baseline and range), how far it has got
  * (sessions picked of wanted, runs done, spend against the estimate), its
- * configs, and the sessions it kept with each config's run. A session opens
- * its page, and a run's status its run's. Read again while it is picking or
+ * configs, and the sessions it kept with their references' flags and each
+ * config's run. A session opens its page, and a run's status its run's. Read again while it is picking or
  * running. Grading, judging and results are later pieces
  * (docs/session-config-replay.md, 5 to 8).
  */
@@ -26,7 +26,7 @@ import {
   th,
   transient,
 } from '../benchmarks/parts'
-import { Fact, StudyStatusBadge, live, ruleText, runTone, shortModel } from './parts'
+import { Fact, StudyStatusBadge, flagName, live, ruleText, runTone, shortModel } from './parts'
 
 const DROPPED: Record<string, string> = {
   untouched: 'the rule changes none of their turns',
@@ -186,6 +186,7 @@ export function StudyPage({
                   <th className={th}>Started</th>
                   <th className={cn(th, 'text-right')}>Touched</th>
                   <th className={th}>Prep</th>
+                  <th className={th}>Reference</th>
                   {study.configs.map((c) => (
                     <th key={c.id} className={th} title={c.label}>
                       {c.role === 'baseline' ? 'Baseline' : `#${study.configs.indexOf(c)}`}
@@ -218,6 +219,9 @@ export function StudyPage({
                     <td className={td} title={s.prepError ?? undefined}>
                       <Pill tone={runTone(s.prep === 'failed' ? 'error' : s.prep)}>{s.prep}</Pill>
                     </td>
+                    <td className={td}>
+                      <ReferenceMark reference={s.reference} />
+                    </td>
                     {study.configs.map((c) => {
                       const run = s.runs[c.id]
                       return (
@@ -245,5 +249,28 @@ export function StudyPage({
         )}
       </Section>
     </div>
+  )
+}
+
+/** A kept session's reference, as the table marks it: its flags, else how much it changed. */
+function ReferenceMark({ reference: ref }: { reference: Study['sessions'][number]['reference'] }) {
+  if (!ref) return <span className="text-subtle">—</span>
+  if (!ref.flags.length) {
+    return (
+      <span className="whitespace-nowrap text-[12.5px] text-muted-fg" title={ref.empty ?? undefined}>
+        {ref.empty
+          ? 'no changes'
+          : plural(ref.files, 'file') + (ref.checkouts > 1 ? ` in ${ref.checkouts} checkouts` : '')}
+      </span>
+    )
+  }
+  return (
+    <span className="flex flex-wrap gap-1">
+      {ref.flags.map((f) => (
+        <span key={f.kind} title={f.why}>
+          <Pill tone="mid">{flagName(f.kind)}</Pill>
+        </span>
+      ))}
+    </span>
   )
 }

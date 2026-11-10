@@ -1119,3 +1119,31 @@ def test_a_codex_programs_patch_that_failed_in_the_recording_is_not_applied(drv,
     assert (app / "a.py").read_text() == "x = 1\n"
     assert (app / "seen.txt").read_text() == "failed\n", "the program took the branch it took in the recording"
     assert recs[0]["status"] == "ok" and recs[0]["calls"][0]["status"] == "skipped"
+
+
+def test_every_checkout_the_task_changed_has_a_patch_of_its_own_labelled_by_where_and_from_what(drv, tmp_path):
+    """A whole session (a study's reference) often changes several worktrees, one per change. Each checkout the
+    calls changed gets its own patch: where it is, its branch, and what it was diffed from (where it stood when the
+    phase started, or the commit a worktree was made at). The most-changed comes first, and is `reference.patch`."""
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-fix"
+    first = make_repo(app, {"a.py": "x = 1\n", "b.py": "b = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        {"kind": "edit", "tool": "Edit", "path": str(app / "a.py"), "old": "x = 1", "new": "x = 2"},
+        sh(f"git worktree add -q -b fix {wt}"),
+        {"kind": "edit", "tool": "Edit", "path": str(wt / "a.py"), "old": "x = 1", "new": "x = 3"},
+        {"kind": "write", "tool": "Write", "path": str(wt / "c.py"), "content": "c = 1\n"},
+        sh(f"cd {wt} && git add -A && git commit -qm fix"),
+    )
+    out = task_phase(root, after, task, checkouts)
+    done = json.loads(out["task.json"])
+    assert done["checkout"] == str(wt)
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in done["patches"]] == [
+        {"checkout": str(wt), "branch": "fix", "from": "made", "base": first, "files": ["a.py", "c.py"]},
+        {"checkout": str(app), "branch": "main", "from": "start", "base": first, "files": ["a.py"]},
+    ]
+    fix, main = (out[p["file"]] for p in done["patches"])
+    assert fix == out["reference.patch"]
+    assert "-x = 1\n+x = 3\n" in fix and "+c = 1\n" in fix
+    assert "-x = 1\n+x = 2\n" in main and "c.py" not in main

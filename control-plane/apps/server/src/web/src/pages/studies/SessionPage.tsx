@@ -1,8 +1,10 @@
 /**
  * One kept session of a study: what it is (its first prompt, harness, repo,
  * start, how many of its turns the rule touches), a link to the original in
- * the Sessions view, and its run under each config, the baseline first, each
- * opening its run page. Read again while the study is picking or running.
+ * the Sessions view, its reference (what the session's own calls changed,
+ * replayed, with its flags), and its run under each config, the baseline
+ * first, each opening its run page. Read again while the study is picking or
+ * running.
  */
 import { useEffect, useState } from 'react'
 import { studies as studiesApi, type Study } from '@/lib/api'
@@ -24,6 +26,7 @@ import {
   transient,
 } from '../benchmarks/parts'
 import { live, runTone } from './parts'
+import { Reference } from './Reference'
 
 export function SessionPage({
   study: studyId,
@@ -99,6 +102,13 @@ export function SessionPage({
         }
       />
       {s.prepError ? <Alert>Its prep failed: {s.prepError}</Alert> : null}
+
+      <Section
+        title="Reference"
+        sub="what the session's own calls changed, replayed from where it started: what its runs are graded against"
+      >
+        <Reference study={study.id} session={s} />
+      </Section>
 
       <Section title="Runs" sub="one per config, the baseline first">
         <TableCard>

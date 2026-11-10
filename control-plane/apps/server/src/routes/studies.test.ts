@@ -672,6 +672,161 @@ describe('a study run', () => {
   })
 })
 
+describe("a kept session's reference", () => {
+  let id: string
+  const FIX_PATCH = 'c'.repeat(64)
+  const MAIN_PATCH = 'd'.repeat(64)
+  const MISFIT = {
+    kind: 'misfit',
+    why: "1 of the session's own reads or edits do not fit the starting tree",
+    steps: [{ n: 0, turn: 1, kind: 'read', path: '/home/dev/app/a.py', why: 'its lines differ' }],
+  }
+  const SKIPPED = {
+    kind: 'unreplayable',
+    why: "1 call the replay can't take left out",
+    calls: [{ turn: 2, agent: 'ag1', tool: 'Write', why: 'a subagent in a worktree of its own' }],
+  }
+  const FIX_EVIDENCE = { kept: 0.1, lines: 10, files: { 'a.py': { lines: 4, kept: 1 }, 'c.py': { lines: 6, kept: 0 } } }
+  const MAIN_EVIDENCE = { kept: 0.5, lines: 2, files: { 'a.py': { lines: 2, kept: 1 } } }
+  /** As the mining service's prep keeps it (`study/prep.py`): a patch per checkout the session changed. */
+  const REFERENCE = {
+    patches: [
+      {
+        checkout: '/home/dev/app-fix',
+        branch: 'fix',
+        from: 'made',
+        base: 'f'.repeat(40),
+        files: ['a.py', 'c.py'],
+        evidence: FIX_EVIDENCE,
+        files_without_evidence: ['c.py'],
+        patch_blob: FIX_PATCH,
+      },
+      {
+        checkout: '/home/dev/app',
+        branch: 'main',
+        from: 'start',
+        base: 'b'.repeat(40),
+        files: ['a.py'],
+        evidence: MAIN_EVIDENCE,
+        files_without_evidence: [],
+        patch_blob: MAIN_PATCH,
+      },
+    ],
+    empty: null,
+    flags: [MISFIT, SKIPPED],
+    summary: { steps: { before: 0, task: 4 }, seconds: 12.5 },
+  }
+  const EMPTY = { patches: [], empty: "the session's calls write no files", flags: [], summary: {} }
+  const refUrl = (session: string, rest = '') => `/api/studies/${id}/sessions/${session}/reference${rest}`
+
+  beforeAll(async () => {
+    resetValidator()
+    id = (await create(owner, { ...PLANNING, label: 'to compare' })).json().study.id
+    blobs.held.set(FIX_PATCH, 'diff --git a/c.py b/c.py\n+c = 1\n')
+    blobs.held.set(MAIN_PATCH, 'diff --git a/a.py b/a.py\n-x = 1\n+x = 2\n')
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at)
+       VALUES ($1, $2, 's-2', true, null, 6, 2, now()), ($1, $2, 's-3', true, null, 4, 1, now() + interval '1 second'),
+              ($1, $2, 's-1', true, null, 2, 1, now() + interval '2 seconds'),
+              ($1, $2, 's-0', false, 'untouched', 3, 0, now())`,
+      [owner.orgId, id],
+    )
+    // s-3's prep is from before references were made; s-1's changed nothing.
+    await h.db.run(
+      `INSERT INTO session_prep (org_id, session_id, version, status, reference)
+       VALUES ($1, 's-2', 9, 'ok', $2), ($1, 's-3', 9, 'ok', null), ($1, 's-1', 9, 'ok', $3)`,
+      [owner.orgId, JSON.stringify(REFERENCE), JSON.stringify(EMPTY)],
+    )
+  })
+
+  it('marks each kept session on the study with what its reference holds and its flags', async () => {
+    const { study } = (await read(owner, id)).json()
+    expect(study.sessions.map((s: any) => [s.sessionId, s.reference])).toEqual([
+      [
+        's-2',
+        {
+          checkouts: 2,
+          files: 3,
+          empty: null,
+          flags: [
+            { kind: MISFIT.kind, why: MISFIT.why },
+            { kind: SKIPPED.kind, why: SKIPPED.why },
+          ],
+        },
+      ],
+      ['s-3', null],
+      ['s-1', { checkouts: 0, files: 0, empty: EMPTY.empty, flags: [] }],
+    ])
+  })
+
+  it('is its latest prep’s: a patch per checkout, labelled, each read by itself, and each flag’s detail', async () => {
+    const res = await as(h.app, owner, { method: 'GET', url: refUrl('s-2') })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json().reference).toEqual({
+      patches: [
+        {
+          checkout: '/home/dev/app-fix',
+          branch: 'fix',
+          from: 'made',
+          base: 'f'.repeat(40),
+          files: ['a.py', 'c.py'],
+          evidence: FIX_EVIDENCE,
+          filesWithoutEvidence: ['c.py'],
+        },
+        {
+          checkout: '/home/dev/app',
+          branch: 'main',
+          from: 'start',
+          base: 'b'.repeat(40),
+          files: ['a.py'],
+          evidence: MAIN_EVIDENCE,
+          filesWithoutEvidence: [],
+        },
+      ],
+      empty: null,
+      flags: [MISFIT, SKIPPED],
+      summary: REFERENCE.summary,
+    })
+    expect(res.body).not.toContain(FIX_PATCH)
+    expect(res.body).not.toContain(MAIN_PATCH)
+    const fix = await as(h.app, owner, { method: 'GET', url: refUrl('s-2', '/patches/0') })
+    expect(fix.statusCode, fix.body).toBe(200)
+    expect(fix.json()).toMatchObject({ text: 'diff --git a/c.py b/c.py\n+c = 1\n', truncated: false })
+    const main = await as(h.app, owner, { method: 'GET', url: refUrl('s-2', '/patches/1') })
+    expect(main.json()).toMatchObject({ text: 'diff --git a/a.py b/a.py\n-x = 1\n+x = 2\n' })
+  })
+
+  it('is null for a session whose prep made none, and a 404 for a patch or session there is not', async () => {
+    const none = await as(h.app, owner, { method: 'GET', url: refUrl('s-3') })
+    expect(none.statusCode, none.body).toBe(200)
+    expect(none.json()).toEqual({ reference: null })
+    const empty = await as(h.app, owner, { method: 'GET', url: refUrl('s-1') })
+    expect(empty.json().reference).toMatchObject({ patches: [], empty: EMPTY.empty })
+    const asked = blobs.asked.length
+    for (const url of [
+      refUrl('s-3', '/patches/0'),
+      refUrl('s-1', '/patches/0'),
+      refUrl('s-2', '/patches/2'),
+      refUrl('s-2', '/patches/x'),
+      refUrl('s-0'),
+      refUrl('s-0', '/patches/0'),
+      refUrl('s-nope'),
+    ]) {
+      expect((await as(h.app, owner, { method: 'GET', url })).statusCode, url).toBe(404)
+    }
+    expect(blobs.asked.length).toBe(asked)
+  })
+
+  it('is the organization’s own, and read by owners and admins', async () => {
+    const asked = blobs.asked.length
+    for (const url of [refUrl('s-2'), refUrl('s-2', '/patches/0')]) {
+      expect((await as(h.app, rival, { method: 'GET', url })).statusCode).toBe(404)
+      expect((await as(h.app, member, { method: 'GET', url })).statusCode).toBe(403)
+    }
+    expect(blobs.asked.length).toBe(asked)
+  })
+})
+
 describe('cancelling a study', () => {
   it('stops its queued runs and retires its drafts; once', async () => {
     const { study } = (await create(owner, { ...PLANNING, label: 'to cancel' })).json()
