@@ -11,6 +11,7 @@ import {
   checkStudyRule,
   entryName,
   expandStudy,
+  ruleOf,
   studyEstimate,
   type StudyRule,
 } from './study-rule'
@@ -136,6 +137,32 @@ describe('checking a rule', () => {
   const OFFERED = [OPUS, SONNET, SOL, DEEPSEEK]
   const check = (r: unknown) => checkStudyRule(r as StudyRule, SIGNALS, OFFERED)
 
+  it('refuses more combinations than a study runs by counting them, before any is made', () => {
+    // 4 × 4 × 4: refused by its count. Eight entries of five each, and a default of five, would be about two
+    // million combinations, and making them first ran the control plane out of memory.
+    const all = [OPUS, SONNET, SOL, DEEPSEEK]
+    expect(
+      check({
+        rules: [
+          { match: { task_type: ['coding:plan'] }, candidates: all },
+          { match: { task_type: ['coding:debug'] }, candidates: all },
+          { match: { task_type: ['coding:implement'] }, candidates: all },
+        ],
+        default: null,
+      }),
+    ).toMatchObject({ error: expect.stringMatching(/64 configs/) })
+    // One more than the cap passes the count: a combination equal to the base is dropped when that is the baseline.
+    expect(
+      check({
+        rules: [
+          { match: { task_type: ['coding:plan'] }, candidates: [OPUS, SONNET, SOL] },
+          { match: { task_type: ['coding:debug'] }, candidates: [OPUS, SONNET, SOL] },
+        ],
+        default: null,
+      }),
+    ).toHaveProperty('rule')
+  })
+
   it('keeps a good rule, its candidates deduplicated in order', () => {
     expect(
       check({
@@ -184,6 +211,33 @@ describe('checking a rule', () => {
         ],
       }),
     ).toMatchObject({ error: expect.stringMatching(/same/) })
+  })
+})
+
+describe('a rule as the dialog makes one', () => {
+  it('leaves out an entry with nothing picked, so a study can change the default alone', () => {
+    expect(ruleOf([{ match: { task_type: [], complexity: [] }, candidates: [] }], [SONNET])).toEqual({
+      rules: [],
+      default: [SONNET],
+    })
+  })
+
+  it('keeps an entry with anything picked, its unpicked signals left out, for the check to judge', () => {
+    expect(
+      ruleOf(
+        [
+          { match: { task_type: ['coding:plan'], complexity: [] }, candidates: [] },
+          { match: {}, candidates: [SOL] },
+        ],
+        [],
+      ),
+    ).toEqual({
+      rules: [
+        { match: { task_type: ['coding:plan'] }, candidates: [] },
+        { match: {}, candidates: [SOL] },
+      ],
+      default: null,
+    })
   })
 })
 

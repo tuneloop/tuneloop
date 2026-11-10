@@ -10,7 +10,7 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type StudyOptions } from '@/lib/api'
-import { checkStudyRule, expandStudy, studyEstimate, type StudyEntry, type StudyRule } from '@/lib/study-rule'
+import { checkStudyRule, expandStudy, ruleOf, studyEstimate, type StudyEntry, type StudyRule } from '@/lib/study-rule'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
@@ -37,10 +37,6 @@ const BASELINES: ReadonlyArray<{ value: Baseline; label: string }> = [
 ]
 
 const EMPTY_ENTRY: StudyEntry = { match: {}, candidates: [] }
-
-/** A match as sent: only the signals with a value picked. */
-const stated = (match: Record<string, string[]>) =>
-  Object.fromEntries(Object.entries(match).filter(([, v]) => v.length))
 
 export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
   const [name, setName] = useState('')
@@ -80,13 +76,8 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
 
   const data = options?.data ?? null
   const current = options?.key === rangeKey && !loadError
-  const rule: StudyRule = useMemo(
-    () => ({
-      rules: entries.map((e) => ({ match: stated(e.match), candidates: e.candidates })),
-      default: fallback.length ? fallback : null,
-    }),
-    [entries, fallback],
-  )
+  // An entry with nothing picked is left out, so a study can change the default alone.
+  const rule: StudyRule = useMemo(() => ruleOf(entries, fallback), [entries, fallback])
   const checked = useMemo(() => (data ? checkStudyRule(rule, data.signals, data.models) : null), [data, rule])
   const planned = useMemo(() => {
     if (!data?.base || !checked || 'error' in checked) return null
@@ -201,15 +192,13 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             <div key={i} className="flex flex-col gap-2.5 rounded-control border border-border bg-muted px-3 py-3">
               <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
                 When
-                {entries.length > 1 ? (
-                  <button
-                    type="button"
-                    className="ml-auto text-[12px] font-normal normal-case tracking-normal text-muted-fg hover:text-danger"
-                    onClick={() => setEntries((es) => es.filter((_, j) => j !== i))}
-                  >
-                    Remove
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  className="ml-auto text-[12px] font-normal normal-case tracking-normal text-muted-fg hover:text-danger"
+                  onClick={() => setEntries((es) => es.filter((_, j) => j !== i))}
+                >
+                  Remove
+                </button>
               </div>
               <SignalPicker
                 signals={data?.signals ?? []}

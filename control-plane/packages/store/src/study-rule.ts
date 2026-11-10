@@ -175,7 +175,29 @@ export function checkStudyRule(
     fallback = candidates
   }
   if (rules.length === 0 && !fallback) return { error: 'a study needs an entry, or candidates for the default' }
+  // Counted, never made: the product grows as candidates to the power of entries, and making them first is
+  // what a request of eight entries can run a process out of memory with. One more than the cap is let
+  // through, since a combination equal to the base is dropped when that is the baseline.
+  const count = rules.reduce((n, e) => n * e.candidates.length, fallback?.length ?? 1)
+  if (count > MAX_STUDY_CONFIGS + 1) {
+    return { error: `${count} configs: a study runs at most ${MAX_STUDY_CONFIGS} besides its baseline` }
+  }
   return { rule: { rules, default: fallback } }
+}
+
+/**
+ * The rule the New study dialog's rows make: an entry with nothing picked at
+ * all is left out, so a study can set the default alone; any other is kept,
+ * its unpicked signals dropped, for `checkStudyRule` to judge.
+ */
+export function ruleOf(entries: StudyEntry[], fallback: string[]): StudyRule {
+  const rules = entries
+    .map((e) => ({
+      match: Object.fromEntries(Object.entries(e.match).filter(([, values]) => values.length > 0)),
+      candidates: e.candidates,
+    }))
+    .filter((e) => Object.keys(e.match).length > 0 || e.candidates.length > 0)
+  return { rules, default: fallback.length ? fallback : null }
 }
 
 export interface StudyEstimate {
