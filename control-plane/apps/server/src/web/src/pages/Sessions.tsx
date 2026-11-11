@@ -4,9 +4,9 @@
  * tuneloop-enterprise's Sessions tab, with what this app has data for. The
  * list's columns are its Session, Owner, Date and Cost (Outcomes, Complexity
  * and Work type need the analysis this app does not run yet), and its filters
- * are the time window, a search of the first prompt, and -- for owners and
- * admins, who see everyone's -- a person. A member sees only their own
- * sessions; the server decides that, not this page.
+ * are the time window, a search of the title and the first prompt, and --
+ * for owners and admins, who see everyone's -- a person. A member sees only
+ * their own sessions; the server decides that, not this page.
  *
  * The drawer's contents are `sessions/drawer.ts`, a port of enterprise's,
  * which this page mounts into the frame it renders.
@@ -222,7 +222,7 @@ export function Sessions() {
         ) : null}
         <Input
           className="ml-auto w-[260px]"
-          placeholder="search first prompt"
+          placeholder="search titles and prompts"
           value={qInput}
           onChange={(e) => setQInput(e.target.value)}
         />
@@ -288,7 +288,7 @@ function SessionTable({
         {rows.map((s) => (
           <tr key={s.id} className="cursor-pointer hover:bg-muted" onClick={() => onOpen(s.id)}>
             <td className={td}>
-              <span className="block max-w-[380px] truncate" title={s.title ?? ''}>
+              <span className="block max-w-[380px] truncate" title={s.firstPrompt ?? s.title ?? ''}>
                 {clipLine(s.title, 200) || <span className="italic text-muted-fg">(untitled)</span>}
               </span>
             </td>

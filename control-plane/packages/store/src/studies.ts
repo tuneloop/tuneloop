@@ -27,6 +27,7 @@ import { publishedSignals, type PoolSignal } from './datasets'
 import type { DB } from './db'
 import { githubConnection } from './github'
 import { newStudyConfigId, newStudyId } from './ids'
+import { sessionTitle } from './sessions'
 import { FROM_SIDE, HARNESSES, MAX_PARALLEL, planningOf, ratingsOf, type CellCheck, type Ratings } from './replay'
 import {
   RoutingDraftRefused,
@@ -80,7 +81,9 @@ export interface StudyConfig {
 
 export interface StudySession {
   sessionId: string
+  /** Its title, else its first prompt (`sessionTitle`). */
   title: string | null
+  firstPrompt: string | null
   harness: string
   repo: string | null
   startedAt: string | null
@@ -219,8 +222,9 @@ export interface StudyRunResult {
   studyId: string
   studyLabel: string
   sessionId: string
-  /** The session's first prompt. */
+  /** The session's title, else its first prompt (`sessionTitle`). */
   title: string | null
+  firstPrompt: string | null
   repo: string | null
   harness: string
   config: Pick<StudyConfig, 'id' | 'role' | 'label' | 'servedAs'>
@@ -682,6 +686,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     db.all<{
       sessionId: string
       title: string | null
+      firstPrompt: string | null
       harness: string | null
       repo: string | null
       startedAt: Date | null
@@ -692,7 +697,8 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       reference: StudySession['reference']
     }>(
       // Its flags without their detail, which the session's own page reads.
-      `SELECT x.session_id AS "sessionId", s.first_prompt AS title, s.source AS harness, s.repo,
+      `SELECT x.session_id AS "sessionId", ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
+              s.source AS harness, s.repo,
               s.started_at AS "startedAt", x.turns, x.touched,
               coalesce(p.status, 'queued') AS prep, p.error AS "prepError",
               CASE WHEN p.reference IS NOT NULL THEN jsonb_build_object(
@@ -844,6 +850,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
       studyLabel: string
       sessionId: string
       title: string | null
+      firstPrompt: string | null
       repo: string | null
       harness: string
       configId: string
@@ -863,7 +870,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
             (SELECT p.decisions FROM session_prep p WHERE p.org_id = r.org_id AND p.session_id = r.session_id
               ORDER BY p.version DESC LIMIT 1) AS decisions,
             r.study_id AS "studyId", s.label AS "studyLabel", r.session_id AS "sessionId",
-            x.first_prompt AS title, x.repo, r.harness, c.id AS "configId", c.role, c.label AS "configLabel",
+            ${sessionTitle('x')} AS title, x.first_prompt AS "firstPrompt", x.repo, r.harness, c.id AS "configId", c.role, c.label AS "configLabel",
             coalesce(c.model, d.routing ->> 'model_id') AS "servedAs", r.started_at AS "startedAt",
             r.finished_at AS "finishedAt", s.settings, r.detail, r.blobs
        FROM study_runs r
@@ -919,6 +926,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     studyLabel: row.studyLabel,
     sessionId: row.sessionId,
     title: row.title,
+    firstPrompt: row.firstPrompt,
     repo: row.repo,
     harness: row.harness,
     config: { id: row.configId, role: row.role, label: row.configLabel, servedAs: row.servedAs ?? '' },

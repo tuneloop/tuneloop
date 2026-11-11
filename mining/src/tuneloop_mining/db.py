@@ -91,6 +91,8 @@ LEASE_FIX_S = 3600  # likewise a fix's
 LEASE_STUDY_S = 30 * 60
 # A session's prep: its session snapshot, as a task snapshot's lease, then the mining model's calls.
 LEASE_PREP_S = LEASE_S
+# A session's title: one call to the mining model.
+LEASE_TITLE_S = 10 * 60
 
 # The sandboxes an organization has running: snapshots being made, tasks
 # being verified, sessions being prepped for a study, and replay's harness

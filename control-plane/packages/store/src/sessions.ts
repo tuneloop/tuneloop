@@ -7,6 +7,9 @@
  * once it has gone quiet. A session is listed once it has a document; until
  * then there is nothing to open.
  *
+ * A session is shown by its title (`session_titles`, which the mining worker
+ * writes for the sessions a study keeps), else by the developer's first prompt.
+ *
  * Whose a session is comes from its key: `sessions.key_id` is the key of its
  * newest request, and `api_keys.user_id` the person it belongs to. Every join
  * is scoped by organization as well as by id, as `keys.ts`'s are.
@@ -30,8 +33,10 @@ export interface SessionOwner {
 
 export interface SessionListItem {
   id: string
-  /** The developer's first prompt, until sessions have titles. */
+  /** Its title, else the developer's first prompt (`sessionTitle`). */
   title: string | null
+  /** The developer's first prompt. */
+  firstPrompt: string | null
   startedAt: string | null
   endedAt: string | null
   source: string
@@ -52,7 +57,7 @@ export interface SessionListOptions {
   to?: Date
   /** Only sessions run on this person's keys. */
   ownerId?: string
-  /** A substring of the first prompt, matched literally and without case. */
+  /** A substring of the title or the first prompt, matched literally and without case. */
   q?: string
   limit?: number
   /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
@@ -62,7 +67,16 @@ export interface SessionListOptions {
 const OWNER = `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id
                LEFT JOIN users u ON u.id = k.user_id AND u.org_id = s.org_id`
 
-const COLUMNS = `s.session_id AS id, s.first_prompt AS title,
+/**
+ * What a session is shown by: its title (`session_titles`), else the
+ * developer's first prompt. `alias` is the query's `sessions` row.
+ */
+export function sessionTitle(alias: string): string {
+  return `coalesce((SELECT st.title FROM session_titles st
+                     WHERE st.org_id = ${alias}.org_id AND st.session_id = ${alias}.session_id), ${alias}.first_prompt)`
+}
+
+const COLUMNS = `s.session_id AS id, ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
                  s.started_at AS "startedAt", s.ended_at AS "endedAt",
                  s.source, s.models, s.n_tool_calls AS "nToolCalls", s.cost_usd AS "costUsd",
                  u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail"`
@@ -73,6 +87,7 @@ const REBUILT = `EXISTS (SELECT 1 FROM session_blobs b WHERE b.org_id = s.org_id
 interface ListRow {
   id: string
   title: string | null
+  firstPrompt: string | null
   startedAt: Date | null
   endedAt: Date | null
   source: string
@@ -88,6 +103,7 @@ function item(row: ListRow): SessionListItem {
   return {
     id: row.id,
     title: row.title,
+    firstPrompt: row.firstPrompt,
     startedAt: row.startedAt ? new Date(row.startedAt).toISOString() : null,
     endedAt: row.endedAt ? new Date(row.endedAt).toISOString() : null,
     source: row.source,
@@ -122,7 +138,10 @@ export async function listSessions(
   if (options.from) where.push(`s.started_at >= ${bind(options.from)}`)
   if (options.to) where.push(`s.started_at < ${bind(options.to)}`)
   if (options.ownerId) where.push(`k.user_id = ${bind(options.ownerId)}`)
-  if (options.q) where.push(`s.first_prompt ILIKE '%' || ${bind(literal(options.q))} || '%'`)
+  if (options.q) {
+    const q = bind(literal(options.q))
+    where.push(`(${sessionTitle('s')} ILIKE '%' || ${q} || '%' OR s.first_prompt ILIKE '%' || ${q} || '%')`)
+  }
   if (options.before) {
     where.push(`(s.started_at, s.session_id) < (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)
   }

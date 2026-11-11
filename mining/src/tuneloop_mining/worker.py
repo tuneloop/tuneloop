@@ -45,6 +45,10 @@ dataset is done once it holds the tasks it asked for, or once every one of its
 tasks has come to an end (`Tidy`, which also gives a dataset the tasks frozen
 for another before it picked their session).
 
+Then the studies' claims (docs/studies.md): a selecting study's sessions
+picked (`study/pick.py`), a kept session prepped for its runs (`prep_one`),
+and a kept session titled (`title_one`), for every page that shows it.
+
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key, each tagged with the dataset the claim came from.
 
@@ -468,6 +472,41 @@ def prep_one(
     ):
         return f"{name}: lost its lease"
     return f"{name}: ok"
+
+
+def title_one(conn, job: study_db.TitleJob, settings: Settings, key: ConfigKey | None, model_of=None) -> str:
+    """A kept session's title (`titles.of_session`), from its conversation from
+    the start of the main thread its study runs. A model that gives none
+    leaves the claim to lapse, for the session to be tried again. A log line."""
+    model_of = model_of or model_for_setup
+    name = f"session title {job.org_id} {job.session_id}"
+    try:
+        raw = db.document(conn, job.org_id, job.session_id)
+        if raw is None:
+            return f"{name}: no title (the session's document is gone)"
+        doc = Document(raw)
+        try:
+            first = study_prep.candidate(doc, doc.asks(_openings(conn, job.org_id, doc)), job.session_id)
+            start = first.first_request_id
+        except SpanError:
+            start = None
+        setup = db.setup(conn, job.org_id)
+        title, used = titles.of_session(model_of(setup, key, settings, None), raw, start)
+    except Exception as e:  # one session's failure is reported, not the end of the others
+        return f"{name}: no title ({type(e).__name__}: {e})"
+    if not title:
+        return f"{name}: no title (the model gave an empty one)"
+    if not study_db.finish_title(
+        conn,
+        job,
+        title,
+        f"session titles v{titles.SESSION_VERSION}",
+        setup.mining_model,
+        used.input + used.cache_read + used.cache_write,
+        used.output,
+    ):
+        return f"{name}: lost its claim"
+    return f"{name}: {title}"
 
 
 def model_for_setup(setup: db.Setup | None, key: ConfigKey | None, settings: Settings, dataset: str | None) -> Model:
@@ -925,6 +964,9 @@ def run(
             prepping = study_db.claim_prep(conn, study_prep.VERSION) if settings.gateway_url else None
             if prepping is not None:
                 print(prep_one(conn, prepping, settings, github, blobs, key), flush=True)
+            titling = study_db.claim_title(conn) if settings.gateway_url else None
+            if titling is not None:
+                print(title_one(conn, titling, settings, key), flush=True)
             idle = (
                 ds is None
                 and task is None
@@ -933,6 +975,7 @@ def run(
                 and fixing is None
                 and st is None
                 and prepping is None
+                and titling is None
             )
             tidy(conn, idle)
             if idle:
