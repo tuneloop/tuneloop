@@ -609,10 +609,14 @@ fn chat_attachment(part: &Value) -> Option<Value> {
             let url = part.get("image_url").and_then(Value::as_str)?;
             Some(json!({"type": "image_url", "image_url": {"url": url}}))
         }
-        // By its bytes only: chat completions has no part for a URL, and an
-        // id in OpenAI's file store means nothing to the hosts this reaches.
+        // A PDF, by its bytes only: chat completions' file part takes no
+        // other type and has no URL form, and an id in OpenAI's file store
+        // means nothing to the hosts this reaches.
         "input_file" => {
-            let data = part.get("file_data").and_then(Value::as_str)?;
+            let data = part
+                .get("file_data")
+                .and_then(Value::as_str)
+                .filter(|data| holds_pdf(data))?;
             let name = part
                 .get("filename")
                 .and_then(Value::as_str)
@@ -1413,6 +1417,15 @@ fn document_block(part: &Value) -> Option<Value> {
 }
 
 const PDF: &str = "application/pdf";
+
+/// Whether a `file_data` data URL holds a PDF. A bare base64 string says
+/// nothing of its type, so it is not taken for one.
+fn holds_pdf(data_url: &str) -> bool {
+    data_url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .is_some_and(|(media_type, _)| media_type == PDF)
+}
 
 /// What a file is called on a wire that wants a name, when the client gave
 /// none: Claude Code's `document` carries no `title`. A document sent as bytes
@@ -3416,8 +3429,9 @@ mod tests {
 
     /// What a wire has no shape for is left out and named, never sent on as
     /// text: an id in OpenAI's file store, which only OpenAI reads; a URL,
-    /// which chat completions has no part for; and, on Anthropic, a file
-    /// that is not a PDF, the one kind a document carries as bytes.
+    /// which chat completions has no part for; and a file that is not a PDF,
+    /// the one kind an Anthropic document carries as bytes and the one kind a
+    /// chat-completions file part takes at all.
     #[test]
     fn a_file_a_wire_cannot_carry_is_named_not_stringified() {
         let by_id = json!({"type": "input_file", "file_id": "file-abc123"});
@@ -3428,7 +3442,7 @@ mod tests {
         for (file, to_anthropic, to_chat) in [
             (by_id, false, false),
             (by_url, true, false),
-            (not_pdf, false, true),
+            (not_pdf, false, false),
         ] {
             let body = json!({"input": [
                 {"role": "user", "content": [{"type": "input_text", "text": "see"}, file]},
@@ -4071,15 +4085,27 @@ mod tests {
 
     /// What a wire has no shape for is left out and named, on both wires, in
     /// a result and in a message: a document in Anthropic's file store, one
-    /// written out as text, and on chat completions a URL.
+    /// written out as text, bytes that are not a PDF -- the one kind a
+    /// document carries as bytes, and a chat file part takes -- and on chat
+    /// completions a URL.
     #[test]
     fn a_document_a_wire_cannot_carry_is_named() {
-        for source in [
-            json!({"type": "url", "url": "https://example.com/spec.pdf"}),
-            json!({"type": "file", "file_id": "file_011abc"}),
-            json!({"type": "text", "media_type": "text/plain", "data": "hi"}),
+        // The source, and whether Responses carries it. Chat carries none.
+        for (source, to_responses) in [
+            (
+                json!({"type": "url", "url": "https://example.com/spec.pdf"}),
+                true,
+            ),
+            (json!({"type": "file", "file_id": "file_011abc"}), false),
+            (
+                json!({"type": "text", "media_type": "text/plain", "data": "hi"}),
+                false,
+            ),
+            (
+                json!({"type": "base64", "media_type": "text/plain", "data": "aGk="}),
+                false,
+            ),
         ] {
-            let by_url = source["type"] == "url";
             let document = json!({"type": "document", "source": source});
             let body = json!({"messages": [
                 {"role": "user", "content": [{"type": "text", "text": "see"}, document]},
@@ -4098,19 +4124,18 @@ mod tests {
             let responses =
                 anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
             let out = parse(&responses);
-            // Responses takes a file by its URL.
-            let carried = if by_url { 2 } else { 1 };
+            let carried = if to_responses { 2 } else { 1 };
             let parts = |value: &Value| value.as_array().map_or(0, Vec::len);
             assert_eq!(parts(&out["input"][0]["content"]), carried, "{source}");
             assert_eq!(out["input"][0]["content"][0]["text"], "see", "{source}");
-            if by_url {
+            if to_responses {
                 assert_eq!(parts(&out["input"][2]["output"]), 2, "{source}");
             } else {
                 assert_eq!(out["input"][2]["output"], "spec.pdf", "{source}");
             }
             assert_eq!(
                 named(&responses.dropped),
-                !by_url,
+                !to_responses,
                 "{source}: {:?}",
                 responses.dropped
             );
@@ -7709,13 +7734,18 @@ fn chat_file(block: &Value) -> Option<Value> {
     Some(json!({"type": "file", "file": {"filename": document_name(block), "file_data": data}}))
 }
 
-/// A `base64` document source as a data URL. A `text` source has a media type
-/// and data too, but its data is the text itself.
+/// A `base64` document source as a data URL, when it is a PDF: the one kind a
+/// document carries as bytes, and the one kind a chat file part takes. A
+/// `text` source has a media type and data too, but its data is the text
+/// itself.
 fn document_data_url(source: &Value) -> Option<String> {
     if source.get("type").and_then(Value::as_str) != Some("base64") {
         return None;
     }
-    let media = source.get("media_type").and_then(Value::as_str)?;
+    let media = source
+        .get("media_type")
+        .and_then(Value::as_str)
+        .filter(|media| *media == PDF)?;
     let data = source.get("data").and_then(Value::as_str)?;
     Some(format!("data:{media};base64,{data}"))
 }

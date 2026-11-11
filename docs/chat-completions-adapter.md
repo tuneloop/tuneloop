@@ -65,7 +65,7 @@ Mechanical, with one exception (§5).
 | `system` (string or blocks) | leading `{role: "system"}` message |
 | text block | `content` string, or a part in the array |
 | image block | `{type: "image_url", image_url: {url}}` |
-| `document` block (base64) | `{type: "file", file: {filename, file_data}}`; a URL or file-store document is dropped, recorded in `Translated.dropped` |
+| `document` block (base64 PDF) | `{type: "file", file: {filename, file_data}}`, the only file type the part takes; any other document is dropped, recorded in `Translated.dropped` |
 | `tool_use` block | `assistant.tool_calls[]`, arguments as a **JSON string** |
 | `tool_result` block | a separate `{role: "tool", tool_call_id, content}` message |
 | `thinking` block | `reasoning_content` — see §5, this is not optional |
