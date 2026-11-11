@@ -35,8 +35,8 @@ from .shims import SHIMS
 # offline; branches GitHub deleted since, made where the session's output showed them. 4: a commit made before the
 # task keeps its recorded hash; a push moves origin's branch. 5: a Read of a file holding `<system-reminder>` is
 # read whole. 6: a Claude Code Edit naming its texts `old_str`/`new_str` is rerun. 7: a skipped check line's `cd`s
-# still run.
-VERSION = 7
+# still run. 8: a worktree removed and added again is diffed from where it was first made.
+VERSION = 8
 HERE = Path(__file__).parent
 # The types whose reference is the patch the task's own calls made. Not debug:
 # it delivers why something is broken and how to fix it, and the fix is an
