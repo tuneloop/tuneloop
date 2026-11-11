@@ -224,7 +224,7 @@ class Mirror:
         return r.stdout
 
 
-def fill_mirror(mirror: "Mirror", revs: list[str]) -> int:
+def fill_mirror(mirror: Mirror, revs: list[str]) -> int:
     """Fetch into the mirror the file contents `revs` reach and it lacks, in
     one batch. Returns how many it fetched.
 
