@@ -387,7 +387,10 @@ rows and the mining service works them. The migration is
   session snapshot's is. Prep version 2 added the reference, so a session
   kept by a live study is prepped again. A finished study's sessions keep
   their version 1 prep and show no reference (the user, 2026-11-10: only
-  live studies' sessions are prepped).
+  live studies' sessions are prepped). Since 053 the row starts `queued`,
+  written at the current version when a study keeps the session, so the
+  control plane's latest prep is the one being waited for, never an older
+  version's: queued → running → ok | failed.
 - **`study_runs`**: one per kept session and config, with a cell's result
   columns (status, why it stopped, seconds, costs, detail, blobs) and its
   lease.
@@ -663,6 +666,14 @@ Where the code decided something this design did not say.
   Row locks alone let two claims at once both pass a cap.
 - **A prep whose last attempt dies** is failed by `close_studies`, and its
   runs with it, rather than staying `running` with no claim left to take it.
+- **A prep is queued where it is waited for** (053, AL-224). A keep writes it
+  (`db.record_session`). `close_studies` also queues the current version for
+  every kept session of a live study, so a prep version deployed mid-study
+  shows as waiting too. It drops a queued prep no live study keeps (a
+  cancelled study's), since no claim takes it and it would stand in for the
+  prep an ended study's runs read. A released first attempt goes back to
+  `queued` rather than being deleted. A run's decisions are its session's
+  latest *made* prep's, so a newer one waiting doesn't empty them.
 - **A run whose draft the gateway hasn't loaded yet waits** for up to 10
   minutes from the draft's creation (`run.DRAFT_LOAD_WAIT_S`). The gateway
   loads drafts on its 30-second reconcile. After that, it is an error.
