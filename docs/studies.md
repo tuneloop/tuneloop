@@ -386,7 +386,7 @@ input format.
   One sent by URL or file id has no hash. A marker is not part of what a
   message is found by, so a client that stops re-sending an old image doesn't
   read as a rewind.
-- **The prep fetches the bytes** (`study/prep.attachments`, prep VERSION 6)
+- **The prep fetches the bytes** (`study/prep.attachments`, prep VERSION 7)
   from the captured request that carried the message (the event's
   `requestId`), by hash, whatever the wire spelled them as. It puts them in
   the blob store, whose name for them is the same hash. The first message's
