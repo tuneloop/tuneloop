@@ -54,16 +54,19 @@ side keeps only one place's changes:
 That fit a task, which works in one place. Under these decisions a run is
 graded on the whole outcome, so a dropped worktree would mis-grade it.
 
-- **Building the reference (AL-211, built):** a patch per worktree or branch
-  the session's calls changed, each labelled by where it was made (checkout,
-  branch) and what it was diffed from (where it stood at the session's start,
-  or the commit a worktree was made at). The driver writes them
-  (`write_patches`); the shape is in [studies.md](studies.md), "The session's
-  reference". Two branches worked on in turn in one checkout are still one
-  patch, and an isolated subagent's worktree is left out and flagged.
-- **The run's patch:** `pick` keeps every worktree and branch with changes,
+- **Building the reference (AL-211, a patch per branch since AL-219):** a
+  patch per branch the session's calls moved, each labelled by where it is
+  (checkout, branch) and what it was diffed from (where the session's own
+  commits on it begin: where it was made, its tip at the start, or a commit
+  from origin it took in). The driver writes them (`write_patches`); the
+  shape is in [studies.md](studies.md), "The session's reference". An
+  isolated subagent's worktree is left out and flagged.
+- **The run's patch:** `pick` keeps a patch per branch (and per detached
+  worktree) with changes, read as the driver reads the reference's (AL-219),
   labelled the same way, not only the largest. The verifier's tests still run
-  in one tree, the one with the most changes, as today (my call).
+  in one tree, the one with the most changes, as today (my call). The bases
+  the candidate made (a stacked branch's) go into `bases.bundle`, which the
+  judge fetches before it adds each side's worktrees.
 - **Grading and judging:** the grader and the judge get each labelled patch.
   The judge gets a worktree per changed place per side, each with its patch
   applied. The rubric compares the run's places with the reference's by what

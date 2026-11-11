@@ -1402,7 +1402,7 @@ export interface StudyReferencePatch {
   filesWithoutEvidence: string[]
 }
 
-/** A kept session's reference: the prod session's own changes, replayed, a patch per checkout it changed. */
+/** A kept session's reference: the prod session's own changes, replayed, a patch per branch it changed. */
 export interface StudySessionReference {
   patches: StudyReferencePatch[]
   empty: string | null

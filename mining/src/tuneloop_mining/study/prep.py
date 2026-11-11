@@ -34,15 +34,16 @@ from .. import image, snapshot
 from ..blobs import Blobs
 from ..draft import DRAFT_VERSION, Candidate, Snapshot
 from ..freeze import halves as frozen_halves
-from ..plan import build_plan
+from ..plan import build_plan, unix_of
 from ..session import Document, SpanError
 from ..spec import TaskSpec
 from ..start import Checkout
 
 # 2: the session's reference, replayed, with its gates as flags; 3: the decision list; 4: a background task's event
 # opens no turn; 5: branches GitHub deleted before a sync saw them, from their pull requests, in the snapshot, and
-# refs it still lacks flagged (`missing_ref`).
-VERSION = 5
+# refs it still lacks flagged (`missing_ref`); 6: a patch per branch, from where the session's own commits on it
+# begin, each fetch at its own call's time, and how much of its branches on GitHub it holds (`uncovered`).
+VERSION = 6
 
 
 def task_id(session_id: str) -> str:
@@ -103,9 +104,11 @@ def reference(
     `skip`, so a call the replay can't take is left out and flagged, and
     `reference`, so each fetch finds origin as it stood then), and
     `snapshot.verdict` of what came out, whatever the session's labels: a
-    patch per checkout its calls changed, each into the blob store and kept
+    patch per branch its calls moved, each into the blob store and kept
     with its label (checkout, branch, what it was diffed from), files and
-    landing evidence. `have` are the commits the snapshot holds. Raises
+    landing evidence, and how much of what its branches on GitHub changed
+    it holds (`snapshot.coverage`, flagged `uncovered` when too little).
+    `have` are the commits the snapshot holds. Raises
     `snapshot.RunError` when the run doesn't finish."""
     span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
     plan = build_plan(doc, span, start, skip=True, reference=True)
@@ -113,8 +116,13 @@ def reference(
         raise SpanError(plan["drop"])
     pack = image.needs_pack(start.mirror, plan["needs"], have=have)
     ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False)
+    ended = max((t for st in plan["task"] if (t := unix_of(st.get("time")))), default=None)
     v = snapshot.verdict(
-        plan, ran, None, evidence_of=lambda files: snapshot.evidence(start.mirror, files, plan["started"])
+        plan,
+        ran,
+        None,
+        evidence_of=lambda files: snapshot.evidence(start.mirror, files, plan["started"]),
+        coverage_of=lambda patches: snapshot.coverage(start.mirror, patches, plan["started"], ended),
     )
     r = v["reference"]
     return {

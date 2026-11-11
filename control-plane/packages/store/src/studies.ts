@@ -109,9 +109,10 @@ export interface StudySession {
 /**
  * A gate that would drop a task, met by a whole session and recorded, never
  * acted on (`snapshot.verdict`): `misfit`, `diverged`, `unlanded`,
- * `unreplayable`, `still_wrong` or `start_missing`, with what it found; or
- * `missing_ref`, a session's own (refs its git commands name that its
- * snapshot lacks).
+ * `unreplayable`, `still_wrong` or `start_missing`, with what it found; or a
+ * session's own: `missing_ref` (refs its git commands name that its snapshot
+ * lacks), `uncovered` (its reference holds too little of what its branches on
+ * GitHub changed in its time).
  */
 export interface StudyFlag {
   kind: string
@@ -124,7 +125,7 @@ export interface StudyFlag {
   files?: string[]
   /** The refs git said it lacks, as the commands named them (missing_ref). */
   refs?: string[]
-  /** The landed share and the changed lines it is of (unlanded). */
+  /** The landed share and the changed lines it is of (unlanded), or the covered share and its lines (uncovered). */
   kept?: number | null
   lines?: number | null
 }
@@ -155,7 +156,7 @@ export interface StudyReferencePatch {
 /**
  * A kept session's reference, for its page: the prod session's own changes,
  * rebuilt by replaying its whole main thread from where it started, as a
- * patch per checkout its calls changed (the most changed first). What a run
+ * patch per branch its calls moved (the most changed first). What a run
  * is graded against, all of it.
  */
 export interface StudySessionReference {

@@ -257,20 +257,37 @@ runs task mining's snapshot step over the **whole main thread**:
   no "before" phase: the session starts where the snapshot does. Nothing is
   snapshotted after the replay (`task_image=False`), because a run starts
   from the session snapshot.
-- `snapshot.verdict` with no task type: **a patch per checkout the calls
-  changed** (the user, 2026-11-10, on the ticket: a developer often makes a
-  worktree or branch per change, and a dropped worktree would mis-grade every
-  run of the session). The driver writes one per changed checkout
-  (`write_patches`: `patch-<n>.patch`, labelled in `task.json`'s `patches`),
-  the most changed first. Each is labelled by where it was made (its
-  checkout, its branch) and what it was diffed from: `start`, where the
-  checkout stood when the session started (`base`, its HEAD then), or
-  `made`, the commit a worktree the session made was made at. Each has its
-  files and its own landing evidence (`snapshot.evidence`). Patches are kept
-  whatever the session's labels; task mining keeps one only for its code
-  types, of one checkout, and is unchanged. A session that changed nothing
-  gets an empty reference saying why (`empty`). Several repos are left for
-  later.
+- `snapshot.verdict` with no task type: **a patch per branch the calls
+  moved** (AL-219, 2026-11-11; AL-211 had one per checkout, which lost work
+  on a branch the checkout left and folded stacked branches together). The
+  driver follows every branch through the run (`Trees.follow`) and writes one
+  per branch, and per checkout with a detached HEAD (`write_patches`:
+  `patch-<n>.patch`, labelled in `task.json`'s `patches`), the most changed
+  first. A branch ends at the tree of the checkout that has it, its
+  uncommitted work included; else at its tip; deleted, at its last tip. It
+  is diffed from where the session's own commits on it begin (`own_start`):
+  `made`, the commit it was made at (its own reflog, which outlives a
+  worktree removed and added again); `start`, its tip when the session
+  started; or `upstream`, a commit from origin it took in later (a merge, a
+  pull, a rebase), since what came from origin is not the session's work.
+  What a checkout held uncommitted at the start (an install's leftovers) is
+  laid over the base, so it is no branch's. Each label has its checkout
+  (null for a branch no checkout has), branch, `from`, `base`, files, and its
+  own landing evidence (`snapshot.evidence`). Patches are kept whatever the
+  session's labels; task mining keeps one only for its code types, of one
+  checkout, and is unchanged. A session that changed nothing gets an empty
+  reference saying why (`empty`). Several repos are left for later.
+- Each fetch takes origin as it stood at its own call (`build_plan(reference=
+  True)`, AL-218): a reference is the session's own replay, so a worktree it
+  made late from origin/main starts with what was merged meanwhile. A
+  candidate's plan keeps the clamp to the start.
+- **Coverage** (`snapshot.coverage`, AL-222): the other way from landing, how
+  much of what the session's branches changed on GitHub in its time the
+  reference holds: each branch as GitHub had it at the session's end, its
+  first-parent commits from the session's time down to the default branch's
+  own line, each run between merges diffed whole, a line stacked branches
+  share counted once. Below 0.7 it is flagged `uncovered`; the figure is in
+  the summary (`coverage`).
 
 Each patch goes to the blob store. `session_prep.reference` (migration 050)
 keeps `{patches: [{checkout, branch, from, base, files, patch_blob,
@@ -383,7 +400,7 @@ rows and the mining service works them. The migration is
   touched turns.
 - **`session_prep`**: a session's prep per version, shared by every study:
   the snapshot key, the two halves and (migration 050) its reference, a
-  patch per checkout, with its flags. The row is its own claim (status, lease, attempts), as a
+  patch per branch, with its flags. The row is its own claim (status, lease, attempts), as a
   session snapshot's is. Prep version 2 added the reference, so a session
   kept by a live study is prepped again. A finished study's sessions keep
   their version 1 prep and show no reference (the user, 2026-11-10: only

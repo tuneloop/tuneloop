@@ -2,8 +2,8 @@
  * A kept session's reference, on its page: what the prod session's own calls
  * changed, rebuilt by replaying its whole main thread from where it started
  * (the mining service's prep). What its runs are graded against, all of it:
- * a patch per checkout its calls changed (a developer often makes a worktree
- * per change), each labelled by where it is and what it was diffed from. Its
+ * a patch per branch its calls moved (a developer often makes a branch per
+ * change), each labelled by where it is and what it was diffed from. Its
  * flags are the gates that would have dropped a task, recorded and never
  * acted on: each with the steps, calls or lines it found.
  */

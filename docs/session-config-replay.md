@@ -45,9 +45,9 @@ model at a time.
   See [session-grading.md](session-grading.md).
   - The patch is rebuilt by replaying the session's calls from its start, as
     task mining's snapshot stage replays a task's ([studies.md](studies.md),
-    "The session's reference"). It is a patch per worktree or branch the
-    session changed, each labelled by where it was made and what it was
-    diffed from, and runs are graded against all of it.
+    "The session's reference"). It is a patch per branch the session
+    changed, each labelled by where it is and what it was diffed from, and
+    runs are graded against all of it.
 - **Gates are flags, never drops.** Every kept session is run. Each
   condition that drops a task in task mining (reads or edits that don't fit
   the start, diverged steps, unlanded lines, a call the replay can't take)
