@@ -282,7 +282,7 @@ def test_the_images_a_message_carried_are_named_though_the_simulated_user_cannot
     )
     m = FakeModel({"action": "send", "message": "", "why": "fits"})
     one = {"type": "image", "media_type": "image/png", "blob": "a" * 64}
-    simulator.next_step(m, "", ["P"], {"user": "", "answers": [], "attachments": [one]}, 0, [])
+    simulator.next_step(m, "", ["P"], {"user": "", "answers": [], "attachments": [one]}, 0)
     assert "<<<\n\n>>>\n(with it, the user sent 1 image, which goes with the message" in m.seen[0]["prompt"]
-    simulator.next_step(m, "", ["P"], {"user": "fix it", "answers": []}, 0, [])
+    simulator.next_step(m, "", ["P"], {"user": "fix it", "answers": []}, 0)
     assert "the user sent" not in m.seen[1]["prompt"]
