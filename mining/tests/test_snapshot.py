@@ -547,3 +547,11 @@ def test_a_session_whose_reference_holds_too_little_of_its_branches_is_flagged_u
     assert (v["flags"][0]["kept"], v["flags"][0]["lines"]) == (0.2, 50)
     assert v["summary"]["coverage"]["branches"] == {"feature": 50}
     assert seen[0][0]["branch"] == "feature" and "+a = 0" in seen[0][0]["patch"]
+
+
+def test_the_driver_is_told_which_commits_came_from_origin():
+    """`needs` are origin's commits the host brought in (a fetch's tips, a pull's fast-forward): the driver's
+    `own_start` must not take them for the session's own."""
+    plan = {"checkouts": [], "task": [], "home": "/app", "task_checkout": "/app", "base": None, "started": 1,
+            "faketime": True, "redact": None, "needs": ["c0ffee"]}  # fmt: skip
+    assert snapshot._driver_plan(plan, "task", "/app")["needs"] == ["c0ffee"]
