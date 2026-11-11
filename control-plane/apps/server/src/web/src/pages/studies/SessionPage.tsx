@@ -97,7 +97,7 @@ export function SessionPage({
           s.repo ?? 'no repo',
           s.startedAt ? `started ${day(s.startedAt)}` : null,
           `${s.touched ?? 0} of ${s.turns ?? 0} turns touched`,
-          `prep ${s.prep}`,
+          s.prep === 'queued' ? 'waiting for a prep' : `prep ${s.prep}`,
         ]}
         actions={
           <a href={sessionHref(s.sessionId)} className="text-[13px] text-primary hover:underline">

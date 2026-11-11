@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 from .. import mine
 from ..start import StartError
-from . import db
+from . import db, prep
 
 BATCH = 5  # sessions labelled at a time
 
@@ -103,6 +103,7 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
                 detail=detail,
                 turns=t.turns,
                 touched=t.touched,
+                version=prep.VERSION,
             ):
                 return f"{name}: lost its lease"
             kept += dropped is None

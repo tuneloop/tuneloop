@@ -43,7 +43,9 @@ export function Reference({ study, session }: { study: string; session: StudySes
       <Note>
         {session.prep === 'failed'
           ? 'Its prep failed, so there is no reference yet. A retry makes one.'
-          : 'Made with its prep, which replays the session.'}
+          : session.prep === 'queued'
+            ? 'Waiting for a prep, which replays the session to make it.'
+            : 'Made with its prep, which replays the session.'}
       </Note>
     )
   }

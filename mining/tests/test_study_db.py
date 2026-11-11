@@ -82,14 +82,19 @@ def session(c, org_id, id, days=1, source="claude-code", doc=True, synthetic=Non
         )
 
 
-def kept(c, st, session_id, turns=10, touched=3):
-    assert db.record_session(c, st, session_id, kept=True, dropped=None, detail=None, turns=turns, touched=touched)
+def kept(c, st, session_id, turns=10, touched=3, version=VERSION):
+    assert db.record_session(
+        c, st, session_id, kept=True, dropped=None, detail=None, turns=turns, touched=touched, version=version
+    )
 
 
 def prep_done(c, org_id, session_id, version=VERSION, status="ok", error=None):
+    """The prep made, over the `queued` row a keep wrote at this version, or with none."""
     c.execute(
         "insert into session_prep (org_id, session_id, version, status, snapshot_key, sandbox, host, error, attempts) "
-        "values (%s, %s, %s, %s, 'sk', '{}', '{}', %s, 1)",
+        "values (%s, %s, %s, %s, 'sk', '{}', '{}', %s, 1) on conflict (org_id, session_id, version) do update "
+        "set status = excluded.status, snapshot_key = excluded.snapshot_key, sandbox = excluded.sandbox, "
+        "host = excluded.host, error = excluded.error, attempts = excluded.attempts",
         (org_id, session_id, version, status, error),
     )
 
@@ -138,7 +143,9 @@ def test_sessions_are_picked_in_its_range_in_a_harness_replay_runs_and_never_twi
     # Picked and not yet labelled: handed back first, and nothing new.
     assert sorted(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
     kept(conn, st, "s-in")
-    assert db.record_session(conn, st, "s-codex", kept=False, dropped="untouched", detail=None, turns=4, touched=0)
+    assert db.record_session(
+        conn, st, "s-codex", kept=False, dropped="untouched", detail=None, turns=4, touched=0, version=VERSION
+    )
     assert db.pick_sessions(conn, st, 10) == []
 
 
@@ -151,7 +158,7 @@ def test_a_kept_session_queues_a_run_per_config_in_its_own_harness(conn):  # noq
     db.pick_sessions(conn, st, 10)
     kept(conn, st, "s-1", turns=10, touched=3)
     assert db.record_session(
-        conn, st, "s-2", kept=False, dropped="no_start", detail="no commit abc", turns=5, touched=2
+        conn, st, "s-2", kept=False, dropped="no_start", detail="no commit abc", turns=5, touched=2, version=VERSION
     )
     assert conn.execute(
         "select session_id, config_id, harness, status from study_runs order by session_id, config_id"
@@ -171,7 +178,9 @@ def test_a_worker_that_lost_its_lease_writes_no_session(conn):  # noqa: F811
     db.pick_sessions(conn, st, 10)
     conn.execute("update studies set claimed_at = now() - interval '1 hour'")
     db.claim_study(conn, lease_s=300)
-    assert not db.record_session(conn, st, "s-1", kept=True, dropped=None, detail=None, turns=1, touched=1)
+    assert not db.record_session(
+        conn, st, "s-1", kept=True, dropped=None, detail=None, turns=1, touched=1, version=VERSION
+    )
     assert conn.execute("select count(*) from study_runs").fetchone()[0] == 0
 
 
@@ -235,10 +244,42 @@ def test_no_prep_for_a_cancelled_study_or_a_dropped_session(conn):  # noqa: F811
     session(conn, "o1", "s-2")
     st = db.claim_study(conn, lease_s=300)
     db.pick_sessions(conn, st, 10)
-    db.record_session(conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0)
+    db.record_session(
+        conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0, version=VERSION
+    )
     kept(conn, st, "s-1")
     conn.execute("update studies set status = 'cancelled'")
     assert db.claim_prep(conn, VERSION) is None
+
+
+def preps(c):
+    return c.execute(
+        "select session_id, version, status, attempts from session_prep order by session_id, version"
+    ).fetchall()
+
+
+def test_a_kept_session_has_its_prep_queued_at_once_and_a_made_one_is_left_alone(conn):  # noqa: F811
+    """The prep is `queued` from the moment a study keeps the session, at this version: the control plane, which
+    doesn't know the version, then shows the session waiting for it, not the prep an earlier study had made."""
+    org(conn)
+    study(conn)
+    for s in ("s-1", "s-2", "s-3"):
+        session(conn, "o1", s)
+    prep_done(conn, "o1", "s-1", version=VERSION - 1)  # an earlier study's, at an older version
+    prep_done(conn, "o1", "s-2")  # made already, for another study
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    kept(conn, st, "s-2")
+    db.record_session(
+        conn, st, "s-3", kept=False, dropped="untouched", detail=None, turns=1, touched=0, version=VERSION
+    )
+    assert preps(conn) == [("s-1", VERSION - 1, "ok", 1), ("s-1", VERSION, "queued", 0), ("s-2", VERSION, "ok", 1)]
+
+    job = db.claim_prep(conn, VERSION)
+    assert (job.session_id, job.version, job.attempts) == ("s-1", VERSION, 1)
+    assert preps(conn)[1] == ("s-1", VERSION, "running", 1)
+    assert db.claim_prep(conn, VERSION) is None, "s-2's is made"
 
 
 def test_a_released_prep_is_claimed_again_without_spending_an_attempt(conn):  # noqa: F811
@@ -250,6 +291,7 @@ def test_a_released_prep_is_claimed_again_without_spending_an_attempt(conn):  # 
     kept(conn, st, "s-1")
     job = db.claim_prep(conn, VERSION)
     db.release_prep(conn, job, "waiting for its session's snapshot")
+    assert preps(conn) == [("s-1", VERSION, "queued", 0)], "still waiting for its prep"
     again = db.claim_prep(conn, VERSION)
     assert again.attempts == 1
 
@@ -278,7 +320,9 @@ def test_a_kept_session_is_titled_once_whatever_its_study_came_to(conn):  # noqa
     for st in (db.claim_study(conn, lease_s=300), db.claim_study(conn, lease_s=300)):
         db.pick_sessions(conn, st, 10)
         kept(conn, st, "s-1")
-    db.record_session(conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0)
+    db.record_session(
+        conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0, version=VERSION
+    )
     conn.execute("update studies set status = 'done'")  # an ended study's sessions are titled too
 
     job = db.claim_title(conn, lease_s=300)
@@ -470,6 +514,23 @@ def test_a_prep_still_within_its_lease_is_left_alone(conn):  # noqa: F811
     conn.execute("update session_prep set claimed_at = now()")  # the last attempt is live
     assert db.close_studies(conn, VERSION) == []
     assert conn.execute("select status from session_prep").fetchone() == ("running",)
+
+
+def test_closing_queues_a_new_versions_preps_for_live_studies_and_drops_those_none_waits_for(conn):  # noqa: F811
+    """A prep version deployed while a study is live is queued for its sessions, as a keep queues one; a queued
+    prep no live study waits for is dropped, since no claim takes it, and it would hide the prep an ended study's
+    runs read."""
+    org(conn)
+    study(conn, id="std_1")
+    study(conn, id="std_2")
+    for s in ("s-1", "s-2"):
+        session(conn, "o1", s)
+    for st, s in ((db.claim_study(conn, lease_s=300), "s-1"), (db.claim_study(conn, lease_s=300), "s-2")):
+        db.pick_sessions(conn, st, 10)
+        kept(conn, st, s)
+    conn.execute("update studies set status = 'cancelled' where id = 'std_2'")
+    db.close_studies(conn, VERSION + 1)
+    assert preps(conn) == [("s-1", VERSION, "queued", 0), ("s-1", VERSION + 1, "queued", 0)]
 
 
 # ---- claims take turns ----
