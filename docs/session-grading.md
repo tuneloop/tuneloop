@@ -78,9 +78,11 @@ graded on the whole outcome, so a dropped worktree would mis-grade it.
   they hold, not by their names, since the candidate names its own worktrees
   and branches.
 
-**Later: several repos.** A session's start resolves to one repo, so its
-snapshot holds only that one, and nothing above sees another. That question
-is left for later.
+**Several repos (AL-223).** A session's other mirrored repos are checkouts
+of its snapshot and its runs too ([studies.md](studies.md), "The session's
+other repos"). Every label names its repo; the reference's and a run's
+places in every repo are graded and judged, and the judge adds each place's
+worktree from its own repo's checkout.
 
 ## Inputs (piece 5)
 
@@ -297,7 +299,6 @@ confirmed.
 
 ## Later
 
-- Several repos (above).
 - A noise floor: the baseline run twice on some sessions.
 - A routing log for the grader and the pages: the label and model behind each
   turn, recorded on the run when it finishes.
