@@ -450,8 +450,14 @@ class Environment:
         prompt = (asked or f"The agent ran, in {cwd}:\n$ {command}") + "\n\nCall decide."
         if self.model is None:
             return {"decision": "no_access", "why": "no environment model"}
-        try:  # the recordings are the same for every decision: cached
-            return dict(self.model.structured(system, [_recordings(calls)], prompt, TOOL, effort=EFFORT).data)
+        # The recordings are the same for every decision of the task, in every cell: an hour-long entry. A 5-minute
+        # one lapsed whenever the candidate went 5 minutes without an outside call (often, in a long agent run),
+        # and the next decision wrote it all again.
+        try:
+            out = self.model.structured(
+                system, [_recordings(calls)], prompt, TOOL, effort=EFFORT, marks=[0], hour=frozenset({0})
+            )
+            return dict(out.data)
         except ModelError as e:
             return {"decision": "no_access", "why": f"no decision from the model: {e}"}
 
