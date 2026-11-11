@@ -4,6 +4,8 @@ whole main thread, frozen into the halves a run reads, and its reference: the
 whole main thread replayed from the session snapshot. Real Postgres and git; a
 scripted sandbox and mining model."""
 
+import base64
+import hashlib
 import json
 
 import pytest
@@ -188,6 +190,59 @@ def test_a_background_tasks_event_is_no_message_of_the_simulated_users(conn, mir
     assert "ok" in line, line
     host = conn.execute("select host from session_prep").fetchone()[0]
     assert [m["user"] for m in host["replay"]] == ["now set x to 2"]
+
+
+PNG = b"\x89PNG\r\n\x1a\n the error"
+JPEG = b"\xff\xd8\xff the fix"
+
+
+def test_each_image_a_message_carried_is_kept_on_its_entry_from_the_request_that_sent_it(conn, mirrors, tmp_path):  # noqa: F811
+    """The document marks an image by the sha256 of its bytes; the bytes are in the captured request that first
+    carried the message, whatever its wire spells them as. A message of nothing but an image is still a turn: the
+    simulated user has its entry, with its image and no text."""
+    root, commit = mirrors
+    blobs = LocalBlobs(tmp_path / "blobs")
+    doc = talked(commit)
+    png, jpeg, url = (
+        {"type": "image", "mediaType": "image/png", "sha256": hashlib.sha256(PNG).hexdigest()},
+        {"type": "image", "mediaType": "image/jpeg", "sha256": hashlib.sha256(JPEG).hexdigest()},
+        {"type": "image"},  # sent by URL: no request holds it
+    )
+    doc["events"][2]["blocks"] += [png, url]
+    doc["events"] += [
+        {"kind": "user", "requestId": "s1-r3", "ts": at(20), "blocks": [jpeg]},
+        {"kind": "assistant", "ts": at(21), "blocks": [{"type": "text", "text": "Fixed."}]},
+    ]
+    kept_in_a_study(conn, commit, doc)
+    requested(conn, ("s1-r3",))
+    b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
+    sent = {  # each request as its client sent it: Claude Code's on Messages, another's on Responses
+        "s1-r2": {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "now set x to 2"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64(PNG)}},
+        ]}]},
+        "s1-r3": {"input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64(JPEG)}"},
+        ]}]},
+    }  # fmt: skip
+    for rid, body in sent.items():
+        conn.execute("update requests set request_blob = %s where id = %s", (blobs.put(json.dumps(body).encode()), rid))
+
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert "ok" in line, line
+    sandbox, host = conn.execute("select sandbox, host from session_prep").fetchone()
+    assert sandbox["input_attachments"] == [], "the first message carried none"
+    assert [(m["user"], m["attachments"]) for m in host["replay"]] == [
+        (
+            "now set x to 2",
+            [
+                {"type": "image", "media_type": "image/png", "blob": png["sha256"]},
+                {"type": "image", "media_type": None, "blob": None},
+            ],
+        ),
+        ("", [{"type": "image", "media_type": "image/jpeg", "blob": jpeg["sha256"]}]),
+    ]
+    assert blobs.get(png["sha256"]) == PNG and blobs.get(jpeg["sha256"]) == JPEG
 
 
 def test_a_session_a_task_would_be_dropped_for_is_kept_with_each_gate_as_a_flag(conn, mirrors, tmp_path):  # noqa: F811

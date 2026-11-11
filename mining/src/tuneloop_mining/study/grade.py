@@ -27,7 +27,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from ..replay import grader, rubrics, score
+from ..replay import attachments, grader, rubrics, score
 from ..replay.cell import Outcome, ToGrade
 from ..replay.task import text
 from . import decisions as decisions_mod
@@ -101,6 +101,14 @@ edit the candidate's files.
 """
 
 
+# The images and files the developer sent (AL-215), where the grader and the judge read them.
+ATTACHED = (
+    "- The images and files the developer sent are in `{dir}/`: `session.txt` names each file where the developer "
+    "sent it, and the re-run's messages name it where the candidate was sent it. Read them with your Read tool: they "
+    "are part of what was asked. One marked `not available` never reached the replay.\n"
+)
+
+
 def _place(p: dict) -> str:
     where = f"`{p['checkout']}`" if p.get("checkout") else f"branch `{p.get('branch')}` (no worktree has it)"
     on = f" on `{p['branch']}`" if p.get("checkout") and p.get("branch") else ""
@@ -123,6 +131,7 @@ def grade_md(
     work_dir: str,
     has_tests: bool,
     has_baseline: bool,
+    attached: bool = False,
 ) -> str:
     rubric = rubrics.RUBRICS[name]
     out = ["# Grading a replay of a whole session\n\n", SESSION_RULES, "\n## This session\n\n"]
@@ -185,6 +194,8 @@ def grade_md(
         "systems and what they answered: played back, a related call shown instead, or no access), and "
         "`written.txt` (files it wrote outside the checkouts).\n"
     )
+    if attached:
+        out.append(ATTACHED.format(dir=attachments.DIR))
     out.append("\n## Decisions\n\n")
     if decisions:
         out.append(
@@ -243,8 +254,10 @@ def inputs(
     has_tests: bool,
     baseline: dict | None,
     notes: list[str] = (),
+    held: set[str] | None = None,
 ) -> dict[str, str]:
-    """{path under /grader: content}."""
+    """{path under /grader: content}. `held`: the blobs of the developer's images and files, which are files in
+    the sandbox (`replay/attachments.py`)."""
     sent, replies = [r.get("message") or "" for r in runs], [r.get("reply") or "" for r in runs]
     ref_patches = reference.get("patches") or []
     wrote = grader.written(doc, [c["path"] for c in checkouts])
@@ -259,8 +272,9 @@ def inputs(
             work_dir=work_dir,
             has_tests=has_tests,
             has_baseline=baseline is not None,
+            attached=bool(held),
         ),
-        "session.txt": decisions_mod.conversation(session, first, total=TRANSCRIPT_TOTAL) + "\n",
+        "session.txt": decisions_mod.conversation(session, first, total=TRANSCRIPT_TOTAL, held=held or set()) + "\n",
         "decisions.json": json.dumps(decisions, indent=1),
         "conversation.txt": grader.conversation(doc, sent, replies),
         "simulator.txt": simulator_text(simulator, script),
@@ -291,6 +305,8 @@ def phase(g: ToGrade, out: Outcome, put) -> None:
     name = rubric_of(reference)
     places, patches = places_of(g.files)
     session = json.loads(g.read(sid)) if (sid := (g.task.host.get("session") or {}).get("blob")) else {"events": []}
+    # every image and file the developer sent, the run's sent or not, where the messages name them
+    attachments.put(g.sb, g.read, attachments.of_task(g.task))
     files = inputs(
         g.read,
         name,
@@ -311,6 +327,7 @@ def phase(g: ToGrade, out: Outcome, put) -> None:
         has_tests=any(re.fullmatch(r"tests/\d+/exit", n) for n in g.files),
         baseline=g.baseline,
         notes=g.notes,
+        held=attachments.held(g.task),
     )
     wrote = grader.written(g.doc, [c["path"] for c in g.task.sandbox.get("checkouts") or []])
     got = grader.ask(g.sb, files, g.model_id, wrote)

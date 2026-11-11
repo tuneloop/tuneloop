@@ -263,3 +263,26 @@ def test_a_cheap_look_says_whether_the_candidate_is_waiting_on_its_user():
     m = FakeModel({"waiting": True, "why": "it asked"})
     assert simulator.waiting_on_user(m, "Which file should I change?") is True
     assert m.seen[0]["effort"] == "low"
+
+
+def test_the_images_a_message_carried_are_named_though_the_simulated_user_cannot_see_them():
+    """It sends the developer's words and the run attaches the images; an image-only message is still one to
+    send, not an empty one to skip."""
+    png = {"type": "image", "mediaType": "image/png", "sha256": "a" * 64}
+    session = {
+        "events": [
+            {**user("what's this error? [Image #1]", "r1"), "blocks": [{"type": "text", "text": "what's this error? [Image #1]"}, png]},
+            agent({"type": "text", "text": "A typo."}),
+            {"kind": "user", "text": "", "requestId": "r2", "blocks": [png, png], "isSidechain": False},
+        ],
+        "toolCalls": [],
+    }  # fmt: skip
+    assert simulator.render_original(session, None, None) == (
+        "USER: what's this error? [Image #1]\n[1 image attached]\n\nAGENT: A typo.\n\nUSER: [2 images attached]"
+    )
+    m = FakeModel({"action": "send", "message": "", "why": "fits"})
+    one = {"type": "image", "media_type": "image/png", "blob": "a" * 64}
+    simulator.next_step(m, "", ["P"], {"user": "", "answers": [], "attachments": [one]}, 0)
+    assert "<<<\n\n>>>\n(with it, the user sent 1 image, which goes with the message" in m.seen[0]["prompt"]
+    simulator.next_step(m, "", ["P"], {"user": "fix it", "answers": []}, 0)
+    assert "the user sent" not in m.seen[1]["prompt"]

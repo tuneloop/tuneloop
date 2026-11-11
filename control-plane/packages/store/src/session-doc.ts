@@ -19,6 +19,8 @@ export type ContentBlock =
   | { type: 'thinking'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
   | { type: 'tool_result'; toolUseId: string; isError: boolean; content: unknown }
+  // What the developer sent with a message, without its bytes: `sha256` names them in the request that carried it.
+  | { type: 'image' | 'document'; mediaType?: string; sha256?: string }
 
 interface BaseEvent {
   ts?: string
@@ -393,7 +395,7 @@ function buildTranscriptCore(session: SessionDoc): {
 // start: a prompt that quotes one is still the developer's. "Tool loaded." is
 // Claude Code's whole text beside a ToolSearch result.
 const SYNTHETIC_USER_RE =
-  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$/i
+  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\./i
 
 /**
  * Whether one of a user message's text blocks is the developer's. Each is

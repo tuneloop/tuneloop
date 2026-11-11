@@ -17,8 +17,9 @@ import psycopg
 import pytest
 
 from tuneloop_mining.llm import Answer, Usage
+from tuneloop_mining.replay import attachments, db, harness, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
-from tuneloop_mining.replay import db, harness, history, rubrics
+from tuneloop_mining.replay import task as task_mod
 from tuneloop_mining.sandbox.base import Exec, Recorded
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
@@ -474,6 +475,44 @@ def test_the_first_message_carries_the_history_above_the_tasks_own(conn):
         CellSandbox.put = real
     assert "<transcript>" in sent[0] and "set up the project" in sent[0] and sent[0].endswith("add a parser")
     assert "<transcript>" not in sent[1] and sent[1].endswith("use option 2")
+
+
+def test_each_image_the_developer_sent_is_a_file_its_message_points_at_once_it_is_sent(conn):
+    """An image is in the sandbox from the run that sends its message, never before (it is the session's future
+    until then), and the message names its file: where the developer's text marks it, or on a line of its own."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    first = [{"type": "image", "media_type": "image/png", "blob": blobs.put(b"the error")}]
+    later = [{"type": "image", "media_type": "image/jpeg", "blob": blobs.put(b"the fix")}]
+    task = task_mod.load(conn, "o1", "tr-1")  # as a study run hands the cell its session's prep
+    task.sandbox |= {"input": "add a parser for [Image #1]", "input_attachments": first}
+    task.host["replay"][0]["attachments"] = later
+    h = Harness(conn, blobs)
+    sent, there = [], []
+    real = CellSandbox.put
+
+    def put(self, path, data, mode=0o644):
+        if path == harness.MESSAGE:
+            sent.append(data.decode())
+            there.append({p for p in self.files if p.startswith(attachments.DIR)})
+        real(self, path, data, mode)
+
+    CellSandbox.put = put
+    try:
+        out = cell_mod.run(h.context(), claimed, task=task)
+    finally:
+        CellSandbox.put = real
+    assert out.status == "ok", out.error
+    png, jpeg = attachments.path(first[0]), attachments.path(later[0])
+    assert sent[0].endswith(f"add a parser for [Image #1: {png}]")
+    assert sent[1].endswith(f"use option 2\n\n[Image: {jpeg}]"), "the simulated user's words, and the image after"
+    assert there == [{png}, {png, jpeg}]
+    sb = h.provider.started[-1][2]
+    assert (sb.files[png], sb.files[jpeg]) == (b"the error", b"the fix")
+    assert [r["message"] for r in out.detail["runs"]] == [
+        f"add a parser for [Image #1: {png}]",
+        f"use option 2\n\n[Image: {jpeg}]",
+    ], "what the grader reads the user said"
 
 
 def _claude(sb) -> tuple[str, dict]:

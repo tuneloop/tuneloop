@@ -30,6 +30,11 @@ the worker's mirrors, sandbox provider and mining model.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+from collections.abc import Callable
+
 from .. import image, snapshot
 from ..blobs import Blobs
 from ..draft import DRAFT_VERSION, Candidate, Snapshot
@@ -42,8 +47,9 @@ from ..start import Checkout
 # 2: the session's reference, replayed, with its gates as flags; 3: the decision list; 4: a background task's event
 # opens no turn; 5: branches GitHub deleted before a sync saw them, from their pull requests, in the snapshot, and
 # refs it still lacks flagged (`missing_ref`); 6: a patch per branch, from where the session's own commits on it
-# begin, each fetch at its own call's time, and how much of its branches on GitHub it holds (`uncovered`).
-VERSION = 6
+# begin, each fetch at its own call's time, and how much of its branches on GitHub it holds (`uncovered`); 7: the
+# images and files the developer sent, from their requests.
+VERSION = 7
 
 
 def task_id(session_id: str) -> str:
@@ -133,3 +139,76 @@ def reference(
         "flags": v["flags"],
         "summary": {**v["summary"], "seconds": ran["seconds"]},
     }
+
+
+def attachments(doc: Document, sandbox: dict, host: dict, body_of: Callable[[str], dict | None], blobs: Blobs) -> None:
+    """The images and files the developer sent (AL-215), each on the message it came with: the first message's in
+    the sandbox half (`input_attachments`), a later one's on its script entry (`attachments`), as
+    `replay/attachments.py` reads them. The document marks each by the sha256 of its bytes (`Document.attached`);
+    the bytes are in the captured request that carried the message, `body_of(request_id)`, and go into the blob
+    store, which names them by that same hash. One the request doesn't hold (sent by URL or file id) has no blob."""
+    first = host["source"]["first_request_id"]
+    sandbox["input_attachments"] = _fetched(doc.attached(first), lambda: body_of(first), blobs)
+    for m in host["replay"]:
+        m["attachments"] = _fetched(doc.attached(m["request_id"]), lambda rid=m["request_id"]: body_of(rid), blobs)
+
+
+def _fetched(markers: list[dict], body: Callable[[], dict | None], blobs: Blobs) -> list[dict]:
+    held = held_in(body()) if any(m.get("sha256") for m in markers) else {}
+    out = []
+    for m in markers:
+        data = held.get(m.get("sha256") or "")
+        out.append(
+            {
+                "type": m.get("type"),
+                "media_type": m.get("mediaType"),
+                "blob": blobs.put(data) if data is not None else None,
+            }
+        )
+    return out
+
+
+def held_in(body) -> dict[str, bytes]:
+    """{sha256: bytes} of every image and file a request body holds, in each wire's spelling: a Messages `image`
+    or `document` block's `base64` source (or a document's `text` one), a Responses `input_image`'s `image_url` or
+    an `input_file`'s `file_data` as a `data:` URL. As the rebuild decodes them (`attachment.rs`), so the hashes
+    agree."""
+    out: dict[str, bytes] = {}
+    stack = [body]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, list):
+            stack += v
+        elif isinstance(v, dict):
+            if (data := _bytes_of(v)) is not None:
+                out[hashlib.sha256(data).hexdigest()] = data
+            stack += list(v.values())
+    return out
+
+
+def _b64(text) -> bytes | None:
+    try:
+        return base64.b64decode(text, validate=True) if isinstance(text, str) else None
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _data_url(url) -> bytes | None:
+    if not isinstance(url, str) or not url.startswith("data:") or "," not in url:
+        return None
+    head, data = url[5:].split(",", 1)
+    return _b64(data) if head.endswith(";base64") else None
+
+
+def _bytes_of(part: dict) -> bytes | None:
+    kind = part.get("type")
+    if kind in ("image", "document") and isinstance(source := part.get("source"), dict):
+        if source.get("type") == "base64":
+            return _b64(source.get("data"))
+        if kind == "document" and source.get("type") == "text" and isinstance(source.get("data"), str):
+            return source["data"].encode()
+    if kind == "input_image":
+        return _data_url(part.get("image_url"))
+    if kind == "input_file":
+        return _data_url(part.get("file_data"))
+    return None

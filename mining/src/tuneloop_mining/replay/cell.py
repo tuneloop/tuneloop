@@ -40,7 +40,21 @@ from ..llm import Model
 from ..messages import ModelError
 from ..sandbox import Limits, Provider, SandboxError
 from ..session import unix
-from . import db, env_agent, grader, harness, history, layer, prep, relay, score, simulator, stand_ins, verifier
+from . import (
+    attachments,
+    db,
+    env_agent,
+    grader,
+    harness,
+    history,
+    layer,
+    prep,
+    relay,
+    score,
+    simulator,
+    stand_ins,
+    verifier,
+)
 from . import task as task_mod
 
 PREP_VERSION = 3  # 2: the baseline runs with the stand-ins there; 3: a test command per project, as frozen
@@ -536,10 +550,14 @@ def _runs(
     sim_budget = int(sim_window * SIM_CONTEXT_AT * history.CHARS_PER_TOKEN) - len(simulator.before_block(before_task))
     times = _times(session)
 
-    # The first message: the task's own, with the session before it as text above it.
+    # The first message: the task's own, naming the files it carried (`attachments.py`), with the session before
+    # it as text above it.
     slice_ = _json_blob(ctx, (task.sandbox.get("history") or {}).get("blob"))
     budget = int(candidate.window * COMPACT_AT * history.CHARS_PER_TOKEN)
-    first_message = task.sandbox.get("input") or ""
+    carried = task.sandbox.get("input_attachments") or []
+    said = attachments.point(task.sandbox.get("input") or "", carried)
+    attachments.put(sb, ctx.blobs.get, carried)
+    first_message = said
     if slice_:
         text, stats = history.text_history(slice_, budget)
         out.detail["history"] = stats
@@ -556,7 +574,7 @@ def _runs(
     for n in range(1, max_runs + 1):
         set_part(n)
         when = clock[0] + (ctx.clock() - clock[1]) if clock[0] else None
-        shown = task.sandbox.get("input") if n == 1 else message  # what the user said, never the history atop it
+        shown = said if n == 1 else message  # what the user said, never the history atop it
         sent.append(stamped(shown, when))
         sb.put(harness.MESSAGE, stamped(message, when).encode())
         limit = int(min(limits.run_timeout_s, max(60, limits.sandbox_s - (ctx.clock() - t0) - 900)))
@@ -651,6 +669,11 @@ def _runs(
             stopped = f"blocked: {(step.get('why') or '').strip()}"[:500]
             break
         message = step["message"]
+        if step["action"] in ("send", "rewrite") and current:
+            # what the developer sent with it is in the sandbox from now on, and the message names where
+            carried = current.get("attachments") or []
+            message = attachments.point(message, carried)
+            attachments.put(sb, ctx.blobs.get, carried)
     out.stopped_reason = stopped
     out.detail["runs"] = runs
     out.detail["simulator"] = decisions

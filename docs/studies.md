@@ -372,6 +372,42 @@ and the study, session and run pages.
 - **Not done:** sessions no study kept get no title; a session still going
   when it was titled keeps that title.
 
+### The developer's images and files
+
+A screenshot the developer pasted reaches the run as a file in the sandbox
+that the message points at (AL-215). The candidate reads it with its own
+tools, so this works in every harness and needs nothing of the harness's
+input format.
+
+- **The document keeps a marker** (`crates/core/src/session/attachment.rs`,
+  PARSE_VERSION 8): an `image` or `document` block with its media type and
+  the sha256 of its bytes, never the bytes. Messages' `image` and `document`
+  blocks and Responses' `input_image` and `input_file` parts are read alike.
+  One sent by URL or file id has no hash. A marker is not part of what a
+  message is found by, so a client that stops re-sending an old image doesn't
+  read as a rewind.
+- **The prep fetches the bytes** (`study/prep.attachments`, prep VERSION 7)
+  from the captured request that carried the message (the event's
+  `requestId`), by hash, whatever the wire spelled them as. It puts them in
+  the blob store, whose name for them is the same hash. The first message's
+  go in the sandbox half (`input_attachments`), a later message's on its
+  script entry (`attachments`): `{type, media_type, blob}`, `blob` null for
+  one no request held.
+- **The run writes each one** at `/tr/attached/<hash>.<ext>`
+  (`replay/attachments.py`) when its message is sent, never before, since
+  until then it is the session's future. Each `[Image #N]` mark in the
+  message is pointed at its file (`[Image #1: /tr/attached/….png]`). One no
+  mark names gets a line of its own, so an image-only message is
+  `[Image: …]`. One the replay doesn't have says `not available`.
+- **An image-only message is a turn:** `Document.asks` keeps it, the script
+  has its entry, and the simulated user is told the message carried images
+  it can't see, which go with the message whether it sends or rewrites it.
+- **The grader and the judge** get every one of the session's attachments at
+  the same paths, and `session.txt` points at them
+  ([session-grading.md](session-grading.md)).
+- **Not done:** the simulated user and the environment agent never see the
+  images; the task-mining path (Benchmarks tab) doesn't carry them.
+
 ## The cost estimate
 
 The dialog shows it before anything is made:

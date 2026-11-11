@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import json
 
-from ..session import strip_reminders
+from ..session import attachments, strip_reminders
 from .history import _calls_by_block, _content_text, _result_text, is_real_user_event
 
 SYSTEM = """You play the user in a replay of a coding session. Another coding agent (the candidate) is redoing a task the user once did with a different agent (the original agent). After each time the candidate stops, you decide what the user says next, using the user's own next message from the original session.
@@ -118,6 +118,8 @@ def _render(doc: dict, events: list[dict], user: str, agent: str, brief: bool = 
             continue
         if kind == "user":
             text = strip_reminders(e.get("text") or "")
+            if sent := _attached(attachments(e)):
+                text = f"{text}\n{sent}" if text.strip() else sent
             if text.strip():
                 out.append(f"{user}: {text}")
             continue
@@ -141,6 +143,16 @@ def _render(doc: dict, events: list[dict], user: str, agent: str, brief: bool = 
                         f"RESULT{error}: {result if asked else _clip(result)}"
                     )
     return out
+
+
+def _attached(items: list[dict]) -> str:
+    """What a message carried, named: the simulated user never sees an image."""
+    if not items:
+        return ""
+    images = sum(1 for a in items if a.get("type") == "image")
+    files = len(items) - images
+    said = [f"{n} {what}{'s' if n > 1 else ''}" for n, what in ((images, "image"), (files, "file")) if n]
+    return f"[{' and '.join(said)} attached]"
 
 
 def _at(events: list[dict], request_id: str | None) -> int | None:
@@ -300,6 +312,14 @@ def next_step(model, before_task: str, blocks: list[str], current: dict | None, 
             f"\n(with it, the user answered: {a.get('question')} -> {a.get('answer')!r})"
             for a in current.get("answers") or []
         )
+        carried = current.get("attachments") or []
+        if carried:
+            n = len(carried)
+            answers += (
+                f"\n(with it, the user sent {n} {'image' if all(a.get('type') == 'image' for a in carried) else 'file'}"
+                f"{'s' if n > 1 else ''}, which go{'es' if n == 1 else ''} with the message whether you send or "
+                "rewrite it; you can't see them)"
+            )
         now = (
             "The user's next message from the original session, the one after the last ORIGINAL SESSION block "
             f"above:\n<<<\n{current.get('user')}\n>>>{answers}\nAfter it, {remaining} more of the user's messages "

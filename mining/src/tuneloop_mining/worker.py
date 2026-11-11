@@ -441,6 +441,7 @@ def prep_one(
             started=started,
             blobs=blobs,
         )
+        study_prep.attachments(doc, sandbox, host, lambda rid: db.request_body(conn, job.org_id, rid, blobs), blobs)
         reference = study_prep.reference(
             doc,
             cand,

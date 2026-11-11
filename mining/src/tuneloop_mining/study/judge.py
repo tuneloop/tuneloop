@@ -25,7 +25,7 @@ import json
 import os
 import shlex
 
-from ..replay import grader, pairwise
+from ..replay import attachments, grader, pairwise
 from ..replay.task import ReplayTask, text
 from . import decisions as decisions_mod
 from . import grade
@@ -130,7 +130,9 @@ def schema(name: str) -> dict:
     )
 
 
-def judge_md(name: str, *, home: dict, reference: dict, sides: dict[str, dict], notes: dict[str, str]) -> str:
+def judge_md(
+    name: str, *, home: dict, reference: dict, sides: dict[str, dict], notes: dict[str, str], attached: bool = False
+) -> str:
     out = [
         "# Comparing two replays of a whole session\n\n",
         RULES,
@@ -169,6 +171,8 @@ def judge_md(name: str, *, home: dict, reference: dict, sides: dict[str, dict], 
         f"`written.txt` (files it wrote outside the checkouts; their contents are under `{DIR}/<side>/written/` at "
         "the same paths).\n"
     )
+    if attached:
+        out.append(grade.ATTACHED.format(dir=attachments.DIR))
     out.append("\n## Criteria\n")
     for crit_name, question in CRITERIA[name]:
         out.append(f"\n**{crit_name}**: {question}\n")
@@ -290,11 +294,12 @@ def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], notes: dic
     reference = study.get("reference") or {"patches": [], "flags": []}
     session = json.loads(read(sid)) if (sid := (task.host.get("session") or {}).get("blob")) else {"events": []}
     ref_patches = reference.get("patches") or []
+    held = attachments.held(task)
+    first = (task.host.get("source") or {}).get("first_request_id")
     files = {
-        "JUDGE.md": judge_md(name, home=home, reference=reference, sides=sides, notes=notes),
+        "JUDGE.md": judge_md(name, home=home, reference=reference, sides=sides, notes=notes, attached=bool(held)),
         "schema.json": json.dumps(schema(name)),
-        "session.txt": decisions_mod.conversation(session, (task.host.get("source") or {}).get("first_request_id"))
-        + "\n",
+        "session.txt": decisions_mod.conversation(session, first, held=held) + "\n",
         "decisions.json": json.dumps(study.get("decisions") or [], indent=1),
         "reference/patches.json": json.dumps(
             [{k: v for k, v in p.items() if k != "patch_blob"} for p in ref_patches], indent=1
@@ -324,6 +329,8 @@ def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
     sides = {"a": side(read, task, a), "b": side(read, task, b)}
     home = home_of(sb, task)
     notes = prepare(sb, home["path"], sides)
+    # the developer's images and files, where both sides' runs had them and the session points at them
+    attachments.put(sb, read, attachments.of_task(task))
     files = inputs(read, task, name, sides, notes, home)
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())

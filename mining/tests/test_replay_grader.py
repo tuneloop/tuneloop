@@ -121,6 +121,30 @@ class GraderInputs(unittest.TestCase):
         }
         self.assertEqual(grader.conversation(doc, ["fix it"]), "[user]\nfix it\n\n[candidate]\nFixed.\n")
 
+    def test_reading_an_image_is_inside_the_run_not_the_user_speaking(self):
+        # Claude Code writes a note beside a Read of an image (11-11); a candidate reads the images it is sent
+        note = (
+            "[Image: original 2284x1100, displayed at 2000x963. Multiply coordinates by 1.14 to map to original image.]"
+        )
+        read = {
+            "kind": "user",
+            "text": note,
+            "blocks": [
+                {
+                    "type": "tool_result",
+                    "toolUseId": "r",
+                    "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""}}],
+                },
+                {"type": "text", "text": note},
+            ],
+        }
+        sent = "what's this? [Image #1: /tr/attached/a.png]"
+        doc = {
+            "events": [user(sent, "q1"), said(use("r", "Read")), read, said(text("A typo."))],
+            "toolCalls": [],
+        }
+        self.assertEqual(grader.conversation(doc, [sent]), f"[user]\n{sent}\n\n[candidate]\nA typo.\n")
+
     def test_findings_reported_to_the_user_are_part_of_the_conversation_once_the_call_went_through(self):
         finding = {
             "file": "a.rs",

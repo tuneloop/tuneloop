@@ -109,6 +109,11 @@ judge read a cell's today (`grader.inputs`, `pairwise.side`).
 - `session.txt` (my call): the prod session's conversation, user and
   assistant messages only, for what the developer asked and said. The grader
   reads it with its tools, as it reads a task's history today.
+- `/tr/attached/`: the images and files the developer sent (AL-215), every
+  one of the session's, whether or not the run sent its message.
+  `session.txt` points at each file where the developer sent it, and the
+  re-run's messages where the candidate was sent it. GRADE.md tells the
+  grader to Read them.
 
 There is no `history.txt`: a session starts at its beginning.
 
@@ -167,8 +172,11 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
   task. The judge is Claude Code on the judge's model, through the relay as
   the comparison's `judge` part.
 - **Inputs:** per side, the run's files (above), and its worktrees with its
-  patches applied. Shared: `reference/`, `decisions.json`, `session.txt`, and
-  `JUDGE.md` with a session pair rubric (outcome, decisions, scope, quality).
+  patches applied. Shared: `reference/`, `decisions.json`, `session.txt`,
+  the developer's images and files at `/tr/attached/` (the path both sides'
+  runs had them at, so each side's `conversation.txt` names a file the judge
+  can read), and `JUDGE.md` with a session pair rubric (outcome, decisions,
+  scope, quality).
 - **Kept** in a `study_comparisons` table (my call): it mirrors
   `replay_comparisons`, keyed by study runs instead of cells.
 - **Rated** when no comparison is left: one pool per study, overall only (my

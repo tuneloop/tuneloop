@@ -56,6 +56,24 @@ pub enum ContentBlock {
         is_error: bool,
         content: Value,
     },
+    /// An image the developer sent, without its bytes: its media type, and
+    /// the sha256 of its bytes (the blob store's name for them), by which a
+    /// reader finds them in the request that carried the message
+    /// (`requestId`). No hash for one sent by reference (a URL, a file id):
+    /// no request holds its bytes.
+    Image {
+        #[serde(rename = "mediaType", default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+    /// A file the developer sent (a PDF, a text file), kept as an image is.
+    Document {
+        #[serde(rename = "mediaType", default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

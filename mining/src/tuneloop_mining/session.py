@@ -122,6 +122,16 @@ def sent(event: dict) -> bool:
     )
 
 
+ATTACHED = ("image", "document")
+
+
+def attachments(event: dict) -> list[dict]:
+    """The images and files a message carried, as the rebuild marks them, without their bytes (AL-215):
+    `{type, mediaType, sha256}`, `sha256` naming the bytes in the request that carried it, none for one sent by
+    reference."""
+    return [b for b in event.get("blocks") or [] if isinstance(b, dict) and b.get("type") in ATTACHED]
+
+
 def text_of(event: dict) -> str:
     """An event's text blocks, as the rebuild joins them."""
     return "\n".join(b.get("text") or "" for b in event.get("blocks") or [] if b.get("type") == "text")
@@ -326,6 +336,19 @@ class Document:
                 if command := running.pop((c.agent, str(c.input.get("session_id"))), None):
                     command.exit_code, command.is_error = c.exit_code, c.exit_code != 0
                     command.polled, command.left_running = True, False
+
+    def attached(self, request_id: str) -> list[dict]:
+        """The images and files the developer sent with a turn: the rebuild's markers (`attachments`) in the
+        main-thread messages request `request_id` placed, in order."""
+        return [
+            b
+            for e in self.events
+            if e.get("kind") == "user"
+            and e.get("requestId") == request_id
+            and not e.get("agentId")
+            and not e.get("abandoned")
+            for b in attachments(e)
+        ]
 
     def asks(self, openings: set[str]) -> set[str]:
         """The openings a developer sent something in (`sent`), for a reading whose turns, spans and script must

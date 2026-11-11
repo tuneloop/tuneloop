@@ -19,8 +19,8 @@ from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
     Harness,
     conn,
 )
+from tuneloop_mining.replay import attachments, rubrics
 from tuneloop_mining.replay import cell as cell_mod
-from tuneloop_mining.replay import rubrics
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db as study_db
 from tuneloop_mining.study import prep
@@ -298,3 +298,48 @@ def test_session_runs_are_given_longer_than_a_task_cell():
     assert cell_mod.SESSION_LIMITS.sandbox_s > cell_mod.TASK_LIMITS.sandbox_s
     assert cell_mod.SESSION_LIMITS.grade, "by the session grader its run passes"
     assert study_db.replay_db.STUDY_RUN_LEASE_S > cell_mod.SESSION_LIMITS.run_timeout_s
+
+
+def test_the_grader_has_every_image_the_developer_sent_where_the_session_points_at_it(conn):  # noqa: F811
+    """Each image of the session is a file in the grader's sandbox, the run's sent or not (the simulated user may
+    skip its message), at the path the run's messages name, and `session.txt` points at it where it was sent."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, later=LATER[:2])
+    png, jpeg = blobs.put(b"the error"), blobs.put(b"the fix")
+    first = [{"type": "image", "media_type": "image/png", "blob": png}]
+    later = [{"type": "image", "media_type": "image/jpeg", "blob": jpeg}]
+    session = {
+        "events": [
+            {"kind": "user", "requestId": "r1", "text": "add a parser like [Image #1]",
+             "blocks": [{"type": "text", "text": "add a parser like [Image #1]"},
+                        {"type": "image", "mediaType": "image/png", "sha256": png}]},
+            {"kind": "assistant", "blocks": [{"type": "text", "text": "Two ways."}]},
+            {"kind": "user", "requestId": "r2", "text": LATER[0], "blocks": [{"type": "text", "text": LATER[0]}]},
+            {"kind": "user", "requestId": "r3", "text": "", "blocks": [{"type": "image", "mediaType": "image/jpeg",
+                                                                      "sha256": jpeg}]},
+        ],
+        "toolCalls": [],
+    }  # fmt: skip
+    conn.execute(
+        "update session_prep set sandbox = sandbox || %s, "
+        "host = jsonb_set(jsonb_set(host, '{session,blob}', %s), '{replay,1,attachments}', %s)",
+        (
+            json.dumps({"input": "add a parser like [Image #1]", "input_attachments": first}),
+            json.dumps(blobs.put(json.dumps(session).encode())),
+            json.dumps(later),
+        ),
+    )
+    skip_the_image = [
+        {"action": "send", "message": LATER[0], "why": "fits"},
+        {"action": "skip", "message": "", "why": "already done"},
+        {"action": "end", "message": "", "why": "done"},
+    ]
+    h = SessionHarness(conn, blobs, grade=session_marks(), steps=skip_the_image)
+    study_run.run_one(h.context(), claimed)
+    (_, _, sb) = h.provider.started[-1]
+    at_png, at_jpeg = attachments.path(first[0]), attachments.path(later[0])
+    assert (sb.files[at_png], sb.files[at_jpeg]) == (b"the error", b"the fix")
+    told = sb.files["/grader/session.txt"].decode()
+    assert told.startswith(f"[turn 1] USER: add a parser like [Image #1: {at_png}]")
+    assert f"[turn 3] USER: [Image: {at_jpeg}]" in told, "an image-only message is a turn of its own"
+    assert attachments.DIR in sb.files["/grader/GRADE.md"].decode()

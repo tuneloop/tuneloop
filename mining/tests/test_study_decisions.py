@@ -5,6 +5,7 @@ import pytest
 
 from test_outside import Scripted
 from tuneloop_mining.messages import ModelError
+from tuneloop_mining.replay import attachments
 from tuneloop_mining.study import decisions
 
 ASKED = {"questions": [{"question": "Which store?", "options": [{"label": "sqlite"}, {"label": "postgres"}]}]}
@@ -101,3 +102,27 @@ def test_the_mining_model_lists_the_decisions_each_with_an_id_a_turn_and_how_it_
 def test_a_model_that_gives_no_answer_fails_the_extraction():
     with pytest.raises(ModelError):
         decisions.extract(Scripted(ModelError("no answer")), SESSION, "r1")
+
+
+def test_an_image_the_developer_sent_is_named_for_the_extraction_and_pointed_at_for_the_grader():
+    png = {"type": "image", "mediaType": "image/png", "sha256": "a" * 64}
+    session = {
+        "events": [
+            {"kind": "user", "requestId": "r1", "text": "why? [Image #1]",
+             "blocks": [{"type": "text", "text": "why? [Image #1]"}, png]},
+            {"kind": "assistant", "blocks": [{"type": "text", "text": "A typo."}]},
+            {"kind": "user", "requestId": "r2", "text": "", "blocks": [{"type": "image", "sha256": "b" * 64}]},
+        ],
+        "toolCalls": [],
+    }  # fmt: skip
+    assert decisions.conversation(session, "r1").split("\n\n") == [
+        "[turn 1] USER: why? [Image #1]\n[1 image attached]",
+        "AGENT: A typo.",
+        "[turn 2] USER: [1 image attached]",
+    ], "the mining model can't see them; an image-only message is a turn too"
+    at = attachments.path({"type": "image", "media_type": "image/png", "blob": "a" * 64})
+    assert decisions.conversation(session, "r1", held={"a" * 64}).split("\n\n") == [
+        f"[turn 1] USER: why? [Image #1: {at}]",
+        "AGENT: A typo.",
+        "[turn 2] USER: [Image: not available]",
+    ], "the grader's: the files it has, and one the replay never got"
