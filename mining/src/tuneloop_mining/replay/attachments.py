@@ -27,8 +27,9 @@ _EXT = {
     "application/pdf": ".pdf",
     "text/plain": ".txt",
 }
-# How Claude Code and Codex mark an image in what the developer typed.
-_MARK = re.compile(r"\[Image #(\d+)\]")
+# How a harness marks an image in what the developer typed: Claude Code's and Codex's `[Image #1]`, opencode's
+# `[Image 1]`.
+_MARK = re.compile(r"\[Image (#?\d+)\]")
 # What a harness writes beside an image it attaches, naming the developer's copy, which the sandbox lacks: Claude
 # Code's `[Image: source: <path>]` after it, Codex's `<image name=[Image #1] path="<path>">` and `</image>` around it.
 _BESIDE = re.compile(r"^(?:\[Image: source: [^\n]*\]|<image name=\[Image #\d+\][^\n]*>|</image>)[ \t]*(?:\n|$)", re.M)
@@ -46,7 +47,7 @@ def _noun(a: dict) -> str:
 
 
 def point(text: str, attached: list[dict]) -> str:
-    """The message as a replay sends it: each attachment named where it is. Each `[Image #N]` mark, by the order
+    """The message as a replay sends it: each attachment named where it is. Each `[Image #N]` mark (`_MARK`), by the order
     the numbers first appear in, is the next image (the harness numbers them across the session, so a later
     message's first can be #3), and every mention of it is pointed at its file. An attachment no mark names gets a
     line of its own after the text. What the harness wrote beside an image about the developer's copy goes
@@ -63,7 +64,7 @@ def point(text: str, attached: list[dict]) -> str:
 
     def mark(m: re.Match) -> str:
         a = named.get(m.group(1))
-        return m.group(0) if a is None else f"[Image #{m.group(1)}: {path(a) or 'not available'}]"
+        return m.group(0) if a is None else f"[Image {m.group(1)}: {path(a) or 'not available'}]"
 
     text = _MARK.sub(mark, text)
     used = [id(a) for a in named.values()]

@@ -65,3 +65,10 @@ def test_what_a_harness_writes_beside_an_image_about_the_developers_copy_goes():
         f"[Image #1: {attachments.path(PNG)}]"
     ), "an image-only message"
     assert attachments.point(claude, []) == claude, "nothing is taken from a message with no attachment"
+
+
+def test_opencodes_marks_have_no_hash():
+    """opencode marks them `[Image 1] [Image 2] `, numbered per message (11-11)."""
+    assert attachments.point("Image + Text:\n\n[Image 1] [Image 2] ", [PNG, JPEG]) == (
+        f"Image + Text:\n\n[Image 1: {attachments.path(PNG)}] [Image 2: {attachments.path(JPEG)}] "
+    )
