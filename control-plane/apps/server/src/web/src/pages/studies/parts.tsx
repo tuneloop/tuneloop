@@ -36,6 +36,7 @@ export const FLAGS: Record<string, { short: string; long: string }> = {
   still_wrong: { short: 'still wrong', long: 'Files it works on that are still wrong' },
   start_missing: { short: 'no start', long: "Its start commit isn't in the sandbox" },
   missing_ref: { short: 'missing ref', long: 'Refs its git commands name that its snapshot lacks' },
+  unmirrored_repo: { short: 'unmirrored repo', long: 'Repos it ran git in that no mirror holds' },
 }
 
 export const flagName = (kind: string, size: 'short' | 'long' = 'short') => FLAGS[kind]?.[size] ?? kind

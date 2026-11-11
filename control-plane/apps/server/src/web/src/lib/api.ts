@@ -1385,12 +1385,15 @@ export interface StudyFlag {
   steps?: Array<{ n: number | string; turn: number; kind: string; path?: string; command?: string; why?: string }>
   calls?: Array<{ turn: number; agent: string; tool: string; why: string }>
   files?: string[]
+  folders?: string[]
   kept?: number | null
   lines?: number | null
 }
 
 /** One branch's patch in a session's reference (or a detached checkout's): where it is and what it was diffed from. */
 export interface StudyReferencePatch {
+  /** Its repo, `owner/name` (a session can change several); null on an older prep. */
+  repo: string | null
   /** The checkout that has it at the end; null for a branch no checkout has. */
   checkout: string | null
   branch: string | null

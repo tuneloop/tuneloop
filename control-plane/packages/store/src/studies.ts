@@ -112,7 +112,8 @@ export interface StudySession {
  * `unreplayable`, `still_wrong` or `start_missing`, with what it found; or a
  * session's own: `missing_ref` (refs its git commands name that its snapshot
  * lacks), `uncovered` (its reference holds too little of what its branches on
- * GitHub changed in its time).
+ * GitHub changed in its time), `unmirrored_repo` (folders it ran git in that no
+ * mirror holds, so its snapshot lacks them).
  */
 export interface StudyFlag {
   kind: string
@@ -125,6 +126,8 @@ export interface StudyFlag {
   files?: string[]
   /** The refs git said it lacks, as the commands named them (missing_ref). */
   refs?: string[]
+  /** The folders it ran git in that no mirror holds (unmirrored_repo). */
+  folders?: string[]
   /** The landed share and the changed lines it is of (unlanded), or the covered share and its lines (uncovered). */
   kept?: number | null
   lines?: number | null
@@ -136,6 +139,11 @@ export interface StudyFlag {
  * itself, by its place.
  */
 export interface StudyReferencePatch {
+  /**
+   * The repo it is of, `owner/name`: a session can change several (AL-223). Null on a prep from before patches
+   * named theirs.
+   */
+  repo: string | null
   /** The checkout that has it when the replay ended, as on the developer's machine; null for a branch none has. */
   checkout: string | null
   /** The branch; null for a checkout with a detached HEAD. */
@@ -967,6 +975,7 @@ export async function studyRunBlobDigest(db: DB, orgId: string, id: string, name
 /** What the mining service's prep keeps in `session_prep.reference` (`study/prep.py`). */
 interface StoredReference {
   patches?: Array<{
+    repo?: string | null
     checkout: string | null
     branch?: string | null
     from: 'start' | 'made' | 'upstream'
@@ -1005,6 +1014,7 @@ export async function readStudySessionReference(
   if (!r) return null
   return {
     patches: (r.patches ?? []).map((c) => ({
+      repo: c.repo ?? null,
       checkout: c.checkout,
       branch: c.branch ?? null,
       from: c.from,

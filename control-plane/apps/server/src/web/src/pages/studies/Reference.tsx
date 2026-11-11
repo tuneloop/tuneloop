@@ -58,7 +58,9 @@ export function Reference({ study, session }: { study: string; session: StudySes
       <Facts reference={ref} />
       <Flags flags={ref.flags} />
       {ref.patches.length ? (
-        ref.patches.map((p, i) => <Patch key={p.checkout} study={study} session={session.sessionId} n={i} patch={p} />)
+        ref.patches.map((p, i) => (
+          <Patch key={i} study={study} session={session.sessionId} n={i} patch={p} byRepo={severalRepos(ref.patches)} />
+        ))
       ) : (
         <Note>No changes: {ref.empty ?? 'its calls changed nothing'}.</Note>
       )}
@@ -169,8 +171,15 @@ function FlagDetail({ flag: f }: { flag: StudyFlag }) {
   if (f.files?.length) {
     return <p className="font-mono text-[12px] text-muted-fg">{f.files.join(', ')}</p>
   }
+  if (f.folders?.length) {
+    return <p className="font-mono text-[12px] text-muted-fg">{f.folders.join(', ')}</p>
+  }
   return null
 }
+
+/** Whether a session's patches are in more than one repo: then each names its repo. */
+const severalRepos = (patches: Array<{ repo?: string | null }>) =>
+  new Set(patches.map((p) => p.repo).filter(Boolean)).size > 1
 
 /** One checkout's patch: where it was made and what it was diffed from, its landing, then the diff. */
 function Patch({
@@ -178,11 +187,13 @@ function Patch({
   session,
   n,
   patch: p,
+  byRepo,
 }: {
   study: string
   session: string
   n: number
   patch: StudyReferencePatch
+  byRepo: boolean
 }) {
   const [got, setGot] = useState<Loaded<{ text: string; truncated: boolean }>>(null)
   useEffect(() => {
@@ -206,6 +217,7 @@ function Patch({
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[13px]">
+        {byRepo && p.repo ? <span className="font-mono text-[12px] text-muted-fg">{p.repo}</span> : null}
         <span className="font-mono text-[12.5px] font-medium">{p.checkout ?? `branch ${p.branch ?? '?'}`}</span>
         <span className="text-muted-fg">
           {p.checkout !== null ? (

@@ -144,6 +144,8 @@ export function Replay({ run }: { run: ReplayRun }) {
 
 /** One place the candidate changed, as the verifier phase labels it (`changes.py pick`). */
 export interface PlacePatch {
+  /** Its repo, `owner/name` (a study's run has every repo its session used); absent on an older run. */
+  repo?: string | null
   /** The worktree; null for a branch no worktree has. */
   checkout: string | null
   branch: string | null
@@ -175,7 +177,7 @@ export function Changes({ run }: { run: ReplayRun }) {
     <div className="flex flex-col gap-4">
       {places.map((p) => (
         <div key={p.file} className="flex flex-col gap-1.5">
-          <PlaceHead place={p} />
+          <PlaceHead place={p} byRepo={new Set(places.map((q) => q.repo).filter(Boolean)).size > 1} />
           <OnePatch run={run} name={`verifier/patches/${p.file}`} />
         </div>
       ))}
@@ -183,7 +185,7 @@ export function Changes({ run }: { run: ReplayRun }) {
   )
 }
 
-function PlaceHead({ place: p }: { place: PlacePatch }) {
+function PlaceHead({ place: p, byRepo }: { place: PlacePatch; byRepo: boolean }) {
   const base = p.base ? p.base.slice(0, 9) : 'an unknown commit'
   const what = p.branch ? 'a branch' : 'a worktree'
   const from =
@@ -194,6 +196,7 @@ function PlaceHead({ place: p }: { place: PlacePatch }) {
         : `from where it stood when the run started, at ${base}`
   return (
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[13px]">
+      {byRepo && p.repo ? <span className="font-mono text-[12px] text-muted-fg">{p.repo}</span> : null}
       <span className="font-mono text-[12.5px] font-medium">{p.checkout ?? `branch ${p.branch ?? '?'}`}</span>
       <span className="text-muted-fg">
         {p.checkout !== null ? (
