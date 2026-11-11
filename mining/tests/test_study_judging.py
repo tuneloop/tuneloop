@@ -11,7 +11,7 @@ import pytest
 
 from test_replay_cell import URL, Blobs, conn  # noqa: F401  (conn: the schema fixture)
 from test_replay_judging import Judge, JudgeSandbox
-from tuneloop_mining.replay import pairwise
+from tuneloop_mining.replay import attachments, pairwise
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db, judge, judging, prep
 
@@ -309,6 +309,35 @@ def test_a_comparison_is_judged_in_the_sessions_harness_layer_with_a_worktree_pe
     assert criteria["outcome"] == {"preference": "B", "evidence": "e"}
     assert set(kept) == {"session", "judge"}
     assert "part of its patches did not apply" in detail["patch_notes"]["b"]
+
+
+def test_the_judge_has_every_image_the_developer_sent_where_the_session_and_each_side_point_at_it(conn):  # noqa: F811
+    """At the path both sides' runs had them, so `<side>/conversation.txt` names a file the judge can read."""
+    blobs = Blobs()
+    seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    png = blobs.put(b"the error")
+    session = {
+        "events": [{"kind": "user", "requestId": "r1", "text": "set x as [Image #1] shows",
+                    "blocks": [{"type": "text", "text": "set x as [Image #1] shows"},
+                               {"type": "image", "mediaType": "image/png", "sha256": png}]}],
+        "toolCalls": [],
+    }  # fmt: skip
+    conn.execute(
+        "update session_prep set sandbox = sandbox || %s, host = jsonb_set(host, '{session,blob}', %s)",
+        (
+            json.dumps({"input_attachments": [{"type": "image", "media_type": "image/png", "blob": png}]}),
+            json.dumps(blobs.put(json.dumps(session).encode())),
+        ),
+    )
+    judging.close(conn)
+    j = SessionJudge()
+    line = judging.judge_one(j.context(conn, blobs), db.claim_comparison(conn))
+    assert "ok" in line, line
+    sb = j.started[-1][3]
+    at = attachments.path({"type": "image", "media_type": "image/png", "blob": png})
+    assert sb.files[at] == b"the error"
+    assert sb.files["/judge/session.txt"].decode().startswith(f"[turn 1] USER: set x as [Image #1: {at}] shows")
+    assert attachments.DIR in sb.files["/judge/JUDGE.md"].decode()
 
 
 def test_a_judge_the_gateway_does_not_serve_is_an_error(conn):  # noqa: F811

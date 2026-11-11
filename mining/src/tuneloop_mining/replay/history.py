@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 
-from ..session import strip_reminders, unwrap_mid_turn
+from ..session import attachments, strip_reminders, unwrap_mid_turn
 
 # A user message the harness wrote, not the developer (enterprise's `mine/transcript._SYNTHETIC`). Each marker
 # opens the message: a text-history replay's first message quotes the whole earlier session, slash commands and
@@ -36,11 +36,12 @@ def _texts(e: dict) -> list[str]:
 
 
 def is_real_user_event(e: dict) -> bool:
-    """A message the developer wrote, on the main thread: one of its text blocks is theirs. Each block is judged on
-    its own, since Claude Code sends its own blocks (a command's echo, a caveat) in one message with what was typed."""
+    """A message the developer wrote, on the main thread: one of its text blocks is theirs, or it carried an image
+    or a file. Each block is judged on its own, since Claude Code sends its own blocks (a command's echo, a caveat)
+    in one message with what was typed."""
     if e.get("kind") != "user" or e.get("isSidechain") or e.get("agentId") or e.get("isMeta"):
         return False
-    return any(not _SYNTHETIC.search(t) for t in _texts(e))
+    return bool(attachments(e)) or any(not _SYNTHETIC.search(t) for t in _texts(e))
 
 
 def _calls_by_block(session: dict) -> dict[str, list[dict]]:
@@ -158,8 +159,12 @@ def _user_items(e: dict, turn: int, real: bool) -> list[dict]:
             out.append({"kind": "user", "text": text, "turn": turn})
     images = sum(1 for b in e.get("blocks") or [] if isinstance(b, dict) and b.get("type") == "image")
     asked = next((i for i in reversed(out) if i["kind"] == "user"), None)
-    if images and asked:
-        asked["text"] += f"\n[{images} image{'s' if images > 1 else ''} attached: not in this transcript]"
+    if images and real:
+        said = f"[{images} image{'s' if images > 1 else ''} attached: not in this transcript]"
+        if asked:
+            asked["text"] += f"\n{said}"
+        else:  # a message of nothing but images
+            out.append({"kind": "user", "text": said, "turn": turn})
     return out
 
 

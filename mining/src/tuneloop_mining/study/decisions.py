@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 
 from ..messages import ModelError
+from ..replay import attachments as attachments_mod
 from ..replay.history import _clip, _content_text, is_real_user_event
-from ..replay.simulator import _main
-from ..session import strip_reminders
+from ..replay.simulator import _attached, _main
+from ..session import attachments, strip_reminders
 
 # Tools through which the agent asks the developer something, or proposes something for them to approve: their
 # answers are the developer's choices.
@@ -88,8 +89,20 @@ def _target(inp) -> str:
     return f" of {str(what)[:200]}" if what else ""
 
 
-def lines(session: dict, first: str | None, agent_clip: int | None = None) -> list[str]:
-    """The conversation's parts, from the user message of request `first` (the session's start when None)."""
+def _said(e: dict, held: set[str] | None) -> str:
+    """A developer's message as the conversation shows it: what they typed, and what they sent with it, pointed at
+    the files the reader has (`held`: their blobs, `replay/attachments.py`) or, with none, only named."""
+    text, carried = _user_text(e), attachments(e)
+    if held is None:
+        named = _attached(carried)
+        return f"{text}\n{named}" if text and named else text or named
+    return attachments_mod.point(text, attachments_mod.of_markers(carried, held))
+
+
+def lines(session: dict, first: str | None, agent_clip: int | None = None, held: set[str] | None = None) -> list[str]:
+    """The conversation's parts, from the user message of request `first` (the session's start when None). `held`:
+    the blobs of the developer's images and files that are files where the reader is, which their messages point
+    at."""
     events = _main(session)
     calls = {
         b.get("id"): b
@@ -102,7 +115,7 @@ def lines(session: dict, first: str | None, agent_clip: int | None = None) -> li
         if e.get("kind") == "user":
             if is_real_user_event(e):
                 turn += 1
-                out.append(f"[turn {turn}] USER: {_user_text(e)}")
+                out.append(f"[turn {turn}] USER: {_said(e, held)}")
                 continue
             for b in e.get("blocks") or []:
                 if not isinstance(b, dict) or b.get("type") != "tool_result":
@@ -125,12 +138,19 @@ def lines(session: dict, first: str | None, agent_clip: int | None = None) -> li
     return out
 
 
-def conversation(session: dict, first: str | None, agent_clip: int | None = None, total: int | None = None) -> str:
+def conversation(
+    session: dict,
+    first: str | None,
+    agent_clip: int | None = None,
+    total: int | None = None,
+    held: set[str] | None = None,
+) -> str:
     """The prod session's conversation as `session.txt` holds it: each of the developer's messages headed by its
     turn, the agent's replies, the agent's questions and plans with the developer's answers, and the calls the
     developer refused with what they said. Other tool calls and their results, thinking, and subagents' own steps
-    are left out. `agent_clip` cuts each agent reply and question to that many characters, `total` the whole."""
-    return _clip("\n\n".join(lines(session, first, agent_clip)), total)
+    are left out. `agent_clip` cuts each agent reply and question to that many characters, `total` the whole;
+    `held` as `lines` takes it."""
+    return _clip("\n\n".join(lines(session, first, agent_clip, held)), total)
 
 
 def extract(model, session: dict, first: str | None) -> list[dict]:
