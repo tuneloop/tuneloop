@@ -159,3 +159,45 @@ def test_a_place_diffed_from_a_commit_it_took_in_from_origin_says_so():
         "branch `feature` (no worktree has it), from abcdef123456, the newest commit from origin it took in "
         "(a merge, a pull or a rebase): 1 file(s)"
     )
+
+
+def test_a_run_that_changed_another_repo_has_that_place_graded_in_its_repo():
+    """AL-223: a session's other repos are checkouts of its runs too, and a run's patch there reaches the grader,
+    each place named with its repo."""
+    places = [
+        {"repo": "acme/web", "checkout": "/Users/dev/web", "branch": "main", "from": "start", "base": "w" * 40}
+        | {"files": ["src/agent.py"], "file": "patch-0.patch"},
+        {"repo": "acme/app", "checkout": "/Users/dev/app", "branch": "main", "from": "start", "base": "a" * 40}
+        | {"files": ["port.py"], "file": "patch-1.patch"},
+    ]
+    files = grade.inputs(
+        {}.get,
+        "session",
+        reference={"patches": [], "flags": [], "empty": "x"},
+        decisions=[],
+        session={"events": [], "toolCalls": []},
+        first="r1",
+        places=places,
+        patches={"patch-0.patch": "web patch", "patch-1.patch": "app patch"},
+        doc=None,
+        runs=[],
+        simulator=[],
+        script=[],
+        entries=[],
+        start_dir="/Users/dev/app",
+        checkouts=[{"path": "/Users/dev/app", "repo": "acme/app"}, {"path": "/Users/dev/web", "repo": "acme/web"}],
+        work_dir="/Users/dev/app",
+        has_tests=False,
+        baseline=None,
+    )
+    assert files["patches/patch-0.patch"] == "web patch"
+    assert json.loads(files["patches/patches.json"])[0]["repo"] == "acme/web"
+    md = files["GRADE.md"]
+    assert "`patches/patch-0.patch`: in acme/web, `/Users/dev/web` on `main`" in md
+    assert "`patches/patch-1.patch`: in acme/app, `/Users/dev/app` on `main`" in md
+    assert "the place in acme/app with the most files changed" in md, "the tests are the start repo's"
+
+
+def test_a_sessions_single_repo_places_are_not_named_by_repo():
+    label = {"repo": "acme/app", "checkout": "/r", "branch": "main", "from": "start", "base": "b" * 40, "files": []}
+    assert grade._place(label).startswith("`/r` on `main`")

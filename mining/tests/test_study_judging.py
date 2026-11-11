@@ -349,3 +349,48 @@ def test_a_judge_the_gateway_does_not_serve_is_an_error(conn):  # noqa: F811
     line = judging.judge_one(ctx, db.claim_comparison(conn))
     assert "error" in line
     assert "does not serve the judge" in conn.execute("select error from study_comparisons").fetchone()[0]
+
+
+def test_a_place_in_another_repo_is_a_worktree_of_that_repo_with_that_repos_bases():
+    """AL-223: each side's places in the session's other repo are worktrees of that repo's checkout, made where
+    their patches were diffed from, with the bases the side made there fetched into it first."""
+    from tuneloop_mining.replay.task import ReplayTask
+    from tuneloop_mining.sandbox.base import Recorded
+
+    web = "/Users/dev/web"
+    task = ReplayTask(
+        "t",
+        {
+            "cwd": HOME,
+            "repo": "acme/app",
+            "checkouts": [{"path": HOME, "repo": "acme/app", "base": "s"}, {"path": web, "repo": "acme/web"}],
+        },
+        {"replay": []},
+    )
+    places = [
+        {"repo": "acme/app", "checkout": HOME, "branch": "main", "from": "start", "base": "s", "files": ["a.py"]},
+        {"repo": "acme/web", "checkout": web, "branch": "main", "from": "start", "base": "w", "files": ["b.py"]},
+        {"repo": "acme/web", "checkout": None, "branch": "two", "from": "made", "base": "c1", "files": ["two.py"]},
+    ]
+    places = [p | {"file": f"patch-{i}.patch"} for i, p in enumerate(places)]
+    files = {f"verifier/patches/patch-{i}.patch": b"" for i in range(3)}
+    files["verifier/bases.acme.web.bundle"] = b"web's bases"
+    run = {"detail": {"verifier": {"patches": places}}, "blobs": {name: name for name in files}}
+    s = judge.side(files.get, task, run)
+    assert s["bases"] == {"acme/web": b"web's bases"}
+    sb = Recorded()
+    judge.prepare(sb, HOME, {"a": s}, homes=judge.homes_of(task))
+    assert [c for c in sb.commands if "worktree add" in c] == [
+        f"mkdir -p /judge/a && git -C {HOME} worktree add --detach /judge/a/place-0 start",
+        f"mkdir -p /judge/a && git -C {web} worktree add --detach /judge/a/place-1 start",
+        f"mkdir -p /judge/a && git -C {web} worktree add --detach /judge/a/place-2 c1",
+    ]
+    fetched = next(c for c in sb.commands if "fetch -q" in c)
+    assert fetched.startswith(f"git -C {web} fetch -q /tmp/a-bases-1.bundle")
+    assert sb.files["/tmp/a-bases-1.bundle"] == b"web's bases"
+    md = judge.judge_md(
+        "session", home={"path": HOME, "repo": "acme/app"}, reference={"patches": []}, sides={"a": s}, notes={},
+        checkouts=task.sandbox["checkouts"],
+    )  # fmt: skip
+    assert f"`{HOME}` (acme/app)" in md and f"`{web}` (acme/web)" in md
+    assert "/judge/a/place-1` (its changes: `git -C /judge/a/place-1 diff HEAD`): in acme/web" in md

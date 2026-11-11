@@ -355,11 +355,7 @@ def pick(home, stood, out, seen=None):
         json.dump(kept, f)
     for n, (at, its, _) in enumerate(repos):
         commits = [c for o in found if o["home"] == at for c in (o["base"], o["rebuild"]) if c]
-        if n == 0:
-            name = "bases.bundle"
-        else:
-            name = f"bases.{(repo_of(at) or str(n)).replace('/', '.')}.bundle"
-        bundle(at, commits, its, os.path.join(out, name))
+        bundle(at, commits, its, os.path.join(out, "bases.bundle" if n == 0 else bundle_name(repo_of(at) or str(n))))
     patch, where, base = "", home, ""
     if mine := [o for o in found if o["home"] == home]:
         best = mine[0]
@@ -370,6 +366,11 @@ def pick(home, stood, out, seen=None):
     with open(os.path.join(out, "work_dir"), "w") as f:
         f.write(where + "\n")
     return base
+
+
+def bundle_name(repo):
+    """The file an other repo's bases go in, by its `owner/name`."""
+    return f"bases.{repo.replace('/', '.')}.bundle"
 
 
 def bundle(home, bases, stood, path):

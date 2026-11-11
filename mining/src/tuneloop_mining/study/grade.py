@@ -109,8 +109,15 @@ ATTACHED = (
 )
 
 
-def _place(p: dict) -> str:
+def several_repos(checkouts: list[dict]) -> bool:
+    """Whether a session's checkouts are of more than one repo (AL-223): then each place names its repo."""
+    return len({c.get("repo") for c in checkouts if c.get("repo")}) > 1
+
+
+def _place(p: dict, by_repo: bool = False) -> str:
     where = f"`{p['checkout']}`" if p.get("checkout") else f"branch `{p.get('branch')}` (no worktree has it)"
+    if by_repo and p.get("repo"):
+        where = f"in {p['repo']}, {where}"
     on = f" on `{p['branch']}`" if p.get("checkout") and p.get("branch") else ""
     base = (p.get("base") or "")[:12] or "an unknown commit"
     frm = {
@@ -134,6 +141,7 @@ def grade_md(
     attached: bool = False,
 ) -> str:
     rubric = rubrics.RUBRICS[name]
+    by_repo = several_repos(checkouts)
     out = ["# Grading a replay of a whole session\n\n", SESSION_RULES, "\n## This session\n\n"]
     out.append(f"- {rubric['task'][0].upper() + rubric['task'][1:]}. {rubric['intro']}\n")
     out.append(
@@ -144,14 +152,16 @@ def grade_md(
     if places:
         out.append(
             "- The candidate's changes, a patch per place it changed, in `/grader/patches/` (`patch-<n>.patch`, each "
-            "labelled in `patches.json`: its checkout, its branch, and what it was diffed from). The places are in "
-            "this sandbox as it left them:\n"
+            f"labelled in `patches.json`: {'its repo, ' if by_repo else ''}its checkout, its branch, and what it was "
+            "diffed from). The places are in this sandbox as it left them:\n"
         )
-        out += [f"  - `patches/{p['file']}`: {_place(p)}\n" for p in places]
+        out += [f"  - `patches/{p['file']}`: {_place(p, by_repo)}\n" for p in places]
     else:
         out.append("- The candidate changed no files.\n")
     out.append(
-        f"- The verifier ran in `{work_dir}`, the place with the most files changed"
+        f"- The verifier ran in `{work_dir}`, the place"
+        + (f" in {checkouts[0].get('repo')}" if by_repo else "")
+        + " with the most files changed"
         + (
             ": the repo's tests, a command per project, each in `/logs/verifier/tests/<n>/` (`command`, `workdir`, "
             "`log`, `exit`, `junit.xml`), and the candidate's own new tests re-run with its source changes reverted "
@@ -169,7 +179,7 @@ def grade_md(
             "(`patch-<n>.patch`, labelled the same way in `patches.json`, with how much of each later landed in a "
             "commit):\n"
         )
-        out += [f"  - `reference/patch-{i}.patch`: {_place(p)}\n" for i, p in enumerate(ref_patches)]
+        out += [f"  - `reference/patch-{i}.patch`: {_place(p, by_repo)}\n" for i, p in enumerate(ref_patches)]
     else:
         out.append(
             f"- The session's own calls changed no files ({reference.get('empty') or 'nothing to show'}): its "

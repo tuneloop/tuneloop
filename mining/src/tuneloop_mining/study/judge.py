@@ -25,7 +25,7 @@ import json
 import os
 import shlex
 
-from ..replay import attachments, grader, pairwise
+from ..replay import attachments, changes, grader, pairwise
 from ..replay.task import ReplayTask, text
 from . import decisions as decisions_mod
 from . import grade
@@ -131,8 +131,23 @@ def schema(name: str) -> dict:
 
 
 def judge_md(
-    name: str, *, home: dict, reference: dict, sides: dict[str, dict], notes: dict[str, str], attached: bool = False
+    name: str,
+    *,
+    home: dict,
+    reference: dict,
+    sides: dict[str, dict],
+    notes: dict[str, str],
+    attached: bool = False,
+    checkouts: list[dict] = (),
 ) -> str:
+    by_repo = grade.several_repos(list(checkouts))
+    where = (
+        "- The session's checkouts are "
+        + ", ".join(f"`{c['path']}` ({c.get('repo') or ''})" for c in checkouts)
+        + ", as the session started.\n"
+        if by_repo
+        else f"- The session's checkout is `{home['path']}` ({home.get('repo') or ''}), as the session started.\n"
+    )
     out = [
         "# Comparing two replays of a whole session\n\n",
         RULES,
@@ -144,17 +159,18 @@ def judge_md(
             f"({reference.get('empty') or 'nothing to show'}): its outcome is what its agent told the developer, in "
             "`session.txt`.\n"
         ),
-        f"- The session's checkout is `{home['path']}` ({home.get('repo') or ''}), as the session started.\n",
+        where,
     ]
     for i, p in enumerate(reference.get("patches") or []):
-        out.append(f"  - the reference's `reference/patch-{i}.patch`: {grade._place(p)}\n")
+        out.append(f"  - the reference's `reference/patch-{i}.patch`: {grade._place(p, by_repo)}\n")
     for key, s in sides.items():
         out.append(f"- Side {key.upper()}'s places, each a worktree with its patch applied:\n")
         if not s["places"]:
             out.append("  - none: it changed no files\n")
         for i, p in enumerate(s["places"]):
             out.append(
-                f"  - `{DIR}/{key}/place-{i}` (its changes: `git -C {DIR}/{key}/place-{i} diff HEAD`): {grade._place(p)}\n"
+                f"  - `{DIR}/{key}/place-{i}` (its changes: `git -C {DIR}/{key}/place-{i} diff HEAD`): "
+                f"{grade._place(p, by_repo)}\n"
             )
         if notes.get(key):
             out.append(f"  - {notes[key]}\n")
@@ -191,7 +207,8 @@ def judge_md(
 
 def side(read, task: ReplayTask, run: dict) -> dict:
     """What the judge gets of one run, from what it kept: {conversation, actions, outside, simulator, written:
-    {path: base64 | None}, places: [label], patches: {file: patch}, bases: the bundle of the bases it made}."""
+    {path: base64 | None}, places: [label], patches: {file: patch}, bases: {repo: the bundle of the bases it made
+    there}}."""
     detail, kept = run.get("detail") or {}, run.get("blobs") or {}
     raw = read(kept["transcript"]) if kept.get("transcript") else None
     doc = json.loads(gzip.decompress(raw) if raw and raw[:2] == b"\x1f\x8b" else raw) if raw else None
@@ -213,8 +230,32 @@ def side(read, task: ReplayTask, run: dict) -> dict:
         "written": {p: stored.get(p) for p in paths},
         "places": places,
         "patches": patches,
-        "bases": files.get("bases.bundle") or b"",
+        "bases": bases_of(task, files),
     }
+
+
+def bases_of(task: ReplayTask, files: dict[str, bytes]) -> dict[str | None, bytes]:
+    """{repo: the bundle of the bases a run made there}: the session's own repo's (None when its checkout names
+    none) and each other repo's (`changes.bundle_name`)."""
+    homes = homes_of(task)
+    mine = next((repo for repo, path in homes.items() if path == task.home), None)
+    out: dict[str | None, bytes] = {mine: data} if (data := files.get("bases.bundle")) else {}
+    for repo, path in homes.items():
+        if path != task.home and (data := files.get(changes.bundle_name(repo))):
+            out[repo] = data
+    return out
+
+
+def homes_of(task: ReplayTask) -> dict[str, str]:
+    """{repo: the checkout a place of it is added from}: the session's checkout for its own repo, first; each other
+    repo's (AL-223) after it."""
+    checkouts = task.sandbox.get("checkouts") or []
+    out: dict[str, str] = {}
+    mine = next((c for c in checkouts if c.get("path") == task.home), None)
+    for c in [mine, *checkouts] if mine else checkouts:
+        if c.get("repo") and c.get("path"):
+            out.setdefault(c["repo"], c["path"])
+    return out
 
 
 def home_of(sb, task: ReplayTask) -> dict:
@@ -226,31 +267,51 @@ def home_of(sb, task: ReplayTask) -> dict:
     return home
 
 
-def prepare(sb, home: str, sides: dict[str, dict]) -> dict[str, str]:
+def prepare(sb, home: str, sides: dict[str, dict], homes: dict[str, str] | None = None) -> dict[str, str]:
     """A worktree per place of each side, made where its patch was diffed from (its `rebuild` commit when it has one;
     else `start` for the session's checkout as it started; else its `base`, when the repo holds it: the commits the
     side's candidate made come in from its bundle first) with the patch applied, and each side's files written outside the checkouts under its `written/`. A note
-    per side whose patches did not all apply."""
-    q = shlex.quote(home)
-    ignored = sb.exec(f"git -C {q} ls-files --others --ignored --exclude-standard --directory", timeout=120).stdout
-    linked = [d.rstrip("/") for d in ignored.splitlines() if d.rstrip("/").split("/")[-1] in pairwise.LINKED]
+    per side whose patches did not all apply. `homes` ({repo: checkout}, `homes_of`): where a place of each repo is
+    added from (AL-223); `home` for any other."""
+    homes = homes or {}
+    order = list(dict.fromkeys([home, *homes.values()]))  # a bundle's number: its repo's place here
+    linked_in: dict[str, list[str]] = {}
+
+    def linked(at: str) -> list[str]:
+        if at not in linked_in:
+            q = shlex.quote(at)
+            ignored = sb.exec(f"git -C {q} ls-files --others --ignored --exclude-standard --directory", timeout=120)
+            linked_in[at] = [
+                d.rstrip("/") for d in ignored.stdout.splitlines() if d.rstrip("/").split("/")[-1] in pairwise.LINKED
+            ]
+        return linked_in[at]
+
+    linked(home)
     notes = {}
     for key, s in sides.items():
         failed = []
-        if s.get("bases"):  # a stacked branch's base is a commit the candidate made, which this sandbox lacks
-            sb.put(f"/tmp/{key}-bases.bundle", s["bases"])
+        bases = s.get("bases") or {}
+        if isinstance(bases, bytes):  # one bundle, of the session's own repo
+            bases = {None: bases}
+        for repo, data in bases.items():  # a stacked branch's base is a commit the candidate made, which this lacks
+            if not data:
+                continue
+            at = homes.get(repo) or home
+            n = order.index(at) if at in order else 0
+            name = f"/tmp/{key}-bases.bundle" if n == 0 else f"/tmp/{key}-bases-{n}.bundle"
+            sb.put(name, data)
             got = sb.exec(
-                f"git -C {q} fetch -q /tmp/{key}-bases.bundle 'refs/tuneloop/bases/*:refs/tuneloop/{key}/bases/*'",
+                f"git -C {shlex.quote(at)} fetch -q {name} 'refs/tuneloop/bases/*:refs/tuneloop/{key}/bases/*'",
                 timeout=300,
             )
             if got.code != 0:
-                failed.append(f"its bases ({got.stderr.strip()[-160:] or 'see git'})")
+                failed.append(f"its bases{f' in {repo}' if n else ''} ({got.stderr.strip()[-160:] or 'see git'})")
         for i, p in enumerate(s["places"]):
+            at = homes.get(p.get("repo")) or home
+            q = shlex.quote(at)
             base = "start"
             # `rebuild`: a commit holding the tree its patch is from, where no commit of the candidate's does
-            want = p.get("rebuild") or (
-                None if p.get("from") == "start" and p.get("checkout") == home else p.get("base")
-            )
+            want = p.get("rebuild") or (None if p.get("from") == "start" and p.get("checkout") == at else p.get("base"))
             if want:
                 held = sb.exec(f"git -C {q} cat-file -e {shlex.quote(want + '^{commit}')}", timeout=60)
                 base = want if held.code == 0 else "start"
@@ -260,10 +321,10 @@ def prepare(sb, home: str, sides: dict[str, dict]) -> dict[str, str]:
             )
             if got.code != 0:
                 raise RuntimeError(f"worktree for side {key}, place {i}: {got.stderr[-300:]}")
-            for d in linked:
+            for d in linked(at):
                 sb.exec(
                     f"mkdir -p {shlex.quote(os.path.dirname(f'{wt}/{d}'))} && "
-                    f"ln -sfn {shlex.quote(f'{home}/{d}')} {shlex.quote(f'{wt}/{d}')}",
+                    f"ln -sfn {shlex.quote(f'{at}/{d}')} {shlex.quote(f'{wt}/{d}')}",
                     timeout=60,
                 )
             patch = s["patches"].get(p["file"]) or ""
@@ -297,7 +358,15 @@ def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], notes: dic
     held = attachments.held(task)
     first = (task.host.get("source") or {}).get("first_request_id")
     files = {
-        "JUDGE.md": judge_md(name, home=home, reference=reference, sides=sides, notes=notes, attached=bool(held)),
+        "JUDGE.md": judge_md(
+            name,
+            home=home,
+            reference=reference,
+            sides=sides,
+            notes=notes,
+            attached=bool(held),
+            checkouts=task.sandbox.get("checkouts") or [],
+        ),
         "schema.json": json.dumps(schema(name)),
         "session.txt": decisions_mod.conversation(session, first, held=held) + "\n",
         "decisions.json": json.dumps(study.get("decisions") or [], indent=1),
@@ -328,7 +397,7 @@ def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
     name = grade.rubric_of((task.host.get("study") or {}).get("reference"))
     sides = {"a": side(read, task, a), "b": side(read, task, b)}
     home = home_of(sb, task)
-    notes = prepare(sb, home["path"], sides)
+    notes = prepare(sb, home["path"], sides, homes=homes_of(task))
     # the developer's images and files, where both sides' runs had them and the session points at them
     attachments.put(sb, read, attachments.of_task(task))
     files = inputs(read, task, name, sides, notes, home)
