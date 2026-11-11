@@ -226,6 +226,10 @@ class Pi:
                             "contextWindow": window,
                             "maxTokens": MAX_OUTPUT,
                             "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"},
+                            # pi takes an undeclared model as text-only, and swaps every image for a placeholder,
+                            # a Read's in its tool result too. Whether the candidate reads them is the gateway's
+                            # to judge, as it is for every other harness.
+                            "input": ["text", "image"],
                         }
                     ],
                 }

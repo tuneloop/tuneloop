@@ -339,8 +339,8 @@ pi has no environment variable for a base URL. Add a provider to
       "apiKey": "$TUNELOOP_API_KEY",
       "compat": { "sendSessionAffinityHeaders": true, "forceAdaptiveThinking": true },
       "models": [
-        { "id": "tuneloop-auto", "reasoning": true, "contextWindow": 200000, "maxTokens": 32000 },
-        { "id": "bedrock/claude-opus-5-5", "reasoning": true, "contextWindow": 1000000, "maxTokens": 32000 }
+        { "id": "tuneloop-auto", "reasoning": true, "contextWindow": 200000, "maxTokens": 32000, "input": ["text", "image"] },
+        { "id": "bedrock/claude-opus-5-5", "reasoning": true, "contextWindow": 1000000, "maxTokens": 32000, "input": ["text", "image"] }
       ]
     }
   }
@@ -368,6 +368,12 @@ pi -p "next prompt" -c        # continue the last session headlessly
   refuse with a 400, and the gateway passes that refusal on.
 - pi lists only the models `models.json` names. Any id from the
   [list](#complete-list-of-supported-models) works.
+- **`"input": ["text", "image"]` is what lets a model see images.** pi takes a
+  model without it as text-only, and before each request it swaps every image
+  for "(image omitted: model does not support images)". That includes a
+  screenshot the read tool opens, so the gateway never sees it. Leave it off a
+  text-only model like GLM 5.3: the gateway passes a named model the image as
+  sent, and GLM 5.3 answers as if there were no image.
 - Use `api: "openai-responses"` with `baseUrl` ending in `/v1` if you prefer the
   Responses API. Don't use `openai-completions`: the gateway doesn't support
   chat completions from clients.
