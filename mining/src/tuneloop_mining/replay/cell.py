@@ -51,6 +51,9 @@ ANSWERS_BLOCKED = 3
 RUN_TIMEOUT_S = 30 * 60  # one agent run: one cut off ends its cell, graded on what it did
 SANDBOX_S = 3 * 3600
 COMPACT_AT = 0.8  # a text history's share of the candidate's window
+# The simulated user's context's share of its model's window; the rest is for its system prompt, the message it
+# decides on and its answer. Past it, the oldest blocks go brief (`simulator.Shown`).
+SIM_CONTEXT_AT = 0.8
 CAPTURE_WAIT_S = 60  # for the gateway's capture to hold an agent run's calls
 ENV_LOG_CLIP = 1500
 DEFAULT_WINDOW = 200_000  # Claude Code's own for an id it doesn't know, and the gateway declares nothing
@@ -251,6 +254,7 @@ def run(
     ):
         if window_of(m, listed) is None:
             return Outcome("error", error=f"the gateway does not serve the {role}'s model, {m}, to this organization")
+    sim_window = window_of(cell.settings.get("simulator") or cell.model, listed) or DEFAULT_WINDOW
     provider: Provider = ctx.provider_of(setup)
     state, ref = layer.ensure(conn, provider, cell.org_id, snapshot)
     if state == "wait":
@@ -268,7 +272,10 @@ def run(
     grader_id = harness.CLAUDE_CODE.model_id(grader_model, listed)  # the grader is always Claude Code
     seen: dict = {}  # the candidate's rebuilt session, once the grader has read it
     try:
-        _replay(ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade or grade_task)
+        _replay(
+            ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade or grade_task,
+            sim_window,
+        )  # fmt: skip
     except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
@@ -291,6 +298,7 @@ def _replay(
     limits: RunLimits,
     renew: Callable[[], str],
     grade: Callable,
+    sim_window: int = DEFAULT_WINDOW,
 ) -> None:
     conn, settings, model = ctx.conn, cell.settings, cell.model
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
@@ -343,7 +351,9 @@ def _replay(
     stood = verifier.record(sb, home or cwd, dev_home)
     link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
     try:
-        _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew)
+        _runs(
+            ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew, sim_window
+        )
         if out.status == "ok":
             found = verifier.run(sb, home or cwd, tests, dev_home, stood=stood)
             out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat", "patches")}
@@ -502,6 +512,7 @@ def _runs(
     set_part,
     limits: RunLimits = TASK_LIMITS,
     renew: Callable[[], str] | None = None,
+    sim_window: int = DEFAULT_WINDOW,
 ) -> None:
     renew = renew or (lambda: db.renew(ctx.conn, cell))
     settings = cell.settings
@@ -514,8 +525,11 @@ def _runs(
     first = source.get("first_request_id")
     script = task.script
     before_task = simulator.render_original(session, None, first) if first else ""
-    parts = simulator.task_parts(session, first, [m.get("request_id") for m in script])
+    asked = [m.get("request_id") for m in script]
+    parts, brief_parts = (simulator.task_parts(session, first, asked, brief=b) for b in (False, True))
     sim_blocks = simulator.Shown()  # what the simulated user has been sent, in the order it was sent
+    # the most characters its blocks may take, beside the session before the task
+    sim_budget = int(sim_window * SIM_CONTEXT_AT * history.CHARS_PER_TOKEN) - len(simulator.before_block(before_task))
     times = _times(session)
 
     # The first message: the task's own, with the session before it as text above it.
@@ -590,7 +604,7 @@ def _runs(
             if out.status == "error":
                 out.error = stopped
             break
-        rendered = _rerun(ctx, cell, link, n, sent, runs)
+        rendered, rendered_brief = _rerun(ctx, cell, link, n, sent, runs)
         if overspent := _support_overspent(ctx, cell, limits):
             stopped = overspent
             break
@@ -603,7 +617,9 @@ def _runs(
                 if not waiting:  # nothing left to send and nothing asked: done, without reading the whole session
                     step = {"action": "end", "message": "", "why": "no messages remain; the candidate is not waiting"}
                 else:
-                    blocks = sim_blocks.blocks(so_far, rendered)
+                    blocks = sim_blocks.blocks(
+                        so_far, rendered, brief_parts=brief_parts, brief_runs=rendered_brief, budget=sim_budget
+                    )
                     step = simulator.next_step(sim, before_task, blocks, current, len(script) - k - 1 if current else 0)
                 decisions.append({**step, "script_index": k if current else None})
                 if step["action"] in ("send", "rewrite") and current and times.get(current.get("request_id")):
@@ -632,6 +648,13 @@ def _runs(
     out.stopped_reason = stopped
     out.detail["runs"] = runs
     out.detail["simulator"] = decisions
+    if sim_blocks.brief or sim_blocks.left_out:  # the session outgrew the simulated user's window
+        out.detail["simulator_context"] = {
+            "brief": sim_blocks.brief,
+            "left_out": sim_blocks.left_out,
+            "blocks": len(sim_blocks.order),
+            "budget_chars": sim_budget,
+        }
     out.detail["session_id"] = session_id
 
 
@@ -658,17 +681,18 @@ def _answers_in_a_row(decisions: list[dict]) -> int:
     return n
 
 
-def _rerun(ctx: Context, cell, link, n: int, sent: list[str], runs: list[dict]) -> list[str]:
-    """The re-run so far, from the candidate's own session as the gateway rebuilds it once capture holds this
-    run's calls; else what the harness itself said, so a slow capture never stops the cell."""
+def _rerun(ctx: Context, cell, link, n: int, sent: list[str], runs: list[dict]) -> tuple[list[str], list[str]]:
+    """The re-run so far, whole and in brief, from the candidate's own session as the gateway rebuilds it once
+    capture holds this run's calls; else what the harness itself said, so a slow capture never stops the cell."""
     _wait_captured(ctx, cell, link, f"agent-{n}")
     sessions = db.candidate_sessions(ctx.conn, cell.org_id, cell.id)
     doc = ctx.document_of(cell.org_id, sessions[0]) if sessions else None
     if doc:
         rendered = simulator.render_runs(doc, sent)
         if len(rendered) == len(sent):
-            return rendered
-    return [f"USER: {m}\n\nCANDIDATE: {r.get('reply') or '(no reply)'}" for m, r in zip(sent, runs)]
+            return rendered, simulator.render_runs(doc, sent, brief=True)
+    said = [f"USER: {m}\n\nCANDIDATE: {r.get('reply') or '(no reply)'}" for m, r in zip(sent, runs)]
+    return said, said
 
 
 def _wait_captured(ctx: Context, cell, link, part: str) -> None:

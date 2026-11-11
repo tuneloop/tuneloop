@@ -167,6 +167,54 @@ def test_each_decision_sends_the_blocks_the_one_before_sent_and_appends_what_is_
     assert skipped[4].startswith("RE-RUN, agent run 3: the message sent to the candidate and what it did")
 
 
+def test_in_brief_a_tool_call_shows_by_its_name_and_the_start_of_its_input_without_its_result():
+    """What the user decides on is mostly what the agent said: the brief form a long session's older blocks take
+    keeps the messages, the agent's text and the user's own answers, and each other call by name."""
+    full, brief = (simulator.task_parts(SESSION, "r2", ["r3"], brief=b)[0] for b in (False, True))
+    assert 'AGENT CALLED Bash: {"command": "pytest"}' in brief and "xxxx" not in brief, "its result left out"
+    assert "xxxx" in full
+    assert "RESULT: User answered: the grammar" in brief, "the user's own answer stays"
+    assert "AGENT: Two ways: 1) regex 2) a grammar." in brief
+
+
+def _sizes(blocks):
+    return sum(len(b) for b in blocks)
+
+
+def test_past_its_budget_the_oldest_blocks_go_brief_and_then_stay_brief():
+    """A session longer than the simulated user's window once ended the run: the gateway refused the decision.
+    Past its budget, the oldest blocks go brief until the whole takes half of it, so many decisions append before
+    the next squeeze, each rewriting the cache from where it starts."""
+    shown = simulator.Shown()
+    parts, runs = [f"P{i} " + "p" * 2000 for i in range(4)], [f"R{i} " + "r" * 2000 for i in range(4)]
+    brief_parts, brief_runs = [f"P{i} short" for i in range(4)], [f"R{i} short" for i in range(4)]
+
+    def decide(n):
+        return shown.blocks(parts[:n], runs[:n], brief_parts=brief_parts[:n], brief_runs=brief_runs[:n], budget=10_000)
+
+    first = decide(1)
+    assert "short" not in "".join(first), "within its budget: every block whole"
+    squeezed = decide(4)
+    assert _sizes(squeezed) <= 5_000, "squeezed to half its budget"
+    assert squeezed[0].startswith(
+        "ORIGINAL SESSION, the user's message 1 and what the original agent did after it, in brief:"
+    )
+    assert squeezed[0].endswith("P0 short") and squeezed[-1].endswith("r" * 2000), (
+        "the oldest go brief, the newest stay"
+    )
+    assert squeezed[0] != first[0]
+    again = decide(4)
+    assert again == squeezed, "once brief, a block stays brief: the next decision reads it from the cache"
+
+
+def test_past_its_budget_even_in_brief_the_oldest_blocks_are_left_out():
+    shown = simulator.Shown()
+    parts, runs = ["P" * 300] * 3, ["R" * 300] * 3
+    got = shown.blocks(parts, runs, brief_parts=["p" * 200] * 3, brief_runs=["r" * 200] * 3, budget=1200)
+    assert got[0].startswith("THE FIRST ") and "LEFT OUT" in got[0]
+    assert _sizes(got) <= 600 and (shown.brief, shown.left_out) == (6, int(got[0].split()[2]))
+
+
 def test_the_session_before_the_task_and_every_block_live_an_hour():
     m = FakeModel({"action": "end", "message": "", "why": "-"})
     simulator.next_step(m, "BEFORE", ["B1", "B2", "B3"], None, 0)

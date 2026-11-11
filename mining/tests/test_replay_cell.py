@@ -18,7 +18,7 @@ import pytest
 
 from tuneloop_mining.llm import Answer, Usage
 from tuneloop_mining.replay import cell as cell_mod
-from tuneloop_mining.replay import db, harness, rubrics
+from tuneloop_mining.replay import db, harness, history, rubrics
 from tuneloop_mining.sandbox.base import Exec, Recorded
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
@@ -651,6 +651,24 @@ def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_
     assert len(second) == len(first) + 2
     assert second[-2].startswith("ORIGINAL SESSION") and "Option 2 it is." in second[-2]
     assert second[-1].startswith("RE-RUN") and "reply 2" in second[-1]
+
+
+def test_a_session_longer_than_the_simulated_users_window_is_squeezed_into_it(conn):
+    """1f2ec641 and d2d481d9 (the second study) render past the simulated user's window: the gateway would refuse
+    its decision, and the run end as an error, ungraded. Its context is kept within a share of its window, the
+    oldest blocks in brief or left out, and the run says it was squeezed."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    window = 300  # tokens: the second decision doesn't fit whole
+    listed = {m: {"id": m} for m in (MODEL, *SUPPORT)} | {
+        "bedrock/sim": {"id": "bedrock/sim", "max_input_tokens": window}
+    }
+    h = Harness(conn, blobs, listed=listed)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
+    assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True]
+    assert out.detail["simulator_context"]["brief"] > 0
 
 
 @pytest.mark.parametrize(
