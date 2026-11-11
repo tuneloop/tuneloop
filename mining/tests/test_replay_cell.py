@@ -392,6 +392,10 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     assert baseline_at < recorded < sb.commands.index(runs[0]), "what stood once prep is done, before the candidate"
     assert sb.envs[recorded] == {"HOME": "/Users/dev"}, "read in the developer's home, as the verifier phase is"
     assert json.loads(sb.files["/tr/stood.json"]) == STOOD, "the verifier phase diffs from that record"
+    follows = [i for i, c in enumerate(sb.commands) if "changes.py follow" in c]
+    assert [sb.commands[i - 1] for i in follows] == runs, "each branch's tip after each run: a deleted one keeps it"
+    assert sb.envs[follows[0]] == {"HOME": "/Users/dev"}
+    assert b"/tr/seen.json" in sb.files["/tr/verify.sh"], "the verifier phase reads what was followed"
     tests_run = [e for c, e in zip(sb.commands, sb.envs) if "tr-start-copy" in c or c.startswith("bash /tr/verify.sh")]
     assert [(e or {}).get("HOME") for e in tests_run] == ["/Users/dev"] * 2, (
         "the baseline and the verifier phase run the tests in the developer's home, as the candidate works"

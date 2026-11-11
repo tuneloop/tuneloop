@@ -270,8 +270,10 @@ runs task mining's snapshot step over the **whole main thread**:
   worktree removed and added again); `start`, its tip when the session
   started; or `upstream`, a commit from origin it took in later (a merge, a
   pull, a rebase), since what came from origin is not the session's work.
-  What a checkout held uncommitted at the start (an install's leftovers) is
-  laid over the base, so it is no branch's. Each label has its checkout
+  A stacked branch that also merged a moved origin/main has both, on two
+  lines: it is diffed from the two merged (`git merge-tree`; the base alone
+  when they conflict). What a checkout held uncommitted at the start (an
+  install's leftovers) is laid over the base, so it is no branch's. Each label has its checkout
   (null for a branch no checkout has), branch, `from`, `base`, files, and its
   own landing evidence (`snapshot.evidence`). Patches are kept whatever the
   session's labels; task mining keeps one only for its code types, of one

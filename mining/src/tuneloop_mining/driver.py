@@ -1247,8 +1247,10 @@ def write_patches(trees, start, heads, there, plan):
     found = []
     for at, name, holder, tip, made, stood in places:
         outside = trees.stood.get(trees.repo(at), set()) | set(plan.get("needs") or [])
-        base, frm = own_start(at, tip, made, stood, outside, own)
+        base, frm, beside = own_start(at, tip, made, stood, outside, own)
         a = git(at, "rev-parse", f"{base}^{{tree}}").stdout.strip() if base else EMPTY_TREE
+        if beside:
+            a = merged(at, base, beside) or a
         if holder in there and heads.get(holder) and start.get(holder):
             a = overlay(at, a, start[holder], heads[holder])
         b = trees.tree(holder) if holder else git(at, "rev-parse", f"{tip}^{{tree}}").stdout.strip()
@@ -1272,13 +1274,14 @@ def is_ancestor(at, a, b):
 
 def own_start(at, tip, made, stood, outside, own):
     """Where the run's own commits on `tip` begin: (that commit, None when every commit is the run's; how it was
-    found). The run's own commits are those on tip's first-parent line that nothing there before reaches (`outside`:
-    every ref when the phase began, and the commits the host brought in), and the first commit past them is where
-    they begin, unless a later one is: the commit the branch was made at (`made`; a branch made from another the run
-    made, stacked), or a commit from origin the run merged in (a merge, a pull) that holds none of the session's own
-    recorded commits (`own`: a pull of its own pushed branch brings those back). `from`: `start` (the branch's tip
-    when the phase began, `stood`), `made`, or `upstream` (a commit from origin it took in later: merged, pulled or
-    rebased onto)."""
+    found; the commits merged in beside it). The run's own commits are those on tip's first-parent line that nothing
+    there before reaches (`outside`: every ref when the phase began, and the commits the host brought in), and the
+    first commit past them is where they begin, unless a later one is: the commit the branch was made at (`made`; a
+    branch made from another the run made, stacked), or a commit from origin the run merged in (a merge, a pull)
+    that holds none of the session's own recorded commits (`own`: a pull of its own pushed branch brings those back).
+    `from`: `start` (the branch's tip when the phase began, `stood`), `made`, or `upstream` (a commit from origin it
+    took in later: merged, pulled or rebased onto). A stacked branch that merged a moved origin/main has both, on
+    two lines: the second is beside the first, and the base holds the two merged (`merged`)."""
     nots = "".join(f"^{c}\n" for c in sorted(outside))
 
     def listed(stdin, *args):
@@ -1302,9 +1305,25 @@ def own_start(at, tip, made, stood, outside, own):
     for c in later:
         if is_ancestor(at, c, tip) and (best is None or is_ancestor(at, best, c)):
             best = c
+    beside = [c for c in later if best and is_ancestor(at, c, tip) and not is_ancestor(at, c, best)]
     if best is None or (made and best == made):
-        return best, "made"
-    return best, "start" if best == stood else "upstream"
+        return best, "made", beside
+    return best, "start" if best == stood else "upstream", beside
+
+
+def merged(at, base, beside):
+    """The tree of commit `base` with each of `beside` merged into it (`git merge-tree`), or None when one won't
+    merge cleanly: the run resolved that conflict, and the base alone is the nearer answer."""
+    env = {**os.environ, "GIT_AUTHOR_NAME": "replay", "GIT_AUTHOR_EMAIL": "replay@tuneloop",
+           "GIT_COMMITTER_NAME": "replay", "GIT_COMMITTER_EMAIL": "replay@tuneloop"}  # fmt: skip
+    head, tree = base, None
+    for c in beside:
+        got = git(at, "merge-tree", "--write-tree", head, c)
+        if got.returncode:
+            return None
+        tree = got.stdout.split()[0]
+        head = git(at, "commit-tree", tree, "-p", head, "-p", c, "-m", "beside", env=env).stdout.strip()
+    return tree
 
 
 def overlay(at, a, start_tree, head):

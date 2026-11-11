@@ -223,9 +223,9 @@ def home_of(sb, task: ReplayTask) -> dict:
 
 
 def prepare(sb, home: str, sides: dict[str, dict]) -> dict[str, str]:
-    """A worktree per place of each side, made where its patch was diffed from (`start` for the session's checkout as
-    it started; else its `base`, when the repo holds it: the bases the side's candidate made come in from its bundle
-    first) with the patch applied, and each side's files written outside the checkouts under its `written/`. A note
+    """A worktree per place of each side, made where its patch was diffed from (its `rebuild` commit when it has one;
+    else `start` for the session's checkout as it started; else its `base`, when the repo holds it: the commits the
+    side's candidate made come in from its bundle first) with the patch applied, and each side's files written outside the checkouts under its `written/`. A note
     per side whose patches did not all apply."""
     q = shlex.quote(home)
     ignored = sb.exec(f"git -C {q} ls-files --others --ignored --exclude-standard --directory", timeout=120).stdout
@@ -243,9 +243,13 @@ def prepare(sb, home: str, sides: dict[str, dict]) -> dict[str, str]:
                 failed.append(f"its bases ({got.stderr.strip()[-160:] or 'see git'})")
         for i, p in enumerate(s["places"]):
             base = "start"
-            if not (p.get("from") == "start" and p.get("checkout") == home) and p.get("base"):
-                held = sb.exec(f"git -C {q} cat-file -e {shlex.quote(p['base'] + '^{commit}')}", timeout=60)
-                base = p["base"] if held.code == 0 else "start"
+            # `rebuild`: a commit holding the tree its patch is from, where no commit of the candidate's does
+            want = p.get("rebuild") or (
+                None if p.get("from") == "start" and p.get("checkout") == home else p.get("base")
+            )
+            if want:
+                held = sb.exec(f"git -C {q} cat-file -e {shlex.quote(want + '^{commit}')}", timeout=60)
+                base = want if held.code == 0 else "start"
             wt = f"{DIR}/{key}/place-{i}"
             got = sb.exec(
                 f"mkdir -p {DIR}/{key} && git -C {q} worktree add --detach {wt} {shlex.quote(base)}", timeout=300

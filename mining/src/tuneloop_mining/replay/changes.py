@@ -4,7 +4,10 @@ on the image's python3 (standard library only), for the repo of the task's check
 
   python3 changes.py record <home>                 before the candidate's first run: each worktree's tree and
                                                    each branch's tip, as JSON on stdout
-  python3 changes.py pick <home> <record> <out>    after its last: <out>/agent.patch, <out>/work_dir, a patch
+  python3 changes.py follow <home> <seen>          after each of its runs: each branch's tip (and where it was
+                                                   made) into <seen>, so a branch it deletes later keeps its last
+  python3 changes.py pick <home> <record> <out> [<seen>]
+                                                   after its last: <out>/agent.patch, <out>/work_dir, a patch
                                                    per place in <out>/patches/ listed in <out>/patches.json, and
                                                    the tree agent.patch is from on stdout
 
@@ -24,8 +27,10 @@ worktree over a branch and then the deeper worktree on a tie, as the driver orde
 agent.patch, where the tests run. So a worktree made from origin/main reads as the candidate's edits alone, and
 neither a branch the session left in the sandbox nor a local `main` ahead of `start` is anyone's work. It stages the
 worktree agent.patch is from: fail-on-base puts the candidate's tree back from a stash, which holds a new file only
-once it is in the index. The bases the candidate made (a stacked branch's) go into <out>/bases.bundle, under
-refs/tuneloop/bases/<n>, for the judge, whose sandbox lacks the candidate's commits.
+once it is in the index. A branch the candidate deleted is a place still, at the last tip `follow` saw. When a
+patch is from a tree no commit holds (its base with starting work laid over it, or with a merge beside it),
+`rebuild` is a commit that holds it. The bases and rebuild commits the candidate's sandbox made go into
+<out>/bases.bundle, under refs/tuneloop/bases/<n>, for the judge, whose sandbox lacks them.
 
 A worktree's tree is what git would commit there, read through a scratch index so the worktree's own is left alone,
 without the worktrees inside it, which `git add -A` would take as embedded repositories.
@@ -128,17 +133,38 @@ def short(ref):
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
-def options(home, stood):
-    """[{n: files changed, checkout (None: a branch no worktree has), branch, from, base, a, b}] for what is new or
-    moved: each branch and each detached worktree, diffed from tree `a` (its `base` with what its worktree held
-    uncommitted at the record laid over it) to tree `b`."""
+def follow(home, path):
+    """Each branch's tip now, and where a new one was made, kept in `path` ({ref: {tip, made}}) over earlier calls:
+    what `pick` reads of a branch the candidate deleted before its last run ended."""
+    try:
+        with open(path) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    if is_repo(home):
+        for ref, tip in branches(home).items():
+            seen.setdefault(ref, {"made": made_at(home, ref) or None})["tip"] = tip
+    with open(path, "w") as f:
+        json.dump(seen, f)
+
+
+def options(home, stood, seen=None):
+    """[{n: files changed, checkout (None: a branch no worktree has), branch, from, base, rebuild, a, b}] for what
+    is new or moved: each branch (one deleted since `follow` saw it, at the tip it saw) and each detached worktree,
+    diffed from tree `a` (its `base`, with what it merged beside it and what its worktree held uncommitted at the
+    record laid over it; `rebuild`, a commit holding `a` when `base` doesn't) to tree `b`."""
     held = worktrees(home)
     outside = set(stood.get("refs") or [*stood["branches"].values(), *(stood.get("heads") or {}).values()])
     places = []  # (git dir to run in, checkout, branch, tip, made, stood)
-    for ref, tip in branches(home).items():
+    now = branches(home)
+    for ref, tip in now.items():
         holder = next((p for p, r in held.items() if r == ref), None)
         old = stood["branches"].get(ref)
         places.append((holder or home, holder, ref, tip, None if old else made_at(home, ref) or None, old))
+    for ref, s in (seen or {}).items():
+        if ref not in now and s.get("tip"):  # deleted: its last tip, and where it was made, as `follow` saw them
+            old = stood["branches"].get(ref)
+            places.append((home, None, ref, s["tip"], None if old else s.get("made"), old))
     for path, ref in held.items():
         if not ref and (head := git(path, "rev-parse", "-q", "--verify", "HEAD")):
             new = not stood["worktrees"].get(path)
@@ -146,13 +172,25 @@ def options(home, stood):
             places.append((path, path, "", head, made, None if new else (stood.get("heads") or {}).get(path)))
     found = []
     for at, holder, ref, tip, made, old in places:
-        base, at_from = own_start(at, tip, made, old, outside)
-        a = tree_of(at, base) if base else EMPTY_TREE
+        base, at_from, beside = own_start(at, tip, made, old, outside)
+        plain = tree_of(at, base) if base else EMPTY_TREE
+        a = (merged(at, base, beside) or plain) if beside else plain
         then, head = stood["worktrees"].get(holder or ""), (stood.get("heads") or {}).get(holder or "")
         if holder and then and head:
             a = overlay(at, a, then, head)
+        rebuild = commit_of(at, a, base) if a and a != plain else None
         b = tree(holder, held) if holder else tree_of(home, tip)
-        found.append({"checkout": holder, "branch": short(ref), "from": at_from, "base": base, "a": a, "b": b})
+        found.append(
+            {
+                "checkout": holder,
+                "branch": short(ref),
+                "from": at_from,
+                "base": base,
+                "rebuild": rebuild,
+                "a": a,
+                "b": b,
+            }
+        )
     return [{**o, "n": len(changed(home, o["a"], o["b"]))} for o in found if o["a"] and o["b"] and o["a"] != o["b"]]
 
 
@@ -162,7 +200,8 @@ def is_ancestor(cwd, a, b):
 
 def own_start(cwd, tip, made, stood, outside):
     """Where the candidate's own commits on `tip` begin, as the driver's `own_start` finds where a run's begin (keep
-    the two alike): (that commit, None when every commit is the candidate's; `start`, `made` or `upstream`). Its own
+    the two alike): (that commit, None when every commit is the candidate's; `start`, `made` or `upstream`; the
+    commits merged in beside it, on another line, which the base holds merged). Its own
     are those on tip's first-parent line no ref at the record reached (`outside`); the first commit past them is
     where they begin, unless a later one is: the commit the branch was made at (`made`), or a commit from before the
     record a merge of the candidate's took in."""
@@ -185,9 +224,39 @@ def own_start(cwd, tip, made, stood, outside):
     for c in later:
         if is_ancestor(cwd, c, tip) and (best is None or is_ancestor(cwd, best, c)):
             best = c
+    beside = [c for c in later if best and is_ancestor(cwd, c, tip) and not is_ancestor(cwd, c, best)]
     if best is None or (made and best == made):
-        return best, "made"
-    return best, "start" if best == stood else "upstream"
+        return best, "made", beside
+    return best, "start" if best == stood else "upstream", beside
+
+
+IDENTITY = {
+    "GIT_AUTHOR_NAME": "replay",
+    "GIT_AUTHOR_EMAIL": "replay@tuneloop",
+    "GIT_COMMITTER_NAME": "replay",
+    "GIT_COMMITTER_EMAIL": "replay@tuneloop",
+}
+
+
+def commit_of(cwd, tree_, parent):
+    """A commit holding `tree_`, on `parent`: what the judge builds a place on when no commit of the candidate's
+    holds the tree its patch is from."""
+    return git(
+        cwd, "commit-tree", tree_, *(["-p", parent] if parent else []), "-m", "rebuild", env={**os.environ, **IDENTITY}
+    )
+
+
+def merged(cwd, base, beside):
+    """The tree of commit `base` with each of `beside` merged into it (`git merge-tree`), as the driver's `merged`;
+    None when one won't merge cleanly."""
+    head, tree_ = base, None
+    for c in beside:
+        r = subprocess.run(["git", "-C", cwd, "merge-tree", "--write-tree", head, c], capture_output=True, text=True)
+        if r.returncode:
+            return None
+        tree_ = r.stdout.split()[0]
+        head = git(cwd, "commit-tree", tree_, "-p", head, "-p", c, "-m", "beside", env={**os.environ, **IDENTITY})
+    return tree_
 
 
 def overlay(cwd, a, then, head):
@@ -219,10 +288,10 @@ def changed(home, a, b):
     return [n for n in raw(home, "diff", "--name-only", "-z", "--no-renames", a, b).split("\0") if n]
 
 
-def pick(home, stood, out):
+def pick(home, stood, out, seen=None):
     """Writes the candidate's patches, the first of them again as agent.patch, and where that one's work is; returns
-    the tree agent.patch is from ("" for none)."""
-    found = sorted((o for o in options(home, stood) if o["n"]), key=rank) if is_repo(home) else []
+    the tree agent.patch is from ("" for none). `seen`: what `follow` kept."""
+    found = sorted((o for o in options(home, stood, seen) if o["n"]), key=rank) if is_repo(home) else []
     os.makedirs(os.path.join(out, "patches"), exist_ok=True)
     kept = []
     for i, o in enumerate(found):
@@ -232,7 +301,7 @@ def pick(home, stood, out):
         with open(os.path.join(out, "patches", name), "w") as f:
             f.write(o["patch"])
         kept.append(
-            {k: o[k] for k in ("checkout", "branch", "from", "base")}
+            {k: o[k] for k in ("checkout", "branch", "from", "base", "rebuild")}
             | {
                 "files": changed(home, o["a"], o["b"]),
                 "file": name,
@@ -240,7 +309,8 @@ def pick(home, stood, out):
         )
     with open(os.path.join(out, "patches.json"), "w") as f:
         json.dump(kept, f)
-    bundle(home, [o["base"] for o in found if o["base"]], stood, os.path.join(out, "bases.bundle"))
+    commits = [c for o in found for c in (o["base"], o["rebuild"]) if c]
+    bundle(home, commits, stood, os.path.join(out, "bases.bundle"))
     patch, where, base = "", home, ""
     if found:
         best = found[0]
@@ -285,10 +355,20 @@ def main(argv):
     if len(argv) == 3 and argv[1] == "record":
         json.dump(record(argv[2]), sys.stdout)
         return 0
-    if len(argv) == 5 and argv[1] == "pick":
+    if len(argv) == 4 and argv[1] == "follow":
+        follow(argv[2], argv[3])
+        return 0
+    if len(argv) in (5, 6) and argv[1] == "pick":
         with open(argv[3]) as f:
             stood = json.load(f)
-        print(pick(argv[2], stood, argv[4]))
+        seen = None
+        if len(argv) == 6:
+            try:
+                with open(argv[5]) as f:
+                    seen = json.load(f)
+            except (OSError, ValueError):
+                seen = None  # never followed: no run ended, or the candidate's harness made none
+        print(pick(argv[2], stood, argv[4], seen))
         return 0
     print(__doc__, file=sys.stderr)
     return 2

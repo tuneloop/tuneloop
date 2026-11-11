@@ -64,9 +64,14 @@ graded on the whole outcome, so a dropped worktree would mis-grade it.
 - **The run's patch:** `pick` keeps a patch per branch (and per detached
   worktree) with changes, read as the driver reads the reference's (AL-219),
   labelled the same way, not only the largest. The verifier's tests still run
-  in one tree, the one with the most changes, as today (my call). The bases
-  the candidate made (a stacked branch's) go into `bases.bundle`, which the
-  judge fetches before it adds each side's worktrees.
+  in one tree, the one with the most changes, as today (my call). After each
+  agent run the cell runs `changes.py follow`, so a branch the candidate
+  deletes in a later run keeps its last tip, as the reference's does. A patch
+  from a tree no commit holds (a base with starting work laid over it, or
+  merged with an upstream beside it) names `rebuild`, a commit that holds
+  it. The bases and rebuild commits the candidate's sandbox made go into
+  `bases.bundle`, which the judge fetches before it builds each side's
+  places, each on `rebuild` when it has one.
 - **Grading and judging:** the grader and the judge get each labelled patch.
   The judge gets a worktree per changed place per side, each with its patch
   applied. The rubric compares the run's places with the reference's by what

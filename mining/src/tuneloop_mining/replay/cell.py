@@ -329,7 +329,10 @@ def _replay(
     stood = verifier.record(sb, home or cwd, dev_home)
     link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
     try:
-        _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew)
+        _runs(
+            ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew,
+            follow=lambda: verifier.follow(sb, home or cwd, dev_home),
+        )  # fmt: skip
         if out.status == "ok":
             found = verifier.run(sb, home or cwd, tests, dev_home, stood=stood)
             out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat", "patches")}
@@ -488,7 +491,10 @@ def _runs(
     set_part,
     limits: RunLimits = TASK_LIMITS,
     renew: Callable[[], str] | None = None,
+    follow: Callable[[], None] | None = None,
 ) -> None:
+    """The candidate's runs, one per user message the simulated user sends; `follow` after each (the branches'
+    tips, `verifier.follow`)."""
     renew = renew or (lambda: db.renew(ctx.conn, cell))
     settings = cell.settings
     key = link.key
@@ -556,6 +562,8 @@ def _runs(
                 "api_calls": sum(1 for c in link.calls if c["part"] == f"{cell.id}/agent-{n}"),
             }
         )
+        if follow:
+            follow()
         held = renew()
         if held == "lost":
             out.status, stopped = "lost", "its lease lapsed and another worker has it"

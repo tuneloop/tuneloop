@@ -1213,6 +1213,31 @@ def test_what_came_from_origin_is_not_the_sessions_work_however_it_came_in(drv, 
     ]
 
 
+def test_a_stacked_branch_that_merged_a_moved_origin_main_holds_only_its_own_work(drv, tmp_path):
+    """7124b71a's shape once fetches move (AL-218): `two`, made from `one`, merges origin/main. Neither one's tip nor
+    origin/main alone is where its own work begins; the two merged are."""
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-wt"
+    first = make_repo(app, {"a.py": "x = 1\n", "m.py": "m = 1\n"})
+    later = commit(app, {"m.py": "m = 2\n"}, "someone else's, merged on GitHub meanwhile")
+    git(app, "reset", "-q", "--hard", first)
+    git(app, "update-ref", "refs/remotes/origin/main", first)
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        sh(f"git worktree add -q -b one {wt} origin/main"),
+        sh(f"cd {wt} && printf 'one\\n' > one.py && git add -A && git commit -qm one"),
+        sh(f"cd {wt} && git switch -q -c two && printf 'two\\n' > two.py && git add -A && git commit -qm two"),
+        sh(f"git update-ref refs/remotes/origin/main {later}"),
+        sh(f"cd {wt} && git merge -q --no-edit origin/main"),
+    )
+    out = task_phase(root, after, task, checkouts, needs=[later])
+    one = git(app, "rev-parse", "one")
+    assert labels(out) == [
+        {"checkout": str(wt), "branch": "two", "from": "made", "base": one, "files": ["two.py"]},
+        {"checkout": None, "branch": "one", "from": "made", "base": first, "files": ["one.py"]},
+    ]
+
+
 def test_a_pull_of_the_sessions_own_pushed_branch_is_no_base_for_it(drv, tmp_path):
     """The session pushed its branch, a reviewer's commit landed on it on GitHub, and the session pulled. What the
     pull merged holds the session's own commit (as GitHub has it, the recorded hash), so it can't be where the
