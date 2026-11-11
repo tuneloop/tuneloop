@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """The candidate's own changes, for the verifier phase (docs/task-replay.md §5.5). It runs in the cell's sandbox
-on the image's python3 (standard library only), for the repo of the task's checkout:
+on the image's python3 (standard library only), for the repo of the task's checkout and each other repo the session
+used (AL-223, a study's run: `<other>`, each a checkout of its own repo):
 
-  python3 changes.py record <home>                 before the candidate's first run: each worktree's tree and
-                                                   each branch's tip, as JSON on stdout
-  python3 changes.py follow <home> <seen>          after each of its runs: each branch's tip (and where it was
+  python3 changes.py record <home> [<other>...]    before the candidate's first run: each worktree's tree and
+                                                   each branch's tip, as JSON on stdout (each other repo's under
+                                                   `others`)
+  python3 changes.py follow <home> <seen> [<other>...]
+                                                   after each of its runs: each branch's tip (and where it was
                                                    made) into <seen>, so a branch it deletes later keeps its last
   python3 changes.py pick <home> <record> <out> [<seen>]
                                                    after its last: <out>/agent.patch, <out>/work_dir, a patch
@@ -32,6 +35,10 @@ patch is from a tree no commit holds (its base with starting work laid over it, 
 `rebuild` is a commit that holds it. The bases and rebuild commits the candidate's sandbox made go into
 <out>/bases.bundle, under refs/tuneloop/bases/<n>, for the judge, whose sandbox lacks them.
 
+Each other repo's places are patches too, ranked with the home repo's and numbered with them; each label names the
+repo (`owner/name`, as its `origin` does). agent.patch is the home repo's first: the tests are its. An other repo's
+bases go in a bundle of its own, `bases.<owner>.<name>.bundle`.
+
 A worktree's tree is what git would commit there, read through a scratch index so the worktree's own is left alone,
 without the worktrees inside it, which `git add -A` would take as embedded repositories.
 """
@@ -40,6 +47,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -58,6 +66,26 @@ def git(cwd, *args, env=None):
 
 def is_repo(home):
     return bool(git(home, "rev-parse", "--git-dir"))
+
+
+def repo_of(home):
+    """The repo a checkout is of, `owner/name`, as its `origin` names it; None without one."""
+    m = re.search(r"github\.com[:/]+([^/]+/[^/]+?)(?:\.git)?/?$", git(home, "remote", "get-url", "origin"))
+    return m.group(1) if m else None
+
+
+def common_dir(home):
+    return os.path.realpath(os.path.join(home, git(home, "rev-parse", "--git-common-dir")))
+
+
+def other_repos(home, others):
+    """The folders of `others` that are repos of their own: not `home`'s repo, nor one listed before."""
+    seen, out = {common_dir(home)} if is_repo(home) else set(), []
+    for o in others:
+        if is_repo(o) and (d := common_dir(o)) not in seen:
+            seen.add(d)
+            out.append(o)
+    return out
 
 
 def worktrees(home):
@@ -133,19 +161,26 @@ def short(ref):
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
-def follow(home, path):
+def follow(home, path, others=()):
     """Each branch's tip now, and where a new one was made, kept in `path` ({ref: {tip, made}}) over earlier calls:
-    what `pick` reads of a branch the candidate deleted before its last run ended."""
+    what `pick` reads of a branch the candidate deleted before its last run ended. Each other repo's are kept the
+    same way, under `others` ({folder: {ref: {tip, made}}})."""
     try:
         with open(path) as f:
             seen = json.load(f)
     except (OSError, ValueError):
         seen = {}
+    _follow(home, seen)
+    for o in other_repos(home, others):
+        _follow(o, seen.setdefault("others", {}).setdefault(o, {}))
+    with open(path, "w") as f:
+        json.dump(seen, f)
+
+
+def _follow(home, seen):
     if is_repo(home):
         for ref, tip in branches(home).items():
             seen.setdefault(ref, {"made": made_at(home, ref) or None})["tip"] = tip
-    with open(path, "w") as f:
-        json.dump(seen, f)
 
 
 def options(home, stood, seen=None):
@@ -289,31 +324,45 @@ def changed(home, a, b):
 
 
 def pick(home, stood, out, seen=None):
-    """Writes the candidate's patches, the first of them again as agent.patch, and where that one's work is; returns
-    the tree agent.patch is from ("" for none). `seen`: what `follow` kept."""
-    found = sorted((o for o in options(home, stood, seen) if o["n"]), key=rank) if is_repo(home) else []
+    """Writes the candidate's patches, the first of the home repo's again as agent.patch, and where that one's work
+    is; returns the tree agent.patch is from ("" for none). `seen`: what `follow` kept. `stood["others"]`: each
+    other repo's record, whose places are patches too."""
+    seen = seen or {}
+    repos = [(home, stood, {k: v for k, v in seen.items() if k != "others"})]
+    repos += [(o, r, (seen.get("others") or {}).get(o)) for o, r in (stood.get("others") or {}).items()]
+    found = []
+    for at, its, its_seen in repos:
+        if is_repo(at):
+            repo = repo_of(at)
+            found += [{**o, "home": at, "repo": repo} for o in options(at, its, its_seen) if o["n"]]
+    found.sort(key=rank)
     os.makedirs(os.path.join(out, "patches"), exist_ok=True)
     kept = []
     for i, o in enumerate(found):
         name = f"patch-{i}.patch"
         # the developer's config is in effect
-        o["patch"] = raw(home, "diff", "--no-color", "--no-ext-diff", o["a"], o["b"])
+        o["patch"] = raw(o["home"], "diff", "--no-color", "--no-ext-diff", o["a"], o["b"])
         with open(os.path.join(out, "patches", name), "w") as f:
             f.write(o["patch"])
         kept.append(
-            {k: o[k] for k in ("checkout", "branch", "from", "base", "rebuild")}
+            {k: o[k] for k in ("repo", "checkout", "branch", "from", "base", "rebuild")}
             | {
-                "files": changed(home, o["a"], o["b"]),
+                "files": changed(o["home"], o["a"], o["b"]),
                 "file": name,
             }
         )
     with open(os.path.join(out, "patches.json"), "w") as f:
         json.dump(kept, f)
-    commits = [c for o in found for c in (o["base"], o["rebuild"]) if c]
-    bundle(home, commits, stood, os.path.join(out, "bases.bundle"))
+    for n, (at, its, _) in enumerate(repos):
+        commits = [c for o in found if o["home"] == at for c in (o["base"], o["rebuild"]) if c]
+        if n == 0:
+            name = "bases.bundle"
+        else:
+            name = f"bases.{(repo_of(at) or str(n)).replace('/', '.')}.bundle"
+        bundle(at, commits, its, os.path.join(out, name))
     patch, where, base = "", home, ""
-    if found:
-        best = found[0]
+    if mine := [o for o in found if o["home"] == home]:
+        best = mine[0]
         patch, where, base = best["patch"], best["checkout"] or home, best["a"]
         add_all(where, worktrees(home))
     with open(os.path.join(out, "agent.patch"), "w") as f:
@@ -352,11 +401,14 @@ def bundle(home, bases, stood, path):
 
 
 def main(argv):
-    if len(argv) == 3 and argv[1] == "record":
-        json.dump(record(argv[2]), sys.stdout)
+    if len(argv) >= 3 and argv[1] == "record":
+        got = record(argv[2])
+        if others := other_repos(argv[2], argv[3:]):
+            got["others"] = {o: record(o) for o in others}
+        json.dump(got, sys.stdout)
         return 0
-    if len(argv) == 4 and argv[1] == "follow":
-        follow(argv[2], argv[3])
+    if len(argv) >= 4 and argv[1] == "follow":
+        follow(argv[2], argv[3], argv[4:])
         return 0
     if len(argv) in (5, 6) and argv[1] == "pick":
         with open(argv[3]) as f:

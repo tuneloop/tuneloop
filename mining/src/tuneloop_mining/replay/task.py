@@ -36,6 +36,14 @@ class ReplayTask:
             self.sandbox.get("cwd"), [c["path"] for c in self.sandbox.get("checkouts") or [] if c.get("path")]
         )
 
+    @property
+    def other_repos(self) -> list[str]:
+        """The checkouts of repos other than its home's: the other repos its session used (AL-223), whose work is
+        the candidate's too."""
+        checkouts = self.sandbox.get("checkouts") or []
+        mine = next((c.get("repo") for c in checkouts if c.get("path") == self.home), None)
+        return [c["path"] for c in checkouts if c.get("path") and c.get("repo") and c["repo"] != mine]
+
 
 def checkout_holding(cwd: str | None, checkouts: list[str]) -> str | None:
     """The checkout a task works in: the one its start folder is in, which is the one the driver tagged `start` on

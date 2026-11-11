@@ -182,6 +182,31 @@ class Verifier(unittest.TestCase):
         self.assertEqual(sb.commands, ["python3 /tr/changes.py record '/Users/dev/my app'"])
         self.assertEqual(sb.envs, [{"HOME": "/Users/dev"}])
 
+    def test_the_record_and_each_follow_take_the_sessions_other_repos_too(self):
+        """AL-223: a study's run has a checkout of each other repo its session used; its work there is the
+        candidate's too."""
+        sb = Recorded(answers=[("changes.py record", Exec(0, json.dumps(STOOD), ""))])
+        verifier.record(sb, "/Users/dev/app", user_home="/Users/dev", others=["/Users/dev/my web"])
+        verifier.follow(sb, "/Users/dev/app", user_home="/Users/dev", others=["/Users/dev/my web"])
+        self.assertEqual(
+            sb.commands,
+            [
+                "python3 /tr/changes.py record /Users/dev/app '/Users/dev/my web'",
+                f"python3 /tr/changes.py follow /Users/dev/app {verifier.SEEN} '/Users/dev/my web'",
+            ],
+        )
+
+    def test_a_tasks_other_repos_are_its_checkouts_of_another_repo_than_its_home(self):
+        from tuneloop_mining.replay.task import ReplayTask
+
+        checkouts = [
+            {"path": "/Users/dev/app", "repo": "acme/app", "base": "a"},
+            {"path": "/Users/dev/app/.claude/worktrees/x", "repo": "acme/app", "base": "a"},
+            {"path": "/Users/dev/web", "repo": "acme/web", "base": "w"},
+        ]
+        task = ReplayTask("t", {"cwd": "/Users/dev/app", "checkouts": checkouts}, {})
+        self.assertEqual(task.other_repos, ["/Users/dev/web"])
+
     def test_a_record_that_fails_says_why(self):
         sb = Recorded(answers=[("changes.py record", Exec(127, "", "python3: not found"))])
         with self.assertRaisesRegex(verifier.RecordError, "python3: not found"):

@@ -159,13 +159,14 @@ echo "task-replay verifier: captured agent.patch (worktree-aware) + tests when c
 """.replace("@TEST_PATH@", files_check.TEST_PATH)
 
 
-def record(sb: Sandbox, home: str, user_home: str | None = None) -> dict:
+def record(sb: Sandbox, home: str, user_home: str | None = None, others: list[str] = ()) -> dict:
     """What stood in the repo of `home`, the task's checkout, before the candidate's first run (`changes.py
     record`): the phase finds the candidate's work against it. Read in `user_home`, as the phase is: the
-    developer's git config (a global excludes file) decides what a tree holds."""
+    developer's git config (a global excludes file) decides what a tree holds. `others`: the checkouts of the
+    other repos the session used (AL-223), recorded too."""
     sb.put(CHANGES, _SCRIPT, mode=0o755)
     got = sb.exec(
-        f"python3 {CHANGES} record {shlex.quote(home)}",
+        f"python3 {CHANGES} record {shlex.join([home, *others])}",
         timeout=RECORD_S,
         env={"HOME": user_home} if user_home else None,
     )
@@ -180,12 +181,12 @@ def record(sb: Sandbox, home: str, user_home: str | None = None) -> dict:
     return stood
 
 
-def follow(sb: Sandbox, home: str, user_home: str | None = None) -> None:
+def follow(sb: Sandbox, home: str, user_home: str | None = None, others: list[str] = ()) -> None:
     """After each of the candidate's runs: each branch's tip in the repo of `home` (`changes.py follow`, into SEEN),
     so a branch it deletes in a later run (the cleanup once a pull request merged) is a place still. A failure here
     only loses that."""
     sb.exec(
-        f"python3 {CHANGES} follow {shlex.quote(home)} {SEEN}",
+        f"python3 {CHANGES} follow {shlex.quote(home)} {SEEN}" + "".join(f" {shlex.quote(o)}" for o in others),
         timeout=RECORD_S,
         env={"HOME": user_home} if user_home else None,
     )
