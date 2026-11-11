@@ -373,12 +373,28 @@ pub fn responses_to_chat_completions(
             }));
         }
     };
+    // Images from tool outputs, which a `role: "tool"` message cannot carry.
+    // They follow the whole run of results in a user message, the way they
+    // leave a Messages request: nothing may come between parallel calls'
+    // results.
+    let mut pending_images: Vec<Value> = Vec::new();
+    let flush_images = |messages: &mut Vec<Value>, images: &mut Vec<Value>| {
+        if !images.is_empty() {
+            messages.push(json!({"role": "user", "content": Value::Array(std::mem::take(images))}));
+        }
+    };
 
     for item in &items {
         let kind = item
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
+        if !matches!(
+            kind,
+            "function_call_output" | "custom_tool_call_output" | "tool_search_output"
+        ) {
+            flush_images(&mut messages, &mut pending_images);
+        }
         match kind {
             // Collected below, after the messages, so the tool list is built
             // in one place.
@@ -432,16 +448,14 @@ pub fn responses_to_chat_completions(
             }
             "function_call_output" | "custom_tool_call_output" => {
                 flush_calls(&mut messages, &mut pending_calls);
+                let (text, images) = chat_tool_output(item, kind, &mut dropped);
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": item.get("call_id").or_else(|| item.get("id"))
                         .and_then(Value::as_str).unwrap_or(""),
-                    "content": match item.get("output") {
-                        Some(Value::String(text)) => text.clone(),
-                        Some(other) => other.to_string(),
-                        None => String::new(),
-                    },
+                    "content": text,
                 }));
+                pending_images.extend(images);
             }
             _ => {
                 flush_calls(&mut messages, &mut pending_calls);
@@ -466,15 +480,7 @@ pub fn responses_to_chat_completions(
                                             .to_string(),
                                     );
                                 }
-                                Some("input_image") => {
-                                    if let Some(url) = part.get("image_url").and_then(Value::as_str)
-                                    {
-                                        image_parts.push(json!({
-                                            "type": "image_url",
-                                            "image_url": {"url": url},
-                                        }));
-                                    }
-                                }
+                                Some("input_image") => image_parts.extend(chat_image_part(part)),
                                 _ => {}
                             }
                         }
@@ -499,6 +505,7 @@ pub fn responses_to_chat_completions(
         }
     }
     flush_calls(&mut messages, &mut pending_calls);
+    flush_images(&mut messages, &mut pending_images);
     // Codex keeps no Gemini signature (its reasoning items are OpenAI's), so a
     // Gemini turn reached from Codex always takes the documented stand-in.
     if is_gemini(upstream_model) {
@@ -589,6 +596,36 @@ pub fn responses_to_chat_completions(
         dropped,
         client_tools,
     })
+}
+
+/// A Responses `input_image` as a chat-completions part.
+fn chat_image_part(part: &Value) -> Option<Value> {
+    let url = part.get("image_url").and_then(Value::as_str)?;
+    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
+/// A tool output as chat completions carries it: its text, for the
+/// `role: "tool"` message, which takes nothing else, and its images apart, for
+/// a user message to carry. A part that is neither is named under `kind`.
+fn chat_tool_output(item: &Value, kind: &str, dropped: &mut Vec<String>) -> (String, Vec<Value>) {
+    let parts = match item.get("output") {
+        Some(Value::String(text)) => return (text.clone(), Vec::new()),
+        Some(Value::Array(parts)) => parts,
+        Some(other) => return (other.to_string(), Vec::new()),
+        None => return (String::new(), Vec::new()),
+    };
+    let mut text: Vec<&str> = Vec::new();
+    let mut images: Vec<Value> = Vec::new();
+    for part in parts {
+        match (part_type(part), chat_image_part(part)) {
+            ("input_text" | "output_text" | "text", _) => {
+                text.push(part.get("text").and_then(Value::as_str).unwrap_or(""))
+            }
+            ("input_image", Some(image)) => images.push(image),
+            (other, _) => note_once(&format!("{kind}.{other}"), dropped),
+        }
+    }
+    (text.join("\n"), images)
 }
 
 /// What a `tool_search` found, as the text of its tool result.
@@ -1089,7 +1126,7 @@ pub fn responses_to_anthropic(
             }
             "custom_tool_call_output" | "function_call_output" => {
                 flush(&mut messages, &mut pending, &mut pending_role, "user");
-                pending.push(tool_result_block(item));
+                pending.push(tool_result_block(item, kind, &mut dropped));
             }
             _ if role == "system" || role == "developer" => {
                 for block in text_blocks(item.get("content")) {
@@ -1248,18 +1285,45 @@ fn tool_use_block(item: &Value, kind: &str) -> Value {
 }
 
 /// A tool result, as an Anthropic `tool_result` block.
-fn tool_result_block(item: &Value) -> Value {
+///
+/// An output is a string or a list of parts, which become blocks one by one:
+/// an image in a list sent on as a string reaches the model as base64 text.
+/// A part with no block to become is named under the item's `kind`.
+fn tool_result_block(item: &Value, kind: &str, dropped: &mut Vec<String>) -> Value {
     let id = item
         .get("call_id")
         .or_else(|| item.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let output = match item.get("output") {
-        Some(Value::String(text)) => text.clone(),
-        Some(other) => other.to_string(),
-        None => String::new(),
+        Some(Value::String(text)) => json!(text),
+        Some(Value::Array(parts)) => {
+            let mut blocks = Vec::new();
+            for part in parts {
+                match convert_block(part) {
+                    // Anthropic refuses an empty text block.
+                    Some(block) if block["type"] == "text" && block["text"] == "" => {}
+                    Some(block) => blocks.push(block),
+                    None => note_once(&format!("{kind}.{}", part_type(part)), dropped),
+                }
+            }
+            if blocks.is_empty() {
+                json!("")
+            } else {
+                Value::Array(blocks)
+            }
+        }
+        Some(other) => json!(other.to_string()),
+        None => json!(""),
     };
     json!({"type": "tool_result", "tool_use_id": id, "content": output})
+}
+
+/// A part's or block's `type`, for naming one that was left out.
+fn part_type(part: &Value) -> &str {
+    part.get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("untyped")
 }
 
 /// Content blocks in Anthropic's vocabulary, from a Responses item's content.
@@ -3176,6 +3240,67 @@ mod tests {
         assert_eq!(block["source"]["data"], "AAAA");
     }
 
+    /// opencode's `read` of a PNG, and Codex's `view_image` inside `exec`.
+    /// Stringified, the image reached a Claude model as base64 text, which it
+    /// was billed for and could not see.
+    #[test]
+    fn an_image_in_a_tool_output_reaches_anthropic_as_an_image() {
+        for (call, output) in [
+            ("function_call", "function_call_output"),
+            ("custom_tool_call", "custom_tool_call_output"),
+        ] {
+            let body = json!({"input": [
+                {"type": call, "call_id": "call_1", "name": "read", "arguments": "{}", "input": ""},
+                {"type": output, "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "Image read successfully"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}]}]});
+            let out = parse(&translate(&body.to_string()));
+            let result = &out["messages"][1]["content"][0];
+            assert_eq!(result["type"], "tool_result", "{output}");
+            assert_eq!(
+                result["content"],
+                json!([
+                    {"type": "text", "text": "Image read successfully"},
+                    {"type": "image", "source":
+                        {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                ]),
+                "{output}"
+            );
+        }
+    }
+
+    /// No harness has been seen putting a file in a tool output, so none is
+    /// converted. It is left out and named, never sent on as text.
+    #[test]
+    fn a_tool_output_part_with_no_conversion_is_named_not_stringified() {
+        let body = json!({"input": [
+            {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "PDF read successfully"},
+                {"type": "input_file", "filename": "spec.pdf",
+                 "file_data": "data:application/pdf;base64,JVBERi0="}]}]})
+        .to_string();
+        let named = |dropped: &[String]| {
+            dropped
+                .iter()
+                .any(|d| d == "function_call_output.input_file")
+        };
+
+        let anthropic = translate(&body);
+        assert_eq!(
+            parse(&anthropic)["messages"][1]["content"][0]["content"],
+            json!([{"type": "text", "text": "PDF read successfully"}])
+        );
+        assert!(named(&anthropic.dropped), "{:?}", anthropic.dropped);
+
+        let chat = responses_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+        assert_eq!(
+            parse(&chat)["messages"][1]["content"],
+            "PDF read successfully"
+        );
+        assert!(named(&chat.dropped), "{:?}", chat.dropped);
+    }
+
     #[test]
     fn max_tokens_is_supplied_because_anthropic_requires_one() {
         let out = parse(&translate(r#"{"input":"hi"}"#));
@@ -3632,6 +3757,78 @@ mod tests {
             out["input"][0]["content"][0]["image_url"],
             "data:image/png;base64,AAAA"
         );
+    }
+
+    fn read_result(content: Value) -> String {
+        json!({"messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.png"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": content}]}]})
+        .to_string()
+    }
+
+    /// Claude Code's Read of a screenshot, routed to a Responses model. Cut
+    /// down to its text, the image was gone; a `function_call_output` takes a
+    /// list of parts.
+    #[test]
+    fn an_image_in_a_tool_result_reaches_responses_as_an_input_image() {
+        let out = to_responses(&read_result(json!([
+            {"type": "text", "text": "a.png"},
+            {"type": "image", "source":
+                {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}])));
+        let result = &out["input"][1];
+        assert_eq!(result["type"], "function_call_output");
+        assert_eq!(
+            result["output"],
+            json!([
+                {"type": "input_text", "text": "a.png"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+            ])
+        );
+
+        let out = to_responses(&read_result(json!([
+            {"type": "text", "text": "a"}, {"type": "text", "text": "b"}])));
+        assert_eq!(
+            out["input"][1]["output"], "a\nb",
+            "a result with no image is still its text"
+        );
+    }
+
+    /// Chat completions' `role: "tool"` content is text only, so the image
+    /// rides in a user message after it.
+    #[test]
+    fn an_image_in_a_tool_result_reaches_chat_beside_its_text() {
+        let (out, _) = to_chat(&read_result(json!([
+            {"type": "text", "text": "a.png"},
+            {"type": "image", "source":
+                {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}])));
+        let messages = out["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[1]["content"], "a.png");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"],
+            json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}])
+        );
+    }
+
+    /// A block no conversion exists for is left out and named, on both wires.
+    #[test]
+    fn a_tool_result_block_with_no_conversion_is_named() {
+        let body = read_result(json!([
+            {"type": "text", "text": "spec.pdf"},
+            {"type": "document", "source":
+                {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}]));
+        let named = |dropped: &[String]| dropped.iter().any(|d| d == "tool_result.document");
+
+        let responses = anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
+        assert_eq!(parse(&responses)["input"][1]["output"], "spec.pdf");
+        assert!(named(&responses.dropped), "{:?}", responses.dropped);
+
+        let (out, dropped) = to_chat(&body);
+        assert_eq!(out["messages"][1]["content"], "spec.pdf");
+        assert!(named(&dropped), "{dropped:?}");
     }
 
     #[test]
@@ -4983,6 +5180,43 @@ mod tests {
             "effort survives both hops: reasoning.effort -> output_config -> reasoning_effort"
         );
         assert_eq!(value["stream_options"]["include_usage"], true);
+    }
+
+    /// Chat completions' `role: "tool"` content is text only. Stringified, the
+    /// image was base64 text. It follows the run of tool messages in a user
+    /// message, since nothing may come between parallel calls' results.
+    #[test]
+    fn an_image_in_a_tool_output_follows_the_tool_messages_to_chat() {
+        let calls = json!([
+            {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_2", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "Image read successfully"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}]},
+            {"type": "function_call_output", "call_id": "call_2", "output": "b.txt"}]);
+        let next_call = json!({"type": "function_call", "call_id": "call_3", "name": "read", "arguments": "{}"});
+
+        for (input, roles) in [
+            (calls.clone(), vec!["assistant", "tool", "tool", "user"]),
+            (
+                json!([calls.as_array().unwrap().clone(), vec![next_call]].concat()),
+                vec!["assistant", "tool", "tool", "user", "assistant"],
+            ),
+        ] {
+            let body = json!({"input": input}).to_string();
+            let out = parse(&responses_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap());
+            let messages = out["messages"].as_array().unwrap();
+            let got: Vec<&str> = messages
+                .iter()
+                .map(|m| m["role"].as_str().unwrap())
+                .collect();
+            assert_eq!(got, roles);
+            assert_eq!(messages[1]["content"], "Image read successfully");
+            assert_eq!(
+                messages[3]["content"],
+                json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}])
+            );
+        }
     }
 
     /// The response half, composed the same way.
@@ -6539,7 +6773,7 @@ pub fn anthropic_to_responses(
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or(""),
-                            "output": tool_result_text(block.get("content"), tools),
+                            "output": responses_tool_output(block.get("content"), tools, &mut dropped),
                         })),
                         Some("thinking") if assistant => match carried_reasoning(block, upstream) {
                             Some(item) if content.is_empty() && lifted.is_empty() => {
@@ -6949,23 +7183,27 @@ pub fn anthropic_to_chat_completions(
                             tool_calls.push(call);
                         }
                         Some("tool_result") => {
+                            let parts = tool_result_parts(
+                                block.get("content"),
+                                request.get("tools"),
+                                &mut dropped,
+                            );
                             tool_messages.push(json!({
                                 "role": "tool",
                                 "tool_call_id": block
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
                                     .unwrap_or(""),
-                                "content": tool_result_text(block.get("content"), request.get("tools")),
+                                "content": tool_result_text(&parts),
                             }));
                             // `role: "tool"` content is text only, so an image
                             // inside a result would vanish. It rides along in
                             // the message this block came from instead.
-                            if let Some(Value::Array(inner)) = block.get("content") {
-                                for nested in inner {
-                                    if nested.get("type").and_then(Value::as_str) == Some("image") {
-                                        if let Some(part) = chat_image(nested) {
-                                            image_parts.push(part);
-                                        }
+                            for part in &parts {
+                                if let ResultPart::Image(image) = part {
+                                    match chat_image(image) {
+                                        Some(image) => image_parts.push(image),
+                                        None => note("tool_result.image", &mut dropped),
                                     }
                                 }
                             }
@@ -7196,42 +7434,91 @@ fn nul_spelled_out(regex: &str) -> String {
     out
 }
 
-/// A tool result's content, which Anthropic allows as a string or blocks.
+/// One piece of a tool result's content: its text, or an Anthropic image block.
+enum ResultPart<'a> {
+    Text(String),
+    Image(&'a Value),
+}
+
+/// A tool result's content, in order. Anthropic allows a string or blocks.
 ///
 /// A search's `tool_reference` blocks become the text Claude Code's search
 /// tool tells the model to expect: each named tool's definition on a
 /// `<function>` line, in a `<functions>` block. Anthropic expands a reference
 /// into the definition itself; a wire with no tool search of its own gets the
 /// text, and the tool is callable because the request declares it.
-fn tool_result_text(content: Option<&Value>, tools: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => {
-            let mut parts: Vec<String> = Vec::new();
-            let mut references: Vec<String> = Vec::new();
-            for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("tool_reference") {
-                    references.push(referenced_function(block, tools));
-                    continue;
-                }
-                if !references.is_empty() {
-                    parts.push(functions_block(&mut references));
-                }
-                parts.extend(
-                    block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                );
-            }
-            if !references.is_empty() {
-                parts.push(functions_block(&mut references));
-            }
-            parts.join("\n")
+///
+/// A block that is none of these is named as `tool_result.<type>`.
+fn tool_result_parts<'a>(
+    content: Option<&'a Value>,
+    tools: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Vec<ResultPart<'a>> {
+    let blocks = match content {
+        Some(Value::String(text)) => return vec![ResultPart::Text(text.clone())],
+        Some(Value::Array(blocks)) => blocks,
+        Some(other) => return vec![ResultPart::Text(other.to_string())],
+        None => return Vec::new(),
+    };
+    let mut parts = Vec::new();
+    let mut references: Vec<String> = Vec::new();
+    for block in blocks {
+        if part_type(block) == "tool_reference" {
+            references.push(referenced_function(block, tools));
+            continue;
         }
-        Some(other) => other.to_string(),
-        None => String::new(),
+        if !references.is_empty() {
+            parts.push(ResultPart::Text(functions_block(&mut references)));
+        }
+        match (part_type(block), block.get("text").and_then(Value::as_str)) {
+            ("image", _) => parts.push(ResultPart::Image(block)),
+            (_, Some(text)) => parts.push(ResultPart::Text(text.to_string())),
+            (other, None) => note_once(&format!("tool_result.{other}"), dropped),
+        }
     }
+    if !references.is_empty() {
+        parts.push(ResultPart::Text(functions_block(&mut references)));
+    }
+    parts
+}
+
+/// A tool result's text, one part to a line; its images are not in it.
+fn tool_result_text(parts: &[ResultPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ResultPart::Text(text) => Some(text.as_str()),
+            ResultPart::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A tool result as a `function_call_output`'s `output`: its text, or, when it
+/// holds an image, its parts as `input_text` and `input_image`.
+fn responses_tool_output(
+    content: Option<&Value>,
+    tools: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Value {
+    let parts = tool_result_parts(content, tools, dropped);
+    if !parts
+        .iter()
+        .any(|part| matches!(part, ResultPart::Image(_)))
+    {
+        return json!(tool_result_text(&parts));
+    }
+    let mut output = Vec::new();
+    for part in &parts {
+        match part {
+            ResultPart::Text(text) => output.push(json!({"type": "input_text", "text": text})),
+            ResultPart::Image(block) => match responses_image(block) {
+                Some(image) => output.push(image),
+                None => note_once("tool_result.image", dropped),
+            },
+        }
+    }
+    Value::Array(output)
 }
 
 /// The definition a `tool_reference` names, as one `<function>` line.
