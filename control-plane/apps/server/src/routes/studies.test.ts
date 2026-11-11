@@ -673,10 +673,11 @@ describe('a study run', () => {
         JSON.stringify(CHECKS),
       ],
     )
-    // Its session's decisions, from the latest prep; and a comparison it is B in.
+    // Its session's decisions, from the latest prep made (a newer one still queued has none yet); and a comparison
+    // it is B in.
     await h.db.run(
       `INSERT INTO session_prep (org_id, session_id, version, status, decisions)
-       VALUES ($1, 's-1', 3, 'ok', $2), ($1, 's-1', 4, 'ok', $3)`,
+       VALUES ($1, 's-1', 3, 'ok', $2), ($1, 's-1', 4, 'ok', $3), ($1, 's-1', 5, 'queued', null)`,
       [owner.orgId, JSON.stringify([{ id: 'D9' }]), JSON.stringify(DECISIONS)],
     )
     await h.db.run(
@@ -942,6 +943,33 @@ describe("a kept session's reference", () => {
       expect((await as(h.app, member, { method: 'GET', url })).statusCode).toBe(403)
     }
     expect(blobs.asked.length).toBe(asked)
+  })
+})
+
+describe('a kept session waiting for its prep', () => {
+  let id: string
+
+  beforeAll(async () => {
+    resetValidator()
+    id = (await create(owner, { ...PLANNING, label: 'to wait' })).json().study.id
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at)
+       VALUES ($1, $2, 's-wait', true, null, 5, 2, now())`,
+      [owner.orgId, id],
+    )
+    // An earlier study's prep, from before references, and the one the mining service queued as this study kept it.
+    await h.db.run(
+      `INSERT INTO session_prep (org_id, session_id, version, status, reference)
+       VALUES ($1, 's-wait', 1, 'ok', null), ($1, 's-wait', 5, 'queued', null)`,
+      [owner.orgId],
+    )
+  })
+
+  it("shows the queued prep, not an older version's", async () => {
+    const { study } = (await read(owner, id)).json()
+    expect(study.sessions).toEqual([
+      expect.objectContaining({ sessionId: 's-wait', prep: 'queued', prepError: null, reference: null }),
+    ])
   })
 })
 

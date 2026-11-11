@@ -245,7 +245,7 @@ export interface StudyRunResult {
   detail: Record<string, unknown>
   /** The names of its blobs; read one by name. */
   blobs: string[]
-  /** Its session's decisions, from its latest prep: what its grade marks. */
+  /** Its session's decisions, from its latest prep made (a run only ever reads a made one): what its grade marks. */
   decisions: StudyDecision[]
   /** The judge's verdicts on it against the study's other configs' runs of the session. */
   comparisons: StudyRunComparison[]
@@ -651,7 +651,9 @@ export async function listStudies(db: DB, orgId: string): Promise<StudyListItem[
 /**
  * The latest prep of the kept session `x` (`study_sessions`), as `p`: shared
  * by every study that runs the session, and made again under a newer prep
- * version, which only the mining service knows.
+ * version, which only the mining service knows. It writes the new version's
+ * row, `queued`, as a study keeps the session (053), so this is never an
+ * older version's while the new one waits.
  */
 const LATEST_PREP = `LEFT JOIN LATERAL (
            SELECT status, error, reference FROM session_prep sp
@@ -868,7 +870,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
   >(
     `SELECT ${RUN_SUMMARY}, r.checks,
             (SELECT p.decisions FROM session_prep p WHERE p.org_id = r.org_id AND p.session_id = r.session_id
-              ORDER BY p.version DESC LIMIT 1) AS decisions,
+                AND p.status = 'ok' ORDER BY p.version DESC LIMIT 1) AS decisions,
             r.study_id AS "studyId", s.label AS "studyLabel", r.session_id AS "sessionId",
             ${sessionTitle('x')} AS title, x.first_prompt AS "firstPrompt", x.repo, r.harness, c.id AS "configId", c.role, c.label AS "configLabel",
             coalesce(c.model, d.routing ->> 'model_id') AS "servedAs", r.started_at AS "startedAt",
