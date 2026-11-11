@@ -88,12 +88,15 @@ def _main(doc: dict) -> list[dict]:
 
 
 def _render(doc: dict, events: list[dict], user: str, agent: str) -> list[str]:
+    """`events`, each on its own: a cut renders as the whole does there, so the cuts of one document join up."""
     calls = _calls_by_block(doc)
     # the result as the agent read it ("The file … has been updated"), not the harness's record of the call,
-    # which for an edit holds the whole file
+    # which for an edit holds the whole file. Found in the whole main thread, not only in `events`: a message the
+    # developer types mid-turn comes in the event that carries the next tool result, so a cut just before it
+    # would show that call one way, and a later cut another.
     seen = {
         b.get("toolUseId"): b
-        for e in events
+        for e in _main(doc)
         for b in e.get("blocks") or []
         if isinstance(b, dict) and b.get("type") == "tool_result"
     }
@@ -183,15 +186,21 @@ def waiting_on_user(model, reply: str) -> bool:
     return bool(res.data["waiting"])
 
 
-def task_parts(upto: list[str], after_last: str) -> list[str] | None:
-    """The original session's task turns as increments: part k holds what came between message k-1 and message
-    k (part 0: from the task's start), and the last what came before `after_last`'s end. A decision about
-    message k sends parts 0..k, each the same text in every decision and in every model's cell of the task, so
-    all but the newest are read from the cache. None when the renderings do not extend each other."""
-    whole = [*upto, after_last]
-    if not all(b.startswith(a) for a, b in zip(whole, whole[1:])):
-        return None
-    return [whole[0], *(b[len(a) :] for a, b in zip(whole, whole[1:]))]
+def task_parts(session: dict, start: str | None, messages: list[str | None]) -> list[str]:
+    """The session's main conversation from the user message of request `start` on, cut at each of `messages`
+    (request ids, in the script's order), rendered as `render_original` renders it: part k holds what came
+    before message k since message k-1 (part 0: since the task's start), and the last what came after the last
+    message. A decision about message k sends parts 0..k, each the same text in every decision and in every
+    model's cell of the task, so all but the newest are read from the cache. A message the main thread doesn't
+    hold, or holds before the message ahead of it, is cut where that one was: its part is empty, and nothing
+    after it shows early."""
+    events = _main(session)
+    cuts = [(_at(events, start) if start else 0) or 0]
+    for request_id in messages:
+        at = _at(events, request_id) if request_id else None
+        cuts.append(cuts[-1] if at is None else max(at, cuts[-1]))
+    cuts.append(len(events))
+    return ["\n\n".join(_render(session, events[a:b], "USER", "AGENT")) for a, b in zip(cuts, cuts[1:])]
 
 
 def next_step(

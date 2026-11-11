@@ -88,11 +88,60 @@ def test_the_original_is_what_the_user_had_seen_cut_by_request():
 
 
 def test_the_task_turns_go_as_increments_that_stay_the_same_text_message_after_message():
-    upto = ["A", "A\n\nB", "A\n\nB\n\nC"]
-    parts = simulator.task_parts(upto, "A\n\nB\n\nC")
-    assert parts == ["A", "\n\nB", "\n\nC", ""]
-    assert "".join(parts[:2]) == upto[1]
-    assert simulator.task_parts(["A", "X"], "X") is None  # not extensions: the cell sends each whole
+    parts = simulator.task_parts(SESSION, "r2", ["r3", "r4"])
+    assert len(parts) == 3, "what came before each message, then what came after the last"
+    assert parts[1] == "USER: use option 2\n\nAGENT: Grammar it is." and parts[2] == "USER: thanks, commit it"
+    for k, stop in enumerate(["r3", "r4", None]):
+        assert "\n\n".join(parts[: k + 1]) == simulator.render_original(SESSION, "r2", stop)
+
+
+MID_TURN = (
+    "The user sent a new message while you were working:\nand the dates too\n\nThis is how Claude Code surfaces …"
+)
+
+
+def test_a_message_typed_mid_turn_renders_the_call_before_it_the_same_in_every_cut():
+    """a6f94d73 (the second study, S8): a message the developer types while the agent works reaches Claude Code in
+    the user event that carries the next tool result. A cut just before that message left the result out, and the
+    call showed the harness's record of it; a later cut showed the result the agent read. The renderings no
+    longer extended each other, and the cell sent the whole session as one block that changed every decision."""
+    session = {
+        "events": [
+            user("read the notes", "r1"),
+            agent({"type": "tool_use", "id": "m1", "name": "Read", "input": {"file_path": "notes.md"}}),
+            {
+                **user(MID_TURN, "r2"),
+                "blocks": [
+                    {"type": "tool_result", "toolUseId": "m1", "content": "1\t---\n2\tname: notes"},
+                    {"type": "text", "text": MID_TURN},
+                ],
+            },
+            agent({"type": "text", "text": "The dates are fine."}),
+            user("thanks", "r3"),
+            agent({"type": "text", "text": "Anytime."}),
+        ],
+        "toolCalls": [
+            {
+                "id": "m1",
+                "name": "Read",
+                "input": {"file_path": "notes.md"},
+                "result": {"raw": "<system-reminder>This memory is 5 days old.</system-reminder>"},
+            }
+        ],
+    }
+    cuts = [simulator.render_original(session, "r1", stop) for stop in ("r2", "r3", None)]
+    assert "RESULT: 1\t---\n2\tname: notes" in cuts[0], "the result the agent read, though its event is cut off"
+    assert cuts[1].startswith(cuts[0]) and cuts[2].startswith(cuts[1])
+    parts = simulator.task_parts(session, "r1", ["r2", "r3"])
+    assert ["\n\n".join(parts[: k + 1]) for k in range(3)] == cuts
+
+
+def test_a_message_the_main_thread_does_not_hold_adds_nothing_and_shows_nothing_early():
+    """A cut by a request the session's main thread lacks once ran to the session's end: the original agent's
+    answer to the very message being decided on, and every message after it."""
+    parts = simulator.task_parts(SESSION, "r2", ["r3", "gone", "r4"])
+    assert parts[1] == "", "cut where the message before it was"
+    assert parts[2] == "USER: use option 2\n\nAGENT: Grammar it is." and parts[3] == "USER: thanks, commit it"
 
 
 def test_what_changes_least_comes_first_and_the_session_lives_an_hour():
