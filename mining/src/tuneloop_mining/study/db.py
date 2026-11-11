@@ -167,6 +167,13 @@ select c.org_id, 'srun_' || substr(md5(c.study_id || '/' || %(session)s || '/' |
 on conflict do nothing
 """
 
+# Its prep, waiting at this version: the row the control plane reads as the
+# session's latest prep, and the claim takes. One already there is left alone.
+_QUEUE_PREP = """
+insert into session_prep (org_id, session_id, version, status) values (%s, %s, %s, 'queued')
+on conflict do nothing
+"""
+
 
 def record_session(
     conn,
@@ -178,10 +185,11 @@ def record_session(
     detail: str | None,
     turns: int,
     touched: int,
+    version: int,
 ) -> bool:
     """What labelling a picked session found: kept, with a run queued per
-    config, or dropped and why. False when the lease had lapsed: nothing is
-    written.
+    config and its prep queued at this version, or dropped and why. False when
+    the lease had lapsed: nothing is written.
 
     One transaction: a session kept without its runs would be counted as kept
     and never looked at again, and its study would end with none of them."""
@@ -204,6 +212,7 @@ def record_session(
             return False
         if kept:
             conn.execute(_QUEUE_RUNS, {"org": st.org_id, "id": st.id, "session": session_id})
+            conn.execute(_QUEUE_PREP, (st.org_id, session_id, version))
     return True
 
 
@@ -307,7 +316,7 @@ select org_id, session_id, %(version)s, 'running', now(), 1 from next
 on conflict (org_id, session_id, version) do update
     set status = 'running', claimed_at = now(), attempts = session_prep.attempts + 1, error = null
     where session_prep.attempts < %(cap)s
-      and (session_prep.status = 'failed'
+      and (session_prep.status in ('queued', 'failed')
            or (session_prep.status = 'running' and session_prep.claimed_at <= now() - make_interval(secs => %(lease)s)))
 returning org_id, session_id, version, attempts
 """
@@ -315,9 +324,10 @@ returning org_id, session_id, version, attempts
 
 
 def claim_prep(conn, version: int, lease_s: float = mining_db.LEASE_PREP_S, cap: int = PREP_ATTEMPTS) -> PrepJob | None:
-    """A kept session of a live study with no prep at this version, claimed:
-    one prep for every study that runs the session. One claim at a time among
-    those held to the sandbox cap (`mining_db.claiming`)."""
+    """A kept session of a live study whose prep at this version is queued,
+    or has no row (kept before 053), claimed: one prep for every study that
+    runs the session. One claim at a time among those held to the sandbox cap
+    (`mining_db.claiming`)."""
     with mining_db.claiming(conn):
         row = conn.execute(
             _CLAIM_PREP,
@@ -364,11 +374,12 @@ def finish_prep(
 
 def release_prep(conn, job: PrepJob, why: str) -> None:
     """Hand a claim back without spending an attempt: the prep can't go on yet
-    (another worker is making its session snapshot)."""
+    (another worker is making its session snapshot). A first attempt goes back
+    to `queued`, still waiting; a later one to the failure before it."""
     where = "org_id = %s and session_id = %s and version = %s and status = 'running' and attempts = %s"
     key = (job.org_id, job.session_id, job.version, job.attempts)
     if job.attempts <= 1:
-        conn.execute(f"delete from session_prep where {where}", key)
+        conn.execute(f"update session_prep set status = 'queued', attempts = 0, claimed_at = null where {where}", key)
     else:
         conn.execute(
             f"update session_prep set status = 'failed', attempts = attempts - 1, claimed_at = null, error = %s "
@@ -595,12 +606,28 @@ def release_run(conn, run: Run, why: str) -> None:
 def close_studies(
     conn, version: int, prep_attempts: int = PREP_ATTEMPTS, run_attempts: int = RUN_ATTEMPTS
 ) -> list[tuple[str, str, str]]:
-    """Move studies along: a prep whose last attempt stopped without saying
-    how it ended is failed, since no claim takes it again; a run whose
-    session's prep failed for good, or whose last attempt stopped without
-    saying how it ended, is an error; a study done picking with no run left to
-    go is `judging`, its comparisons next (`judging.py`). The studies that
-    moved, as (org, id, status)."""
+    """Move studies along: a live study's kept session with no prep at this
+    version has one queued, as a keep queues it (a newer version deployed
+    while the study runs); a queued prep no live study keeps is dropped, since
+    no claim takes it and it would stand in for the prep an ended study's runs
+    read; a prep whose last attempt stopped without saying how it ended is
+    failed, since no claim takes it again; a run whose session's prep failed
+    for good, or whose last attempt stopped without saying how it ended, is an
+    error; a study done picking with no run left to go is `judging`, its
+    comparisons next (`judging.py`). The studies that moved, as (org, id,
+    status)."""
+    conn.execute(
+        "insert into session_prep (org_id, session_id, version, status) "
+        "select distinct x.org_id, x.session_id, %s, 'queued' from study_sessions x "
+        "join studies s on s.org_id = x.org_id and s.id = x.study_id "
+        "where x.kept and s.status in ('selecting', 'running') on conflict do nothing",
+        (version,),
+    )
+    conn.execute(
+        "delete from session_prep p where p.status = 'queued' and not exists (select 1 from study_sessions x "
+        "join studies s on s.org_id = x.org_id and s.id = x.study_id "
+        "where x.org_id = p.org_id and x.session_id = p.session_id and x.kept and s.status in ('selecting', 'running'))"
+    )
     conn.execute(
         "update session_prep set status = 'failed', claimed_at = null, finished_at = now(), "
         "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "

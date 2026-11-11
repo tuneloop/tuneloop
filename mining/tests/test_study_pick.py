@@ -8,7 +8,7 @@ from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_study_db import org, session, study
 from tuneloop_mining import mine
 from tuneloop_mining.start import StartError
-from tuneloop_mining.study import db, pick
+from tuneloop_mining.study import db, pick, prep
 
 OPUS, SONNET = ["bedrock/claude-opus-5-5"], ["bedrock/claude-sonnet-5-5"]
 
@@ -88,6 +88,9 @@ def test_it_keeps_the_touched_sessions_whose_start_resolves_and_drops_the_rest_s
         ("s-c", False, "no_start", "acme/app has no commit for s-c", 2, 1),
     ]
     assert conn.execute("select count(*) from study_runs where session_id = 's-a'").fetchone()[0] == 2
+    assert conn.execute("select session_id, version, status from session_prep").fetchall() == [
+        ("s-a", prep.VERSION, "queued")
+    ], "its prep waits at the current version"
     status, short, spent = conn.execute("select status, short_reason, select_cost_usd from studies").fetchone()
     assert (status, short) == ("running", "1 of 5: its range has no more sessions its rule touches")
     assert float(spent) == pytest.approx(0.1)

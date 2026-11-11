@@ -331,7 +331,9 @@ def test_a_prep_waiting_on_another_workers_session_snapshot_is_handed_back(conn,
     monkeypatch.setattr(worker.db, "session_snapshot", lambda *a, **k: ("running", None, []))
     line = prep_one(conn, root, tmp_path, Recorded())
     assert "waiting" in line
-    assert conn.execute("select count(*) from session_prep").fetchone()[0] == 0, "no attempt spent"
+    assert conn.execute("select status, attempts from session_prep").fetchall() == [("queued", 0)], (
+        "still waiting, no attempt spent"
+    )
 
 
 def test_picking_resolves_a_sessions_start_against_the_mirror(conn, mirrors):  # noqa: F811
