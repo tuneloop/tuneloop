@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import sandbox_under_test as sut
-from test_replay_cell import Blobs, SimModel, conn, full_marks, seed  # noqa: F401  (conn: the schema fixture)
+from test_replay_cell import Blobs, Harness, SimModel, conn, full_marks, seed  # noqa: F401  (conn: the schema fixture)
 from test_replay_harness_live import _responses_sse
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import db
@@ -203,13 +203,7 @@ def test_real_claude_code_replays_a_task_through_the_relay_with_no_network(conn,
 
 def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
     url, sent = gateway
-    asked = []
-
-    class Test:
-        pass
-
-    t = Test()
-    t.asked = asked
+    t = Harness(conn, blobs)
     ctx = cell_mod.Context(
         conn=conn,
         blobs=blobs,
@@ -285,8 +279,7 @@ def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_netw
 def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811
     url, sent = gateway
     before = len(sent)
-    t = type("Test", (), {})()
-    t.asked = []
+    t = Harness(conn, blobs)
     ctx = cell_mod.Context(
         conn=conn,
         blobs=blobs,
