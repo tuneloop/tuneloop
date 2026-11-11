@@ -31,6 +31,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from . import rules
 from .mirror import Mirror, Mirrors, repo_of_remote
 from .session import Document, command_of
 
@@ -140,20 +141,18 @@ def _root(doc: Document, cwd: str, mirror: Mirror, commit: str) -> str:
 _HOME_PATH = re.compile(
     r"(?<![\w.$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,*]*|/(?:(?:Users|home)/[^\s'\"`;|&)<>,*/]+|root)/[^\s'\"`;|&)<>,*]+)"
 )
-_WORD = r"(\"[^\"]+\"|'[^']+'|[^\s;&|<>()]+)"
-# Where a command runs git: `git -C <dir>`, `cd <dir> && git …`.
-_GIT_IN = [re.compile(rf"\bgit\s+-C\s+{_WORD}"), re.compile(rf"\bcd\s+{_WORD}\s*(?:&&|;)\s*git\b")]
 
 
 @dataclass
 class Others:
     checkouts: list[Checkout]  # each other mirrored repo the session used, at the session's path for it
-    unmirrored: list[str]  # folders the session ran git in that no mirror holds
+    unmirrored: list[str]  # folders below the home folder the session ran git in that no mirror holds
 
 
 def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> Others:
     """The repos besides the start's that the session used: every path its calls name (a file tool's, a working
-    directory, the paths in a command and in the scripts it runs inline), outside the start's checkout, below a
+    directory, the paths in a command and in the scripts it runs inline, the folders its `cd`s and `git -C`s go to,
+    relative ones from where the call ran), outside the start's checkout, below a
     folder named like a mirrored repo other than the start's that holds the folder or a file the session named in
     it. Each is checked out at its default branch where it stood when the session started."""
     named, gits = [], []
@@ -164,9 +163,11 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
         ]
         cmd = command_of(c)
         named += _HOME_PATH.findall(cmd)
-        gits += [m.group(1).strip("'\"") for r in _GIT_IN for m in r.finditer(cmd)]
-        if isinstance(i.get("workdir"), str) and re.match(r"\s*git\b", cmd):
-            gits.append(i["workdir"])
+        # where its `cd`s went and where its git ran, a relative folder from where the call ran
+        here = i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
+        went = rules.folders(cmd, here, start.home)
+        named += [d for _, d in went]
+        gits += [d for what, d in went if what.startswith("git")]
     paths = [p for p in dict.fromkeys(_absolute(p, start.home) for p in named) if p and not _under(p, start.path)]
     found: dict[str, list[Mirror]] = {}
     for p in paths:
@@ -204,6 +205,7 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
             d
             for g in gits
             if (d := _absolute(g, start.home))
+            and home_of(d) == start.home  # below the developer's home: not scratch space (/tmp)
             and not any(_under(d, h) for h in homes)
             and _repo_folder(d, start.home, mirrors) is None
         }

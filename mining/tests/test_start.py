@@ -212,6 +212,7 @@ def test_a_repo_the_session_ran_git_in_that_no_mirror_holds_is_named_unmirrored(
             shell_call("cd ~/tools/cli && git status --short"),
             shell_call("cat /Users/b/notes/plan.md"),
             shell_call("git status", workdir="/Users/b/scratch"),
+            shell_call("cd /tmp/try && git init -q"),  # scratch space, not the developer's repos
         ]
     )
     start = resolve(d, m, started=DAY(2))
@@ -230,3 +231,19 @@ def test_a_root_sessions_command_paths_find_its_other_repo(mirrors):
     assert [(c.repo, c.path) for c in others(d, start, m, started=DAY(2)).checkouts] == [
         ("acme/web", "/root/projects/web")
     ]
+
+
+def test_a_repo_the_session_reaches_by_a_relative_folder_is_found_too(mirrors):
+    """`cd ../projects/web` from where the session ran names the folder as much as its full path does; a `git -C`
+    there too, and a relative `git -C` into a folder no mirror holds is a repo the organization doesn't mirror."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call("cd ../projects/web && cat src/app.ts"),
+            shell_call("git -C ../secret log --oneline -1"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert [(c.repo, c.path) for c in found.checkouts] == [("acme/web", "/Users/b/projects/web")]
+    assert found.unmirrored == ["/Users/b/secret"]
