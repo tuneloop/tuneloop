@@ -1,9 +1,12 @@
 """
 The user simulator (docs/task-replay.md §5.4): after each stop of the agent under test (the candidate), decides
 what the user says next, one of the user's own later messages at a time. Enterprise's
-`eval/taskreplay/replay/simulator.py`, ported; its prompt, tools and decisions are unchanged but for one. What
-changed:
+`eval/taskreplay/replay/simulator.py`, ported; its prompt, tools and decisions are unchanged but for what's
+below. What changed:
 
+  - the two sessions come interleaved, block by block, each block headed ORIGINAL SESSION or RE-RUN (`Shown`,
+    AL-220), where enterprise sent the original session whole, then the re-run. A new block is only ever
+    appended, so each decision reads every earlier block from the cache;
   - a sixth decision, `blocked` (AL-214): the candidate can't go on without something its environment lacks, which
     nothing the user said supplies (a branch GitHub deleted, a credential, an MCP server). Before it, such a
     candidate asked again after each `answer` ("use your judgment"), a whole agent run each, until max_runs. The
@@ -30,8 +33,9 @@ agent said, and whole tool outputs made most of the cost. The user's own answers
 AskUserQuestion stay whole.
 
 It never sees the user's later messages, the reference or the recorded outputs.
-The parts of the original session before the task and before the current message
-are sent as cached blocks, so repeated decisions on one task re-read them cheaply.
+After the session before the task, the original session's parts and the re-run's agent
+runs come interleaved, each block where it was first needed and headed with its session
+(`Shown`): a decision re-reads every block the one before it was sent from the cache.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ from .history import _calls_by_block, _content_text, _result_text, is_real_user_
 
 SYSTEM = """You play the user in a replay of a coding session. Another coding agent (the candidate) is redoing a task the user once did with a different agent (the original agent). After each time the candidate stops, you decide what the user says next, using the user's own next message from the original session.
 
-You get the original session up to that message (what the user had seen when they wrote it), the message itself, and everything that has happened in the re-run so far.
+You get the original session up to that message (what the user had seen when they wrote it), everything that has happened in the re-run so far, and the message itself. After the session before the task, the two sessions come interleaved, block by block: each block is headed either ORIGINAL SESSION (one of the user's messages and what the original agent did after it) or RE-RUN (a message sent to the candidate and what the candidate did). The original agent speaks as AGENT, the candidate as CANDIDATE. Read each session in its own order, and never take what one agent did for the other's.
 
 - send: the message fits the re-run as it is.
 - rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for.
@@ -203,38 +207,63 @@ def task_parts(session: dict, start: str | None, messages: list[str | None]) -> 
     return ["\n\n".join(_render(session, events[a:b], "USER", "AGENT")) for a, b in zip(cuts, cuts[1:])]
 
 
-def next_step(
-    model, before_task: str, task_parts: list[str], current: dict | None, remaining: int, runs: list[str]
-) -> dict:
-    """The decision. `task_parts`: the original session from the task's start up to the message being
-    considered, as `task_parts()` cuts it; `current`: the message ({user, answers}), or None when all have
-    been sent or skipped; `remaining`: how many messages come after it."""
+class Shown:
+    """What one cell's simulated user has been sent, block by block, each where it was first needed: the original
+    session's parts and the re-run's agent runs, interleaved, each headed with which session it belongs to. A
+    decision sends every block the one before it sent, in place, and appends what is new, so it reads all of them
+    from the cache and writes only its own. Ordered by session, the original first, each new part of the original
+    moved the whole re-run behind it, and every decision that moved on to the next message wrote it all again."""
+
+    def __init__(self) -> None:
+        self.order: list[tuple[str, int]] = []  # ("part", i) and ("run", j), as first sent
+        self._parts = self._runs = 0
+
+    def blocks(self, parts: list[str], runs: list[str]) -> list[str]:
+        """This decision's blocks. `parts`: the parts of the original session it may see (`task_parts()` up to
+        its message), part i the user's message i+1 (the task's first, then the script's) and what the original
+        agent did after it; `runs`: the re-run so far, one text per agent run (`render_runs`). What no earlier
+        decision was sent goes last, the parts first; a part with nothing in it is left out."""
+        self.order += [("part", i) for i in range(self._parts, len(parts))]
+        self.order += [("run", j) for j in range(self._runs, len(runs))]
+        self._parts, self._runs = len(parts), len(runs)
+        out = []
+        for kind, i in self.order:
+            if kind == "part" and parts[i]:
+                out.append(f"{_PART_HEAD.format(i + 1)}\n\n{parts[i]}")
+            elif kind == "run":
+                out.append(f"{_RUN_HEAD.format(i + 1)}\n\n{runs[i]}")
+        return out
+
+
+_PART_HEAD = "ORIGINAL SESSION, the user's message {} and what the original agent did after it:"
+_RUN_HEAD = "RE-RUN, agent run {}: the message sent to the candidate and what it did:"
+
+
+def next_step(model, before_task: str, blocks: list[str], current: dict | None, remaining: int) -> dict:
+    """The decision. `blocks`: the original session up to the message being considered and the re-run so far, as
+    the cell's `Shown` interleaves them; `current`: the message ({user, answers}), or None when all have been sent
+    or skipped; `remaining`: how many messages come after it."""
     if current:
         answers = "".join(
             f"\n(with it, the user answered: {a.get('question')} -> {a.get('answer')!r})"
             for a in current.get("answers") or []
         )
         now = (
-            f"The user's next message from the original session:\n<<<\n{current.get('user')}\n>>>{answers}\n"
-            f"After it, {remaining} more of the user's messages remain."
+            "The user's next message from the original session, the one after the last ORIGINAL SESSION block "
+            f"above:\n<<<\n{current.get('user')}\n>>>{answers}\nAfter it, {remaining} more of the user's messages "
+            "remain."
         )
     else:
         now = "All of the user's messages have been sent or skipped; none remain."
-    # Ordered by how rarely each part changes, so a decision reads what came before the newest part from the
-    # cache: the session before the task never changes, and the task's turns grow one increment per message
-    # (both hour-long entries: every model's cell of the task reads them); the re-run grows one block per
-    # agent run and is this cell's own. It lives an hour too: an agent run between two decisions often outlasts
-    # 5 minutes, and a lapsed entry has the next decision write the whole re-run again.
-    parts = [p for p in task_parts if p] or ["(nothing yet)"]
-    runs = runs or ["(nothing yet)"]
+    # Every entry lives an hour: an agent run between two decisions often outlasts 5 minutes, and a lapsed entry
+    # has the next decision write everything again. The session before the task and the first block end entries
+    # of their own, since every model's cell of the task (or run of the session) reads them; the last ends the
+    # entry the next decision reads back.
     context = [
         f"THE ORIGINAL SESSION BEFORE THE TASK:\n\n{before_task or '(the task starts the session)'}",
-        f"THE ORIGINAL SESSION FROM THE TASK'S START, UP TO THE MESSAGE BELOW:\n\n{parts[0]}",
-        *parts[1:],
-        f"THE RE-RUN SO FAR, one agent run after another:\n\n{runs[0]}",
-        *runs[1:],
+        *(blocks or ["(nothing yet)"]),
     ]
-    last_part = len(parts)
+    marks = sorted({0, 1, len(context) - 1})
     res = model.structured(
         SYSTEM,
         context,
@@ -242,7 +271,7 @@ def next_step(
         TOOL,
         effort="low",
         max_tokens=8000,
-        marks=[0, last_part, len(context) - 1],
-        hour=frozenset({0, last_part, len(context) - 1}),
+        marks=marks,
+        hour=frozenset(marks),
     )
     return res.data

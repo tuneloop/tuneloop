@@ -144,22 +144,44 @@ def test_a_message_the_main_thread_does_not_hold_adds_nothing_and_shows_nothing_
     assert parts[2] == "USER: use option 2\n\nAGENT: Grammar it is." and parts[3] == "USER: thanks, commit it"
 
 
-def test_what_changes_least_comes_first_and_the_session_lives_an_hour():
+def test_each_decision_sends_the_blocks_the_one_before_sent_and_appends_what_is_new():
+    """AL-220: ordered by session, the original first, each new part of the original pushed the whole re-run to a
+    new place, and every decision that moved on to the next message wrote all of the re-run to the cache again."""
+    shown = simulator.Shown()
+    parts, runs = ["P0", "P1", "", "P3"], ["R0", "R1", "R2"]
+    first = shown.blocks(parts[:1], runs[:1])  # about message 2, after the first agent run
+    answered = shown.blocks(parts[:1], runs[:2])  # an answer: the same message, after another run
+    sent = shown.blocks(parts[:2], runs[:3])  # the message sent: the next one, after its run
+    skipped = shown.blocks(parts[:4], runs[:3])  # two skipped: no run between, and a part with nothing in it
+    for before, after in [(first, answered), (answered, sent), (sent, skipped)]:
+        assert after[: len(before)] == before
+    assert [(b.split(",")[0], b.split("\n\n", 1)[1]) for b in skipped] == [
+        ("ORIGINAL SESSION", "P0"),
+        ("RE-RUN", "R0"),
+        ("RE-RUN", "R1"),
+        ("ORIGINAL SESSION", "P1"),
+        ("RE-RUN", "R2"),
+        ("ORIGINAL SESSION", "P3"),
+    ]
+    assert skipped[3].startswith("ORIGINAL SESSION, the user's message 2 and what the original agent did after it")
+    assert skipped[4].startswith("RE-RUN, agent run 3: the message sent to the candidate and what it did")
+
+
+def test_the_session_before_the_task_and_every_block_live_an_hour():
     m = FakeModel({"action": "end", "message": "", "why": "-"})
-    simulator.next_step(m, "BEFORE", ["UP TO 1", "TO 2"], None, 0, ["RUN 1", "RUN 2"])
+    simulator.next_step(m, "BEFORE", ["B1", "B2", "B3"], None, 0)
     seen = m.seen[0]
-    assert [c.split(":")[-1].strip() for c in seen["context"]] == ["BEFORE", "UP TO 1", "TO 2", "RUN 1", "RUN 2"]
-    assert seen["marks"] == [0, 2, 4]
-    # the re-run too: a session's agent run often outlasts 5 minutes, and then each decision wrote all of it again
-    assert seen["hour"] == frozenset({0, 2, 4})
-    assert "RUN" not in seen["prompt"]
+    assert seen["context"] == ["THE ORIGINAL SESSION BEFORE THE TASK:\n\nBEFORE", "B1", "B2", "B3"]
+    # the first block too: a session's other runs read it; the last ends the entry the next decision reads
+    assert seen["marks"] == [0, 1, 3] and seen["hour"] == frozenset({0, 1, 3})
+    assert "ORIGINAL SESSION" in seen["system"] and "RE-RUN" in seen["system"], "it is told how the blocks are marked"
     assert seen["tool"]["name"] == "next_step"
 
 
 def test_the_message_being_decided_on_carries_its_answers_and_how_many_remain():
     m = FakeModel({"action": "send", "message": "use option 2", "why": "fits"})
     got = simulator.next_step(
-        m, "", ["P"], {"user": "use option 2", "answers": [{"question": "Which?", "answer": "2"}]}, 1, []
+        m, "", ["P"], {"user": "use option 2", "answers": [{"question": "Which?", "answer": "2"}]}, 1
     )
     assert got["action"] == "send"
     assert "use option 2" in m.seen[0]["prompt"] and "Which? -> '2'" in m.seen[0]["prompt"]

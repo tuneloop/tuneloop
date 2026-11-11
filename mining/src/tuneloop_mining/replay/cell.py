@@ -515,6 +515,7 @@ def _runs(
     script = task.script
     before_task = simulator.render_original(session, None, first) if first else ""
     parts = simulator.task_parts(session, first, [m.get("request_id") for m in script])
+    sim_blocks = simulator.Shown()  # what the simulated user has been sent, in the order it was sent
     times = _times(session)
 
     # The first message: the task's own, with the session before it as text above it.
@@ -602,9 +603,8 @@ def _runs(
                 if not waiting:  # nothing left to send and nothing asked: done, without reading the whole session
                     step = {"action": "end", "message": "", "why": "no messages remain; the candidate is not waiting"}
                 else:
-                    step = simulator.next_step(
-                        sim, before_task, so_far, current, len(script) - k - 1 if current else 0, rendered
-                    )
+                    blocks = sim_blocks.blocks(so_far, rendered)
+                    step = simulator.next_step(sim, before_task, blocks, current, len(script) - k - 1 if current else 0)
                 decisions.append({**step, "script_index": k if current else None})
                 if step["action"] in ("send", "rewrite") and current and times.get(current.get("request_id")):
                     clock = (times[current["request_id"]], ctx.clock())  # when the user sent it in the session

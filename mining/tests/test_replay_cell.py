@@ -635,25 +635,22 @@ TWO_MESSAGES = [
 ]
 
 
-def _original(context: list[str]) -> list[str]:
-    """A decision's blocks of the original session: those before the re-run's."""
-    return context[: next(i for i, c in enumerate(context) if c.startswith("THE RE-RUN SO FAR"))]
-
-
-def test_the_simulated_user_reads_the_original_session_as_a_block_per_message(conn):
+def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_appends_the_new(conn):
     """a6f94d73 (the second study, S8): a message typed mid-turn broke the session's increments, and each decision
     was sent the whole original session as one block, new every time: about 900k tokens written to the cache a
-    call, and none read back. A block per message, each the same text in every decision, reads all but the
-    newest from the cache."""
+    call, and none read back. And with the original's blocks first, each new one moved the whole re-run behind
+    it, so it was written again too. Each decision now sends everything the one before it sent, in place, and
+    appends a block for the message's part of the original and one for the agent run it got."""
     blobs = Blobs()
     claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
     h = Harness(conn, blobs)
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "ok", out.error
-    first, second = (_original(c) for c in h.contexts)
-    assert len(first) == 2 and len(second) == 3, "the session before the task, then a block per message"
-    assert second[:2] == first, "what the decision before was sent, again, so read from the cache"
-    assert "use option 2" in second[2] and "Option 2 it is." in second[2]
+    first, second = h.contexts
+    assert second[: len(first)] == first, "all the decision before was sent, in place, so read from the cache"
+    assert len(second) == len(first) + 2
+    assert second[-2].startswith("ORIGINAL SESSION") and "Option 2 it is." in second[-2]
+    assert second[-1].startswith("RE-RUN") and "reply 2" in second[-1]
 
 
 @pytest.mark.parametrize(
