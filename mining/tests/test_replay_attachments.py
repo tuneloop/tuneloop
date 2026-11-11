@@ -52,3 +52,16 @@ def test_putting_them_writes_each_held_one_where_its_path_says():
     blobs = {PNG["blob"]: b"png bytes", PDF["blob"]: b"pdf bytes"}
     attachments.put(sb, blobs.get, [PNG, GONE, PDF])
     assert sb.files == {attachments.path(PNG): b"png bytes", attachments.path(PDF): b"pdf bytes"}
+
+
+def test_what_a_harness_writes_beside_an_image_about_the_developers_copy_goes():
+    """Claude Code's `[Image: source: <path>]` and Codex's `<image name=[Image #1] path="<path>">` … `</image>`
+    name a file the sandbox lacks; the message names the sandbox's own instead. As each sent it (11-11)."""
+    claude = "Text + image dropped in:\n\n[Image #1]\n[Image: source: /Users/b/Desktop/Screenshot 4.29.05 PM.png]"
+    assert attachments.point(claude, [PNG]) == f"Text + image dropped in:\n\n[Image #1: {attachments.path(PNG)}]"
+    codex = '<image name=[Image #1] path="/Users/b/Desktop/Screenshot.png">\n</image>\nText + image dropped in:\n\n[Image #1]'
+    assert attachments.point(codex, [PNG]) == f"Text + image dropped in:\n\n[Image #1: {attachments.path(PNG)}]"
+    assert attachments.point('<image name=[Image #1] path="/a.png">\n</image>\n[Image #1]', [PNG]) == (
+        f"[Image #1: {attachments.path(PNG)}]"
+    ), "an image-only message"
+    assert attachments.point(claude, []) == claude, "nothing is taken from a message with no attachment"
