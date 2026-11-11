@@ -184,3 +184,40 @@ def test_a_session_snapshot_lays_the_checkout_in_installs_and_snapshots(tmp_path
     assert "git tag -f start" in script and "git reset -q base" in script
     assert box.closed
     assert json.loads(json.dumps(summary))["installs"]
+
+
+def test_a_session_snapshot_holds_each_other_repo_the_session_used_at_its_own_path(tmp_path):
+    """AL-223: the session's other mirrored repos are checkouts too, each at the session's path for it, installed and
+    tagged `start` as the start's is. The start's installs run last, so its toolchain is the one left as the default."""
+    (tmp_path / "r").mkdir()
+    (tmp_path / "w").mkdir()
+    m, c = mirror(tmp_path / "r")
+    w, cw = mirror(tmp_path / "w")
+    web = Checkout(
+        path="/Users/b/projects/web",
+        cwd="/Users/b/projects/web",
+        repo="acme/web",
+        commit=cw["m5"],
+        branch="main",
+        home="/Users/b",
+        how="main when the session started",
+        guessed=True,
+        mirror=w,
+    )
+    box = Recorded(answers=[("ls-files", Exec(0, "package-lock.json\n", ""))])
+
+    class Provider:
+        name = "recorded"
+
+        def start(self, image_ref, *, network=False, limits=None, labels=None):
+            return box
+
+    ref, summary = image.session_snapshot(Provider(), "base:1", start(m, c["m1"]), started=DAY(6), others=[web])
+    assert ref == "recorded-1"
+    assert {"/Users/b/r/<tar>", "/Users/b/projects/web/<tar>"} <= set(box.files)
+    scripts = [cmd for cmd in box.commands if "git tag -f start" in cmd]
+    assert [s.split("cd ", 2)[1].split(" ")[0] for s in scripts] == ["/Users/b/projects/web", "/Users/b/r"]
+    assert summary["checkouts"] == [
+        {"path": "/Users/b/r", "repo": "acme/r", "commit": c["m1"]},
+        {"path": "/Users/b/projects/web", "repo": "acme/web", "commit": cw["m5"]},
+    ]
