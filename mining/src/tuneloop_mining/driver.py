@@ -208,7 +208,9 @@ class Trees:
                 if path and os.path.isdir(path) and os.path.realpath(path) not in known:
                     known.add(os.path.realpath(path))
                     self.roots.append(path)
-                    self.made[path] = made_at(path)
+                    # A worktree removed and added again at its path (a review round after the cleanup): where it was
+                    # first made stands, since the new one's HEAD reflog starts where the old one ended.
+                    self.made.setdefault(path, made_at(path))
                     self.repo_of[path] = root
 
     def at(self, root):

@@ -1007,6 +1007,36 @@ def test_a_worktree_the_task_removes_at_the_end_is_still_what_its_reference_is_o
     assert json.loads(out["ended.json"]) == {"a.py": "x = 2\n", "new.ts": "export const n = 1\n"}
 
 
+def test_a_worktree_removed_and_added_again_at_its_path_is_diffed_from_where_it_was_first_made(drv, tmp_path):
+    """The cleanup rule meeting a review round (2026-11-10, prod, AL-217): commit in a worktree, remove it, add it
+    again at the same path on the same branch for the fix, commit, remove it again. The second life's HEAD reflog
+    starts at the first life's commit, so both lives' commits are the worktree's only from where it was first made."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude\n"})
+    git(app, "update-ref", "refs/remotes/origin/main", first)
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    wt = app / ".claude" / "worktrees" / "feature"
+    task = numbered(
+        sh(f"cd {app} && git worktree add .claude/worktrees/feature -b feature origin/main"),
+        {"kind": "write", "tool": "Write", "path": str(wt / "new.ts"), "content": "export const n = 1\n"},
+        sh(f"cd {wt} && git add -A && git commit -qm one"),
+        sh(f"cd {app} && git worktree remove .claude/worktrees/feature"),
+        sh(f"cd {app} && git worktree add .claude/worktrees/feature feature"),
+        {"kind": "edit", "tool": "Edit", "path": str(wt / "a.py"), "old": "x = 1", "new": "x = 2"},
+        sh(f"cd {wt} && git commit -qam two"),
+        sh(f"cd {app} && git worktree remove .claude/worktrees/feature"),
+    )
+    out = task_phase(root, after, task, checkouts)
+    assert [r["status"] for r in lines(out["log-task.jsonl"])[1:]] == ["ok"] * 8
+    done = json.loads(out["task.json"])
+    assert done["made"][str(wt)] == first
+    assert [{k: p[k] for k in ("checkout", "from", "base", "files")} for p in done["patches"]] == [
+        {"checkout": str(wt), "from": "made", "base": first, "files": ["a.py", "new.ts"]}
+    ]
+    assert "+++ b/new.ts" in out["reference.patch"] and "-x = 1\n+x = 2\n" in out["reference.patch"]
+
+
 def test_a_worktree_the_harness_removes_on_exit_keeps_what_was_done_in_it(drv, tmp_path):
     """ExitWorktree with remove: the driver removes it itself, right after an edit no command has looked at."""
     root, app = tmp_path / "rerun", tmp_path / "app"
