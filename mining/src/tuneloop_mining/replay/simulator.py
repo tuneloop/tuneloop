@@ -1,9 +1,12 @@
 """
 The user simulator (docs/task-replay.md §5.4): after each stop of the agent under test (the candidate), decides
 what the user says next, one of the user's own later messages at a time. Enterprise's
-`eval/taskreplay/replay/simulator.py`, ported; its prompt, tools and decisions are unchanged but for one. What
-changed:
+`eval/taskreplay/replay/simulator.py`, ported; its prompt, tools and decisions are unchanged but for what's
+below. What changed:
 
+  - the two sessions come interleaved, block by block, each block headed ORIGINAL SESSION or RE-RUN (`Shown`,
+    AL-220), where enterprise sent the original session whole, then the re-run. A new block is only ever
+    appended, so each decision reads every earlier block from the cache;
   - a sixth decision, `blocked` (AL-214): the candidate can't go on without something its environment lacks, which
     nothing the user said supplies (a branch GitHub deleted, a credential, an MCP server). Before it, such a
     candidate asked again after each `answer` ("use your judgment"), a whole agent run each, until max_runs. The
@@ -30,8 +33,9 @@ agent said, and whole tool outputs made most of the cost. The user's own answers
 AskUserQuestion stay whole.
 
 It never sees the user's later messages, the reference or the recorded outputs.
-The parts of the original session before the task and before the current message
-are sent as cached blocks, so repeated decisions on one task re-read them cheaply.
+After the session before the task, the original session's parts and the re-run's agent
+runs come interleaved, each block where it was first needed and headed with its session
+(`Shown`): a decision re-reads every block the one before it was sent from the cache.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ from .history import _calls_by_block, _content_text, _result_text, is_real_user_
 
 SYSTEM = """You play the user in a replay of a coding session. Another coding agent (the candidate) is redoing a task the user once did with a different agent (the original agent). After each time the candidate stops, you decide what the user says next, using the user's own next message from the original session.
 
-You get the original session up to that message (what the user had seen when they wrote it), the message itself, and everything that has happened in the re-run so far.
+You get the original session up to that message (what the user had seen when they wrote it), everything that has happened in the re-run so far, and the message itself. After the session before the task, the two sessions come interleaved, block by block: each block is headed either ORIGINAL SESSION (one of the user's messages and what the original agent did after it) or RE-RUN (a message sent to the candidate and what the candidate did). The original agent speaks as AGENT, the candidate as CANDIDATE. Read each session in its own order, and never take what one agent did for the other's. A long session's oldest blocks come in brief (each tool call by its name and the start of its input, without its result), and the very oldest may be left out.
 
 - send: the message fits the re-run as it is.
 - rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for.
@@ -87,13 +91,21 @@ def _main(doc: dict) -> list[dict]:
     ]
 
 
-def _render(doc: dict, events: list[dict], user: str, agent: str) -> list[str]:
+BRIEF_INPUT = 200  # in brief, the start of a tool call's input
+
+
+def _render(doc: dict, events: list[dict], user: str, agent: str, brief: bool = False) -> list[str]:
+    """`events`, each on its own: a cut renders as the whole does there, so the cuts of one document join up.
+    `brief`: each tool call by its name and the start of its input, without its result (but the user's own
+    answers to AskUserQuestion): what a long session's older blocks become, at about a fifth of the size."""
     calls = _calls_by_block(doc)
     # the result as the agent read it ("The file … has been updated"), not the harness's record of the call,
-    # which for an edit holds the whole file
+    # which for an edit holds the whole file. Found in the whole main thread, not only in `events`: a message the
+    # developer types mid-turn comes in the event that carries the next tool result, so a cut just before it
+    # would show that call one way, and a later cut another.
     seen = {
         b.get("toolUseId"): b
-        for e in events
+        for e in _main(doc)
         for b in e.get("blocks") or []
         if isinstance(b, dict) and b.get("type") == "tool_result"
     }
@@ -117,6 +129,11 @@ def _render(doc: dict, events: list[dict], user: str, agent: str) -> list[str]:
                 done = calls.get(b.get("id")) or [{"name": b.get("name"), "input": b.get("input")}]
                 for c in done:
                     asked = c.get("name") == "AskUserQuestion"
+                    if brief and not asked:
+                        given = json.dumps(c.get("input"), ensure_ascii=False)
+                        cut = given if len(given) <= BRIEF_INPUT + 20 else f"{given[:BRIEF_INPUT]}…"
+                        out.append(f"{agent} CALLED {c.get('name')}: {cut}")
+                        continue
                     result = _content_text(block.get("content")) if block is not None and not asked else _result_text(c)
                     error = " (error)" if block is not None and str(block.get("isError")).lower() == "true" else ""
                     out.append(
@@ -141,17 +158,18 @@ def render_original(session: dict, start: str | None, stop: str | None) -> str:
     return "\n\n".join(_render(session, events[lo or 0 : hi], "USER", "AGENT"))
 
 
-def render_runs(candidate: dict, sent: list[str]) -> list[str]:
+def render_runs(candidate: dict, sent: list[str], brief: bool = False) -> list[str]:
     """The re-run so far, one text per agent run: the message sent to the candidate (as sent, never the history
     the first carried atop it), then what it did, from the candidate's own session. A run begins at each of the
-    user's messages on its main thread."""
+    user's messages on its main thread. `brief` as `_render` takes it."""
     events = _main(candidate)
     starts = [i for i, e in enumerate(events) if is_real_user_event(e)]
     out = []
     for k, at in enumerate(starts):
         end = starts[k + 1] if k + 1 < len(starts) else len(events)
         message = sent[k] if k < len(sent) else strip_reminders(events[at].get("text") or "")
-        out.append("\n\n".join([f"USER: {message}", *_render(candidate, events[at + 1 : end], "USER", "CANDIDATE")]))
+        did = _render(candidate, events[at + 1 : end], "USER", "CANDIDATE", brief)
+        out.append("\n\n".join([f"USER: {message}", *did]))
     return out
 
 
@@ -183,49 +201,118 @@ def waiting_on_user(model, reply: str) -> bool:
     return bool(res.data["waiting"])
 
 
-def task_parts(upto: list[str], after_last: str) -> list[str] | None:
-    """The original session's task turns as increments: part k holds what came between message k-1 and message
-    k (part 0: from the task's start), and the last what came before `after_last`'s end. A decision about
-    message k sends parts 0..k, each the same text in every decision and in every model's cell of the task, so
-    all but the newest are read from the cache. None when the renderings do not extend each other."""
-    whole = [*upto, after_last]
-    if not all(b.startswith(a) for a, b in zip(whole, whole[1:])):
-        return None
-    return [whole[0], *(b[len(a) :] for a, b in zip(whole, whole[1:]))]
+def task_parts(session: dict, start: str | None, messages: list[str | None], brief: bool = False) -> list[str]:
+    """The session's main conversation from the user message of request `start` on, cut at each of `messages`
+    (request ids, in the script's order), rendered as `render_original` renders it: part k holds what came
+    before message k since message k-1 (part 0: since the task's start), and the last what came after the last
+    message. A decision about message k sends parts 0..k, each the same text in every decision and in every
+    model's cell of the task, so all but the newest are read from the cache. A message the main thread doesn't
+    hold, or holds before the message ahead of it, is cut where that one was: its part is empty, and nothing
+    after it shows early. `brief` as `_render` takes it."""
+    events = _main(session)
+    cuts = [(_at(events, start) if start else 0) or 0]
+    for request_id in messages:
+        at = _at(events, request_id) if request_id else None
+        cuts.append(cuts[-1] if at is None else max(at, cuts[-1]))
+    cuts.append(len(events))
+    return ["\n\n".join(_render(session, events[a:b], "USER", "AGENT", brief)) for a, b in zip(cuts, cuts[1:])]
 
 
-def next_step(
-    model, before_task: str, task_parts: list[str], current: dict | None, remaining: int, runs: list[str]
-) -> dict:
-    """The decision. `task_parts`: the original session from the task's start up to the message being
-    considered, as `task_parts()` cuts it; `current`: the message ({user, answers}), or None when all have
-    been sent or skipped; `remaining`: how many messages come after it."""
+class Shown:
+    """What one cell's simulated user has been sent, block by block, each where it was first needed: the original
+    session's parts and the re-run's agent runs, interleaved, each headed with which session it belongs to. A
+    decision sends every block the one before it sent, in place, and appends what is new, so it reads all of them
+    from the cache and writes only its own. Ordered by session, the original first, each new part of the original
+    moved the whole re-run behind it, and every decision that moved on to the next message wrote it all again.
+
+    A long session outgrows the simulated user's window: past its budget, the oldest blocks go brief (`_render`'s
+    `brief`), and once all are brief the oldest are left out, until the whole takes SQUEEZE_TO of the budget.
+    A block once brief or left out stays so, and the room a squeeze makes lasts many decisions: each squeeze
+    rewrites the cache from its first changed block, and the decisions after it append again."""
+
+    def __init__(self) -> None:
+        self.order: list[tuple[str, int]] = []  # ("part", i) and ("run", j), as first sent
+        self._parts = self._runs = 0
+        self.brief = 0  # how many of the first blocks in `order` go brief
+        self.left_out = 0  # how many of the first blocks in `order` are left out
+
+    def blocks(
+        self,
+        parts: list[str],
+        runs: list[str],
+        *,
+        brief_parts: list[str] | None = None,
+        brief_runs: list[str] | None = None,
+        budget: int | None = None,
+    ) -> list[str]:
+        """This decision's blocks. `parts`: the parts of the original session it may see (`task_parts()` up to
+        its message), part i the user's message i+1 (the task's first, then the script's) and what the original
+        agent did after it; `runs`: the re-run so far, one text per agent run (`render_runs`). What no earlier
+        decision was sent goes last, the parts first; a part with nothing in it is left out. `budget`: the most
+        characters the blocks may take, with `brief_parts` and `brief_runs` the same texts in brief."""
+        self.order += [("part", i) for i in range(self._parts, len(parts))]
+        self.order += [("run", j) for j in range(self._runs, len(runs))]
+        self._parts, self._runs = len(parts), len(runs)
+        whole = [_block(kind, i, parts if kind == "part" else runs, False) for kind, i in self.order]
+        short = whole
+        if budget is not None:
+            short = [_block(kind, i, brief_parts if kind == "part" else brief_runs, True) for kind, i in self.order]
+            if self._size(whole, short) > budget:
+                while self._size(whole, short) > budget * SQUEEZE_TO and self.brief < len(whole):
+                    self.brief += 1
+                while self._size(whole, short) > budget * SQUEEZE_TO and self.left_out < len(whole):
+                    self.left_out += 1
+        return [b for b in self._kept(whole, short) if b]
+
+    def _kept(self, whole: list[str], short: list[str]) -> list[str]:
+        note = [_LEFT_OUT.format(self.left_out)] if self.left_out else []
+        return [*note, *(short[n] if n < self.brief else whole[n] for n in range(self.left_out, len(whole)))]
+
+    def _size(self, whole: list[str], short: list[str]) -> int:
+        return sum(len(b) for b in self._kept(whole, short))
+
+
+SQUEEZE_TO = 0.5  # of its budget, what the simulated user's blocks take after a squeeze
+_PART_HEAD = "ORIGINAL SESSION, the user's message {} and what the original agent did after it{}:"
+_RUN_HEAD = "RE-RUN, agent run {}: the message sent to the candidate and what it did{}:"
+_LEFT_OUT = "THE FIRST {} BLOCKS OF THE TWO SESSIONS ARE LEFT OUT HERE: the sessions are too long to send whole."
+
+
+def _block(kind: str, i: int, texts: list[str], brief: bool) -> str:
+    """Block i of its kind, headed; empty when its text is."""
+    if not texts[i]:
+        return ""
+    head = (_PART_HEAD if kind == "part" else _RUN_HEAD).format(i + 1, ", in brief" if brief else "")
+    return f"{head}\n\n{texts[i]}"
+
+
+def before_block(before_task: str) -> str:
+    """The first block every decision is sent: the session before the task."""
+    return f"THE ORIGINAL SESSION BEFORE THE TASK:\n\n{before_task or '(the task starts the session)'}"
+
+
+def next_step(model, before_task: str, blocks: list[str], current: dict | None, remaining: int) -> dict:
+    """The decision. `blocks`: the original session up to the message being considered and the re-run so far, as
+    the cell's `Shown` interleaves them; `current`: the message ({user, answers}), or None when all have been sent
+    or skipped; `remaining`: how many messages come after it."""
     if current:
         answers = "".join(
             f"\n(with it, the user answered: {a.get('question')} -> {a.get('answer')!r})"
             for a in current.get("answers") or []
         )
         now = (
-            f"The user's next message from the original session:\n<<<\n{current.get('user')}\n>>>{answers}\n"
-            f"After it, {remaining} more of the user's messages remain."
+            "The user's next message from the original session, the one after the last ORIGINAL SESSION block "
+            f"above:\n<<<\n{current.get('user')}\n>>>{answers}\nAfter it, {remaining} more of the user's messages "
+            "remain."
         )
     else:
         now = "All of the user's messages have been sent or skipped; none remain."
-    # Ordered by how rarely each part changes, so a decision reads what came before the newest part from the
-    # cache: the session before the task never changes, and the task's turns grow one increment per message
-    # (both hour-long entries: every model's cell of the task reads them); the re-run grows one block per
-    # agent run and is this cell's own. It lives an hour too: an agent run between two decisions often outlasts
-    # 5 minutes, and a lapsed entry has the next decision write the whole re-run again.
-    parts = [p for p in task_parts if p] or ["(nothing yet)"]
-    runs = runs or ["(nothing yet)"]
-    context = [
-        f"THE ORIGINAL SESSION BEFORE THE TASK:\n\n{before_task or '(the task starts the session)'}",
-        f"THE ORIGINAL SESSION FROM THE TASK'S START, UP TO THE MESSAGE BELOW:\n\n{parts[0]}",
-        *parts[1:],
-        f"THE RE-RUN SO FAR, one agent run after another:\n\n{runs[0]}",
-        *runs[1:],
-    ]
-    last_part = len(parts)
+    # Every entry lives an hour: an agent run between two decisions often outlasts 5 minutes, and a lapsed entry
+    # has the next decision write everything again. The session before the task and the first block end entries
+    # of their own, since every model's cell of the task (or run of the session) reads them; the last ends the
+    # entry the next decision reads back.
+    context = [before_block(before_task), *(blocks or ["(nothing yet)"])]
+    marks = sorted({0, 1, len(context) - 1})
     res = model.structured(
         SYSTEM,
         context,
@@ -233,7 +320,7 @@ def next_step(
         TOOL,
         effort="low",
         max_tokens=8000,
-        marks=[0, last_part, len(context) - 1],
-        hour=frozenset({0, last_part, len(context) - 1}),
+        marks=marks,
+        hour=frozenset(marks),
     )
     return res.data

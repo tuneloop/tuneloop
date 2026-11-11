@@ -693,6 +693,13 @@ class Model(unittest.TestCase):
         self.assertIn("psql -c 'select 1'", seen["context"][0])
         self.assertIn("$ psql -c 'select 1'", seen["prompt"])
 
+    def test_the_recordings_live_an_hour_in_the_cache(self):
+        """The same block in every decision of a task, up to 150k characters: a 5-minute entry lapsed whenever the
+        candidate went more than 5 minutes without an outside call, and the next decision wrote it all again."""
+        m = FakeModel({"decision": "respond", "stdout": "rows", "exit_code": 0, "why": "w"})
+        env_agent.Environment({"calls": []}, model=m)._ask("gh pr view 1", "/app", [rec("gh pr view 1", "x")])
+        self.assertEqual((m.seen[0].get("marks"), m.seen[0].get("hour")), ([0], frozenset({0})))
+
     def test_no_answer_from_the_model_is_a_refusal(self):
         env = env_agent.Environment({"calls": []}, model=FakeModel(fail=True))
         self.assertEqual(env._ask("gh pr view 1", "/", [])["decision"], "no_access")

@@ -2,6 +2,7 @@
 (TUNELOOP_TEST_DATABASE_URL) with fake sandboxes, a fake relay that also
 writes the gateway's capture, and fake models for the simulated user."""
 
+import dataclasses
 import gzip
 import hashlib
 import io
@@ -17,7 +18,7 @@ import pytest
 
 from tuneloop_mining.llm import Answer, Usage
 from tuneloop_mining.replay import cell as cell_mod
-from tuneloop_mining.replay import db, harness, rubrics
+from tuneloop_mining.replay import db, harness, history, rubrics
 from tuneloop_mining.sandbox.base import Exec, Recorded
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
@@ -169,10 +170,14 @@ class SimModel:
         self.test, self.headers = test, headers
 
     def structured(self, system, context, prompt, tool, **kw):
-        self.test.asked.append((self.headers["x-tuneloop-replay-cell"], tool["name"]))
+        part = self.headers["x-tuneloop-replay-cell"]
+        self.test.asked.append((part, tool["name"]))
         if tool["name"] == "waiting":
             return Answer({"waiting": self.test.waiting, "why": "asked" if self.test.waiting else "done"}, Usage())
         if tool["name"] == "next_step":
+            self.test.contexts.append(context)
+            if self.test.sim_cost:
+                self.test._capture(f"sim-{len(self.test.contexts)}", part, "sim-sess", self.test.sim_cost)
             if self.test.steps:
                 return Answer(self.test.steps.pop(0), Usage())
             return Answer({"action": "send", "message": "use option 2", "why": "fits"}, Usage())
@@ -184,10 +189,14 @@ SUPPORT = ("bedrock/sim", "bedrock/env", "bedrock/grader")
 
 
 class Harness:
-    def __init__(self, conn, blobs, cancel_after=None, listed=None, grade=None, steps=None, waiting=False):
+    def __init__(
+        self, conn, blobs, cancel_after=None, listed=None, grade=None, steps=None, waiting=False, sim_cost=0.0
+    ):
         self.conn, self.blobs, self.cancel_after = conn, blobs, cancel_after
         self.steps = list(steps or [])  # the simulated user's decisions, in turn
         self.waiting = waiting  # whether the candidate's last reply waits on the user, once no message is left
+        self.contexts = []  # the context blocks of each decision the simulated user was asked for
+        self.sim_cost = sim_cost  # what the gateway prices each of those decisions at
         self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
         # the gateway's GET /v1/models, by id
         self.listed = {m: {"id": m} for m in (MODEL, *SUPPORT)} if listed is None else listed
@@ -266,7 +275,17 @@ class Harness:
         )
 
 
-def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task", calls=(), tests=None):
+def seed(
+    conn,
+    blobs,
+    harness_name="claude-code",
+    provider="docker",
+    ref="img-task",
+    calls=(),
+    tests=None,
+    session=None,
+    script=None,
+):
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
         "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')"
@@ -280,7 +299,7 @@ def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-ta
             {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}], "isSidechain": False},
         ]
     }
-    session = {
+    session = session or {
         "events": [
             {
                 "kind": "user",
@@ -308,7 +327,7 @@ def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-ta
     }
     host = {
         "source": {"first_request_id": "r1", "last_request_id": "r2"},
-        "replay": [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
+        "replay": script or [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
         "session": {"blob": blobs.put(json.dumps(session).encode())},
         "captured_calls": list(calls),
         "reference": {"kind": "code", "status": "snapshot", "data": {"patch_blob": blobs.put(PATCH.encode())}},
@@ -583,6 +602,97 @@ def test_answers_count_per_message_and_once_no_message_is_left(conn):
     assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
     assert [d["script_index"] for d in out.detail["simulator"]] == [0, 0, 0, None, None, None]
     assert len(out.detail["runs"]) == 6, "two answers to the session's message, then it, then two answers more"
+
+
+MID_TURN = "The user sent a new message while you were working:\nuse option 2\n\nThis is how Claude Code surfaces …"
+MID_TURN_SESSION = {
+    "events": [
+        {"kind": "user", "text": "set up the project", "requestId": "r0", "ts": "2026-10-01T10:00:00Z", "blocks": []},
+        {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}]},
+        {"kind": "user", "text": "add a parser", "requestId": "r1", "ts": "2026-10-01T11:00:00Z", "blocks": []},
+        {"kind": "assistant", "blocks": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file": "a.py"}}]},
+        {
+            "kind": "user",
+            "text": MID_TURN,
+            "requestId": "r2",
+            "ts": "2026-10-01T11:05:00Z",
+            "blocks": [
+                {"type": "tool_result", "toolUseId": "t1", "content": "1\tx = 1"},
+                {"type": "text", "text": MID_TURN},
+            ],
+        },
+        {"kind": "assistant", "blocks": [{"type": "text", "text": "Option 2 it is."}]},
+        {"kind": "user", "text": "thanks", "requestId": "r3", "ts": "2026-10-01T11:10:00Z", "blocks": []},
+    ],
+    "toolCalls": [
+        {
+            "id": "t1",
+            "name": "Read",
+            "input": {"file": "a.py"},
+            "result": {"raw": "<system-reminder>…</system-reminder>"},
+        }
+    ],
+}
+TWO_MESSAGES = [
+    {"request_id": "r2", "user": "use option 2", "replying_to": "", "answers": []},
+    {"request_id": "r3", "user": "thanks", "replying_to": "Option 2 it is.", "answers": []},
+]
+
+
+def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_appends_the_new(conn):
+    """a6f94d73 (the second study, S8): a message typed mid-turn broke the session's increments, and each decision
+    was sent the whole original session as one block, new every time: about 900k tokens written to the cache a
+    call, and none read back. And with the original's blocks first, each new one moved the whole re-run behind
+    it, so it was written again too. Each decision now sends everything the one before it sent, in place, and
+    appends a block for the message's part of the original and one for the agent run it got."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    h = Harness(conn, blobs)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    first, second = h.contexts
+    assert second[: len(first)] == first, "all the decision before was sent, in place, so read from the cache"
+    assert len(second) == len(first) + 2
+    assert second[-2].startswith("ORIGINAL SESSION") and "Option 2 it is." in second[-2]
+    assert second[-1].startswith("RE-RUN") and "reply 2" in second[-1]
+
+
+def test_a_session_longer_than_the_simulated_users_window_is_squeezed_into_it(conn):
+    """1f2ec641 and d2d481d9 (the second study) render past the simulated user's window: the gateway would refuse
+    its decision, and the run end as an error, ungraded. Its context is kept within a share of its window, the
+    oldest blocks in brief or left out, and the run says it was squeezed."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    window = 300  # tokens: the second decision doesn't fit whole
+    listed = {m: {"id": m} for m in (MODEL, *SUPPORT)} | {
+        "bedrock/sim": {"id": "bedrock/sim", "max_input_tokens": window}
+    }
+    h = Harness(conn, blobs, listed=listed)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
+    assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True]
+    assert out.detail["simulator_context"]["brief"] > 0
+
+
+@pytest.mark.parametrize(
+    "sim_cost, limits, reason",
+    [
+        (3.0, {"support_ratio": 2.0, "support_floor_usd": 1.0}, "support spend: $3.00, past 2× the agent's $1.00"),
+        (3.0, {"support_ceiling_usd": 2.5}, "support spend: $3.00, past the $2.50 ceiling"),
+    ],
+)
+def test_a_run_whose_support_spend_runs_away_stops_with_a_reason_of_its_own(conn, sim_cost, limits, reason):
+    """a6f94d73's candidate (S8): the simulated user's calls cost $182.61 beside the candidate's $34.88 before
+    anyone looked. Past a multiple of what the candidate has spent, or a ceiling, the run stops before the next
+    decision, and is graded on what it did."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, sim_cost=sim_cost)
+    out = cell_mod.run(h.context(), claimed, limits=dataclasses.replace(cell_mod.TASK_LIMITS, **limits))
+    assert (out.status, out.stopped_reason) == ("ok", reason)
+    assert len(out.detail["runs"]) == 2 and len(h.contexts) == 1, "the agent's 2 runs at $0.50, a decision at $3"
+    assert out.detail.get("grade") is not None, "graded on what it did, as a timed-out run is"
 
 
 def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):

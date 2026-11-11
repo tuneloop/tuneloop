@@ -88,29 +88,148 @@ def test_the_original_is_what_the_user_had_seen_cut_by_request():
 
 
 def test_the_task_turns_go_as_increments_that_stay_the_same_text_message_after_message():
-    upto = ["A", "A\n\nB", "A\n\nB\n\nC"]
-    parts = simulator.task_parts(upto, "A\n\nB\n\nC")
-    assert parts == ["A", "\n\nB", "\n\nC", ""]
-    assert "".join(parts[:2]) == upto[1]
-    assert simulator.task_parts(["A", "X"], "X") is None  # not extensions: the cell sends each whole
+    parts = simulator.task_parts(SESSION, "r2", ["r3", "r4"])
+    assert len(parts) == 3, "what came before each message, then what came after the last"
+    assert parts[1] == "USER: use option 2\n\nAGENT: Grammar it is." and parts[2] == "USER: thanks, commit it"
+    for k, stop in enumerate(["r3", "r4", None]):
+        assert "\n\n".join(parts[: k + 1]) == simulator.render_original(SESSION, "r2", stop)
 
 
-def test_what_changes_least_comes_first_and_the_session_lives_an_hour():
+MID_TURN = (
+    "The user sent a new message while you were working:\nand the dates too\n\nThis is how Claude Code surfaces …"
+)
+
+
+def test_a_message_typed_mid_turn_renders_the_call_before_it_the_same_in_every_cut():
+    """a6f94d73 (the second study, S8): a message the developer types while the agent works reaches Claude Code in
+    the user event that carries the next tool result. A cut just before that message left the result out, and the
+    call showed the harness's record of it; a later cut showed the result the agent read. The renderings no
+    longer extended each other, and the cell sent the whole session as one block that changed every decision."""
+    session = {
+        "events": [
+            user("read the notes", "r1"),
+            agent({"type": "tool_use", "id": "m1", "name": "Read", "input": {"file_path": "notes.md"}}),
+            {
+                **user(MID_TURN, "r2"),
+                "blocks": [
+                    {"type": "tool_result", "toolUseId": "m1", "content": "1\t---\n2\tname: notes"},
+                    {"type": "text", "text": MID_TURN},
+                ],
+            },
+            agent({"type": "text", "text": "The dates are fine."}),
+            user("thanks", "r3"),
+            agent({"type": "text", "text": "Anytime."}),
+        ],
+        "toolCalls": [
+            {
+                "id": "m1",
+                "name": "Read",
+                "input": {"file_path": "notes.md"},
+                "result": {"raw": "<system-reminder>This memory is 5 days old.</system-reminder>"},
+            }
+        ],
+    }
+    cuts = [simulator.render_original(session, "r1", stop) for stop in ("r2", "r3", None)]
+    assert "RESULT: 1\t---\n2\tname: notes" in cuts[0], "the result the agent read, though its event is cut off"
+    assert cuts[1].startswith(cuts[0]) and cuts[2].startswith(cuts[1])
+    parts = simulator.task_parts(session, "r1", ["r2", "r3"])
+    assert ["\n\n".join(parts[: k + 1]) for k in range(3)] == cuts
+
+
+def test_a_message_the_main_thread_does_not_hold_adds_nothing_and_shows_nothing_early():
+    """A cut by a request the session's main thread lacks once ran to the session's end: the original agent's
+    answer to the very message being decided on, and every message after it."""
+    parts = simulator.task_parts(SESSION, "r2", ["r3", "gone", "r4"])
+    assert parts[1] == "", "cut where the message before it was"
+    assert parts[2] == "USER: use option 2\n\nAGENT: Grammar it is." and parts[3] == "USER: thanks, commit it"
+
+
+def test_each_decision_sends_the_blocks_the_one_before_sent_and_appends_what_is_new():
+    """AL-220: ordered by session, the original first, each new part of the original pushed the whole re-run to a
+    new place, and every decision that moved on to the next message wrote all of the re-run to the cache again."""
+    shown = simulator.Shown()
+    parts, runs = ["P0", "P1", "", "P3"], ["R0", "R1", "R2"]
+    first = shown.blocks(parts[:1], runs[:1])  # about message 2, after the first agent run
+    answered = shown.blocks(parts[:1], runs[:2])  # an answer: the same message, after another run
+    sent = shown.blocks(parts[:2], runs[:3])  # the message sent: the next one, after its run
+    skipped = shown.blocks(parts[:4], runs[:3])  # two skipped: no run between, and a part with nothing in it
+    for before, after in [(first, answered), (answered, sent), (sent, skipped)]:
+        assert after[: len(before)] == before
+    assert [(b.split(",")[0], b.split("\n\n", 1)[1]) for b in skipped] == [
+        ("ORIGINAL SESSION", "P0"),
+        ("RE-RUN", "R0"),
+        ("RE-RUN", "R1"),
+        ("ORIGINAL SESSION", "P1"),
+        ("RE-RUN", "R2"),
+        ("ORIGINAL SESSION", "P3"),
+    ]
+    assert skipped[3].startswith("ORIGINAL SESSION, the user's message 2 and what the original agent did after it")
+    assert skipped[4].startswith("RE-RUN, agent run 3: the message sent to the candidate and what it did")
+
+
+def test_in_brief_a_tool_call_shows_by_its_name_and_the_start_of_its_input_without_its_result():
+    """What the user decides on is mostly what the agent said: the brief form a long session's older blocks take
+    keeps the messages, the agent's text and the user's own answers, and each other call by name."""
+    full, brief = (simulator.task_parts(SESSION, "r2", ["r3"], brief=b)[0] for b in (False, True))
+    assert 'AGENT CALLED Bash: {"command": "pytest"}' in brief and "xxxx" not in brief, "its result left out"
+    assert "xxxx" in full
+    assert "RESULT: User answered: the grammar" in brief, "the user's own answer stays"
+    assert "AGENT: Two ways: 1) regex 2) a grammar." in brief
+
+
+def _sizes(blocks):
+    return sum(len(b) for b in blocks)
+
+
+def test_past_its_budget_the_oldest_blocks_go_brief_and_then_stay_brief():
+    """A session longer than the simulated user's window once ended the run: the gateway refused the decision.
+    Past its budget, the oldest blocks go brief until the whole takes half of it, so many decisions append before
+    the next squeeze, each rewriting the cache from where it starts."""
+    shown = simulator.Shown()
+    parts, runs = [f"P{i} " + "p" * 2000 for i in range(4)], [f"R{i} " + "r" * 2000 for i in range(4)]
+    brief_parts, brief_runs = [f"P{i} short" for i in range(4)], [f"R{i} short" for i in range(4)]
+
+    def decide(n):
+        return shown.blocks(parts[:n], runs[:n], brief_parts=brief_parts[:n], brief_runs=brief_runs[:n], budget=10_000)
+
+    first = decide(1)
+    assert "short" not in "".join(first), "within its budget: every block whole"
+    squeezed = decide(4)
+    assert _sizes(squeezed) <= 5_000, "squeezed to half its budget"
+    assert squeezed[0].startswith(
+        "ORIGINAL SESSION, the user's message 1 and what the original agent did after it, in brief:"
+    )
+    assert squeezed[0].endswith("P0 short") and squeezed[-1].endswith("r" * 2000), (
+        "the oldest go brief, the newest stay"
+    )
+    assert squeezed[0] != first[0]
+    again = decide(4)
+    assert again == squeezed, "once brief, a block stays brief: the next decision reads it from the cache"
+
+
+def test_past_its_budget_even_in_brief_the_oldest_blocks_are_left_out():
+    shown = simulator.Shown()
+    parts, runs = ["P" * 300] * 3, ["R" * 300] * 3
+    got = shown.blocks(parts, runs, brief_parts=["p" * 200] * 3, brief_runs=["r" * 200] * 3, budget=1200)
+    assert got[0].startswith("THE FIRST ") and "LEFT OUT" in got[0]
+    assert _sizes(got) <= 600 and (shown.brief, shown.left_out) == (6, int(got[0].split()[2]))
+
+
+def test_the_session_before_the_task_and_every_block_live_an_hour():
     m = FakeModel({"action": "end", "message": "", "why": "-"})
-    simulator.next_step(m, "BEFORE", ["UP TO 1", "TO 2"], None, 0, ["RUN 1", "RUN 2"])
+    simulator.next_step(m, "BEFORE", ["B1", "B2", "B3"], None, 0)
     seen = m.seen[0]
-    assert [c.split(":")[-1].strip() for c in seen["context"]] == ["BEFORE", "UP TO 1", "TO 2", "RUN 1", "RUN 2"]
-    assert seen["marks"] == [0, 2, 4]
-    # the re-run too: a session's agent run often outlasts 5 minutes, and then each decision wrote all of it again
-    assert seen["hour"] == frozenset({0, 2, 4})
-    assert "RUN" not in seen["prompt"]
+    assert seen["context"] == ["THE ORIGINAL SESSION BEFORE THE TASK:\n\nBEFORE", "B1", "B2", "B3"]
+    # the first block too: a session's other runs read it; the last ends the entry the next decision reads
+    assert seen["marks"] == [0, 1, 3] and seen["hour"] == frozenset({0, 1, 3})
+    assert "ORIGINAL SESSION" in seen["system"] and "RE-RUN" in seen["system"], "it is told how the blocks are marked"
     assert seen["tool"]["name"] == "next_step"
 
 
 def test_the_message_being_decided_on_carries_its_answers_and_how_many_remain():
     m = FakeModel({"action": "send", "message": "use option 2", "why": "fits"})
     got = simulator.next_step(
-        m, "", ["P"], {"user": "use option 2", "answers": [{"question": "Which?", "answer": "2"}]}, 1, []
+        m, "", ["P"], {"user": "use option 2", "answers": [{"question": "Which?", "answer": "2"}]}, 1
     )
     assert got["action"] == "send"
     assert "use option 2" in m.seen[0]["prompt"] and "Which? -> '2'" in m.seen[0]["prompt"]
