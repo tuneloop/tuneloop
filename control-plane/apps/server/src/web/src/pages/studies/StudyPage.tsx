@@ -238,7 +238,7 @@ export function StudyPage({
                         type="button"
                         onClick={() => onSession(s.sessionId)}
                         className="block max-w-full truncate text-left text-primary hover:underline"
-                        title={s.title ?? s.sessionId}
+                        title={s.firstPrompt ?? s.title ?? s.sessionId}
                       >
                         {s.title || s.sessionId}
                       </button>

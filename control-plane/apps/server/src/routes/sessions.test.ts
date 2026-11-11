@@ -126,6 +126,17 @@ async function key(id: string, who: Session) {
 
 type Row = { id: string; title: string | null; owner: { id: string; email: string } | null }
 
+/** Titles as the mining worker writes them: `null` is one it is still writing. */
+async function titles(rows: Array<[string, string, string | null]>) {
+  for (const [orgId, id, title] of rows) {
+    await h.db.run(`INSERT INTO session_titles (org_id, session_id, title, attempts) VALUES ($1, $2, $3, 1)`, [
+      orgId,
+      id,
+      title,
+    ])
+  }
+}
+
 async function list(who: Session, query = WINDOW): Promise<{ status: number; ids: string[]; body: any }> {
   const res = await as(h.app, who, { method: 'GET', url: `/api/sessions?${query}` })
   const body = res.json()
@@ -222,6 +233,39 @@ describe('the list', () => {
     expect((await list(owner, `${WINDOW}&q=FLAKY`)).ids).toEqual(['s_owner_old'])
     expect((await list(owner, `${WINDOW}&q=${encodeURIComponent('100%')}`)).ids).toEqual(['s_member'])
     expect((await list(owner, `${WINDOW}&q=${encodeURIComponent('%')}`)).ids).toEqual(['s_member'])
+  })
+
+  it('shows a titled session by its title, its first prompt beside it, and searches both', async () => {
+    await titles([
+      [owner.orgId, 's_owner_new', 'Move the router config to v2'],
+      // A title still being written, and another organization's for a session id of this one's.
+      [owner.orgId, 's_owner_old', null],
+      [rival.orgId, 's_member', 'The rival title'],
+    ])
+    try {
+      const { body } = await list(owner)
+      const row = (id: string) => body.sessions.find((s: Row) => s.id === id)
+      expect(row('s_owner_new')).toMatchObject({
+        title: 'Move the router config to v2',
+        firstPrompt: 'migrate the router config',
+      })
+      expect(row('s_owner_old')).toMatchObject({
+        title: 'fix the flaky writer test',
+        firstPrompt: 'fix the flaky writer test',
+      })
+      expect(row('s_member').title).toBe('add 100% coverage to spool')
+      expect((await list(owner, `${WINDOW}&q=V2`)).ids).toEqual(['s_owner_new'])
+      expect((await list(owner, `${WINDOW}&q=migrate`)).ids).toEqual(['s_owner_new'])
+      expect((await list(owner, `${WINDOW}&q=rival`)).ids).toEqual([])
+
+      const open = (await as(h.app, owner, { method: 'GET', url: '/api/sessions/s_owner_new' })).json()
+      expect(open.session).toMatchObject({
+        title: 'Move the router config to v2',
+        firstPrompt: 'migrate the router config',
+      })
+    } finally {
+      await h.db.run(`DELETE FROM session_titles`)
+    }
   })
 
   it('keeps to the window it was asked for', async () => {

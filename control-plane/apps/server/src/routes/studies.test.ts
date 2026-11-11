@@ -159,6 +159,20 @@ async function session(orgId: string, id: string, at: string, cost: number, sour
   await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, $3)`, [orgId, id, gzipSync('{}')])
 }
 
+/** `fn` while the session has a title, as the mining worker writes one. */
+async function titled(orgId: string, id: string, title: string, fn: () => Promise<void>) {
+  await h.db.run(`INSERT INTO session_titles (org_id, session_id, title, attempts) VALUES ($1, $2, $3, 1)`, [
+    orgId,
+    id,
+    title,
+  ])
+  try {
+    await fn()
+  } finally {
+    await h.db.run(`DELETE FROM session_titles WHERE org_id = $1 AND session_id = $2`, [orgId, id])
+  }
+}
+
 const options = (who: Session, query = '') => as(h.app, who, { method: 'GET', url: `/api/studies/options${query}` })
 const create = (who: Session, payload: Record<string, unknown>) =>
   as(h.app, who, { method: 'POST', url: '/api/studies', payload })
@@ -593,6 +607,14 @@ describe('reading studies', () => {
     expect(study.spentUsd).toBe(2.25)
   })
 
+  it('shows a kept session by its title once it has one, its first prompt beside it', async () => {
+    const shown = async () => (await read(owner, id)).json().study.sessions[0]
+    expect(await shown()).toMatchObject({ title: 'do the thing in s-1', firstPrompt: 'do the thing in s-1' })
+    await titled(owner.orgId, 's-1', 'Do the thing', async () => {
+      expect(await shown()).toMatchObject({ title: 'Do the thing', firstPrompt: 'do the thing in s-1' })
+    })
+  })
+
   it("has its results: the latest ratings of its pool, each config's own numbers, and its judging", async () => {
     const { study } = (await read(owner, id)).json()
     const [base, sonnet] = study.configs as Array<{ id: string }>
@@ -719,6 +741,13 @@ describe('a study run', () => {
     })
     expect(run.blobs.sort()).toEqual(['transcript', 'verifier/agent.patch'])
     expect(JSON.stringify(run)).not.toContain(PATCH)
+  })
+
+  it("shows its session by the session's title once it has one", async () => {
+    await titled(owner.orgId, 's-1', 'Do the thing', async () => {
+      const { run } = (await as(h.app, owner, { method: 'GET', url: runUrl('srun_open') })).json()
+      expect(run).toMatchObject({ title: 'Do the thing', firstPrompt: 'do the thing in s-1' })
+    })
   })
 
   it('reads a blob its row names, by name', async () => {

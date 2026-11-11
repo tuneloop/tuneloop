@@ -612,8 +612,10 @@ export interface SessionOwner {
 
 export interface SessionListItem {
   id: string
-  /** The developer's first prompt, until sessions have titles. */
+  /** Its title, else the developer's first prompt. */
   title: string | null
+  /** The developer's first prompt. */
+  firstPrompt: string | null
   startedAt: string | null
   endedAt: string | null
   source: string
@@ -1355,7 +1357,9 @@ export interface StudyConfig {
 
 export interface StudySession {
   sessionId: string
+  /** Its title, else its first prompt. */
   title: string | null
+  firstPrompt: string | null
   harness: string
   repo: string | null
   startedAt: string | null
@@ -1455,8 +1459,9 @@ export interface StudyRunResult {
   studyId: string
   studyLabel: string
   sessionId: string
-  /** The session's first prompt. */
+  /** The session's title, else its first prompt. */
   title: string | null
+  firstPrompt: string | null
   repo: string | null
   harness: string
   config: Pick<StudyConfig, 'id' | 'role' | 'label' | 'servedAs'>

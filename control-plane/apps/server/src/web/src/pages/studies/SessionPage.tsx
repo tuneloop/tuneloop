@@ -1,5 +1,5 @@
 /**
- * One kept session of a study: what it is (its first prompt, harness, repo,
+ * One kept session of a study: what it is (its title, harness, repo,
  * start, how many of its turns the rule touches), a link to the original in
  * the Sessions view, its reference (what the session's own calls changed,
  * replayed, with its flags), and its run under each config, the baseline
@@ -86,7 +86,11 @@ export function SessionPage({
     <div className="flex flex-col gap-6">
       <PageHead
         trail={trail}
-        title={<span className="line-clamp-2">{s.title || s.sessionId}</span>}
+        title={
+          <span className="line-clamp-2" title={s.firstPrompt ?? undefined}>
+            {s.title || s.sessionId}
+          </span>
+        }
         chips={error && transient(error) ? <Reconnecting /> : null}
         facts={[
           s.harness,

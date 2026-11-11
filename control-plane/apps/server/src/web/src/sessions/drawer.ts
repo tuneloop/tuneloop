@@ -754,7 +754,7 @@ export function renderSession(opts: DrawerOptions): () => void {
 
   const headTop =
     '<div class="drawer-head-top"><h2 title="' +
-    esc(s.title || '') +
+    esc(s.firstPrompt || s.title || '') +
     '">' +
     esc(clipLine(s.title, 120) || '(untitled)') +
     '</h2><button class="x" type="button" data-close>close</button></div>'
