@@ -218,3 +218,15 @@ def test_a_repo_the_session_ran_git_in_that_no_mirror_holds_is_named_unmirrored(
     found = others(d, start, m, started=DAY(2))
     assert found.checkouts == []
     assert found.unmirrored == ["/Users/b/scratch", "/Users/b/secret", "/Users/b/tools/cli"]
+
+
+def test_a_root_sessions_command_paths_find_its_other_repo(mirrors):
+    """A session run as root (a devcontainer) has its home at /root, as `home_of` reads it."""
+    m, _ = mirrors
+    d = doc(
+        {"source": "working_directory", "cwd": "/root/router"}, calls=[shell_call("cat /root/projects/web/src/app.ts")]
+    )
+    start = resolve(d, m, started=DAY(2))
+    assert [(c.repo, c.path) for c in others(d, start, m, started=DAY(2)).checkouts] == [
+        ("acme/web", "/root/projects/web")
+    ]

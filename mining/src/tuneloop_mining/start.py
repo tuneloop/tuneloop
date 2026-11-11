@@ -136,8 +136,10 @@ def _root(doc: Document, cwd: str, mirror: Mirror, commit: str) -> str:
 
 # --- the session's other repos -----------------------------------------------------------
 
-# A path below a home folder that a command names: `~/x`, `$HOME/x`, `/Users/<name>/x`, `/home/<name>/x`.
-_HOME_PATH = re.compile(r"(?<![\w.$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,*]*|/(?:Users|home)/[^\s'\"`;|&)<>,*]+)")
+# A path below a home folder that a command names: `~/x`, `$HOME/x`, `/Users/<name>/x`, `/home/<name>/x`, `/root/x`.
+_HOME_PATH = re.compile(
+    r"(?<![\w.$}])((?:~|\$HOME|\$\{HOME\})/[^\s'\"`;|&)<>,*]*|/(?:(?:Users|home)/[^\s'\"`;|&)<>,*/]+|root)/[^\s'\"`;|&)<>,*]+)"
+)
 _WORD = r"(\"[^\"]+\"|'[^']+'|[^\s;&|<>()]+)"
 # Where a command runs git: `git -C <dir>`, `cd <dir> && git …`.
 _GIT_IN = [re.compile(rf"\bgit\s+-C\s+{_WORD}"), re.compile(rf"\bcd\s+{_WORD}\s*(?:&&|;)\s*git\b")]
