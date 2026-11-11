@@ -669,6 +669,46 @@ def test_a_fetch_brings_origin_where_it_stood_then_and_never_past_the_tasks_star
     assert commits[1] in p["needs"] and commits[2] not in p["needs"]
 
 
+def test_a_sessions_reference_fetches_origin_where_it_stood_at_each_call(tmp_path):
+    """A session's reference (a study's prep) is the session's own calls, replayed: a fetch late in a day-long
+    session brings what was merged meanwhile, often the session's own pull requests, and a worktree made from
+    origin/main then starts there (a6f94d73, PR #147, 2026-11-10). So does a pull's fast-forward. The candidate's
+    plan of the same session keeps the clamp: it starts from the snapshot and must not find its own future."""
+    repo, commits = tiny_repo(tmp_path)  # main at days 1, 3 and 5
+    when = lambda day: datetime.fromtimestamp(DAY(day), UTC).isoformat().replace("+00:00", "Z")
+    call = lambda id, day, command, result: {
+        "id": id,
+        "name": "Bash",
+        "action": "shell",
+        "input": {"command": command},
+        "result": {"raw": result},
+        "ts": when(day),
+    }
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": when(2),
+            "git": {},
+            "project": {},
+            "events": [],
+            "toolCalls": [
+                call("c1", 4, "git fetch -q origin && git worktree add -q -b pages ../pages origin/main", ""),
+                call("c2", 6, "git pull --ff-only", f"Updating {commits[1][:7]}..{commits[2][:7]}\nFast-forward\n"),
+            ],
+        }
+    )
+    doc.events = [{**user("r1", 0), "ts": when(2)}, {**user("r2", 0), "ts": when(5.5)}]
+    span = doc.span("main", "r1", "r2", {"r1", "r2"})
+    ref = plan.build_plan(doc, span, checkout(repo, commits[0]), skip=True, reference=True)
+    assert ref["task"][0]["fetch_tips"] == {"main": commits[1]}
+    assert ref["task"][1]["fast_forward"] == commits[2][:7]
+    assert {commits[1], commits[2]} <= set(ref["needs"])
+    cand = plan.build_plan(doc, span, checkout(repo, commits[0]), skip=True)
+    assert cand["task"][0]["fetch_tips"] == {"main": commits[0]}, "as of the session's start"
+    assert commits[1] not in cand["needs"] and commits[2] not in cand["needs"]
+
+
 def test_a_branch_deleted_since_is_made_where_the_sessions_output_showed_it(tmp_path):
     """GitHub deleted `fix` after its pull request merged, so the mirror lists no such branch, but the session's own
     output said where it stood: its origin/fix moves there with the fetch the output came after; a ref shown before

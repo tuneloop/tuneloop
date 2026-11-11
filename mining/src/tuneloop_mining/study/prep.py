@@ -100,14 +100,15 @@ def reference(
 ) -> dict:
     """The session's reference, as its prep keeps it: every call of its main
     thread replayed in order from the session snapshot (`build_plan` with
-    `skip`, so a call the replay can't take is left out and flagged), and
+    `skip`, so a call the replay can't take is left out and flagged, and
+    `reference`, so each fetch finds origin as it stood then), and
     `snapshot.verdict` of what came out, whatever the session's labels: a
     patch per checkout its calls changed, each into the blob store and kept
     with its label (checkout, branch, what it was diffed from), files and
     landing evidence. `have` are the commits the snapshot holds. Raises
     `snapshot.RunError` when the run doesn't finish."""
     span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
-    plan = build_plan(doc, span, start, skip=True)
+    plan = build_plan(doc, span, start, skip=True, reference=True)
     if plan.get("drop"):
         raise SpanError(plan["drop"])
     pack = image.needs_pack(start.mirror, plan["needs"], have=have)
