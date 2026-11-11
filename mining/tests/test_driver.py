@@ -878,9 +878,19 @@ def test_the_phase_before_the_task_then_the_task_itself_end_to_end(drv, tmp_path
 # --- worktrees, however they were made ------------------------------------------------------------
 
 
-def task_phase(root, after, steps, checkouts):
-    """Phase task as the host runs it: from where phase before left the shell and the task's checkout."""
-    return drive(root, {**plan(after["cwd"], steps, checkouts, phase="task"), "task_checkout": after["task_checkout"]})
+def task_phase(root, after, steps, checkouts, **more):
+    """Phase task as the host runs it: from where phase before left the shell and the task's checkout. `more`: the
+    plan's other fields (`needs`)."""
+    the_plan = {**plan(after["cwd"], steps, checkouts, phase="task"), "task_checkout": after["task_checkout"], **more}
+    return drive(root, the_plan)
+
+
+def labels(out):
+    """task.json's patches as the host keeps them: each one's label."""
+    return [
+        {k: p[k] for k in ("checkout", "branch", "from", "base", "files")}
+        for p in json.loads(out["task.json"])["patches"]
+    ]
 
 
 def test_a_worktree_the_harness_made_is_where_the_task_works_and_what_its_reference_is_of(drv, tmp_path):
@@ -1031,8 +1041,8 @@ def test_a_worktree_removed_and_added_again_at_its_path_is_diffed_from_where_it_
     assert [r["status"] for r in lines(out["log-task.jsonl"])[1:]] == ["ok"] * 8
     done = json.loads(out["task.json"])
     assert done["made"][str(wt)] == first
-    assert [{k: p[k] for k in ("checkout", "from", "base", "files")} for p in done["patches"]] == [
-        {"checkout": str(wt), "from": "made", "base": first, "files": ["a.py", "new.ts"]}
+    assert labels(out) == [
+        {"checkout": None, "branch": "feature", "from": "made", "base": first, "files": ["a.py", "new.ts"]}
     ]
     assert "+++ b/new.ts" in out["reference.patch"] and "-x = 1\n+x = 2\n" in out["reference.patch"]
 
@@ -1135,6 +1145,137 @@ def test_a_codex_program_that_hangs_between_its_calls_is_ended_at_its_timeout(dr
 
 
 @needs_node
+def test_a_branch_the_session_committed_to_and_left_is_a_patch_of_its_own(drv, tmp_path):
+    """1f2ec641 (2026-11-10, PRs #78 and #80): it worked on branches in the main checkout and ended with `git checkout
+    main && git pull`. The checkout ends as it started; the work is on the branches it left, each a patch from where
+    it was made. What the checkout holds uncommitted at the end is on the branch it has."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        sh("git switch -q -c feature"),
+        {"kind": "edit", "tool": "Edit", "path": str(app / "a.py"), "old": "x = 1", "new": "x = 2"},
+        sh("git commit -qam feature"),
+        sh("git switch -q main"),
+        {"kind": "write", "tool": "Write", "path": str(app / "notes.md"), "content": "left uncommitted\n"},
+    )
+    out = task_phase(root, after, task, checkouts)
+    assert labels(out) == [
+        {"checkout": str(app), "branch": "main", "from": "start", "base": first, "files": ["notes.md"]},
+        {"checkout": None, "branch": "feature", "from": "made", "base": first, "files": ["a.py"]},
+    ]
+    feature = out[json.loads(out["task.json"])["patches"][1]["file"]]
+    assert "-x = 1\n+x = 2\n" in feature and "notes.md" not in feature
+
+
+def test_branches_made_in_turn_in_one_worktree_are_a_patch_each_from_where_each_was_made(drv, tmp_path):
+    """7124b71a (2026-11-10): four stacked branches, one after another in one worktree, came out as one patch."""
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        sh(f"git worktree add -q -b one {wt}"),
+        sh(f"cd {wt} && printf 'one\\n' > one.py && git add -A && git commit -qm one"),
+        sh(f"cd {wt} && git switch -q -c two && printf 'two\\n' > two.py && git add -A && git commit -qm two"),
+    )
+    out = task_phase(root, after, task, checkouts)
+    one = git(app, "rev-parse", "one")
+    assert labels(out) == [
+        {"checkout": str(wt), "branch": "two", "from": "made", "base": one, "files": ["two.py"]},
+        {"checkout": None, "branch": "one", "from": "made", "base": first, "files": ["one.py"]},
+    ]
+
+
+def test_what_came_from_origin_is_not_the_sessions_work_however_it_came_in(drv, tmp_path):
+    """Once a fetch finds origin as it stood at its call (AL-218), others' merges come in: a merge of origin/main
+    into the session's branch, a pull on main. A branch is diffed from the newest commit from origin it builds on, as
+    its pull request shows it; main, moved only by the pull, has nothing of the session's."""
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-wt"
+    first = make_repo(app, {"a.py": "x = 1\n", "m.py": "m = 1\n"})
+    later = commit(app, {"m.py": "m = 2\n"}, "someone else's, merged on GitHub meanwhile")
+    git(app, "reset", "-q", "--hard", first)  # the host brings it in (`needs`); no ref names it yet
+    git(app, "update-ref", "refs/remotes/origin/main", first)
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        sh(f"git worktree add -q -b feature {wt} origin/main"),
+        sh(f"cd {wt} && printf 'x = 2\\n' > a.py && git commit -qam feature"),
+        sh(f"git update-ref refs/remotes/origin/main {later}"),  # what an offline fetch does
+        sh(f"cd {wt} && git merge -q --no-edit origin/main"),
+        sh("git merge -q --ff-only origin/main"),
+    )
+    out = task_phase(root, after, task, checkouts, needs=[later])
+    assert [r["status"] for r in lines(out["log-task.jsonl"])[1:]] == ["ok"] * 5
+    assert labels(out) == [
+        {"checkout": str(wt), "branch": "feature", "from": "upstream", "base": later, "files": ["a.py"]}
+    ]
+
+
+def test_a_pull_of_the_sessions_own_pushed_branch_is_no_base_for_it(drv, tmp_path):
+    """The session pushed its branch, a reviewer's commit landed on it on GitHub, and the session pulled. What the
+    pull merged holds the session's own commit (as GitHub has it, the recorded hash), so it can't be where the
+    session's work begins: the branch is still diffed from where it was made."""
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    git(app, "switch", "-q", "-c", "on-github")
+    pushed = commit(app, {"a.py": "x = 2\n"}, "feature, as GitHub has it")
+    reviewed = commit(app, {"b.py": "b = 1\n"}, "a reviewer's suggestion")
+    git(app, "switch", "-q", "main")
+    git(app, "branch", "-q", "-D", "on-github")  # the host brings it in (`needs`)
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        sh(f"git worktree add -q -b feature {wt}"),
+        sh(f"cd {wt} && printf 'x = 2\\n' > a.py && git commit -qam feature", expect_commit=pushed),
+        sh(f"git update-ref refs/remotes/origin/feature {reviewed}"),
+        sh(f"cd {wt} && git merge -q --no-edit origin/feature"),
+    )
+    out = task_phase(root, after, task, checkouts, needs=[reviewed])
+    assert labels(out) == [
+        {"checkout": str(wt), "branch": "feature", "from": "made", "base": first, "files": ["a.py", "b.py"]}
+    ]
+
+
+def test_a_branch_the_session_made_and_deleted_keeps_its_last_tip(drv, tmp_path):
+    """The cleanup once its pull request merged: `git branch -D` after switching back."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        sh("git switch -q -c fix && printf 'y\\n' > b.py && git add -A && git commit -qm fix"),
+        sh("git switch -q main && git branch -q -D fix"),
+    )
+    out = task_phase(root, after, task, checkouts)
+    assert labels(out) == [{"checkout": None, "branch": "fix", "from": "made", "base": first, "files": ["b.py"]}]
+
+
+def test_what_a_checkout_held_uncommitted_when_the_run_began_is_not_the_runs_on_any_branch(drv, tmp_path):
+    """A session snapshot's install can leave changes in the checkout; a task starts with the session's own work
+    uncommitted. Untouched, it is no branch's work, whichever branch the checkout ends on; touched, only the touch."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n", "lock.txt": "v1\n", "c.py": "c = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    before = numbered(
+        {"kind": "write", "tool": "Write", "path": str(app / "lock.txt"), "content": "v2\n"},
+        {"kind": "write", "tool": "Write", "path": str(app / "c.py"), "content": "c = 2\n"},
+    )
+    after = json.loads(drive(root, plan(app, before, checkouts))["before.json"])
+    task = numbered(
+        sh("git switch -q -c feature"),
+        {"kind": "edit", "tool": "Edit", "path": str(app / "a.py"), "old": "x = 1", "new": "x = 2"},
+        {"kind": "edit", "tool": "Edit", "path": str(app / "c.py"), "old": "c = 2", "new": "c = 3"},
+    )
+    out = task_phase(root, after, task, checkouts)
+    assert labels(out) == [
+        {"checkout": str(app), "branch": "feature", "from": "made", "base": first, "files": ["a.py", "c.py"]}
+    ]
+    feature = out[json.loads(out["task.json"])["patches"][0]["file"]]
+    assert "-c = 2\n+c = 3\n" in feature and "lock.txt" not in feature
+
+
 def test_a_codex_programs_patch_that_failed_in_the_recording_is_not_applied(drv, tmp_path):
     """As a failed or refused edit is skipped outside a program (PR #124 review): a refused deletion must not delete
     the file. The program is told it failed, as it was then."""

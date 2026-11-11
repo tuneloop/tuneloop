@@ -29,10 +29,17 @@ before) or task.json, reference.patch and patch-<n>.patch (phase task).
 Worktrees are found, not planned: after every step that can make one (EnterWorktree, any command) each checkout's
 `git worktree list` names the new ones, which become checkouts from then on. before.json says which checkout the
 shell is in when the task starts (`task_checkout`); task.json says which one the task's calls changed the most
-(`checkout`), and reference.patch is of that one. Every checkout the calls changed also has a patch of its own,
-patch-<n>.patch, which task.json's `patches` labels (`write_patches`): a whole session often changes several. A
-worktree the task itself made is diffed from the commit it was made at. One removed before the run ends (the developer's cleanup, `git worktree remove`, ExitWorktree) is still a
-checkout: its tree as last seen, read through the repo it was a worktree of, which holds its objects.
+(`checkout`), and reference.patch is of that one: a worktree the task itself made is diffed from the commit it was
+made at, and one removed before the run ends (the developer's cleanup, `git worktree remove`, ExitWorktree) is still
+a checkout, its tree as last seen, read through the repo it was a worktree of, which holds its objects.
+
+A whole session (a study's reference) works on several branches, as its pull requests do, so each branch the calls
+moved has a patch of its own, patch-<n>.patch, which task.json's `patches` labels (`write_patches`). A branch ends at
+the tree of the checkout that has it (its uncommitted work included), else at its tip, else, deleted, at its last tip
+seen; a checkout with a detached HEAD is a place of its own. Each is diffed from where the run's own commits on it
+begin (`own_start`): the commit it was made at, its tip when the phase started, or the newest commit from origin it
+later took in (a merge, a pull, a rebase), since what came from origin is not the session's work. The branches are
+followed after every step that can move one (`Trees.follow`).
 
 The plan (JSON) is the contract with the host's planner. A field marked "recorded" the driver does not read: it is
 there for the host and the logs.
@@ -57,6 +64,8 @@ there for the host and the logs.
   base           recorded: the task checkout's commit at the task's start, as the planner resolved it (the `base` tag
                  the driver makes is the checkout's HEAD when phase before ends)
   started        unix seconds: the task's start, the `start` commit's date. Null: now
+  needs          optional: the commits the host brought in beyond the snapshot (the planner's `needs`: where a fetch
+                 moved origin, a pull's fast-forward, a branch the output showed). Origin's, never the run's own
   faketime       false: commands run at the real time, not the recorded one. Defaults to true
   redact         a regex for key-like strings, or null. The planner has already redacted what matches in the steps
                  (its first three characters, then "-REDACTED") and marked each step it changed `redacted`
@@ -176,6 +185,13 @@ def made_at(worktree):
     return oldest[-1] if oldest else git(worktree, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
 
 
+def made_at_ref(root, ref):
+    """The commit branch `ref` was made at: its reflog's oldest entry ("branch: Created from …"). It outlives a
+    worktree that had the branch, which is removed with its own HEAD's reflog."""
+    oldest = git(root, "log", "-g", "--format=%H", ref, "--").stdout.split()
+    return oldest[-1] if oldest else None
+
+
 def branch_of(root):
     """The branch a checkout is on; None when its HEAD is detached."""
     return git(root, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip() or None
@@ -195,8 +211,41 @@ class Trees:
         self.repo_of = {}
         os.makedirs(IDX, exist_ok=True)
         self.last = {}
-        # Each checkout's branch when its tree last changed: a worktree removed by the end keeps the one it had.
-        self.branches = {}
+        self.repos = {}  # checkout -> its repo (the git dir its worktrees share)
+        # Per repo, every ref's commit when it was first followed (the phase's start): what was there, not the run's.
+        self.stood = {}
+        # (repo, branch) -> {"made": the commit it was made at (None: there when the phase started), "stood": its
+        # tip then, "tip": its tip when last followed}: a branch deleted by the end keeps its last tip.
+        self.seen = {}
+
+    def repo(self, root):
+        if root not in self.repos:
+            out = git(root, "rev-parse", "--git-common-dir").stdout.strip()
+            self.repos[root] = os.path.realpath(os.path.join(root, out)) if out else None
+        return self.repos[root]
+
+    def live(self, repo):
+        """A checkout of `repo` whose folder is there, to run git in."""
+        return next((r for r in self.roots if os.path.isdir(r) and self.repo(r) == repo), None)
+
+    def follow(self):
+        """Each repo's branches where they are now. The first time a repo is followed its refs are what stood."""
+        done = set()
+        for root in self.roots:
+            if not os.path.isdir(root) or (repo := self.repo(root)) is None or repo in done:
+                continue
+            done.add(repo)
+            first = repo not in self.stood
+            if first:
+                self.stood[repo] = set(git(root, "for-each-ref", "--format=%(objectname)").stdout.split())
+            out = git(root, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads").stdout
+            for line in out.splitlines():
+                tip, _, ref = line.partition(" ")
+                key = (repo, ref[len("refs/heads/") :])
+                if key not in self.seen:
+                    made = None if first else (made_at_ref(root, ref) or tip)
+                    self.seen[key] = {"made": made, "stood": tip if first else None}
+                self.seen[key]["tip"] = tip
 
     def discover(self):
         """Each checkout's worktrees that aren't checkouts here yet, however they were made: a command that runs
@@ -249,7 +298,6 @@ class Trees:
                     "\n"
                 )[:200]
                 out[root] = [x.replace("\t", " ") for x in out[root] if x]
-                self.branches[root] = branch_of(root)
             self.last[root] = now
         return out
 
@@ -1032,6 +1080,8 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 rec.update(status="skipped", why=f"unknown step {kind}")
         except Exception as e:  # a step the driver could not take is a divergence, not the end of the run
             rec.update(status="diverged", why=f"driver error: {type(e).__name__}: {e}")
+        if kind in ("shell", "program", "worktree", "exit_worktree", "move"):
+            trees.follow()  # a branch made, moved or deleted: a deleted one keeps the tip it had here
         if rec.get("status") in ("diverged", "resynced") and rec.get("path") and not inside(plan, rec["path"], trees):
             rec["status"] = (
                 "noted"  # outside every checkout (the harness's own files, scratch space): not the tree's state
@@ -1101,6 +1151,7 @@ def main():
     trees = Trees([c["path"] for c in plan["checkouts"] if not c.get("remove")])
     trees.discover()  # phase task: the worktrees phase before made are in the snapshot
     trees.changed()
+    trees.follow()  # what stands before the phase's first step: nothing the run made
     there = set(trees.roots)
     with open(os.path.join(OUT, f"log-{phase}.jsonl"), "w") as log:
         log.write(
@@ -1150,7 +1201,8 @@ def main():
         for root in end
         if root != home and start.get(root) and start[root] != end[root]
     }
-    patches = write_patches(start, end, home, there, heads, made, trees)
+    trees.follow()
+    patches = write_patches(trees, start, heads, there, plan)
     json.dump(
         {
             "cwd": state["cwd"],
@@ -1166,34 +1218,112 @@ def main():
     )
 
 
-def write_patches(start, end, home, there, heads, made, trees):
-    """A patch per checkout the task's calls changed, as `patch-<n>.patch`, the task's checkout first, then by files
-    changed: a whole session often works in several worktrees, one per change. Each is labelled: its checkout, its
-    branch, its files, and what it was diffed from: `start`, where the checkout stood when the phase started (`base`
-    its HEAD then, its uncommitted work included), or `made`, the commit a worktree the task made was made at."""
-    changed = {
-        root: changed_names(trees.at(root), start[root], end[root])
-        for root in end
-        if start.get(root) and end[root] and start[root] != end[root]
-    }
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def write_patches(trees, start, heads, there, plan):
+    """A patch per place the run's calls changed, as `patch-<n>.patch`, the most files changed first: each branch
+    the run followed (`Trees.seen`), and each checkout with a detached HEAD. Each is labelled: its checkout (the one
+    that has the branch at the end; None when none has it), its branch, its files, and what it was diffed from
+    (`own_start`: `made`, `start` or `upstream`, that commit its `base`). A branch a checkout has ends at that
+    checkout's tree, its uncommitted work included. What a checkout held uncommitted when the phase began (`start`
+    against `heads`) is laid over its base too (`overlay`): it is no branch's work, whichever branch it is on now."""
+    own = {st["expect_commit"] for st in plan["steps"] if st.get("expect_commit")}
+    held = {}
+    for root in trees.roots:
+        if os.path.isdir(root):
+            held.setdefault((trees.repo(root), branch_of(root)), []).append(root)
+    places = []  # (where to run git, branch, the checkout that has it, its tip, made, stood)
+    for (repo, name), s in trees.seen.items():
+        if (at := trees.live(repo)) is None:
+            continue
+        tip = git(at, "rev-parse", "-q", "--verify", f"refs/heads/{name}^{{commit}}").stdout.strip() or s["tip"]
+        places.append((at, name, (held.get((repo, name)) or [None])[0], tip, s["made"], s["stood"]))
+    for (_repo, name), roots in held.items():
+        for root in roots if name is None else []:
+            if head := git(root, "rev-parse", "-q", "--verify", "HEAD").stdout.strip():
+                new = root not in there
+                places.append((root, None, root, head, trees.made.get(root) if new else None, heads.get(root)))
+    found = []
+    for at, name, holder, tip, made, stood in places:
+        outside = trees.stood.get(trees.repo(at), set()) | set(plan.get("needs") or [])
+        base, frm = own_start(at, tip, made, stood, outside, own)
+        a = git(at, "rev-parse", f"{base}^{{tree}}").stdout.strip() if base else EMPTY_TREE
+        if holder in there and heads.get(holder) and start.get(holder):
+            a = overlay(at, a, start[holder], heads[holder])
+        b = trees.tree(holder) if holder else git(at, "rev-parse", f"{tip}^{{tree}}").stdout.strip()
+        if a and b and a != b and (files := changed_names(at, a, b)):
+            found.append({"at": at, "checkout": holder, "branch": name, "from": frm, "base": base, "a": a, "b": b,
+                          "files": files})  # fmt: skip
+    found.sort(key=lambda f: (-len(f["files"]), f["checkout"] is None, -len(f["checkout"] or ""), f["checkout"] or "",
+                              f["branch"] or ""))  # fmt: skip
     out = []
-    for i, root in enumerate(sorted(changed, key=lambda r: (r != home, -len(changed[r]), r))):
+    for i, f in enumerate(found):
         name = f"patch-{i}.patch"
-        with open(os.path.join(OUT, name), "w") as f:
-            f.write(
-                git(trees.at(root), "diff", "--binary", "--no-color", "--no-renames", start[root], end[root]).stdout
-            )
-        out.append(
-            {
-                "checkout": root,
-                "branch": branch_of(root) if os.path.isdir(root) else trees.branches.get(root),
-                "from": "start" if root in there else "made",
-                "base": (heads.get(root) if root in there else made.get(root)) or None,
-                "files": changed[root],
-                "file": name,
-            }
-        )
+        with open(os.path.join(OUT, name), "w") as fh:
+            fh.write(git(f["at"], "diff", "--binary", "--no-color", "--no-renames", f["a"], f["b"]).stdout)
+        out.append({k: f[k] for k in ("checkout", "branch", "from", "base", "files")} | {"file": name})
     return out
+
+
+def is_ancestor(at, a, b):
+    return git(at, "merge-base", "--is-ancestor", a, b).returncode == 0
+
+
+def own_start(at, tip, made, stood, outside, own):
+    """Where the run's own commits on `tip` begin: (that commit, None when every commit is the run's; how it was
+    found). The run's own commits are those on tip's first-parent line that nothing there before reaches (`outside`:
+    every ref when the phase began, and the commits the host brought in), and the first commit past them is where
+    they begin, unless a later one is: the commit the branch was made at (`made`; a branch made from another the run
+    made, stacked), or a commit from origin the run merged in (a merge, a pull) that holds none of the session's own
+    recorded commits (`own`: a pull of its own pushed branch brings those back). `from`: `start` (the branch's tip
+    when the phase began, `stood`), `made`, or `upstream` (a commit from origin it took in later: merged, pulled or
+    rebased onto)."""
+    nots = "".join(f"^{c}\n" for c in sorted(outside))
+
+    def listed(stdin, *args):
+        r = subprocess.run(
+            ["git", "-C", at, "rev-list", *args, "--ignore-missing", "--stdin"],
+            input=stdin,
+            capture_output=True,
+            text=True,
+        )
+        return [line for line in r.stdout.splitlines() if line] if r.returncode == 0 else []
+
+    ours = [line.split() for line in listed(f"{tip}\n{nots}", "--first-parent", "--parents")]
+    first = (ours[-1][1] if len(ours[-1]) > 1 else None) if ours else tip
+    later = [made] if made and made != first else []
+    for c in ours:
+        for p in c[2:]:  # what a merge of the run's took in
+            theirs = not listed(f"{p}\n{nots}", "-n1")
+            if theirs and not (own and own & set(listed(f"{p}\n" + (f"^{first}\n" if first else "")))):
+                later.append(p)
+    best = first
+    for c in later:
+        if is_ancestor(at, c, tip) and (best is None or is_ancestor(at, best, c)):
+            best = c
+    if best is None or (made and best == made):
+        return best, "made"
+    return best, "start" if best == stood else "upstream"
+
+
+def overlay(at, a, start_tree, head):
+    """Tree `a` with what a checkout held uncommitted when the phase began (its tree then against its HEAD then)
+    laid over it: each such path as it stood then."""
+    left = changed_names(at, f"{head}^{{tree}}", start_tree)
+    if not left:
+        return a
+    env = {**os.environ, "GIT_INDEX_FILE": os.path.join(IDX, "overlay")}
+    git(at, "read-tree", a, env=env)
+    then = {}
+    for entry in git(at, "--literal-pathspecs", "ls-tree", "-r", "-z", start_tree, "--", *left).stdout.split("\0"):
+        if entry:
+            meta, _, path = entry.partition("\t")
+            mode, _, rest = meta.partition(" ")
+            then[path] = (mode, rest.split(" ")[-1])
+    info = "".join(f"{then[p][0]} {then[p][1]}\t{p}\0" if p in then else f"0 {'0' * 40}\t{p}\0" for p in left)
+    subprocess.run(["git", "-C", at, "update-index", "-z", "--index-info"], input=info, text=True, env=env)
+    return git(at, "write-tree", env=env).stdout.strip()
 
 
 def task_checkout(plan, start, end, at=lambda root: root):
