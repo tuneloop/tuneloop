@@ -1391,25 +1391,21 @@ fn convert_block(block: &Value) -> Option<Value> {
     }
 }
 
-/// A Responses file as an Anthropic `document`: by its bytes when they are a
-/// PDF, the one kind a document carries as bytes, or by its URL. An id in
-/// OpenAI's file store names a file only OpenAI can read.
+/// A Responses file as an Anthropic `document`, when it is a PDF's bytes: the
+/// one kind a document carries as bytes. An id in OpenAI's file store names a
+/// file only OpenAI can read. A URL says nothing of its file's type, while a
+/// document by URL must be a PDF, and Claude on Bedrock and Vertex takes no
+/// document by URL at all.
 fn document_block(part: &Value) -> Option<Value> {
-    let source = match (
-        part.get("file_data").and_then(Value::as_str),
-        part.get("file_url").and_then(Value::as_str),
-    ) {
-        (Some(data_url), _) => {
-            let (media_type, data) = data_url.strip_prefix("data:")?.split_once(";base64,")?;
-            if media_type != PDF {
-                return None;
-            }
-            json!({"type": "base64", "media_type": media_type, "data": data})
-        }
-        (None, Some(url)) => json!({"type": "url", "url": url}),
-        (None, None) => return None,
-    };
-    let mut document = json!({"type": "document", "source": source});
+    let data_url = part
+        .get("file_data")
+        .and_then(Value::as_str)
+        .filter(|data_url| holds_pdf(data_url))?;
+    let (media_type, data) = data_url.strip_prefix("data:")?.split_once(";base64,")?;
+    let mut document = json!({
+        "type": "document",
+        "source": {"type": "base64", "media_type": media_type, "data": data},
+    });
     if let Some(name) = part.get("filename").and_then(Value::as_str) {
         document["title"] = json!(name);
     }
@@ -3368,16 +3364,6 @@ mod tests {
         );
         assert!(t.dropped.is_empty(), "{:?}", t.dropped);
 
-        let by_url = translate(
-            &json!({"input": [{"role": "user", "content": [
-                {"type": "input_file", "file_url": "https://example.com/spec.pdf"}]}]})
-            .to_string(),
-        );
-        assert_eq!(
-            parse(&by_url)["messages"][0]["content"][0]["source"],
-            json!({"type": "url", "url": "https://example.com/spec.pdf"})
-        );
-
         let chat = responses_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
         assert_eq!(
             parse(&chat)["messages"][0]["content"],
@@ -3427,22 +3413,18 @@ mod tests {
         assert!(chat.dropped.is_empty(), "{:?}", chat.dropped);
     }
 
-    /// What a wire has no shape for is left out and named, never sent on as
-    /// text: an id in OpenAI's file store, which only OpenAI reads; a URL,
-    /// which chat completions has no part for; and a file that is not a PDF,
-    /// the one kind an Anthropic document carries as bytes and the one kind a
-    /// chat-completions file part takes at all.
+    /// A file that is not a PDF's bytes is left out and named on both wires,
+    /// never sent on as text. An Anthropic document and a chat-completions
+    /// file part take a PDF only. An id in OpenAI's file store is readable by
+    /// OpenAI alone. A URL says nothing of its file's type, and Claude on
+    /// Bedrock and Vertex takes no document by URL at all.
     #[test]
     fn a_file_a_wire_cannot_carry_is_named_not_stringified() {
-        let by_id = json!({"type": "input_file", "file_id": "file-abc123"});
-        let by_url = json!({"type": "input_file", "file_url": "https://example.com/spec.pdf"});
-        let not_pdf = json!({"type": "input_file", "filename": "notes.txt",
-            "file_data": "data:text/plain;base64,aGk="});
-        // The file, whether Anthropic carries it, whether chat does.
-        for (file, to_anthropic, to_chat) in [
-            (by_id, false, false),
-            (by_url, true, false),
-            (not_pdf, false, false),
+        for file in [
+            json!({"type": "input_file", "file_id": "file-abc123"}),
+            json!({"type": "input_file", "file_url": "https://example.com/spec.pdf"}),
+            json!({"type": "input_file", "filename": "notes.txt",
+                "file_data": "data:text/plain;base64,aGk="}),
         ] {
             let body = json!({"input": [
                 {"role": "user", "content": [{"type": "input_text", "text": "see"}, file]},
@@ -3459,28 +3441,22 @@ mod tests {
             let anthropic = translate(&body);
             let out = parse(&anthropic);
             let parts = |value: &Value| value.as_array().map_or(0, Vec::len);
-            let carried = if to_anthropic { 2 } else { 1 };
-            assert_eq!(parts(&out["messages"][0]["content"]), carried, "{file}");
+            assert_eq!(parts(&out["messages"][0]["content"]), 1, "{file}");
             assert_eq!(
                 parts(&out["messages"][2]["content"][0]["content"]),
-                carried,
+                1,
                 "{file}"
             );
-            assert_eq!(
-                named(&anthropic.dropped),
-                !to_anthropic,
-                "{file}: {:?}",
-                anthropic.dropped
-            );
+            assert!(named(&anthropic.dropped), "{file}: {:?}", anthropic.dropped);
 
             let chat = responses_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
             let out = parse(&chat);
             let messages = out["messages"].as_array().unwrap();
-            assert_eq!(messages[0]["content"].is_array(), to_chat, "{file}");
+            assert_eq!(messages[0]["content"], "see", "{file}");
             assert_eq!(messages[2]["content"], "PDF read successfully", "{file}");
-            // The file a tool read follows its result in a user message.
-            assert_eq!(messages.len(), if to_chat { 4 } else { 3 }, "{file}");
-            assert_eq!(named(&chat.dropped), !to_chat, "{file}: {:?}", chat.dropped);
+            // No user message after the result: nothing followed it there.
+            assert_eq!(messages.len(), 3, "{file}");
+            assert!(named(&chat.dropped), "{file}: {:?}", chat.dropped);
         }
     }
 
