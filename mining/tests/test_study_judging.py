@@ -63,6 +63,7 @@ def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1",
         "verifier/patches/patch-0.patch": blobs.put(PATCH.encode()),
         "verifier/patches/patch-1.patch": blobs.put(OTHER.encode()),
         "verifier/agent.patch": blobs.put(PATCH.encode()),
+        "verifier/bases.bundle": blobs.put(b"the bases the candidate made"),
     }
     session_doc = {"events": [{"kind": "user", "requestId": "r1", "text": "set x"}], "toolCalls": []}
     for s in sessions:
@@ -282,6 +283,9 @@ def test_a_comparison_is_judged_in_the_sessions_harness_layer_with_a_worktree_pe
         for k in ("a", "b")
         for i, base in ((0, "start"), (1, "b2"))
     ], "a worktree per place per side: the session's checkout at start, a worktree at the commit it was made at"
+    assert sb.files["/tmp/a-bases.bundle"] == b"the bases the candidate made"
+    fetched = next(i for i, c in enumerate(sb.commands) if "fetch -q /tmp/a-bases.bundle" in c)
+    assert fetched < sb.commands.index(worktrees[0]), "a base the candidate made is there before its worktree"
     assert sb.files["/tmp/a-1.patch"].decode() == OTHER
     md = sb.files["/judge/JUDGE.md"].decode()
     assert "whole coding session" in md and "/judge/a/place-1" in md and "D1" not in md

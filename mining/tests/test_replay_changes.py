@@ -205,3 +205,52 @@ def test_every_worktree_and_branch_the_candidate_changed_is_kept_each_labelled(s
 def test_a_candidate_that_changed_nothing_has_no_patches(sandbox, tmp_path):
     pick(sandbox, record(sandbox), tmp_path)
     assert patches(tmp_path) == []
+
+
+def test_branches_made_in_turn_in_one_worktree_are_a_patch_each_from_where_each_was_made(sandbox, tmp_path):
+    """As a session's reference reads them (the driver's `own_start`): stacked branches, one after another in one
+    worktree, are each their own place, and none holds another's commits. The base the candidate made (`one`'s tip)
+    goes into a bundle beside the patches, for the judge, whose sandbox lacks the candidate's commits."""
+    stood = record(sandbox)
+    wt = sandbox.parent / "stack"
+    git(sandbox, "worktree", "add", "-q", str(wt), "-b", "one", "main")
+    commit(wt, {"one.py": "one\n"}, "one")
+    one = git(wt, "rev-parse", "HEAD")
+    git(wt, "switch", "-q", "-c", "two")
+    commit(wt, {"two.py": "two\n"}, "two")
+    pick(sandbox, stood, tmp_path)
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in patches(tmp_path)] == [
+        {"checkout": str(wt), "branch": "two", "from": "made", "base": one, "files": ["two.py"]},
+        {
+            "checkout": None,
+            "branch": "one",
+            "from": "made",
+            "base": git(sandbox, "rev-parse", "main"),
+            "files": ["one.py"],
+        },
+    ]
+    heads = git(sandbox, "bundle", "list-heads", str(tmp_path / "verifier" / "bases.bundle"))
+    assert one in heads and git(sandbox, "rev-parse", "main") not in heads, "only the bases the candidate made"
+
+
+def test_a_worktree_removed_and_added_again_on_its_branch_is_diffed_from_where_the_branch_was_made(sandbox, tmp_path):
+    """The cleanup rule, then a review round (AL-217): the new worktree's HEAD reflog starts where the old one
+    ended; the branch's own reflog has where it was made."""
+    stood = record(sandbox)
+    wt = sandbox.parent / "fix"
+    git(sandbox, "worktree", "add", "-q", str(wt), "-b", "fix", "main")
+    commit(wt, {"m1.py": "m = 'one'\n"}, "first life")
+    git(sandbox, "worktree", "remove", str(wt))
+    git(sandbox, "worktree", "add", "-q", str(wt), "fix")
+    commit(wt, {"m2.py": "m = 'two'\n"}, "second life")
+    pick(sandbox, stood, tmp_path)
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in patches(tmp_path)] == [
+        {
+            "checkout": str(wt),
+            "branch": "fix",
+            "from": "made",
+            "base": git(sandbox, "rev-parse", "main"),
+            "files": ["m1.py", "m2.py"],
+        },
+    ]
+    assert not (tmp_path / "verifier" / "bases.bundle").exists(), "its base was there before the candidate"

@@ -1389,12 +1389,13 @@ export interface StudyFlag {
   lines?: number | null
 }
 
-/** One checkout's patch in a session's reference: where it was made and what it was diffed from. */
+/** One branch's patch in a session's reference (or a detached checkout's): where it is and what it was diffed from. */
 export interface StudyReferencePatch {
-  checkout: string
+  /** The checkout that has it at the end; null for a branch no checkout has. */
+  checkout: string | null
   branch: string | null
-  /** `start`: from where it stood when the session started; `made`: from the commit a worktree was made at. */
-  from: 'start' | 'made'
+  /** `start`: from its tip when the session started; `made`: from where it was made; `upstream`: from a commit from origin it took in. */
+  from: 'start' | 'made' | 'upstream'
   base: string | null
   files: string[]
   evidence: { kept: number | null; lines?: number; why?: string } | null

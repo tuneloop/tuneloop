@@ -187,7 +187,7 @@ def judge_md(name: str, *, home: dict, reference: dict, sides: dict[str, dict], 
 
 def side(read, task: ReplayTask, run: dict) -> dict:
     """What the judge gets of one run, from what it kept: {conversation, actions, outside, simulator, written:
-    {path: base64 | None}, places: [label], patches: {file: patch}}."""
+    {path: base64 | None}, places: [label], patches: {file: patch}, bases: the bundle of the bases it made}."""
     detail, kept = run.get("detail") or {}, run.get("blobs") or {}
     raw = read(kept["transcript"]) if kept.get("transcript") else None
     doc = json.loads(gzip.decompress(raw) if raw and raw[:2] == b"\x1f\x8b" else raw) if raw else None
@@ -209,6 +209,7 @@ def side(read, task: ReplayTask, run: dict) -> dict:
         "written": {p: stored.get(p) for p in paths},
         "places": places,
         "patches": patches,
+        "bases": files.get("bases.bundle") or b"",
     }
 
 
@@ -223,15 +224,23 @@ def home_of(sb, task: ReplayTask) -> dict:
 
 def prepare(sb, home: str, sides: dict[str, dict]) -> dict[str, str]:
     """A worktree per place of each side, made where its patch was diffed from (`start` for the session's checkout as
-    it started; else the commit a worktree or branch was made at, or a branch's old tip, when the repo holds it) with
-    the patch applied, and each side's files written outside the checkouts under its `written/`. A note per side
-    whose patches did not all apply."""
+    it started; else its `base`, when the repo holds it: the bases the side's candidate made come in from its bundle
+    first) with the patch applied, and each side's files written outside the checkouts under its `written/`. A note
+    per side whose patches did not all apply."""
     q = shlex.quote(home)
     ignored = sb.exec(f"git -C {q} ls-files --others --ignored --exclude-standard --directory", timeout=120).stdout
     linked = [d.rstrip("/") for d in ignored.splitlines() if d.rstrip("/").split("/")[-1] in pairwise.LINKED]
     notes = {}
     for key, s in sides.items():
         failed = []
+        if s.get("bases"):  # a stacked branch's base is a commit the candidate made, which this sandbox lacks
+            sb.put(f"/tmp/{key}-bases.bundle", s["bases"])
+            got = sb.exec(
+                f"git -C {q} fetch -q /tmp/{key}-bases.bundle 'refs/tuneloop/bases/*:refs/tuneloop/{key}/bases/*'",
+                timeout=300,
+            )
+            if got.code != 0:
+                failed.append(f"its bases ({got.stderr.strip()[-160:] or 'see git'})")
         for i, p in enumerate(s["places"]):
             base = "start"
             if not (p.get("from") == "start" and p.get("checkout") == home) and p.get("base"):

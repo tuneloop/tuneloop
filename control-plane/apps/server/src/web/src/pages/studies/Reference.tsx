@@ -194,19 +194,28 @@ function Patch({
     }
   }, [study, session, n])
   const base = p.base ? p.base.slice(0, 9) : 'an unknown commit'
-  const from = p.from === 'made' ? `a worktree made at ${base}` : `from where the session started, at ${base}`
+  const from =
+    p.from === 'made'
+      ? `${p.branch ? 'a branch' : 'a worktree'} made at ${base}`
+      : p.from === 'upstream'
+        ? `from ${base}, the newest commit from origin it took in`
+        : `from where the session started, at ${base}`
   const landed = landedText(p.evidence)
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[13px]">
-        <span className="font-mono text-[12.5px] font-medium">{p.checkout}</span>
+        <span className="font-mono text-[12.5px] font-medium">{p.checkout ?? `branch ${p.branch ?? '?'}`}</span>
         <span className="text-muted-fg">
-          {p.branch ? (
-            <>
-              on <span className="font-mono text-[12px]">{p.branch}</span> ·{' '}
-            </>
+          {p.checkout !== null ? (
+            p.branch ? (
+              <>
+                on <span className="font-mono text-[12px]">{p.branch}</span> ·{' '}
+              </>
+            ) : (
+              'detached · '
+            )
           ) : (
-            'detached · '
+            'no checkout has it · '
           )}
           {from} · {plural(p.files.length, 'file')}
           {landed ? ` · ${landed}` : ''}

@@ -130,17 +130,21 @@ export interface StudyFlag {
 }
 
 /**
- * One checkout's patch in a session's reference: where it was made and what
- * it was diffed from. The patch itself is read by itself, by its place.
+ * One branch's patch in a session's reference (or a detached checkout's):
+ * where it is and what it was diffed from. The patch itself is read by
+ * itself, by its place.
  */
 export interface StudyReferencePatch {
-  /** The checkout, as on the developer's machine: where the session started, or a worktree it worked in. */
-  checkout: string
-  /** Its branch when the replay ended (or when last changed, for a worktree removed); null when detached. */
+  /** The checkout that has it when the replay ended, as on the developer's machine; null for a branch none has. */
+  checkout: string | null
+  /** The branch; null for a checkout with a detached HEAD. */
   branch: string | null
-  /** `start`: diffed from where it stood when the session started; `made`: from the commit a worktree was made at. */
-  from: 'start' | 'made'
-  /** That commit: its HEAD at the session's start, or the commit the worktree was made at. */
+  /**
+   * Where the session's own commits on it begin: `start`, its tip when the session started; `made`, the commit it
+   * was made at; `upstream`, a commit from origin it took in later (a merge, a pull or a rebase).
+   */
+  from: 'start' | 'made' | 'upstream'
+  /** That commit. */
   base: string | null
   files: string[]
   /** How much of the patch a commit also holds (`kept` of `lines`), or why that couldn't be checked. */
@@ -960,9 +964,9 @@ export async function studyRunBlobDigest(db: DB, orgId: string, id: string, name
 /** What the mining service's prep keeps in `session_prep.reference` (`study/prep.py`). */
 interface StoredReference {
   patches?: Array<{
-    checkout: string
+    checkout: string | null
     branch?: string | null
-    from: 'start' | 'made'
+    from: 'start' | 'made' | 'upstream'
     base?: string | null
     files?: string[]
     evidence?: StudyReferencePatch['evidence']
