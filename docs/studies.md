@@ -322,6 +322,32 @@ and freeze stages.
 - These stages stay in the code for the Benchmarks tab, which keeps working
   as it does. Nothing is deleted here.
 
+### The session's title
+
+A kept session gets a short title (AL-216), written by the mining model. It
+is shown on every page that shows the session: the Sessions list and drawer,
+and the study, session and run pages.
+
+- **Its own claim in the mining worker** (`title_one`), not part of the prep.
+  So a title shows up before the snapshot and the reference are done, a
+  failed prep doesn't leave the session untitled, and the sessions of studies
+  that have already ended get titled too. It claims a session some study
+  kept, the newest study first, in an organization that has chosen its
+  mining model. It is tried up to three times.
+- **What the model reads:** the session's conversation from its main
+  thread's first turn (`decisions.conversation`), each agent reply cut to
+  600 characters and the whole cut in the middle to 12,000. One low-effort
+  call (`titles.of_session`), with the prompt the Benchmarks tab's task
+  titles use, reworded for a whole session.
+- **Kept in `session_titles`** (migration 052), beside `sessions`, since the
+  gateway's rebuild owns that row. The row is also the claim: its `title` is
+  null while a try is under way. `produced_by` names the prompt's version.
+- **Read through `sessionTitle`** (`store/sessions.ts`): the title, else the
+  first prompt. Every reader also returns `firstPrompt`, which the pages show
+  on hover. The Sessions search matches either.
+- **Not done:** sessions no study kept get no title; a session still going
+  when it was titled keeps that title.
+
 ## The cost estimate
 
 The dialog shows it before anything is made:
@@ -405,7 +431,8 @@ Every query is scoped by organization. Making and cancelling a study need
   - the study;
   - its configs, each with its served id, its label, and the model each
     entry took;
-  - its kept sessions, each with title (`first_prompt`), harness, repo,
+  - its kept sessions, each with its title (its first prompt until one is
+    written, "The session's title") and first prompt, harness, repo,
     start, turns, touched turns, its reference in brief (checkouts changed,
     files across them, why it's empty, and each flag's kind and why; null
     until a prep makes one)
