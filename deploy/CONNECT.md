@@ -280,8 +280,14 @@ Add a provider to `~/.config/opencode/opencode.jsonc`:
         "apiKey": "{env:TUNELOOP_API_KEY}"
       },
       "models": {
-        "tuneloop-auto": { "name": "auto", "reasoning": true, "limit": { "context": 200000, "output": 32000 } },
-        "bedrock/claude-opus-5-5": { "reasoning": true, "limit": { "context": 1000000, "output": 32000 } }
+        "tuneloop-auto": {
+          "name": "auto", "reasoning": true, "limit": { "context": 200000, "output": 32000 },
+          "modalities": { "input": ["text", "image"], "output": ["text"] }
+        },
+        "bedrock/claude-opus-5-5": {
+          "reasoning": true, "limit": { "context": 1000000, "output": 32000 },
+          "modalities": { "input": ["text", "image"], "output": ["text"] }
+        }
       }
     }
   }
@@ -296,14 +302,34 @@ clients.
 opencode only offers what the config names, so the `models` block is the whole
 picker. Give each model `reasoning: true` so `--variant` (effort) is offered, and
 a `limit`, which opencode otherwise takes as zero. Every id the gateway serves
-works. To generate the full block rather than maintaining it by hand:
+works.
+
+Also give each model that reads images
+`"modalities": { "input": ["text", "image"], "output": ["text"] }`. A model
+opencode doesn't know from models.dev, which is every model under a provider of
+your own, is text-only unless its config says otherwise. opencode then swaps an
+image you attach for "ERROR: Cannot read image (this model does not support
+image input)" before the request leaves your machine, so the gateway never sees
+the image. Images a tool reads, such as a screenshot opened with Read, reach the
+model either way. Leave the field off a text-only model like GLM 5.3. The
+gateway passes a named model the image as sent, and GLM 5.3 answers as if
+there were no image, which is worse than opencode's error. Leave `pdf` out too:
+the gateway drops a PDF when it translates a Responses request to Messages.
+
+To generate the full block rather than maintaining it by hand:
 
 ```bash
 curl -s https://gateway-int.tuneloop.io/v1/models \
   -H "authorization: Bearer $TUNELOOP_API_KEY" \
   | python3 -c 'import sys,json
+text_only = ("glm-5.3",)  # declared `supports_vision: false` in crates/core/data/providers.json
 models = sorted({m["id"].removesuffix("[1m]") for m in json.load(sys.stdin)["data"]})
-print(",\n".join("        \"%s\": {\"reasoning\": true, \"limit\": {\"context\": 200000, \"output\": 32000}}" % m for m in models))'
+def entry(m):
+    e = {"reasoning": True, "limit": {"context": 200000, "output": 32000}}
+    if not m.endswith(text_only):
+        e["modalities"] = {"input": ["text", "image"], "output": ["text"]}
+    return "        %s: %s" % (json.dumps(m), json.dumps(e))
+print(",\n".join(entry(m) for m in models))'
 ```
 
 opencode sends its session id on every request (`x-session-id`), so auto routing
