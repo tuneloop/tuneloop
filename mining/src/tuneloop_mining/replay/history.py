@@ -21,10 +21,11 @@ from ..session import attachments, strip_reminders, unwrap_mid_turn
 # A user message the harness wrote, not the developer (enterprise's `mine/transcript._SYNTHETIC`). Each marker
 # opens the message: a text-history replay's first message quotes the whole earlier session, slash commands and
 # rejected calls included, and is still the message the cell sent. "Tool loaded." is Claude Code's whole text
-# beside a ToolSearch result.
+# beside a ToolSearch result; "[Image: original WxH, displayed at WxH. …]" its note beside a Read of an image.
 _SYNTHETIC = re.compile(
     r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
-    r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$",
+    r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$"
+    r"|^\[Image: original \d+x\d+, displayed at \d+x\d+\.",
     re.I,
 )
 

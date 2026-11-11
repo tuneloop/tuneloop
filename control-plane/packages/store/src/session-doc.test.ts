@@ -500,6 +500,33 @@ describe('edits', () => {
     expect(edits.map((e) => e.userTurn)).toEqual([0])
   })
 
+  it("an edit after reading an image links back to the prompt, not to Claude Code's note on the image", () => {
+    const note =
+      '[Image: original 2284x1100, displayed at 2000x963. Multiply coordinates by 1.14 to map to original image.]'
+    const read: SessionEvent = {
+      kind: 'user',
+      ts: at(2),
+      isSidechain: false,
+      text: note,
+      blocks: [
+        { type: 'tool_result', toolUseId: 'rd', isError: false, content: [{ type: 'image' }] },
+        { type: 'text', text: note },
+      ],
+    }
+    const edits = fileChanges(
+      doc(
+        [
+          user('bump x', 0),
+          assistant([{ type: 'tool_use', id: 'rd', name: 'Read', input: {} }], 1),
+          read,
+          assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 3),
+        ],
+        [edit],
+      ),
+    )
+    expect(edits.map((e) => e.userTurn)).toEqual([0])
+  })
+
   it('an edit links back to a prompt Claude Code sent in one message with its own blocks', () => {
     const batched: SessionEvent = {
       kind: 'user',

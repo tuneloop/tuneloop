@@ -395,7 +395,8 @@ pub fn strip_reminders(text: &str) -> String {
 /// port matched a command tag or a refused tool's text anywhere, so a
 /// developer who pasted a transcript, or asked about one of the markers, had
 /// their ask dropped as machinery. "Tool loaded." is Claude Code's whole text
-/// beside a ToolSearch result, so it must be the whole block.
+/// beside a ToolSearch result, so it must be the whole block. "[Image:
+/// original WxH, displayed at WxH. …]" is its note beside a Read of an image.
 ///
 /// This is the complement of the harness list in turn detection, not a
 /// duplicate of it: that one drops whole API calls that are not turns, this one
@@ -411,7 +412,7 @@ pub fn is_synthetic(text: &str) -> bool {
     SYNTHETIC
         .get_or_init(|| {
             Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\.",
             )
             .expect("literal pattern")
         })
@@ -1231,6 +1232,8 @@ mod tests {
             "<system-reminder>The task list changed.</system-reminder>",
             "[Request interrupted by user for tool use]",
             "Base directory for this skill: /x/pr",
+            // Claude Code's note beside a Read of an image (11-11)
+            "[Image: original 2284x1100, displayed at 2000x963. Multiply coordinates by 1.14 to map to original image.]",
         ] {
             let body = serde_json::json!({"messages": [
                 {"role": "user", "content": "fix the build"},

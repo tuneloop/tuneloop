@@ -395,7 +395,7 @@ function buildTranscriptCore(session: SessionDoc): {
 // start: a prompt that quotes one is still the developer's. "Tool loaded." is
 // Claude Code's whole text beside a ToolSearch result.
 const SYNTHETIC_USER_RE =
-  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$/i
+  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\./i
 
 /**
  * Whether one of a user message's text blocks is the developer's. Each is
