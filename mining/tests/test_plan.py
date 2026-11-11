@@ -1025,3 +1025,63 @@ def test_a_whole_session_leaves_out_the_codex_calls_its_replay_cant_take_and_run
     assert [s["command"] for s in p["task"]] == ["ls", "make"]
     assert [(s["tool"], s["turn"]) for s in p["skipped"]] == [("exec_command", 1), ("exec", 1)]
     assert "computes its input" in p["skipped"][0]["why"] and "input" in p["skipped"][1]["why"]
+
+
+def test_another_repo_is_a_checkout_of_its_own_reset_where_its_reads_fit_and_its_fetches_are_left_out(tmp_path):
+    """AL-223: the session's other repo (`start.others`) is a checkout, reset to the commit the session's reads of it
+    fit (here older than its default branch at the start, which is then `assumed`), which the replay then needs. A
+    fetch, pull or push there would take the start repo's branches, so it is left out and listed; one in the start's
+    repo is taken offline as ever."""
+    (tmp_path / "r").mkdir()
+    (tmp_path / "w").mkdir()
+    repo, commits = tiny_repo(tmp_path / "r")
+    web, web_commits = tiny_repo(tmp_path / "w")
+    iso = lambda day: datetime.fromtimestamp(DAY(day), UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")  # noqa: E731
+    calls = [
+        {"id": "c1", "name": "Read", "action": "file_read", "input": {"file_path": "/w/a.py"}}
+        | {"result": {"raw": "1\tx = 'v1'\n"}, "ts": iso(6)},
+        {"id": "c2", "name": "Bash", "action": "shell", "input": {"command": "cd /w && git fetch -q origin"}}
+        | {"result": {"raw": ""}, "ts": iso(6.1)},
+        {"id": "c3", "name": "Bash", "action": "shell", "input": {"command": "git fetch -q origin"}}
+        | {"result": {"raw": ""}, "ts": iso(6.2)},
+    ]
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": iso(6),
+            "git": {},
+            "project": {},
+            "events": [{"kind": "user", "requestId": "r1", "ts": iso(6), "blocks": []}]
+            + [{"kind": "assistant", "ts": c["ts"], "blocks": [{"type": "tool_use", "id": c["id"]}]} for c in calls],
+            "toolCalls": calls,
+        }
+    )
+    other = Checkout(
+        path="/w",
+        cwd="/w",
+        repo="acme/w",
+        commit=web_commits[2],
+        branch="main",
+        home=None,
+        how="main when the session started",
+        guessed=True,
+        mirror=web,
+    )
+    p = plan.build_plan(
+        doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[2]), skip=True, reference=True, others=[other]
+    )
+    assert p["checkouts"][1] == {
+        "path": "/w",
+        "repo": "acme/w",
+        "remove": False,
+        "reset_to": web_commits[0],
+        "assumed": web_commits[2],
+        "empty": False,
+        "needs": [web_commits[0]],
+    }
+    assert [(s["tool"], s["kind"]) for s in p["task"]] == [("Read", "read"), ("Bash", "skip"), ("Bash", "shell")]
+    assert p["task"][2].get("fetch") is True
+    assert p["skipped"] == [
+        {"turn": 1, "agent": "main", "tool": "Bash", "why": "a fetch, pull or push in acme/w, another repo"}
+    ]

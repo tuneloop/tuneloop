@@ -521,6 +521,23 @@ def _shell(call: Call, ctx: Context) -> dict:
     return step
 
 
+def _remote_git_in(step: dict, call: Call, others: list, home: str | None) -> str | None:
+    """The other repo (`owner/name`) a fetch, pull or push step works in, by its command (a `cd` there, `git -C`)
+    or its working directory; None for any other step, or one in the start's repo."""
+    if not others or step.get("kind") != "shell":
+        return None
+    cmd = step.get("command") or ""
+    if not (step.get("fetch") or step.get("fast_forward") or OFFLINE_PUSH in cmd):
+        return None
+    text = command_of(call) + " " + (_workdir(call) or "")
+    if home:
+        text = re.sub(r"(?<![\w/])(~|\$HOME|\$\{HOME\})(?=/)", home, text)
+    for o in others:
+        if re.search(re.escape(o.path.rstrip("/")) + r"(?:/|\s|$|['\";&|)])", text):
+            return o.repo
+    return None
+
+
 def committed(cmd: str, result: str, repo: Mirror | None) -> str | None:
     """The commit a line's one `git commit` made, as its output shows it: the commit's own `[branch sha]` line, or the
     first line of a `git log` of HEAD after it (`git commit -q … && git log --oneline -1`), in the same repo, with
@@ -1054,7 +1071,9 @@ def _typed(call: Call) -> bool:
 _ISOLATED_WHY = "a subagent in a worktree of its own, which the wire doesn't place"
 
 
-def build_plan(doc, span, start, checks: bool = False, skip: bool = False, reference: bool = False) -> dict:
+def build_plan(
+    doc, span, start, checks: bool = False, skip: bool = False, reference: bool = False, others: list = ()
+) -> dict:
     """The driver's plans for a task (`session.Span`) from where its session
     started (`start.Checkout`): the checkout, the steps before the task and
     the task's own, and the commits the sandbox needs beyond the session
@@ -1069,7 +1088,14 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
     With `reference` (a session's reference: its own calls, replayed, not a
     candidate's start) origin is where it stood at each call: a fetch, a
     pull's fast-forward and a branch its output showed are never clamped to
-    the task's start, and their commits are in `needs`."""
+    the task's start, and their commits are in `needs`.
+
+    `others` are the session's other repos (`start.others`, AL-223), each a
+    checkout of its own, reset to where it stood: its start, unless the
+    session's own reads of it fit another commit (the first of its anchors,
+    over all the steps), which is then in its `needs`. What fetches, pulls
+    and pushes take is the start's mirror's, so one whose command or working
+    directory is in another repo is left out (`skipped`)."""
     if span.isolated:
         return {"drop": _ISOLATED_WHY}
     # Subagents in worktrees of their own: their edits never touched the session's checkout.
@@ -1108,6 +1134,7 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
     turn = lambda ts: sum(1 for t in openings if ts is not None and t <= ts)
 
     taken: set[str] = set()
+    elsewhere: list[dict] = []  # fetches, pulls and pushes in another repo: left out
 
     def steps(calls, first):
         out = []
@@ -1118,6 +1145,9 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
             if program:
                 taken.add(program)
             body = _program(doc, program, ctx) if program else step_of(c, ctx, checks)
+            if not program and (repo := _remote_git_in(body, c, others, start.home)):
+                body = {"kind": "skip", "why": f"a fetch, pull or push in {repo}, another repo"}
+                elsewhere.append({"turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "why": body["why"]})
             if not program and c.action == "shell" and (shows := shown_refs(command_of(c), c.result, ctx.repo)):
                 body["shows"] = shows  # whatever became of the step: what its output says is evidence still
             out.append(
@@ -1136,6 +1166,7 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
     task = steps([c for c in span.task if not gone(c)], len(before))
     cap_timeouts(before)
     cap_timeouts(task)
+    skipped += elsewhere
 
     entry = {"path": start.path, "repo": start.repo, "remove": False, "reset_to": start.commit, "empty": False}
     started = unix(doc.doc.get("startedAt")) or span.start
@@ -1169,8 +1200,17 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
             needs.add(full)
     needs |= _fetch_tips(before + task, start.mirror, span.start, clamp=not reference)
     needs |= _branch_refs(before, task, start.mirror, clamp)
+    roots = [start.path, *(o.path for o in others)]
+    entries = [entry]
+    for o in others:
+        other = {"path": o.path, "repo": o.repo, "remove": False, "reset_to": o.commit, "empty": False, "needs": []}
+        if (found := anchors(o.mirror, probes(before + task, o.path, roots), o.commit, started)) and found[0][
+            1
+        ] != o.commit:
+            other.update(assumed=o.commit, reset_to=found[0][1], needs=[found[0][1]])
+        entries.append(other)
     return {
-        "checkouts": [entry],
+        "checkouts": entries,
         "before": before,
         "task": task,
         "cwd": start.cwd,

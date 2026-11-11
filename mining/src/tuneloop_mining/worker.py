@@ -77,7 +77,7 @@ from .replay import task as replay_task
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
 from .spec import SPEC_VERSION, Provenance, Reference, load_spec
-from .start import StartError, home_of, resolve
+from .start import StartError, home_of, others, resolve
 from .study import db as study_db
 from .study import decisions as study_decisions
 from .study import pick as study_pick
@@ -195,12 +195,16 @@ def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
     )
 
 
-def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str]) -> str:
+def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str], others=(), started=None) -> str:
     """A session snapshot is the provider's own: another provider, or another
-    Modal workspace, can't start it."""
+    Modal workspace, can't start it. The session's other repos (AL-223) are
+    part of it too, each where its branches stood; with none, the key is the
+    one a snapshot of the start alone always had."""
     made_by = [setup.provider, setup.modal_token_id or ""] if setup else []
-    body = json.dumps([made_by, base, start.repo, start.path, start.commit, sorted(tips.items()), image.RECIPE_VERSION])
-    return hashlib.sha256(body.encode()).hexdigest()[:24]
+    parts = [made_by, base, start.repo, start.path, start.commit, sorted(tips.items()), image.RECIPE_VERSION]
+    for o in others:
+        parts.append([o.repo, o.path, o.commit, sorted(image.tips_at(o.mirror, started).items())])
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
 
 
 def snapshot_one(
@@ -304,7 +308,7 @@ def snapshot_one(
 
 
 def _session_snapshot(
-    conn, org_id, session_id, provider_name, provider, base, start, started, key
+    conn, org_id, session_id, provider_name, provider, base, start, started, key, others=()
 ) -> tuple[str, str | list[str] | None]:
     """The session's snapshot, made now if no one has: `("ok", ref)`;
     `("waiting", None)` while another worker makes it; `("failed", reasons)`
@@ -313,7 +317,7 @@ def _session_snapshot(
     held = db.session_snapshot(conn, org_id, key)
     if held and held[0] == "ok":
         return "ok", held[1]
-    checkouts = [{"path": start.path, "repo": start.repo, "commit": start.commit}]
+    checkouts = [{"path": c.path, "repo": c.repo, "commit": c.commit} for c in [start, *others]]
     if not db.claim_session_snapshot(conn, org_id, key, session_id, provider_name, checkouts):
         held = db.session_snapshot(conn, org_id, key)
         if held and held[0] == "ok":
@@ -323,7 +327,9 @@ def _session_snapshot(
         return "waiting", None
     t0 = time.time()
     try:
-        ref, made = image.session_snapshot(provider, base, start, started, labels={"tuneloop.dev/org": org_id})
+        ref, made = image.session_snapshot(
+            provider, base, start, started, labels={"tuneloop.dev/org": org_id}, others=list(others)
+        )
     except Exception as e:
         db.finish_session_snapshot(
             conn,
@@ -389,7 +395,10 @@ def prep_one(
         cand = study_prep.candidate(doc, openings, job.session_id)
         started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None)
         github.sync(job.org_id)
-        start = resolve(doc, Mirrors(settings.mirror_dir, job.org_id, github.token(job.org_id)), started)
+        mirrors = Mirrors(settings.mirror_dir, job.org_id, github.token(job.org_id))
+        start = resolve(doc, mirrors, started)
+        # The session's other repos, each a checkout of its own (AL-223).
+        elsewhere = others(doc, start, mirrors, started)
     except (SpanError, StartError) as e:
         return fail(str(e))
     except Exception as e:  # one session's failure is reported, not the end of the others
@@ -400,10 +409,19 @@ def prep_one(
         provider = provider_of(setup, key)
         base = (setup.base_image if setup else None) or settings.base_image
         tips = image.tips_at(start.mirror, started)
-        session_key = _session_key(setup, base, start, tips)
+        session_key = _session_key(setup, base, start, tips, elsewhere.checkouts, started)
         try:
             made, ref = _session_snapshot(
-                conn, job.org_id, job.session_id, setup.provider, provider, base, start, started, session_key
+                conn,
+                job.org_id,
+                job.session_id,
+                setup.provider,
+                provider,
+                base,
+                start,
+                started,
+                session_key,
+                elsewhere.checkouts,
             )
         except Exception as e:
             return fail(f"its session's snapshot could not be made: {type(e).__name__}: {e}")
@@ -413,7 +431,7 @@ def prep_one(
         if made == "failed":
             return fail(f"its session's snapshot could not be made: {'; '.join(ref)}")
 
-        snap = study_prep.snapshot_of(doc, session_key, start.repo, start.path)
+        snap = study_prep.snapshot_of(doc, session_key, start.repo, start.path, elsewhere.checkouts)
         # Trees only, which a partial clone holds whole: nothing is fetched.
         present = lambda base, rel: bool(start.mirror.git("ls-tree", base, "--", rel).strip())  # noqa: E731
         model = model_of(setup, key, settings, None)
@@ -440,6 +458,7 @@ def prep_one(
             start={"path": start.path, "repo": start.repo, "commit": start.commit},
             started=started,
             blobs=blobs,
+            others=elsewhere.checkouts,
         )
         study_prep.attachments(doc, sandbox, host, lambda rid: db.request_body(conn, job.org_id, rid, blobs), blobs)
         reference = study_prep.reference(
@@ -452,6 +471,7 @@ def prep_one(
             have=[start.commit, *tips.values()],
             blobs=blobs,
             labels={"tuneloop.dev/org": job.org_id},
+            others=elsewhere,
         )
         decided = study_decisions.extract(model, raw, cand.first_request_id)
     except snapshot.RunError as e:

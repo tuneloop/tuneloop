@@ -188,7 +188,7 @@ def halves(
         else None,
         "cwd": state.get("cwd") or (raw.get("project") or {}).get("cwd") or root,
         "checkouts": [
-            {"path": p, "repo": spec.repo, "base": c.get("base") or start.get("commit")}
+            {"path": p, "repo": c.get("repo") or spec.repo, "base": c.get("base") or start.get("commit")}
             for p, c in sorted(checkouts.items(), key=lambda kv: (kv[0] != root, kv[0]))
         ],
         "started": summary.get("started"),  # the checkouts' history stops here
