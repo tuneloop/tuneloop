@@ -101,24 +101,22 @@ def run(
     timeout: int = 3 * 3600,
     labels: dict[str, str] | None = None,
     task_image: bool = True,
-    packs: dict[str, bytes] | None = None,
 ) -> dict:
     """Both phases in one sandbox, the snapshot between them. With no
     `task_image` (a whole session, whose image is its session snapshot) there
-    is no snapshot, and `ref` is None. `pack` goes into the task's checkout;
-    `packs` ({checkout: pack}) into the session's other repos (AL-223)."""
+    is no snapshot, and `ref` is None."""
     t0 = time.time()
     env = {"HOME": plan["user_home"]} if plan.get("user_home") else None
     box = provider.start(session_ref, network=False, limits=Limits(timeout_s=timeout), labels=labels)
     try:
         _setup(box)
-        for i, (where, data) in enumerate([(plan["task_checkout"], pack), *(packs or {}).items()]):
-            if not data:
-                continue
-            box.put(f"/rerun/needs-{i}.pack", data)
-            got = box.exec(f"cd {shlex.quote(where)} && git index-pack --stdin < /rerun/needs-{i}.pack", timeout=600)
+        if pack:
+            box.put("/rerun/needs.pack", pack)
+            got = box.exec(
+                f"cd {shlex.quote(plan['task_checkout'])} && git index-pack --stdin < /rerun/needs.pack", timeout=600
+            )
             if got.code != 0:
-                raise RunError(f"the commits the replay needs would not go in {where}: {got.stderr[-300:]}")
+                raise RunError(f"the commits the replay needs would not go in: {got.stderr[-300:]}")
         ran, before = _phase(box, plan, "before", plan["cwd"], env, timeout)
         if ran.code != 0 or "before.json" not in before:
             raise RunError(f"the driver failed before the task: {(ran.stderr or ran.stdout)[-400:]}")

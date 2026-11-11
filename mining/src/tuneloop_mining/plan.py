@@ -29,6 +29,7 @@ shows it.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shlex
@@ -521,46 +522,40 @@ def _shell(call: Call, ctx: Context) -> dict:
     return step
 
 
+def anchored(doc, span, start, others: list) -> list:
+    """The session's other repos (`start.others`), each at the commit the session's own reads of it fit: the first
+    of its anchors over all the span's calls, where the guess (its default branch when the session started) was not
+    it, as when the developer's copy was behind. Decided before the session snapshot is made, so the snapshot, the
+    reference and every run start each repo there alike."""
+    if not others:
+        return list(others)
+    ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
+    steps = [step_of(c, ctx) for c in span.before + span.task if not c.parent]
+    roots = [start.path, *(o.path for o in others)]
+    started = unix(doc.doc.get("startedAt")) or span.start
+    out = []
+    for o in others:
+        found = anchors(o.mirror, probes(steps, o.path, roots), o.commit, started)
+        if found and found[0][1] != o.commit:
+            how = f"where the session's reads of it fit (not {o.how})"
+            o = dataclasses.replace(o, commit=found[0][1], how=how)
+        out.append(o)
+    return out
+
+
 def _remote_git_in(step: dict, call: Call, others: list, home: str | None, cwd: str) -> str | None:
-    """The other repo (`owner/name`) a fetch, pull or push step works in: where its git runs (`_remote_git_dirs`),
+    """The other repo (`owner/name`) a fetch, pull or push step works in: where its git runs (`rules.folders`),
     from the call's working directory, else the session's; None for any other step, or one in the start's repo."""
     if not others or step.get("kind") != "shell":
         return None
     if not (step.get("fetch") or step.get("fast_forward") or OFFLINE_PUSH in (step.get("command") or "")):
         return None
-    for d in _remote_git_dirs(command_of(call), _workdir(call) or cwd, home):
+    remote = {"git fetch", "git pull", "git push"}
+    for d in (d for what, d in rules.folders(command_of(call), _workdir(call) or cwd, home) if what in remote):
         for o in others:
             if d == o.path.rstrip("/") or d.startswith(o.path.rstrip("/") + "/"):
                 return o.repo
     return None
-
-
-_GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
-
-
-def _remote_git_dirs(cmd: str, here: str, home: str | None) -> list[str]:
-    """The folders a line's `git fetch`, `git pull` and `git push` run in: each one's own `-C`, from where the `cd`s
-    before it on the line went, from `here`."""
-    out = []
-    for seg in segments(cmd):
-        w = rules.words(seg)
-        if w[:1] in (["cd"], ["pushd"]) and len(w) > 1 and w[1] != "-":
-            here = _resolved(w[1], here, home)
-        elif w[:1] == ["git"]:
-            at, i = here, 1
-            while i < len(w) and w[i].startswith("-"):
-                if w[i] == "-C" and i + 1 < len(w):
-                    at = _resolved(w[i + 1], at, home)
-                i += 2 if w[i] in _GIT_TAKES_VALUE else 1
-            if i < len(w) and w[i] in ("fetch", "pull", "push"):
-                out.append(at)
-    return out
-
-
-def _resolved(path: str, here: str, home: str | None) -> str:
-    if home:
-        path = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", home, path)
-    return os.path.normpath(os.path.join(here, path))
 
 
 def committed(cmd: str, result: str, repo: Mirror | None) -> str | None:
@@ -1115,10 +1110,8 @@ def build_plan(
     pull's fast-forward and a branch its output showed are never clamped to
     the task's start, and their commits are in `needs`.
 
-    `others` are the session's other repos (`start.others`, AL-223), each a
-    checkout of its own, reset to where it stood: its start, unless the
-    session's own reads of it fit another commit (the first of its anchors,
-    over all the steps), which is then in its `needs`. What fetches, pulls
+    `others` are the session's other repos (`start.others`, AL-223, then
+    `anchored`), each a checkout of its own, reset to its commit. What fetches, pulls
     and pushes take is the start's mirror's, so one that runs in another
     repo (by its `-C`, the line's `cd`s, its working directory) is left out
     (`skipped`)."""
@@ -1226,15 +1219,8 @@ def build_plan(
             needs.add(full)
     needs |= _fetch_tips(before + task, start.mirror, span.start, clamp=not reference)
     needs |= _branch_refs(before, task, start.mirror, clamp)
-    roots = [start.path, *(o.path for o in others)]
     entries = [entry]
-    for o in others:
-        other = {"path": o.path, "repo": o.repo, "remove": False, "reset_to": o.commit, "empty": False, "needs": []}
-        if (found := anchors(o.mirror, probes(before + task, o.path, roots), o.commit, started)) and found[0][
-            1
-        ] != o.commit:
-            other.update(assumed=o.commit, reset_to=found[0][1], needs=[found[0][1]])
-        entries.append(other)
+    entries += [{"path": o.path, "repo": o.repo, "remove": False, "reset_to": o.commit, "empty": False} for o in others]
     return {
         "checkouts": entries,
         "before": before,

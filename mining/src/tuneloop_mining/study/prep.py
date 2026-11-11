@@ -127,8 +127,9 @@ def reference(
     landing evidence, and how much of what its branches on GitHub changed
     it holds (`snapshot.coverage`, flagged `uncovered` when too little).
     `have` are the commits the snapshot holds of the start's repo. `others`
-    (AL-223) are the session's other repos: each a checkout the replay has,
-    whose patches are checked against its own mirror; a folder the session
+    (AL-223) are the session's other repos, each a checkout the replay has
+    at its commit (`plan.anchored`, as the snapshot was made), whose
+    patches are checked against its own mirror; a folder the session
     ran git in that no mirror holds is flagged `unmirrored_repo`. Raises
     `snapshot.RunError` when the run doesn't finish."""
     others = others or Others([], [])
@@ -137,11 +138,7 @@ def reference(
     if plan.get("drop"):
         raise SpanError(plan["drop"])
     pack = image.needs_pack(start.mirror, plan["needs"], have=have)
-    packs = {}
-    for o, entry in zip(others.checkouts, plan["checkouts"][1:], strict=True):
-        if entry["needs"] and (data := image.needs_pack(o.mirror, entry["needs"], have=held_of(o, plan["started"]))):
-            packs[o.path] = data
-    ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False, packs=packs)
+    ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False)
     ended = max((t for st in plan["task"] if (t := unix_of(st.get("time")))), default=None)
     mirrors: dict[str, Mirror] = {o.repo: o.mirror for o in others.checkouts}
     mirrors[start.repo] = start.mirror
@@ -179,11 +176,6 @@ def reference(
         "flags": flags,
         "summary": {**v["summary"], "seconds": ran["seconds"]},
     }
-
-
-def held_of(c: Checkout, started: float | None) -> list[str]:
-    """The commits a session snapshot holds of a checkout: its start, and each branch where it stood then."""
-    return [c.commit, *(image.tips_at(c.mirror, started).values() if started else [])]
 
 
 def attachments(doc: Document, sandbox: dict, host: dict, body_of: Callable[[str], dict | None], blobs: Blobs) -> None:

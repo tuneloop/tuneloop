@@ -1028,10 +1028,10 @@ def test_a_whole_session_leaves_out_the_codex_calls_its_replay_cant_take_and_run
 
 
 def test_another_repo_is_a_checkout_of_its_own_reset_where_its_reads_fit_and_its_fetches_are_left_out(tmp_path):
-    """AL-223: the session's other repo (`start.others`) is a checkout, reset to the commit the session's reads of it
-    fit (here older than its default branch at the start, which is then `assumed`), which the replay then needs. A
-    fetch, pull or push there would take the start repo's branches, so it is left out and listed; one in the start's
-    repo is taken offline as ever."""
+    """AL-223: the session's other repo (`start.others`) starts where the session's reads of it fit (`anchored`: here
+    older than its default branch at the start), decided before the snapshot is made, so the snapshot, the reference
+    and every run start it there; the plan resets it to that commit. A fetch, pull or push there would take the start
+    repo's branches, so it is left out and listed; one in the start's repo is taken offline as ever."""
     (tmp_path / "r").mkdir()
     (tmp_path / "w").mkdir()
     repo, commits = tiny_repo(tmp_path / "r")
@@ -1068,17 +1068,17 @@ def test_another_repo_is_a_checkout_of_its_own_reset_where_its_reads_fit_and_its
         guessed=True,
         mirror=web,
     )
-    p = plan.build_plan(
-        doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[2]), skip=True, reference=True, others=[other]
-    )
+    span = doc.span("main", "r1", "r1", {"r1"})
+    (anchored,) = plan.anchored(doc, span, checkout(repo, commits[2]), [other])
+    assert (anchored.commit, anchored.guessed) == (web_commits[0], True)
+    assert anchored.how == "where the session's reads of it fit (not main when the session started)"
+    p = plan.build_plan(doc, span, checkout(repo, commits[2]), skip=True, reference=True, others=[anchored])
     assert p["checkouts"][1] == {
         "path": "/w",
         "repo": "acme/w",
         "remove": False,
         "reset_to": web_commits[0],
-        "assumed": web_commits[2],
         "empty": False,
-        "needs": [web_commits[0]],
     }
     assert [(s["tool"], s["kind"]) for s in p["task"]] == [("Read", "read"), ("Bash", "skip"), ("Bash", "shell")]
     assert p["task"][2].get("fetch") is True

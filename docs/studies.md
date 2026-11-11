@@ -421,13 +421,17 @@ primary.
 
 - **Found from the session's calls** (`start.others`): every path a call
   names outside the start's checkout (a file tool's, a working directory,
-  the paths in a command and in a script it runs inline). The shallowest
+  the paths in a command and in a script it runs inline, and the folders
+  its `cd`s and `git -C`s go to, a relative one from where the call ran:
+  `rules.folders`). The shallowest
   folder below the home folder named like a mirrored repo other than the
   start's, that holds the folder or a file the session named in it, is that
   repo. It is checked out at its default branch where it stood when the
   session started (`guessed`), unless the session's own Reads of it fit
-  another commit: the first of its anchors, over all the session's steps,
-  wins (`assumed` keeps the guess). A later anchor (a pull in another repo)
+  another commit (the developer's copy was behind): then the first of its
+  anchors over all the session's calls (`plan.anchored`). That is decided
+  before the snapshot is made, so the snapshot, the reference and every run
+  start the repo at the same commit. A later anchor (a pull in another repo)
   is not applied.
 - **The session snapshot holds it** (`image.session_snapshot`), at the
   session's path for it, installed and tagged `start` as the start's is. Its
@@ -440,8 +444,8 @@ primary.
   Classify-calls' VERSION 2 asks every call again, since a call it found
   outside before may read a repo that is now a checkout. A run's
   sandbox lists each checkout with its own repo.
-- **The reference** resets each checkout where it stood and packs what it
-  needs from its own mirror. A fetch, pull or push that runs in another
+- **The reference** resets each checkout to that commit. A fetch, pull or
+  push that runs in another
   repo (by its `-C`, the `cd`s before it on its line, its working directory)
   is left out and listed (`unreplayable`): the offline fetch and push take
   the start repo's branches. A bare `git fetch` after a `cd` there in an
@@ -454,11 +458,20 @@ primary.
   The grader and the judge name each place's repo when there are several,
   and the judge adds each place's worktree from its own repo's checkout.
 - **A repo no mirror holds** is flagged `unmirrored_repo`, with its folders:
-  one the session ran git in (`git -C <dir>`, `cd <dir> && git …`, a Codex
-  `workdir`), since a plain read doesn't say a folder is a repo. Its reads
-  stay outside-file reads, as before.
+  one below the home folder the session ran git in (`git -C <dir>`,
+  `cd <dir> && git …`, a Codex `workdir`), since a plain read doesn't say a
+  folder is a repo, and scratch space (`/tmp`) is no developer's repo. Its
+  reads stay outside-file reads, as before.
 - **Left as it was:** a second checkout of the start's own repo elsewhere
   (a folder named like it outside its root) is no other repo.
+- **Known gap: classify-calls' cache is shared with task mining**
+  (`tr_call_classes`, per session and VERSION, whatever the checkouts).
+  Whichever classifies a session first, the other reuses its answers: a
+  session in both a dataset and a study can have a call reading another
+  repo kept as a recording in the study's runs, or left unrecorded in task
+  replay's. Studies alone are consistent: every prep of a session finds the
+  same checkouts, unless the organization starts mirroring another repo
+  between two preps.
 
 ## The cost estimate
 

@@ -72,12 +72,12 @@ from .curate import CURATE_VERSION, curate, reference_kind
 from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
 from .llm import Model, ModelError, Usage
 from .mirror import Mirror, MirrorError, Mirrors
-from .plan import build_plan
+from .plan import anchored, build_plan
 from .replay import task as replay_task
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
 from .spec import SPEC_VERSION, Provenance, Reference, load_spec
-from .start import StartError, home_of, others, resolve
+from .start import Others, StartError, home_of, others, resolve
 from .study import db as study_db
 from .study import decisions as study_decisions
 from .study import pick as study_pick
@@ -397,8 +397,11 @@ def prep_one(
         github.sync(job.org_id)
         mirrors = Mirrors(settings.mirror_dir, job.org_id, github.token(job.org_id))
         start = resolve(doc, mirrors, started)
-        # The session's other repos, each a checkout of its own (AL-223).
+        # The session's other repos, each a checkout of its own (AL-223), where the session's reads of it fit: the
+        # snapshot, the reference and every run start each one there.
         elsewhere = others(doc, start, mirrors, started)
+        span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
+        elsewhere = Others(anchored(doc, span, start, elsewhere.checkouts), elsewhere.unmirrored)
     except (SpanError, StartError) as e:
         return fail(str(e))
     except Exception as e:  # one session's failure is reported, not the end of the others
