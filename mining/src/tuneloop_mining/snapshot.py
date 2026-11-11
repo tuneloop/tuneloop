@@ -281,6 +281,19 @@ def coverage(mirror, patches: list[dict], started: int | None, ended: int | None
     return {"kept": round(kept / total, 2), "lines": total, "branches": per}
 
 
+def combined_coverage(by_repo: dict[str, dict]) -> dict:
+    """`coverage` over a session's repos (AL-223), each from its own mirror: one repo's as it is; several, the
+    share of all their lines, each repo's under `repos`. `kept` None when none had anything to compare."""
+    if len(by_repo) == 1:
+        return next(iter(by_repo.values()))
+    checked = [c for c in by_repo.values() if c.get("kept") is not None]
+    if not checked:
+        return {"kept": None, "why": "no branch of theirs on GitHub holds commits from its time", "repos": by_repo}
+    lines = sum(c["lines"] for c in checked)
+    kept = sum(c["kept"] * c["lines"] for c in checked)
+    return {"kept": round(kept / lines, 2), "lines": lines, "repos": by_repo}
+
+
 def uncovered(cov: dict) -> str | None:
     """Why a reference's coverage fails the gate, or None (also when there was nothing to compare)."""
     if cov.get("kept") is not None and cov["lines"] >= MIN_LINES and cov["kept"] < MIN_COVERED:
@@ -371,7 +384,7 @@ def _start_check(recs: list[dict], homes: list[str]) -> tuple[list[dict], list[s
 
 _FLAG_STEPS = 12  # the steps a flag lists, at most
 _WRITES = ("edit", "write", "patch", "program")
-_LABEL = ("checkout", "branch", "from", "base", "files")
+_LABEL = ("repo", "checkout", "branch", "from", "base", "files")
 
 
 # What git says of a ref it doesn't have (2.39), by the commands that say it: `missing_refs` reads the name.
@@ -444,7 +457,7 @@ def _session_reference(ran: dict, done: dict, recs: list[dict], evidence_of) -> 
     patches = []
     for label in done.get("patches") or []:
         text = ran["task"].get(label["file"], b"").decode(errors="replace")
-        ev = evidence_of(patch_lines(text))
+        ev = evidence_of(patch_lines(text), label.get("repo"))  # each repo's patch against that repo's mirror
         patches.append(
             {
                 **{k: label.get(k) for k in _LABEL},
@@ -489,7 +502,7 @@ def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None, cove
         if task_type is not None
         else sorted({home, plan["task_checkout"], *(done.get("start") or {}), *(done.get("end") or {})})
     )
-    evidence_of = evidence_of or (lambda files: {"kept": None, "why": "no repo"})
+    evidence_of = evidence_of or (lambda files, repo=None: {"kept": None, "why": "no repo"})
     flags = [
         {"kind": "start_missing", "why": n}
         for n in head.get("prepare") or []

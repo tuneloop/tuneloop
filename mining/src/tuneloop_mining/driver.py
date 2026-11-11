@@ -1227,8 +1227,11 @@ def write_patches(trees, start, heads, there, plan):
     that has the branch at the end; None when none has it), its branch, its files, and what it was diffed from
     (`own_start`: `made`, `start` or `upstream`, that commit its `base`). A branch a checkout has ends at that
     checkout's tree, its uncommitted work included. What a checkout held uncommitted when the phase began (`start`
-    against `heads`) is laid over its base too (`overlay`): it is no branch's work, whichever branch it is on now."""
+    against `heads`) is laid over its base too (`overlay`): it is no branch's work, whichever branch it is on now.
+    A session can work in several repos (AL-223), so each patch also names the repo (`owner/name`) it is of: the
+    plan's checkout that shares its git dir."""
     own = {st["expect_commit"] for st in plan["steps"] if st.get("expect_commit")}
+    names = {trees.repo(c["path"]): c.get("repo") for c in plan["checkouts"] if os.path.isdir(c["path"])}
     held = {}
     for root in trees.roots:
         if os.path.isdir(root):
@@ -1255,8 +1258,8 @@ def write_patches(trees, start, heads, there, plan):
             a = overlay(at, a, start[holder], heads[holder])
         b = trees.tree(holder) if holder else git(at, "rev-parse", f"{tip}^{{tree}}").stdout.strip()
         if a and b and a != b and (files := changed_names(at, a, b)):
-            found.append({"at": at, "checkout": holder, "branch": name, "from": frm, "base": base, "a": a, "b": b,
-                          "files": files})  # fmt: skip
+            found.append({"at": at, "repo": names.get(trees.repo(at)), "checkout": holder, "branch": name,
+                          "from": frm, "base": base, "a": a, "b": b, "files": files})  # fmt: skip
     found.sort(key=lambda f: (-len(f["files"]), f["checkout"] is None, -len(f["checkout"] or ""), f["checkout"] or "",
                               f["branch"] or ""))  # fmt: skip
     out = []
@@ -1264,7 +1267,7 @@ def write_patches(trees, start, heads, there, plan):
         name = f"patch-{i}.patch"
         with open(os.path.join(OUT, name), "w") as fh:
             fh.write(git(f["at"], "diff", "--binary", "--no-color", "--no-renames", f["a"], f["b"]).stdout)
-        out.append({k: f[k] for k in ("checkout", "branch", "from", "base", "files")} | {"file": name})
+        out.append({k: f[k] for k in ("repo", "checkout", "branch", "from", "base", "files")} | {"file": name})
     return out
 
 

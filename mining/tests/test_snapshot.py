@@ -365,7 +365,7 @@ def session_plan(skipped=()):
     return {"before": [], "task": [{"n": 0}], "task_checkout": "/r", "started": 1, "skipped": list(skipped)}
 
 
-def landed(files):
+def landed(files, repo=None):
     """Landing evidence by patch: the worktree's lines mostly unlanded, the checkout's half."""
     if "c.py" in files:
         return {"kept": 0.1, "lines": 10, "files": {"a.py": {"lines": 4, "kept": 1}, "c.py": {"lines": 6, "kept": 0}}}
@@ -541,7 +541,7 @@ def test_a_session_whose_reference_holds_too_little_of_its_branches_is_flagged_u
         return {"kept": 0.2, "lines": 50, "branches": {"feature": 50}}
 
     plan = {"task_checkout": "/app", "started": 1, "before": [], "task": []}
-    landed = lambda files: {"kept": 1.0, "lines": 10, "files": {"a.py": {"lines": 10, "kept": 10}}}  # noqa: E731
+    landed = lambda files, repo=None: {"kept": 1.0, "lines": 10, "files": {"a.py": {"lines": 10, "kept": 10}}}  # noqa: E731
     v = snapshot.verdict(plan, {"before": {}, "task": task}, None, evidence_of=landed, coverage_of=cov)
     assert [f["kind"] for f in v["flags"]] == ["uncovered"]
     assert (v["flags"][0]["kept"], v["flags"][0]["lines"]) == (0.2, 50)
@@ -555,3 +555,37 @@ def test_the_driver_is_told_which_commits_came_from_origin():
     plan = {"checkouts": [], "task": [], "home": "/app", "task_checkout": "/app", "base": None, "started": 1,
             "faketime": True, "redact": None, "needs": ["c0ffee"]}  # fmt: skip
     assert snapshot._driver_plan(plan, "task", "/app")["needs"] == ["c0ffee"]
+
+
+def test_a_sessions_patch_in_another_repo_keeps_its_repo_and_is_checked_against_that_repo():
+    """AL-223: a session that changed two repos has a patch in each, labelled with its repo, and each patch's
+    landing evidence comes from its own repo's mirror."""
+    web = {**FIX_LABEL, "repo": "acme/web", "checkout": "/web", "branch": "port"}
+    router = {**MAIN_LABEL, "repo": "acme/router"}
+    asked = []
+
+    def evidence_of(files, repo=None):
+        asked.append((sorted(files), repo))
+        return landed(files)
+
+    v = snapshot.verdict(
+        session_plan(), ran_of([], patches=((web, FIX), (router, MAIN))), None, evidence_of=evidence_of
+    )
+    assert [(p["repo"], p["checkout"]) for p in v["reference"]["patches"]] == [
+        ("acme/web", "/web"),
+        ("acme/router", "/r"),
+    ]
+    assert asked == [(["a.py", "c.py"], "acme/web"), (["a.py"], "acme/router")]
+
+
+def test_coverage_over_several_repos_weighs_each_repos_by_its_lines():
+    by_repo = {
+        "acme/router": {"kept": 0.5, "lines": 100, "branches": {"fix": 100}},
+        "acme/web": {"kept": 1.0, "lines": 300, "branches": {"port": 300}},
+        "acme/docs": {"kept": None, "why": "no branch of its on GitHub holds commits from its time", "branches": {}},
+    }
+    got = snapshot.combined_coverage(by_repo)
+    assert (got["kept"], got["lines"]) == (0.88, 400)
+    assert got["repos"] == by_repo
+    assert snapshot.combined_coverage({"acme/router": by_repo["acme/router"]}) == by_repo["acme/router"]
+    assert snapshot.combined_coverage({"acme/docs": by_repo["acme/docs"]})["kept"] is None

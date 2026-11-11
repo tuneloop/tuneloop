@@ -127,7 +127,7 @@ def reference(
         plan,
         ran,
         None,
-        evidence_of=lambda files: snapshot.evidence(start.mirror, files, plan["started"]),
+        evidence_of=lambda files, repo=None: snapshot.evidence(start.mirror, files, plan["started"]),
         coverage_of=lambda patches: snapshot.coverage(start.mirror, patches, plan["started"], ended),
     )
     r = v["reference"]
