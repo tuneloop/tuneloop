@@ -11,6 +11,7 @@
 
 use serde_json::Value;
 
+use super::attachment::{self, Kind};
 use super::model::ContentBlock;
 use super::{Item, Role};
 use crate::turn::codex_user_goal;
@@ -198,10 +199,17 @@ fn message(item: &Value) -> Option<Part> {
     let block = |text: &str| ContentBlock::Text {
         text: text.to_string(),
     };
+    // The images and files it carries, after its text, in the order sent.
+    let attached: Vec<ContentBlock> = match item.get("content") {
+        Some(Value::Array(parts)) => parts.iter().filter_map(attached).collect(),
+        _ => Vec::new(),
+    };
     let user = |text: &str| {
         Some(Part::Message(Item {
             role: Role::User,
-            blocks: vec![block(text)],
+            blocks: std::iter::once(block(text))
+                .chain(attached.iter().cloned())
+                .collect(),
         }))
     };
     match item.get("role")?.as_str()? {
@@ -218,6 +226,21 @@ fn message(item: &Value) -> Option<Part> {
         // `developer` and `system` messages.
         _ => Some(Part::Message(context(&text))),
     }
+}
+
+/// An `input_image` or `input_file` part as its marker. Its bytes are in a
+/// `data:` URL (`image_url`, `file_data`); a URL or a `file_id` holds none.
+fn attached(part: &Value) -> Option<ContentBlock> {
+    let (kind, url) = match part.get("type")?.as_str()? {
+        "input_image" => (Kind::Image, part.get("image_url")),
+        "input_file" => (Kind::Document, part.get("file_data")),
+        _ => return None,
+    };
+    let held = url.and_then(Value::as_str).and_then(attachment::data_url);
+    Some(match held {
+        Some((media_type, bytes)) => attachment::marker(kind, media_type, Some(&bytes)),
+        None => attachment::marker(kind, None, None),
+    })
 }
 
 fn context(text: &str) -> Item {
@@ -333,4 +356,56 @@ fn response_id(event: &Value) -> Option<String> {
         .get("id")?
         .as_str()
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use serde_json::json;
+
+    use super::*;
+    use crate::blob::digest_of;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n a screenshot";
+    const PDF: &[u8] = b"%PDF-1.7 a spec";
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn an_image_or_a_file_the_developer_sent_is_a_marker_without_its_bytes() {
+        let request = json!({"input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "what's happening here?\n\n[Image #1]"},
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{}", b64(PNG))},
+            {"type": "input_file", "filename": "spec.pdf", "file_data": format!("data:application/pdf;base64,{}", b64(PDF))},
+            {"type": "input_image", "image_url": "https://example.com/a.png"},
+        ]}]});
+        let items = history(&request).unwrap();
+        assert_eq!(
+            items[0].blocks,
+            [
+                ContentBlock::Text {
+                    text: "what's happening here?\n\n[Image #1]".into()
+                },
+                ContentBlock::Image {
+                    media_type: Some("image/png".into()),
+                    sha256: Some(digest_of(PNG).as_str().into()),
+                },
+                ContentBlock::Document {
+                    media_type: Some("application/pdf".into()),
+                    sha256: Some(digest_of(PDF).as_str().into()),
+                },
+                ContentBlock::Image {
+                    media_type: None,
+                    sha256: None,
+                },
+            ]
+        );
+        let stored = serde_json::to_string(&items[0].blocks).unwrap();
+        assert!(
+            !stored.contains(&b64(PNG)) && !stored.contains(&b64(PDF)),
+            "{stored}"
+        );
+    }
 }

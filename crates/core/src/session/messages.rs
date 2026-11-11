@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 
+use super::attachment::{self, Kind};
 use super::model::ContentBlock;
 use super::{Item, Role};
 
@@ -59,6 +60,58 @@ fn block(part: &Value) -> Option<ContentBlock> {
                 .unwrap_or(false),
             content: part.get("content").cloned().unwrap_or(Value::Null),
         }),
+        "image" => Some(attached(Kind::Image, part)),
+        "document" => Some(attached(Kind::Document, part)),
         _ => None,
+    }
+}
+
+/// An image or a document block as its marker. Its bytes are in a `base64`
+/// source, or a document's `text` one; a `url` or `file` source holds none.
+fn attached(kind: Kind, part: &Value) -> ContentBlock {
+    let source = part.get("source");
+    let field = |key: &str| source.and_then(|s| s.get(key)).and_then(Value::as_str);
+    let bytes = match field("type") {
+        Some("base64") => field("data").and_then(attachment::base64),
+        Some("text") => field("data").map(|text| text.as_bytes().to_vec()),
+        _ => None,
+    };
+    attachment::marker(kind, field("media_type"), bytes.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use serde_json::json;
+
+    use super::*;
+    use crate::blob::digest_of;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n a screenshot";
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn an_image_the_developer_sent_is_a_marker_without_its_bytes() {
+        let message = json!({"role": "user", "content": [
+            {"type": "text", "text": "what's this error?\n\n[Image #1]"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64(PNG)}},
+        ]});
+        let item = item(&message).unwrap();
+        assert_eq!(
+            item.blocks[1..],
+            [ContentBlock::Image {
+                media_type: Some("image/png".into()),
+                sha256: Some(digest_of(PNG).as_str().into()),
+            }]
+        );
+        let stored = serde_json::to_string(&item.blocks).unwrap();
+        assert!(!stored.contains(&b64(PNG)), "{stored}");
+        assert!(
+            stored.contains(r#"{"type":"image","mediaType":"image/png","sha256":""#),
+            "{stored}"
+        );
     }
 }

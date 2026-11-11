@@ -19,6 +19,8 @@ export type ContentBlock =
   | { type: 'thinking'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
   | { type: 'tool_result'; toolUseId: string; isError: boolean; content: unknown }
+  // What the developer sent with a message, without its bytes: `sha256` names them in the request that carried it.
+  | { type: 'image' | 'document'; mediaType?: string; sha256?: string }
 
 interface BaseEvent {
   ts?: string

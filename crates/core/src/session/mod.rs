@@ -21,6 +21,7 @@
 //! for one format share one conversion.
 
 mod assemble;
+mod attachment;
 pub mod claude_code;
 pub mod codex;
 mod decode;
@@ -44,7 +45,7 @@ use crate::turn::HarnessPrompt;
 
 /// Bumped whenever the same captured requests would rebuild into a different
 /// session. Stored per session, so a bump rebuilds every one of them.
-pub const PARSE_VERSION: i32 = 7;
+pub const PARSE_VERSION: i32 = 8;
 
 /// One captured request, as the rebuild reads it.
 #[derive(Debug, Clone, Default)]

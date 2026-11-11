@@ -82,7 +82,11 @@ fn identity(item: &Item) -> (Role, Identity<'_>) {
             ContentBlock::ToolUse { id, .. } => calls.push(id.as_str()),
             ContentBlock::ToolResult { tool_use_id, .. } => results.push(tool_use_id.as_str()),
             ContentBlock::Text { text: t } => text.push(t.trim()),
-            ContentBlock::Thinking { .. } => {}
+            // Not what a message is found by: a client that stops re-sending
+            // an old image would otherwise read as a rewind.
+            ContentBlock::Thinking { .. }
+            | ContentBlock::Image { .. }
+            | ContentBlock::Document { .. } => {}
         }
     }
     let identity = if !calls.is_empty() {
@@ -1323,6 +1327,46 @@ mod tests {
             })
             .nth(n)
             .expect("a user message")
+    }
+
+    #[test]
+    fn an_image_the_developer_sent_stays_in_the_session_as_a_marker() {
+        use base64::Engine;
+        let png = b"\x89PNG\r\n\x1a\n a screenshot".as_slice();
+        let jpeg = b"\xff\xd8\xff a photo".as_slice();
+        let image = |media: &str, bytes: &[u8]| {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
+        };
+        let asked = json!({"role": "user", "content": [
+            {"type": "text", "text": "what's this error?\n\n[Image #1]"}, image("image/png", png)
+        ]});
+        let answered =
+            json!({"role": "assistant", "content": [{"type": "text", "text": "A typo."}]});
+        // a message of nothing but an image
+        let only = json!({"role": "user", "content": [image("image/jpeg", jpeg)]});
+        let turns = vec![
+            turn(
+                0,
+                json!([asked]),
+                &reply(json!([{"type": "text", "text": "A typo."}])),
+            ),
+            turn(2_000, json!([asked, answered, only]), &streamed("Fixed.")),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+
+        let marker = |media: &str, bytes: &[u8]| ContentBlock::Image {
+            media_type: Some(media.into()),
+            sha256: Some(crate::blob::digest_of(bytes).as_str().into()),
+        };
+        assert_eq!(user(&session, 0).blocks[1..], [marker("image/png", png)]);
+        assert_eq!(user(&session, 1).blocks, [marker("image/jpeg", jpeg)]);
+        assert_eq!(user(&session, 1).request_id.as_deref(), Some("r2000"));
+        let stored = serde_json::to_string(&session).unwrap();
+        assert!(
+            !stored.contains("iVBOR") && !stored.contains("/9j/"),
+            "{stored}"
+        );
     }
 
     #[test]
