@@ -1085,3 +1085,56 @@ def test_another_repo_is_a_checkout_of_its_own_reset_where_its_reads_fit_and_its
     assert p["skipped"] == [
         {"turn": 1, "agent": "main", "tool": "Bash", "why": "a fetch, pull or push in acme/w, another repo"}
     ]
+
+
+def test_a_fetch_is_left_out_by_where_it_runs_not_by_the_paths_its_line_names(tmp_path):
+    """A fetch in the start's repo whose line also names another repo's file is taken offline as ever, the rest of
+    its line with it; one whose `-C` names the other repo relatively, or a pull after a relative `cd` there, is
+    left out."""
+    (tmp_path / "r").mkdir()
+    (tmp_path / "w").mkdir()
+    repo, commits = tiny_repo(tmp_path / "r")
+    web, web_commits = tiny_repo(tmp_path / "w")
+    iso = lambda day: datetime.fromtimestamp(DAY(day), UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")  # noqa: E731
+    pulled = f"Updating {web_commits[1][:7]}..{web_commits[2][:7]}\nFast-forward\n"
+    commands = [
+        ("git fetch -q origin && cp /Users/b/projects/w/a.py a.py", ""),
+        ("git -C ../w fetch -q origin", ""),
+        ("cd ../w && git pull --ff-only", pulled),
+    ]
+    calls = [
+        {"id": f"c{i}", "name": "Bash", "action": "shell", "input": {"command": cmd}}
+        | {"result": {"raw": out}, "ts": iso(6 + i / 10)}
+        for i, (cmd, out) in enumerate(commands)
+    ]
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": iso(6),
+            "git": {},
+            "project": {},
+            "events": [{"kind": "user", "requestId": "r1", "ts": iso(6), "blocks": []}]
+            + [{"kind": "assistant", "ts": c["ts"], "blocks": [{"type": "tool_use", "id": c["id"]}]} for c in calls],
+            "toolCalls": calls,
+        }
+    )
+    other = Checkout(
+        path="/Users/b/projects/w",
+        cwd="/Users/b/projects/w",
+        repo="acme/w",
+        commit=web_commits[2],
+        branch="main",
+        home=None,
+        how="main when the session started",
+        guessed=True,
+        mirror=web,
+    )
+    start = Checkout(
+        path="/Users/b/projects/r", cwd="/Users/b/projects/r", repo="acme/r", commit=commits[2], branch="main", home=None, how="t", guessed=False,
+        mirror=repo,
+    )  # fmt: skip
+    p = plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), start, skip=True, reference=True, others=[other])
+    assert [s["kind"] for s in p["task"]] == ["shell", "skip", "skip"]
+    assert p["task"][0].get("fetch") is True and "cp /Users/b/projects/w/a.py a.py" in p["task"][0]["command"]
+    assert [c["why"] for c in p["skipped"]] == ["a fetch, pull or push in acme/w, another repo"] * 2

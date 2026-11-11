@@ -521,21 +521,46 @@ def _shell(call: Call, ctx: Context) -> dict:
     return step
 
 
-def _remote_git_in(step: dict, call: Call, others: list, home: str | None) -> str | None:
-    """The other repo (`owner/name`) a fetch, pull or push step works in, by its command (a `cd` there, `git -C`)
-    or its working directory; None for any other step, or one in the start's repo."""
+def _remote_git_in(step: dict, call: Call, others: list, home: str | None, cwd: str) -> str | None:
+    """The other repo (`owner/name`) a fetch, pull or push step works in: where its git runs (`_remote_git_dirs`),
+    from the call's working directory, else the session's; None for any other step, or one in the start's repo."""
     if not others or step.get("kind") != "shell":
         return None
-    cmd = step.get("command") or ""
-    if not (step.get("fetch") or step.get("fast_forward") or OFFLINE_PUSH in cmd):
+    if not (step.get("fetch") or step.get("fast_forward") or OFFLINE_PUSH in (step.get("command") or "")):
         return None
-    text = command_of(call) + " " + (_workdir(call) or "")
-    if home:
-        text = re.sub(r"(?<![\w/])(~|\$HOME|\$\{HOME\})(?=/)", home, text)
-    for o in others:
-        if re.search(re.escape(o.path.rstrip("/")) + r"(?:/|\s|$|['\";&|)])", text):
-            return o.repo
+    for d in _remote_git_dirs(command_of(call), _workdir(call) or cwd, home):
+        for o in others:
+            if d == o.path.rstrip("/") or d.startswith(o.path.rstrip("/") + "/"):
+                return o.repo
     return None
+
+
+_GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+
+
+def _remote_git_dirs(cmd: str, here: str, home: str | None) -> list[str]:
+    """The folders a line's `git fetch`, `git pull` and `git push` run in: each one's own `-C`, from where the `cd`s
+    before it on the line went, from `here`."""
+    out = []
+    for seg in segments(cmd):
+        w = rules.words(seg)
+        if w[:1] in (["cd"], ["pushd"]) and len(w) > 1 and w[1] != "-":
+            here = _resolved(w[1], here, home)
+        elif w[:1] == ["git"]:
+            at, i = here, 1
+            while i < len(w) and w[i].startswith("-"):
+                if w[i] == "-C" and i + 1 < len(w):
+                    at = _resolved(w[i + 1], at, home)
+                i += 2 if w[i] in _GIT_TAKES_VALUE else 1
+            if i < len(w) and w[i] in ("fetch", "pull", "push"):
+                out.append(at)
+    return out
+
+
+def _resolved(path: str, here: str, home: str | None) -> str:
+    if home:
+        path = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", home, path)
+    return os.path.normpath(os.path.join(here, path))
 
 
 def committed(cmd: str, result: str, repo: Mirror | None) -> str | None:
@@ -1094,8 +1119,9 @@ def build_plan(
     checkout of its own, reset to where it stood: its start, unless the
     session's own reads of it fit another commit (the first of its anchors,
     over all the steps), which is then in its `needs`. What fetches, pulls
-    and pushes take is the start's mirror's, so one whose command or working
-    directory is in another repo is left out (`skipped`)."""
+    and pushes take is the start's mirror's, so one that runs in another
+    repo (by its `-C`, the line's `cd`s, its working directory) is left out
+    (`skipped`)."""
     if span.isolated:
         return {"drop": _ISOLATED_WHY}
     # Subagents in worktrees of their own: their edits never touched the session's checkout.
@@ -1145,7 +1171,7 @@ def build_plan(
             if program:
                 taken.add(program)
             body = _program(doc, program, ctx) if program else step_of(c, ctx, checks)
-            if not program and (repo := _remote_git_in(body, c, others, start.home)):
+            if not program and (repo := _remote_git_in(body, c, others, start.home, ctx.cwd)):
                 body = {"kind": "skip", "why": f"a fetch, pull or push in {repo}, another repo"}
                 elsewhere.append({"turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "why": body["why"]})
             if not program and c.action == "shell" and (shows := shown_refs(command_of(c), c.result, ctx.repo)):
