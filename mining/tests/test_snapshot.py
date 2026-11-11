@@ -59,6 +59,33 @@ def test_the_landed_share_is_asked_only_of_a_patch_of_ten_lines_or_more():
     assert "could not be checked" in snapshot.unlanded({"kept": None, "why": "no repo"})
 
 
+def test_a_log_git_cant_read_is_not_checked_rather_than_nothing_landed(tmp_path):
+    """The landing evidence reads every diff in its window from a partial clone. One commit whose contents can't be
+    fetched fails the whole log (7124b71a and a6f94d73, 2026-11-10, read 0.0): that is "could not be checked",
+    never 0."""
+    import shutil
+    import time
+
+    from tuneloop_mining.mirror import Mirrors
+
+    def g(d, *a):
+        return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True).stdout.strip()
+
+    up, now = tmp_path / "up", int(time.time())
+    up.mkdir()
+    g(up, "init", "-q", "-b", "main")
+    g(up, "config", "uploadpack.allowFilter", "true")
+    (up / "a.py").write_text("".join(f"line {i}\n" for i in range(12)))
+    g(up, "add", "a.py")
+    g(up, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a")
+    mirror = Mirrors(tmp_path / "mirrors", "org").open("acme/app", f"file://{up}")  # no contents fetched
+    shutil.rmtree(up)
+    lines = {"a.py": {"added": [f"line {i}" for i in range(12)], "removed": []}}
+    ev = snapshot.evidence(mirror, lines, now)
+    assert ev["kept"] is None and ev.get("lines") is None
+    assert "could not be checked" in snapshot.unlanded(ev)
+
+
 def tar_of(files: dict[str, str]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:

@@ -176,11 +176,13 @@ def patch_lines(patch: str) -> dict[str, dict[str, list[str]]]:
 
 def evidence(mirror, files: dict[str, dict[str, list[str]]], started: int | None) -> dict:
     """How much of a patch's changed lines a commit within LANDING_DAYS of
-    the task's start also added or removed in the same file, on any branch."""
+    the task's start also added or removed in the same file, on any branch.
+    `kept` None, with why, when it couldn't be checked."""
     if mirror is None or not started or not files:
         return {"kept": None, "why": "no repo, start time or lines"}
     since, until = started - 3600, started + LANDING_DAYS * 86400
-    log = mirror.git(
+    # A failed log is not "nothing landed": one commit whose contents the partial clone can't fetch fails it whole.
+    got = mirror.run(
         "log",
         "--all",
         "-p",
@@ -193,6 +195,9 @@ def evidence(mirror, files: dict[str, dict[str, list[str]]], started: int | None
         "--",
         *sorted(files)[:200],
     )
+    if got.returncode:
+        return {"kept": None, "why": f"git could not read the commits: {got.stderr.strip()[-200:]}"}
+    log = got.stdout
     committed: dict[str, Counter] = {}
     path, header = None, False
     for line in log.split("\n"):
