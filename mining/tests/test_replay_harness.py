@@ -140,6 +140,14 @@ def test_pi_reaches_only_the_relay_with_the_candidate_its_window_and_the_recorde
     )
 
 
+def test_pi_hands_the_candidate_its_images():
+    files = PI.files("bedrock/claude-haiku-5-5", 1_000_000, {})
+    (model,) = json.loads(files["/tr/pi/models.json"])["providers"]["tuneloop"]["models"]
+    assert model["input"] == ["text", "image"], (
+        "pi takes an undeclared model as text-only and swaps every image, a Read's included, for a placeholder"
+    )
+
+
 def test_pi_starts_its_session_under_the_cells_name_and_continues_it():
     env = PI.env("bedrock/claude-opus-5-5")
     assert env["PI_CODING_AGENT_DIR"] == "/tr/pi" and env["PI_OFFLINE"] == "1"
