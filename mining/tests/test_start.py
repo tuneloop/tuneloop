@@ -7,7 +7,7 @@ import pytest
 
 from tuneloop_mining.mirror import Mirrors, repo_of_remote
 from tuneloop_mining.session import Document
-from tuneloop_mining.start import StartError, resolve
+from tuneloop_mining.start import StartError, others, resolve
 
 DAY = lambda n: 1_700_000_000 + n * 86400
 
@@ -40,9 +40,11 @@ def mirrors(tmp_path):
     (root / "org1" / "acme").mkdir(parents=True)
     git(tmp_path, "clone", "-q", "--bare", str(work), str(root / "org1" / "acme" / "router.git"))
     other = tmp_path / "other"
-    other.mkdir()
+    (other / "src").mkdir(parents=True)
     git(other, "init", "-q", "-b", "main")
-    git(other, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
+    (other / "src" / "app.ts").write_text("export {}\n")
+    git(other, "add", "-A")
+    git(other, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x", when=DAY(1))
     git(tmp_path, "clone", "-q", "--bare", str(other), str(root / "org1" / "acme" / "web.git"))
     return Mirrors(root, "org1"), commits
 
@@ -140,3 +142,79 @@ def test_a_session_the_mirrors_cant_place_says_why(mirrors):
         resolve(doc({"source": "working_directory", "cwd": "/Users/b/elsewhere"}), m, started=DAY(2))
     with pytest.raises(StartError, match="recorded no start"):
         resolve(Document({"source": "claude-code", "events": [], "toolCalls": []}), m, started=DAY(2))
+
+
+def shell_call(command, workdir=None):
+    i = {"command": command} | ({"workdir": workdir} if workdir else {})
+    return {
+        "id": "s",
+        "name": "Bash",
+        "action": "shell",
+        "input": i,
+        "result": {"raw": ""},
+        "ts": "2026-10-29T10:00:00Z",
+    }
+
+
+def started_in_router(calls):
+    return doc({"source": "working_directory", "cwd": "/Users/b/router"}, calls=calls)
+
+
+def test_another_mirrored_repo_the_session_reads_is_a_checkout_of_its_own(mirrors):
+    """d2d481d9 (2026-11-04, PR #119) ported tuneloop-enterprise's replay into tuneloop-router with scripts that
+    opened enterprise's files, and read others with `cd … && sed`. A folder below the home folder named like a mirrored
+    repo, holding what the session named in it, is that repo: where its default branch stood when the session
+    started."""
+    m, _ = mirrors
+    web = m.named("acme/web")
+    d = started_in_router(
+        [
+            shell_call("python3 - <<'EOF'\nsrc = open('/Users/b/projects/web/src/app.ts').read()\nEOF"),
+            shell_call("cd ~/projects/web/src && sed -n 1,5p app.ts"),
+            read_call("/Users/b/router/crates/core/lib.rs"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    (web_checkout,) = found.checkouts
+    assert (web_checkout.repo, web_checkout.path, web_checkout.cwd) == (
+        "acme/web",
+        "/Users/b/projects/web",
+        "/Users/b/projects/web",
+    )
+    assert (web_checkout.commit, web_checkout.guessed) == (web.git("rev-parse", "main").strip(), True)
+    assert (web_checkout.branch, web_checkout.home) == ("main", "/Users/b")
+    assert found.unmirrored == []
+
+
+def test_the_start_repo_and_folders_only_named_like_a_repo_are_no_other_checkout(mirrors):
+    """What the start's checkout holds is the start's; a folder named like the start's own repo elsewhere is no second
+    repo (a second checkout of it is left as it was); a folder named like a mirrored repo whose files aren't in it is
+    not that repo."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            read_call("/Users/b/router/crates/core/lib.rs"),
+            read_call("/Users/b/old/router/crates/core/lib.rs"),
+            read_call("/Users/b/notes/web/todo.md"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    assert others(d, start, m, started=DAY(2)).checkouts == []
+
+
+def test_a_repo_the_session_ran_git_in_that_no_mirror_holds_is_named_unmirrored(mirrors):
+    """Git there says it is a repo; a plain read of a folder outside says nothing, and stays an outside-file read."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call("git -C /Users/b/secret log --oneline -3"),
+            shell_call("cd ~/tools/cli && git status --short"),
+            shell_call("cat /Users/b/notes/plan.md"),
+            shell_call("git status", workdir="/Users/b/scratch"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert found.checkouts == []
+    assert found.unmirrored == ["/Users/b/scratch", "/Users/b/secret", "/Users/b/tools/cli"]
