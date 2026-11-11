@@ -54,7 +54,8 @@ def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1",
         "toolCalls": [],
     }
     places = [
-        {"checkout": HOME, "branch": "main", "from": "start", "base": "a1", "files": ["a.py"], "file": "patch-0.patch"},
+        {"checkout": HOME, "branch": "main", "from": "start", "base": "a1", "rebuild": "r1", "files": ["a.py"],
+         "file": "patch-0.patch"},
         {"checkout": f"{HOME}/.claude/worktrees/w", "branch": "w", "from": "made", "base": "b2", "files": ["b.py"],
          "file": "patch-1.patch"},
     ]  # fmt: skip
@@ -63,6 +64,7 @@ def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1",
         "verifier/patches/patch-0.patch": blobs.put(PATCH.encode()),
         "verifier/patches/patch-1.patch": blobs.put(OTHER.encode()),
         "verifier/agent.patch": blobs.put(PATCH.encode()),
+        "verifier/bases.bundle": blobs.put(b"the bases the candidate made"),
     }
     session_doc = {"events": [{"kind": "user", "requestId": "r1", "text": "set x"}], "toolCalls": []}
     for s in sessions:
@@ -280,8 +282,11 @@ def test_a_comparison_is_judged_in_the_sessions_harness_layer_with_a_worktree_pe
     assert worktrees == [
         f"mkdir -p /judge/{k} && git -C {HOME} worktree add --detach /judge/{k}/place-{i} {base}"
         for k in ("a", "b")
-        for i, base in ((0, "start"), (1, "b2"))
-    ], "a worktree per place per side: the session's checkout at start, a worktree at the commit it was made at"
+        for i, base in ((0, "r1"), (1, "b2"))
+    ], "a worktree per place per side: at the commit its patch applies on (`rebuild`), else where it was made"
+    assert sb.files["/tmp/a-bases.bundle"] == b"the bases the candidate made"
+    fetched = next(i for i, c in enumerate(sb.commands) if "fetch -q /tmp/a-bases.bundle" in c)
+    assert fetched < sb.commands.index(worktrees[0]), "a base the candidate made is there before its worktree"
     assert sb.files["/tmp/a-1.patch"].decode() == OTHER
     md = sb.files["/judge/JUDGE.md"].decode()
     assert "whole coding session" in md and "/judge/a/place-1" in md and "D1" not in md

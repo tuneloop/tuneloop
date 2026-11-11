@@ -105,7 +105,10 @@ def _place(p: dict) -> str:
     where = f"`{p['checkout']}`" if p.get("checkout") else f"branch `{p.get('branch')}` (no worktree has it)"
     on = f" on `{p['branch']}`" if p.get("checkout") and p.get("branch") else ""
     base = (p.get("base") or "")[:12] or "an unknown commit"
-    frm = f"made at {base}" if p.get("from") == "made" else f"from where it stood at the start, {base}"
+    frm = {
+        "made": f"made at {base}",
+        "upstream": f"from {base}, the newest commit from origin it took in (a merge, a pull or a rebase)",
+    }.get(p.get("from"), f"from where it stood at the start, {base}")
     return f"{where}{on}, {frm}: {len(p.get('files') or [])} file(s)"
 
 

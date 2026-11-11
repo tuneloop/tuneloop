@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 from . import toolchain
-from .mirror import Mirror
+from .mirror import Mirror, fill_mirror
 from .sandbox.base import Limits, Provider
 from .start import Checkout
 
@@ -62,39 +62,6 @@ def tips_at(mirror: Mirror, started: float) -> dict[str, str]:
         if tip:
             out[branch] = tip
     return out
-
-
-def fill_mirror(mirror: Mirror, revs: list[str]) -> int:
-    """Fetch into the mirror the file contents `revs` reach and it lacks, in
-    one batch. Returns how many it fetched.
-
-    A mirror is a partial clone, and a checkout fetched from it wants every
-    object its commits reach. Its upload-pack can't fetch what's missing as
-    it goes: git (2.39.4 on) refuses lazy fetches there, and the token, which
-    is configuration in the environment, doesn't reach a local upload-pack
-    (git drops `GIT_CONFIG_COUNT` for it). So the mirror fetches them itself
-    first, as the lazy fetch would (promisor-remote.c), with the token."""
-    listed = mirror.run("rev-list", "--objects", "--missing=print", *revs, "--")
-    if listed.returncode:
-        raise RuntimeError(f"git rev-list failed: {listed.stderr.strip()[:300]}")
-    missing = [line[1:] for line in listed.stdout.splitlines() if line.startswith("?")]
-    if missing:
-        fetched = mirror.run(
-            "-c",
-            "fetch.negotiationAlgorithm=noop",
-            "fetch",
-            "-q",
-            "origin",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--recurse-submodules=no",
-            "--filter=blob:none",
-            "--stdin",
-            input="\n".join(missing) + "\n",
-        )
-        if fetched.returncode:
-            raise RuntimeError(f"git fetch into the mirror failed: {fetched.stderr.strip()[:300]}")
-    return len(missing)
 
 
 def build_checkout(start: Checkout, started: float, into: Path) -> dict[str, str]:

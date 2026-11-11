@@ -49,13 +49,29 @@ def record(home):
     return json.loads(r.stdout)
 
 
+def follow(home, tmp_path):
+    """`changes.py follow`, as the cell runs it after each agent run: each branch's tip, into seen.json."""
+    r = subprocess.run(
+        [sys.executable, SCRIPT, "follow", str(home), str(tmp_path / "seen.json")], capture_output=True, text=True
+    )
+    assert r.returncode == 0, r.stderr
+
+
 def pick(home, stood, tmp_path):
     """(the patch, where the work is, the tree it is diffed from)."""
     (tmp_path / "stood.json").write_text(json.dumps(stood))
     out = tmp_path / "verifier"
     out.mkdir(exist_ok=True)
     r = subprocess.run(
-        [sys.executable, SCRIPT, "pick", str(home), str(tmp_path / "stood.json"), str(out)],
+        [
+            sys.executable,
+            SCRIPT,
+            "pick",
+            str(home),
+            str(tmp_path / "stood.json"),
+            str(out),
+            str(tmp_path / "seen.json"),
+        ],
         capture_output=True,
         text=True,
     )
@@ -205,3 +221,117 @@ def test_every_worktree_and_branch_the_candidate_changed_is_kept_each_labelled(s
 def test_a_candidate_that_changed_nothing_has_no_patches(sandbox, tmp_path):
     pick(sandbox, record(sandbox), tmp_path)
     assert patches(tmp_path) == []
+
+
+def test_branches_made_in_turn_in_one_worktree_are_a_patch_each_from_where_each_was_made(sandbox, tmp_path):
+    """As a session's reference reads them (the driver's `own_start`): stacked branches, one after another in one
+    worktree, are each their own place, and none holds another's commits. The base the candidate made (`one`'s tip)
+    goes into a bundle beside the patches, for the judge, whose sandbox lacks the candidate's commits."""
+    stood = record(sandbox)
+    wt = sandbox.parent / "stack"
+    git(sandbox, "worktree", "add", "-q", str(wt), "-b", "one", "main")
+    commit(wt, {"one.py": "one\n"}, "one")
+    one = git(wt, "rev-parse", "HEAD")
+    git(wt, "switch", "-q", "-c", "two")
+    commit(wt, {"two.py": "two\n"}, "two")
+    pick(sandbox, stood, tmp_path)
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in patches(tmp_path)] == [
+        {"checkout": str(wt), "branch": "two", "from": "made", "base": one, "files": ["two.py"]},
+        {
+            "checkout": None,
+            "branch": "one",
+            "from": "made",
+            "base": git(sandbox, "rev-parse", "main"),
+            "files": ["one.py"],
+        },
+    ]
+    heads = git(sandbox, "bundle", "list-heads", str(tmp_path / "verifier" / "bases.bundle"))
+    assert one in heads and git(sandbox, "rev-parse", "main") not in heads, "only the bases the candidate made"
+
+
+def test_a_worktree_removed_and_added_again_on_its_branch_is_diffed_from_where_the_branch_was_made(sandbox, tmp_path):
+    """The cleanup rule, then a review round (AL-217): the new worktree's HEAD reflog starts where the old one
+    ended; the branch's own reflog has where it was made."""
+    stood = record(sandbox)
+    wt = sandbox.parent / "fix"
+    git(sandbox, "worktree", "add", "-q", str(wt), "-b", "fix", "main")
+    commit(wt, {"m1.py": "m = 'one'\n"}, "first life")
+    git(sandbox, "worktree", "remove", str(wt))
+    git(sandbox, "worktree", "add", "-q", str(wt), "fix")
+    commit(wt, {"m2.py": "m = 'two'\n"}, "second life")
+    pick(sandbox, stood, tmp_path)
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in patches(tmp_path)] == [
+        {
+            "checkout": str(wt),
+            "branch": "fix",
+            "from": "made",
+            "base": git(sandbox, "rev-parse", "main"),
+            "files": ["m1.py", "m2.py"],
+        },
+    ]
+    assert not (tmp_path / "verifier" / "bases.bundle").exists(), "its base was there before the candidate"
+
+
+def labelled(tmp_path):
+    return [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in patches(tmp_path)]
+
+
+def applies_on(home, commit_, patch, tmp_path):
+    """Whether `patch` applies on a worktree at `commit_`, as the judge builds a place."""
+    wt = tmp_path / f"judge-{commit_[:7]}"
+    git(home, "worktree", "add", "-q", "--detach", str(wt), commit_)
+    (tmp_path / "place.patch").write_text(patch)
+    return (
+        subprocess.run(["git", "-C", str(wt), "apply", str(tmp_path / "place.patch")], capture_output=True).returncode
+        == 0
+    )
+
+
+def test_a_branch_the_candidate_deleted_keeps_the_tip_it_was_followed_at(sandbox, tmp_path):
+    """The cleanup once its pull request merged, in a later turn: the worktree removed and `git branch -D`. `follow`,
+    after each agent run, kept the branch's tip, as the driver keeps a deleted branch's for the reference."""
+    stood = record(sandbox)
+    wt = sandbox.parent / "fix"
+    git(sandbox, "worktree", "add", "-q", str(wt), "-b", "fix", "main")
+    commit(wt, {"m1.py": "m = 'fixed'\n"}, "the candidate's fix")
+    follow(sandbox, tmp_path)
+    git(sandbox, "worktree", "remove", str(wt))
+    git(sandbox, "branch", "-q", "-D", "fix")
+    pick(sandbox, stood, tmp_path)
+    main = git(sandbox, "rev-parse", "main")
+    assert labelled(tmp_path) == [{"checkout": None, "branch": "fix", "from": "made", "base": main, "files": ["m1.py"]}]
+
+
+def test_a_patch_whose_base_had_starting_work_laid_over_it_names_a_commit_it_applies_on(sandbox, tmp_path):
+    """The checkout started with the session's uncommitted b.py; the candidate made a branch there and changed b.py
+    again. The patch is from the base with b.py as it started, which no commit holds: `rebuild` is one that does,
+    in the bundle, for the judge."""
+    stood = record(sandbox)
+    feature = git(sandbox, "rev-parse", "feature")
+    git(sandbox, "switch", "-q", "-c", "cand")
+    (sandbox / "b.py").write_text("b = 'the candidate'\n")
+    patch, _, _ = pick(sandbox, stood, tmp_path)
+    (got,) = patches(tmp_path)
+    assert {k: got[k] for k in ("checkout", "branch", "from", "base", "files")} == {
+        "checkout": str(sandbox), "branch": "cand", "from": "made", "base": feature, "files": ["b.py"]
+    }  # fmt: skip
+    assert got["rebuild"] and got["rebuild"] != feature
+    assert got["rebuild"] in git(sandbox, "bundle", "list-heads", str(tmp_path / "verifier" / "bases.bundle"))
+    assert not applies_on(sandbox, feature, patch, tmp_path), "the base alone lacks the starting b.py"
+    assert applies_on(sandbox, got["rebuild"], patch, tmp_path)
+
+
+def test_a_stacked_branch_that_merged_origin_main_holds_only_its_own_work(sandbox, tmp_path):
+    """`two`, made from `one`, merges origin/main: neither one's tip nor origin/main alone is where its own work
+    begins, but the two merged."""
+    stood = record(sandbox)
+    wt = sandbox.parent / "stack"
+    git(sandbox, "worktree", "add", "-q", str(wt), "-b", "one", "feature")
+    one = commit(wt, {"one.py": "one\n"}, "one")
+    git(wt, "switch", "-q", "-c", "two")
+    commit(wt, {"two.py": "two\n"}, "two")
+    git(wt, "merge", "-q", "--no-edit", "origin/main")
+    pick(sandbox, stood, tmp_path)
+    two = next(p for p in patches(tmp_path) if p["branch"] == "two")
+    assert {k: two[k] for k in ("from", "base", "files")} == {"from": "made", "base": one, "files": ["two.py"]}
+    assert applies_on(sandbox, two["rebuild"], two["patch"], tmp_path)

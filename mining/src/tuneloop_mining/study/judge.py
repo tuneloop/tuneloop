@@ -187,7 +187,7 @@ def judge_md(name: str, *, home: dict, reference: dict, sides: dict[str, dict], 
 
 def side(read, task: ReplayTask, run: dict) -> dict:
     """What the judge gets of one run, from what it kept: {conversation, actions, outside, simulator, written:
-    {path: base64 | None}, places: [label], patches: {file: patch}}."""
+    {path: base64 | None}, places: [label], patches: {file: patch}, bases: the bundle of the bases it made}."""
     detail, kept = run.get("detail") or {}, run.get("blobs") or {}
     raw = read(kept["transcript"]) if kept.get("transcript") else None
     doc = json.loads(gzip.decompress(raw) if raw and raw[:2] == b"\x1f\x8b" else raw) if raw else None
@@ -209,6 +209,7 @@ def side(read, task: ReplayTask, run: dict) -> dict:
         "written": {p: stored.get(p) for p in paths},
         "places": places,
         "patches": patches,
+        "bases": files.get("bases.bundle") or b"",
     }
 
 
@@ -222,21 +223,33 @@ def home_of(sb, task: ReplayTask) -> dict:
 
 
 def prepare(sb, home: str, sides: dict[str, dict]) -> dict[str, str]:
-    """A worktree per place of each side, made where its patch was diffed from (`start` for the session's checkout as
-    it started; else the commit a worktree or branch was made at, or a branch's old tip, when the repo holds it) with
-    the patch applied, and each side's files written outside the checkouts under its `written/`. A note per side
-    whose patches did not all apply."""
+    """A worktree per place of each side, made where its patch was diffed from (its `rebuild` commit when it has one;
+    else `start` for the session's checkout as it started; else its `base`, when the repo holds it: the commits the
+    side's candidate made come in from its bundle first) with the patch applied, and each side's files written outside the checkouts under its `written/`. A note
+    per side whose patches did not all apply."""
     q = shlex.quote(home)
     ignored = sb.exec(f"git -C {q} ls-files --others --ignored --exclude-standard --directory", timeout=120).stdout
     linked = [d.rstrip("/") for d in ignored.splitlines() if d.rstrip("/").split("/")[-1] in pairwise.LINKED]
     notes = {}
     for key, s in sides.items():
         failed = []
+        if s.get("bases"):  # a stacked branch's base is a commit the candidate made, which this sandbox lacks
+            sb.put(f"/tmp/{key}-bases.bundle", s["bases"])
+            got = sb.exec(
+                f"git -C {q} fetch -q /tmp/{key}-bases.bundle 'refs/tuneloop/bases/*:refs/tuneloop/{key}/bases/*'",
+                timeout=300,
+            )
+            if got.code != 0:
+                failed.append(f"its bases ({got.stderr.strip()[-160:] or 'see git'})")
         for i, p in enumerate(s["places"]):
             base = "start"
-            if not (p.get("from") == "start" and p.get("checkout") == home) and p.get("base"):
-                held = sb.exec(f"git -C {q} cat-file -e {shlex.quote(p['base'] + '^{commit}')}", timeout=60)
-                base = p["base"] if held.code == 0 else "start"
+            # `rebuild`: a commit holding the tree its patch is from, where no commit of the candidate's does
+            want = p.get("rebuild") or (
+                None if p.get("from") == "start" and p.get("checkout") == home else p.get("base")
+            )
+            if want:
+                held = sb.exec(f"git -C {q} cat-file -e {shlex.quote(want + '^{commit}')}", timeout=60)
+                base = want if held.code == 0 else "start"
             wt = f"{DIR}/{key}/place-{i}"
             got = sb.exec(
                 f"mkdir -p {DIR}/{key} && git -C {q} worktree add --detach {wt} {shlex.quote(base)}", timeout=300

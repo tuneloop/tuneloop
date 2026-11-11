@@ -35,8 +35,8 @@ from .shims import SHIMS
 # offline; branches GitHub deleted since, made where the session's output showed them. 4: a commit made before the
 # task keeps its recorded hash; a push moves origin's branch. 5: a Read of a file holding `<system-reminder>` is
 # read whole. 6: a Claude Code Edit naming its texts `old_str`/`new_str` is rerun. 7: a skipped check line's `cd`s
-# still run.
-VERSION = 7
+# still run. 8: a worktree removed and added again is diffed from where it was first made.
+VERSION = 8
 HERE = Path(__file__).parent
 # The types whose reference is the patch the task's own calls made. Not debug:
 # it delivers why something is broken and how to fix it, and the fix is an
@@ -64,6 +64,7 @@ def _driver_plan(plan: dict, phase: str, cwd: str, task_checkout: str | None = N
         "started": plan["started"],
         "faketime": plan["faketime"],
         "redact": plan["redact"],
+        "needs": plan.get("needs") or [],
     }
 
 
@@ -176,11 +177,13 @@ def patch_lines(patch: str) -> dict[str, dict[str, list[str]]]:
 
 def evidence(mirror, files: dict[str, dict[str, list[str]]], started: int | None) -> dict:
     """How much of a patch's changed lines a commit within LANDING_DAYS of
-    the task's start also added or removed in the same file, on any branch."""
+    the task's start also added or removed in the same file, on any branch.
+    `kept` None, with why, when it couldn't be checked."""
     if mirror is None or not started or not files:
         return {"kept": None, "why": "no repo, start time or lines"}
     since, until = started - 3600, started + LANDING_DAYS * 86400
-    log = mirror.git(
+    # A failed log is not "nothing landed": one commit whose contents the partial clone can't fetch fails it whole.
+    got = mirror.run(
         "log",
         "--all",
         "-p",
@@ -193,6 +196,9 @@ def evidence(mirror, files: dict[str, dict[str, list[str]]], started: int | None
         "--",
         *sorted(files)[:200],
     )
+    if got.returncode:
+        return {"kept": None, "why": f"git could not read the commits: {got.stderr.strip()[-200:]}"}
+    log = got.stdout
     committed: dict[str, Counter] = {}
     path, header = None, False
     for line in log.split("\n"):
@@ -213,6 +219,76 @@ def evidence(mirror, files: dict[str, dict[str, list[str]]], started: int | None
         per[p] = {"lines": sum(want.values()), "kept": k}
         kept, total = kept + k, total + sum(want.values())
     return {"kept": round(kept / total, 2) if total else None, "lines": total, "files": per}
+
+
+MIN_COVERED = 0.7  # the share of what its branches on GitHub changed in its time a session's reference must hold
+
+
+def coverage(mirror, patches: list[dict], started: int | None, ended: int | None) -> dict:
+    """How much of what a session's branches changed on GitHub its reference holds: the other way from `evidence`,
+    so a reference that lost most of the work shows (4f88c181 kept #138's second commit only, and landed 1.0).
+
+    For each branch a reference patch is of (but the default branch, which holds everyone's merges): the branch as
+    GitHub had it when the session ended (`tips_at`), and the commits on its first-parent line from the session's
+    time (since an hour before it began), down to the default branch's own first-parent line. Each run of them
+    between merges is diffed whole, from the merge below it (a merge brings in someone else's work) or from the
+    parent of its oldest; a line two branches share (stacked) counts once. `patches`: [{branch, patch}]. {kept: the
+    share of those changed lines the patches hold, lines, branches: {name: lines}}; `kept` None, with why, when
+    there is nothing to compare."""
+    if mirror is None or not started or not ended:
+        return {"kept": None, "why": "no repo or times"}
+    from .image import tips_at  # image builds checkouts from mirrors; snapshot reads what came out
+
+    tips, default = tips_at(mirror, ended), mirror.default_branch()
+    main = tips.get(default) if default else None
+    line = set(mirror.git("rev-list", "--first-parent", f"--since={started - 86400}", main).split()) if main else set()
+    theirs: dict[str, Counter] = {}
+    per = {}
+    for name in sorted({p["branch"] for p in patches if p.get("branch")} - {default}):
+        if not (tip := tips.get(name)):
+            continue
+        runs, top, oldest = [], None, None
+        for entry in mirror.git("log", "--first-parent", "--format=%H %ct %P", "-n", "2000", tip).splitlines():
+            sha, at, *parents = entry.split()
+            if sha in line or int(at) < started - 3600:
+                break
+            if len(parents) > 1:  # a merge: what is above it is diffed from it
+                if top:
+                    runs.append((sha, top))
+                top = oldest = None
+            else:
+                top, oldest = top or sha, sha
+        if top and oldest:
+            runs.append((f"{oldest}^", top))
+        mine: dict[str, Counter] = {}
+        for base, head in runs:
+            got = mirror.run("diff", "--no-color", "--no-renames", "--unified=0", base, head)
+            if got.returncode:
+                return {"kept": None, "why": f"git could not diff {name}: {got.stderr.strip()[-200:]}"}
+            for path, d in patch_lines(got.stdout).items():
+                mine.setdefault(path, Counter()).update(["+" + x for x in d["added"]] + ["-" + x for x in d["removed"]])
+        per[name] = sum(sum(c.values()) for c in mine.values())
+        for path, c in mine.items():
+            theirs[path] = theirs.get(path, Counter()) | c
+    total = sum(sum(c.values()) for c in theirs.values())
+    if not total:
+        return {"kept": None, "why": "no branch of its on GitHub holds commits from its time", "branches": per}
+    held: dict[str, Counter] = {}
+    for p in patches:
+        for path, d in patch_lines(p.get("patch") or "").items():
+            held.setdefault(path, Counter()).update(["+" + x for x in d["added"]] + ["-" + x for x in d["removed"]])
+    kept = sum(min(n, held.get(path, Counter())[x]) for path, c in theirs.items() for x, n in c.items())
+    return {"kept": round(kept / total, 2), "lines": total, "branches": per}
+
+
+def uncovered(cov: dict) -> str | None:
+    """Why a reference's coverage fails the gate, or None (also when there was nothing to compare)."""
+    if cov.get("kept") is not None and cov["lines"] >= MIN_LINES and cov["kept"] < MIN_COVERED:
+        return (
+            f"it holds only {cov['kept']} of the {cov['lines']} lines its branches on GitHub changed in its time "
+            f"(needs {MIN_COVERED})"
+        )
+    return None
 
 
 def unlanded(ev: dict) -> str | None:
@@ -361,7 +437,7 @@ def _total(evs: list[dict]) -> dict:
 
 
 def _session_reference(ran: dict, done: dict, recs: list[dict], evidence_of) -> dict:
-    """A whole session's reference: `{patches, empty}`. A patch per checkout its
+    """A whole session's reference: `{patches, empty}`. A patch per branch its
     calls changed (the driver's `patches`, the most changed first), each with
     its label, its own landing evidence and the files with none. With none,
     `empty` says why."""
@@ -388,7 +464,7 @@ def _session_reference(ran: dict, done: dict, recs: list[dict], evidence_of) -> 
     return {"patches": patches, "empty": empty}
 
 
-def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None) -> dict:
+def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None, coverage_of=None) -> dict:
     """The gates on what the run did: {status (ok | dropped), reasons, flags,
     reference, summary}.
 
@@ -400,7 +476,8 @@ def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None) -> d
     which is never dropped: its flags are kept, its gates look in every
     checkout it worked in, and its reference is `{patches, empty}`, a patch
     per checkout its calls changed whatever it did (`_session_reference`),
-    with the landing gate over all of them."""
+    with the landing gate over all of them, and `coverage_of` (patches -> `coverage`) the gate the other way:
+    `uncovered`, a reference holding too little of what its branches on GitHub changed."""
     recs, head = _records(ran)
     of = "task" if task_type is not None else "session"
     done = json.loads(ran["task"].get("task.json") or b"{}")
@@ -448,6 +525,9 @@ def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None) -> d
             flags.append({"kind": "diverged", "why": why, "steps": _steps(diverged)})
         if why := unlanded(ev):
             flags.append({"kind": "unlanded", "why": why, "kept": ev.get("kept"), "lines": ev.get("lines")})
+    cov = coverage_of(reference["patches"]) if task_type is None and coverage_of and reference else None
+    if cov and (why := uncovered(cov)):
+        flags.append({"kind": "uncovered", "why": why, "kept": cov["kept"], "lines": cov["lines"]})
     if skipped := plan.get("skipped"):
         why = f"{len(skipped)} call{'s' * (len(skipped) != 1)} the replay can't take left out"
         flags.append({"kind": "unreplayable", "why": why, "calls": skipped})
@@ -475,6 +555,8 @@ def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None) -> d
         "uncertain_files": uncertain,
         "shell_secs": round(sum(r.get("secs") or 0 for r in recs if r["kind"] in ("shell", "program")), 1),
     }
+    if cov is not None:
+        summary["coverage"] = cov
     status = "dropped" if reasons and task_type is not None else "ok"
     return {"status": status, "reasons": reasons, "flags": flags, "reference": reference, "summary": summary}
 

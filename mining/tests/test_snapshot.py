@@ -59,6 +59,112 @@ def test_the_landed_share_is_asked_only_of_a_patch_of_ten_lines_or_more():
     assert "could not be checked" in snapshot.unlanded({"kept": None, "why": "no repo"})
 
 
+def test_a_log_git_cant_read_is_not_checked_rather_than_nothing_landed(tmp_path):
+    """The landing evidence reads every diff in its window from a partial clone. One commit whose contents can't be
+    fetched fails the whole log (7124b71a and a6f94d73, 2026-11-10, read 0.0): that is "could not be checked",
+    never 0."""
+    import shutil
+    import time
+
+    from tuneloop_mining.mirror import Mirrors
+
+    def g(d, *a):
+        return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True).stdout.strip()
+
+    up, now = tmp_path / "up", int(time.time())
+    up.mkdir()
+    g(up, "init", "-q", "-b", "main")
+    g(up, "config", "uploadpack.allowFilter", "true")
+    (up / "a.py").write_text("".join(f"line {i}\n" for i in range(12)))
+    g(up, "add", "a.py")
+    g(up, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a")
+    mirror = Mirrors(tmp_path / "mirrors", "org").open("acme/app", f"file://{up}")  # no contents fetched
+    shutil.rmtree(up)
+    lines = {"a.py": {"added": [f"line {i}" for i in range(12)], "removed": []}}
+    ev = snapshot.evidence(mirror, lines, now)
+    assert ev["kept"] is None and ev.get("lines") is None
+    assert "could not be checked" in snapshot.unlanded(ev)
+
+
+def _upstream(tmp_path):
+    """A repo standing in for GitHub's, with a commit helper at a given time."""
+    import os
+
+    up = tmp_path / "up"
+    up.mkdir()
+
+    def g(*a, at=None):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}  # fmt: skip
+        if at:
+            env.update(GIT_AUTHOR_DATE=f"@{at} +0000", GIT_COMMITTER_DATE=f"@{at} +0000")
+        return subprocess.run(["git", "-C", str(up), *a], capture_output=True, text=True, check=True, env=env).stdout
+
+    def commit(files, at, message="c"):
+        for name, text in files.items():
+            (up / name).write_text(text)
+        g("add", "-A")
+        g("commit", "-qm", message, at=at)
+        return g("rev-parse", "HEAD").strip()
+
+    g("init", "-q", "-b", "main")
+    g("config", "uploadpack.allowFilter", "true")
+    g("config", "uploadpack.allowAnySHA1InWant", "true")
+    return up, g, commit
+
+
+def added(path, lines):
+    """A patch that adds `path` holding `lines`."""
+    body = "".join(f"+{x}\n" for x in lines)
+    return f"diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+
+
+def test_a_reference_holding_one_of_its_pushed_branchs_two_commits_covers_about_half(tmp_path):
+    """4f88c181 (2026-11-10): the reference held PR #138's second commit only, and landed read 1.0. Coverage reads
+    the other way: of what the session's branches changed on GitHub in its time, how much the reference holds."""
+    from tuneloop_mining.mirror import Mirrors
+
+    up, g, commit = _upstream(tmp_path)
+    started = 1_790_000_000
+    commit({"a.py": "a = 0\n"}, started - 86400, "main, before the session")
+    g("switch", "-q", "-c", "feature")
+    one = "".join(f"one = {i}\n" for i in range(12))
+    commit({"one.py": one}, started + 600, "first")
+    commit({"two.py": "".join(f"two = {i}\n" for i in range(12))}, started + 1200, "second")
+    g("switch", "-q", "main")
+    mirror = Mirrors(tmp_path / "mirrors", "org").open("acme/app", f"file://{up}")
+    patch = added("one.py", [f"one = {i}" for i in range(12)])
+    cov = snapshot.coverage(mirror, [{"branch": "feature", "patch": patch}], started, started + 3600)
+    assert (cov["kept"], cov["lines"], cov["branches"]) == (0.5, 24, {"feature": 24})
+    assert "0.5 of the 24" in snapshot.uncovered(cov)
+    assert snapshot.uncovered({**cov, "kept": 0.9}) is None
+
+
+def test_coverage_leaves_out_what_others_merged_into_the_branch_and_counts_stacked_branches_once(tmp_path):
+    from tuneloop_mining.mirror import Mirrors
+
+    up, g, commit = _upstream(tmp_path)
+    started = 1_790_000_000
+    commit({"a.py": "a = 0\n"}, started - 86400)
+    g("switch", "-q", "-c", "one")
+    commit({"one.py": "".join(f"one = {i}\n" for i in range(6))}, started + 600)
+    g("switch", "-q", "main")
+    commit({"m.py": "".join(f"m = {i}\n" for i in range(30))}, started + 900, "someone else's, on main")
+    g("switch", "-q", "one")
+    g("merge", "-q", "--no-edit", "main", at=started + 1000)
+    g("switch", "-q", "-c", "two")
+    commit({"two.py": "".join(f"two = {i}\n" for i in range(6))}, started + 1200)
+    g("switch", "-q", "main")
+    mirror = Mirrors(tmp_path / "mirrors", "org").open("acme/app", f"file://{up}")
+    ref = [
+        {"branch": "one", "patch": added("one.py", [f"one = {i}" for i in range(6)])},
+        {"branch": "two", "patch": added("two.py", [f"two = {i}" for i in range(6)])},
+        {"branch": "main", "patch": ""},
+    ]
+    cov = snapshot.coverage(mirror, ref, started, started + 3600)
+    assert (cov["kept"], cov["lines"]) == (1.0, 12), "m.py is main's; one.py is one's and two's, once"
+
+
 def tar_of(files: dict[str, str]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -419,3 +525,33 @@ def test_a_ref_the_sessions_own_git_commands_name_and_its_snapshot_lacks_is_a_mi
 
     task = snapshot.verdict(session_plan(), ran_of(records, patches=()), "coding:implement")
     assert "missing_ref" not in [f["kind"] for f in task["flags"]], "task mining's gates are unchanged"
+
+
+def test_a_session_whose_reference_holds_too_little_of_its_branches_is_flagged_uncovered():
+    patch = added("a.py", [f"a = {i}" for i in range(10)])
+    label = {"checkout": "/app", "branch": "feature", "from": "made", "base": "b0", "files": ["a.py"]}
+    task = {
+        "task.json": json.dumps({"patches": [{**label, "file": "patch-0.patch"}]}).encode(),
+        "patch-0.patch": patch.encode(),
+    }
+    seen = []
+
+    def cov(patches):
+        seen.append(patches)
+        return {"kept": 0.2, "lines": 50, "branches": {"feature": 50}}
+
+    plan = {"task_checkout": "/app", "started": 1, "before": [], "task": []}
+    landed = lambda files: {"kept": 1.0, "lines": 10, "files": {"a.py": {"lines": 10, "kept": 10}}}  # noqa: E731
+    v = snapshot.verdict(plan, {"before": {}, "task": task}, None, evidence_of=landed, coverage_of=cov)
+    assert [f["kind"] for f in v["flags"]] == ["uncovered"]
+    assert (v["flags"][0]["kept"], v["flags"][0]["lines"]) == (0.2, 50)
+    assert v["summary"]["coverage"]["branches"] == {"feature": 50}
+    assert seen[0][0]["branch"] == "feature" and "+a = 0" in seen[0][0]["patch"]
+
+
+def test_the_driver_is_told_which_commits_came_from_origin():
+    """`needs` are origin's commits the host brought in (a fetch's tips, a pull's fast-forward): the driver's
+    `own_start` must not take them for the session's own."""
+    plan = {"checkouts": [], "task": [], "home": "/app", "task_checkout": "/app", "base": None, "started": 1,
+            "faketime": True, "redact": None, "needs": ["c0ffee"]}  # fmt: skip
+    assert snapshot._driver_plan(plan, "task", "/app")["needs"] == ["c0ffee"]

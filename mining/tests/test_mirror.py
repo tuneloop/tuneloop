@@ -10,8 +10,9 @@ import time
 import pytest
 
 from tuneloop_mining import image
+from tuneloop_mining import mirror as mirror_mod
 from tuneloop_mining.github import GitHubError, Pull, Repo
-from tuneloop_mining.mirror import BACKFILL_S, Mirrors
+from tuneloop_mining.mirror import BACKFILL_S, FILL_S, Mirrors
 
 
 def git(d, *a, when=1_790_000_000):
@@ -347,6 +348,45 @@ def test_syncing_mirrors_every_repo_and_says_which_would_not_clone(tmp_path):
     mirror = mirrors.named("acme/router")
     assert mirror.full_sha("main") == later
     assert mirror.git("rev-list", "--parents", "-n", "1", later).split()[1:] == [tip]
+
+
+def test_a_sync_fills_what_recent_commits_hold_and_after_that_only_what_is_new(tmp_path, up):
+    """A partial clone fetches a file's contents when something reads them, and a read that can't fetch them fails
+    (the second study's landing evidence, 2026-11-10: every commit after the newest start any snapshot filled). A
+    sync fills the contents of the last FILL_S of commits, then of what each later sync brings; older history
+    stays on the server."""
+    now = int(time.time())
+    up.commit("src/a.rs", now - FILL_S - 86400)
+    up.commit("src/a.rs", now - 86400)  # a.rs again: its first contents are only in the old commit
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    assert mirrors.sync([up.repo("acme/router")])[0][1] is None
+    mirror = mirrors.named("acme/router")
+    assert missing(mirror) == 1, "the old commit's a.rs, and nothing recent"
+
+    up.commit("src/b.rs", now)
+    assert mirrors.sync([up.repo("acme/router")])[0][1] is None
+    assert missing(mirror) == 1, "the new commit's contents too"
+
+
+def test_a_sync_whose_contents_wont_come_says_so_and_the_next_fills_from_the_same_place(tmp_path, up, monkeypatch):
+    now = int(time.time())
+    up.commit("src/a.rs", now - 86400)
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    mirrors.sync([up.repo("acme/router")])
+    up.commit("src/b.rs", now)
+
+    def refused(mirror, revs):
+        raise RuntimeError("git fetch into the mirror failed: 401")
+
+    with monkeypatch.context() as m:
+        m.setattr(mirror_mod, "fill_mirror", refused)
+        ((_, error),) = mirrors.sync([up.repo("acme/router")])
+    assert "contents" in str(error) and "401" in str(error)
+    mirror = mirrors.named("acme/router")
+    assert mirror.full_sha("main") and missing(mirror) == 1, "fetched, and b.rs left for the next sync"
+
+    assert mirrors.sync([up.repo("acme/router")])[0][1] is None
+    assert missing(mirror) == 0
 
 
 def test_syncing_follows_a_renamed_default_branch(tmp_path, up):

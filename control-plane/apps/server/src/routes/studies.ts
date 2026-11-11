@@ -19,8 +19,8 @@
  *   session viewer's transcript. A blob is read only when the run's own row
  *   names it, since the gateway cannot scope a read by organization itself.
  * - `GET /api/studies/:id/sessions/:session/reference`: a kept session's
- *   reference (the prod session's changes, replayed: a patch per checkout
- *   its calls changed, each labelled) and its flags, from its latest prep;
+ *   reference (the prod session's changes, replayed: a patch per branch
+ *   its calls moved, each labelled) and its flags, from its latest prep;
  *   null until a prep makes one. `…/reference/patches/:n` is the nth patch
  *   as text, read when the session's prep names it.
  *

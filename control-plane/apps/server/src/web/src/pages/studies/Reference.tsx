@@ -2,8 +2,8 @@
  * A kept session's reference, on its page: what the prod session's own calls
  * changed, rebuilt by replaying its whole main thread from where it started
  * (the mining service's prep). What its runs are graded against, all of it:
- * a patch per checkout its calls changed (a developer often makes a worktree
- * per change), each labelled by where it is and what it was diffed from. Its
+ * a patch per branch its calls moved (a developer often makes a branch per
+ * change), each labelled by where it is and what it was diffed from. Its
  * flags are the gates that would have dropped a task, recorded and never
  * acted on: each with the steps, calls or lines it found.
  */
@@ -196,19 +196,28 @@ function Patch({
     }
   }, [study, session, n])
   const base = p.base ? p.base.slice(0, 9) : 'an unknown commit'
-  const from = p.from === 'made' ? `a worktree made at ${base}` : `from where the session started, at ${base}`
+  const from =
+    p.from === 'made'
+      ? `${p.branch ? 'a branch' : 'a worktree'} made at ${base}`
+      : p.from === 'upstream'
+        ? `from ${base}, the newest commit from origin it took in`
+        : `from where the session started, at ${base}`
   const landed = landedText(p.evidence)
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[13px]">
-        <span className="font-mono text-[12.5px] font-medium">{p.checkout}</span>
+        <span className="font-mono text-[12.5px] font-medium">{p.checkout ?? `branch ${p.branch ?? '?'}`}</span>
         <span className="text-muted-fg">
-          {p.branch ? (
-            <>
-              on <span className="font-mono text-[12px]">{p.branch}</span> ·{' '}
-            </>
+          {p.checkout !== null ? (
+            p.branch ? (
+              <>
+                on <span className="font-mono text-[12px]">{p.branch}</span> ·{' '}
+              </>
+            ) : (
+              'detached · '
+            )
           ) : (
-            'detached · '
+            'no checkout has it · '
           )}
           {from} · {plural(p.files.length, 'file')}
           {landed ? ` · ${landed}` : ''}

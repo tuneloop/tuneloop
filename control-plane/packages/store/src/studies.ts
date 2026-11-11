@@ -109,9 +109,10 @@ export interface StudySession {
 /**
  * A gate that would drop a task, met by a whole session and recorded, never
  * acted on (`snapshot.verdict`): `misfit`, `diverged`, `unlanded`,
- * `unreplayable`, `still_wrong` or `start_missing`, with what it found; or
- * `missing_ref`, a session's own (refs its git commands name that its
- * snapshot lacks).
+ * `unreplayable`, `still_wrong` or `start_missing`, with what it found; or a
+ * session's own: `missing_ref` (refs its git commands name that its snapshot
+ * lacks), `uncovered` (its reference holds too little of what its branches on
+ * GitHub changed in its time).
  */
 export interface StudyFlag {
   kind: string
@@ -124,23 +125,27 @@ export interface StudyFlag {
   files?: string[]
   /** The refs git said it lacks, as the commands named them (missing_ref). */
   refs?: string[]
-  /** The landed share and the changed lines it is of (unlanded). */
+  /** The landed share and the changed lines it is of (unlanded), or the covered share and its lines (uncovered). */
   kept?: number | null
   lines?: number | null
 }
 
 /**
- * One checkout's patch in a session's reference: where it was made and what
- * it was diffed from. The patch itself is read by itself, by its place.
+ * One branch's patch in a session's reference (or a detached checkout's):
+ * where it is and what it was diffed from. The patch itself is read by
+ * itself, by its place.
  */
 export interface StudyReferencePatch {
-  /** The checkout, as on the developer's machine: where the session started, or a worktree it worked in. */
-  checkout: string
-  /** Its branch when the replay ended (or when last changed, for a worktree removed); null when detached. */
+  /** The checkout that has it when the replay ended, as on the developer's machine; null for a branch none has. */
+  checkout: string | null
+  /** The branch; null for a checkout with a detached HEAD. */
   branch: string | null
-  /** `start`: diffed from where it stood when the session started; `made`: from the commit a worktree was made at. */
-  from: 'start' | 'made'
-  /** That commit: its HEAD at the session's start, or the commit the worktree was made at. */
+  /**
+   * Where the session's own commits on it begin: `start`, its tip when the session started; `made`, the commit it
+   * was made at; `upstream`, a commit from origin it took in later (a merge, a pull or a rebase).
+   */
+  from: 'start' | 'made' | 'upstream'
+  /** That commit. */
   base: string | null
   files: string[]
   /** How much of the patch a commit also holds (`kept` of `lines`), or why that couldn't be checked. */
@@ -151,7 +156,7 @@ export interface StudyReferencePatch {
 /**
  * A kept session's reference, for its page: the prod session's own changes,
  * rebuilt by replaying its whole main thread from where it started, as a
- * patch per checkout its calls changed (the most changed first). What a run
+ * patch per branch its calls moved (the most changed first). What a run
  * is graded against, all of it.
  */
 export interface StudySessionReference {
@@ -962,9 +967,9 @@ export async function studyRunBlobDigest(db: DB, orgId: string, id: string, name
 /** What the mining service's prep keeps in `session_prep.reference` (`study/prep.py`). */
 interface StoredReference {
   patches?: Array<{
-    checkout: string
+    checkout: string | null
     branch?: string | null
-    from: 'start' | 'made'
+    from: 'start' | 'made' | 'upstream'
     base?: string | null
     files?: string[]
     evidence?: StudyReferencePatch['evidence']

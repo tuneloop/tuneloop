@@ -147,8 +147,11 @@ export interface PlacePatch {
   /** The worktree; null for a branch no worktree has. */
   checkout: string | null
   branch: string | null
-  /** `start`: diffed from where it stood when the run started; `made`: from the commit it was made at. */
-  from: 'start' | 'made'
+  /**
+   * `start`: diffed from where it stood when the run started; `made`: from the commit it was made at;
+   * `upstream`: from a commit from origin it took in later (a merge, a pull or a rebase).
+   */
+  from: 'start' | 'made' | 'upstream'
   base: string | null
   files: string[]
   /** Its patch, `verifier/patches/<file>` among the run's blobs. */
@@ -182,8 +185,13 @@ export function Changes({ run }: { run: ReplayRun }) {
 
 function PlaceHead({ place: p }: { place: PlacePatch }) {
   const base = p.base ? p.base.slice(0, 9) : 'an unknown commit'
-  const what = p.checkout === null ? 'a branch' : 'a worktree'
-  const from = p.from === 'made' ? `${what} made at ${base}` : `from where it stood when the run started, at ${base}`
+  const what = p.branch ? 'a branch' : 'a worktree'
+  const from =
+    p.from === 'made'
+      ? `${what} made at ${base}`
+      : p.from === 'upstream'
+        ? `from ${base}, the newest commit from origin it took in`
+        : `from where it stood when the run started, at ${base}`
   return (
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[13px]">
       <span className="font-mono text-[12.5px] font-medium">{p.checkout ?? `branch ${p.branch ?? '?'}`}</span>

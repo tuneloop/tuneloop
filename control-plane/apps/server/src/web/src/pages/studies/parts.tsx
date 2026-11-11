@@ -31,6 +31,7 @@ export const FLAGS: Record<string, { short: string; long: string }> = {
   misfit: { short: 'misfit', long: "Reads or edits that don't fit where the session started" },
   diverged: { short: 'diverged', long: 'Steps that diverged in its checkouts' },
   unlanded: { short: 'unlanded', long: 'Changed lines no later commit holds' },
+  uncovered: { short: 'uncovered', long: 'Lines its branches on GitHub changed that it lacks' },
   unreplayable: { short: 'calls left out', long: "Calls the replay can't take, left out" },
   still_wrong: { short: 'still wrong', long: 'Files it works on that are still wrong' },
   start_missing: { short: 'no start', long: "Its start commit isn't in the sandbox" },

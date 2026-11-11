@@ -24,6 +24,7 @@ RECORD_S = 600  # a tree per worktree, each file hashed once
 OUT = "/logs/verifier"
 CHANGES = "/tr/changes.py"
 STOOD = "/tr/stood.json"
+SEEN = "/tr/seen.json"  # each branch's tip after each of the candidate's runs (`follow`)
 _SCRIPT = (Path(__file__).resolve().parent / "changes.py").read_bytes()
 
 
@@ -55,7 +56,7 @@ if [ -n "${TR_SOURCE:-}" ] && ! git -C "$HOME_DIR" rev-parse --git-dir >/dev/nul
 # and the judge, and the one with the most files again as agent.patch, with work_dir,
 # where the tests run; it prints the tree agent.patch is from, which fail-on-base
 # reverts the candidate's source to.
-FROM=$(python3 /tr/changes.py pick "$HOME_DIR" /tr/stood.json /logs/verifier)
+FROM=$(python3 /tr/changes.py pick "$HOME_DIR" /tr/stood.json /logs/verifier /tr/seen.json)
 BEST_DIR=$(cat /logs/verifier/work_dir 2>/dev/null)
 BEST_DIR=${BEST_DIR:-$HOME_DIR}
 echo "$BEST_DIR" > /logs/verifier/work_dir
@@ -177,6 +178,17 @@ def record(sb: Sandbox, home: str, user_home: str | None = None) -> dict:
             f"could not record the repo before the candidate ran: {(got.stderr or got.stdout).strip()[-300:]}"
         )
     return stood
+
+
+def follow(sb: Sandbox, home: str, user_home: str | None = None) -> None:
+    """After each of the candidate's runs: each branch's tip in the repo of `home` (`changes.py follow`, into SEEN),
+    so a branch it deletes in a later run (the cleanup once a pull request merged) is a place still. A failure here
+    only loses that."""
+    sb.exec(
+        f"python3 {CHANGES} follow {shlex.quote(home)} {SEEN}",
+        timeout=RECORD_S,
+        env={"HOME": user_home} if user_home else None,
+    )
 
 
 def run(sb: Sandbox, home: str, tests: list[dict], user_home: str | None = None, *, stood: dict) -> dict:

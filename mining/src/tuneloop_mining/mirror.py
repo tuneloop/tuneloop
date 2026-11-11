@@ -4,8 +4,10 @@ A bare partial clone per repo the GitHub App reaches, at
 `<root>/<org>/<owner>/<name>.git` (`git clone --mirror --filter=blob:none`):
 every ref, GitHub's `refs/pull/*` included, and every commit and tree, but a
 file's contents only when something reads them. Resolving a session's start
-reads commits and trees alone; a snapshot fetches the contents its checkout
-needs (`image.fill_mirror`).
+reads commits and trees alone. Each sync fetches the contents of its new
+commits (`Mirror.fill_recent`; the first, of the last FILL_S), since a read
+that can't fetch what it lacks fails: older history stays on the server, and a
+snapshot fetches what its checkout needs of it (`fill_mirror`).
 
 A branch GitHub deletes (the user's cleanup once its pull request merges)
 goes from the mirror at the next fetch, which prunes. A session from before
@@ -49,6 +51,10 @@ REFSPECS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*", "+refs/pul
 PULLS = "tuneloop-pulls.json"
 # A mirror's first listing of its pull requests (the backfill) goes back this far.
 BACKFILL_S = 90 * 86400
+# A sync fills the contents of the commits this recent: what starts, a replay's needs and the landing evidence read.
+FILL_S = 90 * 86400
+# In a mirror's git dir: the commits whose contents its last fill reached.
+FILLED = "tuneloop-filled.json"
 
 
 def repo_of_remote(remote: str | None) -> str | None:
@@ -180,6 +186,25 @@ class Mirror:
         if moved:
             self.must("update-ref", "--stdin", input=moved, what="remember the mirror's branches")
 
+    def fill_recent(self, now: float) -> int:
+        """Fetch the contents of what is new: every commit a ref reaches beyond the commits the last fill reached
+        (FILLED), else, the first time, the commits of the last FILL_S. Older history stays on the server, as a
+        partial clone keeps it. Returns how many it fetched; raises RuntimeError when they won't come, and the next
+        fill tries again from the same place."""
+        tips = sorted(set(self._tips("refs").values()))
+        if not tips:
+            return 0
+        try:
+            done = json.loads((self.path / FILLED).read_text())
+        except (OSError, ValueError):
+            done = None
+        since = ["--not", *done] if isinstance(done, list) and done else [f"--since={int(now - FILL_S)}"]
+        n = fill_mirror(self, ["--ignore-missing", *tips, *since])
+        partial = self.path / f"{FILLED}.writing"
+        partial.write_text(json.dumps(tips))
+        os.replace(partial, self.path / FILLED)
+        return n
+
     def _tips(self, prefix: str) -> dict[str, str]:
         """{name below `prefix`: commit} for the refs under it."""
         out = {}
@@ -197,6 +222,39 @@ class Mirror:
         if r.returncode:
             raise MirrorError(f"git could not {what}: {r.stderr.strip()[-300:]}")
         return r.stdout
+
+
+def fill_mirror(mirror: Mirror, revs: list[str]) -> int:
+    """Fetch into the mirror the file contents `revs` reach and it lacks, in
+    one batch. Returns how many it fetched.
+
+    A mirror is a partial clone, and a checkout fetched from it wants every
+    object its commits reach. Its upload-pack can't fetch what's missing as
+    it goes: git (2.39.4 on) refuses lazy fetches there, and the token, which
+    is configuration in the environment, doesn't reach a local upload-pack
+    (git drops `GIT_CONFIG_COUNT` for it). So the mirror fetches them itself
+    first, as the lazy fetch would (promisor-remote.c), with the token."""
+    listed = mirror.run("rev-list", "--objects", "--missing=print", *revs, "--")
+    if listed.returncode:
+        raise RuntimeError(f"git rev-list failed: {listed.stderr.strip()[:300]}")
+    missing = [line[1:] for line in listed.stdout.splitlines() if line.startswith("?")]
+    if missing:
+        fetched = mirror.run(
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "-q",
+            "origin",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+            input="\n".join(missing) + "\n",
+        )
+        if fetched.returncode:
+            raise RuntimeError(f"git fetch into the mirror failed: {fetched.stderr.strip()[:300]}")
+    return len(missing)
 
 
 def pull_at(pulls: list[list], at: float | None) -> int:
@@ -277,10 +335,13 @@ class Mirrors:
         the default. With `pulls` (`github.App.pulls`: a repo's pull requests
         updated since a time), each repo's pull requests since its last listing
         are read, and the branches GitHub deleted before a sync saw them are
-        recovered from them (`Mirror.remember_pulls`). One repo that will not
-        clone does not stop the others: each comes back with its error, or
-        None. One whose pull requests GitHub won't list is synced still, and
-        comes back with that error."""
+        recovered from them (`Mirror.remember_pulls`). Then the contents of
+        its new commits are fetched (`Mirror.fill_recent`), so what reads them
+        later (a start, a replay's needs, the landing evidence) never meets a
+        file the mirror lacks. One repo that will not clone does not stop the
+        others: each comes back with its error, or None. One whose pull
+        requests GitHub won't list, or whose contents won't come, is synced
+        still, and comes back with that error."""
         out = []
         for repo in repos:
             try:
@@ -291,13 +352,17 @@ class Mirrors:
             except MirrorError as e:
                 out.append((repo, MirrorError(f"not mirrored: {e}")))
                 continue
+            problems = []
             try:
                 if pulls is not None:
                     mirror.remember_pulls(pulls(repo.full_name, mirror.pulls_since(time.time())))
-                out.append((repo, None))
             except GitHubError as e:
-                why = f"mirrored, but its pull requests could not be listed, so no branch is recovered from them: {e}"
-                out.append((repo, MirrorError(why)))
+                problems.append(f"its pull requests could not be listed, so no branch is recovered from them: {e}")
+            try:
+                mirror.fill_recent(time.time())
+            except RuntimeError as e:
+                problems.append(f"the contents of its new commits could not be fetched: {e}")
+            out.append((repo, MirrorError("mirrored, but " + "; and ".join(problems)) if problems else None))
         return out
 
     def tip_at(self, mirror: Mirror, branch: str | None, at: float) -> str | None:

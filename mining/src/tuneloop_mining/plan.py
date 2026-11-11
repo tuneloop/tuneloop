@@ -568,17 +568,19 @@ def _git_dir(part: str) -> str | None:
     return None
 
 
-def _fetch_tips(steps: list[dict], mirror: Mirror | None, task_start: float | None) -> set[str]:
-    """Each offline fetch's `fetch_tips`: origin's branches where they stood when it ran, and never past the task's
-    start, since the candidate starts from the snapshot and must not find its own future there. The commits, for
-    `needs`."""
+def _fetch_tips(steps: list[dict], mirror: Mirror | None, task_start: float | None, clamp: bool = True) -> set[str]:
+    """Each offline fetch's `fetch_tips`: origin's branches where they stood when it ran, and with `clamp` never
+    past the task's start, since the candidate starts from the snapshot and must not find its own future there (a
+    session's reference has no such future: its fetches take what each found). The commits, for `needs`."""
     from .image import tips_at  # image reads plans' neighbours (start), not plans
 
     seen: dict[int, dict[str, str]] = {}
     for st in steps:
         if not st.get("fetch"):
             continue
-        at = min(t for t in (unix_of(st.get("time")), task_start) if t is not None) if st.get("time") else task_start
+        at = unix_of(st.get("time")) if st.get("time") else None
+        if clamp or at is None:
+            at = min(t for t in (at, task_start) if t is not None) if at is not None else task_start
         if mirror is None or at is None:
             st["fetch_tips"] = {}
             continue
@@ -751,7 +753,7 @@ def _branch_refs(before: list[dict], task: list[dict], repo: Mirror | None, task
     mirror kept it (`mirror.SEEN`), or a local one the developer had. An origin/<branch> shown after an offline
     fetch moves with that fetch (`fetch_tips`, where the mirror's history has nothing for it); every one goes on
     each later command that names it (`refs`), which the driver makes where the sandbox lacks it. Never a commit
-    dated after the task began; and what the task's own output showed moves no fetch from before the task. The
+    dated after the task began (`task_start`; None, a session's reference, takes any); and what the task's own output showed moves no fetch from before the task. The
     commits, for `needs`."""
     if repo is None:
         return set()
@@ -1052,7 +1054,7 @@ def _typed(call: Call) -> bool:
 _ISOLATED_WHY = "a subagent in a worktree of its own, which the wire doesn't place"
 
 
-def build_plan(doc, span, start, checks: bool = False, skip: bool = False) -> dict:
+def build_plan(doc, span, start, checks: bool = False, skip: bool = False, reference: bool = False) -> dict:
     """The driver's plans for a task (`session.Span`) from where its session
     started (`start.Checkout`): the checkout, the steps before the task and
     the task's own, and the commits the sandbox needs beyond the session
@@ -1062,7 +1064,12 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False) -> di
     the replay can't take is left out and listed in `skipped` as `{turn,
     agent, tool, why}` (a program run whole is one entry), and the rest
     replays. The calls of a subagent in a worktree of its own are left out too,
-    since its edits never touched the session's checkout."""
+    since its edits never touched the session's checkout.
+
+    With `reference` (a session's reference: its own calls, replayed, not a
+    candidate's start) origin is where it stood at each call: a fetch, a
+    pull's fast-forward and a branch its output showed are never clamped to
+    the task's start, and their commits are in `needs`."""
     if span.isolated:
         return {"drop": _ISOLATED_WHY}
     # Subagents in worktrees of their own: their edits never touched the session's checkout.
@@ -1155,11 +1162,13 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False) -> di
         if st.get("expect_commit"):
             st["adopt"] = True
             needs.add(st["expect_commit"])
-    for st in before:
+    # Where nothing after the task's start may come in (a candidate's start), the task's own pulls bring nothing.
+    clamp = None if reference else span.start
+    for st in before + (task if reference else []):
         if st.get("fast_forward") and start.mirror and (full := start.mirror.full_sha(st["fast_forward"])):
             needs.add(full)
-    needs |= _fetch_tips(before + task, start.mirror, span.start)
-    needs |= _branch_refs(before, task, start.mirror, span.start)
+    needs |= _fetch_tips(before + task, start.mirror, span.start, clamp=not reference)
+    needs |= _branch_refs(before, task, start.mirror, clamp)
     return {
         "checkouts": [entry],
         "before": before,

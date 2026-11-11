@@ -150,3 +150,12 @@ def test_a_run_from_before_places_were_kept_is_graded_on_its_one_patch():
         {"patch-0.patch": "p"},
     )
     assert grade.places_of({"agent.patch": b""}) == ([], {})
+
+
+def test_a_place_diffed_from_a_commit_it_took_in_from_origin_says_so():
+    """A session's reference diffs a branch that merged a moved origin/main from that commit (driver `own_start`)."""
+    label = {"checkout": None, "branch": "feature", "from": "upstream", "base": "abcdef1234567890", "files": ["a.py"]}
+    assert grade._place(label) == (
+        "branch `feature` (no worktree has it), from abcdef123456, the newest commit from origin it took in "
+        "(a merge, a pull or a rebase): 1 file(s)"
+    )
