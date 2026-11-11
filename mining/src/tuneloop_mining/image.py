@@ -161,26 +161,46 @@ def install_script(path: str, steps: list[str], started: float) -> str:
 
 
 def session_snapshot(
-    provider: Provider, base_image: str, start: Checkout, started: float, labels: dict[str, str] | None = None
+    provider: Provider,
+    base_image: str,
+    start: Checkout,
+    started: float,
+    labels: dict[str, str] | None = None,
+    others: list[Checkout] = (),
 ) -> tuple[str, dict]:
-    """Make the session's snapshot; (its reference, what was installed)."""
+    """Make the session's snapshot; (its reference, what was installed). `others` are the other repos the session
+    used (`start.others`), each a checkout at its own path, made as the start's is. Their installs run first, so the
+    start's toolchain (a node or rust version set for the whole image) is the one left."""
     t0 = time.time()
+    built = []
     with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp) / "repo"
-        build_checkout(start, started, repo)
-        steps = toolchain.installs(repo)
-        data = _tar(repo)
+        for i, c in enumerate([*others, start]):
+            repo = Path(tmp) / f"repo-{i}"
+            build_checkout(c, started, repo)
+            built.append((c, toolchain.installs(repo), _tar(repo)))
     box = provider.start(base_image, network=True, limits=Limits(), labels=labels)
+    failed = []
     try:
         if start.home:
             box.exec(f"mkdir -p {shlex.quote(start.home)}", timeout=60)
-        box.put_tar(start.path, data)
+        for c, _, data in sorted(built, key=lambda b: len(b[0].path)):  # a repo inside another's folder goes in after
+            box.put_tar(c.path, data)
         env = {"HOME": start.home} if start.home else None
-        ran = box.exec(install_script(start.path, steps, started), timeout=INSTALL_TIMEOUT, env=env)
-        if ran.code != 0:
-            raise RuntimeError(f"the session snapshot's setup failed: {(ran.stderr or ran.stdout)[-400:]}")
+        for c, steps, _ in built:
+            ran = box.exec(install_script(c.path, steps, started), timeout=INSTALL_TIMEOUT, env=env)
+            if ran.code != 0:
+                raise RuntimeError(
+                    f"the session snapshot's setup failed in {c.path}: {(ran.stderr or ran.stdout)[-400:]}"
+                )
+            lines = [line for line in ran.stdout.splitlines() if line.startswith("[install] step")]
+            failed += lines if c is start else [f"{c.path}: {line}" for line in lines]
         ref = box.snapshot()
     finally:
         box.close()
-    failed = [line for line in ran.stdout.splitlines() if line.startswith("[install] step")]
-    return ref, {"installs": steps, "failed": failed, "seconds": round(time.time() - t0, 1), "recipe": RECIPE_VERSION}
+    return ref, {
+        "installs": built[-1][1],
+        "failed": failed,
+        "seconds": round(time.time() - t0, 1),
+        "recipe": RECIPE_VERSION,
+        "checkouts": [{"path": c.path, "repo": c.repo, "commit": c.commit} for c in [start, *others]],
+    }

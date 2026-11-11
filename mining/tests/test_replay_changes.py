@@ -43,16 +43,18 @@ def sandbox(tmp_path, monkeypatch):
     return home
 
 
-def record(home):
-    r = subprocess.run([sys.executable, SCRIPT, "record", str(home)], capture_output=True, text=True)
+def record(home, *others):
+    r = subprocess.run([sys.executable, SCRIPT, "record", str(home), *map(str, others)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
 
-def follow(home, tmp_path):
+def follow(home, tmp_path, *others):
     """`changes.py follow`, as the cell runs it after each agent run: each branch's tip, into seen.json."""
     r = subprocess.run(
-        [sys.executable, SCRIPT, "follow", str(home), str(tmp_path / "seen.json")], capture_output=True, text=True
+        [sys.executable, SCRIPT, "follow", str(home), str(tmp_path / "seen.json"), *map(str, others)],
+        capture_output=True,
+        text=True,
     )
     assert r.returncode == 0, r.stderr
 
@@ -335,3 +337,46 @@ def test_a_stacked_branch_that_merged_origin_main_holds_only_its_own_work(sandbo
     two = next(p for p in patches(tmp_path) if p["branch"] == "two")
     assert {k: two[k] for k in ("from", "base", "files")} == {"from": "made", "base": one, "files": ["two.py"]}
     assert applies_on(sandbox, two["rebuild"], two["patch"], tmp_path)
+
+
+def test_another_repos_changes_are_patches_of_their_own_labelled_with_their_repo(sandbox, tmp_path):
+    """AL-223: a study's run has every repo its session used. Each one's places are patches, labelled with the repo
+    its `origin` names; a branch deleted there keeps the tip `follow` saw; the bases the candidate made there go in a
+    bundle of that repo's. agent.patch, where the tests run, is still the start repo's."""
+    git(sandbox, "remote", "add", "origin", "https://github.com/acme/app.git")
+    web = sandbox.parent / "web"
+    first = make_repo(web, {"src/agent.py": "x = 1\n"})
+    git(web, "remote", "add", "origin", "https://github.com/acme/web.git")
+    stood = record(sandbox, web)
+    (sandbox / "a.py").write_text("a = 'home'\n")
+    (web / "src" / "agent.py").write_text("x = 'edited'\n")  # another size: a same-size edit within the second hides
+    (web / "src" / "new.py").write_text("n = 1\n")
+    git(web, "branch", "-q", "one", "main")
+    git(web, "worktree", "add", "-q", str(sandbox.parent / "web-one"), "one")
+    one = commit(sandbox.parent / "web-one", {"one.py": "1\n"}, "one")
+    git(web, "branch", "-q", "two", "one")
+    git(web, "worktree", "add", "-q", str(sandbox.parent / "web-two"), "two")
+    commit(sandbox.parent / "web-two", {"two.py": "2\n"}, "two, stacked on one")
+    git(web, "worktree", "remove", str(sandbox.parent / "web-one"))
+    follow(sandbox, tmp_path, web)
+    git(web, "branch", "-q", "-D", "one")
+    patch, work_dir, _ = pick(sandbox, stood, tmp_path)
+
+    got = patches(tmp_path)
+    assert [{k: p[k] for k in ("repo", "checkout", "branch", "from", "base", "files")} for p in got] == [
+        {"repo": "acme/web", "checkout": str(web), "branch": "main", "from": "start", "base": first}
+        | {"files": ["src/agent.py", "src/new.py"]},
+        {"repo": "acme/web", "checkout": str(sandbox.parent / "web-two"), "branch": "two", "from": "made"}
+        | {"base": one, "files": ["two.py"]},
+        {"repo": "acme/app", "checkout": str(sandbox), "branch": "feature", "from": "start"}
+        | {"base": git(sandbox, "rev-parse", "HEAD"), "files": ["a.py"]},
+        {"repo": "acme/web", "checkout": None, "branch": "one", "from": "made", "base": first, "files": ["one.py"]},
+    ], "ranked across repos as within one: the most files, then a worktree, then the deeper one"
+    assert [p["file"] for p in got] == [f"patch-{i}.patch" for i in range(4)]
+    assert patch == got[2]["patch"], "agent.patch is the start repo's: the tests are its"
+    assert work_dir == str(sandbox)
+    out = tmp_path / "verifier"
+    assert (out / "bases.acme.web.bundle").exists(), "`two` is based on a commit the candidate made in acme/web"
+    assert (
+        subprocess.run(["git", "-C", str(web), "bundle", "verify", str(out / "bases.acme.web.bundle")]).returncode == 0
+    )

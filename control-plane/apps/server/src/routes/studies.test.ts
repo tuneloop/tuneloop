@@ -807,10 +807,14 @@ describe("a kept session's reference", () => {
   }
   const FIX_EVIDENCE = { kept: 0.1, lines: 10, files: { 'a.py': { lines: 4, kept: 1 }, 'c.py': { lines: 6, kept: 0 } } }
   const MAIN_EVIDENCE = { kept: 0.5, lines: 2, files: { 'a.py': { lines: 2, kept: 1 } } }
-  /** As the mining service's prep keeps it (`study/prep.py`): a patch per checkout the session changed. */
+  /**
+   * As the mining service's prep keeps it (`study/prep.py`): a patch per checkout the session changed, each naming
+   * its repo (AL-223: a session can change several); one from before patches named theirs has none.
+   */
   const REFERENCE = {
     patches: [
       {
+        repo: 'acme/app',
         checkout: '/home/dev/app-fix',
         branch: 'fix',
         from: 'made',
@@ -884,6 +888,7 @@ describe("a kept session's reference", () => {
     expect(res.json().reference).toEqual({
       patches: [
         {
+          repo: 'acme/app',
           checkout: '/home/dev/app-fix',
           branch: 'fix',
           from: 'made',
@@ -893,6 +898,7 @@ describe("a kept session's reference", () => {
           filesWithoutEvidence: ['c.py'],
         },
         {
+          repo: null,
           checkout: '/home/dev/app',
           branch: 'main',
           from: 'start',

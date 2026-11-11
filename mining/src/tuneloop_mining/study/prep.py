@@ -39,17 +39,19 @@ from .. import image, snapshot
 from ..blobs import Blobs
 from ..draft import DRAFT_VERSION, Candidate, Snapshot
 from ..freeze import halves as frozen_halves
+from ..mirror import Mirror
 from ..plan import build_plan, unix_of
 from ..session import Document, SpanError
 from ..spec import TaskSpec
-from ..start import Checkout
+from ..start import Checkout, Others
 
 # 2: the session's reference, replayed, with its gates as flags; 3: the decision list; 4: a background task's event
 # opens no turn; 5: branches GitHub deleted before a sync saw them, from their pull requests, in the snapshot, and
 # refs it still lacks flagged (`missing_ref`); 6: a patch per branch, from where the session's own commits on it
 # begin, each fetch at its own call's time, and how much of its branches on GitHub it holds (`uncovered`); 7: the
-# images and files the developer sent, from their requests.
-VERSION = 7
+# images and files the developer sent, from their requests; 8: the other mirrored repos the session used, each a
+# checkout of its own (AL-223), and the ones no mirror holds flagged (`unmirrored_repo`).
+VERSION = 8
 
 
 def task_id(session_id: str) -> str:
@@ -67,11 +69,17 @@ def candidate(doc: Document, openings: set[str], session_id: str) -> Candidate:
     return Candidate(session_id, "main", turns[0].request_id, turns[-1].request_id, "", len(turns), {})
 
 
-def snapshot_of(doc: Document, key: str, repo: str, root: str) -> Snapshot:
-    """The session snapshot as drafting reads it: the start's checkout and
-    nothing else, since nothing ran before the session's first turn."""
+def snapshot_of(doc: Document, key: str, repo: str, root: str, others: list[Checkout] = ()) -> Snapshot:
+    """The session snapshot as drafting reads it: the start's checkout and the
+    session's other repos' (AL-223), each at its start, since nothing ran
+    before the session's first turn."""
     cwd = (doc.git.get("start") or {}).get("cwd") or doc.project.get("cwd") or root
-    return Snapshot(key, repo, root, cwd, {}, None, None)
+    return Snapshot(key, repo, root, cwd, {"checkouts": checkouts_of(others)}, None, None)
+
+
+def checkouts_of(others: list[Checkout]) -> dict[str, dict]:
+    """The other repos' checkouts as a starting state names them: {path: {base, repo}}."""
+    return {o.path: {"base": o.commit, "repo": o.repo} for o in others}
 
 
 def halves(
@@ -84,10 +92,13 @@ def halves(
     start: dict,
     started: float | None,
     blobs,
+    others: list[Checkout] = (),
 ) -> tuple[dict, dict]:
     """(sandbox, host): a frozen task's halves for the whole session, with no
-    verification. `start` is `{path, repo, commit}`."""
-    row = {"provider": provider, "ref": ref, "state": {}, "summary": {"start": start, "started": started}}
+    verification. `start` is `{path, repo, commit}`; `others` the session's
+    other repos, each a checkout of the sandbox's too."""
+    state = {"checkouts": checkouts_of(others)}
+    row = {"provider": provider, "ref": ref, "state": state, "summary": {"start": start, "started": started}}
     sandbox, host = frozen_halves(spec, DRAFT_VERSION, raw, openings, row, {}, blobs)
     host.pop("frozen_by", None)
     host["prepared_by"] = f"session prep v{VERSION}"
@@ -104,6 +115,7 @@ def reference(
     have: list[str],
     blobs: Blobs,
     labels: dict[str, str] | None = None,
+    others: Others | None = None,
 ) -> dict:
     """The session's reference, as its prep keeps it: every call of its main
     thread replayed in order from the session snapshot (`build_plan` with
@@ -114,29 +126,54 @@ def reference(
     with its label (checkout, branch, what it was diffed from), files and
     landing evidence, and how much of what its branches on GitHub changed
     it holds (`snapshot.coverage`, flagged `uncovered` when too little).
-    `have` are the commits the snapshot holds. Raises
+    `have` are the commits the snapshot holds of the start's repo. `others`
+    (AL-223) are the session's other repos, each a checkout the replay has
+    at its commit (`plan.anchored`, as the snapshot was made), whose
+    patches are checked against its own mirror; a folder the session
+    ran git in that no mirror holds is flagged `unmirrored_repo`. Raises
     `snapshot.RunError` when the run doesn't finish."""
+    others = others or Others([], [])
     span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
-    plan = build_plan(doc, span, start, skip=True, reference=True)
+    plan = build_plan(doc, span, start, skip=True, reference=True, others=others.checkouts)
     if plan.get("drop"):
         raise SpanError(plan["drop"])
     pack = image.needs_pack(start.mirror, plan["needs"], have=have)
     ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False)
     ended = max((t for st in plan["task"] if (t := unix_of(st.get("time")))), default=None)
+    mirrors: dict[str, Mirror] = {o.repo: o.mirror for o in others.checkouts}
+    mirrors[start.repo] = start.mirror
+    mirror_of = lambda repo: mirrors.get(repo or start.repo)  # noqa: E731
+
+    def coverage_of(patches):
+        by_repo: dict[str, list] = {}
+        for p in patches:
+            by_repo.setdefault(p.get("repo") or start.repo, []).append(p)
+        return snapshot.combined_coverage(
+            {repo: snapshot.coverage(mirror_of(repo), ps, plan["started"], ended) for repo, ps in by_repo.items()}
+        )
+
     v = snapshot.verdict(
         plan,
         ran,
         None,
-        evidence_of=lambda files: snapshot.evidence(start.mirror, files, plan["started"]),
-        coverage_of=lambda patches: snapshot.coverage(start.mirror, patches, plan["started"], ended),
+        evidence_of=lambda files, repo=None: snapshot.evidence(mirror_of(repo), files, plan["started"]),
+        coverage_of=coverage_of,
     )
+    flags = v["flags"]
+    if others.unmirrored:
+        n = len(others.unmirrored)
+        why = (
+            f"the session ran git in {n} folder{'s' * (n != 1)} no mirror holds, so {'they are' if n != 1 else 'it is'} "
+            f"not in the snapshot and {'their' if n != 1 else 'its'} reads stay recorded ones: {', '.join(others.unmirrored)}"
+        )
+        flags = [*flags, {"kind": "unmirrored_repo", "why": why, "folders": others.unmirrored}]
     r = v["reference"]
     return {
         "patches": [
             {**{k: p[k] for k in p if k != "patch"}, "patch_blob": blobs.put(p["patch"].encode())} for p in r["patches"]
         ],
         "empty": r["empty"],
-        "flags": v["flags"],
+        "flags": flags,
         "summary": {**v["summary"], "seconds": ran["seconds"]},
     }
 

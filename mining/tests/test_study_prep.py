@@ -428,3 +428,177 @@ def test_the_whole_main_thread_is_one_candidate():
     doc = Document(talked("a" * 40))
     cand = prep.candidate(doc, {"s1-r1", "s1-r2"}, "s1")
     assert (cand.agent_id, cand.first_request_id, cand.last_request_id, cand.turns) == ("main", "s1-r1", "s1-r2", 2)
+
+
+WEB = "/Users/b/projects/web"
+WEB_PATCH = (
+    "diff --git a/src/agent.py b/src/agent.py\n--- a/src/agent.py\n+++ b/src/agent.py\n"
+    "@@ -2 +2 @@\n-    return 1\n+    return 2\n"
+)
+
+
+def web_mirror(root, texts=("def agent():\n    return 1\n",)):
+    """acme/web beside acme/router in the organization's mirrors: `src/agent.py` at each of `texts` in turn, a
+    commit a day, all before the session; the last commit."""
+    import os
+    import subprocess
+
+    work = root.parent / "web-work"
+    (work / "src").mkdir(parents=True)
+    run = lambda *a, env=None: subprocess.run(["git", *a], check=True, capture_output=True, text=True, env=env)  # noqa: E731
+    run("-C", str(work), "init", "-q", "-b", "main")
+    for n, text in enumerate(texts):
+        (work / "src" / "agent.py").write_text(text)
+        when = f"2025-10-{28 - len(texts) + 1 + n}T10:00:00Z"
+        env = {**os.environ, "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
+        run("-C", str(work), "add", "-A")
+        run("-C", str(work), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", f"web {n}", env=env)
+    run("clone", "-q", "--bare", str(work), str(root / "o1" / "acme" / "web.git"))
+    return run("-C", str(work), "rev-parse", "HEAD").stdout.strip()
+
+
+def ported(commit):
+    """A session in acme/router that ports acme/web's agent with a script, then changes acme/web too."""
+    doc = talked(commit)
+    script = (
+        f"cd {HOME} && python3 - <<'EOF'\nsrc = open('{WEB}/src/agent.py').read()\nopen('port.py', 'w').write(src)\nEOF"
+    )
+    doc["toolCalls"] = [
+        {
+            "id": "c1",
+            "name": "Bash",
+            "action": "shell",
+            "input": {"command": script},
+            "result": {"raw": ""},
+            "ts": at(2),
+        },
+        {
+            "id": "c2",
+            "name": "Edit",
+            "action": "file_write",
+            "input": {"file_path": f"{WEB}/src/agent.py", "old_string": "return 1", "new_string": "return 2"},
+            "result": {"raw": "ok"},
+            "ts": at(11),
+        },
+    ]
+    return doc
+
+
+def test_a_session_that_reads_and_changes_another_mirrored_repo_has_it_everywhere_its_runs_look(
+    conn, mirrors, tmp_path
+):  # noqa: F811
+    """AL-223, d2d481d9 (PR #119): the session's other mirrored repo is a checkout in its snapshot, at the session's
+    path for it, so the script that reads it replays, the edits to it land in its own patch, labelled with its repo
+    and checked against its mirror, and a run's sandbox and environment agent take its paths as the project's."""
+    root, commit = mirrors
+    web_commit = web_mirror(root)
+    kept_in_a_study(conn, commit, ported(commit))
+    port = "diff --git a/port.py b/port.py\n--- /dev/null\n+++ b/port.py\n@@ -0,0 +1 @@\n+def agent():\n"
+    replay = replayed(patch=port, files=("port.py",))
+    task = replay.phases[1]
+    done = json.loads(task["task.json"])
+    done["patches"] = [
+        {**done["patches"][0], "repo": "acme/router"},
+        {"repo": "acme/web", "checkout": WEB, "branch": "main", "from": "start", "base": web_commit}
+        | {"files": ["src/agent.py"], "file": "patch-1.patch"},
+    ]
+    task["task.json"], task["patch-1.patch"] = json.dumps(done), WEB_PATCH
+    box = Recorded()
+    model = ScriptedModel({"calls": [{"id": "c1", "outside": False, "kind": "none"}]}, NO_DECISIONS)
+    line = prep_one(conn, root, tmp_path, box, model=model, replay=replay)
+    assert "ok" in line, line
+
+    # The snapshot: both repos, each at its path.
+    assert {f"{HOME}/<tar>", f"{WEB}/<tar>"} <= set(box.files)
+    (kept,) = conn.execute("select checkouts from tr_session_snapshots").fetchone()
+    assert kept == [
+        {"path": HOME, "repo": "acme/router", "commit": commit},
+        {"path": WEB, "repo": "acme/web", "commit": web_commit},
+    ]
+    # Classify-calls took acme/web as part of the project.
+    assert WEB in model.asked[0]["prompt"] + "".join(model.asked[0]["context"])
+    # The reference: the script replays as a shell step, both checkouts reset to where they stood.
+    ran = json.loads(replay.files["/rerun/plan.json"])
+    assert [s["kind"] for s in ran["steps"]] == ["shell", "edit"]
+    assert [(c["path"], c["repo"], c["reset_to"]) for c in ran["checkouts"]] == [
+        (HOME, "acme/router", commit),
+        (WEB, "acme/web", web_commit),
+    ]
+    status, sandbox, reference = conn.execute("select status, sandbox, reference from session_prep").fetchone()
+    assert status == "ok"
+    assert [(p["repo"], p["checkout"], p["files"]) for p in reference["patches"]] == [
+        ("acme/router", HOME, ["port.py"]),
+        ("acme/web", WEB, ["src/agent.py"]),
+    ]
+    web_patch = reference["patches"][1]
+    assert LocalBlobs(tmp_path / "blobs").get(web_patch["patch_blob"]) == WEB_PATCH.encode()
+    assert web_patch["evidence"]["lines"] == 2, "checked against acme/web's mirror, which has the file"
+    # A run's sandbox: both checkouts, each with its own repo.
+    assert sandbox["checkouts"] == [
+        {"path": HOME, "repo": "acme/router", "base": commit},
+        {"path": WEB, "repo": "acme/web", "base": web_commit},
+    ]
+    assert not any(f["kind"] == "unmirrored_repo" for f in reference["flags"])
+
+
+def test_a_session_that_ran_git_in_a_repo_no_mirror_holds_is_flagged_and_its_reads_stay_outside(
+    conn, mirrors, tmp_path
+):  # noqa: F811
+    root, commit = mirrors
+    doc = talked(commit)
+    doc["toolCalls"][0] = {
+        "id": "c1",
+        "name": "Bash",
+        "action": "shell",
+        "input": {"command": "git -C /Users/b/secret log --oneline -1 && cat /Users/b/secret/notes.md"},
+        "result": {"raw": "abc1234 notes\nthe plan\n"},
+        "ts": at(2),
+    }
+    kept_in_a_study(conn, commit, doc)
+    box = Recorded()
+    outside = {"id": "c1", "outside": True, "kind": "outside-files", "what": "/Users/b/secret/notes.md"}
+    line = prep_one(conn, root, tmp_path, box, model=ScriptedModel({"calls": [outside]}, NO_DECISIONS))
+    assert "ok" in line, line
+    assert not any("/Users/b/secret" in f for f in box.files)
+    sandbox, reference = conn.execute("select sandbox, reference from session_prep").fetchone()
+    assert [c["path"] for c in sandbox["checkouts"]] == [HOME]
+    (flag,) = [f for f in reference["flags"] if f["kind"] == "unmirrored_repo"]
+    assert flag["folders"] == ["/Users/b/secret"]
+    assert "/Users/b/secret" in flag["why"]
+    host = conn.execute("select host from session_prep").fetchone()[0]
+    assert [(c["tool_id"], c["kind"]) for c in host["captured_calls"]] == [("c1", "outside-files")], "a recorded read"
+
+
+def test_another_repo_starts_where_the_sessions_reads_of_it_fit_in_its_snapshot_reference_and_runs(
+    conn, mirrors, tmp_path
+):  # noqa: F811
+    """The developer's copy of the other repo was behind its default branch: the session's Read of it shows the
+    older file. It is checked out there in the snapshot, which the reference and every run start from alike."""
+    root, commit = mirrors
+    web_mirror(root, texts=("def agent():\n    return 1\n", "def agent():\n    return 'newer'\n"))
+    older = subprocess_out(root / "o1" / "acme" / "web.git", "rev-parse", "main~1")
+    doc = talked(commit)
+    doc["toolCalls"][0] = {
+        "id": "c1",
+        "name": "Read",
+        "action": "file_read",
+        "input": {"file_path": f"{WEB}/src/agent.py"},
+        "result": {"raw": "1\tdef agent():\n2\t    return 1\n"},
+        "ts": at(2),
+    }
+    kept_in_a_study(conn, commit, doc)
+    replay = replayed()
+    line = prep_one(conn, root, tmp_path, Recorded(), model=ScriptedModel(NO_DECISIONS), replay=replay)
+    assert "ok" in line, line
+    (kept,) = conn.execute("select checkouts from tr_session_snapshots").fetchone()
+    assert kept[1] == {"path": WEB, "repo": "acme/web", "commit": older}
+    ran = json.loads(replay.files["/rerun/plan.json"])
+    assert [(c["path"], c["reset_to"]) for c in ran["checkouts"]][1] == (WEB, older)
+    sandbox = conn.execute("select sandbox from session_prep").fetchone()[0]
+    assert sandbox["checkouts"][1] == {"path": WEB, "repo": "acme/web", "base": older}
+
+
+def subprocess_out(repo, *args):
+    import subprocess
+
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()

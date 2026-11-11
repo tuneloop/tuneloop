@@ -12,6 +12,7 @@ rules (`mine/snapshot.py`, `overlay.py`, `draft.py`, `external.py`), ported.
 from __future__ import annotations
 
 import json
+import os
 import re
 
 from . import reach
@@ -123,6 +124,35 @@ _ASKS_FOR_TOKENS = re.compile(
     re.M,
 )
 _MCP_LOCAL = ("mcp__node_repl__",)
+
+
+_GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+
+
+def folders(cmd: str, here: str, home: str | None = None) -> list[tuple[str, str]]:
+    """Where a shell line goes, in order: `("cd", folder)` for each `cd` or `pushd`, and `("git <subcommand>",
+    folder)` for each git command, at the folder it runs in (its own `-C`s). Each is resolved from where the one
+    before it went, from `here`: `~` and `$HOME` are `home`, a relative path is from there."""
+    out = []
+    for seg in segments(cmd):
+        w = words(seg)
+        if w[:1] in (["cd"], ["pushd"]) and len(w) > 1 and w[1] != "-":
+            here = _resolved(w[1], here, home)
+            out.append(("cd", here))
+        elif w[:1] == ["git"]:
+            at, i = here, 1
+            while i < len(w) and w[i].startswith("-"):
+                if w[i] == "-C" and i + 1 < len(w):
+                    at = _resolved(w[i + 1], at, home)
+                i += 2 if w[i] in _GIT_TAKES_VALUE else 1
+            out.append((f"git {w[i] if i < len(w) else ''}".strip(), at))
+    return out
+
+
+def _resolved(path: str, here: str, home: str | None) -> str:
+    if home:
+        path = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", home, path)
+    return os.path.normpath(os.path.join(here, path))
 
 
 def words(segment: str) -> list[str]:

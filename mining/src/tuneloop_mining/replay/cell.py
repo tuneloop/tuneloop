@@ -362,12 +362,12 @@ def _replay(
         part[0] = f"agent-{k}"
 
     # What the candidate starts on, once prep and the files above are in place: its work is what changes from here.
-    stood = verifier.record(sb, home or cwd, dev_home)
+    stood = verifier.record(sb, home or cwd, dev_home, others=task.other_repos)
     link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
     try:
         _runs(
             ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew, sim_window,
-            follow=lambda: verifier.follow(sb, home or cwd, dev_home),
+            follow=lambda: verifier.follow(sb, home or cwd, dev_home, others=task.other_repos),
         )  # fmt: skip
         if out.status == "ok":
             found = verifier.run(sb, home or cwd, tests, dev_home, stood=stood)

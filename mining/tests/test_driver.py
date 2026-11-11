@@ -1343,3 +1343,26 @@ def test_every_checkout_the_task_changed_has_a_patch_of_its_own_labelled_by_wher
     assert fix == out["reference.patch"]
     assert "-x = 1\n+x = 3\n" in fix and "+c = 1\n" in fix
     assert "-x = 1\n+x = 2\n" in main and "c.py" not in main
+
+
+def test_a_script_reading_another_repo_runs_and_each_repos_patch_is_labelled_with_its_repo(drv, tmp_path):
+    """AL-223, d2d481d9 (PR #119): a script in the start's repo opened another repo's file to port it, and later the
+    session changed that repo too. With both checkouts in the sandbox, the script runs, and each repo's work is a
+    patch labelled with its repo."""
+    root, app, web = tmp_path / "rerun", tmp_path / "app", tmp_path / "web"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    web_first = make_repo(web, {"src/agent.py": "def agent():\n    return 1\n"})
+    checkouts = [checkout(app, reset_to=first), checkout(web, reset_to=web_first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    port = f"python3 - <<'EOF'\nsrc = open('{web}/src/agent.py').read()\nopen('port.py', 'w').write(src)\nEOF"
+    task = numbered(
+        sh(f"cd {app} && {port}"),
+        {"kind": "edit", "tool": "Edit", "path": str(web / "src" / "agent.py"), "old": "return 1", "new": "return 2"},
+    )
+    out = task_phase(root, after, task, checkouts)
+    recs = lines(out["log-task.jsonl"])[1:]
+    assert [r["status"] for r in recs] == ["ok", "ok"], recs
+    assert [{k: p[k] for k in ("repo", "checkout", "files")} for p in json.loads(out["task.json"])["patches"]] == [
+        {"repo": "acme/app", "checkout": str(app), "files": ["port.py"]},
+        {"repo": "acme/web", "checkout": str(web), "files": ["src/agent.py"]},
+    ]

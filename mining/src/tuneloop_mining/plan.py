@@ -29,6 +29,7 @@ shows it.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shlex
@@ -519,6 +520,42 @@ def _shell(call: Call, ctx: Context) -> dict:
     if made := committed(recorded, call.result or "", ctx.repo):
         step.update(expect_commit=made, expect_tree=ctx.repo.git("rev-parse", f"{made}^{{tree}}").strip())
     return step
+
+
+def anchored(doc, span, start, others: list) -> list:
+    """The session's other repos (`start.others`), each at the commit the session's own reads of it fit: the first
+    of its anchors over all the span's calls, where the guess (its default branch when the session started) was not
+    it, as when the developer's copy was behind. Decided before the session snapshot is made, so the snapshot, the
+    reference and every run start each repo there alike."""
+    if not others:
+        return list(others)
+    ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
+    steps = [step_of(c, ctx) for c in span.before + span.task if not c.parent]
+    roots = [start.path, *(o.path for o in others)]
+    started = unix(doc.doc.get("startedAt")) or span.start
+    out = []
+    for o in others:
+        found = anchors(o.mirror, probes(steps, o.path, roots), o.commit, started)
+        if found and found[0][1] != o.commit:
+            how = f"where the session's reads of it fit (not {o.how})"
+            o = dataclasses.replace(o, commit=found[0][1], how=how)
+        out.append(o)
+    return out
+
+
+def _remote_git_in(step: dict, call: Call, others: list, home: str | None, cwd: str) -> str | None:
+    """The other repo (`owner/name`) a fetch, pull or push step works in: where its git runs (`rules.folders`),
+    from the call's working directory, else the session's; None for any other step, or one in the start's repo."""
+    if not others or step.get("kind") != "shell":
+        return None
+    if not (step.get("fetch") or step.get("fast_forward") or OFFLINE_PUSH in (step.get("command") or "")):
+        return None
+    remote = {"git fetch", "git pull", "git push"}
+    for d in (d for what, d in rules.folders(command_of(call), _workdir(call) or cwd, home) if what in remote):
+        for o in others:
+            if d == o.path.rstrip("/") or d.startswith(o.path.rstrip("/") + "/"):
+                return o.repo
+    return None
 
 
 def committed(cmd: str, result: str, repo: Mirror | None) -> str | None:
@@ -1054,7 +1091,9 @@ def _typed(call: Call) -> bool:
 _ISOLATED_WHY = "a subagent in a worktree of its own, which the wire doesn't place"
 
 
-def build_plan(doc, span, start, checks: bool = False, skip: bool = False, reference: bool = False) -> dict:
+def build_plan(
+    doc, span, start, checks: bool = False, skip: bool = False, reference: bool = False, others: list = ()
+) -> dict:
     """The driver's plans for a task (`session.Span`) from where its session
     started (`start.Checkout`): the checkout, the steps before the task and
     the task's own, and the commits the sandbox needs beyond the session
@@ -1069,7 +1108,13 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
     With `reference` (a session's reference: its own calls, replayed, not a
     candidate's start) origin is where it stood at each call: a fetch, a
     pull's fast-forward and a branch its output showed are never clamped to
-    the task's start, and their commits are in `needs`."""
+    the task's start, and their commits are in `needs`.
+
+    `others` are the session's other repos (`start.others`, AL-223, then
+    `anchored`), each a checkout of its own, reset to its commit. What fetches, pulls
+    and pushes take is the start's mirror's, so one that runs in another
+    repo (by its `-C`, the line's `cd`s, its working directory) is left out
+    (`skipped`)."""
     if span.isolated:
         return {"drop": _ISOLATED_WHY}
     # Subagents in worktrees of their own: their edits never touched the session's checkout.
@@ -1108,6 +1153,7 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
     turn = lambda ts: sum(1 for t in openings if ts is not None and t <= ts)
 
     taken: set[str] = set()
+    elsewhere: list[dict] = []  # fetches, pulls and pushes in another repo: left out
 
     def steps(calls, first):
         out = []
@@ -1118,6 +1164,9 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
             if program:
                 taken.add(program)
             body = _program(doc, program, ctx) if program else step_of(c, ctx, checks)
+            if not program and (repo := _remote_git_in(body, c, others, start.home, ctx.cwd)):
+                body = {"kind": "skip", "why": f"a fetch, pull or push in {repo}, another repo"}
+                elsewhere.append({"turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "why": body["why"]})
             if not program and c.action == "shell" and (shows := shown_refs(command_of(c), c.result, ctx.repo)):
                 body["shows"] = shows  # whatever became of the step: what its output says is evidence still
             out.append(
@@ -1136,6 +1185,7 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
     task = steps([c for c in span.task if not gone(c)], len(before))
     cap_timeouts(before)
     cap_timeouts(task)
+    skipped += elsewhere
 
     entry = {"path": start.path, "repo": start.repo, "remove": False, "reset_to": start.commit, "empty": False}
     started = unix(doc.doc.get("startedAt")) or span.start
@@ -1169,8 +1219,10 @@ def build_plan(doc, span, start, checks: bool = False, skip: bool = False, refer
             needs.add(full)
     needs |= _fetch_tips(before + task, start.mirror, span.start, clamp=not reference)
     needs |= _branch_refs(before, task, start.mirror, clamp)
+    entries = [entry]
+    entries += [{"path": o.path, "repo": o.repo, "remove": False, "reset_to": o.commit, "empty": False} for o in others]
     return {
-        "checkouts": [entry],
+        "checkouts": entries,
         "before": before,
         "task": task,
         "cwd": start.cwd,
