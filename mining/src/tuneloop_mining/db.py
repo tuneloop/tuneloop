@@ -245,6 +245,15 @@ def document(conn: psycopg.Connection, org_id: str, session_id: str) -> dict | N
     return json.loads(gzip.decompress(row[0])) if row else None
 
 
+def request_body(conn: psycopg.Connection, org_id: str, request_id: str, blobs) -> dict | None:
+    """A captured request's body as its client sent it (`requests.request_blob`, in the blob store); None for a
+    request with none kept."""
+    row = conn.execute(
+        "select request_blob from requests where org_id = %s and id = %s", (org_id, request_id)
+    ).fetchone()
+    return json.loads(blobs.get(row[0])) if row and row[0] else None
+
+
 def openings(conn: psycopg.Connection, org_id: str, request_ids: list[str]) -> set[str]:
     """Which of these requests open a turn: `user` and `subagent` ones."""
     rows = conn.execute(

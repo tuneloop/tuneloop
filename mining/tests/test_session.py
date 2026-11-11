@@ -472,3 +472,19 @@ def test_a_call_outside_an_exec_program_keeps_its_result_as_it_is():
     doc = Document(document())
     assert [c.exit_code for c in doc.calls] == [None] * 5
     assert doc.calls[0].result == "1\tx = 1\n"
+
+
+def test_what_a_turns_messages_carried_are_its_attachments_in_order():
+    """A request that placed several messages is one turn: their images and files, as the rebuild marks them, in
+    the order sent. A subagent's message or one a rewind left is not the developer's turn."""
+    png = {"type": "image", "mediaType": "image/png", "sha256": "a" * 64}
+    pdf = {"type": "document", "mediaType": "application/pdf", "sha256": "b" * 64}
+    jpeg = {"type": "image", "mediaType": "image/jpeg", "sha256": "c" * 64}
+    d = document()
+    d["events"][2]["blocks"].append(png)
+    d["events"].insert(3, {"kind": "user", "requestId": "r2", "ts": ts(10), "isSidechain": False, "blocks": [pdf]})
+    d["events"].insert(4, {"kind": "user", "requestId": "r2", "abandoned": True, "ts": ts(10), "blocks": [jpeg]})
+    d["events"][6]["blocks"].append(jpeg)  # the subagent's brief
+    doc = Document(d)
+    assert doc.attached("r2") == [png, pdf]
+    assert doc.attached("r1") == [] and doc.attached("rs") == []
