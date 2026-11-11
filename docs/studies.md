@@ -436,14 +436,17 @@ primary.
   keeps the key it always had.
 - **Its paths are the project's:** classify-calls, drafting and the
   environment agent take them as inside the sandbox, so reads, scripts,
-  builds and edits there run for real instead of being played back. A run's
+  builds and edits there run for real instead of being played back.
+  Classify-calls' VERSION 2 asks every call again, since a call it found
+  outside before may read a repo that is now a checkout. A run's
   sandbox lists each checkout with its own repo.
 - **The reference** resets each checkout where it stood and packs what it
-  needs from its own mirror. A fetch, pull or push whose command or working
-  directory is in another repo is left out and listed (`unreplayable`): the
-  offline fetch and push take the start repo's branches. A bare `git fetch`
-  after an earlier `cd` there isn't caught, since the planner doesn't follow
-  a shell's folder across calls.
+  needs from its own mirror. A fetch, pull or push that runs in another
+  repo (by its `-C`, the `cd`s before it on its line, its working directory)
+  is left out and listed (`unreplayable`): the offline fetch and push take
+  the start repo's branches. A bare `git fetch` after a `cd` there in an
+  earlier call isn't caught, since the planner doesn't follow a shell's
+  folder across calls.
 - **A run's work there** is the candidate's too: `changes.py` records,
   follows and picks every repo's places, ranked together, each labelled with
   the repo its `origin` names; agent.patch, where the tests run, is still the
