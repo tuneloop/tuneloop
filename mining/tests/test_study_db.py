@@ -254,6 +254,73 @@ def test_a_released_prep_is_claimed_again_without_spending_an_attempt(conn):  # 
     assert again.attempts == 1
 
 
+# ---- titles ----
+
+
+def mining_model(c, org_id="o1"):
+    c.execute(
+        "update org_sandbox set mining_model = 'm', mining_key_id = %s, mining_key = '{}' where org_id = %s",
+        (f"k-{org_id}", org_id),
+    )
+
+
+def titled(c):
+    return c.execute("select session_id, title, produced_by, model, attempts from session_titles").fetchall()
+
+
+def test_a_kept_session_is_titled_once_whatever_its_study_came_to(conn):  # noqa: F811
+    org(conn)
+    mining_model(conn)
+    study(conn, id="std_1")
+    study(conn, id="std_2")
+    for s in ("s-1", "s-2"):
+        session(conn, "o1", s)
+    for st in (db.claim_study(conn, lease_s=300), db.claim_study(conn, lease_s=300)):
+        db.pick_sessions(conn, st, 10)
+        kept(conn, st, "s-1")
+    db.record_session(conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0)
+    conn.execute("update studies set status = 'done'")  # an ended study's sessions are titled too
+
+    job = db.claim_title(conn, lease_s=300)
+    assert (job.org_id, job.session_id, job.attempts) == ("o1", "s-1", 1)
+    assert db.claim_title(conn, lease_s=300) is None, "one claim, whichever studies kept it; none for a dropped one"
+    assert db.finish_title(conn, job, "Fix the writer", "session titles v1", "m", 120, 8)
+    assert titled(conn) == [("s-1", "Fix the writer", "session titles v1", "m", 1)]
+    conn.execute("update session_titles set claimed_at = now() - interval '1 day'")
+    assert db.claim_title(conn, lease_s=300) is None, "a titled session is never asked again"
+
+
+def test_no_title_is_asked_for_without_a_mining_model(conn):  # noqa: F811
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    assert db.claim_title(conn, lease_s=300) is None
+
+
+def test_a_title_that_failed_is_tried_again_once_its_claim_lapses_up_to_its_attempts(conn):  # noqa: F811
+    org(conn)
+    mining_model(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    lapse = "update session_titles set claimed_at = now() - interval '1 hour'"
+
+    first = db.claim_title(conn, lease_s=300, cap=2)
+    assert db.claim_title(conn, lease_s=300, cap=2) is None, "not while its claim holds"
+    conn.execute(lapse)
+    second = db.claim_title(conn, lease_s=300, cap=2)
+    assert second.attempts == 2
+    assert not db.finish_title(conn, first, "Late", "session titles v1", "m", 1, 1), "the first worker lost it"
+    conn.execute(lapse)
+    assert db.claim_title(conn, lease_s=300, cap=2) is None, "out of attempts"
+    assert titled(conn) == [("s-1", None, None, None, 2)]
+
+
 # ---- runs ----
 
 

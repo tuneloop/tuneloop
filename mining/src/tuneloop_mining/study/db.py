@@ -1,9 +1,9 @@
 """A study's work in Postgres (docs/studies.md): the gateway's `studies`,
 `study_configs`, `study_sessions`, `session_prep` and `study_runs` (migration
-049).
+049), and `session_titles` (052).
 
 There is no queue. A `selecting` study is its picking's job, a kept session
-its prep's, and its runs are the replay loop's. Each is claimed with a lease
+its prep's and its title's, and its runs are the replay loop's. Each is claimed with a lease
 and written with the claim presented, so a worker whose lease lapsed writes
 nothing. A prep and a run count as sandboxes under the organization's
 `max_sandboxes`, with everything else that holds one.
@@ -22,6 +22,7 @@ from ..replay import db as replay_db
 HARNESSES = ["claude-code", "codex", "opencode", "pi"]
 PICK_ATTEMPTS = mining_db.MAX_ATTEMPTS
 PREP_ATTEMPTS = 3
+TITLE_ATTEMPTS = 3
 RUN_ATTEMPTS = replay_db.MAX_ATTEMPTS
 
 
@@ -384,6 +385,67 @@ def prep_of(conn, org_id: str, session_id: str, version: int) -> tuple[dict, dic
         (org_id, session_id, version),
     ).fetchone()
     return (row[0], row[1], row[2], row[3] or []) if row else None
+
+
+# ---- titles ----
+
+
+@dataclass
+class TitleJob:
+    """A kept session's title, claimed."""
+
+    org_id: str
+    session_id: str
+    attempts: int
+
+
+# Newest study first, so a study's sessions are titled before older ones still waiting.
+_CLAIM_TITLE = """
+with next as (
+    select x.org_id, x.session_id
+      from study_sessions x
+      join studies s on s.org_id = x.org_id and s.id = x.study_id
+      join org_sandbox o on o.org_id = x.org_id
+     where x.kept and o.mining_model is not null and o.mining_key is not null
+       and not exists (select 1 from session_titles t
+                        where t.org_id = x.org_id and t.session_id = x.session_id
+                          and (t.title is not null or t.attempts >= %(cap)s
+                               or t.claimed_at > now() - make_interval(secs => %(lease)s)))
+     group by x.org_id, x.session_id
+     order by max(s.created_at) desc, x.session_id
+     limit 1
+)
+insert into session_titles (org_id, session_id, claimed_at, attempts)
+select org_id, session_id, now(), 1 from next
+on conflict (org_id, session_id) do update
+    set claimed_at = now(), attempts = session_titles.attempts + 1
+    where session_titles.title is null and session_titles.attempts < %(cap)s
+      and (session_titles.claimed_at is null
+           or session_titles.claimed_at <= now() - make_interval(secs => %(lease)s))
+returning org_id, session_id, attempts
+"""
+
+
+def claim_title(conn, lease_s: float = mining_db.LEASE_TITLE_S, cap: int = TITLE_ATTEMPTS) -> TitleJob | None:
+    """A session some study kept, whatever the study came to, with no title
+    yet, claimed: one title for every study that keeps it. Only for an
+    organization with a mining model to write it. A try that failed leaves
+    its claim to lapse, and the session is tried again after it."""
+    row = conn.execute(_CLAIM_TITLE, {"lease": lease_s, "cap": cap}).fetchone()
+    return TitleJob(*row) if row else None
+
+
+def finish_title(
+    conn, job: TitleJob, title: str, produced_by: str, model: str | None, input_tokens: int, output_tokens: int
+) -> bool:
+    """The session's title, kept; False when the claim is no longer this worker's."""
+    row = conn.execute(
+        "update session_titles set title = %s, produced_by = %s, model = %s, input_tokens = %s, output_tokens = %s, "
+        "claimed_at = null, created_at = now() "
+        "where org_id = %s and session_id = %s and attempts = %s and title is null returning 1",
+        (title, produced_by, model, input_tokens, output_tokens, job.org_id, job.session_id, job.attempts),
+    ).fetchone()
+    return row is not None
 
 
 # ---- runs ----
