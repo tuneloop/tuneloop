@@ -373,14 +373,16 @@ pub fn responses_to_chat_completions(
             }));
         }
     };
-    // Images from tool outputs, which a `role: "tool"` message cannot carry.
-    // They follow the whole run of results in a user message, the way they
-    // leave a Messages request: nothing may come between parallel calls'
-    // results.
-    let mut pending_images: Vec<Value> = Vec::new();
-    let flush_images = |messages: &mut Vec<Value>, images: &mut Vec<Value>| {
-        if !images.is_empty() {
-            messages.push(json!({"role": "user", "content": Value::Array(std::mem::take(images))}));
+    // Images and files from tool outputs, which a `role: "tool"` message
+    // cannot carry. They follow the whole run of results in a user message,
+    // the way they leave a Messages request: nothing may come between
+    // parallel calls' results.
+    let mut pending_attachments: Vec<Value> = Vec::new();
+    let flush_attachments = |messages: &mut Vec<Value>, attachments: &mut Vec<Value>| {
+        if !attachments.is_empty() {
+            messages.push(
+                json!({"role": "user", "content": Value::Array(std::mem::take(attachments))}),
+            );
         }
     };
 
@@ -393,7 +395,7 @@ pub fn responses_to_chat_completions(
             kind,
             "function_call_output" | "custom_tool_call_output" | "tool_search_output"
         ) {
-            flush_images(&mut messages, &mut pending_images);
+            flush_attachments(&mut messages, &mut pending_attachments);
         }
         match kind {
             // Collected below, after the messages, so the tool list is built
@@ -448,14 +450,14 @@ pub fn responses_to_chat_completions(
             }
             "function_call_output" | "custom_tool_call_output" => {
                 flush_calls(&mut messages, &mut pending_calls);
-                let (text, images) = chat_tool_output(item, kind, &mut dropped);
+                let (text, attachments) = chat_tool_output(item, kind, &mut dropped);
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": item.get("call_id").or_else(|| item.get("id"))
                         .and_then(Value::as_str).unwrap_or(""),
                     "content": text,
                 }));
-                pending_images.extend(images);
+                pending_attachments.extend(attachments);
             }
             _ => {
                 flush_calls(&mut messages, &mut pending_calls);
@@ -466,13 +468,13 @@ pub fn responses_to_chat_completions(
                     other => other,
                 };
                 let mut text_parts: Vec<String> = Vec::new();
-                let mut image_parts: Vec<Value> = Vec::new();
+                let mut attachments: Vec<Value> = Vec::new();
                 match item.get("content") {
                     Some(Value::String(text)) => text_parts.push(text.clone()),
                     Some(Value::Array(parts)) => {
                         for part in parts {
-                            match part.get("type").and_then(Value::as_str) {
-                                Some("input_text") | Some("output_text") | Some("text") => {
+                            match part_type(part) {
+                                "input_text" | "output_text" | "text" => {
                                     text_parts.push(
                                         part.get("text")
                                             .and_then(Value::as_str)
@@ -480,24 +482,26 @@ pub fn responses_to_chat_completions(
                                             .to_string(),
                                     );
                                 }
-                                Some("input_image") => image_parts.extend(chat_image_part(part)),
-                                _ => {}
+                                other => match chat_attachment(part) {
+                                    Some(attachment) => attachments.push(attachment),
+                                    None => note_once(other, &mut dropped),
+                                },
                             }
                         }
                     }
                     _ => {}
                 }
-                if text_parts.is_empty() && image_parts.is_empty() {
+                if text_parts.is_empty() && attachments.is_empty() {
                     continue;
                 }
-                let content = if image_parts.is_empty() {
+                let content = if attachments.is_empty() {
                     json!(text_parts.join("\n"))
                 } else {
                     let mut parts: Vec<Value> = text_parts
                         .iter()
                         .map(|text| json!({"type": "text", "text": text}))
                         .collect();
-                    parts.extend(image_parts);
+                    parts.extend(attachments);
                     Value::Array(parts)
                 };
                 messages.push(json!({"role": role, "content": content}));
@@ -505,7 +509,7 @@ pub fn responses_to_chat_completions(
         }
     }
     flush_calls(&mut messages, &mut pending_calls);
-    flush_images(&mut messages, &mut pending_images);
+    flush_attachments(&mut messages, &mut pending_attachments);
     // Codex keeps no Gemini signature (its reasoning items are OpenAI's), so a
     // Gemini turn reached from Codex always takes the documented stand-in.
     if is_gemini(upstream_model) {
@@ -598,15 +602,31 @@ pub fn responses_to_chat_completions(
     })
 }
 
-/// A Responses `input_image` as a chat-completions part.
-fn chat_image_part(part: &Value) -> Option<Value> {
-    let url = part.get("image_url").and_then(Value::as_str)?;
-    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+/// A Responses image or file as a chat-completions part.
+fn chat_attachment(part: &Value) -> Option<Value> {
+    match part_type(part) {
+        "input_image" => {
+            let url = part.get("image_url").and_then(Value::as_str)?;
+            Some(json!({"type": "image_url", "image_url": {"url": url}}))
+        }
+        // By its bytes only: chat completions has no part for a URL, and an
+        // id in OpenAI's file store means nothing to the hosts this reaches.
+        "input_file" => {
+            let data = part.get("file_data").and_then(Value::as_str)?;
+            let name = part
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or(UNNAMED_FILE);
+            Some(json!({"type": "file", "file": {"filename": name, "file_data": data}}))
+        }
+        _ => None,
+    }
 }
 
 /// A tool output as chat completions carries it: its text, for the
-/// `role: "tool"` message, which takes nothing else, and its images apart, for
-/// a user message to carry. A part that is neither is named under `kind`.
+/// `role: "tool"` message, which takes nothing else, and its images and files
+/// apart, for a user message to carry. A part that is none of these is named
+/// under `kind`.
 fn chat_tool_output(item: &Value, kind: &str, dropped: &mut Vec<String>) -> (String, Vec<Value>) {
     let parts = match item.get("output") {
         Some(Value::String(text)) => return (text.clone(), Vec::new()),
@@ -615,17 +635,19 @@ fn chat_tool_output(item: &Value, kind: &str, dropped: &mut Vec<String>) -> (Str
         None => return (String::new(), Vec::new()),
     };
     let mut text: Vec<&str> = Vec::new();
-    let mut images: Vec<Value> = Vec::new();
+    let mut attachments: Vec<Value> = Vec::new();
     for part in parts {
-        match (part_type(part), chat_image_part(part)) {
-            ("input_text" | "output_text" | "text", _) => {
+        match part_type(part) {
+            "input_text" | "output_text" | "text" => {
                 text.push(part.get("text").and_then(Value::as_str).unwrap_or(""))
             }
-            ("input_image", Some(image)) => images.push(image),
-            (other, _) => note_once(&format!("{kind}.{other}"), dropped),
+            other => match chat_attachment(part) {
+                Some(attachment) => attachments.push(attachment),
+                None => note_once(&format!("{kind}.{other}"), dropped),
+            },
         }
     }
-    (text.join("\n"), images)
+    (text.join("\n"), attachments)
 }
 
 /// What a `tool_search` found, as the text of its tool result.
@@ -1140,7 +1162,7 @@ pub fn responses_to_anthropic(
                     "user"
                 };
                 flush(&mut messages, &mut pending, &mut pending_role, target);
-                for block in content_blocks(item.get("content")) {
+                for block in content_blocks(item.get("content"), &mut dropped) {
                     pending.push(block);
                 }
             }
@@ -1327,17 +1349,27 @@ fn part_type(part: &Value) -> &str {
 }
 
 /// Content blocks in Anthropic's vocabulary, from a Responses item's content.
-fn content_blocks(content: Option<&Value>) -> Vec<Value> {
+/// A part with no block to become is named by its type.
+fn content_blocks(content: Option<&Value>, dropped: &mut Vec<String>) -> Vec<Value> {
     match content {
         Some(Value::String(text)) => vec![json!({"type": "text", "text": text})],
-        Some(Value::Array(blocks)) => blocks.iter().filter_map(convert_block).collect(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                let block = convert_block(part);
+                if block.is_none() {
+                    note_once(part_type(part), dropped);
+                }
+                block
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 /// Text-only blocks, for the system prompt, which takes no other kind.
 fn text_blocks(content: Option<&Value>) -> Vec<Value> {
-    content_blocks(content)
+    content_blocks(content, &mut Vec::new())
         .into_iter()
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
         .collect()
@@ -1350,9 +1382,42 @@ fn convert_block(block: &Value) -> Option<Value> {
             "text": block.get("text").and_then(Value::as_str).unwrap_or(""),
         })),
         Some("input_image") | Some("image_url") => image_block(block),
+        Some("input_file") => document_block(block),
         _ => None,
     }
 }
+
+/// A Responses file as an Anthropic `document`: by its bytes when they are a
+/// PDF, the one kind a document carries as bytes, or by its URL. An id in
+/// OpenAI's file store names a file only OpenAI can read.
+fn document_block(part: &Value) -> Option<Value> {
+    let source = match (
+        part.get("file_data").and_then(Value::as_str),
+        part.get("file_url").and_then(Value::as_str),
+    ) {
+        (Some(data_url), _) => {
+            let (media_type, data) = data_url.strip_prefix("data:")?.split_once(";base64,")?;
+            if media_type != PDF {
+                return None;
+            }
+            json!({"type": "base64", "media_type": media_type, "data": data})
+        }
+        (None, Some(url)) => json!({"type": "url", "url": url}),
+        (None, None) => return None,
+    };
+    let mut document = json!({"type": "document", "source": source});
+    if let Some(name) = part.get("filename").and_then(Value::as_str) {
+        document["title"] = json!(name);
+    }
+    Some(document)
+}
+
+const PDF: &str = "application/pdf";
+
+/// What a file is called on a wire that wants a name, when the client gave
+/// none: Claude Code's `document` carries no `title`. A document sent as bytes
+/// is a PDF, the only kind Anthropic takes that way.
+const UNNAMED_FILE: &str = "document.pdf";
 
 /// An image, which both shapes carry as a data URL but describe differently.
 fn image_block(block: &Value) -> Option<Value> {
@@ -3269,10 +3334,54 @@ mod tests {
         }
     }
 
-    /// No harness has been seen putting a file in a tool output, so none is
-    /// converted. It is left out and named, never sent on as text.
+    /// A PDF attached to a message: opencode and pi on Responses, talking to a
+    /// Claude model. Left out, the model answered as if no file had been sent.
     #[test]
-    fn a_tool_output_part_with_no_conversion_is_named_not_stringified() {
+    fn a_pdf_becomes_an_anthropic_document() {
+        let body = json!({"input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "summarize this"},
+            {"type": "input_file", "filename": "spec.pdf",
+             "file_data": "data:application/pdf;base64,JVBERi0="}]}]})
+        .to_string();
+        let t = translate(&body);
+        let content = parse(&t)["messages"][0]["content"].clone();
+        assert_eq!(content[0]["text"], "summarize this");
+        let document = &content[1];
+        assert_eq!(document["type"], "document");
+        assert_eq!(document["title"], "spec.pdf");
+        assert_eq!(
+            document["source"],
+            json!({"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="})
+        );
+        assert!(t.dropped.is_empty(), "{:?}", t.dropped);
+
+        let by_url = translate(
+            &json!({"input": [{"role": "user", "content": [
+                {"type": "input_file", "file_url": "https://example.com/spec.pdf"}]}]})
+            .to_string(),
+        );
+        assert_eq!(
+            parse(&by_url)["messages"][0]["content"][0]["source"],
+            json!({"type": "url", "url": "https://example.com/spec.pdf"})
+        );
+
+        let chat = responses_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+        assert_eq!(
+            parse(&chat)["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "summarize this"},
+                {"type": "file", "file":
+                    {"filename": "spec.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}},
+            ])
+        );
+        assert!(chat.dropped.is_empty(), "{:?}", chat.dropped);
+    }
+
+    /// A PDF a tool read. On Anthropic it stays inside the result; chat
+    /// completions' `role: "tool"` takes text only, so there it follows the
+    /// tool messages in a user message, as an image does.
+    #[test]
+    fn a_pdf_in_a_tool_output_is_carried_not_dropped() {
         let body = json!({"input": [
             {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_1", "output": [
@@ -3280,25 +3389,85 @@ mod tests {
                 {"type": "input_file", "filename": "spec.pdf",
                  "file_data": "data:application/pdf;base64,JVBERi0="}]}]})
         .to_string();
-        let named = |dropped: &[String]| {
-            dropped
-                .iter()
-                .any(|d| d == "function_call_output.input_file")
-        };
 
         let anthropic = translate(&body);
         assert_eq!(
             parse(&anthropic)["messages"][1]["content"][0]["content"],
-            json!([{"type": "text", "text": "PDF read successfully"}])
+            json!([
+                {"type": "text", "text": "PDF read successfully"},
+                {"type": "document", "title": "spec.pdf", "source":
+                    {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+            ])
         );
-        assert!(named(&anthropic.dropped), "{:?}", anthropic.dropped);
+        assert!(anthropic.dropped.is_empty(), "{:?}", anthropic.dropped);
 
         let chat = responses_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+        let messages = parse(&chat)["messages"].clone();
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[1]["content"], "PDF read successfully");
+        assert_eq!(messages[2]["role"], "user");
         assert_eq!(
-            parse(&chat)["messages"][1]["content"],
-            "PDF read successfully"
+            messages[2]["content"],
+            json!([{"type": "file", "file":
+                {"filename": "spec.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}])
         );
-        assert!(named(&chat.dropped), "{:?}", chat.dropped);
+        assert!(chat.dropped.is_empty(), "{:?}", chat.dropped);
+    }
+
+    /// What a wire has no shape for is left out and named, never sent on as
+    /// text: an id in OpenAI's file store, which only OpenAI reads; a URL,
+    /// which chat completions has no part for; and, on Anthropic, a file
+    /// that is not a PDF, the one kind a document carries as bytes.
+    #[test]
+    fn a_file_a_wire_cannot_carry_is_named_not_stringified() {
+        let by_id = json!({"type": "input_file", "file_id": "file-abc123"});
+        let by_url = json!({"type": "input_file", "file_url": "https://example.com/spec.pdf"});
+        let not_pdf = json!({"type": "input_file", "filename": "notes.txt",
+            "file_data": "data:text/plain;base64,aGk="});
+        // The file, whether Anthropic carries it, whether chat does.
+        for (file, to_anthropic, to_chat) in [
+            (by_id, false, false),
+            (by_url, true, false),
+            (not_pdf, false, true),
+        ] {
+            let body = json!({"input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "see"}, file]},
+                {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "PDF read successfully"}, file]}]})
+            .to_string();
+            let named = |dropped: &[String]| {
+                ["input_file", "function_call_output.input_file"]
+                    .iter()
+                    .all(|field| dropped.iter().any(|d| d == field))
+            };
+
+            let anthropic = translate(&body);
+            let out = parse(&anthropic);
+            let parts = |value: &Value| value.as_array().map_or(0, Vec::len);
+            let carried = if to_anthropic { 2 } else { 1 };
+            assert_eq!(parts(&out["messages"][0]["content"]), carried, "{file}");
+            assert_eq!(
+                parts(&out["messages"][2]["content"][0]["content"]),
+                carried,
+                "{file}"
+            );
+            assert_eq!(
+                named(&anthropic.dropped),
+                !to_anthropic,
+                "{file}: {:?}",
+                anthropic.dropped
+            );
+
+            let chat = responses_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+            let out = parse(&chat);
+            let messages = out["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["content"].is_array(), to_chat, "{file}");
+            assert_eq!(messages[2]["content"], "PDF read successfully", "{file}");
+            // The file a tool read follows its result in a user message.
+            assert_eq!(messages.len(), if to_chat { 4 } else { 3 }, "{file}");
+            assert_eq!(named(&chat.dropped), !to_chat, "{file}: {:?}", chat.dropped);
+        }
     }
 
     #[test]
@@ -3813,22 +3982,144 @@ mod tests {
         );
     }
 
-    /// A block no conversion exists for is left out and named, on both wires.
+    /// Claude Code's Read of a PDF of ten pages or fewer: a line of text, then
+    /// the file as a `document`. Cut down to the text, the model was told a
+    /// file had been read and shown nothing of it.
     #[test]
-    fn a_tool_result_block_with_no_conversion_is_named() {
-        let body = read_result(json!([
-            {"type": "text", "text": "spec.pdf"},
+    fn a_pdf_in_a_tool_result_reaches_responses_as_an_input_file() {
+        let t = anthropic_to_responses(
+            read_result(json!([
+                {"type": "text", "text": "PDF file read: /repo/spec.pdf (1.2KB)"},
+                {"type": "document", "source":
+                    {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}]))
+            .as_bytes(),
+            &openai("gpt-5.6-sol"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse(&t)["input"][1]["output"],
+            json!([
+                {"type": "input_text", "text": "PDF file read: /repo/spec.pdf (1.2KB)"},
+                // Claude Code names no title, and a Responses file needs a name.
+                {"type": "input_file", "filename": "document.pdf",
+                 "file_data": "data:application/pdf;base64,JVBERi0="},
+            ])
+        );
+        assert!(t.dropped.is_empty(), "{:?}", t.dropped);
+    }
+
+    #[test]
+    fn a_pdf_in_a_tool_result_reaches_chat_beside_its_text() {
+        let (out, dropped) = to_chat(&read_result(json!([
+            {"type": "text", "text": "PDF file read: /repo/spec.pdf (1.2KB)"},
             {"type": "document", "source":
-                {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}]));
-        let named = |dropped: &[String]| dropped.iter().any(|d| d == "tool_result.document");
+                {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}])));
+        let messages = out["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(
+            messages[1]["content"],
+            "PDF file read: /repo/spec.pdf (1.2KB)"
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"],
+            json!([{"type": "file", "file":
+                {"filename": "document.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}])
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
 
-        let responses = anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
-        assert_eq!(parse(&responses)["input"][1]["output"], "spec.pdf");
-        assert!(named(&responses.dropped), "{:?}", responses.dropped);
+    /// A PDF attached to the message itself, with the title it was given.
+    #[test]
+    fn a_pdf_survives_the_change_of_spelling() {
+        let body = r#"{"messages":[{"role":"user","content":[
+            {"type":"document","title":"spec.pdf","source":
+                {"type":"base64","media_type":"application/pdf","data":"JVBERi0="}},
+            {"type":"text","text":"summarize this"}]}]}"#;
 
-        let (out, dropped) = to_chat(&body);
-        assert_eq!(out["messages"][1]["content"], "spec.pdf");
-        assert!(named(&dropped), "{dropped:?}");
+        let t = anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
+        assert_eq!(
+            parse(&t)["input"][0]["content"],
+            json!([
+                {"type": "input_file", "filename": "spec.pdf",
+                 "file_data": "data:application/pdf;base64,JVBERi0="},
+                {"type": "input_text", "text": "summarize this"},
+            ])
+        );
+        assert!(t.dropped.is_empty(), "{:?}", t.dropped);
+
+        let (out, dropped) = to_chat(body);
+        assert_eq!(
+            out["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "summarize this"},
+                {"type": "file", "file":
+                    {"filename": "spec.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}},
+            ])
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+
+        let by_url = to_responses(
+            r#"{"messages":[{"role":"user","content":[{"type":"document","source":
+                {"type":"url","url":"https://example.com/spec.pdf"}}]}]}"#,
+        );
+        assert_eq!(
+            by_url["input"][0]["content"],
+            json!([{"type": "input_file", "file_url": "https://example.com/spec.pdf"}])
+        );
+    }
+
+    /// What a wire has no shape for is left out and named, on both wires, in
+    /// a result and in a message: a document in Anthropic's file store, one
+    /// written out as text, and on chat completions a URL.
+    #[test]
+    fn a_document_a_wire_cannot_carry_is_named() {
+        for source in [
+            json!({"type": "url", "url": "https://example.com/spec.pdf"}),
+            json!({"type": "file", "file_id": "file_011abc"}),
+            json!({"type": "text", "media_type": "text/plain", "data": "hi"}),
+        ] {
+            let by_url = source["type"] == "url";
+            let document = json!({"type": "document", "source": source});
+            let body = json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "see"}, document]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "text", "text": "spec.pdf"}, document]}]}]})
+            .to_string();
+            let named = |dropped: &[String]| {
+                ["document", "tool_result.document"]
+                    .iter()
+                    .all(|field| dropped.iter().any(|d| d == field))
+            };
+
+            let responses =
+                anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
+            let out = parse(&responses);
+            // Responses takes a file by its URL.
+            let carried = if by_url { 2 } else { 1 };
+            let parts = |value: &Value| value.as_array().map_or(0, Vec::len);
+            assert_eq!(parts(&out["input"][0]["content"]), carried, "{source}");
+            assert_eq!(out["input"][0]["content"][0]["text"], "see", "{source}");
+            if by_url {
+                assert_eq!(parts(&out["input"][2]["output"]), 2, "{source}");
+            } else {
+                assert_eq!(out["input"][2]["output"], "spec.pdf", "{source}");
+            }
+            assert_eq!(
+                named(&responses.dropped),
+                !by_url,
+                "{source}: {:?}",
+                responses.dropped
+            );
+
+            let (out, dropped) = to_chat(&body);
+            assert_eq!(out["messages"][0]["content"], "see", "{source}");
+            assert_eq!(out["messages"][2]["content"], "spec.pdf", "{source}");
+            assert!(named(&dropped), "{source}: {dropped:?}");
+        }
     }
 
     #[test]
@@ -6728,6 +7019,10 @@ pub fn anthropic_to_responses(
                                 content.push(image);
                             }
                         }
+                        Some("document") => match responses_file(block) {
+                            Some(file) => content.push(file),
+                            None => note_once("document", &mut dropped),
+                        },
                         Some("tool_use")
                             if search_tool.is_some()
                                 && block.get("name").and_then(Value::as_str) == search_tool =>
@@ -7114,7 +7409,8 @@ pub fn anthropic_to_chat_completions(
         let mut reasoning: Vec<String> = Vec::new();
         let mut tool_calls: Vec<Value> = Vec::new();
         let mut tool_messages: Vec<Value> = Vec::new();
-        let mut image_parts: Vec<Value> = Vec::new();
+        // Images and files, which only a part list carries.
+        let mut attachments: Vec<Value> = Vec::new();
         // A Gemini thought signature, carried in a thinking block, waiting for
         // the tool call it belongs on.
         let mut gemini_signature: Option<String> = None;
@@ -7136,9 +7432,13 @@ pub fn anthropic_to_chat_completions(
                         ),
                         Some("image") => {
                             if let Some(part) = chat_image(block) {
-                                image_parts.push(part);
+                                attachments.push(part);
                             }
                         }
+                        Some("document") => match chat_file(block) {
+                            Some(part) => attachments.push(part),
+                            None => note("document", &mut dropped),
+                        },
                         // Carried, not dropped: a provider in thinking mode can
                         // refuse a turn whose history omits the reasoning it
                         // produced. See docs/chat-completions-adapter.md.
@@ -7197,14 +7497,21 @@ pub fn anthropic_to_chat_completions(
                                 "content": tool_result_text(&parts),
                             }));
                             // `role: "tool"` content is text only, so an image
-                            // inside a result would vanish. It rides along in
-                            // the message this block came from instead.
+                            // or file inside a result would vanish. It rides
+                            // along in the message this block came from instead.
                             for part in &parts {
-                                if let ResultPart::Image(image) = part {
-                                    match chat_image(image) {
-                                        Some(image) => image_parts.push(image),
-                                        None => note("tool_result.image", &mut dropped),
+                                let (converted, field) = match part {
+                                    ResultPart::Text(_) => continue,
+                                    ResultPart::Image(image) => {
+                                        (chat_image(image), "tool_result.image")
                                     }
+                                    ResultPart::Document(document) => {
+                                        (chat_file(document), "tool_result.document")
+                                    }
+                                };
+                                match converted {
+                                    Some(attachment) => attachments.push(attachment),
+                                    None => note(field, &mut dropped),
                                 }
                             }
                         }
@@ -7220,12 +7527,12 @@ pub fn anthropic_to_chat_completions(
         messages.extend(tool_messages);
 
         let has_text = !text_parts.is_empty();
-        if has_text || !image_parts.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
+        if has_text || !attachments.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
             let mut out = Map::new();
             out.insert("role".into(), json!(role));
-            if image_parts.is_empty() {
+            if attachments.is_empty() {
                 // A plain string is what every OpenAI-compatible server takes;
-                // the array form exists only to carry an image.
+                // the array form exists only to carry an image or a file.
                 out.insert(
                     "content".into(),
                     // `""` rather than `null` when there is no text: the
@@ -7243,7 +7550,7 @@ pub fn anthropic_to_chat_completions(
                     .iter()
                     .map(|text| json!({"type": "text", "text": text}))
                     .collect();
-                parts.extend(image_parts);
+                parts.extend(attachments);
                 out.insert("content".into(), Value::Array(parts));
             }
             if !reasoning.is_empty() {
@@ -7379,6 +7686,47 @@ fn responses_image(block: &Value) -> Option<Value> {
     }))
 }
 
+/// An Anthropic `document` as a Responses `input_file`: by its bytes, which a
+/// Responses file must name, or by its URL. One in Anthropic's file store, or
+/// written out as text, has nothing here to become.
+fn responses_file(block: &Value) -> Option<Value> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) == Some("url") {
+        let url = source.get("url").and_then(Value::as_str)?;
+        return Some(json!({"type": "input_file", "file_url": url}));
+    }
+    Some(json!({
+        "type": "input_file",
+        "filename": document_name(block),
+        "file_data": document_data_url(source)?,
+    }))
+}
+
+/// An Anthropic `document` as a chat-completions `file` part, which carries a
+/// file by its bytes only.
+fn chat_file(block: &Value) -> Option<Value> {
+    let data = document_data_url(block.get("source")?)?;
+    Some(json!({"type": "file", "file": {"filename": document_name(block), "file_data": data}}))
+}
+
+/// A `base64` document source as a data URL. A `text` source has a media type
+/// and data too, but its data is the text itself.
+fn document_data_url(source: &Value) -> Option<String> {
+    if source.get("type").and_then(Value::as_str) != Some("base64") {
+        return None;
+    }
+    let media = source.get("media_type").and_then(Value::as_str)?;
+    let data = source.get("data").and_then(Value::as_str)?;
+    Some(format!("data:{media};base64,{data}"))
+}
+
+fn document_name(block: &Value) -> &str {
+    block
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(UNNAMED_FILE)
+}
+
 /// A tool schema with every `\0` in its regexes spelled `\x00`.
 ///
 /// JSON Schema patterns are ECMA-262, where `\0` is the NUL character. An
@@ -7434,10 +7782,12 @@ fn nul_spelled_out(regex: &str) -> String {
     out
 }
 
-/// One piece of a tool result's content: its text, or an Anthropic image block.
+/// One piece of a tool result's content: its text, or an Anthropic image or
+/// document block.
 enum ResultPart<'a> {
     Text(String),
     Image(&'a Value),
+    Document(&'a Value),
 }
 
 /// A tool result's content, in order. Anthropic allows a string or blocks.
@@ -7472,6 +7822,7 @@ fn tool_result_parts<'a>(
         }
         match (part_type(block), block.get("text").and_then(Value::as_str)) {
             ("image", _) => parts.push(ResultPart::Image(block)),
+            ("document", _) => parts.push(ResultPart::Document(block)),
             (_, Some(text)) => parts.push(ResultPart::Text(text.to_string())),
             (other, None) => note_once(&format!("tool_result.{other}"), dropped),
         }
@@ -7482,43 +7833,52 @@ fn tool_result_parts<'a>(
     parts
 }
 
-/// A tool result's text, one part to a line; its images are not in it.
+/// A tool result's text, one part to a line; its images and documents are not
+/// in it.
 fn tool_result_text(parts: &[ResultPart]) -> String {
     parts
         .iter()
         .filter_map(|part| match part {
             ResultPart::Text(text) => Some(text.as_str()),
-            ResultPart::Image(_) => None,
+            ResultPart::Image(_) | ResultPart::Document(_) => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 /// A tool result as a `function_call_output`'s `output`: its text, or, when it
-/// holds an image, its parts as `input_text` and `input_image`.
+/// carries an image or a file, its parts as `input_text`, `input_image` and
+/// `input_file`.
 fn responses_tool_output(
     content: Option<&Value>,
     tools: Option<&Value>,
     dropped: &mut Vec<String>,
 ) -> Value {
     let parts = tool_result_parts(content, tools, dropped);
-    if !parts
-        .iter()
-        .any(|part| matches!(part, ResultPart::Image(_)))
-    {
-        return json!(tool_result_text(&parts));
-    }
     let mut output = Vec::new();
+    let mut attached = false;
     for part in &parts {
-        match part {
-            ResultPart::Text(text) => output.push(json!({"type": "input_text", "text": text})),
-            ResultPart::Image(block) => match responses_image(block) {
-                Some(image) => output.push(image),
-                None => note_once("tool_result.image", dropped),
-            },
+        let (converted, field) = match part {
+            ResultPart::Text(text) => {
+                output.push(json!({"type": "input_text", "text": text}));
+                continue;
+            }
+            ResultPart::Image(block) => (responses_image(block), "tool_result.image"),
+            ResultPart::Document(block) => (responses_file(block), "tool_result.document"),
+        };
+        match converted {
+            Some(attachment) => {
+                output.push(attachment);
+                attached = true;
+            }
+            None => note_once(field, dropped),
         }
     }
-    Value::Array(output)
+    if attached {
+        Value::Array(output)
+    } else {
+        json!(tool_result_text(&parts))
+    }
 }
 
 /// The definition a `tool_reference` names, as one `<function>` line.

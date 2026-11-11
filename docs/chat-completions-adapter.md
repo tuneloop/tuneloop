@@ -65,6 +65,7 @@ Mechanical, with one exception (§5).
 | `system` (string or blocks) | leading `{role: "system"}` message |
 | text block | `content` string, or a part in the array |
 | image block | `{type: "image_url", image_url: {url}}` |
+| `document` block (base64) | `{type: "file", file: {filename, file_data}}`; a URL or file-store document is dropped, recorded in `Translated.dropped` |
 | `tool_use` block | `assistant.tool_calls[]`, arguments as a **JSON string** |
 | `tool_result` block | a separate `{role: "tool", tool_call_id, content}` message |
 | `thinking` block | `reasoning_content` — see §5, this is not optional |
@@ -85,9 +86,10 @@ optional one. One internal ladder normalises the three vocabularies; they are
 not congruent (OpenAI has no `max`, Anthropic has no `minimal` and says "none"
 with `thinking: {type: "disabled"}`), so the conversions clamp explicitly.
 
-`role: "tool"` content is text-only, so an image inside a `tool_result` has to
-be hoisted into a trailing user message or it is silently lost. The Go router
-does this explicitly (`emit_openai.go:600`).
+`role: "tool"` content is text-only, so an image or a document inside a
+`tool_result` has to be hoisted into a trailing user message or it is silently
+lost. The Go router does this explicitly for images (`emit_openai.go:600`).
+Claude Code's Read of a PDF returns the file as a `document` in the result.
 
 ---
 
