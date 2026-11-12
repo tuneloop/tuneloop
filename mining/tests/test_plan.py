@@ -1090,7 +1090,7 @@ def test_another_repo_is_a_checkout_of_its_own_reset_where_its_reads_fit_and_its
 def test_a_fetch_is_left_out_by_where_it_runs_not_by_the_paths_its_line_names(tmp_path):
     """A fetch in the start's repo whose line also names another repo's file is taken offline as ever, the rest of
     its line with it; one whose `-C` names the other repo relatively, or a pull after a relative `cd` there, is
-    left out."""
+    left out. One whose folder its line doesn't say (`git -C $w`, AL-234) names no other repo: it is the start's."""
     (tmp_path / "r").mkdir()
     (tmp_path / "w").mkdir()
     repo, commits = tiny_repo(tmp_path / "r")
@@ -1101,6 +1101,7 @@ def test_a_fetch_is_left_out_by_where_it_runs_not_by_the_paths_its_line_names(tm
         ("git fetch -q origin && cp /Users/b/projects/w/a.py a.py", ""),
         ("git -C ../w fetch -q origin", ""),
         ("cd ../w && git pull --ff-only", pulled),
+        ("git -C $w fetch -q origin", ""),
     ]
     calls = [
         {"id": f"c{i}", "name": "Bash", "action": "shell", "input": {"command": cmd}}
@@ -1135,8 +1136,9 @@ def test_a_fetch_is_left_out_by_where_it_runs_not_by_the_paths_its_line_names(tm
         mirror=repo,
     )  # fmt: skip
     p = plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), start, skip=True, reference=True, others=[other])
-    assert [s["kind"] for s in p["task"]] == ["shell", "skip", "skip"]
+    assert [s["kind"] for s in p["task"]] == ["shell", "skip", "skip", "shell"]
     assert p["task"][0].get("fetch") is True and "cp /Users/b/projects/w/a.py a.py" in p["task"][0]["command"]
+    assert p["task"][3].get("fetch") is True
     assert [c["why"] for c in p["skipped"]] == ["a fetch, pull or push in acme/w, another repo"] * 2
 
 

@@ -53,8 +53,9 @@ from ..start import Checkout, Others
 # checkout of its own (AL-223), and the ones no mirror holds flagged (`unmirrored_repo`); 9: the worktrees of the
 # start's repo that were there before the session (a sibling `../repo-x`), each a worktree in the snapshot, and one
 # the session made no longer flagged (AL-230); 10: coverage reads each branch by the names the session pushed it as
-# (AL-229); 11: each captured call names the outside programs it ran, which get stand-ins on a run's PATH (AL-236).
-VERSION = 11
+# (AL-229); 11: each captured call names the outside programs it ran, which get stand-ins on a run's PATH (AL-236);
+# 12: a folder the shell expands (`git -C $w`) names no repo, so it's no longer flagged `unmirrored_repo` (AL-234).
+VERSION = 12
 
 
 def task_id(session_id: str) -> str:
