@@ -120,7 +120,7 @@ def test_the_model_is_asked_about_calls_not_yet_classified_and_its_findings_come
 
 
 def test_what_goes_to_the_model_is_redacted_and_a_call_that_shows_a_key_never_goes():
-    model = Scripted({"calls": []})
+    model = Scripted({"calls": []}, {"calls": []})  # the second: x.py's call, left out, asked alone
     calls = [
         write("/Users/b/projects/aivue/x.py", "KEY = 'sk-ant-abcdefghijklmnopqrstuvwxyz'\n"),
         shell("python3 x.py", "ok", tid="a"),
@@ -145,7 +145,23 @@ def test_a_batch_the_model_declines_is_asked_one_call_at_a_time():
     ]
 
 
-def test_a_call_the_answer_leaves_out_is_a_failure_to_ask_again_not_a_silence():
+def test_calls_the_answer_leaves_out_are_asked_again_together_then_alone():
+    calls = [shell("python3 a.py", tid="a"), shell("python3 b.py", tid="b"), shell("python3 c.py", tid="c")]
+    row = {"outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}
+    model = Scripted(
+        {"calls": [{"id": "a", **row}]},
+        {"calls": [{"id": "b", **row}]},
+        {"calls": [{"id": "c", **row}]},
+    )
+    got = classify(model, PROJECT, calls, set(), set())
+    assert [f["tool_id"] for f in got.classes] == ["a", "b", "c"]
+    assert got.failed == []
+    again, alone = model.asked[1]["prompt"], model.asked[2]["prompt"]
+    assert "b.py" in again and "c.py" in again and "a.py" not in again
+    assert "c.py" in alone and "b.py" not in alone
+
+
+def test_a_call_the_answer_always_leaves_out_is_a_failure_to_ask_again_not_a_silence():
     calls = [
         shell("python3 a.py", tid="a"),
         shell("python3 b.py", tid="b"),
@@ -153,12 +169,15 @@ def test_a_call_the_answer_leaves_out_is_a_failure_to_ask_again_not_a_silence():
     ]
     model = Scripted(
         {"calls": [{"id": "a", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}]},
-        {"calls": []},
+        {"calls": []},  # b, asked alone
+        {"calls": []},  # k
+        {"calls": []},  # k, asked alone
     )
     got = classify(model, PROJECT, calls, set(), set())
     assert [f["tool_id"] for f in got.classes] == ["a"]
     assert got.writes == []
     assert len(got.failed) == 2 and "b" in got.failed[0] and "k" in got.failed[1]
+    assert len(model.asked) == 4, "a call is asked alone once"
 
 
 def test_a_script_the_session_trimmed_is_read_as_trimmed():
