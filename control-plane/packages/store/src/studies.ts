@@ -2,20 +2,23 @@
  * Studies (docs/studies.md), in the gateway's `studies`, `study_configs`,
  * `study_sessions` and `study_runs` (repo-root migrations/049_studies.sql).
  *
- * A study is made here in one go: its rule checked, expanded into configs over
- * the base routing (`study-rule.ts`), and every config's routing draft
- * validated by the gateway before anything is written. Then the drafts, the
- * study and its configs are written in one transaction, so a refusal at any
- * point leaves nothing behind.
+ * A study is made here in one go: its rule checked, expanded into configs
+ * (`study-rule.ts`), and every config's routing draft validated by the
+ * gateway before anything is written. Then the drafts, the study and its
+ * configs are written in one transaction, so a refusal at any point leaves
+ * nothing behind.
  *
- * - **The base is always a draft**: the published routing, with its lists
- *   replaced by the study's own when it gives them. With the base-routing
- *   baseline it is the baseline's config, and a combination whose routing is
- *   the base's own is that baseline, so it is not made twice. With a
- *   one-model baseline it is kept for picking sessions, which compares each
- *   config with it, and a combination equal to it runs on it.
- * - **Every model in every config's lists must be one the Mining key is
- *   served**, the base's included: its runs call on that key alone.
+ * - **A config stands alone**: the rule's entries and Everything else, with
+ *   the published block's settings. None of the published lists are in it.
+ * - **The base routing is a current-routing baseline's**: the published
+ *   routing, with its lists replaced by the study's own when it gives them
+ *   (subscription models swapped for ones the Mining key is served). It is
+ *   the baseline's draft, and a combination whose routing is the base's is
+ *   that baseline, so it is not made twice. A one-model baseline has no base,
+ *   and no draft for one.
+ * - **Every model in every list a run routes on must be one the Mining key is
+ *   served**, the base's included when it is the baseline: runs call on that
+ *   key alone.
  * - **Nothing runs here.** The mining service claims the study, picks and
  *   preps its sessions and queues their runs; the replay loop runs them.
  *   Cancelling stops what hasn't started, and retires the study's drafts.
@@ -282,7 +285,8 @@ export interface StudyListItem {
 }
 
 export interface Study extends Omit<StudyListItem, 'configs'> {
-  baseDraftId: string
+  /** The base routing's draft, which a current-routing baseline runs; null with a one-model baseline. */
+  baseDraftId: string | null
   since: string | null
   until: string | null
   settings: StudySettings
@@ -308,7 +312,7 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
 export interface StudyOptions {
   signals: PoolSignal[]
   models: string[]
-  /** The published routing's lists, which every config is built on unless the study gives its own; null when it does not route. */
+  /** The published routing's lists, which a current-routing baseline runs unless the study gives its own; null when it does not route. */
   base: StudyBase | null
   defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
   /** Sessions in the range a study could pick, and their mean cost. */
@@ -323,7 +327,7 @@ export interface NewStudy {
   orgId: string
   label: string
   rule: StudyRule
-  /** The lists every config is built from, in place of the published routing's; null keeps those. */
+  /** The lists a current-routing baseline runs, in place of the published routing's; null keeps those. Refused with a one-model baseline. */
   base: StudyBase | null
   baseline: StudyBaseline
   sessions: number
@@ -473,15 +477,22 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
     if (error instanceof RoutingDraftRefused) throw new StudyRefused(409, error.message)
     throw error
   }
+  const routingBaseline = 'routing' in input.baseline
+  if (input.base && !routingBaseline) {
+    throw new StudyRefused(400, 'a base routing is what a current-routing baseline runs: a one-model baseline has none')
+  }
   // The published block, with the study's lists in place of its own: its EV
-  // settings and `model_id` stay the published ones.
+  // settings and `model_id` stay the published ones, and every config carries
+  // them. Only a current-routing baseline runs its lists.
   const published = base.active as RoutingBlock
   const baseRouting: RoutingBlock = input.base
     ? { ...published, default: input.base.default, rules: input.base.rules }
     : published
-  const routingBaseline = 'routing' in input.baseline
   const expanded = expandStudy(baseRouting, rule).configs
-  const unserved = unservedModels([baseRouting, ...expanded.map((c) => c.routing)], offered)
+  const unserved = unservedModels(
+    [...(routingBaseline ? [baseRouting] : []), ...expanded.map((c) => c.routing)],
+    offered,
+  )
   if (unserved) throw new StudyRefused(400, unserved)
   const planned = expanded.filter((c) => !(routingBaseline && c.sameAsBase))
   if (planned.length === 0) {
@@ -510,16 +521,14 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
       throw error
     }
   }
-  const baseDraft = await validate(baseRouting, 'the base routing')
-  const drafts = new Map<number, ValidatedDraft>()
-  for (const [i, config] of planned.entries()) {
-    if (!config.sameAsBase) drafts.set(i, await validate(config.routing, `the config ${config.label}`))
-  }
+  const baseDraft = routingBaseline ? await validate(baseRouting, 'the base routing') : null
+  const drafts: ValidatedDraft[] = []
+  for (const config of planned) drafts.push(await validate(config.routing, `the config ${config.label}`))
 
   const id = newStudyId()
   await db.tx(async (tx) => {
-    await insertRoutingDraft(tx, base, baseDraft, `${input.label} · base routing`, input.createdBy)
-    for (const [i, draft] of drafts) {
+    if (baseDraft) await insertRoutingDraft(tx, base, baseDraft, `${input.label} · base routing`, input.createdBy)
+    for (const [i, draft] of drafts.entries()) {
       await insertRoutingDraft(tx, base, draft, `${input.label} · ${planned[i]!.label}`, input.createdBy)
     }
     await tx.run(
@@ -531,7 +540,7 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
         id,
         input.label,
         JSON.stringify(rule),
-        baseDraft.id,
+        baseDraft?.id ?? null,
         routingBaseline ? null : (input.baseline as { model: string }).model,
         input.sessions,
         input.since,
@@ -563,14 +572,13 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
           position,
         ],
       )
-    if (routingBaseline) await insertConfig(0, 'baseline', 'Base routing', baseDraft.id, null, null)
+    if (baseDraft) await insertConfig(0, 'baseline', 'Base routing', baseDraft.id, null, null)
     else {
       const model = (input.baseline as { model: string }).model
       await insertConfig(0, 'baseline', model, null, model, null)
     }
     for (const [i, config] of planned.entries()) {
-      const draftId = config.sameAsBase ? baseDraft.id : drafts.get(i)!.id
-      await insertConfig(i + 1, 'candidate', config.label, draftId, null, config.choice)
+      await insertConfig(i + 1, 'candidate', config.label, drafts[i]!.id, null, config.choice)
     }
   })
   return (await readStudy(db, input.orgId, id))!
@@ -581,7 +589,7 @@ interface StudyRow {
   label: string
   status: StudyStatus
   rule: StudyRule
-  baseDraftId: string
+  baseDraftId: string | null
   baselineModel: string | null
   sessionsWanted: number
   since: Date | null
@@ -1055,7 +1063,7 @@ export async function studySessionPatchDigest(
  */
 export async function cancelStudy(db: DB, orgId: string, id: string): Promise<boolean> {
   return db.tx(async (tx) => {
-    const study = await tx.get<{ base: string }>(
+    const study = await tx.get<{ base: string | null }>(
       `UPDATE studies SET status = 'cancelled', finished_at = now()
         WHERE org_id = $1 AND id = $2 AND status IN ('selecting', 'running', 'judging')
         RETURNING base_draft_id AS base`,

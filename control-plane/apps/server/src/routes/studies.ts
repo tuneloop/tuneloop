@@ -74,7 +74,7 @@ const createSchema = z.object({
     rules: z.array(entrySchema).max(8).default([]),
     default: z.array(model).max(20).nullable().default(null),
   }),
-  /** The lists every config is built from, in place of the published routing's; validated as a draft. */
+  /** The lists a current-routing baseline runs, in place of the published routing's; validated as a draft. */
   base: z
     .object({
       default: z.array(model).max(20),

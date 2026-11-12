@@ -1,8 +1,7 @@
 /**
  * A study's rule becoming configs (docs/studies.md, "The rule becomes
- * configs"): each combination of candidates is the base routing with the
- * rule's entries put in place, so configs differ from the base only where the
- * rule says.
+ * configs"): each combination of candidates is a routing of its own, exactly
+ * the rule's entries plus Everything else, whatever the base holds.
  */
 import { describe, expect, it } from 'vitest'
 import {
@@ -13,6 +12,7 @@ import {
   expandStudy,
   ruleOf,
   studyEstimate,
+  type RoutingBlock,
   type StudyRule,
 } from './study-rule'
 
@@ -24,57 +24,56 @@ const SOL = 'openai/sol'
 const DEEPSEEK = 'deepseek/deepseek-v4'
 
 /** A published block: compile's output, rank prices and all. */
-const BASE = {
+const BASE: RoutingBlock = {
   model_id: 'tuneloop-auto',
   default: [OPUS, OPUS_BEDROCK],
   horizon_calls: 3,
   rules: [
     { match: { task_type: ['coding:explore'] }, models: [HAIKU] },
     { match: { task_type: ['coding:plan', 'coding:debug'] }, models: [OPUS] },
+    { match: { task_type: ['coding:implement'], complexity: ['trivial'] }, models: [SONNET] },
   ],
-  rank_prices: { [OPUS]: 25, [OPUS_BEDROCK]: 25, [HAIKU]: 5 },
+  rank_prices: { [OPUS]: 25, [OPUS_BEDROCK]: 25, [HAIKU]: 5, [SONNET]: 15 },
 }
+
+const IMPLEMENT = { task_type: ['coding:implement'] }
 
 const rule = (r: Partial<StudyRule>): StudyRule => ({ rules: [], default: null, ...r })
 
-describe('putting an entry in place', () => {
-  it('replaces the models of the base rule with the same match, whatever order its values are in', () => {
+describe('a candidate', () => {
+  it('is exactly the rule’s entries and Everything else as its default, whatever the base holds', () => {
     const { configs } = expandStudy(
       BASE,
-      rule({ rules: [{ match: { task_type: ['coding:debug', 'coding:plan'] }, candidates: [SOL] }] }),
+      rule({ rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }),
     )
     expect(configs).toHaveLength(1)
-    expect(configs[0]!.routing.rules).toEqual([
-      BASE.rules[0],
-      { match: { task_type: ['coding:plan', 'coding:debug'] }, models: [SOL] },
-    ])
+    const { routing } = configs[0]!
+    // None of the base's rules, the narrower implement one included, and nothing behind Everything else.
+    expect(routing.rules).toEqual([{ match: IMPLEMENT, models: [SONNET] }])
+    expect(routing.default).toEqual([OPUS])
   })
 
-  it('adds a rule when the base has none with that match, and keeps everything else of the base', () => {
+  it('takes an entry whose match is a base rule’s as its own rule, the rest of the base’s left out', () => {
     const { configs } = expandStudy(
       BASE,
-      rule({ rules: [{ match: { task_type: ['coding:implement'] }, candidates: [DEEPSEEK] }] }),
+      rule({ rules: [{ match: { task_type: ['coding:debug', 'coding:plan'] }, candidates: [SOL] }], default: [OPUS] }),
     )
-    const { routing } = configs[0]!
-    expect(routing.rules).toEqual([...BASE.rules, { match: { task_type: ['coding:implement'] }, models: [DEEPSEEK] }])
-    expect(routing.default).toEqual(BASE.default)
-    expect(routing.horizon_calls).toBe(3)
-    expect(routing.model_id).toBe('tuneloop-auto')
+    expect(configs[0]!.routing.rules).toEqual([
+      { match: { task_type: ['coding:debug', 'coding:plan'] }, models: [SOL] },
+    ])
   })
 
-  it('puts the default’s candidate first, with the base’s default behind it as the safe list', () => {
-    const { configs } = expandStudy(BASE, rule({ default: [SONNET, OPUS_BEDROCK] }))
-    expect(configs.map((c) => c.routing.default)).toEqual([
-      [SONNET, OPUS, OPUS_BEDROCK],
-      // Already in the base's list: moved to the front, not named twice.
-      [OPUS_BEDROCK, OPUS],
-    ])
-    expect(configs[0]!.routing.rules).toEqual(BASE.rules)
+  it('keeps the settings of the block it is made from', () => {
+    const { routing } = expandStudy(BASE, rule({ default: [DEEPSEEK] })).configs[0]!
+    expect(routing).toMatchObject({ model_id: 'tuneloop-auto', horizon_calls: 3, rules: [], default: [DEEPSEEK] })
   })
 
   it('leaves the base untouched', () => {
     const before = JSON.stringify(BASE)
-    expandStudy(BASE, rule({ rules: [{ match: { task_type: ['coding:plan', 'coding:debug'] }, candidates: [SOL] }] }))
+    expandStudy(
+      BASE,
+      rule({ rules: [{ match: { task_type: ['coding:plan', 'coding:debug'] }, candidates: [SOL] }], default: [OPUS] }),
+    )
     expect(JSON.stringify(BASE)).toBe(before)
   })
 })
@@ -107,15 +106,33 @@ describe('combinations', () => {
     expect(configs[0]!.label).toBe(`trivial + coding:implement: ${DEEPSEEK} · default: ${SONNET}`)
   })
 
-  it('marks a combination whose routing is the base’s own', () => {
+  it('marks a combination whose routing, standing alone, is the base’s own, its rules in any order', () => {
+    const base = {
+      default: [OPUS],
+      rules: [
+        { match: { task_type: ['coding:plan', 'coding:debug'] }, models: [OPUS] },
+        { match: { task_type: ['coding:explore'] }, models: [HAIKU] },
+      ],
+    }
     const { configs } = expandStudy(
-      BASE,
+      base,
       rule({
-        rules: [{ match: { task_type: ['coding:plan', 'coding:debug'] }, candidates: [OPUS, SOL] }],
+        rules: [
+          { match: { task_type: ['coding:explore'] }, candidates: [HAIKU] },
+          { match: { task_type: ['coding:debug', 'coding:plan'] }, candidates: [OPUS, SOL] },
+        ],
         default: [OPUS, SONNET],
       }),
     )
-    expect(configs.filter((c) => c.sameAsBase).map((c) => c.choice)).toEqual([{ rules: [OPUS], default: OPUS }])
+    expect(configs.filter((c) => c.sameAsBase).map((c) => c.choice)).toEqual([{ rules: [HAIKU, OPUS], default: OPUS }])
+  })
+
+  it('never marks a combination that leaves out a rule of the base, or a model of its default', () => {
+    const { configs } = expandStudy(
+      BASE,
+      rule({ rules: [{ match: { task_type: ['coding:explore'] }, candidates: [HAIKU] }], default: [OPUS] }),
+    )
+    expect(configs[0]!.sameAsBase).toBe(false)
   })
 })
 
@@ -148,7 +165,7 @@ describe('checking a rule', () => {
           { match: { task_type: ['coding:debug'] }, candidates: all },
           { match: { task_type: ['coding:implement'] }, candidates: all },
         ],
-        default: null,
+        default: [OPUS],
       }),
     ).toMatchObject({ error: expect.stringMatching(/64 configs/) })
     // One more than the cap passes the count: a combination equal to the base is dropped when that is the baseline.
@@ -158,7 +175,7 @@ describe('checking a rule', () => {
           { match: { task_type: ['coding:plan'] }, candidates: [OPUS, SONNET, SOL] },
           { match: { task_type: ['coding:debug'] }, candidates: [OPUS, SONNET, SOL] },
         ],
-        default: null,
+        default: [OPUS],
       }),
     ).toHaveProperty('rule')
   })
@@ -174,9 +191,16 @@ describe('checking a rule', () => {
     })
   })
 
-  it('needs an entry or the default', () => {
-    expect(check({ rules: [], default: null })).toMatchObject({ error: expect.stringMatching(/entry|default/) })
-    expect(check({ rules: [], default: [] })).toMatchObject({ error: expect.any(String) })
+  it('needs Everything else, since nothing stands behind it', () => {
+    expect(
+      check({ rules: [{ match: { task_type: ['coding:plan'] }, candidates: [SOL] }], default: null }),
+    ).toMatchObject({ error: expect.stringMatching(/Everything else/) })
+    expect(check({ rules: [], default: null })).toMatchObject({ error: expect.stringMatching(/Everything else/) })
+    expect(check({ rules: [], default: [] })).toMatchObject({ error: expect.stringMatching(/Everything else/) })
+  })
+
+  it('needs no entry: Everything else alone is a routing of one model', () => {
+    expect(check({ rules: [], default: [SONNET, OPUS] })).toEqual({ rule: { rules: [], default: [SONNET, OPUS] } })
   })
 
   it('refuses a match on a signal or value the published configuration does not have', () => {
