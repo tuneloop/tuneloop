@@ -412,7 +412,6 @@
         {
           "id": "claude-fable-5-2",
           "upstream_id": "us.anthropic.claude-fable-5-2",
-          "supports_native_structured_output": false,
           "supports_hosted_search": false
         },
         {

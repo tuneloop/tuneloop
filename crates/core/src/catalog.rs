@@ -472,15 +472,20 @@ mod tests {
         );
     }
 
-    /// Claude Fable 5.2 on each type that serves Fable 5.1, declared exactly
-    /// as 5.1 is there: nothing on Anthropic's own two, and on Bedrock no
-    /// native structured output or hosted search, under the same `us.` profile
-    /// shape. Taken from 5.1, not measured: the model page
+    /// Claude Fable 5.2 on each type that serves Fable 5.1, under the same
+    /// upstream id shape (`us.` on Bedrock). On Anthropic's own two it
+    /// declares nothing, as 5.1 does: the model page
     /// (platform.claude.com/docs/en/models/fable-5-2/overview, read
     /// 2026-11-12) gives the same surface -- 1M context, adaptive thinking
     /// always on, text and image input.
+    ///
+    /// On Bedrock it was measured over InvokeModel, 2026-11-12, and declares
+    /// only what every Bedrock model does (`bedrock_runs_no_hosted_search`).
+    /// `output_config.format` came back as schema-valid JSON, with the schema
+    /// counted in the prompt, so there is no structured-output restriction.
+    /// A mid-conversation `system` was read: the secret word came back.
     #[test]
-    fn fable_5_2_is_served_wherever_fable_5_1_is_and_declared_the_same() {
+    fn fable_5_2_is_served_wherever_fable_5_1_is() {
         for ty in [
             ProviderType::AnthropicSubscription,
             ProviderType::AnthropicPlatform,
@@ -497,8 +502,16 @@ mod tests {
                 "{ty}"
             );
             assert!(fable.context_1m, "{ty}");
-            assert_eq!(fable.capabilities, previous.capabilities, "{ty}");
             assert_eq!(fable.price, None, "{ty}");
+            let declared = if ty == ProviderType::Bedrock {
+                Capabilities {
+                    supports_hosted_search: Some(false),
+                    ..Capabilities::default()
+                }
+            } else {
+                previous.capabilities
+            };
+            assert_eq!(fable.capabilities, declared, "{ty}");
         }
     }
 
