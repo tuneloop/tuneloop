@@ -630,6 +630,67 @@ def test_a_gitignored_file_the_session_read_whole_is_recorded_for_its_runs_and_i
     assert "files" not in task
 
 
+WORKTREE = f"{HOME}/.claude/worktrees/x"
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        {
+            "name": "Bash",
+            "action": "shell",
+            "input": {"command": "git worktree add .claude/worktrees/x -b x origin/main"},
+            "result": {"raw": "Preparing worktree (new branch 'x')\nHEAD is now at 1234567 c\n"},
+        },
+        {
+            "name": "EnterWorktree",
+            "action": "other",
+            "input": {"name": "x"},
+            "result": {
+                "raw": f"Created worktree at {WORKTREE} on branch worktree-x. The session is now working in it."
+            },
+        },
+    ],
+    ids=["git worktree add", "EnterWorktree"],
+)
+def test_a_file_in_a_worktree_the_session_made_inside_its_checkout_is_not_laid_in(conn, mirrors, tmp_path, made):  # noqa: F811
+    """AL-242, 4f88c181's shape: the session makes a worktree under its checkout's gitignored `.claude/`, then reads
+    a file there whole. Git lacks it at main's start commit, but the session's worktree made it: laid in, the folder
+    would be there before the session's `git worktree add`, which then fails. The handoff it read first is still
+    laid in (AL-235)."""
+    root, commit = mirrors
+    handoff = f"{HOME}/.claude/experiments/y/HANDOFF.md"
+    doc = talked(commit)
+    doc["events"][1]["blocks"][:0] = [{"type": "tool_use", "id": i} for i in ("c0", "w1", "w2")]
+    doc["toolCalls"][:0] = [
+        {
+            "id": "c0",
+            "name": "Read",
+            "action": "file_read",
+            "input": {"file_path": handoff},
+            "result": {"raw": "1\t# Handoff\n2\tset x to 2\n"},
+            "ts": at(2),
+        },
+        {"id": "w1", **made, "ts": at(2)},
+        {
+            "id": "w2",
+            "name": "Read",
+            "action": "file_read",
+            "input": {"file_path": f"{WORKTREE}/a.py"},
+            "result": {"raw": "1\tx = 1\n"},
+            "ts": at(2),
+        },
+    ]
+    kept_in_a_study(conn, commit, doc)
+    replay = replayed()
+    line = prep_one(conn, root, tmp_path, Recorded(), model=ScriptedModel(NO_DECISIONS), replay=replay)
+    assert "ok" in line, line
+    host = conn.execute("select host from session_prep").fetchone()[0]
+    assert [(c["tool_id"], c["kind"]) for c in host["captured_calls"]] == [("c0", "outside-files")]
+    before, _ = replay.plans
+    assert before["files"] == {handoff: "# Handoff\nset x to 2\n"}, "nothing of the session's worktree"
+
+
 def test_git_lacks_a_file_only_where_its_checkouts_mirror_holds_the_commit_and_not_the_file(mirrors):  # noqa: F811
     """What the draft records a checkout's reads of (AL-235): a.py is in the commit; a handoff is not. Of a checkout
     whose commit the mirror lacks nothing is known, so nothing there is taken for a file git lacks."""

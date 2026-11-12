@@ -57,10 +57,11 @@ from ..start import Checkout, Others
 # (AL-229); 11: each captured call names the outside programs it ran, which get stand-ins on a run's PATH (AL-236);
 # 12: a folder the shell expands (`git -C $w`) names no repo, so it's no longer flagged `unmirrored_repo` (AL-234);
 # 13: the reads of a file in a checkout that git lacks (a gitignored handoff) are recorded, and one read whole is in
-# the reference's start, as in every run's (AL-235); 15 (after AL-242's 14): a worktree inside the start's checkout
-# under a folder git ignores (`.claude/worktrees/x`) no longer fails the session snapshot, so a session the cap left
-# failed at an earlier version is prepped again (AL-241).
-VERSION = 15
+# the reference's start, as in every run's (AL-235); 15: a worktree inside the start's checkout under a folder git
+# ignores (`.claude/worktrees/x`) no longer fails the session snapshot, so a session the cap left failed at an earlier
+# version is prepped again (AL-241); 16: none of those files in a worktree the session made, which its own
+# `git worktree add` then found already there (AL-242).
+VERSION = 16
 
 
 def task_id(session_id: str) -> str:
@@ -86,13 +87,17 @@ def snapshot_of(doc: Document, key: str, repo: str, root: str, others: list[Chec
     return Snapshot(key, repo, root, cwd, {"checkouts": checkouts_of(others)}, None, None)
 
 
-def untracked_of(start: Checkout, others: list[Checkout] = ()) -> Callable[[str], bool]:
+def untracked_of(start: Checkout, others: list[Checkout] = (), made: list[str] = ()) -> Callable[[str], bool]:
     """Whether git lacks a file in one of the session's checkouts (the deepest
     that holds it) at the commit it started on: a gitignored handoff, which a
     snapshot made from git doesn't hold (AL-235). A commit its mirror lacks
-    says no: what git holds there is not known. Trees only, which a partial
-    clone holds whole."""
+    says no: what git holds there is not known. So does a worktree the session
+    made (`made`, `start.others`), though inside a checkout whose git lacks it
+    (`.claude/worktrees/x`): it had no start, and its `git worktree add`
+    needs the folder not there yet (AL-242). Trees only, which a partial clone
+    holds whole."""
     roots = [(c.path.rstrip("/"), c.commit, c.mirror or start.mirror) for c in (start, *others)]
+    roots += [(d.rstrip("/"), None, None) for d in made]
 
     @cache
     def untracked(path: str) -> bool:

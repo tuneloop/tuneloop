@@ -162,6 +162,8 @@ class Others:
     # (`worktree`)
     checkouts: list[Checkout]
     unmirrored: list[str]  # folders below the home folder the session ran git in that no mirror holds
+    # the folders the session's own `git worktree add`s and EnterWorktrees made: nothing in them was there at its start
+    made: list[str] = field(default_factory=list)
 
 
 def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> Others:
@@ -237,7 +239,7 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
             and _repo_folder(d, start.home, mirrors) is None
         }
     )
-    return Others([*checkouts, *worktrees], unmirrored)
+    return Others([*checkouts, *worktrees], unmirrored, made)
 
 
 # A `git worktree list` line: the worktree's path, its HEAD, and its branch (none: a detached HEAD).
