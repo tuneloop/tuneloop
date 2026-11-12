@@ -131,16 +131,21 @@ WORKTREE_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on 
 
 
 _GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+# What the shell expands in a path that the recording doesn't say: a variable (`$w`, `${w}`), a command's output
+# (`$(…)`, a backtick).
+_EXPANDED = re.compile(r"[$`]")
 
 
-def folders(cmd: str, here: str, home: str | None = None) -> list[tuple[str, str]]:
+def folders(cmd: str, here: str, home: str | None = None) -> list[tuple[str, str | None]]:
     """Where a shell line goes, in order: `("cd", folder)` for each `cd` or `pushd`, and `("git <subcommand>",
     folder)` for each git command, at the folder it runs in (its own `-C`s). Each is resolved from where the one
-    before it went, from `here`: `~` and `$HOME` are `home`, a relative path is from there."""
+    before it went, from `here`: `~` and `$HOME` are `home`, a relative path is from there. The folder is None where
+    it isn't known: a path the shell expands otherwise (`git -C $w`), or a relative one after a move to such a path
+    (`cd $w && git -C ../x`)."""
     return [(what, at) for what, at, _ in _went(cmd, here, home)]
 
 
-def _went(cmd: str, here: str, home: str | None) -> list[tuple[str, str, list[str]]]:
+def _went(cmd: str, here: str | None, home: str | None) -> list[tuple[str, str | None, list[str]]]:
     """`folders`, with each git command's words after its subcommand."""
     out = []
     for seg in segments(cmd):
@@ -171,15 +176,17 @@ def worktree_adds(cmd: str, here: str, home: str | None = None) -> list[str]:
                 rest = rest[1:]
             elif not x.startswith("-"):
                 positional.append(x)
-        if positional:
-            out.append(_resolved(positional[0], at, home))
+        if positional and (made := _resolved(positional[0], at, home)):
+            out.append(made)
     return out
 
 
-def _resolved(path: str, here: str, home: str | None) -> str:
+def _resolved(path: str, here: str | None, home: str | None) -> str | None:
     if home:
         path = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/|$)", home, path)
-    return os.path.normpath(os.path.join(here, path))
+    if _EXPANDED.search(path) or (here is None and not path.startswith("/")):
+        return None
+    return os.path.normpath(os.path.join(here or "/", path))
 
 
 def words(segment: str) -> list[str]:

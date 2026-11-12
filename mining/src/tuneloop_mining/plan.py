@@ -544,14 +544,15 @@ def anchored(doc, span, start, others: list) -> list:
 def _remote_git_in(step: dict, call: Call, others: list, home: str | None, cwd: str) -> str | None:
     """The other repo (`owner/name`) a fetch, pull or push step works in: where its git runs (`rules.folders`),
     from the call's working directory, else the session's; None for any other step, or one in the start's repo (its
-    checkout or a worktree of it, `Checkout.worktree`)."""
+    checkout or a worktree of it, `Checkout.worktree`). A git whose folder the line doesn't say (`git -C $w`) names
+    no other repo."""
     others = [o for o in others if not o.worktree]
     if not others or step.get("kind") != "shell":
         return None
     if not (step.get("fetch") or step.get("fast_forward") or OFFLINE_PUSH in (step.get("command") or "")):
         return None
     remote = {"git fetch", "git pull", "git push"}
-    for d in (d for what, d in rules.folders(command_of(call), _workdir(call) or cwd, home) if what in remote):
+    for d in (d for what, d in rules.folders(command_of(call), _workdir(call) or cwd, home) if what in remote and d):
         for o in others:
             if d == o.path.rstrip("/") or d.startswith(o.path.rstrip("/") + "/"):
                 return o.repo

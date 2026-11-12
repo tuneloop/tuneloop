@@ -89,3 +89,30 @@ def test_a_loop_or_a_condition_runs_its_body_s_programs():
     assert [e.detail for e, _ in reach.each("while true; do kubectl get pods; sleep 30; done")] == ["kubectl"]
     assert [e.detail for e, _ in reach.each("if gh pr view 3; then echo y; fi")] == ["gh"]
     assert [e.detail for e, _ in reach.each("! psql -h db.prod -c 'select 1'")] == ["psql"]
+
+
+def test_a_folder_the_shell_expands_is_unknown_and_so_is_every_relative_one_after_it():
+    """AL-234, bb9e67ec: a loop over worktrees ran `git -C $w status`, which named the folder `$w` relative to where
+    it ran. A path holding a variable, a `$(…)` or a backtick names no folder; `~` and `$HOME` are the home folder."""
+    assert rules.folders("git -C $w status --short", "/r") == [("git status", None)]
+    assert rules.folders("git -C ../x status", "/r/a") == [("git status", "/r/x")]
+    assert rules.folders('git -C "$HOME/x" log && git -C ~/y log', "/r", home="/h") == [
+        ("git log", "/h/x"),
+        ("git log", "/h/y"),
+    ]
+    assert rules.folders('cd ${w} && git status; git -C `pwd`/x diff; git -C "$(dirname $f)" log', "/r") == [
+        ("cd", None),
+        ("git status", None),
+        ("git diff", None),
+        ("git log", None),
+    ]
+    # after a move to an unknown folder, a relative path is unknown too, and an absolute one is known again
+    assert rules.folders("cd $w && git -C ../x status && cd /r/b && git -C ../c log", "/r") == [
+        ("cd", None),
+        ("git status", None),
+        ("cd", "/r/b"),
+        ("git log", "/r/c"),
+    ]
+    assert rules.worktree_adds(
+        "git worktree add $d -b x && cd $w && git worktree add ../y && git worktree add /r/z", "/r"
+    ) == ["/r/z"]
