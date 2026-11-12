@@ -45,13 +45,17 @@ class Environment:
         self.server.shutdown()
 
 
+# A program no machine has (a CI runner has a real kubectl in /usr/bin), for what a stand-in does with none behind it.
+NOWHERE = "tl-nowhere-cli"
+
+
 @pytest.fixture
 def tr(tmp_path):
-    """A TR with the hook and a stand-in for each of `kubectl` and `curl`, as the cell puts them in."""
+    """A TR with the hook and a stand-in for each of `kubectl`, `curl` and NOWHERE, as the cell puts them in."""
     root = tmp_path / "tr"
     (root / "bin").mkdir(parents=True)
     shutil.copy(hook.__file__, root / "hook.py")
-    for path, data in cli_stub.files(["kubectl", "curl"], str(root)).items():
+    for path, data in cli_stub.files(["kubectl", "curl", NOWHERE], str(root)).items():
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(data)
         Path(path).chmod(0o755)
@@ -116,16 +120,16 @@ def test_a_call_that_stays_local_runs_the_sandbox_s_own_program(tr, tmp_path):
 def test_a_call_that_stays_local_with_no_such_program_here_is_not_found(tr):
     env = Environment(lambda b: {"decision": "run"})
     try:
-        got = _sh(tr, "kubectl version --client", env.url)
+        got = _sh(tr, f"{NOWHERE} version --client", env.url)
     finally:
         env.close()
     assert got.returncode == 127, (got.stdout, got.stderr)
-    assert got.stderr == "kubectl: command not found\n"
+    assert got.stderr == f"{NOWHERE}: command not found\n"
 
 
 def test_with_no_environment_agent_a_call_runs_as_it_would_without_the_stand_in(tr):
-    got = _sh(tr, "kubectl get pods", "http://127.0.0.1:9")  # nothing listens there
-    assert (got.returncode, got.stderr) == (127, "kubectl: command not found\n")
+    got = _sh(tr, f"{NOWHERE} get pods", "http://127.0.0.1:9")  # nothing listens there
+    assert (got.returncode, got.stderr) == (127, f"{NOWHERE}: command not found\n")
 
 
 def test_a_name_that_is_no_plain_program_or_is_this_machine_s_own_gets_no_stand_in():
