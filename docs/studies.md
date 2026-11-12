@@ -526,7 +526,11 @@ developer keeps handoffs in gitignored `.claude/experiments/<topic>/`, and
   worked. Its reads (Read, and a plain shell read of an absolute path) and
   the writes to it after them are captured as an outside file's are, with
   the same window, so a read after the session's own write is withheld. A
-  file a call wrote first is the session's own and is not recorded.
+  file a call wrote first is the session's own and is not recorded. Nor is
+  one in a worktree the session made (its `git worktree add`, an
+  EnterWorktree; `start.others`), though inside a checkout that ignores it
+  (`.claude/worktrees/x`): laid in, the folder would be there before the
+  session's `git worktree add`, which then fails (4f88c181, AL-242).
 - **A run starts with it** (`stand_ins.make`): read whole (every line to a
   known end), it is written as the recordings show it, dated the session's
   start; read in part, it is a stand-in whose recorded lines the environment

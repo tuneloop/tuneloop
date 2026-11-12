@@ -64,7 +64,7 @@ import json
 import os
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from . import db, fix, freeze, github, image, mine, outside, sandbox, snapshot, titles, verify, verify_agent
 from .blobs import Blobs
@@ -78,7 +78,7 @@ from .replay import task as replay_task
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
 from .spec import SPEC_VERSION, Provenance, Reference, load_spec
-from .start import Others, StartError, home_of, others, resolve
+from .start import StartError, home_of, others, resolve
 from .study import db as study_db
 from .study import decisions as study_decisions
 from .study import pick as study_pick
@@ -406,7 +406,7 @@ def prep_one(
         # snapshot, the reference and every run start each one there.
         elsewhere = others(doc, start, mirrors, started)
         span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
-        elsewhere = Others(anchored(doc, span, start, elsewhere.checkouts), elsewhere.unmirrored)
+        elsewhere = replace(elsewhere, checkouts=anchored(doc, span, start, elsewhere.checkouts))
     except (SpanError, StartError) as e:
         return fail(str(e))
     except Exception as e:  # one session's failure is reported, not the end of the others
@@ -456,7 +456,7 @@ def prep_one(
         if found.failed:
             return fail("classify-calls: " + "; ".join(found.failed[:3]))
         have = db.findings(conn, job.org_id, job.session_id)
-        untracked = study_prep.untracked_of(start, elsewhere.checkouts)
+        untracked = study_prep.untracked_of(start, elsewhere.checkouts, elsewhere.made)
         spec = draft(doc, cand, snap, openings, present, have.classes, have.writes, learned, untracked)
         sandbox, host = study_prep.halves(
             spec,
