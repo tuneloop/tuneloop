@@ -40,14 +40,17 @@ def draft(c, org_id, id):
 
 
 def study(c, org_id="o1", id="std_1", wanted=2, since_days=30, baseline_model=None, settings=SETTINGS):
-    """A study as the control plane makes one: its base draft, a candidate on a
-    draft of its own, and its baseline (the base, or one model)."""
-    draft(c, org_id, f"base{id[-1]}")
+    """A study as the control plane makes one: a candidate on a draft of its
+    own, and its baseline, the base routing's draft or one model (which has no
+    base)."""
+    base = None if baseline_model else f"base{id[-1]}"
+    if base:
+        draft(c, org_id, base)
     draft(c, org_id, f"cand{id[-1]}")
     c.execute(
         "insert into studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, "
         "settings, created_by) values (%s, %s, 'l', '{}', %s, %s, %s, now() - make_interval(days => %s), %s, 'u')",
-        (org_id, id, f"base{id[-1]}", baseline_model, wanted, since_days, json.dumps(settings)),
+        (org_id, id, base, baseline_model, wanted, since_days, json.dumps(settings)),
     )
     if baseline_model:
         c.execute(
@@ -111,7 +114,7 @@ def test_a_selecting_study_is_claimed_once_and_a_lapsed_claim_is_taken_over(conn
     study(conn)
     st = db.claim_study(conn, lease_s=300)
     assert (st.org_id, st.id, st.base_draft_id, st.sessions_wanted, st.attempts) == ("o1", "std_1", "base1", 2, 1)
-    assert st.candidates == ["cand1"]
+    assert (st.baseline_model, st.candidates) == (None, ["cand1"])
     assert db.claim_study(conn, lease_s=300) is None
 
     conn.execute("update studies set claimed_at = now() - interval '1 hour'")

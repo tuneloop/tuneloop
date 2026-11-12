@@ -5,7 +5,8 @@
  * What is checked is the control plane's half: what the New study dialog is
  * offered, and that creating a study validates every config's draft through
  * the gateway before writing anything, then writes the drafts, the study and
- * its configs together. A refusal at any point writes nothing. Reading lists
+ * its configs together. A config stands alone, its entries plus Everything
+ * else; the base routing is a current-routing baseline's alone. A refusal at any point writes nothing. Reading lists
  * what the mining service has picked and run; cancelling stops what hasn't
  * started and retires the drafts. Owners and admins make and cancel, and only
  * the organization's own studies are seen.
@@ -185,7 +186,7 @@ const count = async (table: string, orgId: string) =>
 
 const PLANNING = {
   label: 'planning on sonnet?',
-  rule: { rules: [{ match: PLAN, candidates: [SONNET, HAIKU] }], default: null },
+  rule: { rules: [{ match: PLAN, candidates: [SONNET, HAIKU] }], default: [OPUS] },
   baseline: { routing: true },
   sessions: 5,
 }
@@ -275,23 +276,24 @@ describe('creating a study', () => {
       settings: { parallel: 4, grader: OPUS, simulator: OPUS, environment: OPUS },
     })
 
-    // The base (the published routing, copied) and one draft per candidate.
+    // The base (the published routing, copied) and one draft per candidate, each standing alone: none of the
+    // base's rules, and Everything else's model with nothing behind it.
     expect(h.validator.seen).toHaveLength(3)
     const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
     for (const routing of sent) {
       expect(routing.model_id).toMatch(/^tuneloop-auto-[0-9a-z]{8}$/)
       expect(routing.use_subscription_models_first).toBe(false)
     }
-    expect(sent.map((r) => r.rules)).toEqual([
-      COMPILED.routing.rules,
-      [...COMPILED.routing.rules, { match: PLAN, models: [SONNET] }],
-      [...COMPILED.routing.rules, { match: PLAN, models: [HAIKU] }],
+    expect(sent.map((r) => ({ default: r.default, rules: r.rules }))).toEqual([
+      { default: [OPUS], rules: COMPILED.routing.rules },
+      { default: [OPUS], rules: [{ match: PLAN, models: [SONNET] }] },
+      { default: [OPUS], rules: [{ match: PLAN, models: [HAIKU] }] },
     ])
 
     expect(study.configs.map((c: any) => [c.role, c.label])).toEqual([
       ['baseline', 'Base routing'],
-      ['candidate', `coding:plan: ${SONNET}`],
-      ['candidate', `coding:plan: ${HAIKU}`],
+      ['candidate', `coding:plan: ${SONNET} · default: ${OPUS}`],
+      ['candidate', `coding:plan: ${HAIKU} · default: ${OPUS}`],
     ])
     const drafts = await h.db.all<{ id: string; routing: any; label: string; retired_at: Date | null }>(
       `SELECT id, routing, label, retired_at FROM routing_drafts WHERE org_id = $1`,
@@ -301,42 +303,48 @@ describe('creating a study', () => {
     const baseline = study.configs[0]
     expect(baseline.draftId).toBe(study.baseDraftId)
     expect(baseline.servedAs).toBe(drafts.find((d) => d.id === study.baseDraftId)!.routing.model_id)
-    expect(study.configs[1].choice).toEqual({ rules: [SONNET], default: null })
+    expect(study.configs[1].choice).toEqual({ rules: [SONNET], default: OPUS })
   })
 
   it('drops a combination that is the published routing when that is the baseline', async () => {
     const res = await create(owner, {
       ...PLANNING,
-      rule: { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: null },
+      rule: { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: [OPUS] },
     })
     expect(res.statusCode).toBe(201)
-    expect(res.json().study.configs.map((c: any) => c.label)).toEqual(['Base routing', `coding:explore: ${SONNET}`])
+    expect(res.json().study.configs.map((c: any) => c.label)).toEqual([
+      'Base routing',
+      `coding:explore: ${SONNET} · default: ${OPUS}`,
+    ])
   })
 
-  it('with a one-model baseline, keeps the published routing as a config, on the base draft', async () => {
+  it('with a one-model baseline, writes no base routing: every config is a draft of its own', async () => {
+    const before = await count('routing_drafts', owner.orgId)
     const res = await create(owner, {
       ...PLANNING,
-      rule: { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: null },
+      rule: { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: [OPUS] },
       baseline: { model: OPUS },
     })
     expect(res.statusCode).toBe(201)
     const { study } = res.json()
     expect(study.baselineModel).toBe(OPUS)
+    expect(study.baseDraftId).toBeNull()
+    // The published routing's own combination too: it is only the base's lists, which this baseline doesn't run.
     expect(study.configs.map((c: any) => [c.role, c.label, c.model])).toEqual([
       ['baseline', OPUS, OPUS],
-      ['candidate', `coding:explore: ${HAIKU}`, null],
-      ['candidate', `coding:explore: ${SONNET}`, null],
+      ['candidate', `coding:explore: ${HAIKU} · default: ${OPUS}`, null],
+      ['candidate', `coding:explore: ${SONNET} · default: ${OPUS}`, null],
     ])
-    expect(study.configs[1].draftId).toBe(study.baseDraftId)
-    // The base, and the one combination that differs from it.
     expect(h.validator.seen).toHaveLength(2)
+    expect(await count('routing_drafts', owner.orgId)).toBe(before + 2)
+    expect(new Set(study.configs.slice(1).map((c: any) => c.draftId)).size).toBe(2)
   })
 
-  it('sets the default with the published default behind each candidate', async () => {
+  it('sends every turn no entry matches to Everything else’s model, with nothing behind it', async () => {
     const res = await create(owner, { ...PLANNING, rule: { rules: [], default: [SONNET] } })
     expect(res.statusCode).toBe(201)
     const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
-    expect(sent[1].default).toEqual([SONNET, OPUS])
+    expect(sent[1]).toMatchObject({ default: [SONNET], rules: [] })
     expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
   })
 
@@ -352,7 +360,8 @@ describe('creating a study', () => {
       { rule: { rules: [{ match: { task_type: ['nope'] }, candidates: [SONNET] }] } },
     ],
     ['a model the organization does not serve', { rule: { rules: [{ match: PLAN, candidates: ['acme/x'] }] } }],
-    ['neither an entry nor a default', { rule: { rules: [], default: null } }],
+    ['no Everything else', { rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: null } }],
+    ['a base routing with a one-model baseline', { baseline: { model: OPUS }, base: { default: [OPUS], rules: [] } }],
     ['a support model it does not serve', { settings: { grader: 'acme/x' } }],
     ['a baseline model it does not serve', { baseline: { model: 'acme/x' } }],
     [
@@ -363,6 +372,7 @@ describe('creating a study', () => {
             { match: PLAN, candidates: [OPUS, SONNET, HAIKU] },
             { match: { task_type: ['coding:implement'] }, candidates: [OPUS, SONNET, HAIKU] },
           ],
+          default: [OPUS],
         },
       },
     ],
@@ -416,7 +426,7 @@ describe('creating a study', () => {
 describe('the base routing, and models the Mining key cannot be served', () => {
   const REVIEWING = {
     label: 'reviews on sonnet?',
-    rule: { rules: [{ match: REVIEW, candidates: [HAIKU, SONNET] }], default: null },
+    rule: { rules: [{ match: REVIEW, candidates: [HAIKU, SONNET] }], default: [OPUS] },
     baseline: { routing: true },
     sessions: 5,
   }
@@ -440,7 +450,7 @@ describe('the base routing, and models the Mining key cannot be served', () => {
     expect(res.statusCode).toBe(400)
     const { error } = res.json()
     expect(error).toMatch(/Mining key/)
-    // The base's own lists are checked, a rule the entry takes the place of included.
+    // The base's own lists are checked, since the baseline runs them, a rule with an entry's match included.
     expect(error).toContain(`${SUB_OPUS} (default, rule coding:implement)`)
     expect(error).toContain(`${SUB_HAIKU} (rule coding:review)`)
     expect(error).toContain(`${SUB_SONNET} (rule coding:implement)`)
@@ -448,14 +458,19 @@ describe('the base routing, and models the Mining key cannot be served', () => {
     expect(h.validator.seen).toHaveLength(0)
   })
 
-  it('builds the baseline and every candidate on a base given in their place', async () => {
-    const res = await create(subscribed, { ...REVIEWING, base: BEDROCK_BASE })
+  it('runs the baseline on a base given in place of the published lists, the candidates standing alone', async () => {
+    const res = await create(subscribed, {
+      ...REVIEWING,
+      rule: { ...REVIEWING.rule, rules: [...REVIEWING.rule.rules, { match: IMPLEMENT, candidates: [SONNET] }] },
+      base: BEDROCK_BASE,
+    })
     expect(res.statusCode).toBe(201)
     const { study } = res.json()
-    // Haiku is the base's own for reviews, so that combination is the baseline, not made twice.
+    // Haiku for reviews, Sonnet for implementing and Opus for the rest is the base's routing, so that
+    // combination is the baseline, not made twice.
     expect(study.configs.map((c: any) => [c.role, c.label])).toEqual([
       ['baseline', 'Base routing'],
-      ['candidate', `coding:review: ${SONNET}`],
+      ['candidate', `coding:review: ${SONNET} · coding:implement: ${SONNET} · default: ${OPUS}`],
     ])
 
     const candidate = { default: [OPUS], rules: [{ match: REVIEW, models: [SONNET] }, BEDROCK_BASE.rules[1]] }
@@ -490,6 +505,16 @@ describe('the base routing, and models the Mining key cannot be served', () => {
     expect(error).not.toContain(SUB_OPUS)
     expect(await written()).toEqual(before)
     expect(h.validator.seen).toHaveLength(0)
+  })
+
+  it('runs on a published routing that names them with a one-model baseline, which runs no base', async () => {
+    const res = await create(subscribed, { ...REVIEWING, baseline: { model: OPUS } })
+    expect(res.statusCode).toBe(201)
+    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
+    expect(sent.map((r) => ({ default: r.default, rules: r.rules }))).toEqual([
+      { default: [OPUS], rules: [{ match: REVIEW, models: [HAIKU] }] },
+      { default: [OPUS], rules: [{ match: REVIEW, models: [SONNET] }] },
+    ])
   })
 })
 
@@ -1012,6 +1037,18 @@ describe('cancelling a study', () => {
     expect(live).toHaveLength(0)
 
     expect((await cancel(owner, study.id)).statusCode).toBe(404)
+  })
+
+  it('retires a one-model study’s drafts, which hold no base', async () => {
+    const { study } = (await create(owner, { ...PLANNING, label: 'to cancel', baseline: { model: OPUS } })).json()
+    expect((await cancel(owner, study.id)).statusCode).toBe(200)
+    const live = await h.db.all(
+      `SELECT d.id FROM routing_drafts d
+        WHERE d.org_id = $1 AND d.retired_at IS NULL
+          AND d.id IN (SELECT draft_id FROM study_configs WHERE org_id = $1 AND study_id = $2)`,
+      [owner.orgId, study.id],
+    )
+    expect(live).toHaveLength(0)
   })
 
   it("stops a judging study's queued comparisons", async () => {

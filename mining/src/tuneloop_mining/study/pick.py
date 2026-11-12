@@ -4,11 +4,13 @@ A claimed study works a few sessions at a time:
 
   pick    at random from its range, in a harness replay runs (`db.pick_sessions`)
   label   their turns, with the organization's own classifier, and every turn
-          routed by the base and by every candidate's draft (`router labels
-          --drafts`): the gateway's own reading of both, not a second copy
-  keep    a session some turn of which a config routes to other models than the
-          base does, and whose start resolves against the mirror, since a
-          session with no start can't be run; its runs are queued at once
+          routed by every candidate's draft, and by the base routing's when
+          that is the baseline (`router labels --drafts`): the gateway's own
+          reading of both, not a second copy
+  keep    a session some turn of which a candidate routes to other models
+          than the baseline does, and whose start resolves against the
+          mirror, since a session with no start can't be run; its runs are
+          queued at once
   stop    at the sessions it wants, handing back the rest of the batch, or when
           its range runs out
 
@@ -36,14 +38,16 @@ class Touch:
     touched: int
 
 
-def touch(routes: dict[str, dict[str, list[str]]], base: str, candidates: list[str]) -> Touch:
-    """A session's turns, and those some config routes to other models than
-    the base does. With no config but the base (a one-model baseline against
-    the base routing), the rule changes nothing in the routing, and every
-    turn is one to compare."""
-    if not candidates:
-        return Touch(len(routes), len(routes))
-    hit = sum(1 for lists in routes.values() if any(lists.get(c) != lists.get(base) for c in candidates))
+def touch(routes: dict[str, dict[str, list[str]]], candidates: list[str], baseline: str | list[str]) -> Touch:
+    """A session's turns, and those some candidate routes to other models than
+    the baseline does. `baseline` is the base routing's draft, whose list for
+    each turn `routes` holds beside the candidates', or a one-model baseline's
+    list, `[model]`, which takes every turn."""
+
+    def of(lists: dict[str, list[str]]) -> list[str] | None:
+        return baseline if isinstance(baseline, list) else lists.get(baseline)
+
+    hit = sum(1 for lists in routes.values() if any(lists.get(c) != of(lists) for c in candidates))
     return Touch(len(routes), hit)
 
 
@@ -72,7 +76,11 @@ def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve) -> str:
 
 
 def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) -> str:
-    drafts = [st.base_draft_id, *st.candidates]
+    baseline: str | list[str]
+    if st.baseline_model:
+        baseline, drafts = [st.baseline_model], st.candidates
+    else:
+        baseline, drafts = st.base_draft_id, [st.base_draft_id, *st.candidates]
     kept = db.kept_count(conn, st)
     while kept < st.sessions_wanted:
         picked = db.pick_sessions(conn, st, BATCH)
@@ -85,7 +93,7 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
         for session_id in picked:
             if kept >= st.sessions_wanted:
                 break  # handed back below, never looked at
-            t = touch(answer.routes.get(session_id) or {}, st.base_draft_id, st.candidates)
+            t = touch(answer.routes.get(session_id) or {}, st.candidates, baseline)
             dropped = detail = None
             if t.touched == 0:
                 dropped = "untouched"

@@ -3,26 +3,19 @@
  * becomes configs"). Dependency-free, so the New study dialog previews the same
  * configs, and the same estimate, that creating the study makes.
  *
- * A rule is entries, each a `match` and the candidate models for it, and
- * optionally candidates for the default. Every combination of one candidate
- * per entry (and one for the default) is a config: the base routing with the
- * entries put in place. The base is the published block when the study is
- * made, with its lists replaced by the study's own when it gives them. So
- * configs differ from the base, and from one another, only where the rule
- * says, and each is what publishing the rule over the base would serve.
+ * A rule is entries, each a `match` and the candidate models for it, and the
+ * candidates for Everything else, the default. Every combination of one
+ * candidate per entry and one for Everything else is a config, and a config
+ * stands alone: its rules are the entries, each with its one model, and its
+ * default is Everything else's model. Nothing of the base routing's lists is
+ * in it, so a turn no entry matches (a harness's title or security-monitor
+ * prompt too) goes to Everything else, and nothing stands behind that: a
+ * request its model can't serve fails, as it would if the config were
+ * published. Only the block's settings (the EV knobs, `model_id`) are the
+ * published ones.
  *
- * - An entry whose `match` is a base rule's (the same signals and values, in
- *   any order) takes that rule's place; any other is added. Narrowest match
- *   still wins, so a narrower base rule keeps its turns. An entry that
- *   overlaps a base rule without nesting in it is the validator's to refuse
- *   (`AmbiguousRules`).
- * - A rule's candidate is one model: its list has no fallback of its own, and
- *   a turn it can't serve goes to the default, as any rule's does.
- * - The default's candidate goes first, with the base's default behind it.
- *   The default is the safe list: it takes what no other list can serve, and
- *   when nothing in it can either, the request goes to its first model anyway
- *   (`Routing::default_route`). A lone small-window model there would break
- *   runs on the configuration rather than measure it.
+ * The base routing is the baseline's alone, when the baseline is the current
+ * routing: a config equal to it is that baseline, and isn't run twice.
  */
 import { checkFilters, type FilterSignal } from './signal-filters'
 
@@ -40,7 +33,7 @@ export interface StudyEntry {
 
 export interface StudyRule {
   rules: StudyEntry[]
-  /** Candidates for the default list; null leaves the base's. */
+  /** Candidates for Everything else, the default. Required: null is only ever refused (`checkStudyRule`). */
   default: string[] | null
 }
 
@@ -61,7 +54,7 @@ export type RoutingBlock = Record<string, unknown> & {
   rules?: RoutingRule[]
 }
 
-/** The lists every config of a study is built from: the published routing's, unless the study gives its own. */
+/** The base routing a current-routing baseline runs: the published lists, unless the study gives its own. */
 export type StudyBase = {
   default: string[]
   rules: RoutingRule[]
@@ -69,10 +62,10 @@ export type StudyBase = {
 
 export interface PlannedConfig {
   choice: Choice
-  /** The base with the choice in place. */
+  /** The choice as a routing of its own, with the settings of the block it was made from. */
   routing: RoutingBlock
   label: string
-  /** Its routing is the base's own: every candidate is what the base already names there. */
+  /** Its routing is the base's: the same rules, in any order, and the same default. */
   sameAsBase: boolean
 }
 
@@ -94,23 +87,19 @@ export function entryName(match: Record<string, string[]>): string {
     .join(' + ')
 }
 
-/** The base with one choice in place. */
-export function placeChoice(base: RoutingBlock, rule: StudyRule, choice: Choice): RoutingBlock {
-  const rules: RoutingRule[] = (base.rules ?? []).map((r) => ({ ...r }))
-  rule.rules.forEach((entry, i) => {
-    const model = choice.rules[i]!
-    const at = rules.findIndex((r) => normal(r.match) === normal(entry.match))
-    if (at >= 0) rules[at] = { ...rules[at]!, models: [model] }
-    else rules.push({ match: entry.match, models: [model] })
-  })
-  const safe = base.default ?? []
-  const fallback = choice.default ? [choice.default, ...safe.filter((m) => m !== choice.default)] : safe
-  return { ...base, rules, default: fallback }
+/** One choice as a routing of its own: its entries and its default, and the block's settings. */
+export function placeChoice(block: RoutingBlock, rule: StudyRule, choice: Choice): RoutingBlock {
+  const rules: RoutingRule[] = rule.rules.map((entry, i) => ({ match: entry.match, models: [choice.rules[i]!] }))
+  return { ...block, rules, default: choice.default ? [choice.default] : [] }
 }
 
+/** The same routing: the same default, and the same rules whatever their order, since the narrowest match wins. */
 function sameRouting(a: RoutingBlock, b: RoutingBlock): boolean {
   const core = (r: RoutingBlock) =>
-    JSON.stringify({ default: r.default ?? [], rules: (r.rules ?? []).map((x) => [normal(x.match), x.models]) })
+    JSON.stringify({
+      default: r.default ?? [],
+      rules: (r.rules ?? []).map((x) => JSON.stringify([normal(x.match), x.models])).sort(),
+    })
   return core(a) === core(b)
 }
 
@@ -132,7 +121,11 @@ function combinations(rule: StudyRule): Choice[] {
   return out
 }
 
-/** The rule's configs over this base. Which of them run is the caller's to decide by the baseline. */
+/**
+ * The rule's configs, each with the settings of `base` and compared with its
+ * lists. Which of them run is the caller's to decide by the baseline: one
+ * equal to the base is dropped only when the base is the baseline.
+ */
 export function expandStudy(base: RoutingBlock, rule: StudyRule): { configs: PlannedConfig[] } {
   return {
     configs: combinations(rule).map((choice) => {
@@ -168,10 +161,12 @@ export function unservedModels(blocks: RoutingBlock[], offered: string[]): strin
 }
 
 /**
- * A rule as kept, or why it is refused: at least one entry or a default; each
- * entry's match checked as a dataset's filters are (`checkFilters`) and
- * stating something; no two entries with the same match; every candidate a
- * model the organization serves, each named once.
+ * A rule as kept, or why it is refused: candidates for Everything else, since
+ * a config has nothing behind it; each entry's match checked as a dataset's
+ * filters are (`checkFilters`) and stating something; no two entries with the
+ * same match; every candidate a model the organization serves, each named
+ * once. Entries may be none: Everything else alone routes every turn to one
+ * model.
  */
 export function checkStudyRule(
   rule: StudyRule,
@@ -200,17 +195,12 @@ export function checkStudyRule(
     if (!Array.isArray(candidates)) return candidates
     rules.push({ match: checked.filters, candidates })
   }
-  let fallback: string[] | null = null
-  if (rule.default !== null) {
-    const candidates = candidatesOf(rule.default, 'the default')
-    if (!Array.isArray(candidates)) return candidates
-    fallback = candidates
-  }
-  if (rules.length === 0 && !fallback) return { error: 'a study needs an entry, or candidates for the default' }
+  const fallback = candidatesOf(rule.default ?? [], 'Everything else')
+  if (!Array.isArray(fallback)) return fallback
   // Counted, never made: the product grows as candidates to the power of entries, and making them first is
   // what a request of eight entries can run a process out of memory with. One more than the cap is let
   // through, since a combination equal to the base is dropped when that is the baseline.
-  const count = rules.reduce((n, e) => n * e.candidates.length, fallback?.length ?? 1)
+  const count = rules.reduce((n, e) => n * e.candidates.length, fallback.length)
   if (count > MAX_STUDY_CONFIGS + 1) {
     return { error: `${count} configs: a study runs at most ${MAX_STUDY_CONFIGS} besides its baseline` }
   }
@@ -219,8 +209,8 @@ export function checkStudyRule(
 
 /**
  * The rule the New study dialog's rows make: an entry with nothing picked at
- * all is left out, so a study can set the default alone; any other is kept,
- * its unpicked signals dropped, for `checkStudyRule` to judge.
+ * all is left out, so a study can set Everything else alone; any other is
+ * kept, its unpicked signals dropped, for `checkStudyRule` to judge.
  */
 export function ruleOf(entries: StudyEntry[], fallback: string[]): StudyRule {
   const rules = entries

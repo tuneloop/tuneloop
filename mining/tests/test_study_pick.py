@@ -17,20 +17,24 @@ def lists(base, cand):
     return {"base1": base, "cand1": cand}
 
 
-def test_a_turn_is_touched_when_a_config_routes_it_to_other_models_than_the_base():
+def test_a_turn_is_touched_when_a_candidate_routes_it_to_other_models_than_the_base_routing_baseline():
     routes = {
         "r1": lists(OPUS, SONNET),  # the rule moves it
         "r2": lists(OPUS, OPUS),  # the rule doesn't reach it
         "r3": lists(SONNET, SONNET),
     }
-    assert pick.touch(routes, "base1", ["cand1"]) == pick.Touch(turns=3, touched=1)
-    assert pick.touch({}, "base1", ["cand1"]) == pick.Touch(turns=0, touched=0)
+    assert pick.touch(routes, ["cand1"], "base1") == pick.Touch(turns=3, touched=1)
+    assert pick.touch({}, ["cand1"], "base1") == pick.Touch(turns=0, touched=0)
 
 
-def test_with_no_config_but_the_base_every_turn_counts():
-    """A one-model baseline against the published routing alone: the rule
-    changes nothing in the routing, and every session is one to compare."""
-    assert pick.touch({"r1": {"base1": OPUS}, "r2": {"base1": OPUS}}, "base1", []) == pick.Touch(2, 2)
+def test_with_a_one_model_baseline_a_turn_is_touched_when_a_candidate_routes_it_off_that_model():
+    """A routine implement turn the published routing already sent to Sonnet:
+    against an all-Opus baseline, a candidate sending it to Sonnet changes it."""
+    routes = {
+        "r1": {"cand1": SONNET},  # implement, routine
+        "r2": {"cand1": OPUS},  # everything else
+    }
+    assert pick.touch(routes, ["cand1"], OPUS) == pick.Touch(turns=2, touched=1)
 
 
 class Labeller:
@@ -81,7 +85,7 @@ def test_it_keeps_the_touched_sessions_whose_start_resolves_and_drops_the_rest_s
     label = Labeller({"s-a": TOUCHED, "s-b": UNTOUCHED, "s-c": TOUCHED})
     st = db.claim_study(conn)
     pick.pick_one(conn, st, label, resolver(fails={"s-c"}))
-    assert label.asked[0][2] == ["base1", "cand1"], "the base first, then every candidate's draft"
+    assert label.asked[0][2] == ["base1", "cand1"], "the baseline's draft first, then every candidate's"
     assert kept_rows(conn) == [
         ("s-a", True, None, None, 2, 1),
         ("s-b", False, "untouched", None, 1, 0),
@@ -106,6 +110,17 @@ def test_it_stops_at_the_sessions_it_wants_and_hands_back_the_rest_of_a_batch(co
     pick.pick_one(conn, st, label, resolver())
     assert [r[1] for r in kept_rows(conn)] == [True, True], "two kept, and the rest never looked at"
     assert conn.execute("select status, short_reason from studies").fetchone() == ("running", None)
+
+
+def test_with_a_one_model_baseline_it_asks_for_the_candidates_alone_and_compares_them_with_the_model(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=5, baseline_model=OPUS[0])
+    for s in ("s-a", "s-b"):
+        session(conn, "o1", s)
+    label = Labeller({"s-a": {"r1": {"cand1": SONNET}}, "s-b": {"r1": {"cand1": OPUS}}})
+    pick.pick_one(conn, db.claim_study(conn), label, resolver())
+    assert label.asked[0][2] == ["cand1"], "no base: the baseline is the one model"
+    assert kept_rows(conn) == [("s-a", True, None, None, 1, 1), ("s-b", False, "untouched", None, 1, 0)]
 
 
 def test_a_session_with_no_turns_is_untouched(conn):  # noqa: F811

@@ -35,8 +35,11 @@ class Study:
 
     org_id: str
     id: str
-    base_draft_id: str
-    # Its candidate configs' drafts, other than the base: what a turn is compared on.
+    # The base routing's draft, which a current-routing baseline runs; None with a one-model baseline.
+    base_draft_id: str | None
+    # The one-model baseline's model; None when the base routing is the baseline.
+    baseline_model: str | None
+    # Its candidate configs' drafts: what a turn is compared with the baseline on.
     candidates: list[str]
     sessions_wanted: int
     since: datetime | None
@@ -57,7 +60,8 @@ from (
      for update skip locked
 ) due
 where s.org_id = due.org_id and s.id = due.id
-returning s.org_id, s.id, s.base_draft_id, s.sessions_wanted, s.since, s.until, s.attempts, s.claimed_at
+returning s.org_id, s.id, s.base_draft_id, s.baseline_model, s.sessions_wanted, s.since, s.until, s.attempts,
+          s.claimed_at
 """
 
 
@@ -75,16 +79,16 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
     row = conn.execute(_CLAIM_STUDY, {"lease": lease_s, "cap": max_attempts}).fetchone()
     if not row:
         return None
-    org_id, id, base, wanted, since, until, attempts, claimed_at = row
+    org_id, id, base, model, wanted, since, until, attempts, claimed_at = row
     candidates = [
         r[0]
         for r in conn.execute(
             "select distinct draft_id from study_configs where org_id = %s and study_id = %s "
-            "and role = 'candidate' and draft_id is not null and draft_id <> %s order by draft_id",
-            (org_id, id, base),
+            "and role = 'candidate' and draft_id is not null order by draft_id",
+            (org_id, id),
         ).fetchall()
     ]
-    return Study(org_id, id, base, candidates, wanted, since, until, attempts, claimed_at)
+    return Study(org_id, id, base, model, candidates, wanted, since, until, attempts, claimed_at)
 
 
 def add_select_cost(conn, st: Study, spent_usd: float) -> None:

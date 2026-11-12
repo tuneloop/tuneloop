@@ -25,8 +25,9 @@
 //! - `spent_usd`, `labelled`, `failed`: what labelling them did;
 //! - `routes`, only with `--drafts`: each turn's list under each draft, by
 //!   draft id, as the gateway would route it ([`routes`]). A study compares
-//!   each config's lists with its base's to find the sessions its rule
-//!   touches (docs/studies.md). A draft that won't load against the published
+//!   each candidate's lists with its baseline's (the base routing's draft, or
+//!   a one-model baseline's model) to find the sessions its rule touches
+//!   (docs/studies.md). A draft that won't load against the published
 //!   configuration is refused before anything is labelled.
 //!
 //! Or `{"refused": reason}` when the organization can't be labelled for: no

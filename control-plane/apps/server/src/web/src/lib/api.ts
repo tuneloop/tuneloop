@@ -1504,7 +1504,8 @@ export interface StudyListItem {
 }
 
 export interface Study extends Omit<StudyListItem, 'configs'> {
-  baseDraftId: string
+  /** Null with a one-model baseline, which runs no base routing. */
+  baseDraftId: string | null
   since: string | null
   until: string | null
   settings: StudySettings
