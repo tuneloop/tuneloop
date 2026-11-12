@@ -392,6 +392,139 @@ mod tests {
         }
     }
 
+    /// Gemini 4 Carbon and Hydrogen, measured directly on the OpenAI-compatible
+    /// endpoint, 2026-11-12. `models.get` gives both a 1,048,576-token window.
+    ///
+    /// - `reasoning_effort_levels`: Carbon takes `none`, `low`, `medium` and
+    ///   `high`; Hydrogen those and `xhigh`. `minimal` 400s on both ("Thinking
+    ///   level MINIMAL is not supported for this model"), `xhigh` on Carbon,
+    ///   and `max` is outside the endpoint's own enum. Both still report
+    ///   thought tokens at `none`, as `gemini-3.8-flash` does.
+    /// - `supports_mid_conversation_system: false`: `[A, B, u]` and
+    ///   `[A, u, B]` counted exactly the prompt tokens of `[B, u]`, as on the
+    ///   other models (`gemini_declines_a_mid_conversation_system_on_every_model`).
+    /// - Nothing to declare: a solid blue PNG was read as "Blue", and a strict
+    ///   `json_schema` came back schema-valid, on both.
+    #[test]
+    fn gemini_serves_carbon_and_hydrogen_on_their_own_ladders() {
+        let gemini = ProviderType::Gemini.spec();
+        let ladders = [
+            (
+                "gemini-4-carbon",
+                vec![Effort::None, Effort::Low, Effort::Medium, Effort::High],
+            ),
+            (
+                "gemini-4-hydrogen",
+                vec![
+                    Effort::None,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                    Effort::XHigh,
+                ],
+            ),
+        ];
+        for (id, ladder) in ladders {
+            let model = gemini
+                .model(id)
+                .unwrap_or_else(|| panic!("gemini serves {id}"));
+            assert_eq!(model.upstream_id, id);
+            assert!(model.context_1m, "{id}");
+            assert_eq!(
+                model.capabilities,
+                Capabilities {
+                    reasoning_effort_levels: Some(ladder),
+                    supports_mid_conversation_system: Some(false),
+                    ..Capabilities::default()
+                },
+                "{id}"
+            );
+            assert_eq!(model.price, None, "{id} is priced under its own id");
+        }
+    }
+
+    /// The rates the user gave on 2026-11-12, read from the raw file. Gemini
+    /// bills no cache write, so both write buckets are 0.0 as on the rest of
+    /// the type.
+    #[test]
+    fn gemini_prices_carbon_and_hydrogen_from_rows_of_their_own() {
+        assert_eq!(ProviderType::Gemini.spec().price_list, "gemini");
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = |id: &str| -> Vec<Option<f64>> {
+            [
+                "input",
+                "output",
+                "cache_read",
+                "cache_write_5m",
+                "cache_write_1h",
+            ]
+            .iter()
+            .map(|field| prices["gemini"][id][*field].as_f64())
+            .collect()
+        };
+        assert_eq!(
+            row("gemini-4-carbon"),
+            [Some(4.0), Some(20.0), Some(0.2), Some(0.0), Some(0.0)]
+        );
+        assert_eq!(
+            row("gemini-4-hydrogen"),
+            [Some(1.5), Some(7.5), Some(0.075), Some(0.0), Some(0.0)]
+        );
+    }
+
+    /// Claude Fable 5.2 on each type that serves Fable 5.1, declared exactly
+    /// as 5.1 is there: nothing on Anthropic's own two, and on Bedrock no
+    /// native structured output or hosted search, under the same `us.` profile
+    /// shape. Taken from 5.1, not measured: the model page
+    /// (platform.claude.com/docs/en/models/fable-5-2/overview, read
+    /// 2026-11-12) gives the same surface -- 1M context, adaptive thinking
+    /// always on, text and image input.
+    #[test]
+    fn fable_5_2_is_served_wherever_fable_5_1_is_and_declared_the_same() {
+        for ty in [
+            ProviderType::AnthropicSubscription,
+            ProviderType::AnthropicPlatform,
+            ProviderType::Bedrock,
+        ] {
+            let spec = ty.spec();
+            let previous = spec.model("claude-fable-5-1").unwrap();
+            let fable = spec
+                .model("claude-fable-5-2")
+                .unwrap_or_else(|| panic!("{ty} serves claude-fable-5-2"));
+            assert_eq!(
+                fable.upstream_id,
+                previous.upstream_id.replace("5-1", "5-2"),
+                "{ty}"
+            );
+            assert!(fable.context_1m, "{ty}");
+            assert_eq!(fable.capabilities, previous.capabilities, "{ty}");
+            assert_eq!(fable.price, None, "{ty}");
+        }
+    }
+
+    /// Fable 5.2's rates from its model page, read 2026-11-12, and from the raw
+    /// file: `claude-fable-5-2` extends `claude-fable-5`, so without a row of
+    /// its own `price_for` would price it at Fable 5's $10/$50. Cache reads are
+    /// 2.5% of input, not the table's usual 10%.
+    #[test]
+    fn fable_5_2_is_priced_from_a_row_of_its_own() {
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row: Vec<Option<f64>> = [
+            "input",
+            "output",
+            "cache_read",
+            "cache_write_5m",
+            "cache_write_1h",
+        ]
+        .iter()
+        .map(|field| prices["anthropic"]["claude-fable-5-2"][*field].as_f64())
+        .collect();
+        assert_eq!(
+            row,
+            [Some(8.0), Some(40.0), Some(0.2), Some(10.0), Some(16.0)]
+        );
+    }
+
     /// The per-type override is field by field: Bedrock's refusal of native
     /// structured output on Opus adds a restriction without erasing the shared
     /// `context_1m`.
