@@ -105,7 +105,40 @@ TOOLING = re.compile(
 )
 CODE_FILE = re.compile(r"[\w./~$-]+\.(?:py|mjs|cjs|js|ts|tsx|rb|sh|pl)\b")
 
+# A program's name, as a file in the replay's /tr/bin may have it.
+PROGRAM = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
+# Programs that work on this machine: a shell's own words, file and text tools, editors, toolchains, builds,
+# package managers, containers, and the harnesses a replay runs. Never asked about as a program the rules don't
+# know, never one an outside call reached through, never given a stand-in (AL-236).
+LOCAL_PROGRAMS = frozenset(
+    """
+    cd pushd popd export unset set source . eval exec echo printf read test [ [[ true false : for while until if
+    then else elif fi do done case esac function select in { } local declare typeset readonly alias unalias type
+    command builtin hash which whence where trap wait kill killall jobs fg bg disown return exit shift getopts
+    ulimit umask history let break continue sleep nohup timeout nice time env sudo xargs watch yes seq
+    sh bash zsh fish dash
+    ls cat head tail less more grep egrep fgrep rg ag ack find fd sed awk gawk cut sort uniq wc tr tee touch mkdir
+    rmdir rm cp mv ln chmod chown pwd date basename dirname realpath readlink stat file du df diff cmp comm paste
+    join column nl od xxd hexdump strings tar gzip gunzip zip unzip xz bzip2 zcat base64 md5 md5sum sha1sum
+    sha256sum shasum cksum jq yq printenv uname whoami id hostname ps top htop pgrep pkill lsof tree tput clear
+    man open pbcopy pbpaste mktemp install truncate split fold fmt expand iconv envsubst rev tac shuf bc expr
+    numfmt patch osascript say afplay sips plutil xattr defaults mdfind launchctl caffeinate
+    vi vim nvim nano emacs code cursor
+    git make cmake ninja just bazel docker docker-compose podman colima
+    npm npx pnpm pnpx yarn bun bunx node deno tsc tsx ts-node vite next corepack nvm
+    python python3 pip pip3 pipx uv uvx poetry pytest ruff mypy black isort flake8 pylint pyenv
+    cargo rustc rustup rustfmt go gofmt java javac mvn gradle kotlin dotnet swift xcodebuild xcrun clang gcc g++ cc
+    ruby gem bundle rake rails perl php composer Rscript
+    eslint prettier vitest jest mocha playwright biome shellcheck shfmt protoc buf
+    sqlite3 brew apt apt-get dpkg asdf mise direnv hyperfine entr fswatch ffmpeg pandoc
+    claude codex opencode pi
+    """.split()
+)
+
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+# What runs the program after it: a wrapper, or a shell word that opens a loop's or a condition's body
+# (`while true; do kubectl get pods; done` runs kubectl).
+_WRAPS = ("sudo", "env", "time", "exec", "npx", "uvx", "do", "then", "else", "elif", "if", "while", "until", "!")
 
 
 def segments(cmd: str) -> list[str]:
@@ -197,7 +230,7 @@ def binaries(cmd: str) -> list[tuple[str, str]]:
             words = shlex.split(seg, comments=True)
         except ValueError:
             words = seg.split()
-        while words and (_ENV_ASSIGN.match(words[0]) or words[0] in ("sudo", "env", "time", "exec", "npx", "uvx")):
+        while words and (_ENV_ASSIGN.match(words[0]) or words[0] in _WRAPS):
             words = words[1:]
         if words:
             out.append((words[0].rsplit("/", 1)[-1], " ".join(words)))
@@ -228,9 +261,12 @@ def _local_db(seg: str) -> External | None:
     return External("local-db-read", client.group(1), False)
 
 
-def each(cmd: str) -> Iterator[tuple[External, str]]:
+def each(cmd: str, programs: dict[str, str] | None = None) -> Iterator[tuple[External, str]]:
     """(what it reaches, the segment) for each of a command's simple commands that reaches something outside the
-    sandbox by the rules, in order (a migration first, as the whole line)."""
+    sandbox by the rules, in order (a migration first, as the whole line). `programs`: {binary: kind} beyond
+    NETWORK_BINARIES, the ones classify-calls named for the organization (AL-236). Their calls reach outside
+    whatever host flags they take, which only the seed list's database clients are read for."""
+    programs = programs or {}
     if MIGRATION.search(cmd):
         yield External("local-db-write", "migration", True), cmd
     for binary, seg in binaries(cmd):
@@ -246,8 +282,8 @@ def each(cmd: str) -> Iterator[tuple[External, str]]:
         if binary in REGISTRY and len(words) > 1 and words[1] in REGISTRY[binary]:
             yield External("registry", f"{binary} {words[1]}", False), seg  # a package registry lookup
             continue
-        kind = NETWORK_BINARIES.get(binary)
-        if kind in ("http", "db"):
+        kind = NETWORK_BINARIES.get(binary) or programs.get(binary)
+        if kind == "http" or kind == "db" and binary in NETWORK_BINARIES:
             hosts = (
                 (URL_HOST.findall(seg) or _BARE_LOCAL.findall(seg))
                 if kind == "http"
@@ -268,6 +304,6 @@ def each(cmd: str) -> Iterator[tuple[External, str]]:
             )
 
 
-def shell(cmd: str) -> External | None:
+def shell(cmd: str, programs: dict[str, str] | None = None) -> External | None:
     """What a shell command reaches outside the sandbox by the rules: its first simple command that does."""
-    return next((ext for ext, _ in each(cmd)), None)
+    return next((ext for ext, _ in each(cmd, programs)), None)

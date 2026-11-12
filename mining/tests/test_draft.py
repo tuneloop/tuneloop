@@ -297,6 +297,16 @@ def test_each_captured_call_names_the_outside_programs_it_ran():
     assert got == {"k": ["kubectl"], "e": ["kubectl"], "s": ["aws", "psql"], "g": [], "l": [], "p": []}
 
 
+def test_a_call_the_model_found_names_its_programs_and_one_the_organization_learned_is_the_rules():
+    """The model's finding for a call it classified stands; a call it never saw, of a program it named for the
+    organization, is the rules' (AL-236)."""
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "ok", False, 1.0, None, 0)
+    calls = [(1, True, shell_call("m", "bq query 'select 1'")), (1, True, shell_call("r", "bq ls ds"))]
+    classes = {"m": {"outside": True, "kind": "db", "write": False, "what": "BigQuery", "programs": ["bq"]}}
+    got = {c.tool_id: (c.kind, c.detail, c.programs) for c in captured(calls, classes, {}, SNAP, {"bq": "db"})}
+    assert got == {"m": ("db", "BigQuery", ["bq"]), "r": ("db", "bq", ["bq"])}
+
+
 def test_a_task_opened_by_a_request_that_placed_two_messages_starts_with_both():
     d = document()
     at = next(i for i, e in enumerate(d["events"]) if e.get("requestId") == "r2")

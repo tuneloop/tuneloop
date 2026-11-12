@@ -15,6 +15,8 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .. import reach
+
 Read = Callable[[str], bytes | None]
 
 
@@ -106,6 +108,18 @@ def mcp_tools(task: ReplayTask) -> dict[str, list[str]]:
             tools = out.setdefault(c["kind"][4:], [])
             if c["detail"] not in tools:
                 tools.append(c["detail"])
+    return out
+
+
+def learned(task: ReplayTask) -> dict[str, str]:
+    """{program: kind} of the outside programs the session ran that the rules' seed list lacks: the ones
+    classify-calls named for the organization (AL-236), as the kind of the calls that ran them. The environment
+    agent knows them beside its rules, so a candidate's call of one is matched to the recordings."""
+    out: dict[str, str] = {}
+    for c in task.host.get("captured_calls") or []:
+        for p in c.get("programs") or []:
+            if p not in reach.NETWORK_BINARIES:
+                out.setdefault(p, c["kind"])
     return out
 
 

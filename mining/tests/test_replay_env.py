@@ -769,3 +769,30 @@ class Home(unittest.TestCase):
         self.assertEqual(task_mod.ReplayTask("tr-x", sandbox, {}).home, "/Users/dev/app/.claude/worktrees/x")
         self.assertEqual(task_mod.ReplayTask("tr-x", {**sandbox, "cwd": "/tmp"}, {}).home, "/Users/dev/app")
         self.assertIsNone(task_mod.ReplayTask("tr-x", {"checkouts": []}, {}).home)
+
+
+class LearnedPrograms(unittest.TestCase):
+    """AL-236: a program classify-calls named for the organization (`bq`) reaches what its recorded calls reached,
+    so a candidate's call of it that isn't one of them word for word is matched to them, not let run."""
+
+    host = {
+        "captured_calls": [
+            {"found": True, "kind": "db", "detail": "BigQuery", "programs": ["bq"], "turn": 1,
+             "input": json.dumps({"command": "bq query 'select 1'"})},
+            {"found": True, "kind": "infra", "detail": "kubectl", "programs": ["kubectl"], "turn": 2,
+             "input": json.dumps({"command": "kubectl get pods"})},
+        ]
+    }  # fmt: skip
+
+    def test_the_task_carries_the_programs_the_seed_list_lacks_as_their_calls_kind(self):
+        t = task_mod.ReplayTask("dev-x", {"checkouts": []}, self.host)
+        self.assertEqual(task_mod.learned(t), {"bq": "db"})
+
+    def test_a_learned_program_s_call_is_matched_to_the_recordings(self):
+        t = task_mod.ReplayTask("dev-x", {"checkouts": []}, self.host)
+        task = {"calls": task_mod.recordings(lambda sha: None, t), "cache": {}, "home": "/Users/dev", "checkouts": []}
+        asked = {"command": "bq query 'select 2'", "cwd": "/Users/dev/app"}
+        self.assertEqual(env_agent.Environment(task).decide(asked)["decision"], "run", "unknown: it runs")
+        learned = env_agent.Environment({**task, "programs": task_mod.learned(t)})
+        self.assertEqual(learned.decide(asked)["decision"], "no_access", "asked of the model, which is none here")
+        self.assertEqual(learned.log[-1]["why"], "no environment model")

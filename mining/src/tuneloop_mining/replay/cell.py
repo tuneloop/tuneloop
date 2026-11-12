@@ -348,6 +348,7 @@ def _replay(
             "cache": db.decisions(conn, cell.org_id, task.id),
             "home": dev_home,
             "checkouts": [c["path"] for c in task.sandbox.get("checkouts") or []],
+            "programs": task_mod.learned(task),
         },
         model=_model(ctx, key, settings.get("environment") or model, cell, "environment"),
     )

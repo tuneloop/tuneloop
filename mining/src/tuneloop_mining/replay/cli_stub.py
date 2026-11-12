@@ -21,20 +21,20 @@ A program's stand-in is `/tr/bin/<name>`: `exec python3 /tr/cli_stub.py <name> "
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import sys
-
-PROGRAM = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")  # a name a stand-in may have: a plain file name
 
 
 def files(programs: list[str], tr: str) -> dict[str, bytes]:
     """{path: bytes}, each executable: this stub at `<tr>/cli_stub.py` and a stand-in per program at
-    `<tr>/bin/<name>`. A name that is no plain program name gets none."""
+    `<tr>/bin/<name>`. On the host. A name that is no plain program name gets none, and neither does one of this
+    machine's own (`reach.LOCAL_PROGRAMS`: the harness, the shell and python3 these run on among them)."""
+    from .. import reach
+
     with open(__file__, "rb") as f:
         out = {f"{tr}/cli_stub.py": f.read()}
     for name in programs:
-        if PROGRAM.match(name):
+        if reach.PROGRAM.match(name) and name not in reach.LOCAL_PROGRAMS:
             out[f"{tr}/bin/{name}"] = f'#!/bin/sh\nexec python3 {tr}/cli_stub.py {name} "$@"\n'.encode()
     return out
 

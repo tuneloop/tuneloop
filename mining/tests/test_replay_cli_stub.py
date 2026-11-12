@@ -128,8 +128,9 @@ def test_with_no_environment_agent_a_call_runs_as_it_would_without_the_stand_in(
     assert (got.returncode, got.stderr) == (127, "kubectl: command not found\n")
 
 
-def test_a_name_that_is_no_plain_program_gets_no_stand_in():
-    assert set(cli_stub.files(["kubectl", "../x", "a b", "", "-rf"], "/tr")) == {"/tr/cli_stub.py", "/tr/bin/kubectl"}
+def test_a_name_that_is_no_plain_program_or_is_this_machine_s_own_gets_no_stand_in():
+    names = ["kubectl", "../x", "a b", "", "-rf", "claude", "python3", "sh", "git"]
+    assert set(cli_stub.files(names, "/tr")) == {"/tr/cli_stub.py", "/tr/bin/kubectl"}
 
 
 def test_the_wrapper_hands_every_argument_over_unchanged(tr):

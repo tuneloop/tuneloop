@@ -271,10 +271,16 @@ def file_access(call: Call, snap: Snapshot) -> tuple[bool, list[str]] | None:
 
 
 def captured(
-    calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict], writes: dict[str, bool], snap: Snapshot
+    calls: list[tuple[int | None, bool, Call]],
+    classes: dict[str, dict],
+    writes: dict[str, bool],
+    snap: Snapshot,
+    programs: dict[str, str] | None = None,
 ) -> list[CapturedCall]:
     """Calls to systems the sandbox lacks, from (turn, in_task, call) in order;
-    `classes` and `writes` are what classify-calls found. A file outside every
+    `classes` and `writes` are what classify-calls found, and `programs` the
+    ones it named for the organization, which the rules know beside their own
+    (AL-236). A call it classified keeps its finding. A file outside every
     checkout of `snap` is one such system per path (`file_access`).
 
     A replay refuses every write the candidate tries, so the world it meets is
@@ -288,30 +294,41 @@ def captured(
     rows = []
     for turn, in_task, call in calls:
         cmd = command_of(call)
-        ext = rules.outside(call.name, call.action, cmd)
-        if ext is None and (f := classes.get(call.id)) and f.get("outside", True) and f.get("kind", "none") != "none":
-            ext = External(f["kind"], f.get("what") or f["kind"], bool(f.get("write")))
+        f = classes.get(call.id)
+        if f and f.get("outside", True) and f.get("kind", "none") != "none":
+            # the model's, as one part; its programs, as it named them
+            ext, learned, named = External(f["kind"], f.get("what") or f["kind"], bool(f.get("write"))), None, f
+        else:
+            ext, learned, named = rules.outside(call.name, call.action, cmd, programs), programs, None
         files = file_access(call, snap) if ext is None else None
         if files:
             ext = External("outside-files", call.name, files[0])
         if ext is None or handles_credentials(call):
             continue  # not outside; or a recording that would carry credentials, which no task ships
         if files:
-            rows.append((turn, in_task, call, ext, files[0], [("outside-files", frozenset(map(_tilde, files[1])))]))
+            scopes = [("outside-files", frozenset(map(_tilde, files[1])))]
+            rows.append((turn, in_task, call, ext, files[0], scopes, []))
             continue
         # The model's judgment; else the rules', where they settle it (and so never
         # asked the model); else what the call's kind suggests.
-        settled = write_settled(call, ext)
-        write = writes[call.id] if call.id in writes else settled if settled is not None else write_guess(call, ext)
-        parts = written(call, ext) if write else [part for part, _ in reached(call, ext)]
-        rows.append((turn, in_task, call, parts[0], write, [_scope(part, call) for part in parts]))
+        settled = write_settled(call, ext, learned)
+        write = (
+            writes[call.id]
+            if call.id in writes
+            else settled
+            if settled is not None
+            else write_guess(call, ext, learned)
+        )
+        parts = written(call, ext, learned) if write else [part for part, _ in reached(call, ext, learned)]
+        ran = sorted(named.get("programs") or []) if named else programs_of(call, programs)
+        rows.append((turn, in_task, call, parts[0], write, [_scope(part, call) for part in parts], ran))
     changed: dict[str, list] = {}  # system -> the writes that changed it: (index, in_task, scope)
-    for i, (_, in_task, call, _, write, scopes) in enumerate(rows):
+    for i, (_, in_task, call, _, write, scopes, _) in enumerate(rows):
         if write and not call.is_error:
             for scope in scopes:
                 changed.setdefault(scope[0], []).append((i, in_task, scope))
     out = []
-    for i, (turn, in_task, call, ext, write, scopes) in enumerate(rows):
+    for i, (turn, in_task, call, ext, write, scopes, ran) in enumerate(rows):
         withheld = ""
         if not write:
             mine = sorted(
@@ -336,25 +353,26 @@ def captured(
                 call=rules.redact((command_of(call) or rules.as_json(call.input))[:300]),
                 result_chars=len(call.result or ""),
                 withheld=withheld,
-                programs=programs_of(call),
+                programs=ran,
             )
         )
     return out
 
 
-def programs_of(call: Call) -> list[str]:
+def programs_of(call: Call, programs: dict[str, str] | None = None) -> list[str]:
     """The outside programs a shell call ran: each of its simple commands, its command substitutions' too, whose
-    program the rules say reached outside the sandbox (`reach.NETWORK_BINARIES`), not just this machine. What runs
-    inside another program (`kubectl exec pod -- psql`) is that program's, not the sandbox's."""
+    program the rules say reached outside the sandbox (`reach.NETWORK_BINARIES`, and `programs`, the
+    organization's), not just this machine. What runs inside another program (`kubectl exec pod -- psql`) is that
+    program's, not the sandbox's."""
     if call.action != "shell":
         return []
-    cmd = command_of(call)
+    cmd, known = command_of(call), {**(programs or {}), **reach.NETWORK_BINARIES}
     return sorted(
         {
             part.detail
             for text in (cmd, *reach.substitutions(cmd))
-            for part, _ in reach.each(text)
-            if part.kind != "local" and part.detail in reach.NETWORK_BINARIES
+            for part, _ in reach.each(text, programs)
+            if part.kind != "local" and part.detail in known
         }
     )
 
@@ -389,10 +407,12 @@ def draft(
     present: Callable[[str, str], bool],
     classes: dict[str, dict],
     writes: dict[str, bool],
+    programs: dict[str, str] | None = None,
 ) -> TaskSpec:
     """The task's spec, from its session and its snapshot. `present` says
     whether a commit has a path; `classes` and `writes` are what
-    classify-calls found about the session's calls."""
+    classify-calls found about the session's calls, and `programs` the ones it
+    named for the organization (`db.org_programs`)."""
     turns = doc.turns(openings)
     span = doc.span(cand.agent_id, cand.first_request_id, cand.last_request_id, openings)
     if cand.agent_id == "main":
@@ -444,7 +464,7 @@ def draft(
         input=Input(message, [Issue(i.kind, rules.redact(i.detail)) for i in input_issues(text, snap, present)]),
         prefix=prefix,
         replay=script,
-        captured_calls=captured(calls, classes, writes, snap),
+        captured_calls=captured(calls, classes, writes, snap, programs),
         reference=reference,
         provenance=Provenance("draft", f"draft v{DRAFT_VERSION}"),
     )

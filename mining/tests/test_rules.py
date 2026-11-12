@@ -2,7 +2,8 @@
 
 import json
 
-from tuneloop_mining import rules
+from tuneloop_mining import reach, rules
+from tuneloop_mining.reach import External
 
 FAKE_KEY = "sk-ant-" + "a1B2c3D4e5F6g7H8i9J0kLmN"  # a made-up key shape, built so no scanner takes this file for one
 
@@ -73,3 +74,18 @@ def test_outside_systems_are_mcp_tools_the_web_and_network_commands():
     assert rules.outside("Bash", "shell", "git push origin main").kind == "github"
     assert rules.outside("Bash", "shell", "ls && git status") is None
     assert rules.outside("Read", "file_read", None) is None
+
+
+def test_a_program_the_organization_learned_reaches_outside_as_its_kind():
+    """AL-236: the seed list (`reach.NETWORK_BINARIES`) and what classify-calls named for the organization."""
+    learned = {"bq": "db", "xh": "http"}
+    assert rules.outside("Bash", "shell", "bq query 'select 1'") is None
+    assert rules.outside("Bash", "shell", "bq query 'select 1'", learned) == External("db", "bq", False)
+    assert rules.outside("Bash", "shell", "bq update ds.t --expiration 0", learned).write
+    assert rules.outside("Bash", "shell", "xh localhost:3000/health", learned).kind == "local"
+
+
+def test_a_loop_or_a_condition_runs_its_body_s_programs():
+    assert [e.detail for e, _ in reach.each("while true; do kubectl get pods; sleep 30; done")] == ["kubectl"]
+    assert [e.detail for e, _ in reach.each("if gh pr view 3; then echo y; fi")] == ["gh"]
+    assert [e.detail for e, _ in reach.each("! psql -h db.prod -c 'select 1'")] == ["psql"]

@@ -220,3 +220,41 @@ def test_a_codex_command_is_its_cmd():
 
     codex = Call("e1:0", "exec_command", "shell", {"cmd": "git push", "workdir": "/r"}, "", False, 1.0, None, 0)
     assert command_of(codex) == "git push"
+
+
+def test_a_program_the_rules_dont_know_goes_to_the_model_and_one_the_organization_learned_does_not():
+    """AL-236: an unknown CLI (`bq`, `snowsql`) is asked about once per call; one the organization's classified
+    calls already named reaches outside by the rules. Local tools, a shell's own words and the project's own
+    scripts are not asked about."""
+    calls = [
+        shell("bq query --nouse_legacy_sql 'select 1'", tid="bq"),
+        shell("snowsql -q 'select 1'", tid="snow"),
+        shell("rg -n foo src && make build | tail -3", tid="local"),
+        shell("./scripts/deploy.sh staging", tid="own"),
+        shell("for f in a b; do echo $f; done; export X=1; cd /tmp", tid="shell"),
+    ]
+    project = Project(PROJECT.roots, PROJECT.home, PROJECT.cwd, PROJECT.repo, programs={"snowsql": "db"})
+    got = [(c["call"].id, c["why"]) for c in candidates(calls, project)]
+    assert got == [("bq", "runs a program the rules don't know: bq")]
+
+
+def test_the_model_names_the_programs_a_call_reached_outside_through_as_the_call_shows_them():
+    calls = [
+        write("/Users/b/projects/aivue/watch.py", "import subprocess\nsubprocess.run(['kubectl', 'get', 'pods'])\n"),
+        shell("bq query 'select 1'", "1 row", tid="bq"),
+        shell("python3 watch.py", "api-1 Running", tid="py"),
+        shell("cat ~/.config/x.json", "{}", tid="cat"),
+    ]
+    finding = {"outside": True, "write": False, "what": "x", "why": "y"}
+    model = Scripted(
+        {
+            "calls": [
+                {"id": "bq", "kind": "db", **finding, "programs": ["bq", "gcloud"]},  # gcloud: not in the call
+                {"id": "py", "kind": "cloud", **finding, "programs": ["python3", "kubectl"]},  # python3: local
+                {"id": "cat", "kind": "outside-files", **finding, "programs": ["cat"]},  # a file read: no program
+            ]
+        }
+    )
+    got = classify(model, PROJECT, calls, classified=set(), judged=set())
+    assert {f["tool_id"]: f["programs"] for f in got.classes} == {"bq": ["bq"], "py": ["kubectl"], "cat": []}
+    assert "programs" in model.asked[0]["system"]
