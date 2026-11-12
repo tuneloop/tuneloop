@@ -18,6 +18,7 @@ as enterprise's recipe tags it.
 from __future__ import annotations
 
 import io
+import os
 import shlex
 import subprocess
 import tarfile
@@ -135,11 +136,13 @@ def needs_pack(mirror: Mirror, needs: list[str], have: list[str]) -> bytes:
     return pack.stdout
 
 
-def install_script(path: str, steps: list[str], started: float, tag: bool = True) -> str:
+def install_script(path: str, steps: list[str], started: float, tag: bool = True, inside: list[str] = ()) -> str:
     """The installs, each allowed to fail on its own, then `start` tagged at
     the tree they leave (a lockfile an install rewrote is part of the start,
     not of a task's work), the index put back at `base`. Not with `tag`
-    false (a worktree of the start's: its repo's tags are the start's)."""
+    false (a worktree of the start's: its repo's tags are the start's). The
+    checkouts `inside` its folder are left out of the tag: `git add -A`
+    would take each for an embedded repository."""
     q = shlex.quote
     lines = [f"{GIT_SYSTEM} || exit 96", f"cd {q(path)} || exit 97"]
     for i, step in enumerate(steps):
@@ -147,9 +150,12 @@ def install_script(path: str, steps: list[str], started: float, tag: bool = True
             f'( {step} ) > /tmp/install-{i}.log 2>&1 || echo "[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log)"'
         )
     when = int(started)
+    add = "git add -A"
+    if inside:
+        add += " -- . " + " ".join(q(f":(exclude,literal){os.path.relpath(p, path)}") for p in inside)
     if tag:
         lines.append(
-            f"cd {q(path)} && git add -A && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
+            f"cd {q(path)} && {add} && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
             "git commit -qm start --allow-empty --no-verify && git tag -f start && git reset -q base"
         )
     return "\n".join(lines)
@@ -213,9 +219,9 @@ def session_snapshot(
                 raise RuntimeError(f"the session snapshot's worktree {w.path} could not be made: {ran.stderr[-400:]}")
         env = {"HOME": start.home} if start.home else None
         for c, steps, data in built:
-            ran = box.exec(
-                install_script(c.path, steps, started, tag=data is not None), timeout=INSTALL_TIMEOUT, env=env
-            )
+            inside = [o.path for o, _, _ in built if o.path != c.path and o.path.startswith(c.path.rstrip("/") + "/")]
+            script = install_script(c.path, steps, started, tag=data is not None, inside=inside)
+            ran = box.exec(script, timeout=INSTALL_TIMEOUT, env=env)
             if ran.code != 0:
                 raise RuntimeError(
                     f"the session snapshot's setup failed in {c.path}: {(ran.stderr or ran.stdout)[-400:]}"

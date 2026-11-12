@@ -471,6 +471,11 @@ primary.
   `From …`) and no other, from a call that ran them in that folder alone. A
   folder's files are no evidence: any repo can hold a `README.md`. A push
   from a folder below the worktree's root takes that folder for its root.
+  One inside the start's checkout (Claude Code's `.claude/worktrees/<name>`)
+  counts only when a listing names it, since every folder there prints the
+  start's remote. The snapshot's `start` tag and the driver's trees of a
+  checkout leave out the worktrees inside it, which `git add -A` would take
+  for embedded repositories where the repo doesn't ignore them.
   It is on the branch git's own
   output first showed it had (the listing, or a `git status` there and
   nowhere else on its line), where that branch stood when the session
@@ -484,8 +489,9 @@ primary.
   `changes.py` finds the candidate's work there as a worktree of the home
   repo. Classify-calls' VERSION 3 asks every call again. One git showed no
   branch or commit of stays flagged `unmirrored_repo`.
-- **A worktree the session made** (`git worktree add ../x`) is its own: the
-  replay makes it as the session did, so it is neither laid in nor flagged.
+- **A worktree the session made** (`git worktree add ../x`, or Claude Code's
+  EnterWorktree) is its own: the replay makes it as the session did, so it
+  is neither laid in nor flagged.
   One the session used before its own add (removed and made again) was
   there at its start.
 - **Left as it was:** a second checkout of the start's own repo elsewhere

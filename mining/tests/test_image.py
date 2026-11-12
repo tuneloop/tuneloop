@@ -270,3 +270,32 @@ def test_a_session_snapshot_makes_each_worktree_of_the_start_from_its_checkout(t
         {"path": "/Users/b/r-fix", "repo": "acme/r", "commit": c["f6"]},
         {"path": "/Users/b/r-old", "repo": "acme/r", "commit": c["f1"]},
     ]
+
+
+def test_a_worktree_inside_the_start_checkout_is_left_out_of_the_starts_tag(tmp_path):
+    """A worktree an earlier session made inside the start's checkout (`.claude/worktrees/<name>`) is made there before
+    the start's installs, so tagging `start` leaves it out: `git add -A` would take it for an embedded repository."""
+    m, c = mirror(tmp_path)
+    fix = Checkout(
+        path="/Users/b/r/.claude/worktrees/fix",
+        cwd="/Users/b/r/.claude/worktrees/fix",
+        repo="acme/r",
+        commit=c["f6"],
+        branch="fix",
+        home="/Users/b",
+        how="fix when the session started",
+        guessed=True,
+        mirror=m,
+        worktree=True,
+    )
+    box = Recorded()
+
+    class Provider:
+        name = "recorded"
+
+        def start(self, image_ref, *, network=False, limits=None, labels=None):
+            return box
+
+    image.session_snapshot(Provider(), "base:1", start(m, c["m1"]), started=DAY(3), others=[fix])
+    (tag,) = [cmd for cmd in box.commands if "git tag -f start" in cmd]
+    assert "cd /Users/b/r && git add -A -- . ':(exclude,literal).claude/worktrees/fix' && " in tag, tag

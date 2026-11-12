@@ -62,8 +62,6 @@ _PUSH_FAILED = re.compile(r"^(?: ! \[(?:remote )?rejected\]|error: failed to pus
 _PUSH_UNSURE = {"--all", "--branches", "--mirror", "--tags", "--prune", "-n", "--dry-run"}
 _PUSH_TAKES_VALUE = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 _CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
-# Claude Code quotes both, curly (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
-_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
 # Where Claude Code's EnterWorktree branches from, by its default `worktree.baseRef: fresh`: origin/<default
 # branch>. The setting isn't on the wire; `head` (the local HEAD) is the driver's fallback when the ref is missing.
 _WORKTREE_BASE = "origin/HEAD"
@@ -227,7 +225,7 @@ def _step_of(call: Call, ctx: Context) -> dict:
         entered = call.input.get("path") if isinstance(call.input, dict) else None
         if isinstance(entered, str) and entered:  # one that exists (a `git worktree add` made it): moved into
             return {"kind": "worktree", "path": _abs(entered, ctx, call), "created": False}
-        m = _CREATED.search(call.result)
+        m = rules.WORKTREE_CREATED.search(call.result)
         return (
             {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True, "base": _WORKTREE_BASE}
             if m

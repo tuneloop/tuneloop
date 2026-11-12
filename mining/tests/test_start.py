@@ -410,3 +410,62 @@ def test_a_remote_printed_by_a_call_that_pushed_from_two_folders_ties_neither_to
     start = resolve(d, m, started=DAY(3))
     found = others(d, start, m, started=DAY(3))
     assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/router-x", "/Users/b/tools/cli"])
+
+
+NESTED = "/Users/b/router/.claude/worktrees/fix"
+
+
+def test_a_worktree_inside_the_start_checkout_that_a_listing_names_is_a_checkout_on_its_branch(mirrors):
+    """bb9e67ec's `git worktree list` named worktrees earlier sessions made inside the main checkout (Claude Code's
+    `.claude/worktrees/<name>`). One the session then worked in is a worktree of the start's, as a sibling is."""
+    m, commits = mirrors
+    fix = branched(m, "fix", days=(2,))
+    listing = f"/Users/b/router  {commits[0][:7]} [main]\n{NESTED}  {fix[0][:7]} [fix]\n"
+    d = started_in_router([shell_call("git worktree list", raw=listing), read_call(f"{NESTED}/crates/core/lib.rs")])
+    start = resolve(d, m, started=DAY(3))
+    found = others(d, start, m, started=DAY(3))
+    assert [(c.path, c.cwd, c.repo, c.branch, c.commit, c.worktree) for c in found.checkouts] == [
+        (NESTED, NESTED, "acme/router", "fix", fix[0], True)
+    ]
+    assert found.unmirrored == []
+
+
+def test_a_push_from_a_folder_inside_the_start_checkout_ties_no_worktree_to_it(mirrors):
+    """Every folder of the start's checkout pushes to the start repo's remote: inside it, only a listing tells a
+    worktree from a folder. (A checkout named unlike its repo, so that no folder below it is named like a mirror.)"""
+    m, commits = mirrors
+    branched(m, "fix", days=(2,))
+    inner = "/Users/b/work/rtr/.claude/worktrees/fix"
+    started = {"source": "codex_header", "cwd": "/Users/b/work/rtr", "remote": "git@github.com:acme/router.git"}
+    d = doc(
+        started | {"commit": commits[1]},
+        calls=[
+            shell_call(f"cd {inner} && git status && git push", raw="On branch fix\nTo github.com:acme/router.git\n")
+        ],
+    )
+    start = resolve(d, m, started=DAY(3))
+    assert start.path == "/Users/b/work/rtr"
+    found = others(d, start, m, started=DAY(3))
+    assert (found.checkouts, found.unmirrored) == ([], [])
+
+
+def test_a_worktree_enter_worktree_made_is_the_sessions_own_though_a_listing_names_it_after(mirrors):
+    """Claude Code's EnterWorktree makes `.claude/worktrees/<name>`, and the replay makes it again, as a `git worktree
+    add` of the session's: a listing that names it afterwards names no worktree that was there before."""
+    m, commits = mirrors
+    made = "/Users/b/router/.claude/worktrees/y"
+    entered = {
+        "id": "e",
+        "name": "EnterWorktree",
+        "action": "other",
+        "input": {"name": "y"},
+        "result": {"raw": f"Created worktree at “{made}” on branch “worktree-y”. The session is now working in it."},
+        "ts": "2026-10-29T10:00:00Z",
+    }
+    listing = f"/Users/b/router  {commits[0][:7]} [main]\n{made}  {commits[1][:7]} [worktree-y]\n"
+    d = started_in_router(
+        [entered, shell_call("git worktree list", raw=listing), read_call(f"{made}/crates/core/lib.rs")]
+    )
+    start = resolve(d, m, started=DAY(3))
+    found = others(d, start, m, started=DAY(3))
+    assert (found.checkouts, found.unmirrored) == ([], [])

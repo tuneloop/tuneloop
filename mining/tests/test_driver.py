@@ -916,6 +916,26 @@ def test_a_worktree_the_harness_made_is_where_the_task_works_and_what_its_refere
     assert [r["status"] for r in lines(out["log-task.jsonl"])[1:]] == ["ok"]
 
 
+def test_a_worktree_inside_a_checkout_that_doesnt_ignore_it_is_no_part_of_that_checkouts_work(drv, tmp_path):
+    """EnterWorktree under a `.claude/` the repo doesn't ignore (AL-230): the main checkout's tree leaves the worktree
+    out, as `git add -A` would take it for an embedded repository whose every commit is a change of the main
+    checkout's. The reference is the worktree's alone."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    wt = app / ".claude" / "worktrees" / "fix"
+    checkouts = [checkout(app, reset_to=first)]
+    before = numbered(
+        {"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "worktree-fix", "created": True}
+    )
+    after = json.loads(drive(root, plan(app, before, checkouts))["before.json"])
+    task = numbered(
+        {"kind": "edit", "tool": "Edit", "path": str(wt / "a.py"), "old": "x = 1", "new": "x = 2"},
+        sh(f"cd {wt} && git commit -qam fix"),
+    )
+    out = task_phase(root, after, task, checkouts)
+    assert [p["checkout"] for p in labels(out)] == [str(wt)]
+
+
 def test_a_worktree_a_command_made_is_found_and_the_task_working_there_is_diffed_there(drv, tmp_path):
     root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-wt"
     first = make_repo(app, {"a.py": "x = 1\n"})

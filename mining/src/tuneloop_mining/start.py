@@ -26,13 +26,14 @@ reads stay reads of files outside the checkouts.
 
 Unless it is a worktree of the start's own repo, made before the session (a
 sibling such as `../repo-x`, which a developer works in from the main
-checkout): one a `git worktree list` of the start's checkout names, or one
+checkout, or one inside it such as Claude Code's `.claude/worktrees/<name>`):
+one a `git worktree list` of the start's checkout names, or one outside it
 whose `git push` or `git fetch` printed the start repo's remote. A folder's
 files are no evidence: any repo can hold a `README.md`. It is a checkout too
 (`worktree`), made from the start's in the snapshot, on the branch git's own
 output showed it had (the listing, a `git status` there), where that branch
 stood when the session started. A folder the session's own `git worktree add`
-made is neither: the replay makes it as the session did.
+or EnterWorktree made is neither: the replay makes it as the session did.
 """
 
 from __future__ import annotations
@@ -187,6 +188,9 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
         gits += [(k, d) for what, d in went if what.startswith("git")]
         for d in rules.worktree_adds(cmd, here, start.home):
             adds.setdefault(d, k)
+        if c.name == "EnterWorktree" and not c.is_error and (m := rules.WORKTREE_CREATED.search(c.result or "")):
+            if made := _absolute(m.group(1), start.home):
+                adds.setdefault(made, k)
     named = [(k, a) for k, p in named if (a := _absolute(p, start.home))]
     gits = [(k, a) for k, d in gits if (a := _absolute(d, start.home))]
     paths = [p for p in dict.fromkeys(p for _, p in named) if not _under(p, start.path)]
@@ -250,9 +254,11 @@ def _worktrees(
     doc: Document, start: Checkout, mirrors: Mirrors, started: float, named, gits, adds, homes
 ) -> tuple[list[Checkout], list[str]]:
     """(the worktrees of the start's repo that were there when the session began and that it used, the folders its
-    own `git worktree add`s made). A folder is such a worktree when a `git worktree list` of the start's checkout
-    names it, or when a push or fetch there printed the start repo's remote (`_remoted`). One a `git
-    worktree add` made is the session's own, unless the session used it before (removed and made again). Each is on
+    own `git worktree add`s and EnterWorktrees made). A folder is such a worktree when a `git worktree list` of the
+    start's checkout names it, a sibling or one inside the start's checkout (Claude Code's `.claude/worktrees/<name>`),
+    or when a push or fetch there printed the start repo's remote (`_remoted`), outside the start's checkout only:
+    every folder inside it prints that remote. One the session made is its own, unless the session used it before
+    (removed and made again). Each is on
     the branch git's own output first showed it had (`_shown`), where that branch stood when the session started, else
     at the commit the listing showed; one git showed nothing of, or at a commit no mirror holds, is none."""
     used = [*named, *gits]
@@ -262,8 +268,12 @@ def _worktrees(
 
     made = sorted(d for d, k in adds.items() if (u := first_use(d)) is None or u >= k)
     taken = [*homes, *made]
-    free = lambda d: not any(_under(d, h) or _under(h, d) for h in taken)  # noqa: E731
-    roots = [p for p in _listed(doc, start) if free(p) and first_use(p) is not None]
+
+    def free(d: str, inside_start: bool = False) -> bool:
+        """Neither in nor around a checkout or a folder the session made, though in the start's with `inside_start`."""
+        return not any(_under(h, d) or (_under(d, h) and not (inside_start and h == start.path)) for h in taken)
+
+    roots = [p for p in _listed(doc, start) if free(p, inside_start=True) and first_use(p) is not None]
     for d in sorted(_remoted(doc, start)):  # a folder before those below it
         if (
             start.home

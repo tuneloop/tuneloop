@@ -298,11 +298,13 @@ def test_a_whole_sessions_reference_is_what_its_calls_changed_where_they_made_it
     assert got["summary"]["steps"] == {"before": 0, "task": 4}
 
 
-def test_a_session_that_worked_in_a_sibling_worktree_made_before_it_has_its_reference_there(tmp_path, base_image):
+@pytest.mark.parametrize("wt", ["/home/dev/router-b", "/home/dev/router/.claude/worktrees/b"])
+def test_a_session_that_worked_in_a_worktree_made_before_it_has_its_reference_there(tmp_path, base_image, wt):
     """AL-230, 26abd7a1 (PR #141): the session started in the main checkout and worked in a sibling worktree an
-    earlier session made, on branch `b` (the main checkout's `git worktree list` says so). The snapshot has it, made
-    from the start's checkout on `b` where it stood when the session started; the session's edit and commit there
-    land in it, the reference is a patch of `b`, and nothing is flagged."""
+    earlier session made, on branch `b` (the main checkout's `git worktree list` says so); or in one inside the main
+    checkout, as Claude Code makes them, which this repo doesn't ignore. The snapshot has it, made from the start's
+    checkout on `b` where it stood when the session started; the session's edit and commit there land in it, the
+    reference is a patch of `b` alone, and nothing is flagged."""
     from tuneloop_mining.blobs import LocalBlobs
     from tuneloop_mining.sandbox import provider_for
     from tuneloop_mining.start import others
@@ -323,7 +325,7 @@ def test_a_session_that_worked_in_a_sibling_worktree_made_before_it_has_its_refe
     (tmp_path / "m" / "o1" / "acme").mkdir(parents=True)
     git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
 
-    home, wt = "/home/dev/router", "/home/dev/router-b"
+    home = "/home/dev/router"
     listing = f"{home}  {commit[:7]} [main]\n{wt}  {on_b[:7]} [b]\n"
 
     def call(id, second, name, action, inp, raw="ok"):

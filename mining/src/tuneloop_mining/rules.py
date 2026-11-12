@@ -125,6 +125,10 @@ _ASKS_FOR_TOKENS = re.compile(
 )
 _MCP_LOCAL = ("mcp__node_repl__",)
 
+# What Claude Code's EnterWorktree says when it made a worktree: its folder and branch. Claude Code quotes both, curly
+# (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
+WORKTREE_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
+
 
 _GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 
