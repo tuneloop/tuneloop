@@ -115,7 +115,8 @@ def test_every_file_of_the_drivers_own_is_under_its_root(drv, tmp_path):
     root = str(tmp_path / "rerun")
     assert drv.WORK == root
     assert {
-        name: getattr(drv, name) for name in ("PLAN", "OUT", "IDX", "CWD_FILE", "SCRIPT", "SHIMS", "ASIDE", "STDOUT")
+        name: getattr(drv, name)
+        for name in ("PLAN", "OUT", "IDX", "CWD_FILE", "SCRIPT", "SHIMS", "ASIDE", "PUSHED", "STDOUT")
     } == {
         "PLAN": f"{root}/plan.json",
         "OUT": f"{root}/out",
@@ -124,6 +125,7 @@ def test_every_file_of_the_drivers_own_is_under_its_root(drv, tmp_path):
         "SCRIPT": f"{root}/cmd.sh",
         "SHIMS": f"{root}/shims",
         "ASIDE": f"{root}/aside",
+        "PUSHED": f"{root}/pushed",
         "STDOUT": f"{root}/stdout",
     }
 
@@ -453,6 +455,7 @@ def test_an_offline_push_moves_origin_to_what_was_pushed_and_sets_the_upstream(d
     assert git(app, "rev-parse", "origin/fix") == git(app, "rev-parse", "fix"), "a bare push: the branch's upstream"
     refs = git(app, "for-each-ref", "--format=%(refname)", "refs/remotes").split()
     assert refs == ["refs/remotes/origin/fix", "refs/remotes/origin/other"], "gone removed, no branch for the tag"
+    assert drv.pushed_as() == {(os.path.realpath(app / ".git"), "fix"): ["fix", "other"]}, "each branch pushed, once"
 
 
 def test_a_commit_that_left_the_recorded_tree_takes_the_recorded_commits_place(drv, tmp_path, shell):
@@ -1363,6 +1366,34 @@ def test_every_checkout_the_task_changed_has_a_patch_of_its_own_labelled_by_wher
     assert fix == out["reference.patch"]
     assert "-x = 1\n+x = 3\n" in fix and "+c = 1\n" in fix
     assert "-x = 1\n+x = 2\n" in main and "c.py" not in main
+
+
+def test_each_branchs_patch_names_what_the_run_pushed_it_as(drv, tmp_path):
+    """AL-229, 0b3d2720 (PR #81): EnterWorktree's branch `worktree-deepseek-provider` was pushed with `git push -u
+    origin worktree-deepseek-provider:deepseek-provider`, and GitHub has only the remote name. Each patch is
+    labelled with the origin branches its branch was pushed to, however the push named them: a refspec, its
+    upstream (a bare push), HEAD. One never pushed has none, and a deleted remote branch is nobody's."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    wt = app / ".claude" / "worktrees" / "x"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude/\n"})
+    git(app, "update-ref", "refs/remotes/origin/gone", first)
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    task = numbered(
+        sh(f"git worktree add -q -b worktree-x {wt}"),
+        sh(f"cd {wt} && echo x > x.py && git add -A && git commit -qm x && __tr_pushed -u worktree-x:x"),
+        sh(f"cd {wt} && echo more >> x.py && git commit -qam more && __tr_pushed"),
+        sh(
+            f"cd {app} && git switch -q -c y && echo y > y.py && git add -A && git commit -qm y && __tr_pushed HEAD:y-pr"
+        ),
+        sh(f"cd {app} && git switch -q -c z && echo z > z.py && git add -A && git commit -qm z && __tr_pushed -d gone"),
+    )
+    out = task_phase(root, after, task, checkouts)
+    assert [(p["branch"], p["pushed"]) for p in json.loads(out["task.json"])["patches"]] == [
+        ("worktree-x", ["x"]),
+        ("z", []),
+        ("y", ["y-pr"]),
+    ]
 
 
 def test_a_script_reading_another_repo_runs_and_each_repos_patch_is_labelled_with_its_repo(drv, tmp_path):

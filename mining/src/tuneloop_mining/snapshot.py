@@ -228,13 +228,14 @@ def coverage(mirror, patches: list[dict], started: int | None, ended: int | None
     """How much of what a session's branches changed on GitHub its reference holds: the other way from `evidence`,
     so a reference that lost most of the work shows (4f88c181 kept #138's second commit only, and landed 1.0).
 
-    For each branch a reference patch is of (but the default branch, which holds everyone's merges): the branch as
-    GitHub had it when the session ended (`tips_at`), and the commits on its first-parent line from the session's
-    time (since an hour before it began), down to the default branch's own first-parent line. Each run of them
-    between merges is diffed whole, from the merge below it (a merge brings in someone else's work) or from the
-    parent of its oldest; a line two branches share (stacked) counts once. `patches`: [{branch, patch}]. {kept: the
-    share of those changed lines the patches hold, lines, branches: {name: lines}}; `kept` None, with why, when
-    there is nothing to compare."""
+    For each branch a reference patch is of, by the names the session pushed it as (`pushed`: EnterWorktree's
+    `worktree-x` is often pushed as `x`, AL-229), else its own (but the default branch, which holds everyone's
+    merges): the branch as GitHub had it when the session ended (`tips_at`), and the commits on its first-parent
+    line from the session's time (since an hour before it began), down to the default branch's own first-parent
+    line. Each run of them between merges is diffed whole, from the merge below it (a merge brings in someone
+    else's work) or from the parent of its oldest; a line two branches share (stacked) counts once. `patches`:
+    [{branch, pushed, patch}]. {kept: the share of those changed lines the patches hold, lines, branches: {GitHub's
+    name: lines}}; `kept` None, with why, when there is nothing to compare."""
     if mirror is None or not started or not ended:
         return {"kept": None, "why": "no repo or times"}
     from .image import tips_at  # image builds checkouts from mirrors; snapshot reads what came out
@@ -244,7 +245,8 @@ def coverage(mirror, patches: list[dict], started: int | None, ended: int | None
     line = set(mirror.git("rev-list", "--first-parent", f"--since={started - 86400}", main).split()) if main else set()
     theirs: dict[str, Counter] = {}
     per = {}
-    for name in sorted({p["branch"] for p in patches if p.get("branch")} - {default}):
+    names = {n for p in patches for n in (p.get("pushed") or [p.get("branch")]) if n}
+    for name in sorted(names - {default}):
         if not (tip := tips.get(name)):
             continue
         runs, top, oldest = [], None, None
@@ -384,7 +386,7 @@ def _start_check(recs: list[dict], homes: list[str]) -> tuple[list[dict], list[s
 
 _FLAG_STEPS = 12  # the steps a flag lists, at most
 _WRITES = ("edit", "write", "patch", "program")
-_LABEL = ("repo", "checkout", "branch", "from", "base", "files")
+_LABEL = ("repo", "checkout", "branch", "pushed", "from", "base", "files")
 
 
 # What git says of a ref it doesn't have (2.39), by the commands that say it: `missing_refs` reads the name.
