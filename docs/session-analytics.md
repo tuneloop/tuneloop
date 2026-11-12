@@ -138,7 +138,13 @@ records sessions from the day it's installed.
   `curl`, with no `jq`. It sends:
   - the same fields as Codex's `workspaces`: `remote_urls`, the full HEAD SHA,
     and a dirty flag;
-  - the git root and every worktree path;
+  - the git root;
+  - every worktree of the repo, as `git worktree list --porcelain` prints
+    it: each one's path, full HEAD SHA, and branch (none for a detached
+    HEAD), siblings (`../repo-x`) and ones inside the checkout
+    (`.claude/worktrees/<name>`) alike;
+  - for each worktree besides the session's own, a dirty flag and its `git
+    diff HEAD`, under the same cap and secret rule as the start's;
   - the branch;
   - the repo-local `git config user.email`;
   - `git diff HEAD`, size-capped, skipping files named like secrets (the rule
@@ -148,10 +154,22 @@ records sessions from the day it's installed.
   event, so a resumed session gets its new state.
 - **Codex rows** are written into the same table from the first user turn's
   `x-codex-turn-metadata.workspaces`. Then the readers see one shape.
+- **Mining's worktrees come from the row first** (`start.others`, AL-230).
+  A session may work in a worktree an earlier session made. Without the row,
+  mining infers it from the session's own `git worktree list` output and from
+  the remote its pushes print, which misses one the session never listed or
+  pushed from, and takes a branch's commit from GitHub, not the worktree's
+  own HEAD. The row says which worktrees were there and where each stood. The
+  session's calls still decide which ones it used, and the inference stays
+  for sessions without a row (Codex's `workspaces` names only its own roots,
+  and opencode and pi send nothing).
 - **Exit:**
   - A Claude Code session started through the gateway with the hook gets a
     `session_context` row whose SHA equals `git rev-parse HEAD`, and whose diff
     applies cleanly to that commit.
+  - One started in a checkout with other worktrees lists each with the path,
+    HEAD and branch `git worktree list --porcelain` shows, and each dirty
+    one's diff applies cleanly to its HEAD.
   - A Codex session gets a row from its header, with the same remote and SHA.
   - A session without the hook gets no row, and nothing downstream fails.
 

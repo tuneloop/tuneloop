@@ -296,3 +296,91 @@ def test_a_whole_sessions_reference_is_what_its_calls_changed_where_they_made_it
     assert "-x = 1\n+x = 3\n" in fix and "+b = 1\n" in fix and "+x = 2" not in fix, fix
     assert "-x = 1\n+x = 2\n" in main and "b.py" not in main, main
     assert got["summary"]["steps"] == {"before": 0, "task": 4}
+
+
+@pytest.mark.parametrize("wt", ["/home/dev/router-b", "/home/dev/router/.claude/worktrees/b"])
+def test_a_session_that_worked_in_a_worktree_made_before_it_has_its_reference_there(tmp_path, base_image, wt):
+    """AL-230, 26abd7a1 (PR #141): the session started in the main checkout and worked in a sibling worktree an
+    earlier session made, on branch `b` (the main checkout's `git worktree list` says so); or in one inside the main
+    checkout, as Claude Code makes them, which this repo doesn't ignore. The snapshot has it, made from the start's
+    checkout on `b` where it stood when the session started; the session's edit and commit there land in it, the
+    reference is a patch of `b` alone, and nothing is flagged."""
+    from tuneloop_mining.blobs import LocalBlobs
+    from tuneloop_mining.sandbox import provider_for
+    from tuneloop_mining.start import others
+    from tuneloop_mining.study import prep
+
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "a.py").write_text("x = 1\n")
+    git(work, "add", "-A")
+    git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "one")
+    commit = git(work, "rev-parse", "HEAD")
+    git(work, "checkout", "-q", "-b", "b")
+    (work / "a.py").write_text("x = 'b'\n")
+    git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "on b")
+    on_b = git(work, "rev-parse", "HEAD")
+    git(work, "checkout", "-q", "main")
+    (tmp_path / "m" / "o1" / "acme").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
+
+    home = "/home/dev/router"
+    listing = f"{home}  {commit[:7]} [main]\n{wt}  {on_b[:7]} [b]\n"
+
+    def call(id, second, name, action, inp, raw="ok"):
+        return {"id": id, "name": name, "action": action, "input": inp, "result": {"raw": raw}, "ts": at(second)}
+
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s1",
+            "startedAt": at(0),
+            "project": {"cwd": home},
+            "git": {"start": {"source": "claude_code_git_status", "cwd": home, "branch": "main", "commit": commit[:7]}},
+            "events": [
+                {"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
+                *(
+                    {"kind": "assistant", "ts": at(s), "blocks": [{"type": "tool_use", "id": c}]}
+                    for c, s in (("c1", 2), ("c2", 3), ("c3", 4))
+                ),
+            ],
+            "toolCalls": [
+                call("c1", 2, "Bash", "shell", {"command": f"cd {home} && git worktree list"}, listing),
+                call(
+                    "c2",
+                    3,
+                    "Edit",
+                    "file_write",
+                    {"file_path": f"{wt}/a.py", "old_string": "x = 'b'", "new_string": "x = 'edited'"},
+                ),
+                call("c3", 4, "Bash", "shell", {"command": f"cd {wt} && git commit -qam edit"}, ""),
+            ],
+        }
+    )
+    openings = {"r1"}
+    mirrors = Mirrors(tmp_path / "m", "o1")
+    start = resolve(doc, mirrors, started=1761730000)
+    found = others(doc, start, mirrors, started=1761730000)
+    assert [(c.path, c.branch, c.commit, c.worktree) for c in found.checkouts] == [(wt, "b", on_b, True)]
+    provider = provider_for("docker")
+    session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000, others=found.checkouts)
+    blobs = LocalBlobs(tmp_path / "blobs")
+
+    got = prep.reference(
+        doc,
+        prep.candidate(doc, openings, "s1"),
+        openings,
+        start,
+        provider,
+        session_ref,
+        [start.commit],
+        blobs,
+        others=found,
+    )
+    assert got["flags"] == [], got["flags"]
+    assert [{k: p[k] for k in ("checkout", "branch", "from", "base", "files")} for p in got["patches"]] == [
+        {"checkout": wt, "branch": "b", "from": "start", "base": on_b, "files": ["a.py"]},
+    ]
+    (patch,) = (blobs.get(p["patch_blob"]).decode() for p in got["patches"])
+    assert "-x = 'b'\n+x = 'edited'\n" in patch, patch

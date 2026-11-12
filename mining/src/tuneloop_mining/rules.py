@@ -125,6 +125,10 @@ _ASKS_FOR_TOKENS = re.compile(
 )
 _MCP_LOCAL = ("mcp__node_repl__",)
 
+# What Claude Code's EnterWorktree says when it made a worktree: its folder and branch. Claude Code quotes both, curly
+# (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
+WORKTREE_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
+
 
 _GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 
@@ -133,19 +137,42 @@ def folders(cmd: str, here: str, home: str | None = None) -> list[tuple[str, str
     """Where a shell line goes, in order: `("cd", folder)` for each `cd` or `pushd`, and `("git <subcommand>",
     folder)` for each git command, at the folder it runs in (its own `-C`s). Each is resolved from where the one
     before it went, from `here`: `~` and `$HOME` are `home`, a relative path is from there."""
+    return [(what, at) for what, at, _ in _went(cmd, here, home)]
+
+
+def _went(cmd: str, here: str, home: str | None) -> list[tuple[str, str, list[str]]]:
+    """`folders`, with each git command's words after its subcommand."""
     out = []
     for seg in segments(cmd):
         w = words(seg)
         if w[:1] in (["cd"], ["pushd"]) and len(w) > 1 and w[1] != "-":
             here = _resolved(w[1], here, home)
-            out.append(("cd", here))
+            out.append(("cd", here, []))
         elif w[:1] == ["git"]:
             at, i = here, 1
             while i < len(w) and w[i].startswith("-"):
                 if w[i] == "-C" and i + 1 < len(w):
                     at = _resolved(w[i + 1], at, home)
                 i += 2 if w[i] in _GIT_TAKES_VALUE else 1
-            out.append((f"git {w[i] if i < len(w) else ''}".strip(), at))
+            out.append((f"git {w[i] if i < len(w) else ''}".strip(), at, w[i + 1 :]))
+    return out
+
+
+def worktree_adds(cmd: str, here: str, home: str | None = None) -> list[str]:
+    """The folders a shell line's `git worktree add`s make, each resolved from where its git runs (`folders`)."""
+    out = []
+    for what, at, args in _went(cmd, here, home):
+        if what != "git worktree" or args[:1] != ["add"]:
+            continue
+        rest, positional = args[1:], []
+        while rest:
+            x, rest = rest[0], rest[1:]
+            if x in ("-b", "-B", "--reason"):
+                rest = rest[1:]
+            elif not x.startswith("-"):
+                positional.append(x)
+        if positional:
+            out.append(_resolved(positional[0], at, home))
     return out
 
 

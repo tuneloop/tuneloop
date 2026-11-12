@@ -37,8 +37,8 @@ from .reach import External, each, runs_code
 from .session import Call, applied, command_of, path_of
 
 # 2: a session's other mirrored repos are checkouts of its sandbox (AL-223), so a call reading one is no longer
-# outside: every call is asked again.
-VERSION = 2
+# outside: every call is asked again. 3: so are the worktrees of the start's repo it worked in (AL-230).
+VERSION = 3
 WRITE_VERSION = 1
 BATCH = 10  # calls per question
 CLIP_COMMAND, CLIP_SCRIPT, CLIP_OUT = 6000, 8000, 2500

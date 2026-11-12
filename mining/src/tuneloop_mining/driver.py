@@ -281,8 +281,13 @@ class Trees:
         return {**os.environ, "GIT_INDEX_FILE": os.path.join(IDX, re.sub(r"\W", "_", root))}
 
     def tree(self, root):
+        """`root`'s tree as it stands, without the checkouts inside it (a worktree under a `.claude/` the repo doesn't
+        ignore), which `git add -A` would take for embedded repositories: each is its own checkout's work."""
         env = self.env(root)
-        git(root, "add", "-A", env=env)
+        inside = [os.path.relpath(r, root) for r in self.roots if r != root and r.startswith(root.rstrip("/") + "/")]
+        if inside:  # one taken before it was found as a checkout goes, too
+            git(root, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *inside, env=env)
+        git(root, "add", "-A", "--", ".", *(f":(exclude,literal){r}" for r in inside), env=env)
         return git(root, "write-tree", env=env).stdout.strip()
 
     def changed(self):

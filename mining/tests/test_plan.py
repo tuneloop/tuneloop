@@ -1138,3 +1138,55 @@ def test_a_fetch_is_left_out_by_where_it_runs_not_by_the_paths_its_line_names(tm
     assert [s["kind"] for s in p["task"]] == ["shell", "skip", "skip"]
     assert p["task"][0].get("fetch") is True and "cp /Users/b/projects/w/a.py a.py" in p["task"][0]["command"]
     assert [c["why"] for c in p["skipped"]] == ["a fetch, pull or push in acme/w, another repo"] * 2
+
+
+def test_a_push_from_a_worktree_of_the_start_repo_is_taken_offline_as_the_starts_is(tmp_path):
+    """AL-230, 26abd7a1: the session pushed its branch from the sibling worktree it worked in (`cd ../r-x && git push
+    -u origin x`). That worktree is the start's repo (`Checkout.worktree`), whose mirror the offline push moves, so the
+    push is no other repo's to leave out; the plan resets the worktree to its commit as it does another checkout."""
+    repo, commits = tiny_repo(tmp_path)
+    iso = lambda day: datetime.fromtimestamp(DAY(day), UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")  # noqa: E731
+    pushed = "To github.com:acme/r.git\n * [new branch]      x -> x\nbranch 'x' set up to track 'origin/x'.\n"
+    calls = [
+        {"id": "c1", "name": "Bash", "action": "shell", "input": {"command": "cd ../r-x && git push -u origin x"}}
+        | {"result": {"raw": pushed}, "ts": iso(6)}
+    ]
+    doc = Document(
+        {
+            "source": "claude-code",
+            "sessionId": "s",
+            "startedAt": iso(6),
+            "git": {},
+            "project": {},
+            "events": [{"kind": "user", "requestId": "r1", "ts": iso(6), "blocks": []}]
+            + [{"kind": "assistant", "ts": c["ts"], "blocks": [{"type": "tool_use", "id": c["id"]}]} for c in calls],
+            "toolCalls": calls,
+        }
+    )
+    start = Checkout(
+        path="/Users/b/projects/r", cwd="/Users/b/projects/r", repo="acme/r", commit=commits[2], branch="main", home=None, how="t", guessed=False,
+        mirror=repo,
+    )  # fmt: skip
+    worktree = Checkout(
+        path="/Users/b/projects/r-x",
+        cwd="/Users/b/projects/r-x",
+        repo="acme/r",
+        commit=commits[1],
+        branch="x",
+        home=None,
+        how="x when the session started",
+        guessed=True,
+        mirror=repo,
+        worktree=True,
+    )
+    p = plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), start, skip=True, reference=True, others=[worktree])
+    assert p["checkouts"][1] == {
+        "path": "/Users/b/projects/r-x",
+        "repo": "acme/r",
+        "remove": False,
+        "reset_to": commits[1],
+        "empty": False,
+    }
+    assert [s["kind"] for s in p["task"]] == ["shell"]
+    assert plan.OFFLINE_PUSH in p["task"][0]["command"], p["task"][0]["command"]
+    assert p["skipped"] == []

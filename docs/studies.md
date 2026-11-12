@@ -462,6 +462,38 @@ primary.
   `cd <dir> && git …`, a Codex `workdir`), since a plain read doesn't say a
   folder is a repo, and scratch space (`/tmp`) is no developer's repo. Its
   reads stay outside-file reads, as before.
+- **A worktree of the start's own repo, made before the session** (AL-230),
+  is a checkout too: a sibling such as `../repo-x` that the developer works
+  in from the main checkout (26abd7a1 did all of PR #141 in one an earlier
+  session made). It is a folder a `git worktree list` of the start's checkout
+  names, or one below the home folder where a `git push`, `git fetch` or
+  `git pull` printed the start repo's remote (`To github.com:org/repo.git`,
+  `From …`) and no other, from a call that ran them in that folder alone. A
+  folder's files are no evidence: any repo can hold a `README.md`. A push
+  from a folder below the worktree's root takes that folder for its root.
+  One inside the start's checkout (Claude Code's `.claude/worktrees/<name>`)
+  counts only when a listing names it, since every folder there prints the
+  start's remote. The snapshot's `start` tag and the driver's trees of a
+  checkout leave out the worktrees inside it, which `git add -A` would take
+  for embedded repositories where the repo doesn't ignore them.
+  It is on the branch git's own
+  output first showed it had (the listing, or a `git status` there and
+  nowhere else on its line), where that branch stood when the session
+  started; else at the commit the listing showed (a detached HEAD, or a
+  branch GitHub never had by that name). Then `plan.anchored`, as for
+  another repo. The snapshot makes it from the start's checkout once that is
+  in (`git worktree add -B <branch>`, `--detach` without one) and installs
+  it, but tags nothing there: a repo's worktrees share their tags. The plan
+  resets it like any checkout, and its fetches and pushes are the start
+  repo's, taken offline. A run's sandbox lists it with the start's repo, and
+  `changes.py` finds the candidate's work there as a worktree of the home
+  repo. Classify-calls' VERSION 3 asks every call again. One git showed no
+  branch or commit of stays flagged `unmirrored_repo`.
+- **A worktree the session made** (`git worktree add ../x`, or Claude Code's
+  EnterWorktree) is its own: the replay makes it as the session did, so it
+  is neither laid in nor flagged.
+  One the session used before its own add (removed and made again) was
+  there at its start.
 - **Left as it was:** a second checkout of the start's own repo elsewhere
   (a folder named like it outside its root) is no other repo.
 - **Known gap: classify-calls' cache is shared with task mining**
