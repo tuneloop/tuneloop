@@ -26,8 +26,9 @@ reads stay reads of files outside the checkouts.
 
 Unless it is a worktree of the start's own repo, made before the session (a
 sibling such as `../repo-x`, which a developer works in from the main
-checkout): one a `git worktree list` of the start's checkout names, or one the
-session ran git in that holds the start repo's files. It is a checkout too
+checkout): one a `git worktree list` of the start's checkout names, or one
+whose `git push` or `git fetch` printed the start repo's remote. A folder's
+files are no evidence: any repo can hold a `README.md`. It is a checkout too
 (`worktree`), made from the start's in the snapshot, on the branch git's own
 output showed it had (the listing, a `git status` there), where that branch
 stood when the session started. A folder the session's own `git worktree add`
@@ -220,7 +221,7 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
                 )
             )
     homes = [start.path, *(c.path for c in checkouts)]
-    worktrees, made = _worktrees(doc, start, mirrors, started, named, gits, adds, homes, paths)
+    worktrees, made = _worktrees(doc, start, mirrors, started, named, gits, adds, homes)
     homes += [w.path for w in worktrees] + made
     unmirrored = sorted(
         {
@@ -240,14 +241,17 @@ _LISTED = re.compile(r"^(/.*?)\s+([0-9a-f]{7,40}) (?:\[([^\]\n]+)\]|\(detached H
 _ON_BRANCH = re.compile(r"^On branch (\S+)$", re.M)
 _SHORT_BRANCH = re.compile(r"^## (\S+?)(?:\.\.\.\S+)?(?: \[[^\]\n]*\])?$", re.M)
 _STATUS_SHOWS_BRANCH = re.compile(r"\bgit\b[^;&|\n]*\sstatus\b[^;&|\n]*\s(?:-[a-z]*b[a-z]*|--branch)\b")
+# The remote a `git push` sent to (`To <remote>`), or a `git fetch` or `git pull` read from (`From <remote>`).
+_REMOTE_LINE = re.compile(r"^(?:To|From) (\S+)$", re.M)
+_TALKS_TO_A_REMOTE = {"git push", "git fetch", "git pull"}
 
 
 def _worktrees(
-    doc: Document, start: Checkout, mirrors: Mirrors, started: float, named, gits, adds, homes, paths
+    doc: Document, start: Checkout, mirrors: Mirrors, started: float, named, gits, adds, homes
 ) -> tuple[list[Checkout], list[str]]:
     """(the worktrees of the start's repo that were there when the session began and that it used, the folders its
     own `git worktree add`s made). A folder is such a worktree when a `git worktree list` of the start's checkout
-    names it, or when git ran in it, or below it, and it holds the start repo's files (`_worktree_root`). One a `git
+    names it, or when a push or fetch there printed the start repo's remote (`_remoted`). One a `git
     worktree add` made is the session's own, unless the session used it before (removed and made again). Each is on
     the branch git's own output first showed it had (`_shown`), where that branch stood when the session started, else
     at the commit the listing showed; one git showed nothing of, or at a commit no mirror holds, is none."""
@@ -260,17 +264,15 @@ def _worktrees(
     taken = [*homes, *made]
     free = lambda d: not any(_under(d, h) or _under(h, d) for h in taken)  # noqa: E731
     roots = [p for p in _listed(doc, start) if free(p) and first_use(p) is not None]
-    for d in dict.fromkeys(d for _, d in gits):
+    for d in sorted(_remoted(doc, start)):  # a folder before those below it
         if (
             start.home
             and home_of(d) == start.home
             and free(d)
             and not any(_under(d, r) for r in roots)
             and _repo_folder(d, start.home, mirrors) is None
-            and (r := _worktree_root(d, paths, start))
-            and free(r)
         ):
-            roots.append(r)
+            roots.append(d)
     shown = _shown(doc, start, roots)
     out = []
     for root in sorted(roots):
@@ -313,16 +315,22 @@ def _listed(doc: Document, start: Checkout) -> list[str]:
     return list(dict.fromkeys(p for c in doc.calls for p in _listing(c, start) if p != start.path))
 
 
-def _worktree_root(d: str, paths: list[str], start: Checkout) -> str | None:
-    """The folder at or above `d`, below the home folder, that holds the most of what the session named in it (and
-    `d` itself) as the start's repo does at the start's commit; None when it holds none of it."""
-    best, score, at = None, 0, d
-    while at != start.home and _under(at, start.home):
-        rels = [p[len(at) + 1 :] for p in paths if p.startswith(at + "/")] + ([d[len(at) + 1 :]] if at != d else [])
-        if (hits := _held(start.mirror, start.commit, list(dict.fromkeys(rels)))) > score:
-            best, score = at, hits
-        at = os.path.dirname(at)
-    return best
+def _remoted(doc: Document, start: Checkout) -> list[str]:
+    """The folders where a `git push`, `git fetch` or `git pull` printed the start repo's remote and no other, each
+    from a call that ran them in that folder alone: a push with nothing to send prints no remote, so a line from a
+    call that pushed from two folders could be either's."""
+    out = []
+    for c in doc.calls:
+        ran = {d for what, d in rules.folders(command_of(c), _here(c, start), start.home) if what in _TALKS_TO_A_REMOTE}
+        if len(ran) == 1 and {repo_of_remote(r) for r in _REMOTE_LINE.findall(c.result or "")} == {start.repo}:
+            out += ran
+    return list(dict.fromkeys(out))
+
+
+def _here(call, start: Checkout) -> str:
+    """Where a call ran: its own `workdir`, else where the session started."""
+    i = call.input if isinstance(call.input, dict) else {}
+    return i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
 
 
 def _shown(doc: Document, start: Checkout, roots: list[str]) -> dict[str, tuple[str | None, str | None]]:
@@ -336,9 +344,7 @@ def _shown(doc: Document, start: Checkout, roots: list[str]) -> dict[str, tuple[
                 out.setdefault(root, seen)
         if not c.result or "status" not in (cmd := command_of(c)):
             continue
-        i = c.input if isinstance(c.input, dict) else {}
-        here = i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
-        ran = [d for what, d in rules.folders(cmd, here, start.home) if what == "git status"]
+        ran = [d for what, d in rules.folders(cmd, _here(c, start), start.home) if what == "git status"]
         names = set(_ON_BRANCH.findall(c.result))
         if _STATUS_SHOWS_BRANCH.search(cmd):
             names |= set(_SHORT_BRANCH.findall(c.result))

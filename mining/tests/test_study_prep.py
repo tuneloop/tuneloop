@@ -625,15 +625,15 @@ def branch_in_router(root, name):
 
 def in_a_sibling(commit):
     """26abd7a1's shape: a session that started in the main checkout and worked in a sibling worktree of it, which an
-    earlier session made, on branch `x` (its `git status` there says so)."""
+    earlier session made, on branch `x` (its `git status` there says so, and its push names the start's repo)."""
     doc = talked(commit)
     doc["toolCalls"] = [
         {
             "id": "c1",
             "name": "Bash",
             "action": "shell",
-            "input": {"command": f"cd {SIBLING} && git status"},
-            "result": {"raw": "On branch x\nnothing to commit, working tree clean\n"},
+            "input": {"command": f"cd {SIBLING} && git status && git push"},
+            "result": {"raw": "On branch x\nnothing to commit, working tree clean\nTo github.com:acme/router.git\n"},
             "ts": at(2),
         },
         {

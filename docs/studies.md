@@ -466,9 +466,12 @@ primary.
   is a checkout too: a sibling such as `../repo-x` that the developer works
   in from the main checkout (26abd7a1 did all of PR #141 in one an earlier
   session made). It is a folder a `git worktree list` of the start's checkout
-  names, or one the session ran git in that holds the start repo's files
-  (the folder at or above where git ran, below the home folder, that holds
-  the most of what the session named there). It is on the branch git's own
+  names, or one below the home folder where a `git push`, `git fetch` or
+  `git pull` printed the start repo's remote (`To github.com:org/repo.git`,
+  `From …`) and no other, from a call that ran them in that folder alone. A
+  folder's files are no evidence: any repo can hold a `README.md`. A push
+  from a folder below the worktree's root takes that folder for its root.
+  It is on the branch git's own
   output first showed it had (the listing, or a `git status` there and
   nowhere else on its line), where that branch stood when the session
   started; else at the commit the listing showed (a detached HEAD, or a

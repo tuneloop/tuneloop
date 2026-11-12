@@ -79,6 +79,7 @@ def test_remotes_in_their_forms_name_the_repo():
         "git@github.com:acme/router.git",
         "https://github.com/acme/router",
         "https://x@github.com/acme/router.git/",
+        "github.com:acme/router.git",  # an ssh remote as `git push` prints it (`To github.com:…`)
     ):
         assert repo_of_remote(remote) == "acme/router", remote
     assert repo_of_remote("git@gitlab.com:acme/router.git") is None
@@ -299,11 +300,20 @@ def test_a_worktree_of_the_start_repo_that_a_listing_names_is_a_checkout_on_its_
     assert found.unmirrored == []
 
 
-def test_a_folder_holding_the_start_repos_files_where_git_status_named_its_branch_is_a_worktree_on_it(mirrors):
+@pytest.mark.parametrize(
+    "command, raw",
+    [
+        ("git push -u origin feat", "To github.com:acme/router.git\n * [new branch]      feat -> feat\n"),
+        ("git fetch origin", "From https://github.com/acme/router\n   1a2b3c4..5d6e7f8  main       -> origin/main\n"),
+    ],
+)
+def test_a_folder_whose_remote_git_printed_is_the_start_repos_is_a_worktree_on_the_branch_its_status_named(
+    mirrors, command, raw
+):
     """AL-230, 26abd7a1 (PR #141): "on branch `tierless-routing` on worktree …/tuneloop-router-tierless". The
     session started in the main checkout and did all its work in a sibling worktree an earlier session made. No
-    listing names it, but git ran there, its `git status` said which branch it had, and the files the session read
-    there are the start repo's."""
+    listing names it, but its `git status` said which branch it had, and its `git push` printed the start repo's
+    remote (`To github.com:tuneloop/tuneloop-router.git`); a fetch's `From` line names it too."""
     m, _ = mirrors
     feat = branched(m, "feat", days=(2,))
     status = (
@@ -312,7 +322,7 @@ def test_a_folder_holding_the_start_repos_files_where_git_status_named_its_branc
     d = started_in_router(
         [
             shell_call("cd /Users/b/router-x && git status && git log --oneline -3", raw=status),
-            read_call("/Users/b/router-x/crates/core/lib.rs"),
+            shell_call(f"cd /Users/b/router-x && {command}", raw=raw),
         ]
     )
     start = resolve(d, m, started=DAY(3))
@@ -350,8 +360,10 @@ def test_a_worktree_the_session_used_before_it_removed_and_added_it_again_was_th
     feat = branched(m, "feat", days=(2,))
     d = started_in_router(
         [
-            shell_call("cd /Users/b/router-x && git status", raw="On branch feat\n"),
-            read_call("/Users/b/router-x/crates/core/lib.rs"),
+            shell_call(
+                "cd /Users/b/router-x && git status && git push",
+                raw="On branch feat\nTo github.com:acme/router.git\n   1a2b3c4..5d6e7f8  feat -> feat\n",
+            ),
             shell_call("cd /Users/b/router && git worktree remove ../router-x && git worktree add ../router-x feat"),
         ]
     )
@@ -361,15 +373,40 @@ def test_a_worktree_the_session_used_before_it_removed_and_added_it_again_was_th
     assert found.unmirrored == []
 
 
-def test_a_folder_git_ran_in_that_holds_none_of_the_start_repos_files_is_still_unmirrored(mirrors):
-    """A branch named and git run there aren't enough: the folder must hold the start repo's files."""
+def test_a_folder_holding_files_the_start_repo_has_whose_remote_is_another_repo_is_still_unmirrored(mirrors):
+    """A folder's files tie it to no repo (any repo can have a `README.md`, a `src`), nor do a branch named and git
+    run there: only a remote git printed there does. This folder holds a file the start repo has, and its push went
+    to another repo."""
     m, _ = mirrors
     d = started_in_router(
         [
             shell_call("cd /Users/b/tools/cli && git status", raw="On branch main\n"),
-            read_call("/Users/b/tools/cli/src/cli.py"),
+            read_call("/Users/b/tools/cli/crates/core/lib.rs"),
+            shell_call(
+                "cd /Users/b/tools/cli && git push", raw="To github.com:b/cli.git\n   1a2b3c4..5d6e7f8  main -> main\n"
+            ),
         ]
     )
     start = resolve(d, m, started=DAY(3))
     found = others(d, start, m, started=DAY(3))
     assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/tools/cli"])
+
+
+def test_a_remote_printed_by_a_call_that_pushed_from_two_folders_ties_neither_to_the_start_repo(mirrors):
+    """A push with nothing to send prints no remote (`Everything up-to-date`), so the one line a call that pushed
+    from two folders printed could be either's."""
+    m, _ = mirrors
+    branched(m, "feat", days=(2,))
+    d = started_in_router(
+        [
+            shell_call("cd /Users/b/router-x && git status", raw="On branch feat\n"),
+            shell_call("cd /Users/b/tools/cli && git status", raw="On branch main\n"),
+            shell_call(
+                "git -C /Users/b/tools/cli push && git -C /Users/b/router-x push",
+                raw="Everything up-to-date\nTo github.com:acme/router.git\n   1a2b3c4..5d6e7f8  feat -> feat\n",
+            ),
+        ]
+    )
+    start = resolve(d, m, started=DAY(3))
+    found = others(d, start, m, started=DAY(3))
+    assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/router-x", "/Users/b/tools/cli"])

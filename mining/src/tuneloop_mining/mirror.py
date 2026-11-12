@@ -58,11 +58,11 @@ FILLED = "tuneloop-filled.json"
 
 
 def repo_of_remote(remote: str | None) -> str | None:
-    """`owner/name` from a GitHub remote in any of its forms."""
+    """`owner/name` from a GitHub remote in any of its forms (an ssh one also as `git push` prints it, no `git@`)."""
     if not remote:
         return None
     m = re.match(
-        r"^(?:git@github\.com:|ssh://git@github\.com/|https?://(?:[^@/]+@)?github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$",
+        r"^(?:(?:git@)?github\.com:|ssh://git@github\.com/|https?://(?:[^@/]+@)?github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$",
         remote.strip(),
     )
     return f"{m.group(1)}/{m.group(2)}" if m else None
