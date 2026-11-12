@@ -388,6 +388,35 @@ def test_a_read_of_a_file_outside_every_checkout_is_captured_like_a_shell_read_o
     ], "a checkout's own files, images and credentials are not"
 
 
+def test_a_file_in_a_checkout_git_lacks_is_captured_when_the_session_read_it_before_writing_it():
+    """AL-235: a file a checkout ignores that the session read (a handoff in `.claude/`) is start state git can't
+    give, so its reads are captured as an outside file's are, and the writes to it after them, for their window. A
+    file the session wrote before it read it is its own work, and one git tracks is the snapshot's."""
+    handoff, notes, made = (f"{ROOT}/.claude/x/{n}" for n in ("HANDOFF.md", "notes.md", "made.md"))
+    write = lambda tid, path: Call(  # noqa: E731
+        tid, "Write", "file_write", {"file_path": path, "content": "y"}, "ok", False, 1.0, None, 0
+    )
+    shell = lambda tid, cmd, out: Call(tid, "Bash", "shell", {"command": cmd}, out, False, 1.0, None, 0)  # noqa: E731
+    calls = [
+        (1, True, read_call("h", handoff)),
+        (1, True, shell("n", f"head -n 2 {notes}", "a\nb\n")),
+        (1, True, read_call("t", f"{ROOT}/src/api.ts")),
+        (1, True, write("mw", made)),
+        (1, True, read_call("mr", made)),
+        (2, True, write("hw", handoff)),
+        (2, True, read_call("h2", handoff)),
+    ]
+    untracked = lambda path: "/.claude/" in path  # noqa: E731
+    got = {c.tool_id: (c.kind, c.write, c.withheld) for c in captured(calls, {}, {}, SNAP, untracked=untracked)}
+    assert got == {
+        "h": ("outside-files", False, ""),
+        "n": ("outside-files", False, ""),
+        "hw": ("outside-files", True, ""),
+        "h2": ("outside-files", False, "after the task's own write to outside-files (~/router/.claude/x/HANDOFF.md)"),
+    }
+    assert captured(calls, {}, {}, SNAP) == [], "nothing in a checkout without knowing what git lacks"
+
+
 def test_a_write_to_a_file_outside_withholds_the_reads_of_it_after_the_tasks_own_write():
     plan, notes = "/private/tmp/claude-501/s/scratchpad/plan.md", "/Users/b/notes/todo.md"
     write = Call("w", "Write", "file_write", {"file_path": plan, "content": "x"}, "ok", False, 1.0, None, 0)

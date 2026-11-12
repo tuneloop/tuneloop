@@ -53,7 +53,9 @@ class RunError(Exception):
 
 
 def _driver_plan(plan: dict, phase: str, cwd: str, task_checkout: str | None = None) -> dict:
+    files = {"files": plan["files"]} if phase == "before" and plan.get("files") else {}  # laid in by `prepare`
     return {
+        **files,
         "phase": phase,
         "checkouts": plan["checkouts"],
         "steps": plan[phase],

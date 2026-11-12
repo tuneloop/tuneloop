@@ -440,6 +440,21 @@ class OutsideFileReads(unittest.TestCase):
         self.assertEqual(self.shell(f"cat {f}", {f: True})["decision"], "run", "the sandbox's own file")
         self.assertEqual(self.asked, [])
 
+    def test_a_file_in_a_checkout_the_recordings_read_plays_back_as_an_outside_one(self):
+        """AL-235: a file in a checkout that git lacks, which the session read in part, is a stand-in there (or
+        missing, when the session wrote it later): its recorded lines are what a read gets. The checkout's other
+        files are the sandbox's own."""
+        f, mine = "/Users/dev/app/.claude/x/notes.md", "/Users/dev/app/src/x.py"
+        self.task(read_rec(f, ["first", "second"], limit=2))
+        stand_in = lambda **r: self.env.read({"file_path": f, "exists": True, "stand_in": True, **r})  # noqa: E731
+        self.assertEqual(stand_in(limit=2), {"decision": "respond", "text": "first\nsecond\n"})
+        self.assertEqual(stand_in()["decision"], "related", "a third line may be there")
+        out = self.env._settle("head -n 1 .claude/x/notes.md", "/Users/dev/app", {}, {}, [f], "/Users/dev")
+        self.assertEqual((out["decision"], out["stdout"]), ("respond", "first\n"))
+        self.assertEqual(self.read(f, limit=1), {"decision": "respond", "text": "first\n"})
+        self.assertEqual(self.shell(f"cat {mine}", {mine: True})["decision"], "run")
+        self.assertEqual(self.asked, [])
+
     def test_a_files_end_is_known_only_from_a_read_that_came_back_short(self):
         f, g = f"{MEMORY}/a.md", f"{MEMORY}/b.md"
         self.task(read_rec(f, ["one", "two"], limit=2), rec(f"head -n 5 {g}", "x\ny\nz\n", kind="outside-files"))

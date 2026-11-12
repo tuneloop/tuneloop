@@ -6,8 +6,13 @@ command that names one (/tr/placeholders.json), and the environment agent answer
 Enterprise's `image.placeholders`, which took its paths from the draft's record of what the session named that the
 sandbox would not have. Here the sandbox itself says what it lacks, at the cell's start: a path the recorded reads
 name that looks like a file and is not there gets one. A path a recorded write names may be one the session made,
-and a temporary one is the session's own, so neither does. One inside a checkout is listed in its
-`.git/info/exclude`, so it is never the candidate's work in the graded diff.
+and a temporary one is the session's own, so neither does. One inside a checkout is listed in its repo's
+`info/exclude`, so it is never the candidate's work in the graded diff.
+
+A file in a checkout that git lacks (a gitignored handoff) whose reads the draft recorded (`draft.start_files`) was
+there when the session started, so it is start state git can't give (AL-235): read whole, it is written there as the
+recordings show it (`whole`), and the session's reference starts with it too; read in part, it is a stand-in, whatever
+its name.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import re
 import shlex
 from datetime import UTC, datetime, timedelta
 
+from . import file_reads
 from . import task as task_mod
 
 MAX_SIZE = 256 * 2**20  # bytes: a larger stand-in is empty (it would only fill the sandbox's disk)
@@ -95,27 +101,75 @@ def candidates(task: task_mod.ReplayTask, read, home: str | None) -> list[dict]:
     return [p for p in out if not any(o["path"].startswith(p["path"].rstrip("/") + "/") for o in out)]
 
 
+def _checkouts(task: task_mod.ReplayTask) -> list[str]:
+    return [c["path"].rstrip("/") for c in task.sandbox.get("checkouts") or [] if c.get("path")]
+
+
+def _root(path: str, checkouts: list[str]) -> str | None:
+    """The deepest checkout holding the path."""
+    return max((c for c in checkouts if path.startswith(c + "/")), key=len, default=None)
+
+
+def _inside(task: task_mod.ReplayTask, read, home: str | None) -> dict[str, file_reads.Seen]:
+    """What the recordings show of each file in a checkout they read."""
+    checkouts = _checkouts(task)
+    seen = file_reads.seen(task_mod.recordings(read, task), home)
+    return {p: s for p, s in seen.items() if _root(p, checkouts)}
+
+
+def _text(s: file_reads.Seen) -> str | None:
+    """The file's text, when the recordings show every line of it to its end."""
+    if s.end is None or not all(n in s.lines for n in range(1, s.end + 1)):
+        return None
+    return "".join(s.lines[n] + "\n" for n in range(1, s.end + 1))
+
+
+def whole(task: task_mod.ReplayTask, read, home: str | None) -> dict[str, str]:
+    """{path: text} of each file in a checkout that the recordings show whole (AL-235)."""
+    return {p: text for p, s in _inside(task, read, home).items() if (text := _text(s)) is not None}
+
+
+def _excluded(root: str, rel: str) -> str:
+    """A shell step listing `rel` in the repo's `info/exclude` (a worktree's `.git` is a file: its repo's)."""
+    q = shlex.quote
+    at = 'x=$(git rev-parse --git-path info/exclude) && mkdir -p "$(dirname "$x")"'
+    return f"""(cd {q(root)} && {at} && printf '%s\\n' {q(rel)} >> "$x")"""
+
+
 def make(sb, task: task_mod.ReplayTask, read, home: str | None) -> list[str]:
-    """Make the stand-ins the sandbox lacks; the paths made, for /tr/placeholders.json."""
-    wanted = candidates(task, read, home)
-    if not wanted:
+    """Lay in the files the recordings show whole in a checkout, and make the stand-ins, where the sandbox lacks
+    them; the stand-ins' paths, for /tr/placeholders.json."""
+    inside, started = _inside(task, read, home), task.sandbox.get("started")
+    texts = {p: text for p, s in inside.items() if (text := _text(s)) is not None}
+    wanted = [p for p in candidates(task, read, home) if p["path"] not in texts]
+    for path in inside:  # read in part: a stand-in whatever its name, though the session wrote it later
+        if path not in texts and not any(p["path"] == path for p in wanted):
+            wanted.append({"path": path, "size": 0, "mtime": started})
+    if not texts and not wanted:
         return []
     q = shlex.quote
-    probe = "for p in " + " ".join(q(p["path"]) for p in wanted) + '; do [ -e "$p" ] || printf \'%s\\n\' "$p"; done'
+    paths = [*texts, *(p["path"] for p in wanted)]
+    probe = "for p in " + " ".join(q(p) for p in paths) + '; do [ -e "$p" ] || printf \'%s\\n\' "$p"; done'
     absent = set(sb.exec(probe, timeout=120).stdout.splitlines())
+    laid = [p for p in texts if p in absent]
     made = [p for p in wanted if p["path"] in absent]
-    if not made:
+    if not laid and not made:
         return []
-    checkouts = [c["path"].rstrip("/") for c in task.sandbox.get("checkouts") or [] if c.get("path")]
+    checkouts = _checkouts(task)
     steps = []
+    for path in laid:
+        sb.put(path, texts[path].encode())
+        if started:
+            steps.append(f"touch -d @{int(started)} {q(path)}")
     for p in made:
         path = q(p["path"])
         steps.append(
             f"mkdir -p {q(os.path.dirname(p['path']))} && truncate -s {int(p['size'])} {path}"
             + (f" && touch -d @{int(p['mtime'])} {path}" if p.get("mtime") else "")
         )
-        root = next((c for c in checkouts if p["path"].startswith(c + "/")), None)
-        if root:
-            steps.append(f"printf '%s\\n' {q(p['path'][len(root) + 1 :])} >> {q(root)}/.git/info/exclude")
-    sb.exec("; ".join(steps), timeout=300)
+    for path in [*laid, *(p["path"] for p in made)]:
+        if root := _root(path, checkouts):
+            steps.append(_excluded(root, path[len(root) + 1 :]))
+    if steps:
+        sb.exec("; ".join(steps), timeout=300)
     return [p["path"] for p in made]

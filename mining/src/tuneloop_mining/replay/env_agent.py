@@ -64,7 +64,8 @@ from .. import reach
 from ..messages import ModelError
 from . import file_reads
 
-VERSION = 3  # the rules and the prompt: a decision cached under another version is not reused
+VERSION = 4  # the rules and the prompt: a decision cached under another version is not reused
+# (4: a file in a checkout that the recordings read plays back by line, AL-235)
 # matching a rewritten request to a recording, and rebuilding its output, needs care
 EFFORT = "medium"
 CLIP = 30_000  # characters of each recorded output shown to the model
@@ -610,12 +611,15 @@ class Environment:
     ) -> dict | None:
         """A plain read (`file_reads.shell_read`) of a file outside the checkouts that the sandbox lacks or holds as
         a stand-in, decided by what the recordings show of it; a file nothing recorded reads, beside files that were,
-        is refused (its folder was there, so "no such file" may not be true). None for anything else."""
+        is refused (its folder was there, so "no such file" may not be true). So is one in a checkout the recordings
+        read: a file git lacks there, which the session found (AL-235). None for anything else."""
         read = file_reads.shell_read(command)
         if read is None:
             return None
         path = os.path.normpath(os.path.join(cwd or "/", _expand(read[0], home)))
-        if not (paths.get(path) is False or path in stand_ins) or not _outside_path(path, checkouts, home):
+        if not (paths.get(path) is False or path in stand_ins):
+            return None
+        if not _outside_path(path, checkouts, home) and path not in files:
             return None
         if path in files:
             out = file_reads.decide(files[path], read[1], read[2])

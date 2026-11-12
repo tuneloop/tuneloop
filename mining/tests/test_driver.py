@@ -635,6 +635,27 @@ def test_prepare_leaves_a_checkout_whose_commit_the_sandbox_lacks(drv, tmp_path)
     assert (git(app, "rev-parse", "HEAD"), (app / "a.py").read_text()) == (head, "x = 3\n")
 
 
+def test_prepare_lays_in_the_files_the_session_found_that_git_lacks_and_no_patch_holds_them(drv, tmp_path):
+    """AL-235: a gitignored handoff the session read whole, an untracked file beside it, and one in a worktree
+    (whose `.git` is a file), each written as the session found it, dated its start, and listed in its repo's
+    info/exclude. A file the image already has is left as it is."""
+    app, wt = tmp_path / "app", tmp_path / "app-wt"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude/\n"})
+    git(app, "worktree", "add", "-q", "-b", "wt", str(wt))
+    (app / "kept.md").write_text("the image's\n")
+    git(app, "add", "kept.md")
+    git(app, "commit", "-qm", "kept")
+    handoff, notes, there, kept = app / ".claude/x/HANDOFF.md", app / "notes.txt", wt / "plan.md", app / "kept.md"
+    p = plan(app, checkouts=[checkout(app, reset_to=git(app, "rev-parse", "HEAD")), checkout(wt, reset_to=first)])
+    p["files"] = {str(handoff): "# Handoff\n", str(notes): "mine\n", str(there): "# Plan\n", str(kept): "recorded\n"}
+    out = drv.prepare(p)
+    assert sorted(out[-3:]) == sorted(f"{f}: laid in as the session found it" for f in (handoff, notes, there))
+    assert (handoff.read_text(), notes.read_text(), there.read_text()) == ("# Handoff\n", "mine\n", "# Plan\n")
+    assert kept.read_text() == "the image's\n"
+    assert os.stat(handoff).st_mtime == STARTED
+    assert (git(app, "status", "--porcelain"), git(wt, "status", "--porcelain")) == ("", ""), "in no patch"
+
+
 def test_a_repo_the_session_made_starts_empty_and_comes_back_with_what_the_session_left_uncommitted(
     drv, tmp_path, shell
 ):

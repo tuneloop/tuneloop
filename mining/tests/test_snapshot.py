@@ -203,6 +203,7 @@ class Scripted:
 
     def __init__(self, phases):
         self.phases, self.commands, self.files, self.closed, self.snapped = list(phases), [], {}, False, 0
+        self.plans = []  # each phase's plan, in order
 
     def exec(self, command, *, timeout, env=None):
         self.commands.append(command)
@@ -210,6 +211,8 @@ class Scripted:
 
     def put(self, path, data, mode=0o644):
         self.files[path] = data
+        if path == "/rerun/plan.json":
+            self.plans.append(json.loads(data))
 
     def put_tar(self, directory, tar):
         self.files[directory] = tar

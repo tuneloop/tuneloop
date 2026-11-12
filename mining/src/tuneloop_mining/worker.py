@@ -73,6 +73,7 @@ from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
 from .llm import Model, ModelError, Usage
 from .mirror import Mirror, MirrorError, Mirrors
 from .plan import anchored, build_plan
+from .replay import stand_ins
 from .replay import task as replay_task
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
@@ -455,7 +456,8 @@ def prep_one(
         if found.failed:
             return fail("classify-calls: " + "; ".join(found.failed[:3]))
         have = db.findings(conn, job.org_id, job.session_id)
-        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes, learned)
+        untracked = study_prep.untracked_of(start, elsewhere.checkouts)
+        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes, learned, untracked)
         sandbox, host = study_prep.halves(
             spec,
             raw,
@@ -468,6 +470,10 @@ def prep_one(
             others=elsewhere.checkouts,
         )
         study_prep.attachments(doc, sandbox, host, lambda rid: db.request_body(conn, job.org_id, rid, blobs), blobs)
+        # The gitignored files the session read whole, which every run lays in (`stand_ins.make`): its start too.
+        found_whole = stand_ins.whole(
+            replay_task.ReplayTask(study_prep.task_id(job.session_id), sandbox, host), blobs.get, home_of(snap.root)
+        )
         reference = study_prep.reference(
             doc,
             cand,
@@ -479,6 +485,7 @@ def prep_one(
             blobs=blobs,
             labels={"tuneloop.dev/org": job.org_id},
             others=elsewhere,
+            files=found_whole,
         )
         decided = study_decisions.extract(model, raw, cand.first_request_id)
     except snapshot.RunError as e:

@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from . import reach, rules
 from .outside import Files, handles_credentials, heredoc_writes, reached, write_guess, write_settled, written
 from .reach import External
+from .replay.file_reads import shell_read
 from .session import Call, Document, Turn, command_of, path_of
 from .snapshot import CODE_TYPES
 from .spec import (
@@ -247,12 +248,13 @@ def _resolve(raw: str, snap: Snapshot) -> str:
     return os.path.normpath(os.path.join(snap.cwd, raw))
 
 
-def file_access(call: Call, snap: Snapshot) -> tuple[bool, list[str]] | None:
-    """(whether it wrote, the files outside every checkout it reached) for a
-    call that reads or writes files by name: a file tool's own path (a Read, a
-    Write, an Edit), a patch's files, or the files a shell line writes from a
-    heredoc. None when it reaches none outside. These are as much the
-    developer's machine as what a shell read of them reaches."""
+def _named(call: Call, snap: Snapshot) -> tuple[bool, list[str], bool] | None:
+    """(whether it wrote, the files it names, made absolute, whether a plain
+    shell read named them) for a call that reads or writes files by name: a
+    file tool's own path (a Read, a Write, an Edit), a patch's files, the files
+    a shell line writes from a heredoc, else the file a plain shell read prints
+    (`file_reads.shell_read`)."""
+    plain = False
     if call.action == "file_read":
         raw = path_of(call)
         write, paths = False, [raw] if raw and not _NOT_TEXT.search(raw) else []
@@ -264,10 +266,42 @@ def file_access(call: Call, snap: Snapshot) -> tuple[bool, list[str]] | None:
     elif call.action == "shell":
         here = Files._here(call, snap.cwd)
         write, paths = True, [p for p, _, _ in heredoc_writes(command_of(call), here)]
+        if not paths and (read := shell_read(command_of(call))):
+            raw = read[0]
+            write, paths, plain = False, [raw if raw.startswith(("/", "~/")) else os.path.join(here, raw)], True
     else:
         return None
-    out = [p for p in dict.fromkeys(_resolve(raw, snap) for raw in paths) if snap.holding(p) is None]
+    return write, list(dict.fromkeys(_resolve(raw, snap) for raw in paths)), plain
+
+
+def file_access(call: Call, snap: Snapshot, kept: frozenset[str] = frozenset()) -> tuple[bool, list[str]] | None:
+    """(whether it wrote, the files outside every checkout it reached) for a
+    call that reads or writes files by name (`_named`); a plain shell read
+    counts only for `kept`. None when it reaches none outside. These are as
+    much the developer's machine as what a shell read of them reaches. So are
+    `kept`, files in a checkout that git lacks (`start_files`)."""
+    got = _named(call, snap)
+    if got is None:
+        return None
+    write, paths, plain = got
+    out = [p for p in paths if p in kept or (not plain and snap.holding(p) is None)]
     return (write, out) if out else None
+
+
+def start_files(
+    calls: list[tuple[int | None, bool, Call]], snap: Snapshot, untracked: Callable[[str], bool]
+) -> frozenset[str]:
+    """The files in a checkout that git lacks there (`untracked`: a gitignored
+    handoff) whose first call by name (`_named`) is a read that worked: the
+    session found them there, so they are start state git can't give, and
+    reached as an outside file is (AL-235). One a call wrote first, or a read
+    failed on, may be the session's own."""
+    first: dict[str, bool] = {}
+    for _, _, call in calls:
+        if got := _named(call, snap):
+            for path in got[1]:
+                first.setdefault(path, got[0] or call.is_error)
+    return frozenset(p for p, wrote in first.items() if not wrote and snap.holding(p) and untracked(p))
 
 
 def captured(
@@ -276,12 +310,15 @@ def captured(
     writes: dict[str, bool],
     snap: Snapshot,
     programs: dict[str, str] | None = None,
+    untracked: Callable[[str], bool] | None = None,
 ) -> list[CapturedCall]:
     """Calls to systems the sandbox lacks, from (turn, in_task, call) in order;
     `classes` and `writes` are what classify-calls found, and `programs` the
     ones it named for the organization, which the rules know beside their own
     (AL-236). A call it classified keeps its finding. A file outside every
-    checkout of `snap` is one such system per path (`file_access`).
+    checkout of `snap` is one such system per path (`file_access`), and so is a
+    file in one that git lacks there (`untracked`), when the session read it
+    before it wrote it (`start_files`).
 
     A replay refuses every write the candidate tries, so the world it meets is
     the one at the task's start. Per system, a read is played back only when it
@@ -291,6 +328,7 @@ def captured(
     played back (their inputs can carry the original's work). A shell line
     that reaches several systems reads all of them, and writes each that one
     of its writing parts reaches."""
+    kept = start_files(calls, snap, untracked) if untracked else frozenset()
     rows = []
     for turn, in_task, call in calls:
         cmd = command_of(call)
@@ -300,7 +338,7 @@ def captured(
             ext, learned, named = External(f["kind"], f.get("what") or f["kind"], bool(f.get("write"))), None, f
         else:
             ext, learned, named = rules.outside(call.name, call.action, cmd, programs), programs, None
-        files = file_access(call, snap) if ext is None else None
+        files = file_access(call, snap, kept) if ext is None else None
         if files:
             ext = External("outside-files", call.name, files[0])
         if ext is None or handles_credentials(call):
@@ -408,11 +446,13 @@ def draft(
     classes: dict[str, dict],
     writes: dict[str, bool],
     programs: dict[str, str] | None = None,
+    untracked: Callable[[str], bool] | None = None,
 ) -> TaskSpec:
     """The task's spec, from its session and its snapshot. `present` says
     whether a commit has a path; `classes` and `writes` are what
     classify-calls found about the session's calls, and `programs` the ones it
-    named for the organization (`db.org_programs`)."""
+    named for the organization (`db.org_programs`). `untracked` says whether git
+    lacks a file in a checkout at its start (`captured`)."""
     turns = doc.turns(openings)
     span = doc.span(cand.agent_id, cand.first_request_id, cand.last_request_id, openings)
     if cand.agent_id == "main":
@@ -464,7 +504,7 @@ def draft(
         input=Input(message, [Issue(i.kind, rules.redact(i.detail)) for i in input_issues(text, snap, present)]),
         prefix=prefix,
         replay=script,
-        captured_calls=captured(calls, classes, writes, snap, programs),
+        captured_calls=captured(calls, classes, writes, snap, programs, untracked),
         reference=reference,
         provenance=Provenance("draft", f"draft v{DRAFT_VERSION}"),
     )
