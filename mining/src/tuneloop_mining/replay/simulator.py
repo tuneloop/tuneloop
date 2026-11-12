@@ -10,7 +10,9 @@ below. What changed:
   - a sixth decision, `blocked` (AL-214): the candidate can't go on without something its environment lacks, which
     nothing the user said supplies (a branch GitHub deleted, a credential, an MCP server). Before it, such a
     candidate asked again after each `answer` ("use your judgment"), a whole agent run each, until max_runs. The
-    cell also ends a run whose candidate it answered three times in a row (`cell.ANSWERS_BLOCKED`);
+    cell also ends a run whose candidate it answered three times in a row (`cell.ANSWERS_BLOCKED`). A candidate
+    that proposes a way forward and asks which to take is answered, not blocked (AL-238): a wrong answer costs one
+    agent run, a wrong block the rest of the session;
   - the original session is rendered from our session document, cut by request id (the task's first and the
     message being decided on), rather than by turn number;
   - the re-run is rendered from the candidate's own session, rebuilt from capture after each agent run
@@ -52,8 +54,8 @@ You get the original session up to that message (what the user had seen when the
 - send: the message fits the re-run as it is.
 - rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for.
 - skip: the message no longer applies to the re-run (it corrects something the candidate did not do, or asks for something the candidate already did), or it is housekeeping the replay leaves out (commit, push, open a PR, deploy, run it locally).
-- answer: the candidate stopped to ask the user something that this message does not answer. Answer only from what the user said or decided earlier in the original session; if that does not settle it, say "use your judgment". The message stays for your next decision.
-- blocked: the candidate can't go on without something its environment lacks (a branch, a file, a credential, a tool or service), and nothing the user said or decided, nor this message, supplies it. The run ends there: choose this rather than answer the same blocker again. Say in why what it lacks.
+- answer: the candidate stopped to ask the user something that this message does not answer. Answer only from what the user said or decided earlier in the original session; if that does not settle it, say "use your judgment". So too when the candidate found something missing or broken, proposes one or more ways forward and asks which to take: say "use your judgment" unless the user's words settle it, and never choose for the user. The message stays for your next decision.
+- blocked: the candidate has no way forward in the environment it has: it can't go on without something its environment lacks (a branch, a file, a credential, a tool or service), and nothing the user said or decided, nor this message, supplies it. A way forward the candidate proposes itself, even a workaround, is not blocked. The run ends there: choose this rather than answer the same blocker again. Say in why what it lacks.
 - end: no messages remain and the candidate is not waiting on the user.
 
 Rules: say only what the user said or plainly meant. Never add requirements, hints, file names, approaches or fixes that are not in the user's own words, and never pass on the original agent's text or work. Keep the user's voice and brevity."""
