@@ -443,10 +443,10 @@ def prep_one(
         present = lambda base, rel: bool(start.mirror.git("ls-tree", base, "--", rel).strip())  # noqa: E731
         model = model_of(setup, key, settings, None)
         with db.session_lock(conn, job.org_id, job.session_id):
-            have = db.findings(conn, job.org_id, job.session_id)
+            have, learned = db.findings(conn, job.org_id, job.session_id), db.org_programs(conn, job.org_id)
             found = outside.classify(
                 model,
-                outside.Project(sorted(snap.checkouts), home_of(snap.root), snap.cwd, snap.repo),
+                outside.Project(sorted(snap.checkouts), home_of(snap.root), snap.cwd, snap.repo, learned),
                 doc.calls,
                 have.classified,
                 have.judged,
@@ -455,7 +455,7 @@ def prep_one(
         if found.failed:
             return fail("classify-calls: " + "; ".join(found.failed[:3]))
         have = db.findings(conn, job.org_id, job.session_id)
-        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes)
+        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes, learned)
         sandbox, host = study_prep.halves(
             spec,
             raw,
@@ -604,10 +604,10 @@ def draft_one(
         model = model_of(setup, key, settings, job.dataset_id)
 
         with db.session_lock(conn, job.org_id, job.session_id):
-            have = db.findings(conn, job.org_id, job.session_id)
+            have, learned = db.findings(conn, job.org_id, job.session_id), db.org_programs(conn, job.org_id)
             found = outside.classify(
                 model,
-                outside.Project(sorted(snap.checkouts), home_of(root), snap.cwd, snap.repo),
+                outside.Project(sorted(snap.checkouts), home_of(root), snap.cwd, snap.repo, learned),
                 doc.calls,
                 have.classified,
                 have.judged,
@@ -627,7 +627,7 @@ def draft_one(
             job.turns,
             job.labels,
         )
-        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes)
+        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes, learned)
         # What fixes changed in the messages holds while what they changed is as drafted.
         edits = [e for e in db.edits(conn, job.org_id, job.task_key) if e.field != "reference"]
         if stale := fix.apply_edits(spec, edits):

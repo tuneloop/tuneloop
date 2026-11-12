@@ -42,6 +42,7 @@ from ..sandbox import Limits, Provider, SandboxError
 from ..session import unix
 from . import (
     attachments,
+    cli_stub,
     db,
     env_agent,
     grader,
@@ -347,11 +348,14 @@ def _replay(
             "cache": db.decisions(conn, cell.org_id, task.id),
             "home": dev_home,
             "checkouts": [c["path"] for c in task.sandbox.get("checkouts") or []],
+            "programs": task_mod.learned(task),
         },
         model=_model(ctx, key, settings.get("environment") or model, cell, "environment"),
     )
     for name in ("hook.py", "mcp_stub.py"):
         sb.put(f"/tr/{name}", (_HERE / name).read_bytes(), mode=0o755)
+    for path, data in cli_stub.files(task_mod.programs(task), harness.TR).items():  # first on every run's PATH
+        sb.put(path, data, mode=0o755)
     sb.put("/tr/placeholders.json", json.dumps(placeholders).encode())
     for path, data in adapter.files(candidate.model_id, candidate.window, task_mod.mcp_tools(task)).items():
         sb.put(path, data)

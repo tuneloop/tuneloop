@@ -251,14 +251,20 @@ def _sandbox_db(seg: str, paths: dict[str, bool], stand_ins: list[str]) -> bool:
 
 
 def request_targets(
-    command: str, scripts: dict, paths: dict[str, bool], stand_ins: list[str], home: str | None, checkouts: list[str]
+    command: str,
+    scripts: dict,
+    paths: dict[str, bool],
+    stand_ins: list[str],
+    home: str | None,
+    checkouts: list[str],
+    programs: dict[str, str] | None = None,
 ) -> tuple[set[str], bool]:
-    """(what a command reaches, whether it reaches an outside system by the rules). Code it runs adds the hosts its
-    source names and its script; a file it names that the sandbox lacks, outside the checkouts, adds that path;
-    a stand-in it names, its path."""
+    """(what a command reaches, whether it reaches an outside system by the rules: theirs, and `programs`, the
+    task's beyond their seed, AL-236). Code it runs adds the hosts its source names and its script; a file it names
+    that the sandbox lacks, outside the checkouts, adds that path; a stand-in it names, its path."""
     out, outside = set(), False
     for text in (command, *reach.substitutions(command)):
-        for ext, seg in reach.each(text):
+        for ext, seg in reach.each(text, programs):
             if ext.detail.startswith("git ") or ext.kind == "local" or _about_itself(seg):
                 continue
             if ext.kind.startswith("local-db") and _sandbox_db(seg, paths, stand_ins):
@@ -432,8 +438,9 @@ class Environment:
     """One cell's environment agent: its task's recordings, the decisions cached for it, and what it decided."""
 
     def __init__(self, task: dict, model=None):
-        """`task`: {calls (`task.recordings`), cache (earlier runs' decisions), home, checkouts}; `model`: the
-        run's environment model (`llm.Model`), tagged as the cell's environment part."""
+        """`task`: {calls (`task.recordings`), cache (earlier runs' decisions), home, checkouts, programs
+        (`task.learned`)}; `model`: the run's environment model (`llm.Model`), tagged as the cell's environment
+        part."""
         self._task_data = task
         self.model = model
         self.cache: dict[str, dict] = {}
@@ -523,7 +530,13 @@ class Environment:
         if plain is not None:
             return plain
         targets, outside = request_targets(
-            command, scripts, paths, stand_ins, home or self._task().get("home"), checkouts
+            command,
+            scripts,
+            paths,
+            stand_ins,
+            home or self._task().get("home"),
+            checkouts,
+            self._task().get("programs"),
         )
         hits = shared(targets, self._all_recorded())
         stand_in_read = reads_stand_in(command, stand_ins)

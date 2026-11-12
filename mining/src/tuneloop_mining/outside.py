@@ -4,13 +4,22 @@ tell (docs/session-analytics.md, E7). Enterprise's `mine/outside.py`, ported.
 
 What the model looks at: shell calls the rules don't record that run code (an
 interpreter or a project runner: `python3 - <<PY`, `node -e`, `npx tsx
-probe.ts`; tests, builds and installs excepted) or name files outside the
-task's checkout (`~/.claude`, `~/.tuneloop`, another repo). For each it reads
+probe.ts`; tests, builds and installs excepted), name files outside the
+task's checkout (`~/.claude`, `~/.tuneloop`, another repo), or run a program
+the rules don't know (`bq`, `snowsql`; not one of this machine's own,
+`reach.LOCAL_PROGRAMS`, nor the project's own `./scripts/x`). For each it reads
 the command, the source of the script it runs (inline, or as the session last
 wrote the file) and the start of its output, and says whether the output
 depends on, or the call changed, a database, the network, a local service or
 files outside the project. Draft records a call it finds outside like a
 rule's finding, so the environment agent can play it back.
+
+It names, too, the programs a call it finds outside reached through (the
+command's own, or one its code runs as a subprocess), as the call shows them.
+These are the organization's own list beyond the rules' seed
+(`reach.NETWORK_BINARIES`; `db.org_programs`): the rules then record their
+calls without asking (`Project.programs`), and a replay gives each a stand-in
+on its PATH (AL-236).
 
 It also judges, for calls the rules record but can't settle, whether a call
 changed the system it reached (`write_settled` is the rules' part): that
@@ -31,14 +40,15 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from . import rules
+from . import reach, rules
 from .llm import Declined, ModelError, Usage
 from .reach import External, each, runs_code
 from .session import Call, applied, command_of, path_of
 
 # 2: a session's other mirrored repos are checkouts of its sandbox (AL-223), so a call reading one is no longer
-# outside: every call is asked again. 3: so are the worktrees of the start's repo it worked in (AL-230).
-VERSION = 3
+# outside: every call is asked again. 3: so are the worktrees of the start's repo it worked in (AL-230). 4: a call
+# of a program the rules don't know is asked about, and a finding names the programs it reached through (AL-236).
+VERSION = 4
 WRITE_VERSION = 1
 BATCH = 10  # calls per question
 CLIP_COMMAND, CLIP_SCRIPT, CLIP_OUT = 6000, 8000, 2500
@@ -70,23 +80,27 @@ KINDS = {
     "local-service": "local",
     "outside-files": "outside-files",
 }
+# The stored kinds whose calls reach another machine: the only ones a program is named for.
+REMOTE = ("db", "http", "infra", "github")
 
 
 @dataclass
 class Project:
-    """What the replay's sandbox holds: the task's checkout."""
+    """What the replay's sandbox holds: the task's checkout. `programs`: {program: kind}, the ones classify-calls
+    named for the organization (`db.org_programs`), which the rules know beside their own."""
 
     roots: list[str]
     home: str | None
     cwd: str
     repo: str
+    programs: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
 class Found:
     classes: list[dict] = field(
         default_factory=list
-    )  # tr_call_classes rows: {tool_id, outside, kind, write, what, why}
+    )  # tr_call_classes rows: {tool_id, outside, kind, write, what, why, programs}
     writes: list[dict] = field(default_factory=list)  # tr_call_writes rows: {tool_id, write, why}
     usage: Usage = field(default_factory=Usage)
     failed: list[str] = field(default_factory=list)  # questions that got no answer, to ask again next time
@@ -222,6 +236,27 @@ def handles_credentials(call: Call) -> bool:
     )
 
 
+def unknown_programs(cmd: str, known: dict[str, str]) -> list[str]:
+    """The programs a shell line runs, its command substitutions too, that the rules don't know: not this
+    machine's own, an interpreter or a package manager, nor in the seed list or `known`. A program run by its path
+    (`./scripts/deploy.sh`) is the project's own."""
+    out = []
+    for text in (cmd, *reach.substitutions(cmd)):
+        for binary, seg in reach.binaries(text):
+            if (
+                "/" in seg.split(" ", 1)[0]
+                or not reach.PROGRAM.match(binary)
+                or binary in reach.LOCAL_PROGRAMS
+                or binary in reach.INTERPRETERS
+                or binary in reach.REGISTRY
+                or binary in reach.NETWORK_BINARIES
+                or binary in known
+            ):
+                continue
+            out.append(binary)
+    return list(dict.fromkeys(out))
+
+
 def candidates(calls: list[Call], project: Project) -> list[dict]:
     """The calls the model should look at, in order, each with what it reads."""
     files, out = Files(), []
@@ -230,19 +265,24 @@ def candidates(calls: list[Call], project: Project) -> list[dict]:
             call.action == "shell"
             and call.id
             and not handles_credentials(call)
-            and not rules.outside(call.name, call.action, command_of(call))
+            and not rules.outside(call.name, call.action, command_of(call), project.programs)
         ):
             cmd = command_of(call)
             code = runs_code(cmd)
             paths = [p for p in outside_paths(cmd, project.roots, project.home) if not files.wrote(p)]
-            if code or paths:
+            unknown = [] if code or paths else unknown_programs(cmd, project.programs)
+            if code or paths or unknown:
                 out.append(
                     {
                         "call": call,
                         "command": cmd,
                         "scripts": files.scripts(call, project.cwd),
                         "paths": paths,
-                        "why": "runs code" if code else "names files outside the project",
+                        "why": "runs code"
+                        if code
+                        else "names files outside the project"
+                        if paths
+                        else f"runs a program the rules don't know: {', '.join(unknown)}",
                     }
                 )
         files.see(call, project.cwd)
@@ -324,13 +364,14 @@ _CURL_SENDS = re.compile(
 _GH_API_SENDS = re.compile(r"\s(-X|--method)\s*(POST|PUT|PATCH|DELETE)|\s-(f|F)\s|--field|--raw-field|--input")
 
 
-def reached(call: Call, ext: External) -> list[tuple[External, bool | None]]:
+def reached(call: Call, ext: External, programs: dict[str, str] | None = None) -> list[tuple[External, bool | None]]:
     """What a call reached outside, part by part, each with whether the rules
     settle it as a write (None: they can't). A shell line's parts are the
-    simple commands the rules see reaching out; any other call, or a line only
-    the model saw reach out (`ext` is then its finding), is one part."""
+    simple commands the rules see reaching out (`programs`: the organization's
+    beside the seed list); any other call, or a line only the model saw reach
+    out (`ext` is then its finding), is one part."""
     if call.action == "shell":
-        parts = [(part, _settled_part(seg, part)) for part, seg in each(command_of(call))]
+        parts = [(part, _settled_part(seg, part)) for part, seg in each(command_of(call), programs)]
         return parts or [(ext, None)]
     if ext.kind == "web":
         return [(ext, False)]  # a web fetch or search: a read
@@ -340,25 +381,25 @@ def reached(call: Call, ext: External) -> list[tuple[External, bool | None]]:
     return [(ext, None)]
 
 
-def write_settled(call: Call, ext: External) -> bool | None:
+def write_settled(call: Call, ext: External, programs: dict[str, str] | None = None) -> bool | None:
     """Whether a recorded call wrote, when rules can tell; None leaves it to
     the model. Any part that writes makes it a write, and only when every
     part is a settled read is it a read."""
-    verdicts = [v for _, v in reached(call, ext)]
+    verdicts = [v for _, v in reached(call, ext, programs)]
     return True if True in verdicts else False if all(v is False for v in verdicts) else None
 
 
-def write_guess(call: Call, ext: External) -> bool:
+def write_guess(call: Call, ext: External, programs: dict[str, str] | None = None) -> bool:
     """The rules' guess when nothing settles it: whether any part looks like
     a write (for a line only the model saw reach out, what it said)."""
-    return any(part.write for part, _ in reached(call, ext))
+    return any(part.write for part, _ in reached(call, ext, programs))
 
 
-def written(call: Call, ext: External) -> list[External]:
+def written(call: Call, ext: External, programs: dict[str, str] | None = None) -> list[External]:
     """The parts a call that wrote may have written to: every part not
     settled as a read (an unsettled one beside a settled write may have
     written too); every part when all are (the model said it wrote)."""
-    parts = reached(call, ext)
+    parts = reached(call, ext, programs)
     return [p for p, v in parts if v is not False] or [p for p, _ in parts]
 
 
@@ -387,12 +428,12 @@ def _settled_part(cmd: str, ext: External) -> bool | None:
     return None
 
 
-def unclear_writes(calls: list[Call]) -> list[Call]:
+def unclear_writes(calls: list[Call], programs: dict[str, str] | None = None) -> list[Call]:
     """The recorded calls whose write the rules can't settle."""
     out = []
     for call in calls:
-        ext = rules.outside(call.name, call.action, command_of(call))
-        if ext and call.id and not handles_credentials(call) and write_settled(call, ext) is None:
+        ext = rules.outside(call.name, call.action, command_of(call), programs)
+        if ext and call.id and not handles_credentials(call) and write_settled(call, ext, programs) is None:
             out.append(call)
     return out
 
@@ -411,7 +452,9 @@ outside is true when the command read from or wrote to any of:
 
 outside is false when the command only works on the project's own files or on files the session wrote, or only computes: text edits and file rewrites, parsing, code generation, tests and builds of the project. Code that merely mentions a URL, a model name, SQL or a home path inside a string it edits, prints or writes is not outside.
 
-When outside, give the kind of system (local-db, db, http, model-api, cloud, github, registry, local-service, outside-files; the one the output depends on most), whether the command changed it (write), and name what it reached in a few words (e.g. "~/.tuneloop/tuneloop.sqlite", "the prod Postgres via DATABASE_URL", "~/.claude/projects transcripts", "api.github.com"). When not outside, kind is none."""
+When outside, give the kind of system (local-db, db, http, model-api, cloud, github, registry, local-service, outside-files; the one the output depends on most), whether the command changed it (write), and name what it reached in a few words (e.g. "~/.tuneloop/tuneloop.sqlite", "the prod Postgres via DATABASE_URL", "~/.claude/projects transcripts", "api.github.com"). When not outside, kind is none.
+
+Also give programs: the command-line programs through which it reached that system, each named exactly as the command or the code it runs names it: the command's own program (bq, snowsql, vault) or one its code starts as a subprocess (kubectl from subprocess.run). Leave it empty when it reached the system through a library, an SDK or a driver in the code, when it only read or wrote files, and when not outside. Never name an interpreter, a shell, a build tool or a package manager."""
 
 TOOL = {
     "name": "classify_calls",
@@ -426,7 +469,7 @@ TOOL = {
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["id", "outside", "kind", "write", "what", "why"],
+                    "required": ["id", "outside", "kind", "write", "what", "why", "programs"],
                     "properties": {
                         "id": {"type": "string"},
                         "outside": {"type": "boolean"},
@@ -437,6 +480,11 @@ TOOL = {
                             "description": "What it reached, in a few words; empty when not outside.",
                         },
                         "why": {"type": "string", "description": "One sentence: what in the code or output shows it."},
+                        "programs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "The programs it reached that system through, as the call names them.",
+                        },
                     },
                 },
             }
@@ -497,18 +545,34 @@ def _context(project: Project) -> str:
     )
 
 
-def _class_row(call_id: str, f: dict) -> dict:
+def _class_row(call_id: str, f: dict, text: str = "") -> dict:
+    """A finding as stored. Its programs are only those `text` (the command and the code it runs) names, of a
+    call found reaching another machine, none of them this machine's own."""
     kind = f.get("kind") if f.get("outside") else "none"
     stored = (
         ("local-db-write" if f.get("write") else "local-db-read") if kind == "local-db" else KINDS.get(kind) or "none"
     )
+    outside = bool(f.get("outside")) and stored != "none"
+    named = f.get("programs") if outside and stored in REMOTE and isinstance(f.get("programs"), list) else []
     return {
         "tool_id": call_id,
-        "outside": bool(f.get("outside")) and stored != "none",
+        "outside": outside,
         "kind": stored,
         "write": bool(f.get("write")),
         "what": f.get("what") or "",
         "why": f.get("why") or "",
+        "programs": sorted(
+            {
+                p
+                for p in named
+                if isinstance(p, str)
+                and reach.PROGRAM.match(p)
+                and p not in reach.LOCAL_PROGRAMS
+                and p not in reach.INTERPRETERS
+                and p not in reach.REGISTRY
+                and re.search(rf"(?<![\w.-]){re.escape(p)}(?![\w-])", text)
+            }
+        ),
     }
 
 
@@ -569,6 +633,7 @@ def classify(model, project: Project, calls: list[Call], classified: set[str], j
 
     def ask_outside(batch):
         cards = "\n\n".join(_card(i + 1, c) for i, c in enumerate(batch))
+        texts = {c["call"].id: "\n".join([c["command"], *c["scripts"].values()]) for c in batch}
         got = asked(
             SYSTEM,
             [_context(project)],
@@ -576,7 +641,9 @@ def classify(model, project: Project, calls: list[Call], classified: set[str], j
             TOOL,
             8000,
         )
-        return {f["id"]: _class_row(f["id"], f) for f in got if isinstance(f, dict) and "id" in f}
+        return {
+            f["id"]: _class_row(f["id"], f, texts.get(f["id"], "")) for f in got if isinstance(f, dict) and "id" in f
+        }
 
     def ask_writes(batch):
         cards = "\n\n".join(
@@ -601,7 +668,7 @@ def classify(model, project: Project, calls: list[Call], classified: set[str], j
         ask_outside,
         lambda c: _class_row(c["call"].id, {"why": "the model declined to classify it"}),
     )
-    unclear = [c for c in unclear_writes(calls) if c.id not in judged]
+    unclear = [c for c in unclear_writes(calls, project.programs) if c.id not in judged]
     found.writes = _ask_batches(
         found,
         [unclear[i : i + BATCH * 2] for i in range(0, len(unclear), BATCH * 2)],
@@ -609,7 +676,7 @@ def classify(model, project: Project, calls: list[Call], classified: set[str], j
         lambda c: {
             "tool_id": c.id,
             "why": "the model declined to judge it: the rules' guess",
-            "write": write_guess(c, rules.outside(c.name, c.action, command_of(c))),
+            "write": write_guess(c, rules.outside(c.name, c.action, command_of(c), project.programs), project.programs),
         },
     )
     return found

@@ -95,6 +95,8 @@ class CapturedCall:
     call: str  # the call, clipped and redacted, for review
     result_chars: int
     withheld: str  # why its output is never played back, or ""
+    # the outside programs it ran (kubectl, psql, …): each gets a stand-in on the replay's PATH (AL-236)
+    programs: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclass

@@ -384,6 +384,26 @@ def test_a_file_the_recordings_read_that_the_sandbox_lacks_is_there_as_a_stand_i
     assert any("truncate -s 0 /Users/dev/.tuneloop/tuneloop.sqlite" in c for c in sb.commands)
 
 
+def test_each_outside_program_the_session_ran_is_first_on_the_candidate_s_path(conn):
+    """A stand-in per program its outside calls ran, writes too (the candidate gets a refusal, not "command not
+    found"); none for one it never ran (AL-236)."""
+    blobs = Blobs()
+    calls = [
+        {"kind": "infra", "input": "kubectl get pods", "detail": "kubectl", "write": False, "programs": ["kubectl"]},
+        {"kind": "db", "input": "psql -h db -c 'delete from t'", "detail": "psql", "write": True, "programs": ["psql"]},
+        {"kind": "github", "input": "git push", "detail": "git push", "write": True, "programs": []},
+    ]
+    claimed = seed(conn, blobs, calls=calls)
+    h = Harness(conn, blobs)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    sb = h.provider.started[-1][2]
+    assert sorted(p for p in sb.files if p.startswith("/tr/bin/")) == ["/tr/bin/kubectl", "/tr/bin/psql"]
+    assert b"/tr/cli_stub.py kubectl" in sb.files["/tr/bin/kubectl"] and "/tr/cli_stub.py" in sb.files
+    runs = [c for c in sb.commands if "claude -p" in c and "--json-schema" not in c]  # the grader's aside
+    assert runs and all('PATH=/tr/bin:"$PATH" ' in c for c in runs), "every agent run's shell finds them first"
+
+
 def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_of_it(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)

@@ -691,7 +691,10 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     - *classify-calls* (`outside.py`): the mining model says which of the
       session's calls the rules can't place reached something the sandbox
       won't have, and which recorded calls wrote. Per call, so a session's
-      tasks share it (`tr_call_classes`, `tr_call_writes`).
+      tasks share it (`tr_call_classes`, `tr_call_writes`). It also names the
+      programs a call reached outside through (`bq`, a script's `kubectl`):
+      across the organization's sessions they are its list beside the rules'
+      seed, and a replay gives each a stand-in on its PATH (AL-236).
     - *draft* (`draft.py`): the first message verbatim with what the sandbox
       can't resolve in it, the session before the task as a pointer (rendered
       as plain text where an agent reads it), the later messages for the user

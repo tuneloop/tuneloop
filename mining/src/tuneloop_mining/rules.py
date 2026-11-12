@@ -276,9 +276,10 @@ def redact(value):
     return value
 
 
-def outside(name: str, action: str, command: str | None) -> External | None:
+def outside(name: str, action: str, command: str | None, programs: dict[str, str] | None = None) -> External | None:
     """A call to a system the sandbox can't reach: an MCP server's tool, the
-    web, or a shell command `reach.py` says goes out."""
+    web, or a shell command `reach.py` says goes out (`programs`: the ones
+    classify-calls named for the organization, beyond its seed list)."""
     if name.startswith("mcp__") and not name.startswith(_MCP_LOCAL):
         server, _, tool = name[5:].partition("__")
         spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|_", " ", tool)
@@ -289,7 +290,7 @@ def outside(name: str, action: str, command: str | None) -> External | None:
         return External("web", name, False)
     if action != "shell" or not command:
         return None
-    return reach.shell(command)
+    return reach.shell(command, programs)
 
 
 def as_json(value) -> str:

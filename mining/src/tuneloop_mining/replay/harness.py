@@ -74,8 +74,10 @@ def _lines(stdout: str):
 
 
 def _timed(limit: int, name: str) -> str:
-    """The start of a harness's run: stopped at its time limit, its environment marked with the cell's name."""
-    return f"TR_RUN={shlex.quote(name)} timeout -k 10 {limit} "
+    """The start of a harness's run: stopped at its time limit, its environment marked with the cell's name, and
+    the outside programs' stand-ins (`cli_stub.py`) first on its PATH, which its shell tool's commands, and what
+    they start, inherit."""
+    return f'TR_RUN={shlex.quote(name)} PATH={TR}/bin:"$PATH" timeout -k 10 {limit} '
 
 
 def _reaped(command: str, name: str) -> str:

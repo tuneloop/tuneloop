@@ -163,7 +163,9 @@ def test_what_classify_calls_found_comes_back_per_session(conn):  # noqa: F811
     db.save_findings(conn, "o1", "s1", "m", found)  # asked again: kept once
     got = db.findings(conn, "o1", "s1")
     assert got.classified == {"a", "b"} and got.judged == {"k"}
-    assert got.classes == {"a": {"outside": True, "kind": "local-db-read", "write": False, "what": "db"}}
+    assert got.classes == {
+        "a": {"outside": True, "kind": "local-db-read", "write": False, "what": "db", "programs": []}
+    }
     assert got.writes == {"k": True}
     assert db.findings(conn, "o2", "s1").classified == set(), "another organization's are not here"
 
@@ -186,3 +188,30 @@ def test_the_drafted_task_is_the_datasets_own_candidate_not_an_older_questions(c
     # A task is its span and its type: another question's type for the span is another task.
     span_and_type = "|".join(["s1", "main", "s1-r1", "s1-r1", "coding:implement"])
     assert job.task_key == hashlib.sha256(span_and_type.encode()).hexdigest()[:24]
+
+
+def test_the_programs_classify_calls_named_are_the_organization_s_own(conn):  # noqa: F811
+    """AL-236: what the model named across the organization's sessions, each program as the kind its calls were
+    most often found, at this classify version only."""
+    row = {"outside": True, "write": False, "what": "x", "why": "y"}
+    db.save_findings(
+        conn,
+        "o1",
+        "s1",
+        "m",
+        Found(
+            classes=[
+                {"tool_id": "a", "kind": "db", "programs": ["bq"], **row},
+                {"tool_id": "b", "kind": "infra", "programs": ["bq", "vault"], **row},
+            ]
+        ),
+    )
+    db.save_findings(conn, "o1", "s2", "m", Found(classes=[{"tool_id": "c", "kind": "db", "programs": ["bq"], **row}]))
+    db.save_findings(
+        conn, "o2", "s9", "m", Found(classes=[{"tool_id": "d", "kind": "http", "programs": ["xh"], **row}])
+    )
+    conn.execute(
+        "insert into tr_call_classes (org_id, session_id, tool_id, version, outside, kind, write, model, programs) "
+        "values ('o1', 's0', 'old', 1, true, 'db', false, 'm', '{snowsql}')"
+    )
+    assert db.org_programs(conn, "o1") == {"bq": "db", "vault": "infra"}

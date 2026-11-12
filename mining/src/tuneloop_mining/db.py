@@ -884,7 +884,7 @@ def save_draft(conn: psycopg.Connection, org_id: str, task_key: str, spec, paren
 
 @dataclass
 class Findings:
-    classes: dict[str, dict]  # tool id -> {outside, kind, write, what}: the calls found outside
+    classes: dict[str, dict]  # tool id -> {outside, kind, write, what, programs}: the calls found outside
     writes: dict[str, bool]  # tool id -> whether it wrote
     classified: set[str]  # every call asked about, outside or not
     judged: set[str]
@@ -895,7 +895,7 @@ def findings(conn: psycopg.Connection, org_id: str, session_id: str) -> Findings
     from .outside import VERSION, WRITE_VERSION
 
     classes = conn.execute(
-        "select tool_id, outside, kind, write, what from tr_call_classes "
+        "select tool_id, outside, kind, write, what, programs from tr_call_classes "
         "where org_id = %s and session_id = %s and version = %s",
         (org_id, session_id, VERSION),
     ).fetchall()
@@ -904,11 +904,31 @@ def findings(conn: psycopg.Connection, org_id: str, session_id: str) -> Findings
         (org_id, session_id, WRITE_VERSION),
     ).fetchall()
     return Findings(
-        {t: {"outside": o, "kind": k, "write": w, "what": what} for t, o, k, w, what in classes if o},
+        {
+            t: {"outside": o, "kind": k, "write": w, "what": what, "programs": list(p or [])}
+            for t, o, k, w, what, p in classes
+            if o
+        },
         dict(writes),
         {r[0] for r in classes},
         {r[0] for r in writes},
     )
+
+
+def org_programs(conn: psycopg.Connection, org_id: str) -> dict[str, str]:
+    """{program: kind}: the programs classify-calls named, at this version, across the organization's sessions
+    (AL-236), each as the kind its calls were found most often. The rules know them beside their own seed."""
+    from .outside import VERSION
+
+    rows = conn.execute(
+        "select p, kind, count(*) from tr_call_classes, unnest(programs) p "
+        "where org_id = %s and version = %s group by p, kind order by p, count(*) desc, kind",
+        (org_id, VERSION),
+    ).fetchall()
+    out: dict[str, str] = {}
+    for program, kind, _ in rows:
+        out.setdefault(program, kind)
+    return out
 
 
 def save_findings(conn: psycopg.Connection, org_id: str, session_id: str, model: str, found) -> None:
@@ -916,8 +936,9 @@ def save_findings(conn: psycopg.Connection, org_id: str, session_id: str, model:
 
     with conn.cursor() as cur:
         cur.executemany(
-            "insert into tr_call_classes (org_id, session_id, tool_id, version, outside, kind, write, what, why, model) "
-            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing",
+            "insert into tr_call_classes "
+            "(org_id, session_id, tool_id, version, outside, kind, write, what, why, model, programs) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing",
             [
                 (
                     org_id,
@@ -930,6 +951,7 @@ def save_findings(conn: psycopg.Connection, org_id: str, session_id: str, model:
                     f["what"],
                     f["why"],
                     model,
+                    list(f.get("programs") or []),
                 )
                 for f in found.classes
             ],

@@ -209,7 +209,7 @@ A port of `cell.run` (`replay/cell.py:353-538`), run in the worker:
 | Per-task prep | Baseline in `tr_start_baselines`; `test_cmd` frozen into the task | `replay_task_prep`, made by the first cell of a task: the test commands (one per project, frozen into the task by the verifier, §5.5), their baselines, the simulator's renderings, the stand-ins and the MCP tools (§9). |
 | Image | The task's snapshot, with the harness in it | The task's harness layer (§5.2) |
 | Sandbox | `Sandbox.create(image_id, allowlist = Bedrock + gateway)`, plus the `env` sidecar | `provider.start(layer)` with no network; the relay server held open in it on a stream |
-| Files | `hook.py` and `mcp_stub.py` written over the image's; `mcp.json` and `placeholders.json` from the image; `settings.json` | All written by the cell: the harness's interceptor and config, the MCP stub, stand-ins |
+| Files | `hook.py` and `mcp_stub.py` written over the image's; `mcp.json` and `placeholders.json` from the image; `settings.json` | All written by the cell: the harness's interceptor and config, the MCP stub, stand-ins, and the outside programs' stand-ins (`cli_stub.py`, `/tr/bin/<name>`) |
 | History | Native JSONL, compacted if long; text as a fallback | Text, placed above the first message, cut to the model's budget |
 | Agent runs | Up to 8 × `claude -p`, 30 minutes each, under `timeout -k 10` | Up to 8 runs of the harness, 30 minutes each, under `timeout -k 10`, continuing one session |
 | Simulated user | Between runs, on the host | The same, through the gateway |
@@ -319,6 +319,15 @@ offered.
   that run it; Codex's hooks speak Claude Code's protocol already. The
   decisions, the refusal wording and the stand-ins are the environment
   agent's, so they are the same for every harness.
+- **The outside programs have stand-ins** (`cli_stub.py`, AL-236). An
+  interceptor sees only the command a shell tool is given, so a program a
+  candidate's script starts ran its own `kubectl` unseen, and a candidate
+  that checked first (`which kubectl psql`) found nothing. Each outside
+  program the session's calls ran (`captured_calls[].programs`) is
+  `/tr/bin/<name>`, first on every agent run's PATH (`harness._timed`), and
+  asks the environment agent's `/decide` as the hook does. It prints what
+  comes back, or, when the call stays local, runs the sandbox's own program of
+  that name (so curl is shadowed safely), or else is "command not found".
 - **What each harness got wrong, that its adapter puts right** (each found by
   running it against a stub gateway):
   - opencode stores a rewritten call as the model's own, so the model would
