@@ -141,8 +141,10 @@ def install_script(path: str, steps: list[str], started: float, tag: bool = True
     the tree they leave (a lockfile an install rewrote is part of the start,
     not of a task's work), the index put back at `base`. Not with `tag`
     false (a worktree of the start's: its repo's tags are the start's). The
-    checkouts `inside` its folder are left out of the tag: `git add -A`
-    would take each for an embedded repository."""
+    checkouts `inside` its folder that git doesn't ignore are left out of the
+    tag: `git add -A` would take each for an embedded repository. An ignored
+    one isn't added anyway, and excluding it makes `git add` exit 1 (its
+    "paths are ignored" advice), so the script asks git which are ignored."""
     q = shlex.quote
     lines = [f"{GIT_SYSTEM} || exit 96", f"cd {q(path)} || exit 97"]
     for i, step in enumerate(steps):
@@ -152,7 +154,14 @@ def install_script(path: str, steps: list[str], started: float, tag: bool = True
     when = int(started)
     add = "git add -A"
     if inside:
-        add += " -- . " + " ".join(q(f":(exclude,literal){os.path.relpath(p, path)}") for p in inside)
+        rels = [os.path.relpath(p, path) for p in inside]
+        add = (
+            "set --"
+            + "".join(
+                f' && {{ git check-ignore -q -- {q(r)} || set -- "$@" {q(f":(exclude,literal){r}")}; }}' for r in rels
+            )
+            + ' && git add -A -- . "$@"'
+        )
     if tag:
         lines.append(
             f"cd {q(path)} && {add} && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "

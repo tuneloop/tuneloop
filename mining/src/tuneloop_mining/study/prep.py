@@ -57,8 +57,10 @@ from ..start import Checkout, Others
 # (AL-229); 11: each captured call names the outside programs it ran, which get stand-ins on a run's PATH (AL-236);
 # 12: a folder the shell expands (`git -C $w`) names no repo, so it's no longer flagged `unmirrored_repo` (AL-234);
 # 13: the reads of a file in a checkout that git lacks (a gitignored handoff) are recorded, and one read whole is in
-# the reference's start, as in every run's (AL-235).
-VERSION = 13
+# the reference's start, as in every run's (AL-235); 15 (after AL-242's 14): a worktree inside the start's checkout
+# under a folder git ignores (`.claude/worktrees/x`) no longer fails the session snapshot, so a session the cap left
+# failed at an earlier version is prepped again (AL-241).
+VERSION = 15
 
 
 def task_id(session_id: str) -> str:

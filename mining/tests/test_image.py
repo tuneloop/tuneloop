@@ -298,4 +298,50 @@ def test_a_worktree_inside_the_start_checkout_is_left_out_of_the_starts_tag(tmp_
 
     image.session_snapshot(Provider(), "base:1", start(m, c["m1"]), started=DAY(3), others=[fix])
     (tag,) = [cmd for cmd in box.commands if "git tag -f start" in cmd]
-    assert "cd /Users/b/r && git add -A -- . ':(exclude,literal).claude/worktrees/fix' && " in tag, tag
+    assert "':(exclude,literal).claude/worktrees/fix'" in tag, tag
+
+
+def with_worktree_inside(tmp_path, gitignore):
+    """A checkout with `base` tagged, a worktree of its own at `.claude/worktrees/x`, and a lockfile an install
+    rewrote."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "t@t")
+    git(repo, "config", "user.name", "t")
+    (repo / ".gitignore").write_text(gitignore)
+    (repo / "package-lock.json").write_text("{}")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "m1", when=DAY(1))
+    git(repo, "tag", "base")
+    git(repo, "worktree", "add", "-q", "-b", "x", str(repo / ".claude/worktrees/x"))
+    (repo / "package-lock.json").write_text('{"lockfileVersion": 3}')
+    return repo
+
+
+def install(tmp_path, repo, inside):
+    """`install_script` with no installs, run as the sandbox runs it (`bash -c`), git's system config a file of the
+    test's own."""
+    env = {**os.environ, "GIT_CONFIG_SYSTEM": str(tmp_path / "gitconfig"), "GIT_CONFIG_GLOBAL": os.devnull}
+    script = image.install_script(str(repo), [], DAY(3), inside=[str(p) for p in inside])
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+
+
+def test_a_worktree_inside_under_an_ignored_folder_leaves_the_start_tagged(tmp_path):
+    """AL-241: with `.claude` ignored, excluding `.claude/worktrees/x` from `git add -A` makes git print its "paths are
+    ignored" advice and exit 1, though it staged the rest, and the snapshot's setup failed. An ignored checkout isn't
+    added anyway, so it needs no exclude."""
+    repo = with_worktree_inside(tmp_path, ".claude\n")
+    ran = install(tmp_path, repo, [repo / ".claude/worktrees/x"])
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert git(repo, "ls-tree", "-r", "--name-only", "start").split() == [".gitignore", "package-lock.json"]
+    assert git(repo, "show", "start:package-lock.json") == '{"lockfileVersion": 3}', "the install's rewrite is in it"
+
+
+def test_a_worktree_inside_that_git_doesnt_ignore_stays_out_of_the_start(tmp_path):
+    """A nested checkout git doesn't ignore is still excluded: `git add -A` would take it for an embedded repository
+    and put a gitlink in `start`."""
+    repo = with_worktree_inside(tmp_path, "node_modules\n")
+    ran = install(tmp_path, repo, [repo / ".claude/worktrees/x"])
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert git(repo, "ls-tree", "-r", "--name-only", "start").split() == [".gitignore", "package-lock.json"]
