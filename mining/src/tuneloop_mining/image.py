@@ -64,9 +64,11 @@ def tips_at(mirror: Mirror, started: float) -> dict[str, str]:
     return out
 
 
-def build_checkout(start: Checkout, started: float, into: Path) -> dict[str, str]:
+def build_checkout(start: Checkout, started: float, into: Path, extra: list[str] = ()) -> dict[str, str]:
     """The checkout at `into`: the start commit checked out on its branch,
-    `base` tagged there, the other branches as they stood. Returns the tips.
+    `base` tagged there, the other branches as they stood, and the objects
+    of `extra` (its worktrees' commits, which no branch may reach yet).
+    Returns the tips.
 
     It is a clone as a developer's is: `origin` a remote (at GitHub, never
     reached: the sandbox has no network) with its HEAD on the default
@@ -80,20 +82,11 @@ def build_checkout(start: Checkout, started: float, into: Path) -> dict[str, str
     branch = start.branch or default
     into.mkdir(parents=True, exist_ok=True)
     _git(into, "init", "-q", "-b", branch)
-    fill_mirror(mirror, [start.commit, *sorted(set(tips.values()))])
+    wanted = list(dict.fromkeys([start.commit, *sorted(set(tips.values())), *extra]))
+    fill_mirror(mirror, wanted)
     # Any commit by hash, from a mirror that only advertises its branches.
     upload = "git -c uploadpack.allowAnySHA1InWant=true upload-pack"
-    _git(
-        into,
-        "fetch",
-        "-q",
-        "--no-tags",
-        f"--upload-pack={upload}",
-        str(mirror.path),
-        start.commit,
-        *sorted(set(tips.values())),
-        env=mirror.env(),
-    )
+    _git(into, "fetch", "-q", "--no-tags", f"--upload-pack={upload}", str(mirror.path), *wanted, env=mirror.env())
     for name, tip in tips.items():
         _git(into, "update-ref", f"refs/remotes/origin/{name}", tip)
     _git(into, "remote", "add", "origin", f"https://github.com/{start.repo}.git")
@@ -142,10 +135,11 @@ def needs_pack(mirror: Mirror, needs: list[str], have: list[str]) -> bytes:
     return pack.stdout
 
 
-def install_script(path: str, steps: list[str], started: float) -> str:
+def install_script(path: str, steps: list[str], started: float, tag: bool = True) -> str:
     """The installs, each allowed to fail on its own, then `start` tagged at
     the tree they leave (a lockfile an install rewrote is part of the start,
-    not of a task's work), the index put back at `base`."""
+    not of a task's work), the index put back at `base`. Not with `tag`
+    false (a worktree of the start's: its repo's tags are the start's)."""
     q = shlex.quote
     lines = [f"{GIT_SYSTEM} || exit 96", f"cd {q(path)} || exit 97"]
     for i, step in enumerate(steps):
@@ -153,11 +147,28 @@ def install_script(path: str, steps: list[str], started: float) -> str:
             f'( {step} ) > /tmp/install-{i}.log 2>&1 || echo "[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log)"'
         )
     when = int(started)
-    lines.append(
-        f"cd {q(path)} && git add -A && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
-        "git commit -qm start --allow-empty --no-verify && git tag -f start && git reset -q base"
-    )
+    if tag:
+        lines.append(
+            f"cd {q(path)} && git add -A && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
+            "git commit -qm start --allow-empty --no-verify && git tag -f start && git reset -q base"
+        )
     return "\n".join(lines)
+
+
+def worktree_add(start: Checkout, worktree: Checkout) -> str:
+    """The command that makes a worktree of the start's checkout (`Checkout.worktree`): on its branch at its commit,
+    or detached when it had none, or had the start's own (which git checks out in one worktree only)."""
+    q = shlex.quote
+    on = f"-B {q(worktree.branch)}" if worktree.branch and worktree.branch != start.branch else "--detach"
+    return f"git -C {q(start.path)} worktree add -q {on} {q(worktree.path)} {worktree.commit}"
+
+
+def _files_at(repo: Path, commit: str, into: Path) -> Path:
+    """The files of `repo` at `commit`, laid out at `into`, for what installs they need (`toolchain.installs`)."""
+    data = subprocess.run(["git", "-C", str(repo), "archive", commit], capture_output=True, check=True).stdout
+    into.mkdir(parents=True)
+    tarfile.open(fileobj=io.BytesIO(data)).extractall(into, filter="tar")
+    return into
 
 
 def session_snapshot(
@@ -169,25 +180,42 @@ def session_snapshot(
     others: list[Checkout] = (),
 ) -> tuple[str, dict]:
     """Make the session's snapshot; (its reference, what was installed). `others` are the other repos the session
-    used (`start.others`), each a checkout at its own path, made as the start's is. Their installs run first, so the
-    start's toolchain (a node or rust version set for the whole image) is the one left."""
+    used (`start.others`), each a checkout at its own path, made as the start's is, and the worktrees of the start's
+    repo it used (`Checkout.worktree`), each made from the start's checkout once that is in. Their installs run
+    first, so the start's toolchain (a node or rust version set for the whole image) is the one left."""
     t0 = time.time()
-    built = []
+    clones, worktrees = [c for c in others if not c.worktree], [c for c in others if c.worktree]
+    built = []  # (checkout, its installs, its tar; None for a worktree)
     with tempfile.TemporaryDirectory() as tmp:
-        for i, c in enumerate([*others, start]):
+        for i, c in enumerate(clones):
             repo = Path(tmp) / f"repo-{i}"
             build_checkout(c, started, repo)
             built.append((c, toolchain.installs(repo), _tar(repo)))
+        repo = Path(tmp) / "start"
+        build_checkout(start, started, repo, extra=[w.commit for w in worktrees])
+        own = (start, toolchain.installs(repo), _tar(repo))
+        for i, w in enumerate(worktrees):
+            built.append((w, toolchain.installs(_files_at(repo, w.commit, Path(tmp) / f"worktree-{i}")), None))
+        built.append(own)
     box = provider.start(base_image, network=True, limits=Limits(), labels=labels)
     failed = []
     try:
         if start.home:
             box.exec(f"mkdir -p {shlex.quote(start.home)}", timeout=60)
-        for c, _, data in sorted(built, key=lambda b: len(b[0].path)):  # a repo inside another's folder goes in after
+        laid = [b for b in built if b[2] is not None]
+        for c, _, data in sorted(laid, key=lambda b: len(b[0].path)):  # a repo inside another's folder goes in after
             box.put_tar(c.path, data)
+        if worktrees:
+            box.exec(GIT_SYSTEM, timeout=60)  # the start's checkout trusted, as the tar keeps its files' owners
+        for w in worktrees:
+            ran = box.exec(worktree_add(start, w), timeout=600)
+            if ran.code != 0:
+                raise RuntimeError(f"the session snapshot's worktree {w.path} could not be made: {ran.stderr[-400:]}")
         env = {"HOME": start.home} if start.home else None
-        for c, steps, _ in built:
-            ran = box.exec(install_script(c.path, steps, started), timeout=INSTALL_TIMEOUT, env=env)
+        for c, steps, data in built:
+            ran = box.exec(
+                install_script(c.path, steps, started, tag=data is not None), timeout=INSTALL_TIMEOUT, env=env
+            )
             if ran.code != 0:
                 raise RuntimeError(
                     f"the session snapshot's setup failed in {c.path}: {(ran.stderr or ran.stdout)[-400:]}"

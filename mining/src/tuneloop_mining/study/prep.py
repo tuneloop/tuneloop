@@ -50,8 +50,10 @@ from ..start import Checkout, Others
 # refs it still lacks flagged (`missing_ref`); 6: a patch per branch, from where the session's own commits on it
 # begin, each fetch at its own call's time, and how much of its branches on GitHub it holds (`uncovered`); 7: the
 # images and files the developer sent, from their requests; 8: the other mirrored repos the session used, each a
-# checkout of its own (AL-223), and the ones no mirror holds flagged (`unmirrored_repo`).
-VERSION = 8
+# checkout of its own (AL-223), and the ones no mirror holds flagged (`unmirrored_repo`); 9: the worktrees of the
+# start's repo that were there before the session (a sibling `../repo-x`), each a worktree in the snapshot, and one
+# the session made no longer flagged (AL-230).
+VERSION = 9
 
 
 def task_id(session_id: str) -> str:

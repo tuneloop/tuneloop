@@ -23,6 +23,15 @@ session named in it, at its default branch where it stood when the session
 started (`guessed`). Where the session ran git in a folder no mirror names,
 the folder is a repo the organization doesn't mirror (`unmirrored`), whose
 reads stay reads of files outside the checkouts.
+
+Unless it is a worktree of the start's own repo, made before the session (a
+sibling such as `../repo-x`, which a developer works in from the main
+checkout): one a `git worktree list` of the start's checkout names, or one the
+session ran git in that holds the start repo's files. It is a checkout too
+(`worktree`), made from the start's in the snapshot, on the branch git's own
+output showed it had (the listing, a `git status` there), where that branch
+stood when the session started. A folder the session's own `git worktree add`
+made is neither: the replay makes it as the session did.
 """
 
 from __future__ import annotations
@@ -52,6 +61,8 @@ class Checkout:
     guessed: bool
     dirty: list[str] = field(default_factory=list)  # files the start had uncommitted, as the agent listed them
     mirror: Mirror | None = field(default=None, repr=False, compare=False)
+    # A worktree of the start's checkout (AL-230), made from it in the snapshot; `branch` None: a detached HEAD.
+    worktree: bool = False
 
 
 def home_of(path: str) -> str | None:
@@ -145,7 +156,9 @@ _HOME_PATH = re.compile(
 
 @dataclass
 class Others:
-    checkouts: list[Checkout]  # each other mirrored repo the session used, at the session's path for it
+    # each other mirrored repo the session used, at the session's path for it, then each worktree of the start's
+    # (`worktree`)
+    checkouts: list[Checkout]
     unmirrored: list[str]  # folders below the home folder the session ran git in that no mirror holds
 
 
@@ -154,21 +167,28 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
     directory, the paths in a command and in the scripts it runs inline, the folders its `cd`s and `git -C`s go to,
     relative ones from where the call ran), outside the start's checkout, below a
     folder named like a mirrored repo other than the start's that holds the folder or a file the session named in
-    it. Each is checked out at its default branch where it stood when the session started."""
-    named, gits = [], []
-    for c in doc.calls:
+    it. Each is checked out at its default branch where it stood when the session started. Then the worktrees of
+    the start's repo the session used that were there when it began (`_worktrees`)."""
+    named, gits, adds = [], [], {}  # (call, path), (call, folder git ran in), {folder: the call that first added it}
+    for k, c in enumerate(doc.calls):
         i = c.input if isinstance(c.input, dict) else {}
         named += [
-            v for k in ("file_path", "filePath", "path", "notebook_path", "workdir") if isinstance(v := i.get(k), str)
+            (k, v)
+            for key in ("file_path", "filePath", "path", "notebook_path", "workdir")
+            if isinstance(v := i.get(key), str)
         ]
         cmd = command_of(c)
-        named += _HOME_PATH.findall(cmd)
+        named += [(k, p) for p in _HOME_PATH.findall(cmd)]
         # where its `cd`s went and where its git ran, a relative folder from where the call ran
         here = i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
         went = rules.folders(cmd, here, start.home)
-        named += [d for _, d in went]
-        gits += [d for what, d in went if what.startswith("git")]
-    paths = [p for p in dict.fromkeys(_absolute(p, start.home) for p in named) if p and not _under(p, start.path)]
+        named += [(k, d) for _, d in went]
+        gits += [(k, d) for what, d in went if what.startswith("git")]
+        for d in rules.worktree_adds(cmd, here, start.home):
+            adds.setdefault(d, k)
+    named = [(k, a) for k, p in named if (a := _absolute(p, start.home))]
+    gits = [(k, a) for k, d in gits if (a := _absolute(d, start.home))]
+    paths = [p for p in dict.fromkeys(p for _, p in named) if not _under(p, start.path)]
     found: dict[str, list[Mirror]] = {}
     for p in paths:
         if (at := _repo_folder(p, start.home, mirrors)) and start.repo not in {m.name for m in at[1]}:
@@ -200,17 +220,132 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
                 )
             )
     homes = [start.path, *(c.path for c in checkouts)]
+    worktrees, made = _worktrees(doc, start, mirrors, started, named, gits, adds, homes, paths)
+    homes += [w.path for w in worktrees] + made
     unmirrored = sorted(
         {
             d
-            for g in gits
-            if (d := _absolute(g, start.home))
-            and home_of(d) == start.home  # below the developer's home: not scratch space (/tmp)
+            for _, d in gits
+            if home_of(d) == start.home  # below the developer's home: not scratch space (/tmp)
             and not any(_under(d, h) for h in homes)
             and _repo_folder(d, start.home, mirrors) is None
         }
     )
-    return Others(checkouts, unmirrored)
+    return Others([*checkouts, *worktrees], unmirrored)
+
+
+# A `git worktree list` line: the worktree's path, its HEAD, and its branch (none: a detached HEAD).
+_LISTED = re.compile(r"^(/.*?)\s+([0-9a-f]{7,40}) (?:\[([^\]\n]+)\]|\(detached HEAD\))", re.M)
+# The branch a `git status` names: its long form's first line, or its short form's (`-b`) `## <branch>...<upstream>`.
+_ON_BRANCH = re.compile(r"^On branch (\S+)$", re.M)
+_SHORT_BRANCH = re.compile(r"^## (\S+?)(?:\.\.\.\S+)?(?: \[[^\]\n]*\])?$", re.M)
+_STATUS_SHOWS_BRANCH = re.compile(r"\bgit\b[^;&|\n]*\sstatus\b[^;&|\n]*\s(?:-[a-z]*b[a-z]*|--branch)\b")
+
+
+def _worktrees(
+    doc: Document, start: Checkout, mirrors: Mirrors, started: float, named, gits, adds, homes, paths
+) -> tuple[list[Checkout], list[str]]:
+    """(the worktrees of the start's repo that were there when the session began and that it used, the folders its
+    own `git worktree add`s made). A folder is such a worktree when a `git worktree list` of the start's checkout
+    names it, or when git ran in it, or below it, and it holds the start repo's files (`_worktree_root`). One a `git
+    worktree add` made is the session's own, unless the session used it before (removed and made again). Each is on
+    the branch git's own output first showed it had (`_shown`), where that branch stood when the session started, else
+    at the commit the listing showed; one git showed nothing of, or at a commit no mirror holds, is none."""
+    used = [*named, *gits]
+
+    def first_use(folder: str) -> int | None:
+        return min((k for k, p in used if _under(p, folder)), default=None)
+
+    made = sorted(d for d, k in adds.items() if (u := first_use(d)) is None or u >= k)
+    taken = [*homes, *made]
+    free = lambda d: not any(_under(d, h) or _under(h, d) for h in taken)  # noqa: E731
+    roots = [p for p in _listed(doc, start) if free(p) and first_use(p) is not None]
+    for d in dict.fromkeys(d for _, d in gits):
+        if (
+            start.home
+            and home_of(d) == start.home
+            and free(d)
+            and not any(_under(d, r) for r in roots)
+            and _repo_folder(d, start.home, mirrors) is None
+            and (r := _worktree_root(d, paths, start))
+            and free(r)
+        ):
+            roots.append(r)
+    shown = _shown(doc, start, roots)
+    out = []
+    for root in sorted(roots):
+        if root not in shown:
+            continue
+        sha, branch = shown[root]
+        tip = mirrors.tip_at(start.mirror, branch, started) if branch else None
+        commit = tip or (start.mirror.full_sha(sha) if sha else None)
+        if not commit:
+            continue
+        out.append(
+            Checkout(
+                path=root,
+                cwd=root,
+                repo=start.repo,
+                commit=commit,
+                branch=branch,
+                home=start.home,
+                how=f"{branch} when the session started" if tip else "where its `git worktree list` showed it",
+                guessed=True,
+                mirror=start.mirror,
+                worktree=True,
+            )
+        )
+    return out, made
+
+
+def _listing(call, start: Checkout) -> dict[str, tuple[str, str | None]]:
+    """{path: (HEAD, branch)} of a `git worktree list` of the start's checkout (the listing names it) that the call
+    ran; {} for any other call."""
+    cmd = command_of(call)
+    if "worktree list" not in cmd or "--porcelain" in cmd:
+        return {}
+    lines = {os.path.normpath(p): (sha, branch or None) for p, sha, branch in _LISTED.findall(call.result or "")}
+    return lines if start.path in lines else {}
+
+
+def _listed(doc: Document, start: Checkout) -> list[str]:
+    """Every folder a `git worktree list` of the start's checkout named, besides the start's."""
+    return list(dict.fromkeys(p for c in doc.calls for p in _listing(c, start) if p != start.path))
+
+
+def _worktree_root(d: str, paths: list[str], start: Checkout) -> str | None:
+    """The folder at or above `d`, below the home folder, that holds the most of what the session named in it (and
+    `d` itself) as the start's repo does at the start's commit; None when it holds none of it."""
+    best, score, at = None, 0, d
+    while at != start.home and _under(at, start.home):
+        rels = [p[len(at) + 1 :] for p in paths if p.startswith(at + "/")] + ([d[len(at) + 1 :]] if at != d else [])
+        if (hits := _held(start.mirror, start.commit, list(dict.fromkeys(rels)))) > score:
+            best, score = at, hits
+        at = os.path.dirname(at)
+    return best
+
+
+def _shown(doc: Document, start: Checkout, roots: list[str]) -> dict[str, tuple[str | None, str | None]]:
+    """{root: (HEAD, branch)}: what git's own output first showed of each worktree, in the session's order: a `git
+    worktree list` of the start's checkout (its HEAD, and its branch or none for a detached one), or a `git status`
+    run there, and nowhere else on its line, that names one branch."""
+    out: dict[str, tuple[str | None, str | None]] = {}
+    for c in doc.calls:
+        for root, seen in _listing(c, start).items():
+            if root in roots:
+                out.setdefault(root, seen)
+        if not c.result or "status" not in (cmd := command_of(c)):
+            continue
+        i = c.input if isinstance(c.input, dict) else {}
+        here = i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
+        ran = [d for what, d in rules.folders(cmd, here, start.home) if what == "git status"]
+        names = set(_ON_BRANCH.findall(c.result))
+        if _STATUS_SHOWS_BRANCH.search(cmd):
+            names |= set(_SHORT_BRANCH.findall(c.result))
+        for root in roots:
+            if ran and len(names) == 1 and all(_under(d, root) for d in ran):
+                out.setdefault(root, (None, next(iter(names))))
+    return out
 
 
 def _absolute(path: str, home: str | None) -> str | None:

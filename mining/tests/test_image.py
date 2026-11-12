@@ -221,3 +221,52 @@ def test_a_session_snapshot_holds_each_other_repo_the_session_used_at_its_own_pa
         {"path": "/Users/b/r", "repo": "acme/r", "commit": c["m1"]},
         {"path": "/Users/b/projects/web", "repo": "acme/web", "commit": cw["m5"]},
     ]
+
+
+def test_a_session_snapshot_makes_each_worktree_of_the_start_from_its_checkout(tmp_path):
+    """AL-230: a worktree of the start's repo (a sibling the developer worked in, `Checkout.worktree`) is no clone of
+    its own. Once the start's checkout is laid in, it is made from it, on its branch at its commit (which the start's
+    history then holds, though no branch reached it when the session started), or detached, and installed. It tags
+    nothing: a repo's worktrees share their tags, and `start` and `base` are the start's."""
+    m, c = mirror(tmp_path)
+    fix = Checkout(
+        path="/Users/b/r-fix",
+        cwd="/Users/b/r-fix",
+        repo="acme/r",
+        commit=c["f6"],
+        branch="fix",
+        home="/Users/b",
+        how="where the session's reads of it fit",
+        guessed=True,
+        mirror=m,
+        worktree=True,
+    )
+    old = dataclasses.replace(fix, path="/Users/b/r-old", cwd="/Users/b/r-old", commit=c["f1"], branch=None)
+    box = Recorded()
+
+    class Provider:
+        name = "recorded"
+
+        def start(self, image_ref, *, network=False, limits=None, labels=None):
+            return box
+
+    ref, summary = image.session_snapshot(Provider(), "base:1", start(m, c["m1"]), started=DAY(3), others=[fix, old])
+    assert ref == "recorded-1"
+    assert set(box.files) == {"/Users/b/r/<tar>"}, "no clone of their own"
+    adds = [cmd for cmd in box.commands if "worktree add" in cmd]
+    assert adds == [
+        f"git -C /Users/b/r worktree add -q -B fix /Users/b/r-fix {c['f6']}",
+        f"git -C /Users/b/r worktree add -q --detach /Users/b/r-old {c['f1']}",
+    ]
+    installs = [cmd for cmd in box.commands if "npm ci" in cmd]
+    assert [s.split("cd ", 2)[1].split(" ")[0] for s in installs] == ["/Users/b/r-fix", "/Users/b/r-old", "/Users/b/r"]
+    assert box.commands.index(adds[-1]) < box.commands.index(installs[0])
+    assert not any("git tag" in s or "git reset" in s for s in installs[:2])
+    assert "git tag -f start" in installs[2]
+    untar(box.files["/Users/b/r/<tar>"], tmp_path / "laid")
+    git(tmp_path / "laid", "cat-file", "-e", f"{c['f6']}^{{commit}}")
+    assert summary["checkouts"] == [
+        {"path": "/Users/b/r", "repo": "acme/r", "commit": c["m1"]},
+        {"path": "/Users/b/r-fix", "repo": "acme/r", "commit": c["f6"]},
+        {"path": "/Users/b/r-old", "repo": "acme/r", "commit": c["f1"]},
+    ]

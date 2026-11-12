@@ -602,3 +602,83 @@ def subprocess_out(repo, *args):
     import subprocess
 
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+SIBLING = "/Users/b/router-x"
+
+
+def branch_in_router(root, name):
+    """Branch `name` in acme/router's mirror, one commit from main, dated the day before the session; that commit."""
+    import os
+    import subprocess
+
+    work = root.parent / f"{name}-work"
+    run = lambda *a, env=None: subprocess.run(["git", *a], check=True, capture_output=True, text=True, env=env)  # noqa: E731
+    run("clone", "-q", str(root / "o1" / "acme" / "router.git"), str(work))
+    run("-C", str(work), "checkout", "-q", "-b", name)
+    (work / "a.py").write_text("x = 'on the branch'\n")
+    env = {**os.environ, "GIT_AUTHOR_DATE": "2025-10-28T10:00:00Z", "GIT_COMMITTER_DATE": "2025-10-28T10:00:00Z"}
+    run("-C", str(work), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", name, env=env)
+    run("-C", str(work), "push", "-q", "origin", name)
+    return run("-C", str(work), "rev-parse", "HEAD").stdout.strip()
+
+
+def in_a_sibling(commit):
+    """26abd7a1's shape: a session that started in the main checkout and worked in a sibling worktree of it, which an
+    earlier session made, on branch `x` (its `git status` there says so)."""
+    doc = talked(commit)
+    doc["toolCalls"] = [
+        {
+            "id": "c1",
+            "name": "Bash",
+            "action": "shell",
+            "input": {"command": f"cd {SIBLING} && git status"},
+            "result": {"raw": "On branch x\nnothing to commit, working tree clean\n"},
+            "ts": at(2),
+        },
+        {
+            "id": "c2",
+            "name": "Edit",
+            "action": "file_write",
+            "input": {"file_path": f"{SIBLING}/a.py", "old_string": "on the branch", "new_string": "edited"},
+            "result": {"raw": "ok"},
+            "ts": at(11),
+        },
+    ]
+    return doc
+
+
+def test_a_session_that_worked_in_a_sibling_worktree_of_its_repo_has_it_everywhere_its_runs_look(
+    conn, mirrors, tmp_path
+):  # noqa: F811
+    """AL-230, 26abd7a1 (PR #141): the sibling worktree the session worked in is a worktree of the start's checkout in
+    its snapshot, on its branch where it stood when the session started, so the reference resets it there and replays
+    its edits there, a run's sandbox has it as a checkout of the start's repo, and nothing is flagged `unmirrored_repo`.
+    Classify-calls takes its paths as the project's: nothing there is asked about."""
+    root, commit = mirrors
+    x = branch_in_router(root, "x")
+    kept_in_a_study(conn, commit, in_a_sibling(commit))
+    box, replay = Recorded(), replayed()
+    model = ScriptedModel(NO_DECISIONS)
+    line = prep_one(conn, root, tmp_path, box, model=model, replay=replay)
+    assert "ok" in line, line
+    assert [a["tool"] for a in model.asked] == ["decisions"], "no call asked about: the worktree is the project's"
+
+    # The snapshot: the start's checkout laid in, and the worktree made from it, on `x`.
+    assert set(box.files) == {f"{HOME}/<tar>"}
+    assert f"git -C {HOME} worktree add -q -B x {SIBLING} {x}" in box.commands
+    (kept,) = conn.execute("select checkouts from tr_session_snapshots").fetchone()
+    assert kept == [
+        {"path": HOME, "repo": "acme/router", "commit": commit},
+        {"path": SIBLING, "repo": "acme/router", "commit": x},
+    ]
+    # The reference: both reset to where they stood, the edit made in the worktree.
+    ran = json.loads(replay.files["/rerun/plan.json"])
+    assert [(c["path"], c["reset_to"]) for c in ran["checkouts"]] == [(HOME, commit), (SIBLING, x)]
+    assert [(s["kind"], s.get("path")) for s in ran["steps"]] == [("shell", None), ("edit", f"{SIBLING}/a.py")]
+    sandbox, reference = conn.execute("select sandbox, reference from session_prep").fetchone()
+    assert sandbox["checkouts"] == [
+        {"path": HOME, "repo": "acme/router", "base": commit},
+        {"path": SIBLING, "repo": "acme/router", "base": x},
+    ]
+    assert not any(f["kind"] == "unmirrored_repo" for f in reference["flags"])

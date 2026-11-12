@@ -545,7 +545,9 @@ def anchored(doc, span, start, others: list) -> list:
 
 def _remote_git_in(step: dict, call: Call, others: list, home: str | None, cwd: str) -> str | None:
     """The other repo (`owner/name`) a fetch, pull or push step works in: where its git runs (`rules.folders`),
-    from the call's working directory, else the session's; None for any other step, or one in the start's repo."""
+    from the call's working directory, else the session's; None for any other step, or one in the start's repo (its
+    checkout or a worktree of it, `Checkout.worktree`)."""
+    others = [o for o in others if not o.worktree]
     if not others or step.get("kind") != "shell":
         return None
     if not (step.get("fetch") or step.get("fast_forward") or OFFLINE_PUSH in (step.get("command") or "")):

@@ -198,12 +198,16 @@ def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
 def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str], others=(), started=None) -> str:
     """A session snapshot is the provider's own: another provider, or another
     Modal workspace, can't start it. The session's other repos (AL-223) are
-    part of it too, each where its branches stood; with none, the key is the
-    one a snapshot of the start alone always had."""
+    part of it too, each where its branches stood, and the worktrees of the
+    start's (AL-230), each on its branch at its commit; with none, the key is
+    the one a snapshot of the start alone always had."""
     made_by = [setup.provider, setup.modal_token_id or ""] if setup else []
     parts = [made_by, base, start.repo, start.path, start.commit, sorted(tips.items()), image.RECIPE_VERSION]
     for o in others:
-        parts.append([o.repo, o.path, o.commit, sorted(image.tips_at(o.mirror, started).items())])
+        if o.worktree:
+            parts.append(["worktree", o.path, o.branch, o.commit])
+        else:
+            parts.append([o.repo, o.path, o.commit, sorted(image.tips_at(o.mirror, started).items())])
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
 
 
