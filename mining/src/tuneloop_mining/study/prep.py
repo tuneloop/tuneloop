@@ -52,8 +52,9 @@ from ..start import Checkout, Others
 # images and files the developer sent, from their requests; 8: the other mirrored repos the session used, each a
 # checkout of its own (AL-223), and the ones no mirror holds flagged (`unmirrored_repo`); 9: the worktrees of the
 # start's repo that were there before the session (a sibling `../repo-x`), each a worktree in the snapshot, and one
-# the session made no longer flagged (AL-230).
-VERSION = 9
+# the session made no longer flagged (AL-230); 10: coverage reads each branch by the names the session pushed it as
+# (AL-229).
+VERSION = 10
 
 
 def task_id(session_id: str) -> str:

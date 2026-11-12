@@ -134,6 +134,7 @@ SCRIPT = os.path.join(WORK, "cmd.sh")
 STDOUT = os.path.join(WORK, "stdout")
 SHIMS = os.path.join(WORK, "shims")
 ASIDE = os.path.join(WORK, "aside")  # repos the session made, set aside while their folder starts empty
+PUSHED = os.path.join(WORK, "pushed")  # the phase's offline pushes: a line per branch pushed (`pushed_as`)
 MAX_FILE = 2_000_000  # bytes: a larger file of the starting state stays in the image only
 CLIP = 2000
 REDACT = None  # the planner's pattern for key-like strings (plan["redact"])
@@ -488,7 +489,8 @@ OFFLINE_PUSH = "__tr_pushed"  # plan.OFFLINE_PUSH: what the planner put where th
 # The shell function a line's `git [-C dir] push` became (`-u`, `-d`, then the refspecs as written): what a push that
 # succeeded does to the repo it ran in, and success. origin's branch moved to each pushed commit, the upstream set for
 # -u, a deleted one removed; with no refspec, the current branch to its upstream (else its own name). A tag pushes no
-# branch of origin's. Braces around every name: zsh reads `$name:x` as a modifier.
+# branch of origin's. Each branch pushed is a line of `PUSHED` (`pushed_as`). Braces around every name: zsh reads
+# `$name:x` as a modifier.
 OFFLINE_PUSH_FN = r"""__tr_pushed() {
   __d=.; [ "$1" = -C ] && { __d=$2; shift 2; }
   __u=; __x=
@@ -513,7 +515,10 @@ OFFLINE_PUSH_FN = r"""__tr_pushed() {
     fi
     __c=$(git -C "${__d}" rev-parse -q --verify "${__src}^{commit}") || continue
     git -C "${__d}" update-ref "refs/remotes/origin/${__dst}" "${__c}" 2>/dev/null
-    if [ -n "${__u}" ] && git -C "${__d}" show-ref -q --verify "refs/heads/${__src}"; then
+    git -C "${__d}" show-ref -q --verify "refs/heads/${__src}" || continue
+    printf '%s\t%s\t%s\n' "$(git -C "${__d}" rev-parse --path-format=absolute --git-common-dir)" "${__src}" \
+      "${__dst}" >> @PUSHED@
+    if [ -n "${__u}" ]; then
       git -C "${__d}" config "branch.${__src}.remote" origin
       git -C "${__d}" config "branch.${__src}.merge" "refs/heads/${__dst}"
     fi
@@ -593,7 +598,7 @@ def shell(step, state, faketime):
         f.write(
             f"[ -n \"$ZSH_VERSION\" ] && setopt nonomatch noextendedglob nobareglobqual\ntrap 'pwd -P > {CWD_FILE}' EXIT\n"
             + (offline_fetch(step.get("fetch_tips")) if OFFLINE_FETCH in command else "")
-            + (OFFLINE_PUSH_FN if OFFLINE_PUSH in command else "")
+            + (OFFLINE_PUSH_FN.replace("@PUSHED@", shlex.quote(PUSHED)) if OFFLINE_PUSH in command else "")
             + f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
         )
     env = {
@@ -1234,8 +1239,10 @@ def write_patches(trees, start, heads, there, plan):
     checkout's tree, its uncommitted work included. What a checkout held uncommitted when the phase began (`start`
     against `heads`) is laid over its base too (`overlay`): it is no branch's work, whichever branch it is on now.
     A session can work in several repos (AL-223), so each patch also names the repo (`owner/name`) it is of: the
-    plan's checkout that shares its git dir."""
+    plan's checkout that shares its git dir. And the names its branch was pushed as (`pushed_as`; AL-229): what
+    GitHub calls it, when that isn't its own (EnterWorktree's `worktree-x`, pushed as `worktree-x:x`)."""
     own = {st["expect_commit"] for st in plan["steps"] if st.get("expect_commit")}
+    pushed = pushed_as()
     names = {trees.repo(c["path"]): c.get("repo") for c in plan["checkouts"] if os.path.isdir(c["path"])}
     held = {}
     for root in trees.roots:
@@ -1264,7 +1271,8 @@ def write_patches(trees, start, heads, there, plan):
         b = trees.tree(holder) if holder else git(at, "rev-parse", f"{tip}^{{tree}}").stdout.strip()
         if a and b and a != b and (files := changed_names(at, a, b)):
             found.append({"at": at, "repo": names.get(trees.repo(at)), "checkout": holder, "branch": name,
-                          "from": frm, "base": base, "a": a, "b": b, "files": files})  # fmt: skip
+                          "pushed": pushed.get((trees.repo(at), name), []), "from": frm, "base": base, "a": a,
+                          "b": b, "files": files})  # fmt: skip
     found.sort(key=lambda f: (-len(f["files"]), f["checkout"] is None, -len(f["checkout"] or ""), f["checkout"] or "",
                               f["branch"] or ""))  # fmt: skip
     out = []
@@ -1272,7 +1280,26 @@ def write_patches(trees, start, heads, there, plan):
         name = f"patch-{i}.patch"
         with open(os.path.join(OUT, name), "w") as fh:
             fh.write(git(f["at"], "diff", "--binary", "--no-color", "--no-renames", f["a"], f["b"]).stdout)
-        out.append({k: f[k] for k in ("repo", "checkout", "branch", "from", "base", "files")} | {"file": name})
+        out.append(
+            {k: f[k] for k in ("repo", "checkout", "branch", "pushed", "from", "base", "files")} | {"file": name}
+        )
+    return out
+
+
+def pushed_as():
+    """{(repo, branch): origin's branches it was pushed to, in order}: the phase's offline pushes (`PUSHED`), each
+    branch by the repo (git dir) it is of, as `Trees.repo` names one."""
+    out = {}
+    try:
+        with open(PUSHED) as f:
+            rows = [line.rstrip("\n").split("\t") for line in f]
+    except OSError:
+        return out
+    for row in rows:
+        if len(row) == 3 and all(row):
+            names = out.setdefault((os.path.realpath(row[0]), row[1]), [])
+            if row[2] not in names:
+                names.append(row[2])
     return out
 
 

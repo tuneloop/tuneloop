@@ -165,6 +165,28 @@ def test_coverage_leaves_out_what_others_merged_into_the_branch_and_counts_stack
     assert (cov["kept"], cov["lines"]) == (1.0, 12), "m.py is main's; one.py is one's and two's, once"
 
 
+def test_coverage_reads_a_branch_by_the_name_the_session_pushed_it_as(tmp_path):
+    """AL-229, 0b3d2720 (PR #81): EnterWorktree's branch `worktree-deepseek-provider` was pushed with `git push -u
+    origin worktree-deepseek-provider:deepseek-provider`, and GitHub has only the remote name. Coverage reads each
+    patch's branch by the names it was pushed as (`pushed`); one never pushed, by its own name, which GitHub lacks."""
+    from tuneloop_mining.mirror import Mirrors
+
+    up, g, commit = _upstream(tmp_path)
+    started = 1_790_000_000
+    commit({"a.py": "a = 0\n"}, started - 86400, "main, before the session")
+    g("switch", "-q", "-c", "x")
+    commit({"one.py": "".join(f"one = {i}\n" for i in range(12))}, started + 600, "first")
+    commit({"two.py": "".join(f"two = {i}\n" for i in range(12))}, started + 1200, "second")
+    g("switch", "-q", "main")
+    mirror = Mirrors(tmp_path / "mirrors", "org").open("acme/app", f"file://{up}")
+    patch = added("one.py", [f"one = {i}" for i in range(12)])
+    pushed = [{"branch": "worktree-x", "pushed": ["x"], "patch": patch}]
+    cov = snapshot.coverage(mirror, pushed, started, started + 3600)
+    assert (cov["kept"], cov["lines"], cov["branches"]) == (0.5, 24, {"x": 24})
+    unpushed = snapshot.coverage(mirror, [{**pushed[0], "pushed": []}], started, started + 3600)
+    assert (unpushed["kept"], unpushed["branches"]) == (None, {})
+
+
 def tar_of(files: dict[str, str]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
