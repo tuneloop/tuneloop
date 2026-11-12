@@ -1,10 +1,12 @@
 /**
- * "+ New study" (docs/studies.md): the base routing every config is built on,
- * starting as the published lists; a rule's entries, each a match on the
- * published signals and the models to try for it, and optionally models to
- * try for everything else (the default); a baseline; how many sessions, and
- * from when; and the settings the runs take. Starting it picks the sessions
- * and runs them: there is no second step.
+ * "+ New study" (docs/studies.md): a rule's entries, each a match on the
+ * published signals and the models to try for it, and the models to try for
+ * Everything else (the default); each config is exactly one model per entry
+ * plus one for Everything else. Then a baseline, and with a current-routing
+ * one the base routing it runs, starting as the published lists, to swap out
+ * models the Mining key can't be served; how many sessions, and from when;
+ * and the settings the runs take. Starting it picks the sessions and runs
+ * them: there is no second step.
  *
  * The configs, the checks and the estimate are the server's own code
  * (`lib/study-rule.ts`), so what the preview shows is what is made.
@@ -117,10 +119,13 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
     if (!base || !checked || 'error' in checked) return null
     return expandStudy(base, checked.rule).configs
   }, [base, checked])
-  // As the server checks it: the base's lists, and every config's.
+  // As the server checks it: every config's lists, and the base's when the baseline runs it.
   const unserved = useMemo(
-    () => (data && base && planned ? unservedModels([base, ...planned.map((c) => c.routing)], data.models) : null),
-    [data, base, planned],
+    () =>
+      data && base && planned
+        ? unservedModels([...(baseline === 'routing' ? [base] : []), ...planned.map((c) => c.routing)], data.models)
+        : null,
+    [data, base, planned, baseline],
   )
   const runsOn = planned ? planned.filter((c) => !(baseline === 'routing' && c.sameAsBase)) : []
   const wanted = Math.round(Number(sessions))
@@ -173,8 +178,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
       const { study } = await studiesApi.create({
         label: name.trim(),
         rule: checked.rule,
-        base,
-        baseline: baseline === 'routing' ? { routing: true } : { model: baselineModel },
+        ...(baseline === 'routing' ? { base, baseline: { routing: true } } : { baseline: { model: baselineModel } }),
         sessions: wanted,
         ...sessionRange.range,
         settings: { parallel: parallelN, ...support },
@@ -230,39 +234,12 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
           <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Plans on Sonnet?" autoFocus />
         </Field>
 
-        {baseText ? (
-          <div className="flex flex-col gap-2">
-            <Label>Base routing</Label>
-            <p className="-mt-1 text-[12px] text-muted-fg">
-              Every config is this routing with the rule&rsquo;s entries in place. It starts as the published one; its
-              runs call on the Mining key, so every model must be one that key is served.
-            </p>
-            <div className="flex flex-col gap-2.5 rounded-control border border-border px-3 py-3">
-              {baseText.rules.map((r, i) => (
-                <BaseList
-                  key={i}
-                  label={entryName(r.match)}
-                  value={r.models}
-                  onChange={(models) =>
-                    setBaseText((b) => b && { ...b, rules: b.rules.map((x, j) => (j === i ? { ...x, models } : x)) })
-                  }
-                  choices={choices}
-                  servable={servable}
-                />
-              ))}
-              <BaseList
-                label="Everything else"
-                value={baseText.default}
-                onChange={(text) => setBaseText((b) => b && { ...b, default: text })}
-                choices={choices}
-                servable={servable}
-              />
-            </div>
-          </div>
-        ) : null}
-
         <div className="flex flex-col gap-3">
           <Label>Rule</Label>
+          <p className="-mt-2 text-[12px] text-muted-fg">
+            Each config is exactly these entries, one model each, plus Everything else. None of the published
+            routing&rsquo;s rules are in it.
+          </p>
           {entries.map((entry, i) => (
             <div key={i} className="flex flex-col gap-2.5 rounded-control border border-border bg-muted px-3 py-3">
               <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
@@ -301,15 +278,10 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
               Everything else <span className="font-normal normal-case tracking-normal">(the default list)</span>
             </div>
-            <MultiSelect
-              all="The base default"
-              noun="models"
-              options={models}
-              value={fallback}
-              onChange={setFallback}
-            />
+            <MultiSelect all="Pick models" noun="models" options={models} value={fallback} onChange={setFallback} />
             <p className="text-[12px] text-muted-fg">
-              Each goes first, with the base default behind it for the requests it can&rsquo;t serve.
+              Every turn no entry matches goes here, harness prompts such as titles included. Nothing stands behind it:
+              a request its model can&rsquo;t serve fails, as it would if published.
             </p>
           </div>
         </div>
@@ -333,6 +305,37 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             ) : null}
           </div>
         </Field>
+
+        {baseline === 'routing' && baseText ? (
+          <div className="flex flex-col gap-2">
+            <Label>Base routing</Label>
+            <p className="-mt-1 text-[12px] text-muted-fg">
+              What the baseline runs: the published routing. Its runs call on the Mining key, so swap out any model that
+              key can&rsquo;t be served, such as a subscription&rsquo;s. The configs don&rsquo;t use it.
+            </p>
+            <div className="flex flex-col gap-2.5 rounded-control border border-border px-3 py-3">
+              {baseText.rules.map((r, i) => (
+                <BaseList
+                  key={i}
+                  label={entryName(r.match)}
+                  value={r.models}
+                  onChange={(models) =>
+                    setBaseText((b) => b && { ...b, rules: b.rules.map((x, j) => (j === i ? { ...x, models } : x)) })
+                  }
+                  choices={choices}
+                  servable={servable}
+                />
+              ))}
+              <BaseList
+                label="Everything else"
+                value={baseText.default}
+                onChange={(text) => setBaseText((b) => b && { ...b, default: text })}
+                choices={choices}
+                servable={servable}
+              />
+            </div>
+          </div>
+        ) : null}
 
         <div className="flex flex-wrap items-end gap-5">
           <Field label="Sessions">
