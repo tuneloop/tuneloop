@@ -469,3 +469,60 @@ def test_a_worktree_enter_worktree_made_is_the_sessions_own_though_a_listing_nam
     start = resolve(d, m, started=DAY(3))
     found = others(d, start, m, started=DAY(3))
     assert (found.checkouts, found.unmirrored) == ([], [])
+
+
+# --- folders a shell variable names (AL-234) ------------------------------------------------------
+
+
+def test_a_folder_a_shell_variable_names_is_no_unmirrored_repo(mirrors):
+    """AL-234, bb9e67ec: a loop over worktrees from the projects folder ran `git -C $w status`, which was taken as
+    the folder `$w` there and flagged as a repo no mirror holds. Where `$w` went isn't known."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call(
+                "cd /Users/b/projects && for w in router/.claude/worktrees/a test-pi /private/tmp/x; do "
+                'echo "== $w"; git -C $w status --short | head -5; du -sh $w 2>/dev/null; done'
+            )
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert (found.checkouts, found.unmirrored) == ([], [])
+
+
+def test_a_remote_printed_by_a_call_that_also_pushed_from_a_folder_a_variable_names_ties_no_folder(mirrors):
+    """The one remote line could be the push's from `$w`, wherever that was, as with two known folders."""
+    m, _ = mirrors
+    branched(m, "feat", days=(2,))
+    d = started_in_router(
+        [
+            shell_call("cd /Users/b/router-x && git status", raw="On branch feat\n"),
+            shell_call(
+                "git -C $w push && git -C /Users/b/router-x push",
+                raw="Everything up-to-date\nTo github.com:acme/router.git\n   1a2b3c4..5d6e7f8  feat -> feat\n",
+            ),
+        ]
+    )
+    start = resolve(d, m, started=DAY(3))
+    found = others(d, start, m, started=DAY(3))
+    assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/router-x"])
+
+
+def test_a_branch_a_status_names_beside_a_status_in_a_folder_a_variable_names_is_no_worktrees(mirrors):
+    """The one `On branch` line could be the status's in `$w`: the worktree its push tied to the start repo has no
+    branch git showed, so it stays a repo no mirror holds."""
+    m, _ = mirrors
+    branched(m, "feat", days=(2,))
+    d = started_in_router(
+        [
+            shell_call(
+                "cd /Users/b/router-x && git push",
+                raw="To github.com:acme/router.git\n   1a2b3c4..5d6e7f8  feat -> feat\n",
+            ),
+            shell_call("git -C /Users/b/router-x status; git -C $w status", raw="On branch feat\n"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(3))
+    found = others(d, start, m, started=DAY(3))
+    assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/router-x"])

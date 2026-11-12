@@ -181,9 +181,10 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
         ]
         cmd = command_of(c)
         named += [(k, p) for p in _HOME_PATH.findall(cmd)]
-        # where its `cd`s went and where its git ran, a relative folder from where the call ran
+        # where its `cd`s went and where its git ran, a relative folder from where the call ran; none its line doesn't
+        # say (`git -C $w`)
         here = i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
-        went = rules.folders(cmd, here, start.home)
+        went = [(what, d) for what, d in rules.folders(cmd, here, start.home) if d]
         named += [(k, d) for _, d in went]
         gits += [(k, d) for what, d in went if what.startswith("git")]
         for d in rules.worktree_adds(cmd, here, start.home):
@@ -328,11 +329,15 @@ def _listed(doc: Document, start: Checkout) -> list[str]:
 def _remoted(doc: Document, start: Checkout) -> list[str]:
     """The folders where a `git push`, `git fetch` or `git pull` printed the start repo's remote and no other, each
     from a call that ran them in that folder alone: a push with nothing to send prints no remote, so a line from a
-    call that pushed from two folders could be either's."""
+    call that pushed from two folders, or from one it doesn't say (`git -C $w push`), could be either's."""
     out = []
     for c in doc.calls:
         ran = {d for what, d in rules.folders(command_of(c), _here(c, start), start.home) if what in _TALKS_TO_A_REMOTE}
-        if len(ran) == 1 and {repo_of_remote(r) for r in _REMOTE_LINE.findall(c.result or "")} == {start.repo}:
+        if (
+            len(ran) == 1
+            and None not in ran
+            and {repo_of_remote(r) for r in _REMOTE_LINE.findall(c.result or "")} == {start.repo}
+        ):
             out += ran
     return list(dict.fromkeys(out))
 
@@ -346,7 +351,8 @@ def _here(call, start: Checkout) -> str:
 def _shown(doc: Document, start: Checkout, roots: list[str]) -> dict[str, tuple[str | None, str | None]]:
     """{root: (HEAD, branch)}: what git's own output first showed of each worktree, in the session's order: a `git
     worktree list` of the start's checkout (its HEAD, and its branch or none for a detached one), or a `git status`
-    run there, and nowhere else on its line, that names one branch."""
+    run there, and nowhere else on its line (nor where the line doesn't say: `git -C $w status`), that names one
+    branch."""
     out: dict[str, tuple[str | None, str | None]] = {}
     for c in doc.calls:
         for root, seen in _listing(c, start).items():
@@ -359,7 +365,7 @@ def _shown(doc: Document, start: Checkout, roots: list[str]) -> dict[str, tuple[
         if _STATUS_SHOWS_BRANCH.search(cmd):
             names |= set(_SHORT_BRANCH.findall(c.result))
         for root in roots:
-            if ran and len(names) == 1 and all(_under(d, root) for d in ran):
+            if ran and len(names) == 1 and all(d and _under(d, root) for d in ran):
                 out.setdefault(root, (None, next(iter(names))))
     return out
 
