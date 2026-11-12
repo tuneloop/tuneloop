@@ -125,7 +125,9 @@ def tree(path, others):
         index = os.path.join(d, "index")
         own = os.path.join(path, git(path, "rev-parse", "--git-path", "index"))
         if os.path.isfile(own):
-            shutil.copyfile(own, index)  # its stat data: only what changed is hashed again
+            # Its stat data, so only what changed is hashed again, and its date: an entry as new as the index is
+            # "racy", a file git reads, since a change in that second can leave its stat as it was.
+            shutil.copy2(own, index)
         env = {**os.environ, "GIT_INDEX_FILE": index}
         add_all(path, others, env)
         return git(path, "write-tree", env=env)

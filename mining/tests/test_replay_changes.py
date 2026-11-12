@@ -104,6 +104,24 @@ def test_recording_leaves_the_checkouts_own_index_alone(sandbox):
     assert git(sandbox, "status", "--porcelain") == before, "the candidate starts on the tree as the session left it"
 
 
+def test_a_file_rewritten_at_its_size_in_the_second_the_index_was_written_is_still_a_change(sandbox, tmp_path):
+    """Git trusts an index entry whose stat matches the file unless the entry is as new as the index file itself
+    ("racy git"): then it reads the file. A sandbox's setup, its commit and the candidate's work can fall in one
+    second, and `a = 2` → `a = 3` keeps a.py's size, so the stat matches. The scratch index `tree` reads must keep
+    the index file's own date, or the entry no longer looks racy and the change is missed (the stand-ins docker
+    test's empty agent.patch on CI). Faked here: a.py and the index dated one moment, ctime not compared."""
+    git(sandbox, "config", "core.trustctime", "false")
+    then = os.stat(sandbox / "a.py").st_mtime_ns - 100 * 10**9
+    os.utime(sandbox / "a.py", ns=(then, then))
+    git(sandbox, "update-index", "-q", "--refresh")  # the entry takes a.py's date (b.py's work stays as it is)
+    index = sandbox / ".git" / "index"
+    os.utime(index, ns=(then, then))  # written in that same moment
+    stood = record(sandbox)
+    (sandbox / "a.py").write_text("a = 3\n")
+    os.utime(sandbox / "a.py", ns=(then, then))
+    assert files_of(pick(sandbox, stood, tmp_path)[0]) == ["a.py"]
+
+
 def test_a_worktree_the_candidate_made_from_origin_main_reads_as_its_own_edits(sandbox, tmp_path):
     stood = record(sandbox)
     new = sandbox / ".claude/worktrees/cand"
