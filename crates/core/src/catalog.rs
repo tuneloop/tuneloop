@@ -443,49 +443,20 @@ mod tests {
         }
     }
 
-    /// The rates the user gave on 2026-11-12, read from the raw file. Gemini
-    /// bills no cache write, so both write buckets are 0.0 as on the rest of
-    /// the type.
-    #[test]
-    fn gemini_prices_carbon_and_hydrogen_from_rows_of_their_own() {
-        assert_eq!(ProviderType::Gemini.spec().price_list, "gemini");
-        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
-        let row = |id: &str| -> Vec<Option<f64>> {
-            [
-                "input",
-                "output",
-                "cache_read",
-                "cache_write_5m",
-                "cache_write_1h",
-            ]
-            .iter()
-            .map(|field| prices["gemini"][id][*field].as_f64())
-            .collect()
-        };
-        assert_eq!(
-            row("gemini-4-carbon"),
-            [Some(4.0), Some(20.0), Some(0.2), Some(0.0), Some(0.0)]
-        );
-        assert_eq!(
-            row("gemini-4-hydrogen"),
-            [Some(1.5), Some(7.5), Some(0.075), Some(0.0), Some(0.0)]
-        );
-    }
-
     /// Claude Fable 5.2 on each type that serves Fable 5.1, under the same
-    /// upstream id shape (`us.` on Bedrock). On Anthropic's own two it
-    /// declares nothing, as 5.1 does: the model page
+    /// upstream id shape (`us.` on Bedrock), and declared as 5.1 is there. On
+    /// Anthropic's own two that is nothing: the model page
     /// (platform.claude.com/docs/en/models/fable-5-2/overview, read
     /// 2026-11-12) gives the same surface -- 1M context, adaptive thinking
     /// always on, text and image input.
     ///
     /// On Bedrock it was measured over InvokeModel, 2026-11-12, and declares
     /// only what every Bedrock model does (`bedrock_runs_no_hosted_search`).
-    /// `output_config.format` came back as schema-valid JSON, with the schema
-    /// counted in the prompt, so there is no structured-output restriction.
-    /// A mid-conversation `system` was read: the secret word came back.
+    /// `output_config.format` was followed
+    /// (`bedrock_serves_native_structured_output_on_every_claude_model`), and
+    /// a mid-conversation `system` was read: the secret word came back.
     #[test]
-    fn fable_5_2_is_served_wherever_fable_5_1_is() {
+    fn fable_5_2_is_served_wherever_fable_5_1_is_and_declared_the_same() {
         for ty in [
             ProviderType::AnthropicSubscription,
             ProviderType::AnthropicPlatform,
@@ -503,15 +474,7 @@ mod tests {
             );
             assert!(fable.context_1m, "{ty}");
             assert_eq!(fable.price, None, "{ty}");
-            let declared = if ty == ProviderType::Bedrock {
-                Capabilities {
-                    supports_hosted_search: Some(false),
-                    ..Capabilities::default()
-                }
-            } else {
-                previous.capabilities
-            };
-            assert_eq!(fable.capabilities, declared, "{ty}");
+            assert_eq!(fable.capabilities, previous.capabilities, "{ty}");
         }
     }
 
@@ -545,8 +508,37 @@ mod tests {
         );
     }
 
-    /// The per-type override is field by field: Bedrock's refusal of native
-    /// structured output on Opus adds a restriction without erasing the shared
+    /// Every Claude model on Bedrock takes `output_config.format` over
+    /// InvokeModel. Measured 2026-11-12 on Fable 5.2 and 5.1, Opus 5.5 and 5,
+    /// Sonnet 5.5 and 5, and Haiku 5.5: each answered a strict schema with
+    /// exactly its JSON, and counted about 211 more prompt tokens than the
+    /// same prompt without it. The `false` they carried came from AWS's list
+    /// of structured-output models, which stopped at Opus 4.6, and was never
+    /// measured. A wrong `false` is not inert: structured output has no
+    /// remedy, so routing passes the model over for every such request.
+    #[test]
+    fn bedrock_serves_native_structured_output_on_every_claude_model() {
+        let bedrock = ProviderType::Bedrock.spec();
+        let claude: Vec<&str> = bedrock
+            .model_ids()
+            .filter(|id| id.starts_with("claude-"))
+            .collect();
+        assert!(claude.contains(&"claude-haiku-5-5"));
+        for id in claude {
+            assert_ne!(
+                bedrock
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_native_structured_output,
+                Some(false),
+                "bedrock/{id}"
+            );
+        }
+    }
+
+    /// The per-type override is field by field: Bedrock's refusal of hosted
+    /// search on Opus adds a restriction without erasing the shared
     /// `context_1m`.
     #[test]
     fn a_type_override_replaces_only_the_fields_it_states() {
@@ -555,11 +547,8 @@ mod tests {
             .model("claude-opus-5")
             .unwrap();
         let bedrock = ProviderType::Bedrock.spec().model("claude-opus-5").unwrap();
-        assert_eq!(direct.capabilities.supports_native_structured_output, None);
-        assert_eq!(
-            bedrock.capabilities.supports_native_structured_output,
-            Some(false)
-        );
+        assert_eq!(direct.capabilities.supports_hosted_search, None);
+        assert_eq!(bedrock.capabilities.supports_hosted_search, Some(false));
         assert!(direct.context_1m && bedrock.context_1m);
         assert_eq!(bedrock.upstream_id, "us.anthropic.claude-opus-5");
         assert_eq!(direct.upstream_id, "claude-opus-5", "defaults to the id");

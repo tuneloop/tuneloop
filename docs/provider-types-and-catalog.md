@@ -228,7 +228,7 @@ A declared restriction is acted on by remedies, which rewrite the body for the m
 | `supports_hosted_search: false` | a provider-run search tool is taken out of the request: Responses' `web_search`, and Anthropic's `web_search_<date>` server tool before translation. Every Bedrock model declares it: no wire there searches. Absent, a translated request carries the search across as the target wire's own, and its calls and results come back in the client's shape, so a host on the translated path that cannot search must declare it |
 | `supports_web_search_max_uses: false` | the `max_uses` cap comes off Anthropic's search tool and the search stays (Meta: "web_search field `max_uses` is not supported"; Claude Code sends `max_uses: 8`) |
 
-Per-type capability differences (rare, e.g., Bedrock's structural restriction on structured output) are declared on that type's catalog entry for the model, and override the shared declaration.
+Per-type capability differences (rare, e.g., Bedrock's refusal of hosted search) are declared on that type's catalog entry for the model, and override the shared declaration.
 
 What to measure for each flag when a model is added, including the silent drops no error reveals, is in [adding-a-model.md](adding-a-model.md).
 
@@ -547,7 +547,7 @@ What was built, and where it departs from or adds to the sections above.
 
 **A snapshot's `aliases:` key selects its semantics.** A snapshot with `aliases:` (even `[]`) loads namespaced: `provider/model` ids, bare names only through aliases, no globs. One without it is a legacy snapshot and keeps its old meaning (bare ids, first writer wins, globs), so no live organization's routing changes before it republishes.
 
-**Catalog shape.** The file has a shared `models` section plus `types`, as described under [Catalog File](#catalog-file). Per-type overrides are field by field, so Bedrock's `supports_native_structured_output: false` does not erase a shared `max_input_tokens`. A test holds every key in the file to one something reads, because a flattened capability map cannot deny unknown fields.
+**Catalog shape.** The file has a shared `models` section plus `types`, as described under [Catalog File](#catalog-file). Per-type overrides are field by field, so Bedrock's `supports_hosted_search: false` does not erase a shared `context_1m`. A test holds every key in the file to one something reads, because a flattened capability map cannot deny unknown fields.
 
 **Authored typed provider.** It takes `id` (defaults to the type's name), `type`, `credential`, `region` (Bedrock only, where it is required) and `models`. Any field the type fixes is refused by name. A typed provider published without a credential is compiled with `optional: true`, so its models answer 403 naming the fix rather than going upstream unauthenticated. Types that forward the caller's own credential (`anthropic-subscription`, `openai-subscription`) are the exception, because there no key is the ordinary setup.
 
