@@ -427,7 +427,9 @@ primary.
   names outside the start's checkout (a file tool's, a working directory,
   the paths in a command and in a script it runs inline, and the folders
   its `cd`s and `git -C`s go to, a relative one from where the call ran:
-  `rules.folders`). The shallowest
+  `rules.folders`). A folder the shell expands (`git -C $w`, `cd $(…)`),
+  and a relative one after a `cd` to it, names nothing: the recording
+  doesn't say where it went (AL-234). The shallowest
   folder below the home folder named like a mirrored repo other than the
   start's, that holds the folder or a file the session named in it, is that
   repo. It is checked out at its default branch where it stood when the
