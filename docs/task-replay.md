@@ -442,6 +442,12 @@ Four things change:
   early (pi 1.5.0's `read.js`; a prod read came back byte for byte the file).
   A Read in any other format is recorded but places no lines, so the model
   decides it as before.
+
+  A file in a checkout that git lacks (a gitignored handoff), which a study's
+  session read before writing it, is read the same way (AL-235,
+  [studies.md](studies.md), "Files a checkout ignores"): its reads are
+  captured, and a run starts with it written when they show it whole, or as
+  a stand-in when they don't.
 - It runs in the worker rather than in a sidecar, so several cells' agents
   share one process; each keeps its own state.
 - Its model is asked through the gateway (`llm.Model`, tagged as the cell's
@@ -958,8 +964,9 @@ One PR each:
      took its paths from the draft's `host.missing`, which our freeze never
      wrote; here the sandbox says what it lacks when the cell starts. A path a
      recorded write names, or a temporary one, gets none (the session may have
-     made it); one in a checkout goes in its `.git/info/exclude`, out of the
-     graded diff.
+     made it); one in a checkout goes in its repo's `info/exclude` (a
+     worktree's `.git` is a file), out of the graded diff. A file in a
+     checkout the recordings show whole is written instead (AL-235).
    - **A history over the window is cut, not compacted** (deferred,
      2026-11-04). Enterprise's native resume compacted it first with the
      candidate's own `/compact`, cached per task and model (`tr_compactions`);

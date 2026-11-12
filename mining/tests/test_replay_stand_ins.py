@@ -2,6 +2,7 @@
 empty with the size and date a recorded `ls -l` shows, so the candidate sees they are there; what is in them comes
 from the recordings. Enterprise's `image.placeholders`, with the sandbox, not the draft, saying what is missing."""
 
+import json
 from datetime import UTC, datetime
 
 from tuneloop_mining.replay import stand_ins
@@ -69,7 +70,8 @@ def test_only_what_the_sandbox_lacks_is_made_and_one_in_a_checkout_is_none_of_th
     assert made == ["/Users/dev/.tuneloop/tuneloop.sqlite", f"{CHECKOUT}/data/b.sqlite"], "the sandbox has the third"
     script = sb.commands[-1]
     assert "truncate -s 0 /Users/dev/.tuneloop/tuneloop.sqlite && touch -d @1788000000" in script
-    assert f"printf '%s\\n' data/b.sqlite >> {CHECKOUT}/.git/info/exclude" in script, "out of the graded diff"
+    assert f"cd {CHECKOUT} && x=$(git rev-parse --git-path info/exclude)" in script, "a worktree's is its repo's"
+    assert """printf '%s\\n' data/b.sqlite >> "$x\"""" in script, "out of the graded diff"
     assert ".gitconfig.local" not in script
 
 
@@ -77,3 +79,44 @@ def test_nothing_to_make_runs_nothing():
     sb = Recorded()
     assert stand_ins.make(sb, task([]), lambda sha: None, "/Users/dev") == []
     assert sb.commands == []
+
+
+HANDOFF, NOTES = f"{CHECKOUT}/.claude/x/HANDOFF.md", f"{CHECKOUT}/.claude/x/notes"
+
+
+def read_of(path, lines, limit=None):
+    """A recorded Read, as the draft captures one of a file in a checkout that git lacks (AL-235), and its blob."""
+    args = {"file_path": path, **({"limit": limit} if limit else {})}
+    shown = "\n".join(f"{n:>6}\u2192{t}" for n, t in enumerate(lines, 1)) + "\n"
+    sha = f"out:{path}:{limit}"
+    return {"kind": "outside-files", "detail": "Read", "found": True, "input": json.dumps(args), "output_blob": sha}, {
+        sha: shown
+    }
+
+
+def test_a_file_in_a_checkout_read_whole_is_laid_in_and_one_read_in_part_is_a_stand_in():
+    """AL-235: what the recordings show whole of a file in a checkout that git lacks is written there, dated the
+    task's start, as the session found it; one read in part (here, with no extension) is a stand-in whose lines the
+    environment agent plays back. Both are kept out of the graded diff; an outside file read whole stays a stand-in."""
+    whole, a = read_of(HANDOFF, ["# Handoff", "do the thing"])
+    part, b = read_of(NOTES, ["first", "second"], limit=2)
+    outside, c = read_of("/Users/dev/notes/plan.md", ["# Plan"])
+    t = task([whole, part, outside])
+    blobs = {**a, **b, **c}
+    assert stand_ins.whole(t, blobs.get, "/Users/dev") == {HANDOFF: "# Handoff\ndo the thing\n"}
+    sb = Recorded(answers=[("[ -e", Exec(0, f"{HANDOFF}\n{NOTES}\n/Users/dev/notes/plan.md\n", ""))])
+    made = stand_ins.make(sb, t, blobs.get, "/Users/dev")
+    assert made == ["/Users/dev/notes/plan.md", NOTES], "the stand-ins; the handoff is a real file"
+    assert sb.files == {HANDOFF: b"# Handoff\ndo the thing\n"}
+    script = sb.commands[-1]
+    assert f"touch -d @{START} {HANDOFF}" in script
+    assert f"truncate -s 0 {NOTES}" in script and f"truncate -s 0 {HANDOFF}" not in script
+    assert """printf '%s\\n' .claude/x/HANDOFF.md >> "$x\"""" in script
+    assert """printf '%s\\n' .claude/x/notes >> "$x\"""" in script
+
+
+def test_a_file_the_sandbox_has_is_never_overwritten_from_a_recording():
+    whole, a = read_of(HANDOFF, ["# Handoff"])
+    sb = Recorded(answers=[("[ -e", Exec(0, "", ""))])
+    assert stand_ins.make(sb, task([whole]), a.get, "/Users/dev") == []
+    assert sb.files == {} and len(sb.commands) == 1, "only the probe ran"

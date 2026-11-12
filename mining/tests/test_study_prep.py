@@ -598,6 +598,54 @@ def test_another_repo_starts_where_the_sessions_reads_of_it_fit_in_its_snapshot_
     assert sandbox["checkouts"][1] == {"path": WEB, "repo": "acme/web", "base": older}
 
 
+def test_a_gitignored_file_the_session_read_whole_is_recorded_for_its_runs_and_its_reference_starts_with_it(
+    conn, mirrors, tmp_path
+):  # noqa: F811
+    """AL-235: the session opens by reading a handoff in its checkout's gitignored `.claude/`, which a snapshot made
+    from git lacks. That read is recorded for the runs (each lays the file in, `stand_ins.make`), and the reference
+    starts with the file, as the session did. a.py, which git has, is the snapshot's."""
+    root, commit = mirrors
+    handoff = f"{HOME}/.claude/x/HANDOFF.md"
+    doc = talked(commit)
+    doc["events"][1]["blocks"].insert(0, {"type": "tool_use", "id": "c0"})
+    doc["toolCalls"].insert(
+        0,
+        {
+            "id": "c0",
+            "name": "Read",
+            "action": "file_read",
+            "input": {"file_path": handoff},
+            "result": {"raw": "1\t# Handoff\n2\tset x to 2\n"},
+            "ts": at(2),
+        },
+    )
+    kept_in_a_study(conn, commit, doc)
+    replay = replayed()
+    line = prep_one(conn, root, tmp_path, Recorded(), model=ScriptedModel(NO_DECISIONS), replay=replay)
+    assert "ok" in line, line
+    host = conn.execute("select host from session_prep").fetchone()[0]
+    assert [(c["tool_id"], c["kind"]) for c in host["captured_calls"]] == [("c0", "outside-files")]
+    before, task = replay.plans
+    assert before["files"] == {handoff: "# Handoff\nset x to 2\n"}, "laid in once the checkouts are reset"
+    assert "files" not in task
+
+
+def test_git_lacks_a_file_only_where_its_checkouts_mirror_holds_the_commit_and_not_the_file(mirrors):  # noqa: F811
+    """What the draft records a checkout's reads of (AL-235): a.py is in the commit; a handoff is not. Of a checkout
+    whose commit the mirror lacks nothing is known, so nothing there is taken for a file git lacks."""
+    from tuneloop_mining.mirror import Mirror
+    from tuneloop_mining.start import Checkout
+
+    root, commit = mirrors
+    mirror = Mirror(root / "o1" / "acme" / "router.git")
+    at = lambda path, sha: Checkout(path, path, "acme/router", sha, "main", "/Users/b", "t", False, mirror=mirror)  # noqa: E731
+    untracked = prep.untracked_of(at(HOME, commit), [at("/Users/b/gone", "0" * 40)])
+    assert untracked(f"{HOME}/.claude/x/HANDOFF.md")
+    assert not untracked(f"{HOME}/a.py")
+    assert not untracked("/Users/b/gone/.claude/HANDOFF.md"), "its commit is unknown here"
+    assert not untracked("/Users/b/notes.md"), "in no checkout"
+
+
 def subprocess_out(repo, *args):
     import subprocess
 

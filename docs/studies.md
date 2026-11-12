@@ -509,6 +509,33 @@ primary.
   same checkouts, unless the organization starts mirroring another repo
   between two preps.
 
+### Files a checkout ignores
+
+A snapshot is made from git, so it lacks every file a checkout ignores or
+never tracked. A run's read of one is local, so it finds nothing. This
+developer keeps handoffs in gitignored `.claude/experiments/<topic>/`, and
+"implement the design from …/HANDOFF.md" is a usual first message
+(d980b8e6 stopped `blocked` asking for it, AL-235).
+
+- **Recorded when the session found it there** (`draft.start_files`): a
+  file in a checkout that git lacks at the commit it started on
+  (`study.prep.untracked_of`, per checkout from its own mirror; a commit the
+  mirror lacks says nothing is) whose first call by name is a read that
+  worked. Its reads (Read, and a plain shell read of an absolute path) and
+  the writes to it after them are captured as an outside file's are, with
+  the same window, so a read after the session's own write is withheld. A
+  file a call wrote first is the session's own and is not recorded.
+- **A run starts with it** (`stand_ins.make`): read whole (every line to a
+  known end), it is written as the recordings show it, dated the session's
+  start; read in part, it is a stand-in whose recorded lines the environment
+  agent plays back, as outside the checkouts. Either is made only where the
+  sandbox lacks the path, and listed in its repo's `info/exclude`, so it is
+  never the candidate's work.
+- **So does the reference:** the driver writes the same whole files once it
+  has reset the checkouts (the plan's `files`), excluded the same way.
+- **Known gap:** a file a command makes without naming it (a script's
+  output), then read whole, counts as found there.
+
 ## The cost estimate
 
 The dialog shows it before anything is made:

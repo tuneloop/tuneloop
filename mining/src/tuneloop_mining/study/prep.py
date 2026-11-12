@@ -34,6 +34,7 @@ import base64
 import binascii
 import hashlib
 from collections.abc import Callable
+from functools import cache
 
 from .. import image, snapshot
 from ..blobs import Blobs
@@ -53,8 +54,10 @@ from ..start import Checkout, Others
 # checkout of its own (AL-223), and the ones no mirror holds flagged (`unmirrored_repo`); 9: the worktrees of the
 # start's repo that were there before the session (a sibling `../repo-x`), each a worktree in the snapshot, and one
 # the session made no longer flagged (AL-230); 10: coverage reads each branch by the names the session pushed it as
-# (AL-229); 11: each captured call names the outside programs it ran, which get stand-ins on a run's PATH (AL-236).
-VERSION = 11
+# (AL-229); 11: each captured call names the outside programs it ran, which get stand-ins on a run's PATH (AL-236);
+# 12: the reads of a file in a checkout that git lacks (a gitignored handoff) are recorded, and one read whole is in
+# the reference's start, as in every run's (AL-235).
+VERSION = 12
 
 
 def task_id(session_id: str) -> str:
@@ -78,6 +81,27 @@ def snapshot_of(doc: Document, key: str, repo: str, root: str, others: list[Chec
     before the session's first turn."""
     cwd = (doc.git.get("start") or {}).get("cwd") or doc.project.get("cwd") or root
     return Snapshot(key, repo, root, cwd, {"checkouts": checkouts_of(others)}, None, None)
+
+
+def untracked_of(start: Checkout, others: list[Checkout] = ()) -> Callable[[str], bool]:
+    """Whether git lacks a file in one of the session's checkouts (the deepest
+    that holds it) at the commit it started on: a gitignored handoff, which a
+    snapshot made from git doesn't hold (AL-235). A commit its mirror lacks
+    says no: what git holds there is not known. Trees only, which a partial
+    clone holds whole."""
+    roots = [(c.path.rstrip("/"), c.commit, c.mirror or start.mirror) for c in (start, *others)]
+
+    @cache
+    def untracked(path: str) -> bool:
+        inside = [r for r in roots if path.startswith(r[0] + "/")]
+        if not inside:
+            return False
+        root, commit, mirror = max(inside, key=lambda r: len(r[0]))
+        if mirror is None or not mirror.full_sha(commit):
+            return False
+        return not mirror.git("ls-tree", commit, "--", path[len(root) + 1 :]).strip()
+
+    return untracked
 
 
 def checkouts_of(others: list[Checkout]) -> dict[str, dict]:
@@ -119,6 +143,7 @@ def reference(
     blobs: Blobs,
     labels: dict[str, str] | None = None,
     others: Others | None = None,
+    files: dict[str, str] | None = None,
 ) -> dict:
     """The session's reference, as its prep keeps it: every call of its main
     thread replayed in order from the session snapshot (`build_plan` with
@@ -133,13 +158,18 @@ def reference(
     (AL-223) are the session's other repos, each a checkout the replay has
     at its commit (`plan.anchored`, as the snapshot was made), whose
     patches are checked against its own mirror; a folder the session
-    ran git in that no mirror holds is flagged `unmirrored_repo`. Raises
-    `snapshot.RunError` when the run doesn't finish."""
+    ran git in that no mirror holds is flagged `unmirrored_repo`. `files`
+    ({path: text}) are the files in a checkout that git lacks which the
+    session read whole (`stand_ins.whole`): the replay starts with them, as
+    every run does (AL-235). Raises `snapshot.RunError` when the run doesn't
+    finish."""
     others = others or Others([], [])
     span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
     plan = build_plan(doc, span, start, skip=True, reference=True, others=others.checkouts)
     if plan.get("drop"):
         raise SpanError(plan["drop"])
+    if files:
+        plan["files"] = dict(files)
     pack = image.needs_pack(start.mirror, plan["needs"], have=have)
     ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False)
     ended = max((t for st in plan["task"] if (t := unix_of(st.get("time")))), default=None)

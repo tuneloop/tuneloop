@@ -64,6 +64,9 @@ there for the host and the logs.
   base           recorded: the task checkout's commit at the task's start, as the planner resolved it (the `base` tag
                  the driver makes is the checkout's HEAD when phase before ends)
   started        unix seconds: the task's start, the `start` commit's date. Null: now
+  files          optional: {path: content}, files in a checkout that git lacks which the session found there (a
+                 gitignored handoff it read whole): phase before writes each the sandbox lacks once the checkouts are
+                 reset, and lists it in its repo's info/exclude, so no patch holds it
   needs          optional: the commits the host brought in beyond the snapshot (the planner's `needs`: where a fetch
                  moved origin, a pull's fast-forward, a branch the output showed). Origin's, never the run's own
   faketime       false: commands run at the real time, not the recorded one. Defaults to true
@@ -896,6 +899,28 @@ def prepare(plan):
         git(c["path"], "reset", "-q", "--hard", c["reset_to"])
         git(c["path"], "clean", "-q", "-fd")
         notes.append(f"{c['path']}: reset to {c['reset_to'][:9]}")
+    return notes + lay_in(plan)
+
+
+def lay_in(plan):
+    """The plan's `files` the sandbox lacks, written as the session found them and dated its start, each listed in its
+    repo's info/exclude (a worktree's `.git` is a file: its repo's), so no patch holds them."""
+    notes = []
+    roots = [c["path"].rstrip("/") for c in plan["checkouts"] if not c.get("remove")]
+    for path, content in sorted((plan.get("files") or {}).items()):
+        if os.path.lexists(path):
+            continue
+        write(path, content)
+        if plan.get("started"):
+            os.utime(path, (plan["started"], plan["started"]))
+        root = max((r for r in roots if path.startswith(r + "/")), key=len, default=None)
+        exclude = git(root, "rev-parse", "--git-path", "info/exclude").stdout.strip() if root else ""
+        if exclude:
+            exclude = os.path.join(root, exclude)
+            os.makedirs(os.path.dirname(exclude), exist_ok=True)
+            with open(exclude, "a") as f:
+                f.write(path[len(root) + 1 :] + "\n")
+        notes.append(f"{path}: laid in as the session found it")
     return notes
 
 
