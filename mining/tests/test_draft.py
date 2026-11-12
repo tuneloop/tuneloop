@@ -280,6 +280,23 @@ def test_each_captured_call_shows_its_own_command():
     assert [c.call for c in captured(calls, {}, {}, SNAP)] == ["gh issue view 1", "gh pr view 2"]
 
 
+def test_each_captured_call_names_the_outside_programs_it_ran():
+    """What the replay's sandbox gets a stand-in for (AL-236): the programs that reached outside, wherever they sit
+    in the line; never git, an interpreter, or a program a call ran only against this machine."""
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "ok", False, 1.0, None, 0)
+    calls = [
+        (1, True, shell_call("k", "kubectl get pods -n prod | grep api")),
+        (1, True, shell_call("e", "kubectl exec api-1 -- psql -c 'select 1'")),  # psql runs in the pod
+        (1, True, shell_call("s", "echo \"$(psql -h db.prod -At -c 'select 1')\" && aws s3 ls")),
+        (1, True, shell_call("g", "git push origin main")),
+        (1, True, shell_call("l", "curl -s localhost:3000/health")),
+        (1, True, shell_call("p", "python3 report.py")),
+    ]
+    classes = {"p": {"outside": True, "kind": "db", "write": False, "what": "the prod Postgres"}}
+    got = {c.tool_id: c.programs for c in captured(calls, classes, {}, SNAP)}
+    assert got == {"k": ["kubectl"], "e": ["kubectl"], "s": ["aws", "psql"], "g": [], "l": [], "p": []}
+
+
 def test_a_task_opened_by_a_request_that_placed_two_messages_starts_with_both():
     d = document()
     at = next(i for i, e in enumerate(d["events"]) if e.get("requestId") == "r2")

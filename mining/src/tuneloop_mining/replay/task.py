@@ -107,3 +107,9 @@ def mcp_tools(task: ReplayTask) -> dict[str, list[str]]:
             if c["detail"] not in tools:
                 tools.append(c["detail"])
     return out
+
+
+def programs(task: ReplayTask) -> list[str]:
+    """The outside programs the session's calls ran (kubectl, psql, …), writes and withheld reads too: each gets a
+    stand-in on the candidate's PATH (`cli_stub.py`)."""
+    return sorted({p for c in task.host.get("captured_calls") or [] for p in c.get("programs") or []})

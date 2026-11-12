@@ -30,7 +30,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import rules
+from . import reach, rules
 from .outside import Files, handles_credentials, heredoc_writes, reached, write_guess, write_settled, written
 from .reach import External
 from .session import Call, Document, Turn, command_of, path_of
@@ -336,9 +336,27 @@ def captured(
                 call=rules.redact((command_of(call) or rules.as_json(call.input))[:300]),
                 result_chars=len(call.result or ""),
                 withheld=withheld,
+                programs=programs_of(call),
             )
         )
     return out
+
+
+def programs_of(call: Call) -> list[str]:
+    """The outside programs a shell call ran: each of its simple commands, its command substitutions' too, whose
+    program the rules say reached outside the sandbox (`reach.NETWORK_BINARIES`), not just this machine. What runs
+    inside another program (`kubectl exec pod -- psql`) is that program's, not the sandbox's."""
+    if call.action != "shell":
+        return []
+    cmd = command_of(call)
+    return sorted(
+        {
+            part.detail
+            for text in (cmd, *reach.substitutions(cmd))
+            for part, _ in reach.each(text)
+            if part.kind != "local" and part.detail in reach.NETWORK_BINARIES
+        }
+    )
 
 
 # --- the spec ---------------------------------------------------------------------------
