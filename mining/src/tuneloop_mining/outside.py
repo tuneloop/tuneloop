@@ -516,27 +516,38 @@ LEFT_OUT = "the model's answer left it out"
 
 
 def _ask_batches(found: Found, batches: list[list], ask, decline_row) -> list[dict]:
-    """Each batch's answers; a batch the model declines is asked one call at a
-    time, and a call it still declines gets `decline_row`, so it is not asked
-    again. A batch with no answer, or a call its answer leaves out, is a
-    failure: asked again next time."""
+    """Each batch's answers. The calls an answer leaves out are asked again
+    together, then alone; a batch the model declines is asked one call at a
+    time. A call it still declines alone gets `decline_row`, so it is not
+    asked again. A batch with no answer, or a call still unanswered when asked
+    alone, is a failure: asked again next time."""
     rows = []
     for batch in batches:
+        answers: dict[str, dict] = {}
         errors: dict[str, str] = {}  # a call asked alone that got no answer, and why
         try:
             answers = ask(batch)
         except Declined:
-            answers = {}
-            for one in batch:
-                try:
-                    answers.update(ask([one]))
-                except Declined:
-                    answers[_id(one)] = decline_row(one)
-                except ModelError as e:
-                    errors[_id(one)] = str(e)
+            pass  # each call is asked alone below
         except ModelError as e:
             found.failed.append(f"{len(batch)} calls: {e}"[:300])
             continue
+        else:
+            left = [x for x in batch if _id(x) not in answers]
+            if len(left) > 1:
+                try:
+                    answers.update(ask(left))
+                except ModelError:
+                    pass  # each is asked alone below
+        for one in batch:
+            if _id(one) in answers:
+                continue
+            try:
+                answers.update(ask([one]))
+            except Declined:
+                answers[_id(one)] = decline_row(one)
+            except ModelError as e:
+                errors[_id(one)] = str(e)
         rows += [answers[_id(x)] for x in batch if _id(x) in answers]
         found.failed += [f"{_id(x)}: {errors.get(_id(x), LEFT_OUT)}"[:300] for x in batch if _id(x) not in answers]
     return rows
