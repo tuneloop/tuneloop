@@ -502,26 +502,33 @@ mod tests {
         }
     }
 
-    /// Fable 5.2's rates from its model page, read 2026-11-12, and from the raw
-    /// file: `claude-fable-5-2` extends `claude-fable-5`, so without a row of
-    /// its own `price_for` would price it at Fable 5's $10/$50. Cache reads are
-    /// 2.5% of input, not the table's usual 10%.
+    /// Fable 5.1's and 5.2's rates from their model pages, read 2026-11-12, and
+    /// from the raw file. Both ids extend `claude-fable-5`, so without a row of
+    /// its own each would be priced at Fable 5's: $10/$50 for 5.2, and for 5.1
+    /// the right input and output but Fable 5's $1.00 cache read. Both read
+    /// cache at 2.5% of input, not the table's usual 10%.
     #[test]
-    fn fable_5_2_is_priced_from_a_row_of_its_own() {
+    fn fable_5_1_and_5_2_are_priced_from_rows_of_their_own() {
         let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
-        let row: Vec<Option<f64>> = [
-            "input",
-            "output",
-            "cache_read",
-            "cache_write_5m",
-            "cache_write_1h",
-        ]
-        .iter()
-        .map(|field| prices["anthropic"]["claude-fable-5-2"][*field].as_f64())
-        .collect();
+        let row = |id: &str| -> Vec<Option<f64>> {
+            [
+                "input",
+                "output",
+                "cache_read",
+                "cache_write_5m",
+                "cache_write_1h",
+            ]
+            .iter()
+            .map(|field| prices["anthropic"][id][*field].as_f64())
+            .collect()
+        };
         assert_eq!(
-            row,
+            row("claude-fable-5-2"),
             [Some(8.0), Some(40.0), Some(0.2), Some(10.0), Some(16.0)]
+        );
+        assert_eq!(
+            row("claude-fable-5-1"),
+            [Some(10.0), Some(50.0), Some(0.25), Some(12.5), Some(20.0)]
         );
     }
 
