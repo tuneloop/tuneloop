@@ -328,7 +328,9 @@ def seed(
     }
     host = {
         "source": {"first_request_id": "r1", "last_request_id": "r2"},
-        "replay": script or [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
+        "replay": script
+        if script is not None
+        else [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
         "session": {"blob": blobs.put(json.dumps(session).encode())},
         "captured_calls": list(calls),
         "reference": {"kind": "code", "status": "snapshot", "data": {"patch_blob": blobs.put(PATCH.encode())}},
@@ -634,14 +636,19 @@ def test_a_candidate_blocked_on_its_environment_is_ended_by_the_simulated_user(c
     assert [(d["action"], d["script_index"]) for d in out.detail["simulator"]] == [("blocked", 0)]
 
 
-def test_the_third_answer_to_one_message_ends_the_run_as_blocked(conn):
+LIMITS = {"task": cell_mod.TASK_LIMITS, "session": cell_mod.SESSION_LIMITS}
+
+
+@pytest.mark.parametrize("limits", ["task", "session"])
+def test_the_third_answer_to_one_message_ends_the_run_as_blocked(conn, limits):
     """The backstop, should the simulated user keep answering: each answer is a whole agent run spent on one
-    blocker, so the third to one message ends the run, unsent."""
+    blocker, so the third to one message ends the run, unsent. A session run's budget lets the first two through
+    (AL-243)."""
     blobs = Blobs()
     claimed = seed(conn, blobs)
     answer = lambda n: {"action": "answer", "message": f"use your judgment {n}", "why": "not settled"}  # noqa: E731
     h = Harness(conn, blobs, steps=[answer(1), answer(2), answer(3)])
-    out = cell_mod.run(h.context(), claimed)
+    out = cell_mod.run(h.context(), claimed, limits=LIMITS[limits])
     assert out.status == "ok"
     assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment 1", "use your judgment 2"]
@@ -661,6 +668,43 @@ def test_answers_count_per_message_and_once_no_message_is_left(conn):
     assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
     assert [d["script_index"] for d in out.detail["simulator"]] == [0, 0, 0, None, None, None]
     assert len(out.detail["runs"]) == 6, "two answers to the session's message, then it, then two answers more"
+
+
+def test_a_session_runs_answer_to_its_last_message_is_sent(conn):
+    """7c5771d3 and c8ce6dd9 (the fifth study, AL-243): one-message sessions, so one agent run. Each candidate
+    ended it with a question, the simulated user answered, and the run stopped at max_runs with the answer unsent,
+    graded as if the candidate had stopped there by choice. An answer is a run of its own, beside the user's."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, script=[])
+    answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
+    end = {"action": "end", "message": "", "why": "done"}
+    h = Harness(conn, blobs, steps=[answer, end], waiting=True)
+    out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment"]
+
+
+def test_a_session_runs_answer_takes_no_run_of_a_later_message(conn):
+    """An answer between two of the user's messages: before AL-243 it spent the run the last message needed."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
+    send = lambda m: {"action": "send", "message": m, "why": "fits"}  # noqa: E731
+    h = Harness(conn, blobs, steps=[answer, send("use option 2"), send("thanks")])
+    out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment", "use option 2", "thanks"]
+
+
+def test_a_session_run_stops_at_its_answers_bound_whatever_the_simulated_user_says(conn):
+    """The backstop: each user turn and the answers ANSWERS_BLOCKED lets through after it, should the simulated
+    user keep sending once nothing is left."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, waiting=True)  # sends "use option 2" every time, the script or not
+    out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
+    assert out.stopped_reason == "max_runs"
+    assert len(out.detail["runs"]) == 2 * cell_mod.ANSWERS_BLOCKED, "two user turns, three runs each"
 
 
 MID_TURN = "The user sent a new message while you were working:\nuse option 2\n\nThis is how Claude Code surfaces …"

@@ -225,8 +225,13 @@ two loops the way task mining and replay split today:
   - the simulated user and the environment agent on the study's models, named
     explicitly so that neither is routed by the draft;
   - as many agent runs as the session has user turns: the first message, then
-    one per message in the simulated user's script. The simulated user may
-    still end sooner. This replaces the cell's `MAX_RUNS` of 8.
+    one per message in the simulated user's script, and a run for each of the
+    simulated user's answers besides, so an answer never takes a later
+    message's run nor goes unsent after the last (AL-243). `ANSWERS_BLOCKED`
+    bounds the answers, and `(turns) × ANSWERS_BLOCKED` the runs. The
+    simulated user may still end sooner. This replaces the cell's `MAX_RUNS`
+    of 8. A candidate that finished and only offers more (a PR, a deploy,
+    more changes) is not answered: the simulated user moves on or ends.
   - a candidate blocked on its environment (a branch, a credential, a tool
     the sandbox lacks, which nothing the user said supplies) is ended by the
     simulated user (`blocked`), or by the cell after its third answer in a
@@ -848,10 +853,10 @@ Where the code decided something this design did not say.
   serve every run of a session unchanged.
 - **`cell.run` takes `task`, `limits` and `renew`.** Replay cells pass none
   and keep `TASK_LIMITS` (8 runs, 30 minutes, 3 hours, graded). Study runs
-  pass the prep, `SESSION_LIMITS` (one run per user turn, 2 hours a run, a
-  24-hour sandbox, no task grader; the session grader since AL-212) and their
-  own lease, `STUDY_RUN_LEASE_S`
-  (4 hours). Effort is the harness's own, since the settings carry none.
+  pass the prep, `SESSION_LIMITS` (a run per user turn and per answer, 2
+  hours a run, a 24-hour sandbox, no task grader; the session grader since
+  AL-212) and their own lease, `STUDY_RUN_LEASE_S` (4 hours). Effort is the
+  harness's own, since the settings carry none.
 - **Closing** happens in the replay loop's pass (`db.close_studies`). The
   queued runs of a session whose prep failed for good, and runs whose last
   attempt stopped without finishing, become errors. A study that is done

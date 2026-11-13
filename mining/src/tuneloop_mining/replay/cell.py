@@ -91,7 +91,8 @@ class RunLimits:
     """How long a cell may go. A task cell's are the constants above. A study's session run
     (docs/studies.md) sends every user turn of the session, so it is given far more."""
 
-    max_runs: int | None  # agent runs; None: one per user turn (the first message, then each in the script)
+    max_runs: int | None  # agent runs; None: one per user turn (the first message, then each in the script),
+    # and the simulated user's answers to it beside
     run_timeout_s: int  # one agent run
     sandbox_s: int  # the sandbox's life
     grade: bool  # whether the grader phase runs after the verifier phase
@@ -574,7 +575,9 @@ def _runs(
     runs, decisions, sent, session_id = [], [], [], None
     message, k = first_message, 0
     stopped = "max_runs"
-    max_runs = limits.max_runs or len(script) + 1  # a session run: one per user turn
+    # a session run: each user turn and the simulated user's answers after it, which ANSWERS_BLOCKED already ends;
+    # so an answer never takes a turn's run, nor goes unsent after the last (AL-243)
+    max_runs = limits.max_runs or (len(script) + 1) * ANSWERS_BLOCKED
     for n in range(1, max_runs + 1):
         set_part(n)
         when = clock[0] + (ctx.clock() - clock[1]) if clock[0] else None
