@@ -4,7 +4,8 @@
  * and what it cost; its grade against the session's reference and decisions
  * (the gates, the rubric's criteria with their evidence, each decision
  * marked); the judge's comparisons with the other configs' runs of the
- * session, each from this run's side; the replay as one timeline (each
+ * session, each from this run's side, those of a study that reuses the run
+ * named by it; the replay as one timeline (each
  * message the simulated user sent, what the candidate did, where the
  * environment answered a call); the candidate's changes, a patch per place;
  * and its agent runs and settings.
@@ -184,9 +185,10 @@ export function RunPage({
               <button
                 type="button"
                 className="text-left text-primary hover:underline"
-                onClick={() => onRun(r.studyId, c.other.run)}
+                onClick={() => onRun(c.study.id, c.other.run)}
               >
                 {c.other.label}
+                {c.study.id !== r.studyId ? <span className="text-muted-fg"> · in {c.study.label}</span> : null}
               </button>
             )}
           />

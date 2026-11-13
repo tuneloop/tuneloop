@@ -243,10 +243,15 @@ export function studyEstimate(input: {
   sessions: number
   /** The baseline included. */
   configs: number
+  /**
+   * Runs it reads from another study's of the same session instead of making (AL-245): known only once sessions
+   * are kept, so a new study's estimate is of every run it could make.
+   */
+  reused?: number
   gradeUsd: number | null
   replayUsd: number | null
 }): StudyEstimate {
-  const runs = input.sessions * input.configs
+  const runs = Math.max(input.sessions * input.configs - (input.reused ?? 0), 0)
   const agentsUsd = input.meanSessionUsd === null ? null : input.meanSessionUsd * runs
   const perRun =
     input.gradeUsd === null && input.replayUsd === null ? null : (input.gradeUsd ?? 0) + (input.replayUsd ?? 0)

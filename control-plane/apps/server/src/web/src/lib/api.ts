@@ -1427,6 +1427,8 @@ export interface StudyRunSummary {
   /** Its grade; null when it has none yet, or its grader gave no answer. */
   score: number | null
   verdict: string | null
+  /** The study that made it, when this study reuses it; null for the study's own. */
+  reusedFrom: { studyId: string; studyLabel: string } | null
 }
 
 /** One of a session's decisions, which every run of it is graded against. */
@@ -1440,6 +1442,8 @@ export interface StudyDecision {
 /** One judge's verdict on a run, from its side (as a cell's `CellComparison`). */
 export interface StudyRunComparison {
   id: string
+  /** The study that judged it: the run's own, or one that reuses the run. Sides are its configs. */
+  study: { id: string; label: string }
   other: { config: string; label: string; run: string }
   side: 'A' | 'B'
   preference: string | null
@@ -1496,9 +1500,13 @@ export interface StudyListItem {
   configs: number
   sessionsWanted: number
   sessionsKept: number
+  /** A run per kept session and config, its own or one it reuses. */
   runs: number
+  /** Those ended ok, the reused included. */
   runsDone: number
   runsFailed: number
+  /** Those it reads from another study's run of the session made the same way: not run, not paid for. */
+  runsReused: number
   spentUsd: number
   createdAt: string
 }
@@ -1509,6 +1517,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   since: string | null
   until: string | null
   settings: StudySettings
+  /** Every run made again, none reused. */
+  force: boolean
   shortReason: string | null
   error: string | null
   selectCostUsd: number
@@ -1550,6 +1560,8 @@ export interface NewStudy {
   since?: string
   until?: string
   settings?: Partial<StudySettings>
+  /** Run every config of every session again, reusing no earlier study's run of it. */
+  force?: boolean
 }
 
 export const studies = {

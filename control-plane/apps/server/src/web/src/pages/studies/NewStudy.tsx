@@ -6,7 +6,10 @@
  * one the base routing it runs, starting as the published lists, to swap out
  * models the Mining key can't be served; how many sessions, and from when;
  * and the settings the runs take. Starting it picks the sessions and runs
- * them: there is no second step.
+ * them: there is no second step. A session an earlier study already ran a
+ * config of the same way reuses that run unless re-running is asked for, and
+ * which will isn't known until sessions are picked, so the runs shown are the
+ * most it makes.
  *
  * The configs, the checks and the estimate are the server's own code
  * (`lib/study-rule.ts`), so what the preview shows is what is made.
@@ -75,6 +78,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
   const sessionRange = useSessionRange('30')
   const [parallel, setParallel] = useState('')
   const [support, setSupport] = useState<Record<Role, string>>({ grader: '', simulator: '', environment: '' })
+  const [force, setForce] = useState(false)
   const [options, setOptions] = useState<{ key: string; data: StudyOptions } | null>(null)
   const [loadError, setLoadError] = useState<Error | null>(null)
   const [error, setError] = useState<Error | null>(null)
@@ -182,6 +186,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         sessions: wanted,
         ...sessionRange.range,
         settings: { parallel: parallelN, ...support },
+        force,
       })
       onCreated(study.id)
     } catch (e) {
@@ -210,7 +215,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             Cancel
           </Button>
           <Button size="sm" onClick={() => void submit()} disabled={busy || Boolean(why)}>
-            {busy ? 'Starting…' : `Start study · ${plural(estimate?.runs ?? 0, 'run')}`}
+            {busy ? 'Starting…' : `Start study · ${force ? '' : 'up to '}${plural(estimate?.runs ?? 0, 'run')}`}
           </Button>
         </>
       }
@@ -389,6 +394,10 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             />
           </div>
         </div>
+        <label className="flex items-center gap-2 text-[12.5px] text-muted-fg">
+          <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
+          Re-run existing runs: run every config of every session again, reusing none an earlier study made
+        </label>
 
         {planned ? (
           <div className="flex flex-col gap-1.5">
@@ -415,7 +424,11 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         ) : null}
 
         <TileGrid>
-          <Tile label="Runs" value={estimate?.runs ?? 0} sub={`sessions × ${plural(configs, 'config')}`} />
+          <Tile
+            label={force ? 'Runs' : 'Runs, at most'}
+            value={estimate?.runs ?? 0}
+            sub={`sessions × ${plural(configs, 'config')}${force ? '' : ', less those earlier studies made'}`}
+          />
           <Tile
             label="Agents"
             value={estimate?.agentsUsd != null ? money(estimate.agentsUsd) : '—'}

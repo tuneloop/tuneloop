@@ -104,6 +104,7 @@ export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
                   <td className={cn(td, 'text-right font-mono')}>
                     {s.runsDone} / {s.runs}
                     {s.runsFailed ? <span className="text-danger"> · {s.runsFailed} failed</span> : null}
+                    {s.runsReused ? <span className="text-muted-fg"> · {s.runsReused} reused</span> : null}
                   </td>
                   <td className={cn(td, 'text-right font-mono')}>{money(s.spentUsd)}</td>
                   <td className={td}>

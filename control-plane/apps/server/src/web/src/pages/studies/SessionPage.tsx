@@ -145,7 +145,14 @@ export function SessionPage({
                     </td>
                     <td className={td}>
                       {run ? (
-                        <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                        <>
+                          <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                          {run.reusedFrom ? (
+                            <div className="mt-1 text-[12px] text-muted-fg">
+                              reused from {run.reusedFrom.studyLabel}
+                            </div>
+                          ) : null}
+                        </>
                       ) : (
                         <span className="text-subtle">—</span>
                       )}

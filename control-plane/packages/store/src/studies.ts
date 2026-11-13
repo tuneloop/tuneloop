@@ -22,9 +22,15 @@
  * - **Nothing runs here.** The mining service claims the study, picks and
  *   preps its sessions and queues their runs; the replay loop runs them.
  *   Cancelling stops what hasn't started, and retires the study's drafts.
+ * - **A run another study made of a kept session the same way is reused**
+ *   (AL-245), unless the study is forced to run them all again: each config
+ *   carries its identity (`configIdentity`) for the mining service's keep to
+ *   match on, and a (session, config) it reuses reads that run, fixed when
+ *   it was kept.
  *
  * Every query is scoped by organization as well as by id.
  */
+import { createHash } from 'node:crypto'
 import type { ValidationError, Validator } from '@tuneloop/cp-config'
 import { publishedSignals, type PoolSignal } from './datasets'
 import type { DB } from './db'
@@ -193,6 +199,8 @@ export interface StudyRunSummary {
   /** Its grade (`study/grade.py`); null when it has none yet, or its grader gave no answer. */
   score: number | null
   verdict: string | null
+  /** The study that made it, when this study reuses it (AL-245); null for the study's own. */
+  reusedFrom: { studyId: string; studyLabel: string } | null
 }
 
 /** One of a session's decisions (`study/decisions.py`), which every run of it is graded against. */
@@ -208,6 +216,8 @@ export interface StudyDecision {
  *  all (`tie`), or the other (`slightly_other`, `clearly_other`). */
 export interface StudyRunComparison {
   id: string
+  /** The study that judged it: the run's own, or one that reuses the run (AL-245). Sides are its configs. */
+  study: { id: string; label: string }
   other: { config: string; label: string; run: string }
   side: 'A' | 'B'
   preference: string | null
@@ -276,9 +286,13 @@ export interface StudyListItem {
   configs: number
   sessionsWanted: number
   sessionsKept: number
+  /** A run per kept session and config, its own or one it reuses. */
   runs: number
+  /** Those ended `ok`, the reused included. */
   runsDone: number
   runsFailed: number
+  /** Those it reads from another study's run of the session made the same way: not run, not paid for (AL-245). */
+  runsReused: number
   /** The runs' calls (the candidate's, the support agents', the grader's), the judge's and the labelling, so far. */
   spentUsd: number
   createdAt: string
@@ -290,6 +304,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   since: string | null
   until: string | null
   settings: StudySettings
+  /** Every run made again, none reused (AL-245). */
+  force: boolean
   shortReason: string | null
   error: string | null
   selectCostUsd: number
@@ -335,6 +351,8 @@ export interface NewStudy {
   until: Date | null
   /** Any left out: the organization's mining model, and its `max_sandboxes`. */
   settings: Partial<StudySettings>
+  /** Run every config of every session again, reusing no earlier study's run (AL-245). */
+  force?: boolean
   createdBy: string
 }
 
@@ -363,6 +381,48 @@ const NO_GITHUB =
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** JSON with every object's keys in order, so that equal values are equal text. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
+  if (isObject(value)) {
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined)
+      .sort()
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
+/** A rule as compared: its match's values a set, each in order. */
+function ruleAsCompared(rule: unknown): unknown {
+  if (!isObject(rule) || !isObject(rule.match)) return rule
+  const match = Object.fromEntries(
+    Object.entries(rule.match).map(([k, v]) => [k, Array.isArray(v) ? [...new Set(v.map(String))].sort() : v]),
+  )
+  return { ...rule, match }
+}
+
+/**
+ * What a config routes by, whichever study made it (AL-245): `model:<model>`
+ * for a one-model baseline, else `routing:` and the hash of its draft's
+ * compiled routing without the id it is served under, its rules in any order
+ * (the narrowest match wins). The mining service's keep reuses another
+ * study's run of the session for a config with the same identity, when the
+ * rest of what makes a run matches (migrations/056_study_run_reuse.sql).
+ */
+export function configIdentity(config: { model: string } | { routing: Record<string, unknown> }): string {
+  if ('model' in config) return `model:${config.model}`
+  const { model_id: _served, ...routing } = config.routing
+  if (Array.isArray(routing.rules)) {
+    routing.rules = routing.rules
+      .map(ruleAsCompared)
+      .map((r) => [canonical(r), r] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, r]) => r)
+  }
+  return `routing:${createHash('sha256').update(canonical(routing)).digest('hex')}`
+}
 
 async function readiness(db: DB, orgId: string) {
   const [published, setup, github] = await Promise.all([
@@ -533,8 +593,8 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
     }
     await tx.run(
       `INSERT INTO studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, until,
-                            settings, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                            settings, force, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         input.orgId,
         id,
@@ -546,6 +606,7 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
         input.since,
         input.until,
         JSON.stringify(settings),
+        input.force ?? false,
         input.createdBy,
       ],
     )
@@ -553,13 +614,15 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
       position: number,
       role: 'baseline' | 'candidate',
       label: string,
-      draftId: string | null,
-      model: string | null,
+      runs: { draft: ValidatedDraft } | { model: string },
       choice: Choice | null,
-    ) =>
-      tx.run(
-        `INSERT INTO study_configs (org_id, study_id, id, role, draft_id, model, choice, label, position)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    ) => {
+      const draftId = 'draft' in runs ? runs.draft.id : null
+      const model = 'model' in runs ? runs.model : null
+      const identity = configIdentity('draft' in runs ? { routing: runs.draft.routing } : runs)
+      return tx.run(
+        `INSERT INTO study_configs (org_id, study_id, id, role, draft_id, model, identity, choice, label, position)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           input.orgId,
           id,
@@ -567,18 +630,20 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
           role,
           draftId,
           model,
+          identity,
           choice ? JSON.stringify(choice) : null,
           label,
           position,
         ],
       )
-    if (baseDraft) await insertConfig(0, 'baseline', 'Base routing', baseDraft.id, null, null)
+    }
+    if (baseDraft) await insertConfig(0, 'baseline', 'Base routing', { draft: baseDraft }, null)
     else {
       const model = (input.baseline as { model: string }).model
-      await insertConfig(0, 'baseline', model, null, model, null)
+      await insertConfig(0, 'baseline', model, { model }, null)
     }
     for (const [i, config] of planned.entries()) {
-      await insertConfig(i + 1, 'candidate', config.label, drafts[i]!.id, null, config.choice)
+      await insertConfig(i + 1, 'candidate', config.label, { draft: drafts[i]! }, config.choice)
     }
   })
   return (await readStudy(db, input.orgId, id))!
@@ -595,6 +660,7 @@ interface StudyRow {
   since: Date | null
   until: Date | null
   settings: StudySettings
+  force: boolean
   shortReason: string | null
   error: string | null
   selectCostUsd: string | number
@@ -606,6 +672,7 @@ interface StudyRow {
   runs: number
   runsDone: number
   runsFailed: number
+  runsReused: number
   runCostUsd: string | number | null
   comparisons: number
   judged: number
@@ -615,21 +682,23 @@ interface StudyRow {
 
 const STUDY_COLUMNS = `
   s.id, s.label, s.status, s.rule, s.base_draft_id AS "baseDraftId", s.baseline_model AS "baselineModel",
-  s.sessions_wanted AS "sessionsWanted", s.since, s.until, s.settings, s.short_reason AS "shortReason", s.error,
-  s.select_cost_usd AS "selectCostUsd", s.created_by AS "createdBy", s.created_at AS "createdAt",
+  s.sessions_wanted AS "sessionsWanted", s.since, s.until, s.settings, s.force, s.short_reason AS "shortReason",
+  s.error, s.select_cost_usd AS "selectCostUsd", s.created_by AS "createdBy", s.created_at AS "createdAt",
   s.finished_at AS "finishedAt",
   (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs,
   (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.kept)
     AS "sessionsKept",
-  r.runs, r.done AS "runsDone", r.failed AS "runsFailed", r.cost AS "runCostUsd",
+  r.runs, r.done AS "runsDone", r.failed AS "runsFailed", r.reused AS "runsReused", r.cost AS "runCostUsd",
   j.comparisons, j.judged, j.failed AS "judgeFailed", j.cost AS "judgeCostUsd"`
 
+/** A reused row is done (only an `ok` run is reused) and cost the study nothing: its run's costs are its maker's. */
 const STUDY_FROM = `
   FROM studies s
   LEFT JOIN LATERAL (
     SELECT count(*)::int AS runs,
-           count(*) FILTER (WHERE status = 'ok')::int AS done,
+           count(*) FILTER (WHERE status IN ('ok', 'reused'))::int AS done,
            count(*) FILTER (WHERE status = 'error')::int AS failed,
+           count(*) FILTER (WHERE status = 'reused')::int AS reused,
            sum(coalesce(agent_cost_usd, 0) + coalesce(replay_cost_usd, 0) + coalesce(grade_cost_usd, 0)) AS cost
       FROM study_runs u WHERE u.org_id = s.org_id AND u.study_id = s.id
   ) r ON true
@@ -656,6 +725,7 @@ function listItem(row: StudyRow): StudyListItem {
     runs: row.runs,
     runsDone: row.runsDone,
     runsFailed: row.runsFailed,
+    runsReused: row.runsReused,
     spentUsd: Number(row.runCostUsd ?? 0) + Number(row.judgeCostUsd ?? 0) + Number(row.selectCostUsd),
     createdAt: iso(row.createdAt)!,
   }
@@ -740,8 +810,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       [orgId, id],
     ),
     db.all<RunSummaryRow & { sessionId: string; configId: string }>(
-      `SELECT r.session_id AS "sessionId", r.config_id AS "configId", ${RUN_SUMMARY} FROM study_runs r
-        WHERE r.org_id = $1 AND r.study_id = $2`,
+      `SELECT x.session_id AS "sessionId", x.config_id AS "configId", ${RUN_SUMMARY}, ${REUSED_FROM} ${READS}`,
       [orgId, id],
     ),
     db.all<{ dropped: string | null; kept: boolean | null; n: number }>(
@@ -764,11 +833,11 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       costPerSession: string | number | null
       secondsPerSession: string | number | null
     }>(
-      // Over its graded runs: a run that ended in an error, or that no grader answered for, has no grade.
-      `SELECT config_id AS config, count(*)::int AS sessions, avg(score) AS "meanScore",
-              avg(agent_cost_usd) AS "costPerSession", avg(seconds) AS "secondsPerSession"
-         FROM study_runs WHERE org_id = $1 AND study_id = $2 AND status = 'ok' AND score IS NOT NULL
-        GROUP BY config_id ORDER BY avg(score) DESC, config_id`,
+      // Over the graded runs it reads: a run that ended in an error, or that no grader answered for, has no grade.
+      `SELECT x.config_id AS config, count(*)::int AS sessions, avg(r.score) AS "meanScore",
+              avg(r.agent_cost_usd) AS "costPerSession", avg(r.seconds) AS "secondsPerSession"
+         ${READS} AND r.status = 'ok' AND r.score IS NOT NULL
+        GROUP BY x.config_id ORDER BY avg(r.score) DESC, x.config_id`,
       [orgId, id],
     ),
   ])
@@ -788,6 +857,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     since: iso(row.since),
     until: iso(row.until),
     settings: row.settings,
+    force: row.force,
     shortReason: row.shortReason,
     error: row.error,
     selectCostUsd: Number(row.selectCostUsd),
@@ -806,6 +876,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       meanSessionUsd: mean,
       sessions: row.sessionsWanted,
       configs: configs.length,
+      reused: row.runsReused,
       gradeUsd: support.gradeUsd,
       replayUsd: support.replayUsd,
     }),
@@ -842,6 +913,7 @@ interface RunSummaryRow {
   agentRuns: number
   score: number | null
   verdict: string | null
+  reusedFrom?: StudyRunSummary['reusedFrom']
 }
 
 /** A run's summary columns, from `study_runs` under the alias `r`. */
@@ -849,6 +921,19 @@ const RUN_SUMMARY = `r.id, r.status, r.stopped_reason AS "stoppedReason", r.erro
   r.agent_cost_usd AS agent, r.replay_cost_usd AS support, r.grade_cost_usd AS grade, r.score, r.verdict,
   coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(r.detail -> 'runs') = 'array' THEN r.detail -> 'runs' END), 0)
     AS "agentRuns"`
+
+/**
+ * Each of study `$2`'s (session, config), as `x`, and the run it reads, as `r`: its own, or the one it reuses
+ * (AL-245), made by the study `o`.
+ */
+const READS = `FROM study_runs x
+  JOIN study_runs r ON r.org_id = x.org_id AND r.id = coalesce(x.reuses, x.id)
+  JOIN studies o ON o.org_id = r.org_id AND o.id = r.study_id
+ WHERE x.org_id = $1 AND x.study_id = $2`
+
+/** The study that made the run `READS` reads, when it is another's. */
+const REUSED_FROM = `CASE WHEN x.reuses IS NOT NULL
+  THEN jsonb_build_object('studyId', r.study_id, 'studyLabel', o.label) END AS "reusedFrom"`
 
 const num = (x: string | number | null) => (x == null ? null : Number(x))
 
@@ -862,6 +947,7 @@ function runSummary(r: RunSummaryRow): StudyRunSummary {
     agentRuns: r.agentRuns,
     score: r.score === null ? null : Number(r.score),
     verdict: r.verdict,
+    reusedFrom: r.reusedFrom ?? null,
   }
 }
 
@@ -905,8 +991,11 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     [orgId, id],
   )
   if (!row) return undefined
+  // Its own study's comparisons, and those of any study that reuses it, each with that study's configs as sides.
   const judged = await db.all<{
     id: string
+    study_id: string
+    study_label: string
     run_a: string
     run_b: string
     side_a: string
@@ -918,9 +1007,10 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     analysis: string | null
     judge_model: string
   }>(
-    `SELECT j.id, j.run_a, j.run_b, j.side_a, j.side_b, a.label AS label_a, b.label AS label_b, j.preference,
-            j.criteria, j.analysis, j.judge_model
+    `SELECT j.id, j.study_id, js.label AS study_label, j.run_a, j.run_b, j.side_a, j.side_b, a.label AS label_a,
+            b.label AS label_b, j.preference, j.criteria, j.analysis, j.judge_model
        FROM study_comparisons j
+       JOIN studies js ON js.org_id = j.org_id AND js.id = j.study_id
        JOIN study_configs a ON a.org_id = j.org_id AND a.study_id = j.study_id AND a.id = j.side_a
        JOIN study_configs b ON b.org_id = j.org_id AND b.study_id = j.study_id AND b.id = j.side_b
       WHERE j.org_id = $1 AND (j.run_a = $2 OR j.run_b = $2) AND j.status = 'ok'
@@ -931,6 +1021,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     const mine = c.run_a === id ? 0 : 1
     return {
       id: c.id,
+      study: { id: c.study_id, label: c.study_label },
       other:
         mine === 0
           ? { config: c.side_b, label: c.label_b, run: c.run_b }
