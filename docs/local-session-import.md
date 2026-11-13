@@ -26,12 +26,13 @@ sign-up.
 
 1. Bring the stack up and sign up, which creates the organization.
 2. **Import sessions** (a page beside "Set up the gateway") shows one command
-   with a token filled in:
+   with the server and a token filled in:
 
    ```sh
-   curl -fsSL <origin>/install.sh | sh -s -- --token <import token>
-   tuneloop-ingest backfill --since 14 --dry-run   # what would be sent
-   tuneloop-ingest backfill --since 14
+   npx tuneloop-plugin-setup --server <origin> --token <import token> \
+     --harness all --backfill --since 14 --dry-run   # what would be sent
+   npx tuneloop-plugin-setup --server <origin> --token <import token> \
+     --harness all --backfill --since 14
    ```
 
 3. Imported sessions appear on the Sessions tab, marked as imported.
@@ -39,8 +40,10 @@ sign-up.
 
 ## Decisions
 
-- **The client is enterprise's `tuneloop-ingest`**, extended, not a new tool
-  (Reuse, below).
+- **The client is `tuneloop-plugin-setup`**, our npm package (the ingest
+  client split out of enterprise), extended, not a new tool (Reuse, below).
+- **Only the session path is taken.** Environment capture, such as the
+  skills inventory, is not ported.
 - **The client runs on the developer's machine; the services run in
   containers.** The client reads transcripts and repos where they are and
   uploads them. No container mounts a home folder, and the same command works
@@ -59,19 +62,25 @@ sign-up.
   session's repo, root, commit and branch from the harness's own record and
   git's reflog, and the server takes them as declared.
 
-## Reuse from enterprise
+## Reuse
 
-| Piece | Enterprise | Here |
+The client is `tuneloop-plugin-setup` (repo `tuneloop/tuneloop-plugin-setup`,
+0.2.0 on npm): the ingest client split out of enterprise's `packages/ingest`,
+and since then the one with the fixes. The server side comes from enterprise.
+
+| Piece | From | Here |
 |---|---|---|
-| Client CLI | `packages/ingest`: dependency-free Node, `setup`, `upload`, `backfill` (`--since`, `--limit`, `--source`, `--dry-run`), content-hash dedupe | As is, plus repos (piece 6), start facts (piece 7) and a preview |
-| Session bundling | `bundle.ts` (a Claude Code session's `<id>/` folder, subagents included), `codex.ts` (sub-agent threads fold into their root; a fork stays its own session) | As is |
-| Repo context | `git.ts` (remote, branch, toplevel, every worktree root, git email) | As is, extended by piece 7 |
-| Config | `config.ts` (`~/.tuneloop/config.json`, 0600; `--dir` filter by cwd) | As is |
-| opencode | `opencode.ts`: read `opencode.db` with `node:sqlite`, normalize on the client | As is |
-| Distribution | `apps/server/src/routes/install.ts`: `/install.sh` with the server's URL baked in, `/cli/tuneloop-ingest.js` | Served by the control plane |
-| Upload route | `routes/ingest.ts`: multipart `meta` + gzipped transcript, hash the bytes, store, parse off the request path | Same shape (piece 4) |
-| Parsers | `packages/core/src/adapters/{claude-code,codex,pi,opencode}/parse.ts`, `core/model.ts` | As is, then a conform step of ours (piece 5) |
-| Merging a session's files | `core/merge.ts` (`trimInheritedPrefix`, `mergeSessions`), grouping by root, `assignSeq`, as `apps/worker/src/analyze.ts` runs them | As is |
+| Discovery and backfill | plugin-setup `backfill.ts`, `walk.ts`: `--backfill` with `--since`, `--limit`, `--dry-run`; a walk that follows symlinks without looping; `CODEX_HOME` and opencode's `XDG_DATA_HOME` honoured | As is, plus the changes in piece 1 |
+| Session bundling | plugin-setup `bundle.ts` (a Claude Code session's `<id>/` folder, subagents included; its session key from the transcript) and `codex.ts` (sub-agent threads fold into their root, a fork stays its own session, and each session is keyed so a resume or re-upload replaces the older bundle) | As is |
+| Repo context | plugin-setup `git.ts`: remote, branch, toplevel, every worktree root, git email; `TUNELOOP_EMAIL` overrides the email | As is, extended by piece 7 |
+| Upload | plugin-setup `upload.ts`: gzipped multipart to `/api/ingest/transcript`, Bearer token, content hash | As is, with new parts (pieces 6 to 8) |
+| opencode | plugin-setup `opencode.ts`: read `opencode.db`, normalize on the client | As is |
+| Directory filter | enterprise `config.ts` `cwdAllowed` (`--dir`), added there after the split and missing from plugin-setup | Ported to plugin-setup |
+| Per-harness plugins | plugin-setup `generate/`: a Claude Code plugin or marketplace, a Codex hook (trusted through `codex app-server`, managed-hook artifacts for fleets, a detached upload because Codex allows its hook only a few seconds), an opencode plugin, a pi extension | Not part of import; the way to keep uploading without the gateway (open questions) |
+| Upload route | enterprise `routes/ingest.ts`: hash the bytes, store, parse off the request path | Same path and shape (piece 4) |
+| Parsers | enterprise `packages/core/src/adapters/{claude-code,codex,pi,opencode}/parse.ts`, `core/model.ts` | As is, then a conform step of ours (piece 5) |
+| Merging a session's files | enterprise `core/merge.ts` (`trimInheritedPrefix`, `mergeSessions`), grouping by root, `assignSeq`, as `apps/worker/src/analyze.ts` runs them | As is |
+| Fallback distribution | enterprise `apps/server/src/routes/install.ts`: the server hands out the client and an installer with its URL baked in | Only for deployments without npm access |
 
 The parsers are OSS tuneloop's sync surface: enterprise keeps them
 file-compatible with `tuneloop/tuneloop` and checks drift with
@@ -81,31 +90,38 @@ same rule (copied, and added to a drift check) rather than forking a third
 copy. Once this repo is open source, a shared package for the sync surface
 would replace the copies.
 
-Not reused: the skills and instructions inventories, Jira, PR attribution,
-pending users minted from a claimed email, the deployment-wide ingest token,
-and pg-boss.
+Not reused: environment capture (plugin-setup's `skills.ts` and its skills
+report; enterprise's skills and instructions inventories), Jira, PR
+attribution, pending users minted from a claimed email, the deployment-wide
+ingest token, and pg-boss.
 
 ## Pieces
 
 ### 1. The client
 
-Enterprise's CLI, with these changes:
+plugin-setup's backfill, with these changes:
 
 - **A per-user import token** in place of the deployment-wide one (piece 3).
-- **No SessionEnd hook by default.** The gateway is the ongoing path, and a
-  hook beside it would bring the same session in twice. An organization that
-  never sets up the gateway may want it, so it is an option (open questions).
-- **Transcript roots honour the harnesses' own settings.** `roots.ts`
-  hard-codes `~/.claude/projects`, `~/.codex/sessions` and
-  `~/.pi/agent/sessions`. Claude Code moves with `CLAUDE_CONFIG_DIR` and
-  Codex with `CODEX_HOME`, and a `--root` flag covers the rest.
+  It goes in the same `--token` flag.
+- **Backfill only.** The Import page doesn't install the per-harness plugins:
+  beside the gateway they would bring the same session in twice. An
+  organization that never sets up the gateway may want them (open questions).
+- **One command for every harness.** `--harness` is required today and
+  backfill reads one harness per run. `--harness all` sweeps every harness
+  installed, so the page shows one command.
+- **`CLAUDE_CONFIG_DIR` for transcripts.** Backfill hard-codes
+  `~/.claude/projects`; only the skills code reads the variable. A `--root`
+  flag covers anything else.
+- **The `--dir` filter** from enterprise: only sessions whose working folder
+  is under the folders named.
 - **A preview before anything is sent**: sessions per repo and harness, the
   repos, how big each bundle is, which branches go, and what is skipped and
   why (no repo, a repo that is gone, a filter).
-- **Node 22 only where it is needed.** Enterprise's installer requires 22 for
-  everyone, because reading opencode's database needs `node:sqlite`. Claude
-  Code, Codex and pi need only `fetch`, so the floor drops to Node 20 for
-  them, and opencode is skipped with a reason on older Node.
+- **The client version it reports is the package's.** `upload.ts` sends
+  `CLIENT_VERSION = '0.1.0'` while the package is 0.2.0, and the server's
+  version check (piece 2) depends on it.
+- **Node 22**, as the package requires (`engines`); reading opencode's
+  database is what needs it.
 - **No Node at all, under compose:** `docker compose run --rm import ...`
   runs the same CLI in a container that mounts the home folder read-only for
   that one run and posts over the compose network. That is a fallback; the
@@ -115,18 +131,19 @@ Enterprise's CLI, with these changes:
 
 ### 2. Distribution, and where the client posts
 
-- **The control plane serves the installer and the CLI** (`/install.sh`,
-  `/cli/tuneloop-ingest.js`), as enterprise's server does. The CLI is always
-  the version this deployment expects, and nothing is published to npm.
-- **The server URL is baked into the install script** when it is served: the
-  control plane's configured public origin when there is one, else the
-  request's own (`X-Forwarded-Proto` and `X-Forwarded-Host`, then `Host`).
-  `setup` writes it to `~/.tuneloop/config.json` with the token, and every
-  later command reads it there. `--server` overrides it.
-- **The Import page builds its command from the same origin.** A developer
-  who can open the page can reach the endpoint, because they are one origin.
-  Under compose that is `http://localhost:4400`, which works because the
-  client runs on the host: inside a container, `localhost` would be the
+- **The client comes from npm** (`npx tuneloop-plugin-setup`), as it does for
+  enterprise's users today. For an open-source product a public package is
+  the usual way in, and it needs no installer.
+- **Version drift is the cost.** The upload carries its client version, and
+  the server answers a client too old for it with an error naming the version
+  it needs. A deployment without npm access falls back to the control plane
+  handing out the client, as enterprise's `install.ts` does.
+- **The server URL and the token are flags**, since plugin-setup keeps no
+  config file. The Import page fills `--server` with the control plane's
+  configured public origin, or else the origin the page was opened at. A
+  developer who can open the page can reach the endpoint, because they are one
+  origin. Under compose that is `http://localhost:4400`, which works because
+  the client runs on the host: inside a container, `localhost` would be the
   container.
 
 ### 3. The credential
@@ -142,10 +159,14 @@ Enterprise's CLI, with these changes:
 
 ### 4. Server: from upload to session document
 
-- **`POST /api/import/sessions`**, multipart, as enterprise's route: a `meta`
-  JSON part (harness, session key, client version, repo context, start facts)
-  and the gzipped session bundle. The server hashes the bytes it received,
-  stores the upload and answers. Nothing slow happens on the request.
+- **`POST /api/ingest/transcript`**, the route and shape plugin-setup already
+  posts: a Bearer token, a `meta` JSON part (harness, session key, client
+  version, repo context) and the gzipped session bundle. The published
+  package works against it unchanged. The new parts (start facts, repo
+  bundles, pre-edit copies) are optional: an upload without them gives a
+  session that can't be studied until its repo arrives, by a later import or
+  through the GitHub App. The server hashes the bytes it received, stores the
+  upload and answers. Nothing slow happens on the request.
 - **Uploads are kept** (`session_uploads`: organization, user, harness,
   session key, content hash, meta, the gzipped bytes), so a parser change can
   parse them again. The same bytes twice are a no-op; a session that grew
@@ -378,11 +399,11 @@ What reads captured requests in the study path today, and what changes:
 - **On a shared install** the team's server gets all of it, so the defaults
   send the least: only branches the sessions touched, and the preview lists
   every repo and branch before anything goes.
-- **Controls:** `--dir` (only sessions under these folders, enterprise's
-  filter), `--since`, `--source`, `--dry-run`.
+- **Controls:** `--dir` (only sessions under these folders), `--since`,
+  `--limit`, `--harness`, `--dry-run`.
 - **The client only reads.** Bundles come from a temporary repo; the
-  developer's repos and settings are never written, except the hook if it is
-  ever turned on.
+  developer's repos and settings are never written. Installing a per-harness
+  plugin is a separate, explicit step.
 
 ### 11. Retention
 
@@ -422,8 +443,11 @@ the home folder; reflogs turned off; two machines importing one repo.
 
 ## Open questions
 
-- **The SessionEnd hook:** off by default, on for an organization that never
-  sets up the gateway?
+- **Uploading without the gateway:** offer plugin-setup's per-harness plugins
+  to an organization that never sets up the gateway, or leave the gateway as
+  the only ongoing path?
+- **Client distribution:** npm (proposed), with the control plane handing out
+  the client only where npm can't be reached, or the control plane always.
 - **Where parsing runs:** the control plane's process (proposed), or a worker
   of its own.
 - **How the adapters are shared:** copied with a drift check (proposed first),
@@ -442,8 +466,9 @@ the home folder; reflogs turned off; two machines importing one repo.
    table is real work.
 2. **The server:** upload route, `session_uploads`, the parse loop, the
    rebuild guard, attachments to the blob store.
-3. **The client and its distribution:** enterprise's CLI with the changes in
-   piece 1, the installer routes, the import token, the Import page.
+3. **The client:** plugin-setup's backfill with the changes in piece 1
+   (`--harness all`, `CLAUDE_CONFIG_DIR`, `--dir`), the import token, the
+   Import page.
 4. **Repos and starts:** bundles, start facts, intake into the mirror,
    readiness.
 5. **Studies:** classifying from the document, openings, attachments by hash.
