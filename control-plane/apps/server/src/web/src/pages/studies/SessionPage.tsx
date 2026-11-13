@@ -2,15 +2,17 @@
  * One kept session of a study: what it is (its title, harness, repo,
  * start, how many of its turns the rule touches), a link to the original in
  * the Sessions view, its reference (what the session's own calls changed,
- * replayed, with its flags), and its run under each config, the baseline
- * first, each opening its run page. Read again while the study is picking or
- * running.
+ * replayed, with its flags, in a frame that scrolls on its own), and its run
+ * under each config, the baseline first, each opening its run page. Links to
+ * both sit under its header, as a run's page has them. Read again while the
+ * study is picking or running.
  */
 import { useEffect, useState } from 'react'
 import { studies as studiesApi, type Study } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
 import {
+  OnThisPage,
   PageHead,
   Pill,
   POLL_MS,
@@ -84,37 +86,46 @@ export function SessionPage({
 
   return (
     <div className="flex flex-col gap-6">
-      <PageHead
-        trail={trail}
-        title={
-          <span className="line-clamp-2" title={s.firstPrompt ?? undefined}>
-            {s.title || s.sessionId}
-          </span>
-        }
-        chips={error && transient(error) ? <Reconnecting /> : null}
-        facts={[
-          s.harness,
-          s.repo ?? 'no repo',
-          s.startedAt ? `started ${day(s.startedAt)}` : null,
-          `${s.touched ?? 0} of ${s.turns ?? 0} turns touched`,
-          s.prep === 'queued' ? 'waiting for a prep' : `prep ${s.prep}`,
-        ]}
-        actions={
-          <a href={sessionHref(s.sessionId)} className="text-[13px] text-primary hover:underline">
-            The original session →
-          </a>
-        }
-      />
+      <div className="flex flex-col gap-3">
+        <PageHead
+          trail={trail}
+          title={
+            <span className="line-clamp-2" title={s.firstPrompt ?? undefined}>
+              {s.title || s.sessionId}
+            </span>
+          }
+          chips={error && transient(error) ? <Reconnecting /> : null}
+          facts={[
+            s.harness,
+            s.repo ?? 'no repo',
+            s.startedAt ? `started ${day(s.startedAt)}` : null,
+            `${s.touched ?? 0} of ${s.turns ?? 0} turns touched`,
+            s.prep === 'queued' ? 'waiting for a prep' : `prep ${s.prep}`,
+          ]}
+          actions={
+            <a href={sessionHref(s.sessionId)} className="text-[13px] text-primary hover:underline">
+              The original session →
+            </a>
+          }
+        />
+        <OnThisPage
+          sections={[
+            ['bmReference', 'Reference'],
+            ['bmRuns', 'Runs'],
+          ]}
+        />
+      </div>
       {s.prepError ? <Alert>Its prep failed: {s.prepError}</Alert> : null}
 
       <Section
+        id="bmReference"
         title="Reference"
         sub="what the session's own calls changed, replayed from where it started: what its runs are graded against"
       >
         <Reference study={study.id} session={s} />
       </Section>
 
-      <Section title="Runs" sub="one per config, the baseline first">
+      <Section id="bmRuns" title="Runs" sub="one per config, the baseline first">
         <TableCard>
           <table className="w-full border-collapse text-[13.5px]">
             <thead>
