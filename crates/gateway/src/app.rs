@@ -5698,6 +5698,84 @@ providers:
         }
     }
 
+    /// The other direction (AL-248): Codex through a Messages upstream that
+    /// overloads after its 200. Codex is told `response.failed`, which it
+    /// retries, and the record says why the stream failed.
+    #[tokio::test]
+    async fn an_overloaded_messages_stream_reaches_a_responses_client_as_failed() {
+        use tower::ServiceExt;
+
+        let upstream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":3}}}\n\n\
+            event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+            event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let stub = Router::new().route(
+            "/v1/messages",
+            post(move || async move {
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    upstream,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: anthropic\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"anthropic/m","stream":true,"input":"hi"}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("event: response.failed"), "{body}");
+        assert!(body.contains(r#""code":"overloaded_error""#), "{body}");
+        assert!(!body.contains("response.completed"), "{body}");
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        assert_eq!(recorded.status, 200, "the record keeps what the client got");
+        assert_eq!(
+            recorded.error_kind.as_deref(),
+            Some("upstream_stream_error")
+        );
+        assert_eq!(recorded.stream_failure_status, Some(503));
+    }
+
     /// One streamed `/v1/messages` call through a Responses-wire upstream that
     /// answers `upstream`: what the client received, and what the capture was
     /// handed.
