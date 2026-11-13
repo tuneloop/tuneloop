@@ -6,15 +6,21 @@ Background, measurements and the reasoning behind each decision are in
 `~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
 document is the plan of record.
 
-Status (2026-10-29):
+Status (2026-11-13):
 - **Built:** E0; E2; E3's Sessions tab, without the analysis; E4's GitHub App
-  and repo mirror, ahead of the rest of E4.
-- **E7, under way:** datasets are mined on demand up to candidate tasks, each
-  task's snapshot is made in a sandbox (E5's driver, the `mining/` service),
-  and each snapshotted task is drafted, its text reference written by the
-  organization's mining model.
-- **Deferred:** E1 (§5). **Not started:** E6, the rest of E3 and E4.
-- **Next:** E7's "Next steps".
+  and repo mirror, ahead of the rest of E4; E5's driver and sandboxes (the
+  `mining/` service); E7.
+- **Past E7:** frozen tasks are replayed against models, graded and judged
+  ([task-replay.md](task-replay.md)), and datasets are built by signal
+  ([dataset-builder.md](dataset-builder.md)). Studies
+  ([session-config-replay.md](session-config-replay.md)) then replay whole
+  sessions under candidate routing configs, with no segmenting, task
+  snapshots, verify or freeze.
+- **Not started:** E1 (deferred, §5); E3's analysis; the rest of E4
+  (webhooks, PR and ticket records, Jira, the Artifacts tab, cost per
+  artifact); E6.
+- **Not recorded as met:** E2's coverage and parity exits, E5's exit, E7's
+  exit, and two of E7's next steps (2 and the seeded-defect run in 4).
 
 ## 1. What this is
 
@@ -62,7 +68,7 @@ Here, the gateway already sees every model call. So:
 | UI | React 19 + Vite (`control-plane/apps/server/src/web`) | Vanilla TS single-page app (`apps/server/src/client`) |
 | Jobs | No queue: workers claim rows with a lease (`router sessions`, the mining service); `router classify` is a one-off Job | `pg-boss` in Postgres (`apps/worker`) |
 | Tenancy | Multi-org: `org_id` on users, keys and requests | **Single-tenant: no `org_id` in any migration** |
-| Migrations | Gateway ledger `migrations/` (001–032); control-plane ledger `packages/store/migrations` (001–012) | `packages/store/migrations` (001–045) |
+| Migrations | Gateway ledger `migrations/` (001–055 on 2026-11-13); control-plane ledger `packages/store/migrations` (001–014) | `packages/store/migrations` (001–045) |
 
 Three consequences shape every milestone:
 
@@ -73,10 +79,15 @@ Three consequences shape every milestone:
    (filters, viewer layout) carries over; its DOM code does not.
 3. **Migrations follow the existing ownership rule: a table belongs to the
    ledger of whoever reads it on the request path**
-   (`control-plane/packages/store/migrations/001_users.sql`). Session,
-   artifact, attribution and replay tables go to the control-plane ledger.
-   Anything the gateway reads or writes per request goes to the gateway
-   ledger.
+   (`control-plane/packages/store/migrations/001_users.sql`). Anything the
+   gateway reads or writes per request goes to the gateway ledger. The plan
+   put session, artifact, attribution and replay tables in the control-plane
+   ledger. In practice, sessions and everything mining writes are in the
+   gateway ledger, because Rust wrote them first: the rebuild writes
+   `sessions` (028), and `router mine` wrote `datasets` (029) before mining
+   moved to Python. The mining, replay and study tables after them followed.
+   The control-plane ledger holds sign-in, invites, providers, credentials,
+   signals and routing. Artifact and attribution tables don't exist yet.
 
 ## 4. Milestones
 
@@ -205,8 +216,10 @@ unchanged.
     Claude Code's rate-limit probes), and each made a session of one request
     that the rebuild could only refuse; migration 038 deleted those.
   - `first_prompt`, by enterprise's `firstUserPrompt` rule, applied per text
-    block. Not yet: `title`; nothing special-cases the agent's
-    title-generation call.
+    block. Titles exist only for sessions a study keeps, written by the
+    mining model (`session_titles`, migration 052, AL-216). Other sessions
+    have none, and nothing special-cases the agent's own title-generation
+    call.
   - `cwd`, `repo`, `branch`, `start_commit`, `start_source` (migration 032,
     2026-10-28): where the session started, the summary of the document's
     `git` section. See "Where a session started" below.
@@ -321,7 +334,7 @@ unchanged.
     first from a transcript-only flag.
   - User text carries Claude Code's `<system-reminder>` blocks, which a
     transcript's typed prompt does not.
-- **To do:**
+- **To do (both still open on 2026-11-13):**
   - **Mark Claude Code's compaction as `compact_boundary`.** Its compaction
     call is the main history with "CRITICAL: Respond with TEXT ONLY…"
     appended to the last user message. It reads as a continuation, which is
@@ -358,16 +371,19 @@ unchanged.
     - subagent count;
     - token totals, within the gateway's own accounting.
   - Every mismatch is listed and explained, or fixed.
+- **Coverage and parity are not recorded as met** (2026-11-13).
 
 ### E3 — The Sessions tab
 
 - **Port the analysis pipeline to the worker:** `segment-blocks`,
-  `classify-turns`, `block-outcomes` and `enrich-session`, with their tables:
-  `turns`, `turn_annotations`, `blocks` and the rest (`sessions` arrived in
-  E2). All of them gain `org_id`.
+  `block-outcomes` and `enrich-session`, with their tables: `turns`,
+  `turn_annotations`, `blocks` and the rest (`sessions` arrived in E2). All
+  of them gain `org_id`. `classify-turns` is not ported: turns are labelled
+  by the router's own classifier (open decision 5).
 - **Rewrite the session list and viewer in the control plane's React app.**
   Scope them by org, then by team and person.
-- **Status (2026-10-27): the tab is built without the analysis.**
+- **Status (2026-10-27, unchanged on 2026-11-13): the tab is built without
+  the analysis, and the analysis is not started.**
   - **List:** Session (named by the first prompt, which the rebuild records by
     enterprise's `firstUserPrompt` rule), Owner (the session's key's user),
     Date and Cost; the time window, a search of the first prompt, and a person
@@ -404,6 +420,9 @@ unchanged.
   - A second org cannot see it (an isolation test).
 
 ### E4 — GitHub, Jira, the Artifacts tab, cost per artifact
+
+Status (2026-11-13): only the App and the repo mirror are built (below,
+"Started first, for mining"). The rest is not started.
 
 - **Port the GitHub App and its pieces:**
   - the webhook route and `pull_requests`/`webhook_deliveries`;
@@ -455,14 +474,15 @@ unchanged.
     hour's installation token, minted where it is used: Node's crypto in the
     control plane, `cryptography` in the mining service (`github.py`). A
     fixture signed by the control plane keeps the two writing the same JWT.
-  - **The mirror** (`mining/src/tuneloop_mining/mirror.py`, synced by the
-    mining service at most every ten minutes, and by hand as `python -m
-    tuneloop_mining mirror --org`). The organization's repos come from
-    `GET /installation/repositories`. Each is a bare partial clone
-    (`--filter=blob:none`, plus `refs/pull/*`) in the pod's scratch space,
-    through the `git` command, with the token passed per command and never
-    written down. Resolving a start reads commits and trees alone; a
-    snapshot fetches the file contents its checkout needs.
+  - **The mirror** (`mining/src/tuneloop_mining/mirror.py`, synced in the
+    background by the mining service every `mirror_every_s`, ten minutes,
+    and by hand as `python -m tuneloop_mining mirror --org`). The
+    organization's repos come from `GET /installation/repositories`. Each is
+    a bare partial clone (`--filter=blob:none`, plus `refs/pull/*`) on a
+    persistent volume (`deploy/k8s/mining.yaml`; the pod's scratch space
+    until AL-200, PR #138), through the `git` command, with the token passed
+    per command and never written down. Resolving a start reads commits and
+    trees alone; a snapshot fetches the file contents its checkout needs.
   - **Status (2026-10-28): built (PR #87).** Connecting, the setup link,
     installing, and recovering from a stale installation id were run live
     against a real GitHub organization. The token, repo list and clones were
@@ -488,7 +508,9 @@ unchanged.
 
 Port `eval/taskreplay/mine/snapshot.py` and `snapshot_driver.py`. They are the
 engine for Task Replay (E7) and, later, shell-aware attribution (E6b).
-Designed 2026-10-29.
+Designed and built 2026-10-29 (`mining/`). The Kubernetes provider is built
+but shelved: prod runs the mining service on the cluster with Modal
+sandboxes (decided 2026-10-30).
 
 - **A Python service, `mining/`,** for everything after the rebuild:
   candidates, snapshots, drafts, verify, freeze and agent replay. Enterprise's
@@ -571,6 +593,8 @@ Designed 2026-10-29.
     measured rate, and the rate is recorded.
   - A session whose edits were made by `python3 - <<EOF` scripts has those
     edits in its task snapshots.
+  - Not recorded as met (2026-11-13). In particular, no rate of later reads
+    fitting is recorded.
 
 ### E6 — Line attribution, churn, defect rate
 
@@ -610,8 +634,10 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 - **Extend redaction** to the history and model inputs before mining any other
   org's data (`GENERALIZING.md`).
 - **Sandboxes:** see open decision 4.
-- **Status (2026-10-28): datasets are mined on demand, up to candidates.**
-  Only Task Replay v2 is ported; enterprise's Bench and its v1
+- **Status (2026-11-13): built through freeze (below), then agent replay
+  and grading ([task-replay.md](task-replay.md)) and the dataset builder
+  ([dataset-builder.md](dataset-builder.md)).** Only Task Replay v2 is
+  ported; enterprise's Bench and its v1
   `taskreplay_*` tables are not.
   - **The Benchmarks tab** (owners and admins): a dataset is a name, a number
     of tasks, a window and whose sessions. Creating one queues a `datasets`
@@ -651,7 +677,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     judges such tasks. "No edits" stays a verifier check on the replayed
     diff, not on edit-tool calls, because shell edits are common.
   - **Where a session started** (`crates/core/src/session/git.rs`, PR #89,
-    in review on 2026-10-28). The rebuild reads it off the wire into the
+    merged 2026-10-29). The rebuild reads it off the wire into the
     document's `git` section and `project`, and the session row's summary
     columns. It is
     evidence, not resolution: a short hash stays short and a remote stays a
@@ -757,15 +783,19 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
       (`dataset_tasks`), including one that picked its session after it was
       frozen, and a dataset is `done` at its size, or short of it once every
       one of its tasks has come to an end.
-  - **Next steps (from 2026-10-29), in order:**
+  - **Next steps (from 2026-10-29), in order, with where each stood on
+    2026-11-13:**
     1. **Deploy #89's rebuild** (every prod session at version 4); then read
-       the starts back from `sessions`, and how many start dirty.
+       the starts back from `sessions`, and how many start dirty. Deployed;
+       the dirty count is not recorded here.
     2. **Run it for real, once per provider:** Docker locally (the
        `@pytest.mark.docker` tests), Modal with a token, and the cluster after
        its sandbox node group, namespace and ECR repository are set up
        (`deploy/k8s/SANDBOXES.md`). Publish the base image
        (`mining/sandbox-image/`). Measure what E5's exit asks: how often a
-       replay's later reads fit.
+       replay's later reads fit. Partly done: the Docker tests run in CI and
+       prod runs on Modal. The cluster provider is shelved (E5), and the
+       read-fit rate is not recorded.
     3. Done (2026-10-30): Codex's `exec` envelope is unpacked in the rebuild,
        and Codex tasks replay.
     4. **The agent replay runtime and grading,** on the frozen halves: the
@@ -773,9 +803,10 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        environment agent and the grader. The candidate needs a model inside its
        sandbox, so egress to the gateway on a key of its own. Then a
        seeded-defect run of the verifier (enterprise's "Evaluating the
-       pipeline"). Planned in [task-replay.md](task-replay.md).
+       pipeline"). Planned in [task-replay.md](task-replay.md). Built there,
+       except the seeded-defect run, which has not been done.
     5. **The dataset builder** ([dataset-builder.md](dataset-builder.md),
-       built 2026-11-04 on branch `dataset-builder`): datasets filtered by
+       PR #117, merged 2026-11-04): datasets filtered by
        signals and a range, filled first from frozen tasks that match and
        then by mining only matching candidates, in top-up rounds until
        full.
@@ -784,6 +815,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     starting-state gate and the commit gate.
   - On sessions that exist in both forms, yield is compared against mining
     from uploaded transcripts. The gap is measured, not assumed.
+  - Neither is recorded as met (2026-11-13).
 
 ## 5. Order
 
@@ -795,7 +827,9 @@ E0 → E2 → E3 → E1 → E4 → E5 → E6a → E6b → E7.
   working directory and dirty file names are already in Claude Code's prompt
   text, a short SHA resolves against the repo mirror later, and Codex sends
   its start state in a header with no hook. Its first consumer is E5, so it
-  only has to land before that.
+  only has to land before that. E5 and E7 landed without it: mining reads
+  the start from the wire, and the worktrees from the session's own calls
+  (AL-230).
 - E6a needs E4's PR events and E1's repo facts.
 - E6b and E7 need E5.
 
@@ -820,6 +854,8 @@ Notes:
   `env_http_headers` in `deploy/CONNECT.md`.
 
 ## 7. Open decisions
+
+Still open on 2026-11-13: 2, 3, 6, 7 and 8.
 
 1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
    complete `Session` (E2).
@@ -849,9 +885,14 @@ Notes:
 7. **Capture durability.** The 1024-entry capture queue drops records when it
    fills, and the cluster spool sits on temporary pod storage. Neither
    mattered while capture fed routing analysis. Both matter once capture is
-   the only copy of a session.
+   the only copy of a session. Both still hold on 2026-11-13: the queue is
+   1024 deep and drops when full, and the spool is an `emptyDir`. Since PR
+   #118 the gateway drains the spool before it exits, which covers a clean
+   stop only.
 8. **A job queue, at E4.** GitHub and Jira webhooks are the first real events,
-   and Task Replay runs need concurrency limits and timeouts. What was found
+   and Task Replay runs need concurrency limits and timeouts. Neither forced
+   it: the webhooks aren't built, and replay and study runs are rows claimed
+   with a lease, capped by the sandbox limit. What was found
    when this was deferred (2026-10-26):
    - **Redis** exists, but only for the gateway's prefix and pin tables. It is
      set up as a throwaway cache (no snapshots, no append-only file, no
