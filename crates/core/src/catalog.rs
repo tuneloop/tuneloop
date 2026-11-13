@@ -392,8 +392,153 @@ mod tests {
         }
     }
 
-    /// The per-type override is field by field: Bedrock's refusal of native
-    /// structured output on Opus adds a restriction without erasing the shared
+    /// Gemini 4 Carbon and Hydrogen, measured directly on the OpenAI-compatible
+    /// endpoint, 2026-11-12. `models.get` gives both a 1,048,576-token window.
+    ///
+    /// - `reasoning_effort_levels`: Carbon takes `none`, `low`, `medium` and
+    ///   `high`; Hydrogen those and `xhigh`. `minimal` 400s on both ("Thinking
+    ///   level MINIMAL is not supported for this model"), `xhigh` on Carbon,
+    ///   and `max` is outside the endpoint's own enum. Both still report
+    ///   thought tokens at `none`, as `gemini-3.8-flash` does.
+    /// - `supports_mid_conversation_system: false`: `[A, B, u]` and
+    ///   `[A, u, B]` counted exactly the prompt tokens of `[B, u]`, as on the
+    ///   other models (`gemini_declines_a_mid_conversation_system_on_every_model`).
+    /// - Nothing to declare: a solid blue PNG was read as "Blue", and a strict
+    ///   `json_schema` came back schema-valid, on both.
+    #[test]
+    fn gemini_serves_carbon_and_hydrogen_on_their_own_ladders() {
+        let gemini = ProviderType::Gemini.spec();
+        let ladders = [
+            (
+                "gemini-4-carbon",
+                vec![Effort::None, Effort::Low, Effort::Medium, Effort::High],
+            ),
+            (
+                "gemini-4-hydrogen",
+                vec![
+                    Effort::None,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                    Effort::XHigh,
+                ],
+            ),
+        ];
+        for (id, ladder) in ladders {
+            let model = gemini
+                .model(id)
+                .unwrap_or_else(|| panic!("gemini serves {id}"));
+            assert_eq!(model.upstream_id, id);
+            assert!(model.context_1m, "{id}");
+            assert_eq!(
+                model.capabilities,
+                Capabilities {
+                    reasoning_effort_levels: Some(ladder),
+                    supports_mid_conversation_system: Some(false),
+                    ..Capabilities::default()
+                },
+                "{id}"
+            );
+            assert_eq!(model.price, None, "{id} is priced under its own id");
+        }
+    }
+
+    /// Claude Fable 5.2 on each type that serves Fable 5.1, under the same
+    /// upstream id shape (`us.` on Bedrock), and declared as 5.1 is there. On
+    /// Anthropic's own two that is nothing: the model page
+    /// (platform.claude.com/docs/en/models/fable-5-2/overview, read
+    /// 2026-11-12) gives the same surface -- 1M context, adaptive thinking
+    /// always on, text and image input.
+    ///
+    /// On Bedrock it was measured over InvokeModel, 2026-11-12, and declares
+    /// only what every Bedrock model does (`bedrock_runs_no_hosted_search`).
+    /// `output_config.format` was followed
+    /// (`bedrock_serves_native_structured_output_on_every_claude_model`), and
+    /// a mid-conversation `system` was read: the secret word came back.
+    #[test]
+    fn fable_5_2_is_served_wherever_fable_5_1_is_and_declared_the_same() {
+        for ty in [
+            ProviderType::AnthropicSubscription,
+            ProviderType::AnthropicPlatform,
+            ProviderType::Bedrock,
+        ] {
+            let spec = ty.spec();
+            let previous = spec.model("claude-fable-5-1").unwrap();
+            let fable = spec
+                .model("claude-fable-5-2")
+                .unwrap_or_else(|| panic!("{ty} serves claude-fable-5-2"));
+            assert_eq!(
+                fable.upstream_id,
+                previous.upstream_id.replace("5-1", "5-2"),
+                "{ty}"
+            );
+            assert!(fable.context_1m, "{ty}");
+            assert_eq!(fable.price, None, "{ty}");
+            assert_eq!(fable.capabilities, previous.capabilities, "{ty}");
+        }
+    }
+
+    /// Fable 5.1's and 5.2's rates from their model pages, read 2026-11-12, and
+    /// from the raw file. Both ids extend `claude-fable-5`, so without a row of
+    /// its own each would be priced at Fable 5's: $10/$50 for 5.2, and for 5.1
+    /// the right input and output but Fable 5's $1.00 cache read. Both read
+    /// cache at 2.5% of input, not the table's usual 10%.
+    #[test]
+    fn fable_5_1_and_5_2_are_priced_from_rows_of_their_own() {
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = |id: &str| -> Vec<Option<f64>> {
+            [
+                "input",
+                "output",
+                "cache_read",
+                "cache_write_5m",
+                "cache_write_1h",
+            ]
+            .iter()
+            .map(|field| prices["anthropic"][id][*field].as_f64())
+            .collect()
+        };
+        assert_eq!(
+            row("claude-fable-5-2"),
+            [Some(8.0), Some(40.0), Some(0.2), Some(10.0), Some(16.0)]
+        );
+        assert_eq!(
+            row("claude-fable-5-1"),
+            [Some(10.0), Some(50.0), Some(0.25), Some(12.5), Some(20.0)]
+        );
+    }
+
+    /// Every Claude model on Bedrock takes `output_config.format` over
+    /// InvokeModel. Measured 2026-11-12 on Fable 5.2 and 5.1, Opus 5.5 and 5,
+    /// Sonnet 5.5 and 5, and Haiku 5.5: each answered a strict schema with
+    /// exactly its JSON, and counted about 211 more prompt tokens than the
+    /// same prompt without it. The `false` they carried came from AWS's list
+    /// of structured-output models, which stopped at Opus 4.6, and was never
+    /// measured. A wrong `false` is not inert: structured output has no
+    /// remedy, so routing passes the model over for every such request.
+    #[test]
+    fn bedrock_serves_native_structured_output_on_every_claude_model() {
+        let bedrock = ProviderType::Bedrock.spec();
+        let claude: Vec<&str> = bedrock
+            .model_ids()
+            .filter(|id| id.starts_with("claude-"))
+            .collect();
+        assert!(claude.contains(&"claude-haiku-5-5"));
+        for id in claude {
+            assert_ne!(
+                bedrock
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_native_structured_output,
+                Some(false),
+                "bedrock/{id}"
+            );
+        }
+    }
+
+    /// The per-type override is field by field: Bedrock's refusal of hosted
+    /// search on Opus adds a restriction without erasing the shared
     /// `context_1m`.
     #[test]
     fn a_type_override_replaces_only_the_fields_it_states() {
@@ -402,11 +547,8 @@ mod tests {
             .model("claude-opus-5")
             .unwrap();
         let bedrock = ProviderType::Bedrock.spec().model("claude-opus-5").unwrap();
-        assert_eq!(direct.capabilities.supports_native_structured_output, None);
-        assert_eq!(
-            bedrock.capabilities.supports_native_structured_output,
-            Some(false)
-        );
+        assert_eq!(direct.capabilities.supports_hosted_search, None);
+        assert_eq!(bedrock.capabilities.supports_hosted_search, Some(false));
         assert!(direct.context_1m && bedrock.context_1m);
         assert_eq!(bedrock.upstream_id, "us.anthropic.claude-opus-5");
         assert_eq!(direct.upstream_id, "claude-opus-5", "defaults to the id");

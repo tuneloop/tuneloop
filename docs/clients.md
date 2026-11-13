@@ -109,8 +109,8 @@ and are replaced with ids minted from the response.
 | pi (Messages), without it | `--thinking <level>` → `thinking.budget_tokens` (8192 at the default) | the budget as sent, which the Claude 5 models refuse |
 
 A thinking budget is not converted for a model that refuses one. Opus 5.5,
-Sonnet 5.5, Haiku 5.5, Opus 5, Sonnet 5, Fable 5.1 and Opus 4.8 take only
-adaptive thinking, and a client that sends them a budget gets their 400:
+Sonnet 5.5, Haiku 5.5, Opus 5, Sonnet 5, Fable 5.2, Fable 5.1 and Opus 4.8 take
+only adaptive thinking, and a client that sends them a budget gets their 400:
 "`thinking.type.enabled` is not supported for this model". The fix is the
 client's setting, above.
 | pi (Responses) | `reasoning.effort` | as Codex |

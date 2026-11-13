@@ -32,7 +32,7 @@ declaration or "measured, nothing to declare", and the PR says which.
 - **Where a declaration goes.** Under `models` if the behaviour is the model's,
   on every host (Qwen's chat template refuses a mid-conversation `system`
   wherever it runs). On the type's entry if it is the host's (Gemini's
-  endpoint, Bedrock's structured output). Declare at the scope you measured.
+  endpoint, Bedrock's hosted search). Declare at the scope you measured.
   Before widening one model's result to a host or a family, measure a sibling.
 - **`models.json`, the same day.** A test requires every catalog entry to
   resolve to a price. Read the rate off the provider's own page and say when in

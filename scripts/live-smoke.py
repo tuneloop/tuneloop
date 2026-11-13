@@ -102,7 +102,14 @@ PROVIDERS = {
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",
-        "models": ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"],
+        "models": [
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-pro-preview",
+        ],
     },
     "bedrock": {
         "env": ["AWS_BEARER_TOKEN_BEDROCK"],
@@ -115,7 +122,16 @@ PROVIDERS = {
         # and MiniMax, in-region only, over chat completions.
         # gpt-5.5 rather than 5.4: Bedrock's streaming Responses for gpt-5.4
         # stalls after `response.created` (TBD.md).
-        "models": ["claude-haiku-4-5", "gpt-5.5", "glm-5.3", "kimi-k3", "grok-4.6", "grok-4.7", "minimax-m2.5"],
+        "models": [
+            "claude-haiku-4-5",
+            "claude-fable-5-2",
+            "gpt-5.5",
+            "glm-5.3",
+            "kimi-k3",
+            "grok-4.6",
+            "grok-4.7",
+            "minimax-m2.5",
+        ],
     },
     "azure": {
         "env": ["AZURE_QWEN_KEY", "AZURE_QWEN_ENDPOINT"],

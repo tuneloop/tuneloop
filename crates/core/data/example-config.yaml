@@ -183,10 +183,8 @@ routing:
   # Lists name `provider/model` ids, never bare aliases: a list is already a
   # fallback chain, and nesting an alias's inside it is refused.
   #
-  # Haiku's pair is whole. For Sonnet and Opus, Bedrock's catalog entry declares
-  # `supports_native_structured_output: false`, so `pick` rules it out for
-  # structured-output traffic and those requests stay on the primary and fail
-  # the way they do today. The fallback is real for everything else.
+  # Every pair is whole, structured-output traffic included: Bedrock's Claude
+  # models take `output_config.format` as Anthropic's do (measured 2026-11-12).
   #
   # The narrowest matching rule wins. Rules that overlap must nest, or name the
   # same list; here none overlap -- a harness turn is never classified and a
