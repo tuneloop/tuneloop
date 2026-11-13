@@ -10,6 +10,7 @@ import pytest
 
 from tuneloop_mining import llm
 from tuneloop_mining.llm import Model, ModelError, Refused, Unavailable
+from tuneloop_mining.messages import Declined
 from tuneloop_mining.replay import env_agent
 
 TOOL = {
@@ -173,6 +174,15 @@ def test_a_refusal_is_an_error_not_an_answer(gateway):
     replies.append(stream(("text", "I can't help with that"), stop="refusal"))
     with pytest.raises(ModelError, match="declined"):
         model(url).structured("sys", [], "p", TOOL)
+
+
+def test_a_refusal_carries_the_tool_call_it_stopped_in(gateway):
+    """Bedrock's refusal closes the tool call it cut short (AL-249): what the model was deciding, when it stopped."""
+    url, replies, _ = gateway
+    replies.append(stream(("tool", "answer", {"x": 1}), stop="refusal"))
+    with pytest.raises(Declined) as e:
+        model(url).structured("sys", [], "p", TOOL)
+    assert [b["input"] for b in e.value.reply.blocks if b["type"] == "tool_use"] == [{"x": 1}]
 
 
 def test_a_model_that_takes_no_effort_is_asked_without_it(gateway):

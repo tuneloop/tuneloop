@@ -37,7 +37,7 @@ import requests
 
 from .. import db as mining_db
 from ..llm import Model, Unavailable
-from ..messages import ModelError
+from ..messages import Declined, ModelError
 from ..sandbox import Limits, Provider, SandboxError
 from ..session import unix
 from . import (
@@ -694,6 +694,11 @@ def _runs(
         except _Held as e:  # while the simulated user waited on its model
             out.status, stopped = e.held, _HELD[e.held]
             break
+        except Declined as e:
+            # the run ends here, graded on what the candidate did, as a blocked one is: run again, the same decision
+            # may be declined again
+            stopped = f"the simulated user gave no answer: {e}"[:500]
+            break
         except ModelError as e:
             out.status, out.error = "error", f"the simulated user gave no answer: {e}"[:500]
             stopped = out.error
@@ -710,7 +715,7 @@ def _runs(
         if step["action"] == "blocked":
             stopped = f"blocked: {(step.get('why') or '').strip()}"[:500]
             break
-        message = step["message"]
+        message = step.get("message") or ""
         if step["action"] in ("send", "rewrite") and current:
             # what the developer sent with it is in the sandbox from now on, and the message names where
             carried = current.get("attachments") or []

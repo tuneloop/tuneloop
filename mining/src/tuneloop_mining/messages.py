@@ -14,7 +14,12 @@ class ModelError(Exception):
 
 
 class Declined(ModelError):
-    """The model refused the request. Asking again about less of it may not be."""
+    """The model refused the request. Asking again about less of it may not be. `reply`: what it had written when
+    it stopped; Bedrock closes a tool call it cuts short, so its input says what the model was deciding."""
+
+    def __init__(self, message: str, reply: Reply | None = None):
+        super().__init__(message)
+        self.reply = reply
 
 
 class StreamError(ModelError):
