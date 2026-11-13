@@ -23,7 +23,7 @@ from tuneloop_mining.replay import attachments, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db as study_db
-from tuneloop_mining.study import prep
+from tuneloop_mining.study import grade, prep
 from tuneloop_mining.study import run as study_run
 
 LATER = [f"and now step {n}" for n in range(1, 11)]  # ten later messages: more than a task cell's MAX_RUNS
@@ -123,7 +123,7 @@ def seed(conn, blobs, later=LATER):  # noqa: F811
         "insert into study_runs (org_id, id, study_id, session_id, config_id, harness) "
         "values ('o1', 'srun_1', 'std_1', 's1', 'cfg_c', 'claude-code')"
     )
-    return study_db.claim_run(conn, prep.VERSION)
+    return study_db.claim_run(conn, prep.VERSION, grade.VERSION)
 
 
 class SessionHarness(Harness):
@@ -286,7 +286,7 @@ def test_a_draft_the_gateway_has_not_loaded_yet_waits_and_one_that_never_loads_i
     assert conn.execute("select status, attempts from study_runs").fetchone() == ("queued", 0)
 
     conn.execute("update routing_drafts set created_at = now() - interval '1 hour'")  # it should have loaded by now
-    again = study_db.claim_run(conn, prep.VERSION)
+    again = study_db.claim_run(conn, prep.VERSION, grade.VERSION)
     study_run.run_one(SessionHarness(conn, blobs, listed=unlisted).context(), again)
     status, error = conn.execute("select status, error from study_runs").fetchone()
     assert status == "error" and "does not serve" in error

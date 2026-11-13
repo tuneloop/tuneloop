@@ -34,6 +34,11 @@ from . import decisions as decisions_mod
 
 TRANSCRIPT_TOTAL = None  # the grader reads session.txt with its tools: it is given whole
 
+# How a run is graded: what the grader is given and asked, and how its answer is scored. A run is made under the
+# version that claimed it, and a study reuses only runs made under its own (AL-245): a grade can't be redone without
+# the run's sandbox, so bumping this makes every run again. Bump it for a change that moves grades.
+VERSION = 1
+
 
 def rubric_of(reference: dict | None) -> str:
     """`session` for a session whose own calls changed files, else `session_answer`: graded on what the run told the

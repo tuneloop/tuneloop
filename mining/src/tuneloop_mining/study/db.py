@@ -159,14 +159,36 @@ update study_sessions set kept = %(kept)s, dropped = %(dropped)s, dropped_detail
 returning 1
 """
 
-# A run per config, in the session's own harness. Its id is its (study,
+# A run per config, in the session's own harness, unless the study isn't
+# forced and some study made one of the session the same way (AL-245): the
+# same identity, simulated user, environment agent and grader, at the prep and
+# grade versions runs are made at now, `ok` and graded. Then the study reads
+# the latest of those, `reused`, fixed from now on. Its id is its (study,
 # session, config), hashed: a second keep of one session queues nothing new.
 _QUEUE_RUNS = """
-insert into study_runs (org_id, id, study_id, session_id, config_id, harness)
+insert into study_runs (org_id, id, study_id, session_id, config_id, harness, status, reuses, finished_at)
 select c.org_id, 'srun_' || substr(md5(c.study_id || '/' || %(session)s || '/' || c.id), 1, 24),
-       c.study_id, %(session)s, c.id, s.source
+       c.study_id, %(session)s, c.id, s.source,
+       case when u.id is null then 'queued' else 'reused' end, u.id, case when u.id is not null then now() end
   from study_configs c
+  join studies st on st.org_id = c.org_id and st.id = c.study_id
   join sessions s on s.org_id = c.org_id and s.session_id = %(session)s
+  left join lateral (
+      select r.id
+        from study_runs r
+        join study_configs k on k.org_id = r.org_id and k.study_id = r.study_id and k.id = r.config_id
+        join studies o on o.org_id = r.org_id and o.id = r.study_id
+       where not st.force
+         and r.org_id = c.org_id and r.session_id = %(session)s and r.harness = s.source
+         and r.status = 'ok' and r.score is not null
+         and r.prep_version = %(prep)s and r.grade_version = %(grade)s
+         and k.identity = c.identity
+         and o.settings ->> 'simulator' = st.settings ->> 'simulator'
+         and o.settings ->> 'environment' = st.settings ->> 'environment'
+         and o.settings ->> 'grader' = st.settings ->> 'grader'
+       order by r.finished_at desc nulls last, r.created_at desc, r.id
+       limit 1
+  ) u on true
  where c.org_id = %(org)s and c.study_id = %(id)s
 on conflict do nothing
 """
@@ -190,10 +212,13 @@ def record_session(
     turns: int,
     touched: int,
     version: int,
+    grade_version: int,
 ) -> bool:
     """What labelling a picked session found: kept, with a run queued per
     config and its prep queued at this version, or dropped and why. False when
-    the lease had lapsed: nothing is written.
+    the lease had lapsed: nothing is written. A config some study already ran
+    the session under the same way, at this prep version and `grade_version`,
+    reuses that run instead (`_QUEUE_RUNS`).
 
     One transaction: a session kept without its runs would be counted as kept
     and never looked at again, and its study would end with none of them."""
@@ -215,7 +240,10 @@ def record_session(
         if row is None:
             return False
         if kept:
-            conn.execute(_QUEUE_RUNS, {"org": st.org_id, "id": st.id, "session": session_id})
+            conn.execute(
+                _QUEUE_RUNS,
+                {"org": st.org_id, "id": st.id, "session": session_id, "prep": version, "grade": grade_version},
+            )
             conn.execute(_QUEUE_PREP, (st.org_id, session_id, version))
     return True
 
@@ -510,7 +538,7 @@ with next as (
 )
 update study_runs c
    set status = 'running', claimed_at = now(), attempts = c.attempts + 1, started_at = coalesce(c.started_at, now()),
-       error = null
+       error = null, prep_version = %(version)s, grade_version = %(grade)s
   from next
  where c.org_id = next.org_id and c.id = next.id
 returning c.org_id, c.id, c.study_id, c.session_id, c.config_id, c.harness, c.attempts
@@ -518,13 +546,17 @@ returning c.org_id, c.id, c.study_id, c.session_id, c.config_id, c.harness, c.at
 )
 
 
-def claim_run(conn, version: int, cap: int = RUN_ATTEMPTS) -> Run | None:
+def claim_run(conn, version: int, grade_version: int, cap: int = RUN_ATTEMPTS) -> Run | None:
     """The next session run, claimed: of a live study, once its session is
     prepped at this version, while the organization runs fewer sandboxes than
     its cap and the study fewer runs than its parallel setting. One claim at a
-    time among those held to the sandbox cap (`mining_db.claiming`)."""
+    time among those held to the sandbox cap (`mining_db.claiming`). It is
+    made under this prep version and `grade_version`, which another study's
+    keep must match to reuse it."""
     with mining_db.claiming(conn):
-        row = conn.execute(_CLAIM_RUN, {**replay_db._LEASES, "version": version, "cap": cap}).fetchone()
+        row = conn.execute(
+            _CLAIM_RUN, {**replay_db._LEASES, "version": version, "grade": grade_version, "cap": cap}
+        ).fetchone()
     if not row:
         return None
     org_id, id, study_id, session_id, config_id, harness, attempts = row
@@ -695,13 +727,21 @@ def judging_study(conn, org_id: str, id: str) -> Judged:
     return _judged(conn, [(org_id, id)])[0]
 
 
+# The graded run each of a study's (session, config) reads, its own or the one it reuses (AL-245): `x` the study's
+# row, `u` the run. A reused run is the study's under its own config, whichever study made it.
+_GRADED_READS = """
+select u.id, x.session_id, x.config_id, u.score, u.agent_cost_usd, u.seconds
+  from study_runs x
+  join study_runs u on u.org_id = x.org_id and u.id = coalesce(x.reuses, x.id)
+ where x.org_id = %(org)s and x.study_id = %(id)s and u.status = 'ok' and u.score is not null
+"""
+
+
 def graded_runs(conn, org_id: str, study_id: str) -> list[dict]:
-    """The study's graded runs as `pairwise.score_matches` reads cells, a session as the task and the config as
-    the side: {id, task, task_type, complexity, model, score, cost, seconds}."""
+    """The graded runs the study reads, as `pairwise.score_matches` reads cells, a session as the task and the
+    study's config as the side: {id, task, task_type, complexity, model, score, cost, seconds}."""
     rows = conn.execute(
-        "select id, session_id, config_id, score, agent_cost_usd, seconds from study_runs "
-        "where org_id = %s and study_id = %s and status = 'ok' and score is not null order by session_id, config_id",
-        (org_id, study_id),
+        f"{_GRADED_READS} order by x.session_id, x.config_id", {"org": org_id, "id": study_id}
     ).fetchall()
     return [
         {
@@ -718,12 +758,22 @@ def graded_runs(conn, org_id: str, study_id: str) -> list[dict]:
     ]
 
 
+# A comparison `j` still to be judged: queued or running, of a study judging, which is all a claim takes.
+_ON_ITS_WAY = (
+    "(j.status in ('queued', 'running') and exists (select 1 from studies js where js.org_id = j.org_id "
+    "and js.id = j.study_id and js.status = 'judging'))"
+)
+
+
 def judged(conn, org_id: str, study_id: str) -> set[tuple[frozenset, str]]:
-    """(the two runs, judge version) of every comparison of the study that is done or on its way."""
+    """(the two runs, judge version) of every comparison between two runs the study reads that is done or on its
+    way, whichever study queued it: a pair is judged once, and counts for every study that reads both. On its way
+    means its study is judging: no claim takes another study's again."""
     rows = conn.execute(
-        "select run_a, run_b, judge_version from study_comparisons where org_id = %s and study_id = %s "
-        "and status in ('ok', 'queued', 'running')",
-        (org_id, study_id),
+        f"with mine as ({_GRADED_READS}) select j.run_a, j.run_b, j.judge_version from study_comparisons j "
+        f"where j.org_id = %(org)s and (j.status = 'ok' or {_ON_ITS_WAY}) "
+        "and j.run_a in (select id from mine) and j.run_b in (select id from mine)",
+        {"org": org_id, "id": study_id},
     ).fetchall()
     return {(frozenset((a, b)), v) for a, b, v in rows}
 
@@ -854,14 +904,14 @@ def release_comparison(conn, cmp: Comparison, why: str) -> None:
 
 
 def judgments(conn, org_id: str, study_id: str) -> list[dict]:
-    """The study's ok comparisons between two of its graded runs, as `pairwise.ratings` reads them."""
+    """The ok comparisons between two graded runs the study reads, whichever study queued them, each side the
+    study's own config, as `pairwise.ratings` reads them."""
     rows = conn.execute(
-        "select j.session_id, j.side_a, j.side_b, j.preference, j.judge_version, j.judge_model "
-        "from study_comparisons j "
-        "join study_runs a on a.org_id = j.org_id and a.id = j.run_a and a.status = 'ok' and a.score is not null "
-        "join study_runs b on b.org_id = j.org_id and b.id = j.run_b and b.status = 'ok' and b.score is not null "
-        "where j.org_id = %s and j.study_id = %s and j.status = 'ok' order by j.session_id, j.id",
-        (org_id, study_id),
+        f"with mine as ({_GRADED_READS}) "
+        "select j.session_id, a.config_id, b.config_id, j.preference, j.judge_version, j.judge_model "
+        "from study_comparisons j join mine a on a.id = j.run_a join mine b on b.id = j.run_b "
+        "where j.org_id = %(org)s and j.status = 'ok' order by j.session_id, j.id",
+        {"org": org_id, "id": study_id},
     ).fetchall()
     return [
         {
@@ -889,6 +939,7 @@ def runs_of(conn, org_id: str, ids: list[str]) -> dict[str, dict]:
 
 def finish_judging(conn) -> list[Judged]:
     """Judging studies with no comparison left, marked done: the update is the claim, so one worker rates each.
+    Left means its own, or a judging study's between two runs it reads, which it did not queue again (`judged`).
     A comparison whose worker died on its last attempt has ended too, in an error."""
     conn.execute(
         "update study_comparisons set status = 'error', finished_at = now(), "
@@ -900,6 +951,10 @@ def finish_judging(conn) -> list[Judged]:
         "update studies s set status = 'done', finished_at = now(), rated_at = now() "
         "where s.status = 'judging' and not exists (select 1 from study_comparisons j "
         "where j.org_id = s.org_id and j.study_id = s.id and j.status in ('queued', 'running')) "
+        "and not exists (select 1 from study_comparisons j "
+        "join study_runs a on a.org_id = j.org_id and a.study_id = s.id and coalesce(a.reuses, a.id) = j.run_a "
+        "join study_runs b on b.org_id = j.org_id and b.study_id = s.id and coalesce(b.reuses, b.id) = j.run_b "
+        f"where j.org_id = s.org_id and {_ON_ITS_WAY}) "
         "returning s.org_id, s.id"
     ).fetchall()
     return _judged(conn, rows)

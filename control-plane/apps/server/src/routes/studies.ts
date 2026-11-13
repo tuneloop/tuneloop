@@ -97,6 +97,8 @@ const createSchema = z.object({
       environment: model.optional(),
     })
     .default({}),
+  /** Run every config of every session again, reusing no earlier study's run of it (AL-245). */
+  force: z.boolean().default(false),
 })
 
 const optionsSchema = z.object({ since: instant.optional(), until: instant.optional() })
@@ -136,6 +138,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         since: dateOf(body.since),
         until: dateOf(body.until),
         settings: body.settings,
+        force: body.force,
         createdBy: v.userId,
       })
       return reply.code(201).send({ study })

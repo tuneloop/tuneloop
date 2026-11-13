@@ -21,6 +21,7 @@ import time
 from .. import db as mining_db
 from ..sealed import ConfigKey
 from ..study import db as study_db
+from ..study import grade as study_grade
 from ..study import judging as study_judging
 from ..study import prep as study_prep
 from ..study import run as study_run
@@ -103,7 +104,7 @@ def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: in
                     print(judging.judge_one(ctx, claimed), flush=True)
                 else:
                     # A study's session runs (docs/studies.md), once their session is prepped.
-                    claimed = study_db.claim_run(conn, study_prep.VERSION)
+                    claimed = study_db.claim_run(conn, study_prep.VERSION, study_grade.VERSION)
                     if claimed is not None:
                         print(study_run.run_one(ctx, claimed), flush=True)
                     else:

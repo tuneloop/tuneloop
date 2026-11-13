@@ -622,6 +622,7 @@ describe('reading studies', () => {
             agentRuns: 2,
             score: 0.75,
             verdict: 'partial',
+            reusedFrom: null,
           },
           // An error's reason is its error, as a cell's is.
           [study.configs[0].id]: expect.objectContaining({ id: 'srun_b', status: 'error', agentRuns: 0 }),
@@ -729,6 +730,7 @@ describe('a study run', () => {
     expect(run.comparisons).toEqual([
       {
         id: 'scmp_o',
+        study: { id: study.id, label: 'to open' },
         other: { config: study.configs[0]!.id, label: study.configs[0]!.label, run: 'srun_queued' },
         side: 'B',
         preference: 'slightly_other',
@@ -1000,6 +1002,134 @@ describe('a kept session waiting for its prep', () => {
     const { study } = (await read(owner, id)).json()
     expect(study.sessions).toEqual([
       expect.objectContaining({ sessionId: 's-wait', prep: 'queued', prepError: null, reference: null }),
+    ])
+  })
+})
+
+describe('reusing runs (AL-245)', () => {
+  const TWO = {
+    rules: [
+      { match: PLAN, candidates: [SONNET] },
+      { match: EXPLORE, candidates: [HAIKU] },
+    ],
+    default: [OPUS],
+  }
+  const ONE_MODEL = {
+    ...PLANNING,
+    rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: [OPUS] },
+    baseline: { model: OPUS },
+    sessions: 2,
+  }
+  const identities = async (id: string) =>
+    (
+      await h.db.all<{ identity: string }>(
+        `SELECT identity FROM study_configs WHERE org_id = $1 AND study_id = $2 ORDER BY position`,
+        [owner.orgId, id],
+      )
+    ).map((r) => r.identity)
+  const made = async (payload: Record<string, unknown>) => {
+    const res = await create(owner, payload)
+    expect(res.statusCode).toBe(201)
+    return res.json().study as {
+      id: string
+      label: string
+      force: boolean
+      configs: Array<{ id: string; label: string }>
+    }
+  }
+
+  it("gives each config an identity: its model, or its draft's routing whatever it is served as, in any rule order", async () => {
+    const one = await identities((await made({ ...PLANNING, rule: TWO, baseline: { model: OPUS } })).id)
+    expect(one[0]).toBe(`model:${OPUS}`)
+    expect(one[1]).toMatch(/^routing:[0-9a-f]{64}$/)
+    const reversed = { ...TWO, rules: [...TWO.rules].reverse() }
+    expect(await identities((await made({ ...PLANNING, rule: reversed, baseline: { model: OPUS } })).id)).toEqual(one)
+    const other = await identities(
+      (await made({ ...PLANNING, rule: { ...TWO, default: [SONNET] }, baseline: { model: OPUS } })).id,
+    )
+    expect(other[0]).toBe(one[0])
+    expect(other[1]).not.toBe(one[1])
+    // The base routing, frozen again by each study under a draft id of its own, is the same base.
+    const [a, b] = [await identities((await made(PLANNING)).id), await identities((await made(PLANNING)).id)]
+    expect(a[0]).toMatch(/^routing:/)
+    expect(b).toEqual(a)
+  })
+
+  it('keeps whether it runs every config again, whatever was run before', async () => {
+    expect((await made({ ...PLANNING, force: true })).force).toBe(true)
+    expect((await made(PLANNING)).force).toBe(false)
+    expect((await create(owner, { ...PLANNING, force: 'yes' })).statusCode).toBe(400)
+  })
+
+  it("reads a reused run as its own config's: done, not paid for, and left out of the runs it estimates", async () => {
+    const first = await made({ ...ONE_MODEL, label: 'first' })
+    const second = await made({ ...ONE_MODEL, label: 'second' })
+    const [base1] = first.configs
+    const [base2, sonnet2] = second.configs
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at)
+       VALUES ($1, $2, 's-1', true, 10, 4, now()), ($1, $3, 's-1', true, 10, 4, now())`,
+      [owner.orgId, first.id, second.id],
+    )
+    // What the mining service writes: the first study's run, and the second's keep of the same session.
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, seconds, agent_cost_usd,
+                              replay_cost_usd, grade_cost_usd, score, verdict, finished_at)
+       VALUES ($1, 'srun_made', $2, 's-1', $3, 'claude-code', 'ok', 300, 4.0, 2.0, 0.5, 0.6, 'partial', now())`,
+      [owner.orgId, first.id, base1!.id],
+    )
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, reuses, finished_at)
+       VALUES ($1, 'srun_reuse', $2, 's-1', $3, 'claude-code', 'reused', 'srun_made', now())`,
+      [owner.orgId, second.id, base2!.id],
+    )
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness)
+       VALUES ($1, 'srun_own', $2, 's-1', $3, 'claude-code')`,
+      [owner.orgId, second.id, sonnet2!.id],
+    )
+
+    const { study } = (await read(owner, second.id)).json()
+    expect(study.sessions[0].runs).toEqual({
+      [base2!.id]: expect.objectContaining({
+        id: 'srun_made',
+        status: 'ok',
+        score: 0.6,
+        costs: { agent: 4, support: 2, grade: 0.5 },
+        reusedFrom: { studyId: first.id, studyLabel: 'first' },
+      }),
+      [sonnet2!.id]: expect.objectContaining({ id: 'srun_own', status: 'queued', reusedFrom: null }),
+    })
+    expect(study).toMatchObject({ runs: 2, runsDone: 1, runsReused: 1, runsFailed: 0, spentUsd: 0 })
+    expect(study.results.stats).toEqual([
+      { config: base2!.id, sessions: 1, meanScore: 0.6, costPerSession: 4, secondsPerSession: 300 },
+    ])
+    // 2 sessions × 2 configs, less the one it reuses
+    expect(study.estimate.runs).toBe(3)
+    const listed = (await as(h.app, owner, { method: 'GET', url: '/api/studies' })).json()
+    expect(listed.studies.find((s: any) => s.id === second.id)).toMatchObject({ runsDone: 1, runsReused: 1 })
+    expect(listed.studies.find((s: any) => s.id === first.id)).toMatchObject({ runsDone: 1, runsReused: 0 })
+
+    // The second study's judge compared the reused run with its own candidate's: the run's page shows that too.
+    await h.db.run(`UPDATE study_runs SET status = 'ok', score = 0.4 WHERE org_id = $1 AND id = 'srun_own'`, [
+      owner.orgId,
+    ])
+    await h.db.run(
+      `INSERT INTO study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model,
+         judge_version, status, preference)
+       VALUES ($1, 'scmp_reuse', $2, 's-1', 'srun_made', 'srun_own', $3, $4, 'j', 'v', 'ok', 'A_slightly')`,
+      [owner.orgId, second.id, base2!.id, sonnet2!.id],
+    )
+    const { run } = (await as(h.app, owner, { method: 'GET', url: '/api/study-runs/srun_made' })).json()
+    expect(run.studyId).toBe(first.id)
+    expect(run.comparisons).toEqual([
+      expect.objectContaining({
+        id: 'scmp_reuse',
+        study: { id: second.id, label: 'second' },
+        other: { config: sonnet2!.id, label: sonnet2!.label, run: 'srun_own' },
+        side: 'A',
+        preference: 'slightly',
+      }),
     ])
   })
 })

@@ -4,8 +4,9 @@
  * the estimate), its results once rated (each candidate against the
  * baseline, quality against cost, the leaderboard, as a dataset's page has
  * them), its configs, and the sessions it kept with their references' flags
- * and each config's run and score. A session opens its page, and a run's
- * cell its run's. Read again while it is picking, running or judging.
+ * and each config's run and score, marked when it reuses an earlier study's
+ * run of the session. A session opens its page, and a run's cell its run's.
+ * Read again while it is picking, running or judging.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { studies as studiesApi, type Study } from '@/lib/api'
@@ -109,6 +110,7 @@ export function StudyPage({
           ruleText(study.rule),
           study.baselineModel ? `baseline ${shortModel(study.baselineModel)}` : 'baseline: the base routing',
           rangeText(study.since, study.until),
+          ...(study.force ? ['every run made again'] : []),
           `created ${day(study.createdAt)}`,
         ]}
         actions={
@@ -134,7 +136,14 @@ export function StudyPage({
         <Fact
           label="Runs"
           value={`${study.runsDone} / ${study.runs}`}
-          sub={study.runsFailed ? `${study.runsFailed} failed` : 'done / queued'}
+          sub={
+            [
+              study.runsFailed ? `${study.runsFailed} failed` : null,
+              study.runsReused ? `${study.runsReused} reused` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'done / queued'
+          }
         />
         <Fact
           label="Spent"
@@ -266,14 +275,27 @@ export function StudyPage({
                             <button
                               type="button"
                               onClick={() => onRun(run.id)}
-                              title={[run.verdict, run.reason].filter(Boolean).join(' · ') || undefined}
-                              className="hover:opacity-80"
+                              title={
+                                [
+                                  run.verdict,
+                                  run.reason,
+                                  run.reusedFrom ? `reused from ${run.reusedFrom.studyLabel}` : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ') || undefined
+                              }
+                              className="inline-flex items-center gap-1 hover:opacity-80"
                             >
                               {run.score !== null ? (
                                 <Pill tone={scoreTone(run.score)}>{Math.round(run.score * 100)}</Pill>
                               ) : (
                                 <Pill tone={runTone(run.status)}>{run.status}</Pill>
                               )}
+                              {run.reusedFrom ? (
+                                <span className="text-[11px] text-subtle" aria-label="reused">
+                                  ↺
+                                </span>
+                              ) : null}
                             </button>
                           ) : (
                             <span className="text-subtle">—</span>

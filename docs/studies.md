@@ -547,6 +547,40 @@ developer keeps handoffs in gitignored `.claude/experiments/<topic>/`, and
 - **Known gap:** a file a command makes without naming it (a script's
   output), then read whole, counts as found there.
 
+## Reusing runs
+
+A study runs only what no study has run yet (AL-245). When picking keeps a
+session, each config either gets a run queued or **reuses** a run another
+study made of that session the same way. "The same way" means all of these
+match:
+
+- the session and its harness;
+- the config's **identity** (`study_configs.identity`, written by
+  `configIdentity` in `studies.ts`). For a one-model baseline that is
+  `model:<model>`. Otherwise it is a hash of the draft's compiled routing
+  without its served `model_id`, with rules compared in any order. Each study
+  writes new drafts, so the draft id can't be the identity;
+- the studies' simulated user, environment agent and grader;
+- the prep version and the grade version (`grade.VERSION`) the run was
+  claimed at. Every prep or grade bump ends reuse. A grade is made inside the
+  run's sandbox, so it can't be redone for another study.
+
+Only an `ok`, graded run is reused. A queued or running run of another study
+is not shared, and neither is one that failed. A study made with **Re-run
+existing runs** (`studies.force`) queues every run again.
+
+Which run a study reads is **fixed when it keeps the session.** The row is
+`reused` and names its run (`study_runs.reuses`). That is the latest such run
+at that moment. A later forced study never changes an earlier study's page or
+ratings, though a later unforced study picks up its new runs. The study
+page, grades, judging and ratings read through the pointer: a reused run is
+the study's own config's side.
+
+A comparison between two runs a study reads is judged once, whichever study
+queued it. A study judging while another's comparison of the same pair is
+still on its way waits for it. The run page lists every comparison of a run,
+naming the study when it isn't the run's own.
+
 ## The cost estimate
 
 The dialog shows it before anything is made:
@@ -561,6 +595,11 @@ The dialog shows it before anything is made:
 Touched sessions may run longer than the range's mean, so the study page
 re-estimates from the kept sessions' own costs as they are picked, and shows
 what has been spent.
+
+Sessions are picked after the study is made, so the dialog can't know which
+runs will be reused (AL-245). It shows the most a study makes ("up to N
+runs"). The study page counts only the runs it makes, leaving out those it
+reuses, which cost it nothing.
 
 ## Storage: migration 049
 
@@ -593,7 +632,10 @@ rows and the mining service works them. The migration is
   version's: queued → running → ok | failed.
 - **`study_runs`**: one per kept session and config, with a cell's result
   columns (status, why it stopped, seconds, costs, detail, blobs) and its
-  lease.
+  lease. Since 056 it also records the prep and grade versions it was claimed
+  at. A row that reuses another study's run is `reused` and names it in
+  `reuses` ("Reusing runs"). 056 also added `studies.force` and
+  `study_configs.identity`.
 
 ## Control plane
 
