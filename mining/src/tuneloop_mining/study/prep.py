@@ -60,8 +60,10 @@ from ..start import Checkout, Others
 # the reference's start, as in every run's (AL-235); 15: a worktree inside the start's checkout under a folder git
 # ignores (`.claude/worktrees/x`) no longer fails the session snapshot, so a session the cap left failed at an earlier
 # version is prepped again (AL-241); 16: none of those files in a worktree the session made, which its own
-# `git worktree add` then found already there (AL-242).
-VERSION = 16
+# `git worktree add` then found already there (AL-242); 17: a relative folder goes from where Claude Code's shell
+# stood after the calls before, so a `cd ..` from a worktree's subfolder no longer flags `unmirrored_repo`, and a
+# result that only quotes "Shell cwd was reset to" moves no shell in the reference (AL-244).
+VERSION = 17
 
 
 def task_id(session_id: str) -> str:

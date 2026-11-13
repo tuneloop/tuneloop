@@ -49,14 +49,19 @@ def mirrors(tmp_path):
     return Mirrors(root, "org1"), commits
 
 
-def doc(start, calls=(), events=()):
+def doc(start, calls=(), events=(), source="claude-code", threads=None, subagents=()):
+    """`threads`: {call id: the subagent that made it}; the rest are the main thread's."""
     return Document(
         {
-            "source": "claude-code",
+            "source": source,
             "sessionId": "s",
             "git": {"start": start, "events": list(events)},
             "project": {"cwd": start.get("cwd")},
-            "events": [],
+            "subagents": list(subagents),
+            "events": [
+                {"kind": "assistant", "agentId": agent, "blocks": [{"type": "tool_use", "id": call_id}]}
+                for call_id, agent in (threads or {}).items()
+            ],
             "toolCalls": list(calls),
         }
     )
@@ -145,10 +150,14 @@ def test_a_session_the_mirrors_cant_place_says_why(mirrors):
         resolve(Document({"source": "claude-code", "events": [], "toolCalls": []}), m, started=DAY(2))
 
 
-def shell_call(command, workdir=None, raw=""):
-    i = {"command": command} | ({"workdir": workdir} if workdir else {})
+def shell_call(command, workdir=None, raw="", id="s", background=False):
+    i = (
+        {"command": command}
+        | ({"workdir": workdir} if workdir else {})
+        | ({"run_in_background": True} if background else {})
+    )
     return {
-        "id": "s",
+        "id": id,
         "name": "Bash",
         "action": "shell",
         "input": i,
@@ -236,11 +245,12 @@ def test_a_root_sessions_command_paths_find_its_other_repo(mirrors):
 
 def test_a_repo_the_session_reaches_by_a_relative_folder_is_found_too(mirrors):
     """`cd ../projects/web` from where the session ran names the folder as much as its full path does; a `git -C`
-    there too, and a relative `git -C` into a folder no mirror holds is a repo the organization doesn't mirror."""
+    there too, and a relative `git -C` into a folder no mirror holds is a repo the organization doesn't mirror. (Out
+    of the session's folder, Claude Code puts the shell back after the line.)"""
     m, _ = mirrors
     d = started_in_router(
         [
-            shell_call("cd ../projects/web && cat src/app.ts"),
+            shell_call("cd ../projects/web && cat src/app.ts", raw="export {}\nShell cwd was reset to /Users/b/router"),
             shell_call("git -C ../secret log --oneline -1"),
         ]
     )
@@ -526,3 +536,195 @@ def test_a_branch_a_status_names_beside_a_status_in_a_folder_a_variable_names_is
     start = resolve(d, m, started=DAY(3))
     found = others(d, start, m, started=DAY(3))
     assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/router-x"])
+
+
+# --- where the shell stood (AL-244) ---------------------------------------------------------------
+
+INNER = "/Users/b/router/.claude/worktrees/x"
+
+
+def worktree_call(tool, raw, **input):
+    return {
+        "id": "w",
+        "name": tool,
+        "action": "other",
+        "input": input,
+        "result": {"raw": raw},
+        "ts": "2026-10-29T10:00:00Z",
+    }
+
+
+def test_a_relative_cd_goes_from_where_the_lines_before_left_the_shell(mirrors):
+    """AL-244, 826f2adf (fifth study): Claude Code's Bash keeps its folder from one call to the next. The session cd'd
+    into a worktree inside the main checkout, then `cd mining`, then ran `cd .. && cargo fmt --all; git status`: git
+    ran at the worktree's root, not above where the session started, a folder no mirror holds."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call(f"cd {INNER}"),
+            shell_call("cd mining && ls"),
+            shell_call("cd .. && cargo fmt --all; git status --short"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert (found.checkouts, found.unmirrored) == ([], [])
+
+
+def test_what_git_printed_after_a_relative_cd_is_from_where_the_shell_stood(mirrors):
+    """The branch a `git status` named and the remote a `git push` printed tie the folder the shell stood in to the
+    start repo, here a sibling worktree (one added to the session's folders, so Claude Code leaves the shell there)."""
+    m, _ = mirrors
+    feat = branched(m, "feat", days=(2,))
+    d = started_in_router(
+        [
+            shell_call("cd /Users/b/router-x/crates && ls"),
+            shell_call("cd .. && git status", raw="On branch feat\n"),
+            shell_call("git push", raw="To github.com:acme/router.git\n   1a2b3c4..5d6e7f8  feat -> feat\n"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(3))
+    found = others(d, start, m, started=DAY(3))
+    assert [(c.path, c.branch, c.commit, c.worktree) for c in found.checkouts] == [
+        ("/Users/b/router-x", "feat", feat[0], True)
+    ]
+    assert found.unmirrored == []
+
+
+def test_a_reset_the_result_reports_sends_the_next_relative_cd_from_there(mirrors):
+    """Claude Code puts the shell back when a line leaves it outside the session's folders, and says so at the end of
+    the result ("Shell cwd was reset to …"), before any note of its own. A file a line printed that quotes the words
+    (mid-line, as this code's own source does) moves nothing."""
+    m, _ = mirrors
+    reset = "\nShell cwd was reset to /Users/b/router"
+    note = "\n[This command modified 1 file you've previously read: x.md. Call Read before editing.]"
+    quoted = '64:_CWD_RESET = re.compile(r"Shell cwd was reset to (\\S+)")'
+    d = started_in_router(
+        [
+            shell_call("cd /Users/b/router/crates && ls"),
+            shell_call("cd /Users/b/tools/cli && git status", raw="On branch main" + reset + note),
+            shell_call("cd ../secret && git log --oneline -1", raw="abc1234 x" + reset),
+            shell_call("cd crates && grep -n reset plan.py", raw=quoted),
+            shell_call("git -C ../../vault log --oneline -1"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert found.unmirrored == ["/Users/b/secret", "/Users/b/tools/cli", "/Users/b/vault"]
+
+
+def test_a_cd_to_a_folder_the_line_doesnt_say_leaves_the_shell_unknown_until_an_absolute_one(mirrors):
+    """`cd "$(git rev-parse --show-toplevel)/crates"`: where the shell went isn't known, nor is a relative folder after
+    it, until a `cd` to a full path."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call('cd "$(git rev-parse --show-toplevel)/crates" && ls'),
+            shell_call("git -C ../secret log --oneline -1"),
+            shell_call("cd /Users/b/router/crates"),
+            shell_call("git -C ../../vault log --oneline -1"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert found.unmirrored == ["/Users/b/vault"]
+
+
+def test_enter_worktree_moves_the_shell_into_its_worktree_and_exit_worktree_back(mirrors):
+    """Claude Code's EnterWorktree switches the session into the worktree it made, and ExitWorktree back to where it
+    started: a relative `cd` after each goes from there."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            worktree_call("EnterWorktree", f"Created worktree at “{INNER}” on branch “worktree-x”.", name="x"),
+            shell_call("cd .. && git worktree list"),
+            shell_call("cd x/crates && ls"),
+            worktree_call("ExitWorktree", f"Exited worktree at {INNER}.", action="keep"),
+            shell_call("cd ../secret && git log --oneline -1"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/secret"])
+
+
+def test_enter_worktree_into_an_existing_one_by_a_relative_path_goes_from_where_the_shell_stood(mirrors):
+    """EnterWorktree's `path` to a worktree that exists may be relative: Claude Code resolves it from the shell's
+    folder, and a relative folder after it goes from the worktree, here to another mirrored repo beside it."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call("cd /Users/b/router/crates && ls"),
+            worktree_call("EnterWorktree", "Switched to the worktree.", path="../../router-x"),
+            shell_call("git -C ../web log --oneline -1"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert [(c.repo, c.path) for c in found.checkouts] == [("acme/web", "/Users/b/web")]
+
+
+def test_a_subagents_line_starts_where_the_main_threads_shell_stands_and_moves_no_shell(mirrors):
+    """Claude Code runs a subagent's line in the session's folder, where the main thread's shell stands, and throws
+    its `cd`s away (`preventCwdChanges` for a call with an `agentId`: "Agent threads always have their cwd reset
+    between bash calls"). Nor does a line it left running in the background move the shell (it reads the folder back
+    only from a line that ended)."""
+    m, _ = mirrors
+    d = doc(
+        {"source": "working_directory", "cwd": "/Users/b/router"},
+        calls=[
+            shell_call(f"cd {INNER}/mining", id="m1"),
+            shell_call("cd .. && git status", id="a1"),
+            shell_call("cd /Users/b/tools/cli && git status", id="a2"),
+            shell_call("cd /Users/b/router && npm run dev", id="m2", background=True),
+            shell_call("git -C ../secret log --oneline -1", id="a3"),
+            shell_call("cd .. && git status", id="m3"),
+        ],
+        threads={"a1": "agent-1", "a2": "agent-1", "a3": "agent-1"},
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert found.unmirrored == ["/Users/b/tools/cli"]
+
+
+def test_a_subagent_in_a_worktree_of_its_own_runs_where_the_session_doesnt_say(mirrors):
+    """One spawned with `isolation: "worktree"` runs in its own worktree, which the wire never names: a relative
+    folder of its lines isn't known."""
+    m, _ = mirrors
+    spawn = {
+        "id": "t1",
+        "name": "Agent",
+        "action": "task_spawn",
+        "input": {"prompt": "x", "isolation": "worktree"},
+        "result": {"raw": "done"},
+        "ts": "2026-10-29T10:00:00Z",
+    }
+    d = doc(
+        {"source": "working_directory", "cwd": "/Users/b/router"},
+        calls=[spawn, shell_call("cd .. && git status", id="a1")],
+        threads={"a1": "agent-1"},
+        subagents=[{"agentId": "agent-1", "toolUseId": "t1"}],
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert found.unmirrored == []
+
+
+@pytest.mark.parametrize("source", ["codex", "opencode", "Anthropic"])
+def test_a_harness_that_starts_each_command_afresh_runs_it_from_its_workdir_or_the_start(mirrors, source):
+    """Codex, opencode and pi start each command in its own `workdir`, else where the session started: a `cd` moves
+    only the line it is in."""
+    m, _ = mirrors
+    d = doc(
+        {"source": "working_directory", "cwd": "/Users/b/router"},
+        calls=[
+            shell_call("cd /Users/b/router/crates && ls"),
+            shell_call("git -C ../secret log --oneline -1"),
+            shell_call("cd src && ls", workdir="/Users/b/tools/cli"),
+            shell_call("git -C ../vault log --oneline -1", workdir="/Users/b/tools/cli"),
+        ],
+        source=source,
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert found.unmirrored == ["/Users/b/secret", "/Users/b/tools/vault"]
