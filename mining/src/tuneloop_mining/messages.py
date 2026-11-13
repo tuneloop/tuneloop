@@ -17,6 +17,14 @@ class Declined(ModelError):
     """The model refused the request. Asking again about less of it may not be."""
 
 
+class StreamError(ModelError):
+    """A 200 whose stream ended in an error event; `kind` is the error's `type` (`overloaded_error`, `api_error`)."""
+
+    def __init__(self, kind: str | None, message: str | None):
+        super().__init__(f"the stream ended in an error: {message}")
+        self.kind = kind
+
+
 @dataclass
 class Usage:
     input: int = 0
@@ -86,7 +94,7 @@ def read_stream(lines) -> Reply:
                 u.get("cache_creation_input_tokens") or usage.cache_write,
             )
         elif kind == "error":
-            raise ModelError(f"the stream ended in an error: {event['error'].get('message')}")
+            raise StreamError(event["error"].get("type"), event["error"].get("message"))
     # A tool call's input is read once the reply says why it stopped: one cut
     # off at the token limit stops part way through its JSON.
     for b in blocks.values():

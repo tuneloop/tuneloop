@@ -16,8 +16,9 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from tuneloop_mining.llm import Answer, Usage
-from tuneloop_mining.replay import attachments, db, harness, history, rubrics
+from tuneloop_mining.llm import Answer, Unavailable, Usage
+from tuneloop_mining.messages import Declined
+from tuneloop_mining.replay import attachments, db, grader, harness, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import task as task_mod
 from tuneloop_mining.sandbox.base import Exec, Recorded
@@ -173,6 +174,9 @@ class SimModel:
     def structured(self, system, context, prompt, tool, **kw):
         part = self.headers["x-tuneloop-replay-cell"]
         self.test.asked.append((part, tool["name"]))
+        if part.endswith("/simulator") and self.test.sim_down:
+            self.test.sim_down -= 1
+            raise self.test.sim_failure
         if tool["name"] == "waiting":
             return Answer({"waiting": self.test.waiting, "why": "asked" if self.test.waiting else "done"}, Usage())
         if tool["name"] == "next_step":
@@ -191,9 +195,24 @@ SUPPORT = ("bedrock/sim", "bedrock/env", "bedrock/grader")
 
 class Harness:
     def __init__(
-        self, conn, blobs, cancel_after=None, listed=None, grade=None, steps=None, waiting=False, sim_cost=0.0
+        self,
+        conn,
+        blobs,
+        cancel_after=None,
+        listed=None,
+        grade=None,
+        steps=None,
+        waiting=False,
+        sim_cost=0.0,
+        sim_down=0,
+        sim_failure=None,
+        grader_down=0,
     ):
         self.conn, self.blobs, self.cancel_after = conn, blobs, cancel_after
+        # how many of the simulated user's asks fail, and with what: its model out past its own retries
+        self.sim_down = sim_down
+        self.sim_failure = sim_failure or Unavailable("the gateway answered 503: Bedrock is unable to process it")
+        self.grader_down = grader_down  # how many grader runs end on Claude Code's API error
         self.steps = list(steps or [])  # the simulated user's decisions, in turn
         self.waiting = waiting  # whether the candidate's last reply waits on the user, once no message is left
         self.contexts = []  # the context blocks of each decision the simulated user was asked for
@@ -227,7 +246,11 @@ class Harness:
         part = self.relay.tag()
         self.grader_parts.append(part)
         self._capture(f"grade-{len(self.grader_parts)}", part, "grader-sess", 0.25)
-        if self.grade is False:
+        if self.grader_down:
+            self.grader_down -= 1
+            result = "API Error: 503 Bedrock is unable to process your request"
+            final = {"type": "result", "subtype": "success", "is_error": True, "result": result}
+        elif self.grade is False:
             final = {"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "result": "budget"}
         else:
             final = {
@@ -607,10 +630,90 @@ def test_a_cell_is_graded_in_its_own_sandbox_by_claude_code_after_the_verifier(c
 def test_a_grader_with_no_answer_leaves_the_cell_ok_and_ungraded(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    out = cell_mod.run(Harness(conn, blobs, grade=False).context(), claimed)
+    h = Harness(conn, blobs, grade=False)
+    out = cell_mod.run(h.context(), claimed)
     assert out.status == "ok"
     assert (out.score, out.verdict) == (None, "ungraded")
     assert "budget" in out.detail["grade"]["error"]
+    assert len(h.grader_parts) == 1, "its model answered: asking again would only spend more"
+
+
+@pytest.mark.parametrize("down, asks, verdict", [(1, 2, "resolved"), (2, 2, "ungraded")])
+def test_a_grader_whose_model_failed_is_asked_again_before_the_cell_is_left_ungraded(
+    conn, monkeypatch, down, asks, verdict
+):
+    """ff5f3a3c's candidate (the DeepSeek study, AL-247): the grader's Claude Code gave up on Bedrock's 503s, and
+    the run was left ungraded. Claude Code retries as often as it allows; past that, the grader is asked once more."""
+    monkeypatch.setattr(grader, "PAUSE_S", 0)
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, grader_down=down)
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.verdict) == ("ok", verdict)
+    assert len(h.grader_parts) == asks
+    if verdict == "ungraded":
+        assert out.detail["grade"]["error"] == "no grade: API Error: 503 Bedrock is unable to process your request"
+    sb = h.provider.started[-1][2]
+    env = next(e for c, e in zip(sb.commands, sb.envs) if "--json-schema" in c)
+    assert env["CLAUDE_CODE_MAX_RETRIES"] == "15"
+
+
+def clocked(ctx: cell_mod.Context) -> tuple[cell_mod.Context, list[float]]:
+    """The context on a clock that moves only while the cell waits, and the waits."""
+    now, waits = [1_790_000_000.0], []
+
+    def sleep(s):
+        waits.append(s)
+        now[0] += s
+
+    return dataclasses.replace(ctx, clock=lambda: now[0], sleep=sleep), waits
+
+
+def test_a_simulated_user_whose_model_is_out_waits_and_is_asked_again_without_ending_the_run(conn):
+    """bb9e67ec, both arms (the DeepSeek study, AL-247): the simulated user's model was busy past its retries, and
+    the run ended in an error, losing what it had spent (826f2adf's baseline: $14.41). It waits and asks again."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, sim_down=2)
+    ctx, waits = clocked(h.context())
+    out = cell_mod.run(ctx, claimed)
+    assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
+    assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
+    assert waits == [cell_mod.SIM_PAUSE_S] * 2
+
+
+def test_a_simulated_user_whose_model_stays_out_ends_the_run_in_an_error_once_it_has_waited(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, sim_down=10**6)
+    ctx, waits = clocked(h.context())
+    out = cell_mod.run(ctx, claimed)
+    assert out.status == "error"
+    assert out.error.startswith("the simulated user gave no answer: the gateway answered 503")
+    assert cell_mod.SIM_WAIT_S <= sum(waits) <= cell_mod.SIM_WAIT_S + cell_mod.SIM_PAUSE_S
+
+
+def test_a_run_cancelled_while_its_simulated_user_waits_stops_as_cancelled(conn):
+    """The wait holds the lease, so it hears of a cancel, or of another worker taking the run, as a run's end does."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, sim_down=10**6)
+    ctx = dataclasses.replace(h.context(), sleep=lambda s: conn.execute("update replay_runs set status = 'cancelled'"))
+    out = cell_mod.run(ctx, claimed)
+    assert (out.status, out.stopped_reason) == ("cancelled", "the run was cancelled")
+    assert "grade" not in out.detail
+
+
+def test_a_simulated_user_that_declines_ends_the_run_at_once_without_waiting(conn):
+    """Only a model that was out waits: a decline is its answer, and asking again gets it again."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, sim_down=1, sim_failure=Declined("bedrock/sim declined the request"))
+    ctx, waits = clocked(h.context())
+    out = cell_mod.run(ctx, claimed)
+    assert out.status == "error" and "declined" in out.error
+    assert waits == []
 
 
 def test_a_support_model_the_gateway_does_not_serve_is_an_error_before_any_sandbox(conn):

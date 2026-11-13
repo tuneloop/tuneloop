@@ -36,7 +36,7 @@ from pathlib import Path
 import requests
 
 from .. import db as mining_db
-from ..llm import Model
+from ..llm import Model, Unavailable
 from ..messages import ModelError
 from ..sandbox import Limits, Provider, SandboxError
 from ..session import unix
@@ -69,6 +69,10 @@ COMPACT_AT = 0.8  # a text history's share of the candidate's window
 # The simulated user's context's share of its model's window; the rest is for its system prompt, the message it
 # decides on and its answer. Past it, the oldest blocks go brief (`simulator.Shown`).
 SIM_CONTEXT_AT = 0.8
+# The simulated user's model out (busy, or the gateway out of reach) past its own retries (`llm.Unavailable`): the
+# run holds its sandbox and lease and asks again, a pause apart, for up to this long, then ends in an error. A busy
+# spell on Bedrock lasts minutes, and an errored run loses what it spent and its pair (AL-247).
+SIM_WAIT_S, SIM_PAUSE_S = 30 * 60, 60
 CAPTURE_WAIT_S = 60  # for the gateway's capture to hold an agent run's calls
 ENV_LOG_CLIP = 1500
 DEFAULT_WINDOW = 200_000  # Claude Code's own for an id it doesn't know, and the gateway declares nothing
@@ -216,6 +220,40 @@ def _model(ctx: Context, key: str, model: str, cell: db.Cell, part: str) -> Mode
     headers = {"x-tuneloop-synthetic": relay.SYNTHETIC, "x-tuneloop-replay-cell": f"{cell.id}/{part}"}
     make = ctx.model_of or (lambda url, k, m, h: Model(url, k, m, headers=h))
     return make(ctx.gateway_url, key, model, headers)
+
+
+# Why a run stops when its lease says it is no longer this worker's to go on with.
+_HELD = {"cancelled": "the run was cancelled", "lost": "its lease lapsed and another worker has it"}
+
+
+class _Held(Exception):
+    """The lease, renewed while the simulated user waited, is no longer this worker's: `held` says why."""
+
+    def __init__(self, held: str):
+        super().__init__(held)
+        self.held = held
+
+
+class _Patient:
+    """The simulated user's model, asked again while it is unavailable, `SIM_PAUSE_S` apart and for up to
+    `SIM_WAIT_S` in all, the lease renewed at each pause; then its error stands. Any other failure stands at once."""
+
+    def __init__(self, model, ctx: Context, renew: Callable[[], str]):
+        self.model, self.ctx, self.renew = model, ctx, renew
+
+    def structured(self, *args, **kw):
+        deadline = None
+        while True:
+            try:
+                return self.model.structured(*args, **kw)
+            except Unavailable:
+                now = self.ctx.clock()
+                deadline = now + SIM_WAIT_S if deadline is None else deadline
+                if now >= deadline:
+                    raise
+            self.ctx.sleep(SIM_PAUSE_S)
+            if (held := self.renew()) != "mine":
+                raise _Held(held)
 
 
 def run(
@@ -437,10 +475,7 @@ def _grade(
     of its last run: `grade`, a task's (`grade_task`) or a study's session run's."""
     held = renew()  # the grader can take most of a lease
     if held != "mine":
-        out.status = held
-        out.stopped_reason = (
-            "the run was cancelled" if held == "cancelled" else "its lease lapsed and another worker has it"
-        )
+        out.status, out.stopped_reason = held, _HELD[held]
         return
     runs = out.detail.get("runs") or []
     last = max(
@@ -540,7 +575,7 @@ def _runs(
     renew = renew or (lambda: db.renew(ctx.conn, cell))
     settings = cell.settings
     key = link.key
-    sim = _model(ctx, key, settings.get("simulator") or cell.model, cell, "simulator")
+    sim = _Patient(_model(ctx, key, settings.get("simulator") or cell.model, cell, "simulator"), ctx, renew)
 
     # The original session, as the simulated user saw it, cut by request.
     session = _json_blob(ctx, (task.host.get("session") or {}).get("blob")) or {"events": []}
@@ -615,11 +650,8 @@ def _runs(
         if follow:
             follow()
         held = renew()
-        if held == "lost":
-            out.status, stopped = "lost", "its lease lapsed and another worker has it"
-            break
-        if held == "cancelled":
-            out.status, stopped = "cancelled", "the run was cancelled"
+        if held != "mine":
+            out.status, stopped = held, _HELD[held]
             break
         if got.code is None or got.code == 124 or ctx.clock() - t1 >= limit:
             stopped = f"timeout: the run passed {limit // 60} minutes"
@@ -659,6 +691,9 @@ def _runs(
                     k += 1
                 if step["action"] != "skip":
                     break
+        except _Held as e:  # while the simulated user waited on its model
+            out.status, stopped = e.held, _HELD[e.held]
+            break
         except ModelError as e:
             out.status, out.error = "error", f"the simulated user gave no answer: {e}"[:500]
             stopped = out.error

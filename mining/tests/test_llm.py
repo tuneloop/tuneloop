@@ -4,10 +4,13 @@ the gateway's Messages endpoint streams."""
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
-from tuneloop_mining.llm import Model, ModelError
+from tuneloop_mining import llm
+from tuneloop_mining.llm import Model, ModelError, Refused, Unavailable
+from tuneloop_mining.replay import env_agent
 
 TOOL = {
     "name": "answer",
@@ -189,13 +192,73 @@ def test_an_overloaded_gateway_is_asked_again_and_a_bad_request_is_not(gateway):
     assert len(sent) == 3
 
 
-def test_an_error_inside_the_stream_is_an_error(gateway):
-    url, replies, _ = gateway
-    replies.append(
-        (200, 'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "upstream died"}}\n\n')
-    )
-    with pytest.raises(ModelError, match="upstream died"):
+def stream_error(kind, message):
+    """A 200 whose stream starts a reply, then ends in an error: what the gateway sends when Bedrock gives out
+    part way (`overloaded_error` is Anthropic's 529, `api_error` its 500)."""
+    start = {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "usage": {}},
+    }
+    error = {"type": "error", "error": {"type": kind, "message": message}}
+    return 200, f"event: message_start\ndata: {json.dumps(start)}\n\nevent: error\ndata: {json.dumps(error)}\n\n"
+
+
+@pytest.mark.parametrize("kind", ["overloaded_error", "api_error"])
+def test_an_overload_inside_the_stream_is_asked_again_as_a_529_is(gateway, kind):
+    """ff5f3a3c's and 826f2adf's baselines (the DeepSeek study, AL-247): "the stream ended in an error: Overloaded"
+    was raised at once, never asked again, and each run ended in an error."""
+    url, replies, sent = gateway
+    replies += [stream_error(kind, "Overloaded"), stream(("tool", "answer", {"x": 7}))]
+    assert model(url).structured("sys", [], "p", TOOL).data == {"x": 7}
+    assert len(sent) == 2
+
+
+def test_an_error_inside_the_stream_that_asking_again_will_not_mend_is_an_error(gateway):
+    url, replies, sent = gateway
+    replies.append(stream_error("invalid_request_error", "prompt is too long"))
+    with pytest.raises(ModelError, match="prompt is too long") as e:
         model(url).structured("sys", [], "p", TOOL)
+    assert not isinstance(e.value, Unavailable) and len(sent) == 1
+
+
+def test_a_busy_spell_is_waited_out_for_minutes_backing_off_with_jitter(gateway, monkeypatch):
+    """bb9e67ec (AL-247): two retries, 2 s then 4 s apart, were over before Bedrock was. A busy spell lasts
+    minutes: each wait doubles up to a minute, a random share of it, minutes in all."""
+    url, replies, sent = gateway
+    waits = []
+    monkeypatch.setattr(llm, "time", SimpleNamespace(sleep=waits.append))
+    replies += [refused("Bedrock is unable to process your request", 503)] * 8
+    with pytest.raises(Unavailable, match="503: Bedrock is unable"):
+        Model(url, "k", "m").structured("sys", [], "p", TOOL)
+    assert len(sent) == 8
+    ceilings = [2, 4, 8, 16, 32, 60, 60]
+    assert len(waits) == len(ceilings)
+    assert all(c / 2 <= w <= c for w, c in zip(waits, ceilings)), waits
+    assert 90 <= sum(waits) <= 182
+    assert len(set(waits[-2:])) == 2, "jittered: two clients that failed together don't ask again together"
+
+
+def test_a_gateway_out_of_reach_is_unavailable_and_a_bad_request_is_refused(gateway):
+    with pytest.raises(Unavailable, match="did not answer"):
+        Model("http://127.0.0.1:9", "k", "m", backoff=0).structured("sys", [], "p", TOOL)
+    url, replies, _ = gateway
+    replies.append(refused("messages: field required"))
+    with pytest.raises(Refused) as e:
+        model(url).structured("sys", [], "p", TOOL)
+    assert not isinstance(e.value, Unavailable)
+
+
+def test_the_environment_agent_rides_out_an_overload_rather_than_refusing_the_call(gateway):
+    """AL-247: under the overload, the environment agent's model failing once made the candidate's call a
+    `no_access` the recordings would have answered."""
+    url, replies, _ = gateway
+    replies += [
+        stream_error("overloaded_error", "Overloaded"),
+        stream(("tool", "decide", {"decision": "respond", "stdout": "rows", "exit_code": 0, "why": "recorded"})),
+    ]
+    env = env_agent.Environment({"calls": []}, model=model(url))
+    out = env._ask("psql -c 'select 1'", "/app", [])
+    assert (out["decision"], out["stdout"]) == ("respond", "rows")
 
 
 def test_the_setup_check_asks_once_with_no_dataset(gateway):

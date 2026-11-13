@@ -31,21 +31,31 @@ one call mining makes needs no SDK.
 
 from __future__ import annotations
 
+import random
 import time
 from dataclasses import dataclass
 
 import requests
 
-from .messages import Declined, ModelError, Reply, Usage
+from .messages import Declined, ModelError, Reply, StreamError, Usage
 from .messages import read_stream as _read
 
 RETRIED = {408, 409, 429, 500, 502, 503, 504, 529}  # worth asking again: busy, or a hiccup on the way
+# The same inside a 200's stream: Anthropic's 529 and 500 as error events, which Bedrock sends when it gives out part
+# way (AL-247: "the stream ended in an error: Overloaded").
+RETRIED_STREAM = {"overloaded_error", "api_error"}
+BACKOFF_CAP_S = 60.0
 
 
 @dataclass
 class Answer:
     data: dict
     usage: Usage
+
+
+class Unavailable(ModelError):
+    """The gateway or its model was busy, or out of reach, each time it was asked: unlike a refusal or a decline,
+    asking again later may get an answer."""
 
 
 class Refused(ModelError):
@@ -62,13 +72,20 @@ class Model:
         model: str,
         dataset: str | None = None,
         timeout: float = 900,
-        retries: int = 2,
+        retries: int = 7,
         backoff: float = 2.0,
         headers: dict[str, str] | None = None,
     ):
         """`headers` go on every call besides the key's: a replay's
         `x-tuneloop-synthetic` (in place of mining's) and the part of a cell
-        it is for (docs/task-replay.md §7). They never replace the key."""
+        it is for (docs/task-replay.md §7). They never replace the key.
+
+        A busy or unreachable gateway is asked again `retries` times, the
+        wait from `backoff` seconds doubling up to `BACKOFF_CAP_S`, each a
+        random share of it (half to whole) so that callers that failed
+        together don't ask again together: three minutes at most in all,
+        since a busy spell on Bedrock lasts minutes (AL-247). Then
+        `Unavailable`."""
         self.url = gateway_url.rstrip("/") + "/v1/messages"
         self.model, self.timeout, self.retries, self.backoff = model, timeout, retries, backoff
         self.headers = {
@@ -184,6 +201,8 @@ class Model:
         )
 
     def _ask(self, body: dict) -> Reply:
+        """The reply, once the gateway gives one whole. A stream is read to its end before anything is returned,
+        so one that failed part way is asked again from the start."""
         for attempt in range(self.retries + 1):
             try:
                 with self.session.post(
@@ -195,13 +214,19 @@ class Model:
                     # `text/event-stream` for ISO-8859-1. No newline byte occurs
                     # inside a UTF-8 character, so lines split safely as bytes.
                     return _read(line.decode("utf-8") for line in r.iter_lines())
-            except (Refused, requests.ConnectionError, requests.Timeout) as e:
-                if attempt == self.retries or (isinstance(e, Refused) and e.status not in RETRIED):
-                    if isinstance(e, Refused):
-                        raise
-                    raise ModelError(f"the gateway did not answer: {type(e).__name__}: {e}") from None
-                time.sleep(self.backoff * (attempt + 1))
-        raise AssertionError("unreachable")
+            except Refused as e:
+                if e.status not in RETRIED:
+                    raise
+                last = str(e)
+            except StreamError as e:
+                if e.kind not in RETRIED_STREAM:
+                    raise
+                last = str(e)
+            except (requests.ConnectionError, requests.Timeout) as e:
+                last = f"the gateway did not answer: {type(e).__name__}: {e}"
+            if attempt < self.retries:
+                time.sleep(min(BACKOFF_CAP_S, self.backoff * 2**attempt) * random.uniform(0.5, 1.0))
+        raise Unavailable(last)
 
 
 def _system(text: str) -> list[dict]:

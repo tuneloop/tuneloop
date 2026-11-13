@@ -411,7 +411,7 @@ The cell gives it the task's recordings (`task.recordings`) and the decisions
 cached for the task. When the cell ends, it saves the new decisions and keeps
 the log as a blob. Nothing of it enters the sandbox.
 
-Four things change:
+Five things change:
 
 - **Files outside the checkouts are read like any other outside system**
   (`replay/file_reads.py`). Enterprise recorded a file outside the checkouts
@@ -451,7 +451,11 @@ Four things change:
 - It runs in the worker rather than in a sidecar, so several cells' agents
   share one process; each keeps its own state.
 - Its model is asked through the gateway (`llm.Model`, tagged as the cell's
-  `environment` part) rather than a Bedrock or OpenAI client.
+  `environment` part) rather than a Bedrock or OpenAI client. It rides out a
+  busy model as every mining call does (§5.4). When the model still gives no
+  decision, the call is refused that once and nothing is cached, so the same
+  call later, or another candidate's, asks again (AL-247). A refusal cached
+  for want of an answer stood for the task's every cell.
 - A recorded call that ran a script the session wrote itself (with Write,
   Edit or a heredoc) carries that script's source as it stood when the call
   ran. Freeze saves the sources, as enterprise's did (`outside.script_sources`;
@@ -471,6 +475,27 @@ Four things change:
 It reads renderings of the original session (`render_original`). Enterprise
 froze those in `host.simulator`. Here they are rendered from `host.session` at
 prep and cached per task.
+
+**A busy model** (AL-247). On Bedrock a busy spell lasts minutes. In the
+DeepSeek study, two quick retries, and none for an error inside a 200's
+stream, ended four runs in errors and left one ungraded.
+
+- Every `llm.Model` call asks a busy or unreachable gateway again, up to
+  seven times, waiting 2 s, then twice as long each time up to a minute, a
+  random share of each wait. That is three minutes at most. A retried
+  status (429, 503, 529, …) counts as busy, and so does an `overloaded_error`
+  or `api_error` inside the stream. Past the retries, the call raises
+  `llm.Unavailable`.
+- The simulated user's model, unavailable past those retries, doesn't end
+  the run. The run keeps its sandbox, renews its lease every minute and asks
+  again, for up to 30 minutes (`cell.SIM_WAIT_S`). A cancel seen at a
+  renewal stops it. After 30 minutes the run ends in an error, as before. A
+  decline, or a reply without its tool call, still ends the run at once:
+  asking again gets the same answer.
+- The run isn't handed back to the queue instead. A run's calls are tagged
+  `<id>/<part>`, with no attempt in the tag, so a second attempt would read
+  the first's session as its own: its re-run, its grade, its spend. A rerun
+  after a lapsed lease has that problem today.
 
 ### 5.5 The verifier phase
 
@@ -583,6 +608,13 @@ What changes:
 - `--max-budget-usd 5` stays, though Claude Code prices only the ids it
   knows; a 40-minute timeout bounds the rest. The cell renews its lease just
   before grading, so the grader fits inside it.
+- A grader that failed on its model isn't left ungraded at once (AL-247).
+  Claude Code gets its most retries (`CLAUDE_CODE_MAX_RETRIES=15`, the
+  judge's too). A run that still ends on "API Error" with a retried status,
+  or with none, is asked once more after two minutes, from the start, with
+  the files written outside the checkouts put back. Two runs fit the lease.
+  A grader that failed on its answer (its budget, no structured output) is
+  not asked again.
 - environment.txt's note on the history says when it was cut to fit the
   window, where enterprise's said it was compacted.
 - A cell checks before starting that the gateway serves the simulated

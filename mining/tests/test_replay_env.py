@@ -720,6 +720,32 @@ class Model(unittest.TestCase):
         self.assertEqual(env._ask("gh pr view 1", "/", [])["decision"], "no_access")
         self.assertEqual(env_agent.Environment({"calls": []})._ask("gh pr view 1", "/", [])["decision"], "no_access")
 
+    def test_a_refusal_for_want_of_an_answer_is_never_kept_so_the_same_call_is_asked_again(self):
+        """AL-247: under the overload, a decision the model never made was cached as `no_access`, kept for the
+        task, and given to every later candidate that made the same call."""
+        m = FakeModel({"decision": "respond", "stdout": "body: y", "exit_code": 0, "why": "recorded"}, fail=True)
+        env = env_agent.Environment(
+            {"calls": [rec("gh pr view 3", "title: x")], "cache": {}, "home": "/Users/dev", "checkouts": []},
+            model=m,
+        )
+        asked = {"command": "gh pr view 3 --json body", "cwd": "/Users/dev/app"}
+        self.assertEqual(env.decide(asked)["decision"], "no_access")
+        self.assertEqual(env.decisions(), {})
+        m.fail = False
+        self.assertEqual(env.decide(asked)["stdout"], "body: y")
+        self.assertEqual([d["stdout"] for d in env.decisions().values()], ["body: y"])
+
+    def test_a_tool_call_refused_for_want_of_an_answer_is_never_kept_either(self):
+        m = FakeModel({"decision": "respond", "stdout": "AL-1: open", "why": "recorded"}, fail=True)
+        recorded = rec({"issueIdOrKey": "AL-1"}, "AL-1: done", kind="mcp:atlassian", tool="getJiraIssue", shell=False)
+        env = env_agent.Environment({"calls": [recorded], "cache": {}, "home": "/Users/dev", "checkouts": []}, model=m)
+        asked = {"server": "atlassian", "tool": "getJiraIssue", "arguments": {"issueIdOrKey": "AL-2"}}
+        self.assertTrue(env.call(asked)["is_error"])
+        self.assertEqual(env.decisions(), {})
+        m.fail = False
+        self.assertEqual(env.call(asked), {"text": "AL-1: open", "is_error": False})
+        self.assertEqual(len(env.decisions()), 1)
+
 
 class Dispatch(unittest.TestCase):
     """What the relay hands over from the hook and the MCP stub."""
