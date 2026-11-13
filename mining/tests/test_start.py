@@ -49,7 +49,7 @@ def mirrors(tmp_path):
     return Mirrors(root, "org1"), commits
 
 
-def doc(start, calls=(), events=(), source="claude-code", threads=None):
+def doc(start, calls=(), events=(), source="claude-code", threads=None, subagents=()):
     """`threads`: {call id: the subagent that made it}; the rest are the main thread's."""
     return Document(
         {
@@ -57,6 +57,7 @@ def doc(start, calls=(), events=(), source="claude-code", threads=None):
             "sessionId": "s",
             "git": {"start": start, "events": list(events)},
             "project": {"cwd": start.get("cwd")},
+            "subagents": list(subagents),
             "events": [
                 {"kind": "assistant", "agentId": agent, "blocks": [{"type": "tool_use", "id": call_id}]}
                 for call_id, agent in (threads or {}).items()
@@ -647,26 +648,50 @@ def test_enter_worktree_moves_the_shell_into_its_worktree_and_exit_worktree_back
     assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/secret"])
 
 
-def test_a_subagents_line_and_one_left_in_the_background_move_no_shell(mirrors):
-    """A Claude Code subagent's shell is put back between its calls ("Agent threads always have their cwd reset between
-    bash calls"): each of its lines runs from where the session started, and the main thread's shell stays where the
-    main thread's last line left it. A line left running in the background moves no shell either: the replay skips
-    it, so its shell stays."""
+def test_a_subagents_line_starts_where_the_main_threads_shell_stands_and_moves_no_shell(mirrors):
+    """Claude Code runs a subagent's line in the session's folder, where the main thread's shell stands, and throws
+    its `cd`s away (`preventCwdChanges` for a call with an `agentId`: "Agent threads always have their cwd reset
+    between bash calls"). Nor does a line it left running in the background move the shell (it reads the folder back
+    only from a line that ended)."""
     m, _ = mirrors
     d = doc(
         {"source": "working_directory", "cwd": "/Users/b/router"},
         calls=[
-            shell_call(f"cd {INNER}", id="m1"),
-            shell_call("cd /Users/b/tools/cli && git status", id="a1"),
-            shell_call("git -C ../secret log --oneline -1", id="a2"),
+            shell_call(f"cd {INNER}/mining", id="m1"),
+            shell_call("cd .. && git status", id="a1"),
+            shell_call("cd /Users/b/tools/cli && git status", id="a2"),
             shell_call("cd /Users/b/router && npm run dev", id="m2", background=True),
+            shell_call("git -C ../secret log --oneline -1", id="a3"),
             shell_call("cd .. && git status", id="m3"),
         ],
-        threads={"a1": "agent-1", "a2": "agent-1"},
+        threads={"a1": "agent-1", "a2": "agent-1", "a3": "agent-1"},
     )
     start = resolve(d, m, started=DAY(2))
     found = others(d, start, m, started=DAY(2))
-    assert found.unmirrored == ["/Users/b/secret", "/Users/b/tools/cli"]
+    assert found.unmirrored == ["/Users/b/tools/cli"]
+
+
+def test_a_subagent_in_a_worktree_of_its_own_runs_where_the_session_doesnt_say(mirrors):
+    """One spawned with `isolation: "worktree"` runs in its own worktree, which the wire never names: a relative
+    folder of its lines isn't known."""
+    m, _ = mirrors
+    spawn = {
+        "id": "t1",
+        "name": "Agent",
+        "action": "task_spawn",
+        "input": {"prompt": "x", "isolation": "worktree"},
+        "result": {"raw": "done"},
+        "ts": "2026-10-29T10:00:00Z",
+    }
+    d = doc(
+        {"source": "working_directory", "cwd": "/Users/b/router"},
+        calls=[spawn, shell_call("cd .. && git status", id="a1")],
+        threads={"a1": "agent-1"},
+        subagents=[{"agentId": "agent-1", "toolUseId": "t1"}],
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert found.unmirrored == []
 
 
 @pytest.mark.parametrize("source", ["codex", "opencode", "Anthropic"])

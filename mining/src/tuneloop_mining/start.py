@@ -243,21 +243,30 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
 
 def _shells(doc: Document, start: Checkout) -> list[str | None]:
     """Where each call ran, in `doc.calls`' order: its own `workdir`, else where its shell stood, None where that isn't
-    known. Claude Code keeps the main thread's shell from one call to the next: a line leaves it where its last `cd`
-    went (`rules.folders`), the harness puts it back where a result says so ("Shell cwd was reset to …"),
-    EnterWorktree moves it into the worktree and ExitWorktree back to where the session started. A line left running
-    in the background moves it not at all (the replay skips one). A subagent's shell starts each call where the
-    session started ("Agent threads always have their cwd reset between bash calls"), as every command of a harness
-    that starts each one afresh does (`rules.FRESH_SHELL`: Codex, opencode, pi)."""
+    known. Claude Code keeps the session's shell from one call to the next, and only the main thread moves it: a line
+    leaves it where its last `cd` went (`rules.folders`), the harness puts it back where a result says so ("Shell cwd
+    was reset to …"), EnterWorktree moves it into the worktree and ExitWorktree back to where the session started. A
+    line left running in the background moves it not at all. A subagent's line runs where it stands and its `cd`s are
+    thrown away ("Agent threads always have their cwd reset between bash calls"), but for a subagent's in a worktree
+    of its own (`isolation: worktree`), which the wire never names. A harness that starts each command afresh
+    (`rules.FRESH_SHELL`: Codex, opencode, pi) starts it where the session started."""
+    spawns = {c.id: c for c in doc.calls}
+    isolated = {
+        s["agentId"]
+        for s in doc.subagents
+        if s.get("agentId")
+        and (spawn := spawns.get(s.get("toolUseId"))) is not None
+        and isinstance(spawn.input, dict)
+        and spawn.input.get("isolation") == "worktree"
+    }
     out, shell = [], start.cwd
     keeps = doc.source not in rules.FRESH_SHELL
     for c in doc.calls:
         i = c.input if isinstance(c.input, dict) else {}
         workdir = i["workdir"] if isinstance(i.get("workdir"), str) and i["workdir"] else None
-        main = keeps and c.agent is None
-        here = workdir or (shell if main else start.cwd)
+        here = workdir or (start.cwd if not keeps else None if c.agent in isolated else shell)
         out.append(here)
-        if not main or workdir:
+        if not keeps or c.agent is not None or workdir:
             continue
         if c.action == "shell" and not i.get("run_in_background"):
             for what, d in rules.folders(command_of(c), here, start.home):
