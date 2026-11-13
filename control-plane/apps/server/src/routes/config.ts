@@ -33,6 +33,7 @@ import {
   credentialLegs,
   credentialKeyVersion,
   credentialSchema,
+  EMPTY_ROWS,
   expectedKindFor,
   importSchema,
   ImportRefused,
@@ -57,6 +58,7 @@ import {
   type ValidationReport,
   type Validator,
   type Vocabulary,
+  unpublishedSections,
 } from '@tuneloop/cp-config'
 import {
   canEditConfig,
@@ -75,6 +77,7 @@ import {
   publishSnapshot,
   readConfigRows,
   readTemplate,
+  readVersionSource,
   replaceAliases,
   replaceProviders,
   replaceRouting,
@@ -356,6 +359,12 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
    * will be published, it is what a person compares against the version history,
    * and building it here means the UI never has a second opinion about what the
    * rows mean.
+   *
+   * `unpublished` names the sections publishing would change, against the rows
+   * the running version was published from. With nothing running, or a version
+   * whose rows were not kept, the baseline is an organization that has written
+   * nothing -- so every section with anything in it counts, which is the most
+   * anybody can say, and the next publish makes it exact.
    */
   app.get('/api/config/draft', async (request) => {
     const viewer = viewerOf(request)
@@ -365,6 +374,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       listVersions(deps.db, viewer.orgId, 20),
       readTemplate(deps.db),
     ])
+    const running = org?.activeConfigVersion
+      ? await readVersionSource(deps.db, viewer.orgId, org.activeConfigVersion)
+      : null
     return {
       // **Redacted, both halves.** The rows carry the sealed credential because
       // the compiler needs it; the compiled preview carries it one level
@@ -375,6 +387,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       activeConfigVersion: org?.activeConfigVersion ?? null,
       templateVersion: template?.version ?? null,
       versions,
+      unpublished: unpublishedSections(rows, running?.rows ?? EMPTY_ROWS),
     }
   })
 
@@ -696,7 +709,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     const key = requireConfigKey(reply)
     if (!key) return
 
-    const rows = await readConfigRows(deps.db, viewer.orgId)
+    const [rows, org] = await Promise.all([readConfigRows(deps.db, viewer.orgId), findOrg(deps.db, viewer.orgId)])
     const compiled = compile(rows)
     const report = await withValidator(reply, () => requireValidator().validate(compiled))
     if (!report) return
@@ -716,6 +729,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       compiled: snapshot,
       publishedBy: viewer.id,
       label: body.label,
+      // The rows this snapshot was made from, which is what lets the draft be
+      // compared against it and a rollback restore it.
+      source: { rows, routingSource: org?.routingSource ?? 'template' },
     })
     return reply.code(201).send({ version, aliases: report.aliases ?? [], warnings: report.warnings ?? [] })
   })
@@ -764,9 +780,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
    * provider is gone".
    *
    * **This does not publish.** The import lands in the editing rows, the same
-   * place the forms write, and somebody still presses Publish -- so a paste
-   * can be reviewed on the Publish screen against the version that is running,
-   * and so there is exactly one path from rows to a snapshot.
+   * place the forms write, and somebody still presses Publish -- so an import
+   * shows up as unpublished changes against the version that is running, and
+   * so there is exactly one path from rows to a snapshot.
    */
   app.post('/api/config/import', async (request, reply) => {
     if (!requireEdit(request, reply)) return
@@ -894,8 +910,13 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
   })
 
   /**
-   * Roll back to a version already published. One UPDATE, which is what the
-   * immutable-version design was chosen for.
+   * Roll back to a version already published: its rows become the draft again
+   * and the organization is pointed at it, in one transaction. Whatever the
+   * draft held unpublished is discarded -- so rolling back to the running
+   * version is how the Publish bar's Discard works.
+   *
+   * A version whose rows were not kept is refused with a 409 rather than
+   * pointed at alone: that would leave the draft one Publish from undoing it.
    *
    * Not re-validated. The snapshot was validated when it was published and is
    * immutable, so the only thing that could have changed is the gateway's own
@@ -910,8 +931,14 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (!Number.isInteger(version) || version < 1) {
       return reply.code(400).send({ error: 'a version number is required' })
     }
-    if (!(await rollbackTo(deps.db, viewer.orgId, version))) {
+    const outcome = await rollbackTo(deps.db, viewer.orgId, version)
+    if (outcome === 'missing') {
       return reply.code(404).send({ error: 'this organization never published that version' })
+    }
+    if (outcome === 'untracked') {
+      return reply.code(409).send({
+        error: `version ${version} was published before the control plane kept what it was made from, so it cannot be restored`,
+      })
     }
     return reply.send({ ok: true })
   })

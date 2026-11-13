@@ -22,9 +22,9 @@ export function Select({ className, ...props }: SelectHTMLAttributes<HTMLSelectE
 }
 
 /**
- * Multi-line input. This exists because `ImportYaml` was re-deriving `base` by
- * hand, which is how it ended up as the only control in the app carrying a
- * shadow.
+ * Multi-line input. This exists because the old paste box was re-deriving
+ * `base` by hand, which is how it ended up as the only control in the app
+ * carrying a shadow.
  */
 export function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   return <textarea className={cn(base, 'font-mono text-xs', className)} {...props} />

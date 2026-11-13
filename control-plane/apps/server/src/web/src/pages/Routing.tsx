@@ -31,8 +31,10 @@ import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 import { groupModels } from '@/lib/model-families'
 import { modelList, type ModelChoice } from '@/lib/model-suggest'
+import { gatewayPath } from '@/lib/gateway-route'
 import { isReady, typeOf } from '@/lib/providers'
 import { cn } from '@/lib/utils'
+import { navigate } from '@/router'
 
 /** The sections that open for editing. One at a time: the rest stay readable. */
 type SectionKey = 'rules' | 'default' | 'signals' | 'classifier' | 'settings'
@@ -77,7 +79,6 @@ export function Routing() {
   const { me } = useSession()
   const { draft, vocabulary, gatewayError } = useConfig()
   const { run, busy, error } = useMutate()
-  const [addingSignal, setAddingSignal] = useState(false)
   const [editing, setEditing] = useState<SectionKey | null>(null)
   const ranks = useRankPrices(draft)
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
@@ -130,17 +131,144 @@ export function Routing() {
         onDisable={() => void run(() => config.disableRouting())}
       />
 
-      {draft.routingSource === 'template' && (
-        <Alert tone="info">
-          This routing is the platform's default (template v{draft.templateVersion ?? '?'}), copied in unchanged.{' '}
-          <strong>The first change you make forks it</strong> — after that this organization keeps its own routing and
-          no longer picks up platform updates.
-        </Alert>
-      )}
+      <TemplateNotice draft={draft} />
 
-      {/* Each section before the ones that use it: the signals and classifier
-          the rules read, then the rules and the default they fall through to.
-          Settings last; it is the least often touched. */}
+      {/* The rules, then the default they fall through to. Settings last; it
+          is the least often touched. What the rules match on is the Signals
+          tab's. */}
+      <Section
+        id="routing-rules"
+        title="Rules"
+        description="The narrowest rule a turn matches names the models to try, in order. Moving between models is an escalation or a downgrade by their output price."
+        editing={editing === 'rules'}
+        actions={editButton('rules')}
+      >
+        {editing === 'rules' ? (
+          <div className="flex flex-col gap-3 px-5 pb-5">
+            {draft.rows.rules.map((rule) => (
+              <RuleEditor
+                key={rule.id}
+                rule={rule}
+                choices={choices}
+                signals={draft.rows.signals}
+                vocabulary={vocabulary}
+                canEdit={canEdit}
+                busy={busy}
+                onSave={(body) => void run(() => config.updateRule(rule.id, body))}
+                onDelete={() => void run(() => config.deleteRule(rule.id))}
+              />
+            ))}
+            {vocabulary && (
+              <NewRule
+                choices={choices}
+                signals={draft.rows.signals}
+                vocabulary={vocabulary}
+                busy={busy}
+                onCreate={(body) => void run(() => config.createRule(body))}
+              />
+            )}
+          </div>
+        ) : (
+          <RulesView rules={draft.rows.rules} reach={reach} ranks={ranks} />
+        )}
+      </Section>
+
+      <Section
+        id="routing-default"
+        title="Default"
+        description="Where every turn goes that no rule decides: an unmatched label, no label, or a classifier that did not answer. The safe choice, not the cheap one."
+        editing={editing === 'default'}
+        actions={editButton('default')}
+      >
+        {editing === 'default' ? (
+          <div className="px-5 pb-5">
+            <DefaultEditor
+              // Remounted when the saved list changes, so the field never holds
+              // one list while the row says another.
+              key={routing.defaultModels.join()}
+              models={routing.defaultModels}
+              choices={choices}
+              canEdit={canEdit}
+              busy={busy}
+              onSave={(defaultModels) => void run(() => config.updateRouting(fullRouting(routing, { defaultModels })))}
+            />
+          </div>
+        ) : (
+          <div className="border-t border-border px-5 py-3.5">
+            <ListChain models={routing.defaultModels} reach={reach} ranks={ranks} />
+          </div>
+        )}
+      </Section>
+
+      {editing === 'settings' ? (
+        // Remounted whenever the saved values change -- a save, or a pasted
+        // configuration -- so the inputs never hold one thing while the row
+        // says another.
+        <div>
+          <RoutingSettings
+            key={JSON.stringify(settingsValue(routing))}
+            routing={routing}
+            canEdit={canEdit}
+            busy={busy}
+            onDone={() => setEditing(null)}
+            onSave={(body) => void run(() => config.updateRouting(body))}
+          />
+        </div>
+      ) : (
+        <SettingsView routing={routing} actions={editButton('settings')} />
+      )}
+    </div>
+  )
+}
+
+/**
+ * The Signals subtab: what rules can match on, and the classifier that answers
+ * the llm ones. Part of routing -- with routing off nothing reads a signal, so
+ * there is nothing here to edit until it is on.
+ */
+export function Signals() {
+  const { me } = useSession()
+  const { draft, vocabulary, gatewayError } = useConfig()
+  const { run, busy, error } = useMutate()
+  const [addingSignal, setAddingSignal] = useState(false)
+  const [editing, setEditing] = useState<SectionKey | null>(null)
+  const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
+
+  if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
+  const routing: RoutingSettingsRow | null = draft.rows.routing && {
+    ...draft.rows.routing,
+    defaultModels: draft.rows.defaultModels.map((m) => m.model),
+  }
+
+  if (!routing) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>Routing is off</CardTitle>
+          <CardDescription>
+            Signals are what routing rules match on, and the classifier answers them for each turn. Turning routing on
+            copies in the platform's signals along with its rules.
+          </CardDescription>
+        </CardHeader>
+        <CardBody>
+          <Button variant="outline" onClick={() => navigate(gatewayPath('routing'))}>
+            Go to Routing
+          </Button>
+        </CardBody>
+      </Card>
+    )
+  }
+
+  const reach = modelReach(draft.rows.providers, vocabulary)
+  const toggle = (key: SectionKey) => setEditing((open) => (open === key ? null : key))
+  const editButton = (key: SectionKey) => canEdit && <EditToggle open={editing === key} onClick={() => toggle(key)} />
+
+  return (
+    <div className="flex flex-col gap-6">
+      {gatewayError && <Alert>{gatewayError}</Alert>}
+      {error && <Alert>{error.message}</Alert>}
+      <TemplateNotice draft={draft} />
+
       <Section
         id="routing-signals"
         title="Signals"
@@ -235,89 +363,21 @@ export function Routing() {
           <ClassifierView routing={routing} reach={reach} actions={editButton('classifier')} />
         </div>
       )}
-
-      <Section
-        id="routing-rules"
-        title="Rules"
-        description="The narrowest rule a turn matches names the models to try, in order. Moving between models is an escalation or a downgrade by their output price."
-        editing={editing === 'rules'}
-        actions={editButton('rules')}
-      >
-        {editing === 'rules' ? (
-          <div className="flex flex-col gap-3 px-5 pb-5">
-            {draft.rows.rules.map((rule) => (
-              <RuleEditor
-                key={rule.id}
-                rule={rule}
-                choices={choices}
-                signals={draft.rows.signals}
-                vocabulary={vocabulary}
-                canEdit={canEdit}
-                busy={busy}
-                onSave={(body) => void run(() => config.updateRule(rule.id, body))}
-                onDelete={() => void run(() => config.deleteRule(rule.id))}
-              />
-            ))}
-            {vocabulary && (
-              <NewRule
-                choices={choices}
-                signals={draft.rows.signals}
-                vocabulary={vocabulary}
-                busy={busy}
-                onCreate={(body) => void run(() => config.createRule(body))}
-              />
-            )}
-          </div>
-        ) : (
-          <RulesView rules={draft.rows.rules} reach={reach} ranks={ranks} />
-        )}
-      </Section>
-
-      <Section
-        id="routing-default"
-        title="Default"
-        description="Where every turn goes that no rule decides: an unmatched label, no label, or a classifier that did not answer. The safe choice, not the cheap one."
-        editing={editing === 'default'}
-        actions={editButton('default')}
-      >
-        {editing === 'default' ? (
-          <div className="px-5 pb-5">
-            <DefaultEditor
-              // Remounted when the saved list changes, so the field never holds
-              // one list while the row says another.
-              key={routing.defaultModels.join()}
-              models={routing.defaultModels}
-              choices={choices}
-              canEdit={canEdit}
-              busy={busy}
-              onSave={(defaultModels) => void run(() => config.updateRouting(fullRouting(routing, { defaultModels })))}
-            />
-          </div>
-        ) : (
-          <div className="border-t border-border px-5 py-3.5">
-            <ListChain models={routing.defaultModels} reach={reach} ranks={ranks} />
-          </div>
-        )}
-      </Section>
-
-      {editing === 'settings' ? (
-        // Remounted whenever the saved values change -- a save, or a pasted
-        // configuration -- so the inputs never hold one thing while the row
-        // says another.
-        <div>
-          <RoutingSettings
-            key={JSON.stringify(settingsValue(routing))}
-            routing={routing}
-            canEdit={canEdit}
-            busy={busy}
-            onDone={() => setEditing(null)}
-            onSave={(body) => void run(() => config.updateRouting(body))}
-          />
-        </div>
-      ) : (
-        <SettingsView routing={routing} actions={editButton('settings')} />
-      )}
     </div>
+  )
+}
+
+/**
+ * Said on both Signals and Routing, since an edit on either forks the template.
+ */
+function TemplateNotice({ draft }: { draft: Draft }) {
+  if (draft.routingSource !== 'template') return null
+  return (
+    <Alert tone="info">
+      This routing is the platform's default (template v{draft.templateVersion ?? '?'}), copied in unchanged.{' '}
+      <strong>The first change you make forks it</strong> — after that this organization keeps its own routing and
+      signals, and no longer picks up platform updates.
+    </Alert>
   )
 }
 
@@ -427,7 +487,9 @@ function RoutingHeader({
 }) {
   const labels = signals.filter((s) => s.method === 'llm').map((s) => s.name)
   const classifier = routing.classifierModel
-  const steps: Array<{ label: string; body: ReactNode; target?: string }> = [
+  // A step with a section below is a way to it: `target` on this page, `path`
+  // on another tab.
+  const steps: Array<{ label: string; body: ReactNode; target?: string; path?: string }> = [
     {
       label: 'A client asks',
       body: (
@@ -438,7 +500,8 @@ function RoutingHeader({
     },
     {
       label: 'Classify',
-      target: 'routing-signals',
+      // On the Signals tab, not this page.
+      path: gatewayPath('signals'),
       body: classifier ? (
         <>
           <Value plain>{classifier.split('/').pop()}</Value> labels the turn
@@ -497,13 +560,13 @@ function RoutingHeader({
           const box = 'block h-full rounded-control border border-border bg-bg/60 px-3.5 py-2.5 text-[13px]'
           return (
             <li key={step.label}>
-              {/* A step with a section below is a way to it. */}
-              {step.target ? (
+              {step.target || step.path ? (
                 <a
-                  href={`#${step.target}`}
+                  href={step.path ?? `#${step.target}`}
                   onClick={(event) => {
                     event.preventDefault()
-                    document.getElementById(step.target!)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                    if (step.path) navigate(step.path)
+                    else document.getElementById(step.target!)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
                   }}
                   className={cn(box, 'transition-colors hover:border-primary/40 hover:bg-tint-success/40')}
                 >

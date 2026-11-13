@@ -9,6 +9,7 @@
  * refusal, and no route reaches another organization's rows.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { publishSnapshot } from '@tuneloop/cp-store'
 import { as, createHarness, EXPANDED_MARKER, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 let h: Harness
@@ -64,7 +65,8 @@ async function draft(session: Session) {
     compiled: any
     routingSource: string
     activeConfigVersion: number | null
-    versions: Array<{ version: number; active: boolean }>
+    versions: Array<{ version: number; active: boolean; restorable: boolean }>
+    unpublished: string[]
   }
 }
 
@@ -651,6 +653,120 @@ describe('publishing', () => {
       payload: { version: 99 },
     })
     expect(nowhere.statusCode).toBe(404)
+  })
+})
+
+describe('what is unpublished, and restoring a version', () => {
+  const publish = (session: Session) => as(h.app, session, { method: 'POST', url: '/api/config/publish', payload: {} })
+  const rollback = (session: Session, version: number) =>
+    as(h.app, session, { method: 'POST', url: '/api/config/rollback', payload: { version } })
+  const providerKeys = async (session: Session) =>
+    ((await draft(session)).rows.providers as Array<{ providerKey: string }>).map((p) => p.providerKey)
+
+  it('names each section the draft changes from the running version, and nothing once published', async () => {
+    const org = await signup(h.app, { email: 'owner@unpublished.test', orgName: 'Unpublished Co' })
+    // Nothing published and nothing written: nothing to publish either.
+    expect((await draft(org)).unpublished).toEqual([])
+
+    await addProvider(org)
+    expect((await draft(org)).unpublished).toEqual(['providers'])
+    expect((await publish(org)).statusCode).toBe(201)
+    expect((await draft(org)).unpublished).toEqual([])
+
+    // Enabling routing seeds the signals and the classifier with the rules.
+    await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })
+    expect((await draft(org)).unpublished).toEqual(['signals', 'routing'])
+    expect((await publish(org)).statusCode).toBe(201)
+    expect((await draft(org)).unpublished).toEqual([])
+
+    // An edit undone is no change: the comparison is of what would be
+    // published, not of whether anybody pressed Save.
+    const signal = ((await draft(org)).rows.signals as any[]).find((s) => s.name === 'task_type')
+    const body = (description: string) => ({
+      name: signal.name,
+      method: signal.method,
+      description,
+      values: signal.values.map((v: any) => ({ value: v.value, description: v.description })),
+    })
+    const edit = (description: string) =>
+      as(h.app, org, { method: 'POST', url: `/api/signals/${signal.id}`, payload: body(description) })
+    expect((await edit('what the turn is for')).statusCode).toBe(200)
+    expect((await draft(org)).unpublished).toEqual(['signals'])
+    expect((await edit(signal.description)).statusCode).toBe(200)
+    expect((await draft(org)).unpublished).toEqual([])
+  })
+
+  it('counts a credential set after publishing, since the gateway only sees it in a snapshot', async () => {
+    const org = await signup(h.app, { email: 'owner@rotated.test', orgName: 'Rotated Co' })
+    const providerId = await addProvider(org)
+    expect((await publish(org)).statusCode).toBe(201)
+    const set = await as(h.app, org, {
+      method: 'POST',
+      url: `/api/providers/${providerId}/credential`,
+      payload: { kind: 'api_key', key: 'sk-rotated' },
+    })
+    expect(set.statusCode).toBe(200)
+    expect((await draft(org)).unpublished).toEqual(['providers'])
+  })
+
+  it('rolling back restores the rows that version was published from', async () => {
+    const org = await signup(h.app, { email: 'owner@restore.test', orgName: 'Restore Co' })
+    await addProvider(org, 'first')
+    expect((await publish(org)).statusCode).toBe(201)
+    await addProvider(org, 'second')
+    expect((await publish(org)).statusCode).toBe(201)
+    await addProvider(org, 'never-published')
+
+    expect((await rollback(org, 1)).statusCode).toBe(200)
+    let state = await draft(org)
+    expect(state.activeConfigVersion).toBe(1)
+    expect(await providerKeys(org)).toEqual(['first'])
+    expect(state.unpublished).toEqual([])
+
+    // Forward again, to a version rolled away from: it is still whole.
+    expect((await rollback(org, 2)).statusCode).toBe(200)
+    state = await draft(org)
+    expect(state.activeConfigVersion).toBe(2)
+    expect(await providerKeys(org)).toEqual(['first', 'second'])
+    expect(state.unpublished).toEqual([])
+  })
+
+  it('restores routing, and whether it was still the platform template', async () => {
+    const org = await signup(h.app, { email: 'owner@restore-routing.test', orgName: 'Restore Routing Co' })
+    await addProvider(org)
+    await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })
+    expect((await publish(org)).statusCode).toBe(201)
+    const before = await draft(org)
+    expect(before.routingSource).toBe('template')
+
+    // Deleting a rule forks the routing.
+    const rule = (before.rows.rules as Array<{ id: string }>)[0]!
+    expect((await as(h.app, org, { method: 'POST', url: `/api/rules/${rule.id}/delete` })).statusCode).toBe(200)
+    expect((await draft(org)).routingSource).toBe('forked')
+
+    // Rolling back to the running version is discarding the draft's changes.
+    expect((await rollback(org, 1)).statusCode).toBe(200)
+    const after = await draft(org)
+    expect(after.unpublished).toEqual([])
+    expect(after.routingSource).toBe('template')
+    expect(after.compiled).toEqual(before.compiled)
+  })
+
+  it('refuses a version it has nothing to restore from, and leaves the pointer where it was', async () => {
+    const org = await signup(h.app, { email: 'owner@untracked.test', orgName: 'Untracked Co' })
+    await addProvider(org)
+    // Written the way a version was before the control plane kept its rows.
+    await publishSnapshot(h.db, { orgId: org.orgId, compiled: { providers: [] }, publishedBy: org.userId, label: null })
+    expect((await publish(org)).statusCode).toBe(201)
+
+    const state = await draft(org)
+    expect(state.versions.map((v) => [v.version, v.restorable])).toEqual([
+      [2, true],
+      [1, false],
+    ])
+    const refused = await rollback(org, 1)
+    expect(refused.statusCode).toBe(409)
+    expect((await draft(org)).activeConfigVersion).toBe(2)
   })
 })
 

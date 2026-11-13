@@ -340,7 +340,13 @@ export interface VersionRow {
   publishedAt: string
   label: string | null
   active: boolean
+  /** Whether its rows were kept, so rolling back to it restores them. A version
+   * published before they were cannot be rolled back to. */
+  restorable: boolean
 }
+
+/** The three places a configuration is edited. */
+export type ConfigSection = 'providers' | 'signals' | 'routing'
 
 export interface Draft {
   rows: {
@@ -358,6 +364,9 @@ export interface Draft {
   activeConfigVersion: number | null
   templateVersion: number | null
   versions: VersionRow[]
+  /** The sections publishing would change, against the running version. Empty
+   * when the draft is what is running. */
+  unpublished: ConfigSection[]
 }
 
 export interface ValidationError {

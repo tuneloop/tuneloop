@@ -75,7 +75,7 @@ rows hold nothing the type fixes — no wire, base URL, billing, upstream id or 
 `aliases:` and `routing.bare_alias_fallback`. The gateway's compiler expands that into the full
 snapshot and hands it back in the report's `compiled`, and **that** is what publishing stores:
 the gateway loads snapshots without reading the catalog. The report's `aliases` is the bare-name
-table the Publish screen shows. A provider can only be stored typed (`provider_type` is `not
+table the Providers screen shows. A provider can only be stored typed (`provider_type` is `not
 null`), so "untyped is refused at publish" holds by construction here; `router publish` still
 takes an untyped file, which is what the check scripts publish.
 
@@ -147,8 +147,8 @@ rows, and the Rust side also checks each expanded model against the catalog.
 
 ## A configuration can be pasted
 
-The Providers and Routing screens both carry a paste box that takes the same YAML the gateway reads
-and `router publish --config` accepts — `providers:`, `aliases:`, `routing:`, `classifier:`, or any
+`POST /api/config/import` takes the same YAML the gateway reads and `router publish --config`
+accepts (the UI's paste box was removed in AL-255; the endpoint stays) — `providers:`, `aliases:`, `routing:`, `classifier:`, or any
 subset. `crates/core/data/example-config.yaml` is a complete typed one to copy.
 
 ```
