@@ -92,9 +92,9 @@ The Mining key itself stays; it still authenticates the mining model's calls.
 **Out of:**
 - mining session picks;
 - the sessions a study can be given by hand (AL-258);
-- **the Sessions list, by default** (AL-251). Its "Synthetic" box brings them
-  back, each with a badge giving its reason, and a link to one still opens
-  it;
+- **the Sessions list, by default** (AL-251). The page has no control for
+  them; `?synthetic=1` in its URL brings them back, each with a badge giving
+  its reason, and a link to one still opens it;
 - PR and ticket linkage, line attribution and cost per artifact (E4, E6) when
   they're built. Add this rule to `docs/session-analytics.md` under E4 so it's
   part of the plan.

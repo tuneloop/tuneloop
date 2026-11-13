@@ -9,8 +9,8 @@
  * their own sessions; the server decides that, not this page.
  *
  * Sessions that aren't developer work (a replay's own, the mining model's:
- * docs/synthetic-traffic.md) are left out unless "Synthetic" is ticked, and
- * then each carries its reason.
+ * docs/synthetic-traffic.md) are left out. `?synthetic=1`, which nothing on the
+ * page sets, brings them back, each badged with its reason.
  *
  * The drawer's contents are `sessions/drawer.ts`, a port of enterprise's,
  * which this page mounts into the frame it renders.
@@ -251,17 +251,6 @@ export function Sessions() {
               ))}
           </Select>
         ) : null}
-        <label
-          className="flex items-center gap-1.5 text-[12.5px] text-muted-fg"
-          title="Sessions that aren't developer work: replays, evals, the mining model's own calls"
-        >
-          <input
-            type="checkbox"
-            checked={filters.synthetic}
-            onChange={(e) => update({ synthetic: e.target.checked })}
-          />
-          Synthetic
-        </label>
       </div>
 
       {error ? <Alert>{error.message}</Alert> : null}
