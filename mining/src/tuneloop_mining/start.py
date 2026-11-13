@@ -275,8 +275,10 @@ def _shells(doc: Document, start: Checkout) -> list[str | None]:
             shell = rules.cwd_reset(c.result) or shell
         elif c.name == "EnterWorktree" and not c.is_error:
             entered = i.get("path")
-            if isinstance(entered, str) and entered:  # one that exists: moved into
-                shell = _absolute(entered, start.home)
+            if isinstance(entered, str) and entered:  # one that exists, a relative path from where the shell stood
+                shell = _absolute(entered, start.home) or (
+                    os.path.normpath(os.path.join(here, entered)) if here else None
+                )
             elif m := rules.WORKTREE_CREATED.search(c.result or ""):
                 shell = _absolute(m.group(1), start.home)
         elif c.name == "ExitWorktree" and not c.is_error and (c.result or "").startswith("Exited"):

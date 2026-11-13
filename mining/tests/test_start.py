@@ -648,6 +648,22 @@ def test_enter_worktree_moves_the_shell_into_its_worktree_and_exit_worktree_back
     assert (found.checkouts, found.unmirrored) == ([], ["/Users/b/secret"])
 
 
+def test_enter_worktree_into_an_existing_one_by_a_relative_path_goes_from_where_the_shell_stood(mirrors):
+    """EnterWorktree's `path` to a worktree that exists may be relative: Claude Code resolves it from the shell's
+    folder, and a relative folder after it goes from the worktree, here to another mirrored repo beside it."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call("cd /Users/b/router/crates && ls"),
+            worktree_call("EnterWorktree", "Switched to the worktree.", path="../../router-x"),
+            shell_call("git -C ../web log --oneline -1"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert [(c.repo, c.path) for c in found.checkouts] == [("acme/web", "/Users/b/web")]
+
+
 def test_a_subagents_line_starts_where_the_main_threads_shell_stands_and_moves_no_shell(mirrors):
     """Claude Code runs a subagent's line in the session's folder, where the main thread's shell stands, and throws
     its `cd`s away (`preventCwdChanges` for a call with an `agentId`: "Agent threads always have their cwd reset
