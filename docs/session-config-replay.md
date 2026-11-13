@@ -1,13 +1,17 @@
 # Session config replay
 
-Status (2026-11-09): an alternative to mining tasks and replaying them one
-model at a time.
+Status (2026-11-13): an alternative to mining tasks and replaying them one
+model at a time. Pieces 0 to 8 are built and merged, and studies have run in
+prod since 2026-11-10. Piece 9 is partly built.
 
-- Pieces 0 and 1 are built: [tierless-routing.md](tierless-routing.md) and
+- Pieces 0 and 1: [tierless-routing.md](tierless-routing.md) and
   [draft-routing-configs.md](draft-routing-configs.md).
-- Pieces 2 and 3, and piece 4 up to the run, are built as studies:
-  [studies.md](studies.md).
-- Pieces 5 to 8 are planned in [session-grading.md](session-grading.md).
+- Pieces 2 to 4, as studies: [studies.md](studies.md).
+- Pieces 5 to 8: [session-grading.md](session-grading.md).
+- Piece 9: a run's refusals show on its page, and model switches aren't
+  counted yet.
+- Not built: the open questions below that are marked later, and what
+  Decisions defers.
 
 ## Idea
 
@@ -115,30 +119,42 @@ model at a time.
 8. **Results:** a rating and cost per config, with costs from the gateway
    (model switches and cache effects included), and the chart across routes.
 9. **Run measurements:**
-   - refusals per run;
+   - refusals per run: built, as a count in the run page's Replay heading,
+     but not summed per config;
    - model switches per run, compared with the original session's online
-     switches.
+     switches: not built. A run's calls are in `requests`, tagged with its
+     id, but nothing counts its switches.
 
 ## Open questions
 
-- **Idle gaps.** The simulated user replies at once, so caches never go
-  cold, and the router may switch rarely. Compare the fresh baseline's
-  switches with the original session's.
-- **Noise floor and exposure (proposed):**
+- **Idle gaps (open).** The simulated user replies at once, so caches never
+  go cold, and the router may switch rarely. Compare the fresh baseline's
+  switches with the original session's. This waits on piece 9's switch
+  counts.
+- **Noise floor and exposure (later):**
   - run the baseline twice on some sessions and judge the two runs against
     each other;
   - record each run's share of decisions the rule changed.
 
   A rule that touches few decisions gives a small effect against the whole
   session's noise, so "no difference" at low exposure means "couldn't tell".
-- **Decision list (proposed):** extract the user's decisions once from the
-  prod transcript and grade every run against the same list. Treat each
-  decision as a constraint on the outcome, so a fix the user asked for after
-  the original's mistake doesn't penalize a candidate that never made it.
-- **Simulator log for the grader (proposed):** which decisions the simulated
-  user passed on, and which messages it skipped and why. A candidate
-  shouldn't lose points for a decision it was never told.
-- **Routing log for the grader (proposed):** the label and model behind each
-  turn, so that where a run went wrong maps to a route.
+  Neither is built: each config runs once per session. Exposure is recorded
+  only at picking, as the prod session's touched turns over its labelled
+  turns ([studies.md](studies.md), "Picking sessions"). A run's own share is
+  not recorded, so nothing shows when a candidate's runs never reach the
+  rule's model.
+- **Decision list (built, AL-212):** the user's decisions are extracted once
+  from the prod transcript at prep time, and every run is graded against the
+  same list. Each decision is a constraint on the outcome, so a fix the user
+  asked for after the original's mistake doesn't penalize a candidate that
+  never made it ([session-grading.md](session-grading.md), "The decision
+  list").
+- **Simulator log for the grader (built, AL-212):** `simulator.txt` lists
+  each of the simulated user's decisions with its reason. It explains a short
+  run but doesn't excuse one: a run that diverged still owes the whole
+  reference ([session-grading.md](session-grading.md), "Decisions").
+- **Routing log for the grader (later):** the label and model behind each
+  turn, so that where a run went wrong maps to a route. It is listed under
+  "Later" in [session-grading.md](session-grading.md).
 - **Forking at decisions (later, for cost):** run the baseline once and fork
   each config at its first differing decision, from a sandbox snapshot.

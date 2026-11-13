@@ -1,8 +1,8 @@
 # Draft routing configs
 
-Status (2026-11-09): implemented on branch `draft-routing-configs`, off
-`tierless-routing`, all five steps of the order of work below. Not merged. See
-[Implementation notes](#implementation-notes) for what the design left open.
+Status (2026-11-10): implemented, all five steps of the order of work below,
+in PR #142, merged 2026-11-10. See [Implementation
+notes](#implementation-notes) for what the design left open.
 Piece 1 of [session-config-replay.md](session-config-replay.md). It builds on
 [tierless-routing.md](tierless-routing.md), which lands first: a draft is a
 routing block in that shape.

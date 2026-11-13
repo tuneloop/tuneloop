@@ -1,12 +1,12 @@
 # Session grading
 
-Status (2026-11-10): built under AL-212, a commit per step of the order of
-work below. It covers pieces 5 to 8 of
+Status (2026-11-13): built under AL-212 (PR #150, merged 2026-11-10), a
+commit per step of the order of work below. It covers pieces 5 to 8 of
 [session-config-replay.md](session-config-replay.md) for studies
 ([studies.md](studies.md)): the grader's inputs, the session grader, the
 pairwise judge, and results. See [Implementation notes](#implementation-notes)
-for the calls made while building. Not yet run against a real gateway,
-sandbox or models.
+for the calls made while building. Studies in prod have been graded, judged
+and rated since 2026-11-11. What [Later](#later) lists is not built.
 
 Each study run is graded as a task replay's cell is, then judged pairwise
 against the other configs' runs of the same session. The two combine into one
@@ -300,6 +300,8 @@ confirmed.
 ## Later
 
 - A noise floor: the baseline run twice on some sessions.
+- Each run's exposure: the share of its decisions the rule changed. Only the
+  prod session's exposure, from picking, is recorded now.
 - A routing log for the grader and the pages: the label and model behind each
   turn, recorded on the run when it finishes.
 - Running each config more than once.

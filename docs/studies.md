@@ -1,11 +1,11 @@
 # Studies: a rule, the sessions it touches, and a run of each under each config
 
-Status (2026-11-09): built on branch `studies`, off `draft-routing-configs`.
-See [Implementation notes](#implementation-notes) for the calls the design left
-open. It covers pieces 2 and 3 of
-[session-config-replay.md](session-config-replay.md), and piece 4 up to the
-run. Grading, judging and results (pieces 5 to 8) are in
-[session-grading.md](session-grading.md), built under AL-212.
+Status (2026-11-13): built in PR #143, merged 2026-11-10, and running in prod
+since then. See [Implementation notes](#implementation-notes) for the calls
+the design left open. It covers pieces 2 to 4 of
+[session-config-replay.md](session-config-replay.md). Grading, judging and
+results (pieces 5 to 8) are in [session-grading.md](session-grading.md),
+built under AL-212.
 
 - **One action.** A study is created with a number of sessions and its run
   settings. It then picks its sessions and runs them under every config, with
@@ -946,9 +946,9 @@ Where the code decided something this design did not say.
   validator and seeded rows: the New study dialog (entries, the default,
   preview, estimate, create), the study page with picked sessions, preps and
   runs in every state, and Cancel.
-- **Not run yet:** a study against a real gateway, sandbox and models. The
-  picking, prep and run code is covered by Postgres-backed tests with scripted
-  labelling, sandboxes and harnesses. The Docker cell tests run in CI.
+- **Tests:** the picking, prep and run code is covered by Postgres-backed
+  tests with scripted labelling, sandboxes and harnesses. The Docker cell
+  tests run in CI. Studies have run in prod since 2026-11-10.
 
 ## Out of scope
 
