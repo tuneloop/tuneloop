@@ -186,7 +186,7 @@ class Model:
                     continue
                 raise
             if reply.stop_reason == "refusal":
-                raise Declined(f"{self.model} declined the request")
+                raise Declined(f"{self.model} declined the request", reply)
             return reply
 
     def ping(self) -> None:

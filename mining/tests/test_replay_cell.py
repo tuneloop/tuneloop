@@ -17,7 +17,7 @@ import psycopg
 import pytest
 
 from tuneloop_mining.llm import Answer, Unavailable, Usage
-from tuneloop_mining.messages import Declined
+from tuneloop_mining.messages import Declined, Reply
 from tuneloop_mining.replay import attachments, db, grader, harness, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import task as task_mod
@@ -184,7 +184,10 @@ class SimModel:
             if self.test.sim_cost:
                 self.test._capture(f"sim-{len(self.test.contexts)}", part, "sim-sess", self.test.sim_cost)
             if self.test.steps:
-                return Answer(self.test.steps.pop(0), Usage())
+                step = self.test.steps.pop(0)
+                if isinstance(step, Exception):  # the model declined, as `llm.Model` raises it
+                    raise step
+                return Answer(step, Usage())
             return Answer({"action": "send", "message": "use option 2", "why": "fits"}, Usage())
         return Answer({"decision": "no_access", "why": "-"}, Usage())
 
@@ -705,17 +708,6 @@ def test_a_run_cancelled_while_its_simulated_user_waits_stops_as_cancelled(conn)
     assert "grade" not in out.detail
 
 
-def test_a_simulated_user_that_declines_ends_the_run_at_once_without_waiting(conn):
-    """Only a model that was out waits: a decline is its answer, and asking again gets it again."""
-    blobs = Blobs()
-    claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, sim_down=1, sim_failure=Declined("bedrock/sim declined the request"))
-    ctx, waits = clocked(h.context())
-    out = cell_mod.run(ctx, claimed)
-    assert out.status == "error" and "declined" in out.error
-    assert waits == []
-
-
 def test_a_support_model_the_gateway_does_not_serve_is_an_error_before_any_sandbox(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
@@ -737,6 +729,90 @@ def test_a_candidate_blocked_on_its_environment_is_ended_by_the_simulated_user(c
     assert (out.status, out.stopped_reason) == ("ok", f"blocked: {why}")
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser"]
     assert [(d["action"], d["script_index"]) for d in out.detail["simulator"]] == [("blocked", 0)]
+
+
+def _image_on_the_message(conn, blobs):
+    """The seeded task, its one later message carrying an image; and the line its message ends with once sent."""
+    task = task_mod.load(conn, "o1", "tr-1")
+    sent = [{"type": "image", "media_type": "image/png", "blob": blobs.put(b"the fix")}]
+    task.host["replay"][0]["attachments"] = sent
+    return task, f"\n\n[Image: {attachments.path(sent[0])}]"
+
+
+NO_MESSAGE = object()
+
+
+@pytest.mark.parametrize(
+    "action, wrote, sent",
+    [
+        ("send", NO_MESSAGE, "use option 2"),
+        ("send", "", "use option 2"),
+        ("send", "use option two", "use option 2"),  # a copy that drifted: shortened, reworded
+        ("rewrite", "use the second one", "use the second one"),
+    ],
+)
+def test_a_send_is_the_developers_message_as_it_is_and_a_rewrite_the_simulated_users_own(conn, action, wrote, sent):
+    """For `send`, the model wrote the whole message back out, and the run sent its copy (AL-249): a long one came
+    back shortened or reworded, and a copy of a pasted thinking block once tripped Bedrock's reasoning-extraction
+    refusal. The developer's message is in hand: `send` gives none, and what a model writes there anyway is not
+    sent. A rewrite is the simulated user's own text. Either way, what the message carried goes with it."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    task, image = _image_on_the_message(conn, blobs)
+    step = {"action": action, "why": "fits", **({} if wrote is NO_MESSAGE else {"message": wrote})}
+    h = Harness(conn, blobs, steps=[step])
+    out = cell_mod.run(h.context(), claimed, task=task)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", sent + image]
+    assert [d["action"] for d in out.detail["simulator"]] == [action, "end"]
+
+
+def _declined(action: str | None = None) -> Declined:
+    """A refusal, as `llm.Model` raises it: with the decision it was writing when it stopped, if any."""
+    calls = [{"type": "tool_use", "name": "next_step", "input": {"action": action, "message": "use opt"}}]
+    return Declined("bedrock/sim declined the request", Reply(calls if action else [], "refusal", Usage()))
+
+
+def test_a_decision_the_simulated_user_declines_is_asked_again_and_the_run_goes_on(conn):
+    """e0f76b69 (the DeepSeek study, AL-249): a decision declined once errored the run after two agent runs. Three
+    other runs asked the same decision of the same message and were answered: a refusal is asked once more, at
+    once. Only a model that was out waits (AL-247)."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, steps=[_declined("send"), {"action": "send", "message": "", "why": "fits"}])
+    ctx, waits = clocked(h.context())
+    out = cell_mod.run(ctx, claimed)
+    assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
+    assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
+    assert waits == []
+
+
+def test_a_send_declined_twice_goes_out_as_it_is(conn):
+    """Declined again, a decision that was sending the message needs nothing of the model: the message goes as the
+    developer wrote it, with what it carried."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    task, image = _image_on_the_message(conn, blobs)
+    h = Harness(conn, blobs, steps=[_declined("send"), _declined("send")])
+    out = cell_mod.run(h.context(), claimed, task=task)
+    assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2" + image]
+    assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
+
+
+@pytest.mark.parametrize("writing", [None, "rewrite"])
+def test_any_other_decision_declined_twice_ends_the_run_graded_on_what_the_candidate_did(conn, writing):
+    """No answer to send, the run ends there, as a blocked one does: an error is never graded, and run again from
+    scratch the same decision may be declined again."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, steps=[_declined(), _declined(writing)])
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.error) == ("ok", None)
+    assert out.stopped_reason == "the simulated user gave no answer: bedrock/sim declined the request, twice"
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser"]
+    assert h.grader_parts == ["cell_1/grader"], "graded"
 
 
 LIMITS = {"task": cell_mod.TASK_LIMITS, "session": cell_mod.SESSION_LIMITS}

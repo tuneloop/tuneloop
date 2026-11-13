@@ -20,7 +20,10 @@ below. What changed:
   - the re-run is rendered from the candidate's own session, rebuilt from capture after each agent run
     (`router session-doc`), so every harness's reads the same way, where enterprise parsed Claude Code's
     stream-json;
-  - its model is the run's simulated-user model, asked through the gateway (`llm.Model`).
+  - its model is the run's simulated-user model, asked through the gateway (`llm.Model`);
+  - a `send` writes no message (AL-249): the user's own is in hand and goes as it is. Enterprise's model wrote it
+    back out, and a long one came back shortened or reworded; a copy of a pasted thinking block once tripped
+    Bedrock's reasoning-extraction refusal. A declined decision is asked once more (`next_step`).
 
 Each decision sees:
   - the original session up to the message being considered: what the user had seen
@@ -46,6 +49,7 @@ from __future__ import annotations
 
 import json
 
+from ..messages import Declined
 from ..session import attachments, strip_reminders
 from .history import _calls_by_block, _content_text, _result_text, is_real_user_event
 
@@ -53,7 +57,7 @@ SYSTEM = """You play the user in a replay of a coding session. Another coding ag
 
 You get the original session up to that message (what the user had seen when they wrote it), everything that has happened in the re-run so far, and the message itself. After the session before the task, the two sessions come interleaved, block by block: each block is headed either ORIGINAL SESSION (one of the user's messages and what the original agent did after it) or RE-RUN (a message sent to the candidate and what the candidate did). The original agent speaks as AGENT, the candidate as CANDIDATE. Read each session in its own order, and never take what one agent did for the other's. A long session's oldest blocks come in brief (each tool call by its name and the start of its input, without its result), and the very oldest may be left out.
 
-- send: the message fits the re-run as it is.
+- send: the message fits the re-run as it is. It goes as the user wrote it: write no message.
 - rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for.
 - skip: the message no longer applies to the re-run (it corrects something the candidate did not do, or asks for something the candidate already did), or it is housekeeping the replay leaves out (commit, push, open a PR, deploy, run it locally).
 - answer: the candidate stopped to ask the user something that this message does not answer. Answer only from what the user said or decided earlier in the original session; if that does not settle it, say "use your judgment". So too when the candidate found something missing or broken, proposes one or more ways forward and asks which to take: say "use your judgment" unless the user's words settle it, and never choose for the user. The message stays for your next decision. A candidate that finished what the user asked and only suggests next steps or offers to do more (further changes, commit, push, open a PR, deploy, run it live), asking whether to, has nothing to answer: decide on the message, or end when none remains.
@@ -68,10 +72,13 @@ TOOL = {
     "input_schema": {
         "type": "object",
         "additionalProperties": False,
-        "required": ["action", "message", "why"],
+        "required": ["action", "why"],
         "properties": {
             "action": {"type": "string", "enum": ["send", "rewrite", "skip", "answer", "blocked", "end"]},
-            "message": {"type": "string", "description": "The text to send (empty for skip, blocked and end)."},
+            "message": {
+                "type": "string",
+                "description": "The text to send, for rewrite and answer (none for send, skip, blocked and end).",
+            },
             "why": {"type": "string"},
         },
     },
@@ -312,7 +319,9 @@ def before_block(before_task: str) -> str:
 def next_step(model, before_task: str, blocks: list[str], current: dict | None, remaining: int) -> dict:
     """The decision. `blocks`: the original session up to the message being considered and the re-run so far, as
     the cell's `Shown` interleaves them; `current`: the message ({user, answers}), or None when all have been sent
-    or skipped; `remaining`: how many messages come after it."""
+    or skipped; `remaining`: how many messages come after it. A `send` carries `current`'s text, whatever the
+    model wrote. A declined decision is asked once more: the refusal is the provider's classifier, which the same
+    decision passed in other runs. Declined again, one that was sending the message sends it; any other raises."""
     if current:
         answers = "".join(
             f"\n(with it, the user answered: {a.get('question')} -> {a.get('answer')!r})"
@@ -339,14 +348,36 @@ def next_step(model, before_task: str, blocks: list[str], current: dict | None, 
     # entry the next decision reads back.
     context = [before_block(before_task), *(blocks or ["(nothing yet)"])]
     marks = sorted({0, 1, len(context) - 1})
-    res = model.structured(
-        SYSTEM,
-        context,
-        f"{now}\n\nCall next_step.",
-        TOOL,
-        effort="low",
-        max_tokens=8000,
-        marks=marks,
-        hour=frozenset(marks),
-    )
-    return res.data
+    for asked in range(2):
+        try:
+            step = model.structured(
+                SYSTEM,
+                context,
+                f"{now}\n\nCall next_step.",
+                TOOL,
+                effort="low",
+                max_tokens=8000,
+                marks=marks,
+                hour=frozenset(marks),
+            ).data
+            break
+        except Declined as e:
+            if not asked:
+                continue
+            if current and _deciding(e) == "send":
+                return {
+                    "action": "send",
+                    "message": current.get("user") or "",
+                    "why": f"{e}, twice, while sending it: sent as it is",
+                }
+            raise Declined(f"{e}, twice", e.reply) from e
+    if step.get("action") == "send" and current:
+        step = {**step, "message": current.get("user") or ""}
+    return step
+
+
+def _deciding(declined: Declined) -> str | None:
+    """The action of the decision a refusal stopped in, if it had got that far."""
+    blocks = declined.reply.blocks if declined.reply else []
+    call = next((b for b in blocks if b.get("type") == "tool_use" and b.get("name") == TOOL["name"]), None)
+    return ((call or {}).get("input") or {}).get("action")

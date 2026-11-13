@@ -202,7 +202,7 @@ def test_a_session_runs_from_its_start_one_agent_run_per_user_turn(conn):  # noq
     assert (status, stopped) == ("ok", "the simulated user ended")
     assert float(agent_cost) == pytest.approx(0.5 * len(runs))
     # The scripted simulated user sends its own words for each of the script's messages.
-    assert [r["message"] for r in detail["runs"]] == ["add a parser", *["use option 2"] * len(LATER)]
+    assert [r["message"] for r in detail["runs"]] == ["add a parser", *LATER], "each sent as the developer wrote it"
     assert [d["script_index"] for d in detail["simulator"] if d["action"] == "send"] == list(range(len(LATER)))
     assert "history" not in detail, "it starts where the session did"
     assert conn.execute("select count(*) from replay_task_prep where task_id = 'ses:s1'").fetchone()[0] == 1
@@ -225,7 +225,7 @@ def test_a_run_is_graded_against_its_sessions_reference_and_decisions_after_the_
     assert sb.files["/grader/patches/patch-1.patch"].decode() == OTHER_PATCH, "every place the candidate changed"
     assert json.loads(sb.files["/grader/decisions.json"]) == DECISIONS
     assert sb.files["/grader/session.txt"].decode().startswith("[turn 1] USER: add a parser")
-    assert "use option 2" in sb.files["/grader/simulator.txt"].decode()
+    assert "and now step 1" in sb.files["/grader/simulator.txt"].decode()
 
     got, verdict, checks, detail, grade_cost, replay_cost = conn.execute(
         "select score, verdict, checks, detail, grade_cost_usd, replay_cost_usd from study_runs where id = 'srun_1'"

@@ -490,8 +490,11 @@ stream, ended four runs in errors and left one ungraded.
   the run. The run keeps its sandbox, renews its lease every minute and asks
   again, for up to 30 minutes (`cell.SIM_WAIT_S`). A cancel seen at a
   renewal stops it. After 30 minutes the run ends in an error, as before. A
-  decline, or a reply without its tool call, still ends the run at once:
-  asking again gets the same answer.
+  reply without its tool call still ends the run at once, in an error.
+- A declined decision isn't waited on either: it is asked once more at once,
+  since other runs were answered the same decision (AL-249). Declined again,
+  a decision that was sending the message sends it as it is, and any other
+  ends the run, graded on what the candidate did, as a blocked one is.
 - The run isn't handed back to the queue instead. A run's calls are tagged
   `<id>/<part>`, with no attempt in the tag, so a second attempt would read
   the first's session as its own: its re-run, its grade, its spend. A rerun
