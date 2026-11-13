@@ -1617,13 +1617,12 @@ impl Encoder {
         }
     }
 
-    /// Why the translated stream failed, if it did. Only the readers into
-    /// Anthropic tell a failure apart from an answer so far.
+    /// Why the translated stream failed, if it did.
     pub fn failure(&self) -> Option<&StreamFailure> {
         match self {
-            Encoder::ChatToAnthropic(e) => e.failure(),
+            Encoder::ToResponses(e) | Encoder::ChatToResponses(e) => e.failure(),
             Encoder::ToAnthropic(e) => e.failure(),
-            _ => None,
+            Encoder::ChatToAnthropic(e) => e.failure(),
         }
     }
 }
@@ -1899,6 +1898,19 @@ impl StreamFailure {
         }
     }
 
+    /// A stream the upstream marked failed without an error to say why: a
+    /// finish reason of "error", or a `response.failed` with no error object.
+    /// `how` is the marker, as the message names it.
+    fn unexplained(model: &str, how: &str) -> Self {
+        Self {
+            kind: "overloaded_error",
+            message: format!("{model} ended the response with {how}"),
+            error_kind: "upstream_stream_error",
+            // Failed, and said no more: the 500 an unexplained failure is.
+            status: 500,
+        }
+    }
+
     /// A stream that ended before any chunk said why it stopped. `missing` is
     /// what an answer on that wire would have carried: `finish_reason`, or a
     /// terminal Responses event.
@@ -2009,16 +2021,10 @@ impl ChatEncoder {
             // Some providers end a failed generation with a finish reason of
             // "error" and no error object. That is a failure too, not a stop.
             if reason == "error" {
-                self.failure.get_or_insert(StreamFailure {
-                    kind: "overloaded_error",
-                    message: format!(
-                        "{} ended the response with finish_reason \"error\"",
-                        self.model
-                    ),
-                    error_kind: "upstream_stream_error",
-                    // Failed, and said no more: the 500 an unexplained failure is.
-                    status: 500,
-                });
+                self.failure.get_or_insert(StreamFailure::unexplained(
+                    &self.model,
+                    "finish_reason \"error\"",
+                ));
                 return out;
             }
             self.stop_reason = Some(
@@ -2313,6 +2319,13 @@ impl ChatEncoder {
 ///   thinking blocks, and there is nothing to carry back. If that changes, the
 ///   blocks would need wrapping so Codex can replay them — see the notes on
 ///   `encrypted_content` in `docs/litellm-notes.md`.
+///
+/// And, as for [`ChatEncoder`], **an error inside the stream fails the
+/// response**: Anthropic's `error` event, or a chat `error` chunk or finish
+/// reason, ends it in `response.failed`. Dropped, it ended in
+/// `response.completed` with nothing in it, which Codex took as the turn's
+/// end: Bedrock overloaded on an Opus call, and a review stopped mid-way.
+/// See [`StreamFailure`].
 pub struct ResponsesEncoder {
     /// How the request declared its tools. An upstream's tool call says none
     /// of it -- freeform or function, which namespace, a search -- and each is
@@ -2335,6 +2348,8 @@ pub struct ResponsesEncoder {
     chat_tools: std::collections::BTreeMap<u64, ToolIdentity>,
     /// The slot the last chat tool-call delta landed in.
     last_chat_tool_slot: Option<u64>,
+    /// Set when the upstream reported an error inside the stream.
+    failure: Option<StreamFailure>,
 }
 
 enum OpenItem {
@@ -2391,7 +2406,13 @@ impl ResponsesEncoder {
             stop_reason: None,
             started: false,
             finished: false,
+            failure: None,
         }
+    }
+
+    /// Why the stream failed, once it has; `None` for a stream that answered.
+    pub fn failure(&self) -> Option<&StreamFailure> {
+        self.failure.as_ref()
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -2432,6 +2453,11 @@ impl ResponsesEncoder {
     /// produces. An event we do not map produces nothing rather than an error —
     /// the raw Anthropic bytes are what capture stores, so nothing is lost.
     pub fn push(&mut self, event: &Value) -> Vec<u8> {
+        // The terminal frames have gone out — an answer's or a failure's — and
+        // nothing may follow them.
+        if self.finished {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         match event.get("type").and_then(Value::as_str).unwrap_or("") {
             "message_start" => {
@@ -2459,6 +2485,14 @@ impl ResponsesEncoder {
                 }
             }
             "message_stop" => out.extend(self.finish()),
+            // Anthropic's word that the stream failed after its 200, the cause
+            // in `error`. It ends the stream: no `message_stop` follows.
+            "error" => {
+                let error = event.get("error").filter(|e| !e.is_null()).unwrap_or(event);
+                self.failure
+                    .get_or_insert_with(|| StreamFailure::from_error(error));
+                out.extend(self.finish());
+            }
             _ => {}
         }
         out
@@ -2587,10 +2621,20 @@ impl ResponsesEncoder {
     /// hop would drop whatever Anthropic has no word for while making this pair
     /// answerable to a neighbouring adapter's edits.
     pub fn push_chat(&mut self, chunk: &Value) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
         let mut out = self.start_chat();
 
         if let Some(usage) = chunk.get("usage") {
             self.absorb_chat_usage(usage);
+        }
+
+        // An error chunk carries no `choices`; see `StreamFailure::from_chunk`.
+        if let Some(failure) = StreamFailure::from_chunk(chunk) {
+            self.failure.get_or_insert(failure);
+            out.extend(self.finish());
+            return out;
         }
 
         let Some(choice) = chunk.pointer("/choices/0") else {
@@ -2613,6 +2657,15 @@ impl ResponsesEncoder {
         }
 
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            // A failure that gave no error object, as `ChatEncoder` reads it.
+            if reason == "error" {
+                self.failure.get_or_insert(StreamFailure::unexplained(
+                    &self.model,
+                    "finish_reason \"error\"",
+                ));
+                out.extend(self.finish());
+                return out;
+            }
             // Stated in Anthropic's vocabulary because `finish()` reads it
             // there; the envelope turns it back into an OpenAI status.
             self.stop_reason = Some(
@@ -2961,6 +3014,22 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         self.finished = true;
+
+        // A failed stream ends in `response.failed`, which Codex retries, not
+        // in `response.completed`, which it reads as the turn's end. The item
+        // it cut short stays open: Codex records an item at
+        // `output_item.done`, and runs a tool call there.
+        if let Some(failure) = &self.failure {
+            let mut response = self.envelope("failed");
+            // A string `code` Codex has no rule for is retried with backoff.
+            // `server_is_overloaded` would not be: over SSE, with no
+            // Retry-After, Codex treats it as terminal.
+            response["error"] = json!({"code": failure.kind, "message": failure.message});
+            self.pending_text.clear();
+            let mut out = self.frame("response.failed", json!({"response": response}));
+            out.extend_from_slice(b"data: [DONE]\n\n");
+            return out;
+        }
 
         // The Anthropic reader closes an item on `content_block_stop`; the chat
         // reader has no such event, so a tool call's buffered arguments would
@@ -6523,6 +6592,214 @@ mod tests {
         assert!(enc.finish().is_empty(), "the client must not be told twice");
     }
 
+    /// Feed Anthropic events, then end the body; the frames and the encoder.
+    fn encode_keeping(events: &[&str]) -> (String, ResponsesEncoder) {
+        let mut enc = ResponsesEncoder::new("claude-opus-5-5", "resp_x".into(), 0, &codex_tools());
+        let mut out = Vec::new();
+        for raw in events {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        (String::from_utf8(out).unwrap(), enc)
+    }
+
+    /// The call that ended a Codex review mid-sentence (AL-248): Bedrock
+    /// started an Opus turn, opened an empty thinking block, and said it was
+    /// overloaded. Told as `response.completed`, Codex took the empty answer
+    /// as the end of its turn; as `response.failed` it retries.
+    #[test]
+    fn an_anthropic_error_event_fails_the_response() {
+        let (sse, enc) = encode_keeping(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":3}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        ]);
+
+        assert_eq!(
+            events_in(&sse),
+            vec![
+                "response.created",
+                "response.in_progress",
+                "response.failed"
+            ]
+        );
+        let failed = payloads(&sse).pop().unwrap();
+        assert_eq!(failed["response"]["status"], "failed");
+        assert_eq!(failed["response"]["id"], "resp_x");
+        assert_eq!(
+            failed["response"]["error"],
+            json!({"code": "overloaded_error", "message": "Overloaded"})
+        );
+        assert_eq!(
+            enc.failure(),
+            Some(&StreamFailure {
+                kind: "overloaded_error",
+                message: "Overloaded".into(),
+                error_kind: "upstream_stream_error",
+                status: 503,
+            })
+        );
+    }
+
+    /// Codex records an item, and runs a tool call, at `output_item.done`.
+    /// A block the error cut short is not done, so it is never closed.
+    #[test]
+    fn a_failure_closes_no_item_it_cut_short() {
+        for open in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"exec","input":{}}}"#,
+        ] {
+            let (sse, _) = encode_keeping(&[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}}"#,
+                open,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Tests pass"}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"git dif"}}"#,
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            ]);
+            let events = events_in(&sse);
+            assert_eq!(events.last().unwrap(), "response.failed", "{sse}");
+            for done in [
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.custom_tool_call_input.done",
+                "response.output_item.done",
+            ] {
+                assert!(!events.iter().any(|e| e == done), "{done}: {sse}");
+            }
+        }
+    }
+
+    /// Codex drops a stored failure when a `response.completed` follows it,
+    /// so nothing may: not the upstream's own end, nor the end of the body.
+    #[test]
+    fn nothing_follows_a_failure() {
+        let mut enc = ResponsesEncoder::new("m", "resp_x".into(), 0, &ClientTools::default());
+        let push = |enc: &mut ResponsesEncoder, raw: &str| {
+            enc.push(&serde_json::from_str::<Value>(raw).unwrap())
+        };
+        push(&mut enc, r#"{"type":"message_start","message":{}}"#);
+        let failed = push(
+            &mut enc,
+            r#"{"type":"error","error":{"type":"api_error","message":"Internal server error"}}"#,
+        );
+        assert!(String::from_utf8(failed)
+            .unwrap()
+            .contains("response.failed"));
+        for raw in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"an echo"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            assert!(push(&mut enc, raw).is_empty(), "{raw}");
+        }
+        assert!(enc.finish().is_empty());
+        assert_eq!(
+            enc.failure().map(|f| f.message.as_str()),
+            Some("Internal server error"),
+            "the first error is the cause"
+        );
+    }
+
+    /// An answer is not a failure, however it stopped.
+    #[test]
+    fn an_answered_stream_reports_no_failure() {
+        for (stop, terminal) in [
+            ("end_turn", "response.completed"),
+            ("tool_use", "response.completed"),
+            ("max_tokens", "response.incomplete"),
+        ] {
+            let (sse, enc) = encode_keeping(&[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+                &format!(
+                    r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop}"}},"usage":{{"output_tokens":9}}}}"#
+                ),
+                r#"{"type":"message_stop"}"#,
+            ]);
+            assert_eq!(events_in(&sse).last().unwrap(), terminal, "{stop}");
+            assert_eq!(enc.failure(), None, "{stop}");
+        }
+    }
+
+    /// The chat reader into Responses has the same two ways to fail as
+    /// [`ChatEncoder`]: an `error` chunk, which has no `choices` to read, and a
+    /// finish reason of "error".
+    #[test]
+    fn a_chat_stream_that_fails_fails_the_response() {
+        for (chunks, says) in [
+            (
+                [
+                    r#"{"choices":[{"delta":{"content":"Hel"}}]}"#,
+                    r#"{"error":{"message":"Service Unavailable","type":"server_error","code":503}}"#,
+                ],
+                "Service Unavailable",
+            ),
+            (
+                [
+                    r#"{"choices":[{"delta":{"content":"Hel"}}]}"#,
+                    r#"{"choices":[{"finish_reason":"error","delta":{}}]}"#,
+                ],
+                r#"glm-5.3 ended the response with finish_reason \"error\""#,
+            ),
+        ] {
+            let mut enc =
+                ResponsesEncoder::new("glm-5.3", "resp_x".into(), 0, &ClientTools::default());
+            let mut out = Vec::new();
+            for raw in chunks {
+                out.extend(enc.push_chat(&serde_json::from_str::<Value>(raw).unwrap()));
+            }
+            out.extend(
+                enc.push_chat(
+                    &serde_json::from_str::<Value>(
+                        r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+                    )
+                    .unwrap(),
+                ),
+            );
+            out.extend(enc.finish());
+            let sse = String::from_utf8(out).unwrap();
+            let events = events_in(&sse);
+            assert_eq!(events.last().unwrap(), "response.failed", "{sse}");
+            assert!(!events.iter().any(|e| e == "response.completed"), "{sse}");
+            assert!(
+                !events.iter().any(|e| e == "response.output_item.done"),
+                "{sse}"
+            );
+            assert!(sse.contains(says), "{sse}");
+            assert_eq!(
+                enc.failure().map(|f| (f.kind, f.error_kind)),
+                Some(("overloaded_error", "upstream_stream_error"))
+            );
+        }
+    }
+
+    /// The gateway records a stream's failure through [`Encoder::failure`],
+    /// whichever reader fed the Responses writer.
+    #[test]
+    fn the_encoder_reports_a_responses_failure() {
+        let upstream = Upstream::new("bedrock", "claude-opus-5-5");
+        for wire in [Wire::AnthropicMessages, Wire::OpenaiChatCompletions] {
+            let mut enc = Encoder::for_conversion(
+                Translation::new(Wire::OpenaiResponses, wire),
+                "m",
+                "x".into(),
+                0,
+                &ClientTools::default(),
+                &upstream,
+            )
+            .unwrap();
+            let error = match wire {
+                Wire::AnthropicMessages => {
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+                }
+                _ => r#"{"error":{"message":"Overloaded","type":"overloaded"}}"#,
+            };
+            enc.push(&serde_json::from_str::<Value>(error).unwrap());
+            enc.finish();
+            assert_eq!(enc.failure().map(|f| f.status), Some(503), "{wire:?}");
+        }
+    }
+
     #[test]
     fn sequence_numbers_are_strictly_increasing() {
         let sse = encode(&[
@@ -8202,15 +8479,8 @@ impl AnthropicEncoder {
                     .pointer("/response/error")
                     .filter(|e| !e.is_null())
                     .map(StreamFailure::from_error)
-                    .unwrap_or_else(|| StreamFailure {
-                        kind: "overloaded_error",
-                        message: format!(
-                            "{} ended the response with status \"failed\"",
-                            self.model
-                        ),
-                        error_kind: "upstream_stream_error",
-                        // Failed, and said no more: the 500 an unexplained failure is.
-                        status: 500,
+                    .unwrap_or_else(|| {
+                        StreamFailure::unexplained(&self.model, "status \"failed\"")
                     });
                 self.failure.get_or_insert(failure);
                 self.finish()
