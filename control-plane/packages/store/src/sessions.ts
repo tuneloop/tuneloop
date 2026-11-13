@@ -16,6 +16,7 @@
  */
 import { gunzipSync } from 'node:zlib'
 import type { DB } from './db'
+import { HARNESSES } from './replay'
 import {
   buildTranscript,
   fileChanges,
@@ -59,6 +60,8 @@ export interface SessionListOptions {
   ownerId?: string
   /** A substring of the title or the first prompt, matched literally and without case. */
   q?: string
+  /** Only sessions a study can run (`RUNNABLE`), for the New study dialog to choose from. */
+  runnable?: boolean
   limit?: number
   /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
   before?: { startedAt: Date; id: string }
@@ -82,7 +85,14 @@ const COLUMNS = `s.session_id AS id, ${sessionTitle('s')} AS title, s.first_prom
                  u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail"`
 
 /** Only sessions the rebuild has written a document for. */
-const REBUILT = `EXISTS (SELECT 1 FROM session_blobs b WHERE b.org_id = s.org_id AND b.session_id = s.session_id)`
+export const REBUILT = `EXISTS (SELECT 1 FROM session_blobs b WHERE b.org_id = s.org_id AND b.session_id = s.session_id)`
+
+/**
+ * Sessions a study can run, `REBUILT` besides: a developer's, not a replay's
+ * own (`synthetic`), in a harness replay runs. Those `tr_mineable_sessions`
+ * picks from, anywhere in time.
+ */
+const RUNNABLE = `s.synthetic IS NULL AND s.source = ANY('{${HARNESSES.join(',')}}'::text[])`
 
 interface ListRow {
   id: string
@@ -138,6 +148,7 @@ export async function listSessions(
   if (options.from) where.push(`s.started_at >= ${bind(options.from)}`)
   if (options.to) where.push(`s.started_at < ${bind(options.to)}`)
   if (options.ownerId) where.push(`k.user_id = ${bind(options.ownerId)}`)
+  if (options.runnable) where.push(RUNNABLE)
   if (options.q) {
     const q = bind(literal(options.q))
     where.push(`(${sessionTitle('s')} ILIKE '%' || ${q} || '%' OR s.first_prompt ILIKE '%' || ${q} || '%')`)

@@ -41,6 +41,7 @@ class Study:
     baseline_model: str | None
     # Its candidate configs' drafts: what a turn is compared with the baseline on.
     candidates: list[str]
+    # How many to keep at random, besides the sessions it was given by hand (AL-258).
     sessions_wanted: int
     since: datetime | None
     until: datetime | None
@@ -129,23 +130,32 @@ returning session_id
 """
 
 
-def pick_sessions(conn, st: Study, limit: int) -> list[str]:
-    """Up to `limit` sessions to label next: those an earlier attempt picked
-    and did not label first, else new ones at random from its range
-    (`tr_mineable_sessions`: rebuilt, not synthetic) in a harness replay
+@dataclass
+class Picked:
+    session_id: str
+    # Given by hand when the study was made (AL-258), not picked at random.
+    chosen: bool
+
+
+def pick_sessions(conn, st: Study, limit: int, more: bool = True) -> list[Picked]:
+    """Up to `limit` sessions to label next: those it was given by hand and
+    has not labelled, first; then, while it wants `more` at random, those an
+    earlier attempt picked and did not label, else new ones at random from its
+    range (`tr_mineable_sessions`: rebuilt, not synthetic) in a harness replay
     runs. A session is never picked twice."""
     in_hand = conn.execute(
-        "select session_id from study_sessions where org_id = %s and study_id = %s and labelled_at is null "
-        "order by picked_at, session_id limit %s",
-        (st.org_id, st.id, limit),
+        "select session_id, chosen from study_sessions "
+        "where org_id = %s and study_id = %s and labelled_at is null and (chosen or %s) "
+        "order by chosen desc, picked_at, session_id limit %s",
+        (st.org_id, st.id, more, limit),
     ).fetchall()
-    if in_hand:
-        return [r[0] for r in in_hand]
+    if in_hand or not more:
+        return [Picked(*r) for r in in_hand]
     rows = conn.execute(
         _PICK,
         {"org": st.org_id, "id": st.id, "since": st.since, "until": st.until, "harnesses": HARNESSES, "limit": limit},
     ).fetchall()
-    return [r[0] for r in rows]
+    return [Picked(r[0], False) for r in rows]
 
 
 _RECORD = """
@@ -248,34 +258,50 @@ def record_session(
     return True
 
 
-def kept_count(conn, st: Study) -> int:
+def kept_count(conn, st: Study, chosen: bool | None = None) -> int:
+    """Its kept sessions: all of them, or only those given by hand
+    (`chosen=True`) or picked at random (`chosen=False`)."""
     return conn.execute(
-        "select count(*) from study_sessions where org_id = %s and study_id = %s and kept",
-        (st.org_id, st.id),
+        "select count(*) from study_sessions where org_id = %s and study_id = %s and kept "
+        "and (%s::boolean is null or chosen = %s::boolean)",
+        (st.org_id, st.id, chosen, chosen),
     ).fetchone()[0]
 
 
 def unpick(conn, st: Study) -> None:
-    """Hand back what was picked and never labelled: the study had its
-    sessions before it got to them, and they were never looked at."""
+    """Hand back what was picked at random and never labelled: the study had
+    its sessions before it got to them, and they were never looked at."""
     conn.execute(
-        "delete from study_sessions where org_id = %s and study_id = %s and labelled_at is null",
+        "delete from study_sessions where org_id = %s and study_id = %s and labelled_at is null and not chosen",
         (st.org_id, st.id),
     )
 
 
 def finish_picking(conn, st: Study) -> bool:
     """The study has its sessions, or its range ran out: `running`, saying
-    how short it came when it did, or `failed` with none kept. False when the
-    lease had lapsed."""
+    how short of its random ones it came when it did, or `failed` with none
+    kept. False when the lease had lapsed."""
     n = kept_count(conn, st)
+    given = conn.execute(
+        "select count(*) from study_sessions where org_id = %s and study_id = %s and chosen",
+        (st.org_id, st.id),
+    ).fetchone()[0]
     if n == 0:
-        status, short, error = "failed", None, "no session in its range is touched by its rule and could be run"
+        status, short = "failed", None
+        error = (
+            "no session in its range is touched by its rule and could be run"
+            if not given
+            else "none of the sessions it was given could be run"
+            if not st.sessions_wanted
+            else "none of the sessions it was given could be run, and no session in its range is touched by its rule"
+        )
     else:
         status, error = "running", None
+        random = kept_count(conn, st, chosen=False)
         short = (
-            f"{n} of {st.sessions_wanted}: its range has no more sessions its rule touches"
-            if n < st.sessions_wanted
+            f"{random} of {st.sessions_wanted}{' at random' if given else ''}: "
+            "its range has no more sessions its rule touches"
+            if random < st.sessions_wanted
             else None
         )
     row = conn.execute(

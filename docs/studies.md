@@ -7,9 +7,9 @@ the design left open. It covers pieces 2 to 4 of
 results (pieces 5 to 8) are in [session-grading.md](session-grading.md),
 built under AL-212.
 
-- **One action.** A study is created with a number of sessions and its run
-  settings. It then picks its sessions and runs them under every config, with
-  no second step.
+- **One action.** A study is created with its sessions (chosen by hand, a
+  number to pick at random, or both) and its run settings. It then picks its
+  sessions and runs them under every config, with no second step.
 - **Built on drafts.** Every config is a routing draft
   ([draft-routing-configs.md](draft-routing-configs.md)).
 - **A shorter pipeline.** Runs go session snapshot → harness layer → run.
@@ -31,9 +31,12 @@ built under AL-212.
   baseline runs, `{default: [models], rules: [{match, models}]}`. It is the
   published routing's unless the study gives its own, for instance with
   subscription models swapped for Bedrock ones. The configs don't use it.
-- **Sessions:** how many, and a range on session start. The study picks them:
+- **Sessions:** those chosen by hand (AL-258), and how many more to pick at
+  random, with a range on session start. The study picks the random ones:
   sessions in the range that the rule touches. There are no signal filters,
-  since the rule decides which sessions it touches.
+  since the rule decides which sessions it touches. A chosen session runs
+  wherever it started, touched or not ("Sessions chosen by hand"). Either
+  part may be empty, not both.
 - **Run settings:** the simulated user's, the environment agent's and the
   grader's models, and how many runs go at once. They are the Run models
   dialog's, without effort.
@@ -118,7 +121,8 @@ built under AL-212.
 The mining worker claims a `selecting` study with a lease, as it claims a
 dataset, and works through it a few sessions at a time:
 
-1. **Pick** sessions at random from `tr_mineable_sessions(org, since, until)`
+1. **Pick** the sessions it was given by hand first, then sessions at random
+   from `tr_mineable_sessions(org, since, until)`
    (`migrations/042_dataset_filters.sql:35`): session start in the range,
    rebuilt, and not synthetic. Only sessions whose `source` is a harness that
    replay runs are picked (`claude-code`, `codex`, `opencode`, `pi`), and none
@@ -143,8 +147,10 @@ dataset, and works through it a few sessions at a time:
    kept on its row.
 4. **Queue its runs** at once, one per config. Runs start while picking goes
    on.
-5. **Stop** at N kept sessions. If the range runs out first, the shortfall is
-   stated (`short_reason`), or the study fails if it kept none.
+5. **Stop** once every chosen session is labelled and N random ones are
+   kept. If the range runs out first, the shortfall is stated
+   (`short_reason`, "2 of 5 at random: …" when it has chosen ones too), or
+   the study fails if it kept none.
 
 Notes:
 
@@ -168,6 +174,36 @@ Notes:
 - **An organization that can't be labelled** (`router labels` answers
   `refused`) fails the study with the reason. The dialog checks for this
   first, so it only happens when a publish lands after creation.
+
+### Sessions chosen by hand
+
+AL-258: a study can be given sessions besides, or instead of, those it picks
+at random. The user's calls (2026-11-13): chosen sessions plus N at random,
+N possibly 0; a chosen session the rule doesn't touch is run anyway; they are
+chosen from a search list in the dialog.
+
+- **Written with the study** (`createStudy`), in the same transaction: a
+  `study_sessions` row each, `chosen` (migration 057) and unlabelled, as a
+  random pick is before it is labelled. `studies.sessions_wanted` is the
+  random ones alone, so it may be 0 (057 relaxes its check). Before 057 a
+  study had no chosen sessions, so the old rows read the same.
+- **Refused when a study can't run one,** with a 400 that names each and why:
+  no such session (another organization's included), not rebuilt yet, a
+  replay's own (`synthetic`), or run in a harness replay doesn't run. These
+  are `tr_mineable_sessions`' conditions and the harness check, without the
+  range. Nothing is written.
+- **Anywhere in time.** The range is the random picks' alone.
+- **Labelled first** (`db.pick_sessions` hands back unlabelled chosen rows
+  before anything else), so the classifier and `--drafts` see them as they
+  see a random pick, and their exposure is recorded.
+- **Kept touched or not.** Only a start that won't resolve (`no_start`)
+  drops one, since then it can't run. An untouched one runs every config the
+  same way as the baseline, which costs runs and shows as 0 touched turns.
+- **Counted in the limits:** (chosen + random) × configs is at most 1,000
+  runs.
+- **The read's `sessionsWanted`** is chosen + random, so "kept / wanted"
+  still reads as before; `sessionsChosen` is the chosen count, and each kept
+  session says whether it was chosen.
 
 ## From a kept session to its runs
 
@@ -585,9 +621,11 @@ naming the study when it isn't the run's own.
 
 The dialog shows it before anything is made:
 
-- **Agents:** the mean `cost_usd` of the sessions that could be picked (in
-  the range and in a replayable harness), × sessions × configs (the baseline
-  included).
+- **Agents:** a mean session cost × sessions × configs (the baseline
+  included). The mean weighs the chosen sessions at their own `cost_usd` and
+  the random ones at the mean of those that could be picked (in the range and
+  in a replayable harness): `meanSessionCost` in `study-rule.ts`, which the
+  study page uses too until a session is kept.
 - **Support agents and grading:** the organization's means per cell from
   replay so far (`planningOf`, `replay.ts:183`), × runs. When it has no
   replays yet, the tile says so.
@@ -636,6 +674,8 @@ rows and the mining service works them. The migration is
   at. A row that reuses another study's run is `reused` and names it in
   `reuses` ("Reusing runs"). 056 also added `studies.force` and
   `study_configs.identity`.
+- **057** adds `study_sessions.chosen` and lets `studies.sessions_wanted` be
+  0 ("Sessions chosen by hand").
 
 ## Control plane
 
@@ -656,15 +696,17 @@ Every query is scoped by organization. Making and cancelling a study need
   - `unready`, a sentence or null: nothing published, no routing, no
     classifier, no working Mining key, or no sandbox setup (`unreadyFor`).
 - **`POST /api/studies`** takes
-  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, since, until, settings}`
+  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings}`
   and answers 201 with `{study}`. `base` is the lists a current-routing
-  baseline runs; without it, the published routing's.
+  baseline runs; without it, the published routing's. `sessions` is how many
+  to pick at random (0 or more), and `chosen` the session ids chosen by hand.
   - It is a **400** when the body is malformed, when an entry's `match` fails
     `checkFilters` (`datasets.ts:377`: an `llm` signal takes only its
     declared values, and a header signal printable text), when the rule has
     no Everything else, when a model is not offered, when a list a run routes
     on names a model the Mining key can't be served, when `base` comes with a
-    one-model baseline, or when a limit is passed.
+    one-model baseline, when it asks for no sessions at all, when a chosen
+    session is one a study can't run, or when a limit is passed.
   - It is a **409** for an organization that is `unready`.
   - It is a **422** with the validator's errors, naming the combination
     refused.
@@ -678,7 +720,8 @@ Every query is scoped by organization. Making and cancelling a study need
     entry took;
   - its kept sessions, each with its title (its first prompt until one is
     written, "The session's title") and first prompt, harness, repo,
-    start, turns, touched turns, its reference in brief (checkouts changed,
+    start, whether it was chosen by hand, turns, touched turns, its
+    reference in brief (checkouts changed,
     files across them, why it's empty, and each flag's kind and why; null
     until a prep makes one)
     and its run under each config (id, status, why it stopped, time, agent
@@ -701,6 +744,9 @@ Every query is scoped by organization. Making and cancelling a study need
   none (running, failed, or from before references). It is a 404 for a
   session the study didn't keep. **`…/reference/patches/:n`** reads the nth
   patch as text, when the prep names one.
+- **`GET /api/sessions?runnable=1`** is the Sessions tab's list, limited to
+  sessions a study can run, for the dialog to choose from. A study's
+  makers are admins, who see every session.
 
 ### Pages
 
@@ -749,9 +795,15 @@ prep and run starts a sandbox from it.
   published ones. Beneath each list, the models the Mining key can't be
   served are marked. Its only use is swapping those out of what the baseline
   runs.
-- **Sessions:** a count, and a range on session start. The range is the
-  dataset dialog's control: presets, or a custom from–to. Beneath it: "312
-  sessions started in this range".
+- **Sessions:** those chosen by hand (`SessionChooser.tsx`): "+ Choose
+  sessions" opens a search of the sessions a study can run, by title and
+  first prompt and from any time, each a checkbox with its harness, day, cost
+  and owner, and a count of those chosen beside Done. Once it is closed the
+  chosen are listed, each with Remove: listing them while it is open moved
+  the rows under the pointer as each was ticked. Then **At random**
+  ("And at random" once some are chosen), a count that may be 0, and a range
+  on session start, the dataset dialog's control: presets, or a custom
+  from–to. Beneath it: "312 sessions started in this range".
 - **Run settings:** Simulated user, Environment and Grader, each defaulting
   to the mining model, and Parallel runs. They are laid out as in Run models.
 - **Preview:** the configs by label, with any that are "same as baseline"
@@ -761,8 +813,9 @@ prep and run starts a sandbox from it.
 
 **Study page:**
 
-- **Header:** the name, status, rule, baseline and created date. Facts:
-  - sessions kept of wanted, and sessions labelled;
+- **Header:** the name, status, rule, baseline, range ("chosen sessions
+  only" when it picks none at random) and created date. Facts:
+  - sessions kept of wanted, how many were chosen, and sessions labelled;
   - runs done of total;
   - spent against the re-estimate;
   - the shortfall or the error, if there is one.
@@ -771,8 +824,9 @@ prep and run starts a sandbox from it.
 - **Sessions,** the kept ones: Session (its first prompt, linking to the
   Sessions drawer), Harness, Repo, Started, Turns, Touched (as a count and as
   exposure), Prep, Reference (each flag as a pill, its why on hover; else the
-  file count and checkouts, or "no changes"), and a status per config. Beneath: how many were dropped, by
-  reason.
+  file count and checkouts, or "no changes"), and a status per config. A
+  chosen session is marked "chosen" beside its title. Beneath: how many were
+  dropped, by reason.
 - **Cancel.**
 
 **Session page,** opened from a session's title on the study page:

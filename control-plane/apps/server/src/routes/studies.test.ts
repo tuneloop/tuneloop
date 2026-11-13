@@ -1213,3 +1213,112 @@ describe('cancelling a study', () => {
     expect(cmp!.status).toBe('cancelled')
   })
 })
+
+describe('sessions chosen by hand (AL-258)', () => {
+  beforeAll(async () => {
+    // Not a study's to run: a replay's own session, and one not rebuilt yet.
+    await session(owner.orgId, 's-synthetic', '2026-11-03T10:00:00Z', 1)
+    await h.db.run(`UPDATE sessions SET synthetic = 'mining' WHERE org_id = $1 AND session_id = 's-synthetic'`, [
+      owner.orgId,
+    ])
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, first_request_at, last_request_at, started_at)
+       VALUES ($1, 's-unbuilt', 'claude-code', now(), now(), now())`,
+      [owner.orgId],
+    )
+  })
+
+  const rows = (id: string) =>
+    h.db.all<{ session_id: string; chosen: boolean; labelled_at: Date | null }>(
+      `SELECT session_id, chosen, labelled_at FROM study_sessions WHERE org_id = $1 AND study_id = $2
+        ORDER BY session_id`,
+      [owner.orgId, id],
+    )
+
+  it('writes them with the study, unlabelled, wherever they started; the rest it picks at random', async () => {
+    const res = await create(owner, {
+      ...PLANNING,
+      since: '2026-10-15T00:00:00Z',
+      sessions: 1,
+      chosen: ['s-2', 's-0', 's-2'],
+    })
+    expect(res.statusCode).toBe(201)
+    const { study } = res.json()
+    expect(study).toMatchObject({ sessionsWanted: 3, sessionsChosen: 2 })
+    expect(await rows(study.id)).toEqual([
+      { session_id: 's-0', chosen: true, labelled_at: null },
+      { session_id: 's-2', chosen: true, labelled_at: null },
+    ])
+    const row = await h.db.get<{ n: number }>(
+      `SELECT sessions_wanted AS n FROM studies WHERE org_id = $1 AND id = $2`,
+      [owner.orgId, study.id],
+    )
+    expect(row!.n).toBe(1)
+  })
+
+  it('can be all of its sessions, with none at random', async () => {
+    const res = await create(owner, { ...PLANNING, sessions: 0, chosen: ['s-1'] })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().study).toMatchObject({ sessionsWanted: 1, sessionsChosen: 1 })
+  })
+
+  it('refuses a study with no session at all', async () => {
+    const res = await create(owner, { ...PLANNING, sessions: 0 })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toMatch(/no sessions/)
+  })
+
+  it('refuses a session a study cannot run, naming each and why, and writes nothing', async () => {
+    const [studies, drafts] = [await count('studies', owner.orgId), await count('routing_drafts', owner.orgId)]
+    const res = await create(owner, {
+      ...PLANNING,
+      chosen: ['s-1', 's-3', 's-synthetic', 's-unbuilt', 's-nope'],
+    })
+    expect(res.statusCode).toBe(400)
+    const { error } = res.json()
+    expect(error).toContain('s-3 (run in hermes, which replay does not run)')
+    expect(error).toContain('s-synthetic (a replay’s own session)')
+    expect(error).toContain('s-unbuilt (not rebuilt yet)')
+    expect(error).toContain('s-nope (no such session)')
+    expect(error).not.toContain('s-1')
+    expect(h.validator.seen).toHaveLength(0)
+    expect(await count('studies', owner.orgId)).toBe(studies)
+    expect(await count('routing_drafts', owner.orgId)).toBe(drafts)
+  })
+
+  it('refuses another organization’s session as one there is not', async () => {
+    await session(rival.orgId, 's-rival', '2026-11-01T10:00:00Z', 1)
+    const res = await create(owner, { ...PLANNING, chosen: ['s-rival'] })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toContain('s-rival (no such session)')
+  })
+
+  it('counts them toward the runs a study makes at most', async () => {
+    // Three configs, the baseline included: 333 sessions are 999 runs, and one more is past the limit.
+    expect((await create(owner, { ...PLANNING, sessions: 333, chosen: ['s-1'] })).statusCode).toBe(400)
+  })
+
+  it('marks a kept one chosen, and estimates from their own costs before any session is kept', async () => {
+    const { study } = (
+      await create(owner, { ...PLANNING, since: '2026-10-15T00:00:00Z', sessions: 1, chosen: ['s-0'] })
+    ).json()
+    // s-0 at $9, and one at random at the range's mean (s-1 and s-2: $2): $5.50 a session, 2 sessions × 3 configs.
+    expect(study.estimate).toMatchObject({ runs: 6, agentsUsd: 33 })
+    await h.db.run(
+      `UPDATE study_sessions SET kept = true, turns = 4, touched = 0, labelled_at = now()
+        WHERE org_id = $1 AND study_id = $2`,
+      [owner.orgId, study.id],
+    )
+    const read_ = (await read(owner, study.id)).json().study
+    expect(read_.sessions).toEqual([expect.objectContaining({ sessionId: 's-0', chosen: true, touched: 0 })])
+  })
+
+  it('offers the sessions a study can run to choose from, wherever they started', async () => {
+    const res = await as(h.app, owner, { method: 'GET', url: '/api/sessions?runnable=1' })
+    expect(res.statusCode).toBe(200)
+    const ids = res.json().sessions.map((s: { id: string }) => s.id)
+    expect(ids).toEqual(['s-2', 's-1', 's-0'])
+    const all = (await as(h.app, owner, { method: 'GET', url: '/api/sessions' })).json().sessions
+    expect(all.map((s: { id: string }) => s.id)).toContain('s-3')
+  })
+})

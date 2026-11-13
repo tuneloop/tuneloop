@@ -4,8 +4,9 @@
  * Everything else (the default); each config is exactly one model per entry
  * plus one for Everything else. Then a baseline, and with a current-routing
  * one the base routing it runs, starting as the published lists, to swap out
- * models the Mining key can't be served; how many sessions, and from when;
- * and the settings the runs take. Starting it picks the sessions and runs
+ * models the Mining key can't be served; its sessions, chosen by hand from
+ * any time and run whether or not the rule touches them (AL-258), and how
+ * many more to pick at random from when; and the settings the runs take. Starting it picks the sessions and runs
  * them: there is no second step. A session an earlier study already ran a
  * config of the same way reuses that run unless re-running is asked for, and
  * which will isn't known until sessions are picked, so the runs shown are the
@@ -15,12 +16,13 @@
  * (`lib/study-rule.ts`), so what the preview shows is what is made.
  */
 import { useEffect, useMemo, useState } from 'react'
-import { ApiError, studies as studiesApi, type StudyOptions } from '@/lib/api'
+import { ApiError, studies as studiesApi, type SessionListItem, type StudyOptions } from '@/lib/api'
 import { modelList } from '@/lib/model-suggest'
 import {
   checkStudyRule,
   entryName,
   expandStudy,
+  meanSessionCost,
   ruleOf,
   studyEstimate,
   unservedModels,
@@ -40,6 +42,7 @@ import { cn } from '@/lib/utils'
 import { money, plural } from '../benchmarks/parts'
 import { SessionRangeField, useSessionRange } from '../benchmarks/session-range'
 import { SignalPicker } from '../benchmarks/signal-picker'
+import { SessionChooser } from './SessionChooser'
 
 type Role = 'simulator' | 'environment' | 'grader'
 const ROLES: ReadonlyArray<[Role, string]> = [
@@ -74,6 +77,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
   const [fallback, setFallback] = useState<string[]>([])
   const [baseline, setBaseline] = useState<Baseline>('routing')
   const [baselineModel, setBaselineModel] = useState('')
+  const [chosen, setChosen] = useState<SessionListItem[]>([])
   const [sessions, setSessions] = useState('10')
   const sessionRange = useSessionRange('30')
   const [parallel, setParallel] = useState('')
@@ -132,13 +136,19 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
     [data, base, planned, baseline],
   )
   const runsOn = planned ? planned.filter((c) => !(baseline === 'routing' && c.sameAsBase)) : []
+  // Those picked at random, besides the chosen.
   const wanted = Math.round(Number(sessions))
+  const total = chosen.length + (wanted > 0 ? wanted : 0)
   const configs = runsOn.length + 1 // the baseline too
   const estimate =
-    data && wanted > 0
+    data && total > 0
       ? studyEstimate({
-          meanSessionUsd: data.sessions.meanCostUsd,
-          sessions: wanted,
+          meanSessionUsd: meanSessionCost({
+            chosenUsd: chosen.map((s) => s.costUsd),
+            atRandom: wanted,
+            rangeMeanUsd: data.sessions.meanCostUsd,
+          }),
+          sessions: total,
           configs,
           gradeUsd: data.planning.gradeUsd,
           replayUsd: data.planning.replayUsd,
@@ -164,15 +174,17 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
                   ? 'Every combination is the base routing, which is the baseline: try other models.'
                   : runsOn.length > data.limits.configs
                     ? `${runsOn.length} configs: a study runs at most ${data.limits.configs} besides its baseline.`
-                    : !(wanted >= 1)
-                      ? 'Ask for at least one session.'
-                      : wanted * configs > data.limits.runs
-                        ? `${wanted * configs} runs: a study runs at most ${data.limits.runs}.`
-                        : baseline === 'model' && !baselineModel
-                          ? 'Pick the baseline’s model.'
-                          : !(parallelN >= 1)
-                            ? 'Run at least one at a time.'
-                            : null
+                    : !(wanted >= 0)
+                      ? 'Ask for 0 or more sessions at random.'
+                      : total < 1
+                        ? 'Choose a session, or ask for some at random.'
+                        : total * configs > data.limits.runs
+                          ? `${total * configs} runs: a study runs at most ${data.limits.runs}.`
+                          : baseline === 'model' && !baselineModel
+                            ? 'Pick the baseline’s model.'
+                            : !(parallelN >= 1)
+                              ? 'Run at least one at a time.'
+                              : null
 
   async function submit() {
     if (why || !checked || 'error' in checked || !base) return
@@ -184,6 +196,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         rule: checked.rule,
         ...(baseline === 'routing' ? { base, baseline: { routing: true } } : { baseline: { model: baselineModel } }),
         sessions: wanted,
+        chosen: chosen.map((s) => s.id),
         ...sessionRange.range,
         settings: { parallel: parallelN, ...support },
         force,
@@ -342,11 +355,15 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
           </div>
         ) : null}
 
+        <div className="flex flex-col gap-2">
+          <Label>Sessions</Label>
+          <SessionChooser value={chosen} onChange={setChosen} />
+        </div>
         <div className="flex flex-wrap items-end gap-5">
-          <Field label="Sessions">
+          <Field label={chosen.length ? 'And at random' : 'At random'}>
             <Input
               type="number"
-              min={1}
+              min={0}
               className="w-[100px] font-mono"
               value={sessions}
               onChange={(e) => setSessions(e.target.value)}
@@ -360,7 +377,8 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
               <b className="font-mono text-fg">{data.sessions.pickable}</b>{' '}
               {data.sessions.pickable === 1 ? 'session' : 'sessions'} started in this range
               {data.sessions.meanCostUsd !== null ? <> · {money(data.sessions.meanCostUsd)} each on average</> : null}.
-              Sessions are picked at random from those the rule touches.
+              Those at random are picked from the ones the rule touches
+              {chosen.length ? '; the range is theirs alone' : ''}.
             </>
           ) : (
             'Loading the sessions in this range…'

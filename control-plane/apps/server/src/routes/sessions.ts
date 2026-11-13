@@ -37,6 +37,8 @@ const listSchema = z
     q: z.string().trim().max(200).optional(),
     /** `me`, or a user id. */
     user: z.string().max(128).optional(),
+    /** `1`: only sessions a study can run, for the New study dialog to choose from. */
+    runnable: z.enum(['0', '1']).optional(),
     limit: z.coerce.number().int().min(1).max(200).default(50),
     beforeAt: z.string().datetime({ offset: true }).optional(),
     beforeId: z.string().max(512).optional(),
@@ -56,6 +58,7 @@ const listSchema = z
       to: q.to ? new Date(q.to) : undefined,
       q: q.q || undefined,
       user: q.user,
+      runnable: q.runnable === '1',
       limit: q.limit,
       before: q.beforeAt && q.beforeId ? { startedAt: new Date(q.beforeAt), id: q.beforeId } : undefined,
     }
@@ -91,6 +94,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
       to: query.to,
       q: query.q,
       ownerId,
+      runnable: query.runnable,
       limit: query.limit,
       before: query.before,
     })

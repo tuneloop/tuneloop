@@ -2,17 +2,20 @@
 
 A claimed study works a few sessions at a time:
 
-  pick    at random from its range, in a harness replay runs (`db.pick_sessions`)
+  pick    the sessions it was given by hand first (AL-258), then at random
+          from its range, in a harness replay runs (`db.pick_sessions`)
   label   their turns, with the organization's own classifier, and every turn
           routed by every candidate's draft, and by the base routing's when
           that is the baseline (`router labels --drafts`): the gateway's own
           reading of both, not a second copy
-  keep    a session some turn of which a candidate routes to other models
-          than the baseline does, and whose start resolves against the
-          mirror, since a session with no start can't be run; its runs are
+  keep    a session whose start resolves against the mirror, since a session
+          with no start can't be run, and, when it was picked at random, some
+          turn of which a candidate routes to other models than the baseline
+          does; a session given by hand is kept touched or not; its runs are
           queued at once
-  stop    at the sessions it wants, handing back the rest of the batch, or when
-          its range runs out
+  stop    once every session given by hand is labelled and it has the random
+          ones it wants, handing back the rest of the batch, or when its range
+          runs out
 
 A session's touched turns over its turns is its exposure, kept on its row.
 """
@@ -81,31 +84,28 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
         baseline, drafts = [st.baseline_model], st.candidates
     else:
         baseline, drafts = st.base_draft_id, [st.base_draft_id, *st.candidates]
-    kept = db.kept_count(conn, st)
-    while kept < st.sessions_wanted:
-        picked = db.pick_sessions(conn, st, BATCH)
-        if not picked:
-            break
-        answer = label(st.org_id, picked, drafts)
+    kept = db.kept_count(conn, st, chosen=False)  # those picked at random
+    while picked := db.pick_sessions(conn, st, BATCH, more=kept < st.sessions_wanted):
+        answer = label(st.org_id, [p.session_id for p in picked], drafts)
         db.add_select_cost(conn, st, answer.spent_usd)
         if not db.renew_study(conn, st):
             return f"{name}: lost its lease"
-        for session_id in picked:
-            if kept >= st.sessions_wanted:
-                break  # handed back below, never looked at
-            t = touch(answer.routes.get(session_id) or {}, st.candidates, baseline)
+        for p in picked:
+            if not p.chosen and kept >= st.sessions_wanted:
+                continue  # handed back below, never looked at
+            t = touch(answer.routes.get(p.session_id) or {}, st.candidates, baseline)
             dropped = detail = None
-            if t.touched == 0:
+            if t.touched == 0 and not p.chosen:
                 dropped = "untouched"
             else:
                 try:
-                    resolve(st.org_id, session_id)
+                    resolve(st.org_id, p.session_id)
                 except StartError as e:
                     dropped, detail = "no_start", str(e)[:500]
             if not db.record_session(
                 conn,
                 st,
-                session_id,
+                p.session_id,
                 kept=dropped is None,
                 dropped=dropped,
                 detail=detail,
@@ -115,8 +115,9 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
                 grade_version=grade.VERSION,
             ):
                 return f"{name}: lost its lease"
-            kept += dropped is None
+            kept += dropped is None and not p.chosen
     db.unpick(conn, st)
     if not db.finish_picking(conn, st):
         return f"{name}: lost its lease"
-    return f"{name}: {kept} of {st.sessions_wanted} sessions kept"
+    given = db.kept_count(conn, st, chosen=True)
+    return f"{name}: {given} sessions given and {kept} of {st.sessions_wanted} at random kept"

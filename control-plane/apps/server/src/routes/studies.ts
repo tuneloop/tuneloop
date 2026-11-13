@@ -4,7 +4,8 @@
  * - `GET /api/studies/options?since&until`: what the New study dialog offers,
  *   and what must be done before one can be made.
  * - `POST /api/studies`: make one, on the published routing or on a `base`
- *   given in its place. Every config's routing draft is validated by the
+ *   given in its place, over sessions chosen by hand and as many more as it
+ *   asks for at random (AL-258). Every config's routing draft is validated by the
  *   gateway before anything is written; a refusal writes nothing (400 for what
  *   was asked, a model the Mining key can't be served among them, 409 for what
  *   the organization must do first, 422 with the validator's errors, 503 when
@@ -85,7 +86,10 @@ const createSchema = z.object({
     .nullable()
     .default(null),
   baseline: z.union([z.object({ routing: z.literal(true) }), z.object({ model })]),
-  sessions: z.number().int().min(1).max(MAX_STUDY_RUNS),
+  /** How many to pick at random from the range, besides those chosen: none, when they are all its sessions. */
+  sessions: z.number().int().min(0).max(MAX_STUDY_RUNS),
+  /** Sessions chosen by hand (AL-258), anywhere in time; refused when a study can't run one. */
+  chosen: z.array(z.string().trim().min(1).max(512)).max(MAX_STUDY_RUNS).default([]),
   /** Sessions started in [since, until); open at an end left out. */
   since: instant.nullable().optional(),
   until: instant.nullable().optional(),
@@ -135,6 +139,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         base: body.base,
         baseline: body.baseline,
         sessions: body.sessions,
+        chosen: body.chosen,
         since: dateOf(body.since),
         until: dateOf(body.until),
         settings: body.settings,
