@@ -65,14 +65,32 @@ def test_only_what_the_sandbox_lacks_is_made_and_one_in_a_checkout_is_none_of_th
             {"kind": "outside-files", "input": "cat ~/.gitconfig.local", "detail": "x"},
         ]
     )
-    sb = Recorded(answers=[("[ -e", Exec(0, f"/Users/dev/.tuneloop/tuneloop.sqlite\n{CHECKOUT}/data/b.sqlite\n", ""))])
+    lacks = ["/Users/dev/.tuneloop/tuneloop.sqlite", f"{CHECKOUT}/data/b.sqlite"]
+    sb = Recorded(answers=[("[ -e", Exec(0, "".join(p + "\n" for p in lacks), "")), ("stat -c", stat_of(*lacks))])
     made = stand_ins.make(sb, t, lambda sha: None, "/Users/dev")
-    assert made == ["/Users/dev/.tuneloop/tuneloop.sqlite", f"{CHECKOUT}/data/b.sqlite"], "the sandbox has the third"
-    script = sb.commands[-1]
+    assert [p["path"] for p in made] == lacks, "the sandbox has the third"
+    script = next(c for c in sb.commands if "truncate" in c)
     assert "truncate -s 0 /Users/dev/.tuneloop/tuneloop.sqlite && touch -d @1788000000" in script
     assert f"cd {CHECKOUT} && x=$(git rev-parse --git-path info/exclude)" in script, "a worktree's is its repo's"
     assert """printf '%s\\n' data/b.sqlite >> "$x\"""" in script, "out of the graded diff"
     assert ".gitconfig.local" not in script
+
+
+def stat_of(*paths: str) -> Exec:
+    """What `stat` shows of the stand-ins made at these paths."""
+    return Exec(0, "".join(f"2049 {n} 0 {START} {p}\n" for n, p in enumerate(paths, 70)), "")
+
+
+def test_each_stand_in_is_listed_with_what_identifies_the_file_made_there():
+    """AL-237: a path is a stand-in only while the file there is the one made for it (the hook checks), so each is
+    listed with the device, inode, size and modification time the sandbox shows; one it shows none of was never made."""
+    db, gone = "/Users/dev/.tuneloop/tuneloop.sqlite", "/Users/dev/.tuneloop/other.sqlite"
+    t = task([{"kind": "local-db-read", "input": f"sqlite3 {p} .tables", "detail": "x"} for p in (db, gone)])
+    shown = Exec(1, f"2049 77 46886912 1784907000 {db}\n", f"stat: cannot statx '{gone}': No such file or directory\n")
+    sb = Recorded(answers=[("[ -e", Exec(0, f"{db}\n{gone}\n", "")), ("stat -c", shown)])
+    assert stand_ins.make(sb, t, lambda sha: None, "/Users/dev") == [
+        {"path": db, "dev": 2049, "ino": 77, "size": 46886912, "mtime": 1784907000}
+    ]
 
 
 def test_nothing_to_make_runs_nothing():
@@ -104,11 +122,16 @@ def test_a_file_in_a_checkout_read_whole_is_laid_in_and_one_read_in_part_is_a_st
     t = task([whole, part, outside])
     blobs = {**a, **b, **c}
     assert stand_ins.whole(t, blobs.get, "/Users/dev") == {HANDOFF: "# Handoff\ndo the thing\n"}
-    sb = Recorded(answers=[("[ -e", Exec(0, f"{HANDOFF}\n{NOTES}\n/Users/dev/notes/plan.md\n", ""))])
+    sb = Recorded(
+        answers=[
+            ("[ -e", Exec(0, f"{HANDOFF}\n{NOTES}\n/Users/dev/notes/plan.md\n", "")),
+            ("stat -c", stat_of("/Users/dev/notes/plan.md", NOTES)),
+        ]
+    )
     made = stand_ins.make(sb, t, blobs.get, "/Users/dev")
-    assert made == ["/Users/dev/notes/plan.md", NOTES], "the stand-ins; the handoff is a real file"
+    assert [p["path"] for p in made] == ["/Users/dev/notes/plan.md", NOTES], "the stand-ins; the handoff is a real file"
     assert sb.files == {HANDOFF: b"# Handoff\ndo the thing\n"}
-    script = sb.commands[-1]
+    script = next(c for c in sb.commands if "truncate" in c)
     assert f"touch -d @{START} {HANDOFF}" in script
     assert f"truncate -s 0 {NOTES}" in script and f"truncate -s 0 {HANDOFF}" not in script
     assert """printf '%s\\n' .claude/x/HANDOFF.md >> "$x\"""" in script

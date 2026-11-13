@@ -402,13 +402,16 @@ def test_a_file_the_recordings_read_that_the_sandbox_lacks_is_there_as_a_stand_i
     def start(image, **kw):  # the cell's sandbox has no such file
         sb = original(image, **kw)
         sb.answers.insert(0, ("[ -e", Exec(0, "/Users/dev/.tuneloop/tuneloop.sqlite\n", "")))
+        sb.answers.insert(0, ("stat -c", Exec(0, "2049 77 0 1788000000 /Users/dev/.tuneloop/tuneloop.sqlite\n", "")))
         return sb
 
     h.provider.start = start
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "ok", out.error
     sb = h.provider.started[-1][2]
-    assert json.loads(sb.files["/tr/placeholders.json"]) == ["/Users/dev/.tuneloop/tuneloop.sqlite"]
+    assert json.loads(sb.files["/tr/placeholders.json"]) == [
+        {"path": "/Users/dev/.tuneloop/tuneloop.sqlite", "dev": 2049, "ino": 77, "size": 0, "mtime": 1788000000}
+    ], "with what identifies the file made there (AL-237)"
     assert any("truncate -s 0 /Users/dev/.tuneloop/tuneloop.sqlite" in c for c in sb.commands)
 
 

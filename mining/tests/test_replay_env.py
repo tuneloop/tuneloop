@@ -580,8 +580,24 @@ class HookRead(unittest.TestCase):
         self.hook._ask, self.hook.READS, self.hook.STAND_INS = self.saved
         self.dir.cleanup()
 
-    def run_hook(self, tool_input: dict, *argv: str) -> dict:
-        event = {"tool_name": "Read", "tool_use_id": "toolu_9", "tool_input": tool_input}
+    def made(self, *paths: Path) -> None:
+        """The stand-ins, as the cell lists them in /tr/placeholders.json once it has made them (`stand_ins.make`)."""
+        listed = []
+        for p in paths:
+            st = p.stat()
+            listed.append(
+                {
+                    "path": str(p),
+                    "dev": st.st_dev,
+                    "ino": st.st_ino,
+                    "size": st.st_size,
+                    "mtime": st.st_mtime_ns // 10**9,
+                }
+            )
+        Path(self.hook.STAND_INS).write_text(json.dumps(listed))
+
+    def run_hook(self, tool_input: dict, *argv: str, tool: str = "Read") -> dict:
+        event = {"tool_name": tool, "tool_use_id": "toolu_9", "tool_input": tool_input, "cwd": self.dir.name}
         with (
             mock.patch("sys.stdin", io.StringIO(json.dumps(event))),
             mock.patch("sys.argv", ["hook.py", *argv]),
@@ -611,13 +627,46 @@ class HookRead(unittest.TestCase):
     def test_a_stand_in_is_asked_about_and_a_refusal_is_what_read_fails_with(self):
         stand_in = Path(self.dir.name) / "tuneloop.sqlite"
         stand_in.write_text("")
-        Path(self.hook.STAND_INS).write_text(json.dumps([str(stand_in)]))
+        self.made(stand_in)
         self.reply = {"decision": "no_access", "text": "This call cannot be made. Try something else."}
         out = self.run_hook({"file_path": str(stand_in)})
         self.assertEqual(out, {"permissionDecision": "deny", "permissionDecisionReason": self.reply["text"]})
         self.assertEqual((self.asked[0]["exists"], self.asked[0]["stand_in"]), (True, True))
+        self.run_hook({"command": f"cat {stand_in}"}, tool="Bash")
+        self.assertEqual(self.asked[-1]["stand_ins"], [str(stand_in)], "a shell read of it is reported too")
         self.reply = {"decision": "run"}
         self.assertEqual(self.run_hook({"file_path": "/Users/dev/notes/gone.txt"}), {})
+
+    def test_a_stand_in_the_cell_replaced_or_wrote_to_is_an_ordinary_file(self):
+        """AL-237: once the candidate puts a real file at a stand-in's path (moves it away and checks out a branch
+        there) or writes to it, reads of it are of the candidate's own file: they run untouched."""
+        d = Path(self.dir.name)
+        moved, written, kept = d / "pin.rs", d / "publish.rs", d / "capture.rs"
+        for p in (moved, written, kept):
+            p.write_text("")
+        self.made(moved, written, kept)
+        moved.rename(d / "pin.rs.empty-stub")
+        moved.write_text("pub fn pin() {}\n")
+        written.write_text("pub fn publish() {}\n")
+        self.reply = {"decision": "no_access", "text": "This call cannot be made. Try something else."}
+        for p in (moved, written):
+            self.assertEqual(self.run_hook({"file_path": str(p)}), {})
+        self.assertEqual(self.asked, [], "Read never asked about them")
+        self.run_hook({"command": f"cat {moved} {written} {kept}"}, tool="Bash")
+        self.assertEqual(self.asked[-1]["stand_ins"], [str(kept)], "only the one still there as it was made")
+        self.assertEqual(self.run_hook({"file_path": str(kept)})["permissionDecision"], "deny")
+
+    def test_a_stand_in_a_command_names_by_glob_is_reported(self):
+        docs = Path(self.dir.name) / "docs"
+        docs.mkdir()
+        a, b, own, hidden = docs / "a.json.gz", docs / "b.json.gz", docs / "c.json.gz", docs / ".d.json.gz"
+        for p in (a, b, own, hidden):
+            p.write_text("")
+        self.made(a, b, hidden)
+        self.run_hook({"command": "cd docs; for f in *.gz; do zcat $f | head; done"}, tool="Bash")
+        self.assertEqual(sorted(self.asked[-1]["stand_ins"]), [str(a), str(b)], "as the shell expands it")
+        self.run_hook({"command": f"zcat {self.dir.name}/do?s/.*.gz"}, tool="Bash")
+        self.assertEqual(self.asked[-1]["stand_ins"], [str(hidden)])
 
 
 class McpStub(unittest.TestCase):

@@ -1,7 +1,9 @@
 """Stand-ins (docs/task-replay.md §5.2): files the task's recorded calls read that the sandbox lacks (a database in
 the home folder, one a checkout ignores), made in the sandbox empty, with the size and date a recorded `ls -l`
 shows, so the candidate sees they are there. What is in them comes only from the recordings: `hook.py` reports a
-command that names one (/tr/placeholders.json), and the environment agent answers it.
+command that names one (/tr/placeholders.json), and the environment agent answers it. Each is listed with the
+device, inode, size and date of the file made, and is a stand-in only while the file at its path still has them: one
+the candidate moves away, replaces or writes to is its own from then on (AL-237).
 
 Enterprise's `image.placeholders`, which took its paths from the draft's record of what the session named that the
 sandbox would not have. Here the sandbox itself says what it lacks, at the cell's start: a path the recorded reads
@@ -136,9 +138,20 @@ def _excluded(root: str, rel: str) -> str:
     return f"""(cd {q(root)} && {at} && printf '%s\\n' {q(rel)} >> "$x")"""
 
 
-def make(sb, task: task_mod.ReplayTask, read, home: str | None) -> list[str]:
+def _made(sb, paths: list[str]) -> list[dict]:
+    """[{path, dev, ino, size, mtime}]: each file made, as `stat` shows it there (the hook compares the file at its
+    path with these); one it shows nothing of was never made."""
+    shown = sb.exec("stat -c '%d %i %s %Y %n' -- " + " ".join(shlex.quote(p) for p in paths), timeout=120).stdout
+    seen = {}
+    for line in shown.splitlines():
+        dev, ino, size, mtime, path = line.split(" ", 4)
+        seen[path] = {"path": path, "dev": int(dev), "ino": int(ino), "size": int(size), "mtime": int(mtime)}
+    return [seen[p] for p in paths if p in seen]
+
+
+def make(sb, task: task_mod.ReplayTask, read, home: str | None) -> list[dict]:
     """Lay in the files the recordings show whole in a checkout, and make the stand-ins, where the sandbox lacks
-    them; the stand-ins' paths, for /tr/placeholders.json."""
+    them; the stand-ins, with what identifies the file made at each (`_made`), for /tr/placeholders.json."""
     inside, started = _inside(task, read, home), task.sandbox.get("started")
     texts = {p: text for p, s in inside.items() if (text := _text(s)) is not None}
     wanted = [p for p in candidates(task, read, home) if p["path"] not in texts]
@@ -172,4 +185,4 @@ def make(sb, task: task_mod.ReplayTask, read, home: str | None) -> list[str]:
             steps.append(_excluded(root, path[len(root) + 1 :]))
     if steps:
         sb.exec("; ".join(steps), timeout=300)
-    return [p["path"] for p in made]
+    return _made(sb, [p["path"] for p in made]) if made else []
