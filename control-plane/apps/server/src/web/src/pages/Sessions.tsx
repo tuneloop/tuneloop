@@ -8,6 +8,10 @@
  * for owners and admins, who see everyone's -- a person. A member sees only
  * their own sessions; the server decides that, not this page.
  *
+ * Sessions that aren't developer work (a replay's own, the mining model's:
+ * docs/synthetic-traffic.md) are left out unless "Synthetic" is ticked, and
+ * then each carries its reason.
+ *
  * The drawer's contents are `sessions/drawer.ts`, a port of enterprise's,
  * which this page mounts into the frame it renders.
  *
@@ -28,7 +32,7 @@ import {
 } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input, Select } from '@/components/ui/input'
-import { Alert } from '@/components/ui/misc'
+import { Alert, Badge } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
@@ -55,6 +59,8 @@ interface Filters {
   q: string
   /** `me`, a user id, or empty for everyone. */
   user: string
+  /** Sessions that aren't developer work as well. */
+  synthetic: boolean
 }
 
 function readFilters(): Filters {
@@ -66,6 +72,7 @@ function readFilters(): Filters {
     to: p.get('to') ?? '',
     q: p.get('q') ?? '',
     user: p.get('user') ?? '',
+    synthetic: p.get('synthetic') === '1',
   }
 }
 
@@ -79,6 +86,7 @@ function urlFor(f: Filters, session: string | null): string {
   }
   if (f.q) p.set('q', f.q)
   if (f.user) p.set('user', f.user)
+  if (f.synthetic) p.set('synthetic', '1')
   if (session) p.set('session', session)
   const qs = p.toString()
   return window.location.pathname + (qs ? `?${qs}` : '')
@@ -86,7 +94,11 @@ function urlFor(f: Filters, session: string | null): string {
 
 /** The API's query: presets count back from now, a custom range is whole local days. */
 function queryFor(f: Filters): SessionQuery {
-  const q: SessionQuery = { q: f.q.trim() || undefined, user: f.user || undefined }
+  const q: SessionQuery = {
+    q: f.q.trim() || undefined,
+    user: f.user || undefined,
+    synthetic: f.synthetic ? '1' : undefined,
+  }
   if (f.win === 'custom') {
     if (f.from) q.from = new Date(`${f.from}T00:00:00`).toISOString()
     if (f.to) q.to = new Date(`${f.to}T23:59:59.999`).toISOString()
@@ -239,6 +251,17 @@ export function Sessions() {
               ))}
           </Select>
         ) : null}
+        <label
+          className="flex items-center gap-1.5 text-[12.5px] text-muted-fg"
+          title="Sessions that aren't developer work: replays, evals, the mining model's own calls"
+        >
+          <input
+            type="checkbox"
+            checked={filters.synthetic}
+            onChange={(e) => update({ synthetic: e.target.checked })}
+          />
+          Synthetic
+        </label>
       </div>
 
       {error ? <Alert>{error.message}</Alert> : null}
@@ -288,8 +311,11 @@ function SessionTable({
         {rows.map((s) => (
           <tr key={s.id} className="cursor-pointer hover:bg-muted" onClick={() => onOpen(s.id)}>
             <td className={td}>
-              <span className="block max-w-[380px] truncate" title={s.firstPrompt ?? s.title ?? ''}>
-                {clipLine(s.title, 200) || <span className="italic text-muted-fg">(untitled)</span>}
+              <span className="flex max-w-[460px] items-center gap-2">
+                <span className="truncate" title={s.firstPrompt ?? s.title ?? ''}>
+                  {clipLine(s.title, 200) || <span className="italic text-muted-fg">(untitled)</span>}
+                </span>
+                {s.synthetic ? <Badge title="Not developer work, as its client declared">{s.synthetic}</Badge> : null}
               </span>
             </td>
             <td className={td} title={s.owner?.email ?? ''}>

@@ -83,15 +83,17 @@ async function session(input: {
   firstPrompt: string | null
   rebuilt?: boolean
   costUsd?: number
+  /** Why it isn't developer work, as `x-tuneloop-synthetic` said (docs/synthetic-traffic.md). */
+  synthetic?: string
 }) {
   const rebuilt = input.rebuilt ?? true
   await h.db.run(
     `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
                            provider, started_at, ended_at, n_tool_calls, models,
                            tok_input, tok_output, tok_cache_create_5m, tok_cache_create_1h, tok_cache_read,
-                           cost_usd, content_hash, parse_version, rebuilt_through, first_prompt)
+                           cost_usd, content_hash, parse_version, rebuilt_through, first_prompt, synthetic)
      VALUES ($1, $2, 'claude-code', $3, $4, $4,
-             $5, $6, $7, $8, $9, 10, 5, 0, 0, 100, $10, $11, 1, $12, $13)`,
+             $5, $6, $7, $8, $9, 10, 5, 0, 0, 100, $10, $11, 1, $12, $13, $14)`,
     [
       input.orgId,
       input.id,
@@ -106,6 +108,7 @@ async function session(input: {
       rebuilt ? 'h' : null,
       rebuilt ? input.startedAt : null,
       input.firstPrompt,
+      input.synthetic ?? null,
     ],
   )
   if (rebuilt) {
@@ -183,6 +186,15 @@ beforeAll(async () => {
     rebuilt: false,
   })
   await session({ orgId: owner.orgId, id: 's_nobody', keyId: null, startedAt: at(5), firstPrompt: 'no key on record' })
+  // A replay's own session, on the owner's key like their real work.
+  await session({
+    orgId: owner.orgId,
+    id: 's_replay',
+    keyId: 'k_owner',
+    startedAt: at(6),
+    firstPrompt: 'fix the flaky writer test',
+    synthetic: 'replay',
+  })
   await session({
     orgId: rival.orgId,
     id: 's_rival',
@@ -214,6 +226,20 @@ describe('the list', () => {
       })
       expect(body.sessions.find((s: Row) => s.id === 's_nobody').owner).toBeNull()
     }
+  })
+
+  it("leaves out sessions that aren't developer work unless asked for them, and says why each is one", async () => {
+    expect((await list(owner, `${WINDOW}&q=flaky`)).ids).toEqual(['s_owner_old'])
+    const { ids, body } = await list(owner, `${WINDOW}&synthetic=1`)
+    expect(ids).toEqual(['s_replay', 's_nobody', 's_owner_new', 's_member', 's_owner_old'])
+    const reason = (id: string) => body.sessions.find((s: Row) => s.id === id).synthetic
+    expect(reason('s_replay')).toBe('replay')
+    expect(reason('s_owner_new')).toBeNull()
+    expect((await list(owner, `${WINDOW}&user=me&synthetic=1`)).ids).toEqual(['s_replay', 's_owner_new', 's_owner_old'])
+    // A link to one still opens it.
+    const open = await as(h.app, owner, { method: 'GET', url: '/api/sessions/s_replay' })
+    expect(open.statusCode).toBe(200)
+    expect(open.json().session.synthetic).toBe('replay')
   })
 
   it('a member sees only the sessions run on their own keys', async () => {
