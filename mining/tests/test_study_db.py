@@ -17,6 +17,7 @@ from tuneloop_mining.study import db
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 VERSION = 1  # the prep version these tests claim at
+GRADE = 1  # and the grade version
 SETTINGS = {"parallel": 2, "grader": "g", "simulator": "s", "environment": "e"}
 
 
@@ -39,35 +40,48 @@ def draft(c, org_id, id):
     )
 
 
-def study(c, org_id="o1", id="std_1", wanted=2, since_days=30, baseline_model=None, settings=SETTINGS):
+def study(
+    c,
+    org_id="o1",
+    id="std_1",
+    wanted=2,
+    since_days=30,
+    baseline_model=None,
+    settings=SETTINGS,
+    candidate=None,
+    force=False,
+):
     """A study as the control plane makes one: a candidate on a draft of its
     own, and its baseline, the base routing's draft or one model (which has no
-    base)."""
+    base). Each config's identity is its model, or its draft's own unless
+    `candidate` names the candidate's: what another study's config must share
+    for its runs to be reused."""
     base = None if baseline_model else f"base{id[-1]}"
     if base:
         draft(c, org_id, base)
     draft(c, org_id, f"cand{id[-1]}")
     c.execute(
         "insert into studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, "
-        "settings, created_by) values (%s, %s, 'l', '{}', %s, %s, %s, now() - make_interval(days => %s), %s, 'u')",
-        (org_id, id, base, baseline_model, wanted, since_days, json.dumps(settings)),
+        "settings, force, created_by) "
+        "values (%s, %s, 'l', '{}', %s, %s, %s, now() - make_interval(days => %s), %s, %s, 'u')",
+        (org_id, id, base, baseline_model, wanted, since_days, json.dumps(settings), force),
     )
     if baseline_model:
         c.execute(
-            "insert into study_configs (org_id, study_id, id, role, model, label, position) "
-            "values (%s, %s, %s, 'baseline', %s, %s, 0)",
-            (org_id, id, f"{id}-b", baseline_model, baseline_model),
+            "insert into study_configs (org_id, study_id, id, role, model, identity, label, position) "
+            "values (%s, %s, %s, 'baseline', %s, %s, %s, 0)",
+            (org_id, id, f"{id}-b", baseline_model, f"model:{baseline_model}", baseline_model),
         )
     else:
         c.execute(
-            "insert into study_configs (org_id, study_id, id, role, draft_id, label, position) "
-            "values (%s, %s, %s, 'baseline', %s, 'Published routing', 0)",
-            (org_id, id, f"{id}-b", f"base{id[-1]}"),
+            "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position) "
+            "values (%s, %s, %s, 'baseline', %s, %s, 'Published routing', 0)",
+            (org_id, id, f"{id}-b", base, f"routing:{base}"),
         )
     c.execute(
-        "insert into study_configs (org_id, study_id, id, role, draft_id, label, position) "
-        "values (%s, %s, %s, 'candidate', %s, 'planning: sonnet', 1)",
-        (org_id, id, f"{id}-c", f"cand{id[-1]}"),
+        "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position) "
+        "values (%s, %s, %s, 'candidate', %s, %s, 'planning: sonnet', 1)",
+        (org_id, id, f"{id}-c", f"cand{id[-1]}", f"routing:{candidate or 'cand' + id[-1]}"),
     )
 
 
@@ -85,10 +99,11 @@ def session(c, org_id, id, days=1, source="claude-code", doc=True, synthetic=Non
         )
 
 
-def kept(c, st, session_id, turns=10, touched=3, version=VERSION):
+def kept(c, st, session_id, turns=10, touched=3, version=VERSION, grade_version=GRADE):
     assert db.record_session(
-        c, st, session_id, kept=True, dropped=None, detail=None, turns=turns, touched=touched, version=version
-    )
+        c, st, session_id, kept=True, dropped=None, detail=None, turns=turns, touched=touched, version=version,
+        grade_version=grade_version,
+    )  # fmt: skip
 
 
 def prep_done(c, org_id, session_id, version=VERSION, status="ok", error=None):
@@ -147,7 +162,16 @@ def test_sessions_are_picked_in_its_range_in_a_harness_replay_runs_and_never_twi
     assert sorted(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
     kept(conn, st, "s-in")
     assert db.record_session(
-        conn, st, "s-codex", kept=False, dropped="untouched", detail=None, turns=4, touched=0, version=VERSION
+        conn,
+        st,
+        "s-codex",
+        kept=False,
+        dropped="untouched",
+        detail=None,
+        turns=4,
+        touched=0,
+        version=VERSION,
+        grade_version=GRADE,
     )
     assert db.pick_sessions(conn, st, 10) == []
 
@@ -161,7 +185,16 @@ def test_a_kept_session_queues_a_run_per_config_in_its_own_harness(conn):  # noq
     db.pick_sessions(conn, st, 10)
     kept(conn, st, "s-1", turns=10, touched=3)
     assert db.record_session(
-        conn, st, "s-2", kept=False, dropped="no_start", detail="no commit abc", turns=5, touched=2, version=VERSION
+        conn,
+        st,
+        "s-2",
+        kept=False,
+        dropped="no_start",
+        detail="no commit abc",
+        turns=5,
+        touched=2,
+        version=VERSION,
+        grade_version=GRADE,
     )
     assert conn.execute(
         "select session_id, config_id, harness, status from study_runs order by session_id, config_id"
@@ -182,7 +215,7 @@ def test_a_worker_that_lost_its_lease_writes_no_session(conn):  # noqa: F811
     conn.execute("update studies set claimed_at = now() - interval '1 hour'")
     db.claim_study(conn, lease_s=300)
     assert not db.record_session(
-        conn, st, "s-1", kept=True, dropped=None, detail=None, turns=1, touched=1, version=VERSION
+        conn, st, "s-1", kept=True, dropped=None, detail=None, turns=1, touched=1, version=VERSION, grade_version=GRADE
     )
     assert conn.execute("select count(*) from study_runs").fetchone()[0] == 0
 
@@ -248,7 +281,16 @@ def test_no_prep_for_a_cancelled_study_or_a_dropped_session(conn):  # noqa: F811
     st = db.claim_study(conn, lease_s=300)
     db.pick_sessions(conn, st, 10)
     db.record_session(
-        conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0, version=VERSION
+        conn,
+        st,
+        "s-2",
+        kept=False,
+        dropped="untouched",
+        detail=None,
+        turns=1,
+        touched=0,
+        version=VERSION,
+        grade_version=GRADE,
     )
     kept(conn, st, "s-1")
     conn.execute("update studies set status = 'cancelled'")
@@ -275,7 +317,16 @@ def test_a_kept_session_has_its_prep_queued_at_once_and_a_made_one_is_left_alone
     kept(conn, st, "s-1")
     kept(conn, st, "s-2")
     db.record_session(
-        conn, st, "s-3", kept=False, dropped="untouched", detail=None, turns=1, touched=0, version=VERSION
+        conn,
+        st,
+        "s-3",
+        kept=False,
+        dropped="untouched",
+        detail=None,
+        turns=1,
+        touched=0,
+        version=VERSION,
+        grade_version=GRADE,
     )
     assert preps(conn) == [("s-1", VERSION - 1, "ok", 1), ("s-1", VERSION, "queued", 0), ("s-2", VERSION, "ok", 1)]
 
@@ -324,7 +375,16 @@ def test_a_kept_session_is_titled_once_whatever_its_study_came_to(conn):  # noqa
         db.pick_sessions(conn, st, 10)
         kept(conn, st, "s-1")
     db.record_session(
-        conn, st, "s-2", kept=False, dropped="untouched", detail=None, turns=1, touched=0, version=VERSION
+        conn,
+        st,
+        "s-2",
+        kept=False,
+        dropped="untouched",
+        detail=None,
+        turns=1,
+        touched=0,
+        version=VERSION,
+        grade_version=GRADE,
     )
     conn.execute("update studies set status = 'done'")  # an ended study's sessions are titled too
 
@@ -384,11 +444,11 @@ def ready(conn, wanted=2, **kw):
 
 def test_a_run_waits_for_its_sessions_prep_then_names_its_configs_model(conn):  # noqa: F811
     ready(conn)
-    assert db.claim_run(conn, VERSION) is None, "no prep yet"
+    assert db.claim_run(conn, VERSION, GRADE) is None, "no prep yet"
     prep_done(conn, "o1", "s-1", version=VERSION - 1)
-    assert db.claim_run(conn, VERSION) is None, "a prep of another version is not its"
+    assert db.claim_run(conn, VERSION, GRADE) is None, "a prep of another version is not its"
     prep_done(conn, "o1", "s-1")
-    runs = [db.claim_run(conn, VERSION), db.claim_run(conn, VERSION)]
+    runs = [db.claim_run(conn, VERSION, GRADE), db.claim_run(conn, VERSION, GRADE)]
     assert {r.model for r in runs} == {"tuneloop-auto-base1", "tuneloop-auto-cand1"}
     run = runs[0]
     assert (run.org_id, run.study_id, run.session_id, run.harness, run.attempts) == (
@@ -399,40 +459,40 @@ def test_a_run_waits_for_its_sessions_prep_then_names_its_configs_model(conn):  
         1,
     )
     assert run.settings == SETTINGS
-    assert db.claim_run(conn, VERSION) is None
+    assert db.claim_run(conn, VERSION, GRADE) is None
 
 
 def test_a_one_model_baseline_runs_on_its_model(conn):  # noqa: F811
     ready(conn, baseline_model="bedrock/claude-opus-5-5")
     prep_done(conn, "o1", "s-1")
-    models = {db.claim_run(conn, VERSION).model, db.claim_run(conn, VERSION).model}
+    models = {db.claim_run(conn, VERSION, GRADE).model, db.claim_run(conn, VERSION, GRADE).model}
     assert models == {"bedrock/claude-opus-5-5", "tuneloop-auto-cand1"}
 
 
 def test_a_study_runs_no_more_at_once_than_its_parallel_setting_or_the_sandbox_cap(conn):  # noqa: F811
     ready(conn, settings={**SETTINGS, "parallel": 1})
     prep_done(conn, "o1", "s-1")
-    assert db.claim_run(conn, VERSION) is not None
-    assert db.claim_run(conn, VERSION) is None, "parallel 1"
+    assert db.claim_run(conn, VERSION, GRADE) is not None
+    assert db.claim_run(conn, VERSION, GRADE) is None, "parallel 1"
 
     conn.execute("update studies set settings = jsonb_set(settings, '{parallel}', '4')")
     conn.execute("update org_sandbox set max_sandboxes = 1")
-    assert db.claim_run(conn, VERSION) is None, "the organization's cap counts study runs"
+    assert db.claim_run(conn, VERSION, GRADE) is None, "the organization's cap counts study runs"
     conn.execute("update org_sandbox set max_sandboxes = 2")
-    assert db.claim_run(conn, VERSION) is not None
+    assert db.claim_run(conn, VERSION, GRADE) is not None
 
 
 def test_a_running_run_sees_its_study_cancelled_and_a_lapsed_one_is_lost(conn):  # noqa: F811
     ready(conn)
     prep_done(conn, "o1", "s-1")
-    run = db.claim_run(conn, VERSION)
+    run = db.claim_run(conn, VERSION, GRADE)
     assert db.renew_run(conn, run) == "mine"
     conn.execute("update studies set status = 'cancelled'")
     assert db.renew_run(conn, run) == "cancelled"
-    assert db.claim_run(conn, VERSION) is None, "nothing more runs for a cancelled study"
+    assert db.claim_run(conn, VERSION, GRADE) is None, "nothing more runs for a cancelled study"
     conn.execute("update studies set status = 'running'")
     conn.execute("update study_runs set claimed_at = now() - interval '5 hours' where id = %s", (run.id,))
-    taken = db.claim_run(conn, VERSION)
+    taken = db.claim_run(conn, VERSION, GRADE)
     assert taken.id == run.id and taken.attempts == 2
     assert db.renew_run(conn, run) == "lost"
     assert not db.finish_run(conn, run, status="ok", seconds=1.0)
@@ -441,7 +501,7 @@ def test_a_running_run_sees_its_study_cancelled_and_a_lapsed_one_is_lost(conn): 
 def test_a_finished_run_keeps_what_came_of_it(conn):  # noqa: F811
     ready(conn)
     prep_done(conn, "o1", "s-1")
-    run = db.claim_run(conn, VERSION)
+    run = db.claim_run(conn, VERSION, GRADE)
     assert db.finish_run(
         conn,
         run,
@@ -471,9 +531,9 @@ def test_a_finished_run_keeps_what_came_of_it(conn):  # noqa: F811
 def test_a_released_run_is_claimed_again_without_spending_an_attempt(conn):  # noqa: F811
     ready(conn)
     prep_done(conn, "o1", "s-1")
-    run = db.claim_run(conn, VERSION)
+    run = db.claim_run(conn, VERSION, GRADE)
     db.release_run(conn, run, "its harness layer is being made")
-    assert db.claim_run(conn, VERSION).attempts == 1
+    assert db.claim_run(conn, VERSION, GRADE).attempts == 1
 
 
 def test_closing_fails_the_runs_of_a_prep_that_failed_for_good_and_ends_a_study_with_none_left(conn):  # noqa: F811
@@ -536,6 +596,165 @@ def test_closing_queues_a_new_versions_preps_for_live_studies_and_drops_those_no
     assert preps(conn) == [("s-1", VERSION, "queued", 0), ("s-1", VERSION + 1, "queued", 0)]
 
 
+# ---- reusing runs (AL-245) ----
+
+
+def run_all(c, score=0.7):
+    """Claim every run there is to claim and finish it `ok` with this grade: their ids, by (study, config)."""
+    made = {}
+    while (run := db.claim_run(c, VERSION, GRADE)) is not None:
+        db.finish_run(c, run, status="ok", seconds=60.0, costs={"agent": 2.0}, score=score, verdict="partial")
+        made[(run.study_id, run.config_id)] = run.id
+    return made
+
+
+def keeping(c, id, sessions, **kw):
+    """A study made now that keeps these sessions, its picking done."""
+    study(c, id=id, **kw)
+    st = db.claim_study(c, lease_s=300)
+    assert st.id == id
+    db.pick_sessions(c, st, 10)
+    for s in sessions:
+        kept(c, st, s)
+    db.finish_picking(c, st)
+    return st
+
+
+def reads(c, study_id):
+    """What a study holds per (session, config): its run's status, and the run it reuses."""
+    rows = c.execute(
+        "select session_id, config_id, status, reuses from study_runs where study_id = %s", (study_id,)
+    ).fetchall()
+    return {(s, k): (status, reuses) for s, k, status, reuses in rows}
+
+
+def first_study(c, score=0.7):
+    """std_1, all-Opus against a Sonnet rule, its runs of s-1 made: their ids by config."""
+    org(c)
+    session(c, "o1", "s-1")
+    keeping(c, "std_1", ["s-1"], baseline_model="opus", candidate="sonnet")
+    prep_done(c, "o1", "s-1")
+    made = run_all(c, score=score)
+    return {config: id for (_, config), id in made.items()}
+
+
+def test_a_kept_session_reuses_an_earlier_studys_run_made_the_same_way_and_queues_the_rest(conn):  # noqa: F811
+    """A second study with the same baseline re-ran it on every session the two shared. A keep now queues a run
+    only for a config no study has run the session under the same way; for the rest, it reads the latest such run."""
+    first = first_study(conn)
+    assert conn.execute("select distinct prep_version, grade_version from study_runs").fetchall() == [
+        (VERSION, GRADE)
+    ], "made under the versions it was claimed at"
+    session(conn, "o1", "s-2")
+    keeping(conn, "std_2", ["s-1", "s-2"], baseline_model="opus")
+    assert reads(conn, "std_2") == {
+        ("s-1", "std_2-b"): ("reused", first["std_1-b"]),
+        ("s-1", "std_2-c"): ("queued", None),  # a rule of its own
+        ("s-2", "std_2-b"): ("queued", None),  # a session no study ran
+        ("s-2", "std_2-c"): ("queued", None),
+    }
+
+
+def test_a_forced_study_runs_every_config_again(conn):  # noqa: F811
+    first_study(conn)
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="sonnet", force=True)
+    assert reads(conn, "std_2") == {("s-1", "std_2-b"): ("queued", None), ("s-1", "std_2-c"): ("queued", None)}
+
+
+NOT_THE_SAME_WAY = {
+    "another model": ({"baseline_model": "sonnet"}, None),
+    "another simulated user": ({"settings": {**SETTINGS, "simulator": "s2"}}, None),
+    "another environment agent": ({"settings": {**SETTINGS, "environment": "e2"}}, None),
+    "another grader": ({"settings": {**SETTINGS, "grader": "g2"}}, None),
+    "an older prep": ({}, "update study_runs set prep_version = prep_version - 1"),
+    "another grade version": ({}, "update study_runs set grade_version = grade_version + 1"),
+    "a run claimed before 056": ({}, "update study_runs set prep_version = null, grade_version = null"),
+    "a config made before 056": ({}, "update study_configs set identity = null where study_id = 'std_1'"),
+    "a run that failed": ({}, "update study_runs set status = 'error'"),
+    "a run no grader answered for": ({}, "update study_runs set score = null"),
+}
+
+
+@pytest.mark.parametrize("why", sorted(NOT_THE_SAME_WAY))
+def test_a_run_made_another_way_is_not_reused(conn, why):  # noqa: F811
+    second, change = NOT_THE_SAME_WAY[why]
+    first_study(conn)
+    if change:
+        conn.execute(change)
+    keeping(conn, "std_2", ["s-1"], **{"baseline_model": "opus", "candidate": "sonnet", **second})
+    assert reads(conn, "std_2")[("s-1", "std_2-b")] == ("queued", None)
+
+
+def test_the_latest_run_made_the_same_way_is_read_and_a_later_one_moves_no_earlier_study(conn):  # noqa: F811
+    first = first_study(conn)
+    conn.execute("update study_runs set finished_at = now() - interval '1 day'")
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="sonnet", force=True)
+    again = run_all(conn)
+    keeping(conn, "std_3", ["s-1"], baseline_model="opus", candidate="sonnet")
+    assert reads(conn, "std_3") == {
+        ("s-1", "std_3-b"): ("reused", again[("std_2", "std_2-b")]),
+        ("s-1", "std_3-c"): ("reused", again[("std_2", "std_2-c")]),
+    }
+    assert {r["id"] for r in db.graded_runs(conn, "o1", "std_1")} == set(first.values()), "std_1 reads its own"
+
+
+def test_a_study_whose_every_run_is_reused_claims_none_and_is_judged_once_picked(conn):  # noqa: F811
+    first_study(conn)
+    assert db.close_studies(conn, VERSION) == [("o1", "std_1", "judging")]
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="sonnet")
+    assert db.claim_run(conn, VERSION, GRADE) is None, "a reused run is never claimed"
+    assert db.close_studies(conn, VERSION) == [("o1", "std_2", "judging")]
+
+
+def test_a_study_judges_and_rates_the_runs_it_reuses_as_its_own_configs(conn):  # noqa: F811
+    """A reused run is a side of the study that reads it, under that study's config. A pair another study judged,
+    or is judging, is not judged again: its judgment counts for both, so the second waits for it."""
+    first = first_study(conn, score=0.8)
+    db.close_studies(conn, VERSION)
+    queue_all(conn, db.judging_study(conn, "o1", "std_1"))
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="sonnet")  # both reused
+    keeping(conn, "std_3", ["s-1"], baseline_model="opus", candidate="deepseek")  # the baseline reused
+    own = run_all(conn, score=0.4)[("std_3", "std_3-c")]
+    assert db.close_studies(conn, VERSION) == [("o1", "std_2", "judging"), ("o1", "std_3", "judging")]
+
+    assert {(r["id"], r["model"], r["score"]) for r in db.graded_runs(conn, "o1", "std_2")} == {
+        (first["std_1-b"], "std_2-b", 0.8),
+        (first["std_1-c"], "std_2-c", 0.8),
+    }
+    assert {(r["id"], r["model"]) for r in db.graded_runs(conn, "o1", "std_3")} == {
+        (first["std_1-b"], "std_3-b"),
+        (own, "std_3-c"),
+    }
+    pair = frozenset(first.values())
+    assert db.judged(conn, "o1", "std_2") == {(pair, "v1")}, "std_1's, on its way"
+    assert db.judged(conn, "o1", "std_3") == set(), "its candidate is new: judged against the reused baseline"
+    assert [j.id for j in db.finish_judging(conn)] == ["std_3"], "std_2 waits for std_1's comparison"
+
+    cmp = db.claim_comparison(conn)
+    assert cmp.study_id == "std_1"
+    db.finish_comparison(conn, cmp, status="ok", preference="A_slightly")
+    assert sorted(j.id for j in db.finish_judging(conn)) == ["std_1", "std_2"]
+    as_std_2 = {first["std_1-b"]: "std_2-b", first["std_1-c"]: "std_2-c"}
+    assert [(j["A"]["model"], j["B"]["model"], j["answer"]) for j in db.judgments(conn, "o1", "std_2")] == [
+        (as_std_2[cmp.run_a], as_std_2[cmp.run_b], {"overall": {"preference": "A_slightly"}})
+    ]
+    assert db.judgments(conn, "o1", "std_3") == [], "std_1's pair is not one of std_3's"
+
+
+def test_a_comparison_of_a_study_no_longer_judging_is_not_waited_for(conn):  # noqa: F811
+    """std_1 was cancelled while its comparison ran, and that worker died: no claim takes the comparison again
+    (its study isn't judging), so a study reading the same two runs would wait on it forever."""
+    first_study(conn)
+    db.close_studies(conn, VERSION)
+    queue_all(conn, db.judging_study(conn, "o1", "std_1"))
+    assert db.claim_comparison(conn) is not None
+    conn.execute("update studies set status = 'cancelled' where id = 'std_1'")
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="sonnet")
+    db.close_studies(conn, VERSION)
+    assert db.judged(conn, "o1", "std_2") == set(), "not on its way: std_2 may queue the pair itself"
+    assert [j.id for j in db.finish_judging(conn)] == ["std_2"]
+
+
 # ---- claims take turns ----
 
 
@@ -553,8 +772,8 @@ def test_two_claims_at_once_cannot_both_pass_a_studys_parallel_setting(conn):  #
     got = {}
     with other_connection(conn) as other:
         with conn.transaction():  # the first claim, not yet committed
-            got["first"] = db.claim_run(conn, VERSION)
-            second = threading.Thread(target=lambda: got.__setitem__("second", db.claim_run(other, VERSION)))
+            got["first"] = db.claim_run(conn, VERSION, GRADE)
+            second = threading.Thread(target=lambda: got.__setitem__("second", db.claim_run(other, VERSION, GRADE)))
             second.start()
             second.join(1.0)
             assert second.is_alive(), "the second claim waits for the first"
@@ -569,7 +788,7 @@ CLAIMS_UNDER_THE_CAP = {
     "comparison": lambda c: replay_db.claim_comparison(c),
     "study comparison": lambda c: db.claim_comparison(c),
     "session prep": lambda c: db.claim_prep(c, VERSION),
-    "session run": lambda c: db.claim_run(c, VERSION),
+    "session run": lambda c: db.claim_run(c, VERSION, GRADE),
 }
 
 
@@ -589,12 +808,12 @@ def test_every_claim_held_to_the_sandbox_cap_takes_the_one_claims_lock(conn, kin
 def test_a_study_still_picking_or_running_is_not_closed(conn):  # noqa: F811
     st = ready(conn, wanted=1)
     prep_done(conn, "o1", "s-1")
-    run = db.claim_run(conn, VERSION)
+    run = db.claim_run(conn, VERSION, GRADE)
     db.finish_run(conn, run, status="ok", seconds=1.0)
     assert db.close_studies(conn, VERSION, prep_attempts=3) == [], "still picking"
     db.finish_picking(conn, st)
     assert db.close_studies(conn, VERSION, prep_attempts=3) == [], "a run is still queued"
-    other = db.claim_run(conn, VERSION)
+    other = db.claim_run(conn, VERSION, GRADE)
     db.finish_run(conn, other, status="error", seconds=1.0, error="boom")
     assert db.close_studies(conn, VERSION, prep_attempts=3) == [("o1", "std_1", "judging")], "judged, then rated"
     assert db.close_studies(conn, VERSION, prep_attempts=3) == [], "once"
@@ -621,7 +840,7 @@ def judged_ready(conn, configs=2, scores=(0.8, 0.5)):  # noqa: F811
     db.finish_picking(conn, st)
     prep_done(conn, "o1", "s-1")
     for score in [*scores, *[0.6] * (configs - len(scores))]:
-        run = db.claim_run(conn, VERSION)
+        run = db.claim_run(conn, VERSION, GRADE)
         db.finish_run(conn, run, status="ok", seconds=60.0, costs={"agent": 2.0}, score=score, verdict="partial")
     assert db.close_studies(conn, VERSION) == [("o1", "std_1", "judging")]
     return db.judging_study(conn, "o1", "std_1")

@@ -215,6 +215,50 @@ def test_a_study_with_nothing_to_compare_is_rated_and_done_at_once(conn):  # noq
     assert conn.execute("select status from studies").fetchone() == ("done",)
 
 
+def test_a_run_a_study_reuses_is_judged_against_its_own_candidate_and_rated_in_its_own_pool(conn):  # noqa: F811
+    """AL-245: std_2 reads std_1's baseline run of s1 and runs a candidate of its own. The reused run is std_2's
+    baseline: judged against that candidate under std_2's configs, and rated in std_2's pool on its own grade."""
+    seed(conn, Blobs(), configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    judging.close(conn)
+    conn.execute("update study_comparisons set status = 'ok', preference = 'A_clearly'")
+    assert judging.close(conn, boot=50)["done"] == [("o1", "std_1")]
+    conn.execute(
+        "insert into studies (org_id, id, label, rule, baseline_model, sessions_wanted, settings, created_by, status) "
+        "values ('o1', 'std_2', 'l', '{}', 'bedrock/m0', 1, '{\"parallel\": 4}', 'u', 'running')"
+    )
+    for n, (c, model) in enumerate((("std_2-b", "bedrock/m0"), ("std_2-x", "bedrock/m9"))):
+        conn.execute(
+            "insert into study_configs (org_id, study_id, id, role, model, label, position) "
+            "values ('o1', 'std_2', %s, %s, %s, %s, %s)",
+            (c, "baseline" if n == 0 else "candidate", model, c, n),
+        )
+    conn.execute(
+        "insert into study_sessions (org_id, study_id, session_id, kept, labelled_at) "
+        "values ('o1', 'std_2', 's1', true, now())"
+    )
+    conn.execute(
+        "insert into study_runs (org_id, id, study_id, session_id, config_id, harness, status, reuses, finished_at) "
+        "values ('o1', 'srun_2_b', 'std_2', 's1', 'std_2-b', 'claude-code', 'reused', 'srun_s1_b', now())"
+    )
+    conn.execute(
+        "insert into study_runs (org_id, id, study_id, session_id, config_id, harness, status, score, finished_at) "
+        "values ('o1', 'srun_s1_x', 'std_2', 's1', 'std_2-x', 'claude-code', 'ok', 0.5, now())"
+    )
+
+    assert judging.close(conn) == {"judging": [("o1", "std_2")], "done": []}
+    got = [r for r in comparisons(conn) if "std_2-x" in r[1:3]]
+    assert [(frozenset(r[1:3]), frozenset(r[3:5])) for r in got] == [
+        (frozenset(("std_2-b", "std_2-x")), frozenset(("srun_s1_b", "srun_s1_x")))
+    ], "std_1's run, as std_2's baseline"
+    conn.execute("update study_comparisons set status = 'ok', preference = 'A_clearly' where status = 'queued'")
+    assert judging.close(conn, boot=50)["done"] == [("o1", "std_2")]
+    combined, method = conn.execute(
+        "select ratings, method from replay_ratings where pool = 'study:std_2' and metric = 'combined'"
+    ).fetchone()
+    assert set(combined) == {"std_2-b", "std_2-x"} and method["anchor"] == "std_2-b"
+    assert combined["std_2-b"]["score"] == pytest.approx(0.9), "the reused run's own grade"
+
+
 class SessionJudge(Judge):
     """The judge's fakes, answering with the session pair rubric's criteria."""
 

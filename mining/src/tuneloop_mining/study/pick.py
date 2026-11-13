@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from .. import mine
 from ..start import StartError
-from . import db, prep
+from . import db, grade, prep
 
 BATCH = 5  # sessions labelled at a time
 
@@ -112,6 +112,7 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
                 turns=t.turns,
                 touched=t.touched,
                 version=prep.VERSION,
+                grade_version=grade.VERSION,
             ):
                 return f"{name}: lost its lease"
             kept += dropped is None
