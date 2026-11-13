@@ -53,17 +53,29 @@ export function Reference({ study, session }: { study: string; session: StudySes
   if ('error' in got) return <Note>The reference could not be read: {got.error}</Note>
   if (!got.ok) return <Note>Its prep is from before references were made, so it has none.</Note>
   const ref = got.ok
+  // A frame that scrolls on its own, so a long reference doesn't push the
+  // runs below it off the page. A block, not the flex column: in a column of
+  // capped height, the cards (which clip their overflow) would shrink instead.
   return (
-    <div className="flex flex-col gap-4">
-      <Facts reference={ref} />
-      <Flags flags={ref.flags} />
-      {ref.patches.length ? (
-        ref.patches.map((p, i) => (
-          <Patch key={i} study={study} session={session.sessionId} n={i} patch={p} byRepo={severalRepos(ref.patches)} />
-        ))
-      ) : (
-        <Note>No changes: {ref.empty ?? 'its calls changed nothing'}.</Note>
-      )}
+    <div className="max-h-[70vh] overflow-y-auto rounded-panel border border-border p-3">
+      <div className="flex flex-col gap-4">
+        <Facts reference={ref} />
+        <Flags flags={ref.flags} />
+        {ref.patches.length ? (
+          ref.patches.map((p, i) => (
+            <Patch
+              key={i}
+              study={study}
+              session={session.sessionId}
+              n={i}
+              patch={p}
+              byRepo={severalRepos(ref.patches)}
+            />
+          ))
+        ) : (
+          <Note>No changes: {ref.empty ?? 'its calls changed nothing'}.</Note>
+        )}
+      </div>
     </div>
   )
 }
