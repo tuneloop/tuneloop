@@ -11,7 +11,10 @@ it alone or rewrites it to print what the agent should see:
   no_access  "This command cannot be run. Try something else.", exit code 1
 
 Stand-ins (/tr/placeholders.json: files the original environment held, here empty files of the same size
-and date) the command names are reported too, so the agent can answer a read of one from the recordings.
+and date) the command names, by path or by a pattern the shell expands to one, are reported too, so the agent can
+answer a read of one from the recordings. A path is a stand-in only while the file made there is (its device,
+inode, size and date, listed when it was made): once the candidate moves it away, puts its own file there or
+writes to it, the file is the candidate's (AL-237).
 
 A Read of a file the sandbox lacks, or of a stand-in, is asked about the same way (as the shell read of the same
 lines); every other Read goes ahead untouched. Lines the agent answers with are written at their line numbers to
@@ -24,6 +27,7 @@ If the environment agent cannot be reached the command runs as is (the sandbox's
 network blocks outside systems anyway).
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -48,18 +52,29 @@ PATH = re.compile(
     r"|/(?:Users|home|private|tmp|var|opt|Volumes|root|mnt|srv)/[^\s'\"`;|&)<>,*]+)"
 )
 DB_FILE = re.compile(r"[^\s'\"=]+\.(?:db|sqlite3?|duckdb)\b")
+GLOB = re.compile(r"[*?[]")
+
+
+def _globbed(pattern: str, path: str) -> bool:
+    """The shell would expand the pattern to the path: each part matches, and a part starting with a dot only by a
+    pattern part that does too."""
+    want, have = pattern.split("/"), path.split("/")
+    return len(want) == len(have) and all(
+        fnmatch.fnmatchcase(h, w) and (w.startswith(".") or not h.startswith(".")) for w, h in zip(want, have)
+    )
 
 
 def stand_ins_named(command: str, base: str, known: list[str]) -> list[str]:
-    """The stand-ins the command names: a word that resolves to one from where the command runs, or a stand-in's
-    path below the home folder anywhere in it (code builds it: `HOME + '/.tuneloop/tuneloop.sqlite'`)."""
+    """The stand-ins the command names: a word that resolves to one from where the command runs, or a pattern the
+    shell expands to one there (`for f in *.gz`), or a stand-in's path below the home folder anywhere in it (code
+    builds it: `HOME + '/.tuneloop/tuneloop.sqlite'`)."""
     found: list[str] = []
     for word in re.findall(r"[^\s'\"|;&()<>=`]+", command) if known else []:
         path = os.path.normpath(
             os.path.join(base, os.path.expanduser(word.replace("${HOME}", "~", 1).replace("$HOME", "~", 1)))
         )
-        if path in known and path not in found:
-            found.append(path)
+        globbed = [k for k in known if _globbed(path, k)] if GLOB.search(word) else []
+        found += [p for p in ([path] if path in known else globbed) if p not in found]
     home = os.path.expanduser("~").rstrip("/") + "/"
     for path in known:
         if path.startswith(home) and "/" in path[len(home) :] and path[len(home) :] in command and path not in found:
@@ -67,11 +82,23 @@ def stand_ins_named(command: str, base: str, known: list[str]) -> list[str]:
     return found
 
 
+def _is_made(stand_in: dict) -> bool:
+    """The file at its path is still the one made there: the same device, inode, size and modification time."""
+    try:
+        st = os.stat(stand_in["path"])
+    except (OSError, KeyError, TypeError):
+        return False
+    made = [stand_in.get(k) for k in ("dev", "ino", "size", "mtime")]
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns // 10**9] == made
+
+
 def _stand_ins() -> list[str]:
+    """The stand-ins' paths, while each holds the file made for it: one the candidate moved away, replaced or wrote
+    to is its own from then on (AL-237), and reads of it run as any other."""
     try:
         with open(STAND_INS) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            return [m["path"] for m in json.load(f) if _is_made(m)]
+    except (OSError, ValueError, TypeError):
         return []
 
 
@@ -89,7 +116,7 @@ def _context(command: str, cwd: str) -> tuple[dict, dict, list[str]]:
     """({path: source} of the code files the command runs that exist here, {path: exists} for the paths and
     database files it or those files name, the stand-ins they name): what the environment agent needs to judge
     a script or a file read."""
-    m = re.match(r"\s*cd\s+(\S+)", command)
+    m = re.match(r"\s*cd\s+([^\s;&|]+)", command)
     base = (
         os.path.normpath(os.path.join(cwd or "/", os.path.expanduser(m.group(1).strip("'\"")))) if m else (cwd or "/")
     )

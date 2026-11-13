@@ -998,7 +998,13 @@ One PR each:
      recorded write names, or a temporary one, gets none (the session may have
      made it); one in a checkout goes in its repo's `info/exclude` (a
      worktree's `.git` is a file), out of the graded diff. A file in a
-     checkout the recordings show whole is written instead (AL-235).
+     checkout the recordings show whole is written instead (AL-235). Each
+     stand-in is listed with the device, inode, size and date of the file
+     made, and `hook.py` treats a path as one only while the file there still
+     has them (AL-237): once the candidate moves it away and puts its own file
+     there (a `git worktree add` over a folder of them), or writes to it,
+     reads of it run as any other. A command names one by path or by a
+     pattern the shell expands to it (`for f in *.gz`).
    - **A history over the window is cut, not compacted** (deferred,
      2026-11-04). Enterprise's native resume compacted it first with the
      candidate's own `/compact`, cached per task and model (`tr_compactions`);
