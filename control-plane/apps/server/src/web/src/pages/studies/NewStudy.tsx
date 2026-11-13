@@ -114,6 +114,8 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
   const current = options?.key === rangeKey && !loadError
   // An entry with nothing picked is left out, so a study can change the default alone.
   const rule: StudyRule = useMemo(() => ruleOf(entries, fallback), [entries, fallback])
+  // An entry for all signals is Everything else (AL-253), which then needs no models of its own.
+  const forAll = rule.rules.some((e) => Object.keys(e.match).length === 0)
   const checked = useMemo(() => (data ? checkStudyRule(rule, data.signals, data.models) : null), [data, rule])
   const base: StudyBase | null = useMemo(
     () =>
@@ -298,8 +300,10 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             </div>
             <MultiSelect all="Pick models" noun="models" options={models} value={fallback} onChange={setFallback} />
             <p className="text-[12px] text-muted-fg">
-              Every turn no entry matches goes here, harness prompts such as titles included. Nothing stands behind it:
-              a request its model can&rsquo;t serve fails, as it would if published.
+              {forAll
+                ? 'An entry for all signals is Everything else, so leave this empty: every turn no other entry matches goes to that entry’s models.'
+                : 'Every turn no entry matches goes here, harness prompts such as titles included.'}{' '}
+              Nothing stands behind it: a request its model can&rsquo;t serve fails, as it would if published.
             </p>
           </div>
         </div>

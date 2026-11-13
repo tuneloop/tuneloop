@@ -348,6 +348,17 @@ describe('creating a study', () => {
     expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
   })
 
+  it('takes an entry for all signals as Everything else, with none of its own (AL-253)', async () => {
+    const res = await create(owner, {
+      ...PLANNING,
+      rule: { rules: [{ match: {}, candidates: [SONNET] }], default: null },
+    })
+    expect(res.statusCode).toBe(201)
+    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
+    expect(sent[1]).toMatchObject({ default: [SONNET], rules: [] })
+    expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
+  })
+
   it('is for owners and admins', async () => {
     const before = await count('studies', owner.orgId)
     expect((await create(member, PLANNING)).statusCode).toBe(403)

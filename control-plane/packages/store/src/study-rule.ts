@@ -33,7 +33,10 @@ export interface StudyEntry {
 
 export interface StudyRule {
   rules: StudyEntry[]
-  /** Candidates for Everything else, the default. Required: null is only ever refused (`checkStudyRule`). */
+  /**
+   * Candidates for Everything else, the default. Required unless an entry is for all signals, which is kept
+   * as Everything else (`checkStudyRule`): a kept rule always has them.
+   */
   default: string[] | null
 }
 
@@ -163,10 +166,13 @@ export function unservedModels(blocks: RoutingBlock[], offered: string[]): strin
 /**
  * A rule as kept, or why it is refused: candidates for Everything else, since
  * a config has nothing behind it; each entry's match checked as a dataset's
- * filters are (`checkFilters`) and stating something; no two entries with the
- * same match; every candidate a model the organization serves, each named
- * once. Entries may be none: Everything else alone routes every turn to one
- * model.
+ * filters are (`checkFilters`); no two entries with the same match; every
+ * candidate a model the organization serves, each named once. Entries may be
+ * none: Everything else alone routes every turn to one model.
+ *
+ * An entry for all signals (a match stating nothing) takes every turn no other
+ * entry matches, which is what Everything else is (AL-253): it is kept as
+ * Everything else, so Everything else is then given no candidates of its own.
  */
 export function checkStudyRule(
   rule: StudyRule,
@@ -184,18 +190,29 @@ export function checkStudyRule(
   }
   const rules: StudyEntry[] = []
   const seen = new Set<string>()
+  // The entry for all signals, by its number, and its candidates.
+  let forAll: { n: number; candidates: string[] } | null = null
   for (const [i, entry] of rule.rules.entries()) {
     const checked = checkFilters(entry.match, signals)
     if ('error' in checked) return checked
-    if (!checked.filters) return { error: `entry ${i + 1} matches nothing: give it a signal value` }
+    const candidates = candidatesOf(entry.candidates, `entry ${i + 1}`)
+    if (!Array.isArray(candidates)) return candidates
+    if (!checked.filters) {
+      if (forAll) return { error: `entries ${forAll.n} and ${i + 1} are both for all signals` }
+      forAll = { n: i + 1, candidates }
+      continue
+    }
     const key = normal(checked.filters)
     if (seen.has(key)) return { error: `entries ${entryName(checked.filters)} have the same match` }
     seen.add(key)
-    const candidates = candidatesOf(entry.candidates, `entry ${i + 1}`)
-    if (!Array.isArray(candidates)) return candidates
     rules.push({ match: checked.filters, candidates })
   }
-  const fallback = candidatesOf(rule.default ?? [], 'Everything else')
+  if (forAll && rule.default?.length) {
+    return {
+      error: `entry ${forAll.n} is for all signals, which is Everything else: pick its models in one of the two`,
+    }
+  }
+  const fallback = forAll ? forAll.candidates : candidatesOf(rule.default ?? [], 'Everything else')
   if (!Array.isArray(fallback)) return fallback
   // Counted, never made: the product grows as candidates to the power of entries, and making them first is
   // what a request of eight entries can run a process out of memory with. One more than the cap is let
