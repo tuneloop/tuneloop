@@ -169,12 +169,12 @@ class Others:
 def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> Others:
     """The repos besides the start's that the session used: every path its calls name (a file tool's, a working
     directory, the paths in a command and in the scripts it runs inline, the folders its `cd`s and `git -C`s go to,
-    relative ones from where the call ran), outside the start's checkout, below a
+    relative ones from where the call's shell stood: `_shells`), outside the start's checkout, below a
     folder named like a mirrored repo other than the start's that holds the folder or a file the session named in
     it. Each is checked out at its default branch where it stood when the session started. Then the worktrees of
     the start's repo the session used that were there when it began (`_worktrees`)."""
     named, gits, adds = [], [], {}  # (call, path), (call, folder git ran in), {folder: the call that first added it}
-    for k, c in enumerate(doc.calls):
+    for k, (c, here) in enumerate(zip(doc.calls, _shells(doc, start))):
         i = c.input if isinstance(c.input, dict) else {}
         named += [
             (k, v)
@@ -183,9 +183,8 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
         ]
         cmd = command_of(c)
         named += [(k, p) for p in _HOME_PATH.findall(cmd)]
-        # where its `cd`s went and where its git ran, a relative folder from where the call ran; none its line doesn't
-        # say (`git -C $w`)
-        here = i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
+        # where its `cd`s went and where its git ran, a relative folder from where its shell stood; none its line
+        # doesn't say (`git -C $w`), nor a relative one from a shell whose folder isn't known
         went = [(what, d) for what, d in rules.folders(cmd, here, start.home) if d]
         named += [(k, d) for _, d in went]
         gits += [(k, d) for what, d in went if what.startswith("git")]
@@ -240,6 +239,40 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
         }
     )
     return Others([*checkouts, *worktrees], unmirrored, made)
+
+
+def _shells(doc: Document, start: Checkout) -> list[str | None]:
+    """Where each call ran, in `doc.calls`' order: its own `workdir`, else where its shell stood, None where that isn't
+    known. Claude Code keeps the main thread's shell from one call to the next: a line leaves it where its last `cd`
+    went (`rules.folders`), the harness puts it back where a result says so ("Shell cwd was reset to …"),
+    EnterWorktree moves it into the worktree and ExitWorktree back to where the session started. A line left running
+    in the background moves it not at all (the replay skips one). A subagent's shell starts each call where the
+    session started ("Agent threads always have their cwd reset between bash calls"), as every command of a harness
+    that starts each one afresh does (`rules.FRESH_SHELL`: Codex, opencode, pi)."""
+    out, shell = [], start.cwd
+    keeps = doc.source not in rules.FRESH_SHELL
+    for c in doc.calls:
+        i = c.input if isinstance(c.input, dict) else {}
+        workdir = i["workdir"] if isinstance(i.get("workdir"), str) and i["workdir"] else None
+        main = keeps and c.agent is None
+        here = workdir or (shell if main else start.cwd)
+        out.append(here)
+        if not main or workdir:
+            continue
+        if c.action == "shell" and not i.get("run_in_background"):
+            for what, d in rules.folders(command_of(c), here, start.home):
+                if what == "cd":
+                    shell = d
+            shell = rules.cwd_reset(c.result) or shell
+        elif c.name == "EnterWorktree" and not c.is_error:
+            entered = i.get("path")
+            if isinstance(entered, str) and entered:  # one that exists: moved into
+                shell = _absolute(entered, start.home)
+            elif m := rules.WORKTREE_CREATED.search(c.result or ""):
+                shell = _absolute(m.group(1), start.home)
+        elif c.name == "ExitWorktree" and not c.is_error and (c.result or "").startswith("Exited"):
+            shell = start.cwd
+    return out
 
 
 # A `git worktree list` line: the worktree's path, its HEAD, and its branch (none: a detached HEAD).
@@ -333,8 +366,8 @@ def _remoted(doc: Document, start: Checkout) -> list[str]:
     from a call that ran them in that folder alone: a push with nothing to send prints no remote, so a line from a
     call that pushed from two folders, or from one it doesn't say (`git -C $w push`), could be either's."""
     out = []
-    for c in doc.calls:
-        ran = {d for what, d in rules.folders(command_of(c), _here(c, start), start.home) if what in _TALKS_TO_A_REMOTE}
+    for c, here in zip(doc.calls, _shells(doc, start)):
+        ran = {d for what, d in rules.folders(command_of(c), here, start.home) if what in _TALKS_TO_A_REMOTE}
         if (
             len(ran) == 1
             and None not in ran
@@ -344,25 +377,19 @@ def _remoted(doc: Document, start: Checkout) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _here(call, start: Checkout) -> str:
-    """Where a call ran: its own `workdir`, else where the session started."""
-    i = call.input if isinstance(call.input, dict) else {}
-    return i["workdir"] if isinstance(i.get("workdir"), str) else start.cwd
-
-
 def _shown(doc: Document, start: Checkout, roots: list[str]) -> dict[str, tuple[str | None, str | None]]:
     """{root: (HEAD, branch)}: what git's own output first showed of each worktree, in the session's order: a `git
     worktree list` of the start's checkout (its HEAD, and its branch or none for a detached one), or a `git status`
     run there, and nowhere else on its line (nor where the line doesn't say: `git -C $w status`), that names one
     branch."""
     out: dict[str, tuple[str | None, str | None]] = {}
-    for c in doc.calls:
+    for c, here in zip(doc.calls, _shells(doc, start)):
         for root, seen in _listing(c, start).items():
             if root in roots:
                 out.setdefault(root, seen)
         if not c.result or "status" not in (cmd := command_of(c)):
             continue
-        ran = [d for what, d in rules.folders(cmd, _here(c, start), start.home) if what == "git status"]
+        ran = [d for what, d in rules.folders(cmd, here, start.home) if what == "git status"]
         names = set(_ON_BRANCH.findall(c.result))
         if _STATUS_SHOWS_BRANCH.search(cmd):
             names |= set(_SHORT_BRANCH.findall(c.result))

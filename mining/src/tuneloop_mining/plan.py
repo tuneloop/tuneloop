@@ -61,7 +61,6 @@ _PUSH_FAILED = re.compile(r"^(?: ! \[(?:remote )?rejected\]|error: failed to pus
 # A push the offline one can't stand for: every branch or tag, a mirror, or nothing pushed at all.
 _PUSH_UNSURE = {"--all", "--branches", "--mirror", "--tags", "--prune", "-n", "--dry-run"}
 _PUSH_TAKES_VALUE = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
-_CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
 # Where Claude Code's EnterWorktree branches from, by its default `worktree.baseRef: fresh`: origin/<default
 # branch>. The setting isn't on the wire; `head` (the local HEAD) is the driver's fallback when the ref is missing.
 _WORKTREE_BASE = "origin/HEAD"
@@ -92,8 +91,6 @@ _NO_FILES = {
     "Monitor",
     "ScheduleWakeup",
 }
-# Agents whose shell doesn't keep a `cd` from one command to the next.
-_FRESH_SHELL = {"opencode", "Anthropic", "codex"}
 # What Codex's `exec` programs call that the replay reads: its own tools, and
 # ones that touch no file (MCP's are any `mcp__` name).
 _CODEX_TOOLS = {"exec_command", "apply_patch", "write_stdin"}
@@ -169,7 +166,7 @@ def _moves_of(call: Call, ctx: Context) -> dict | None:
     still moves as the recording's did, so the next command's relative paths run where they ran. None for a line that
     moved no shell, or a harness whose shell keeps no `cd`. (`pushd` and `popd` may write, so a line with one is no
     check line: it runs.)"""
-    if ctx.source in _FRESH_SHELL or _workdir(call):
+    if ctx.source in rules.FRESH_SHELL or _workdir(call):
         return None
     cmd = command_of(call)
     moves = _moves(_sequenced(cmd) if _exited_0(call, cmd) else cmd)
@@ -185,8 +182,8 @@ def _moves_of(call: Call, ctx: Context) -> dict | None:
         "exit_unknown": True,
         "moves_only": True,
     }
-    if reset := _CWD_RESET.search(call.result or ""):
-        step["cwd_after"] = reset.group(1)
+    if reset := rules.cwd_reset(call.result):
+        step["cwd_after"] = reset
     return step
 
 
@@ -511,10 +508,10 @@ def _shell(call: Call, ctx: Context) -> dict:
         step["exit_unknown"] = True  # what the program printed for it holds no exit code, nor a failure
     if call.polled:
         step["polled"] = True
-    if ctx.source in _FRESH_SHELL:
+    if ctx.source in rules.FRESH_SHELL:
         step["cwd_after"] = ctx.cwd
-    elif reset := _CWD_RESET.search(call.result or ""):
-        step["cwd_after"] = reset.group(1)
+    elif reset := rules.cwd_reset(call.result):
+        step["cwd_after"] = reset
     if made := committed(recorded, call.result or "", ctx.repo):
         step.update(expect_commit=made, expect_tree=ctx.repo.git("rev-parse", f"{made}^{{tree}}").strip())
     return step

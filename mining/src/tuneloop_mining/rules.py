@@ -129,6 +129,19 @@ _MCP_LOCAL = ("mcp__node_repl__",)
 # (`at “/r/.claude/worktrees/x” on branch “worktree-x”.`); older text had none.
 WORKTREE_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
 
+# Agents whose shell doesn't keep a `cd` from one command to the next.
+FRESH_SHELL = {"opencode", "Anthropic", "codex"}
+# What Claude Code adds to a command's result when it put the shell back in the session's folder (the line left it
+# outside the session's folders): a line of its own, at the end but for notes of its own ("[This command modified …]").
+# A file the command printed can quote the words too, mid-line.
+_CWD_RESET = re.compile(r"^Shell cwd was reset to (/.*?)[ \t]*$", re.M)
+
+
+def cwd_reset(result: str | None) -> str | None:
+    """The folder a command's result says the harness put the shell back in after it; None if it says none."""
+    found = _CWD_RESET.findall(result or "")
+    return found[-1] if found else None
+
 
 _GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 # What the shell expands in a path that the recording doesn't say: a variable (`$w`, `${w}`), a command's output
@@ -136,12 +149,12 @@ _GIT_TAKES_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--ex
 _EXPANDED = re.compile(r"[$`]")
 
 
-def folders(cmd: str, here: str, home: str | None = None) -> list[tuple[str, str | None]]:
+def folders(cmd: str, here: str | None, home: str | None = None) -> list[tuple[str, str | None]]:
     """Where a shell line goes, in order: `("cd", folder)` for each `cd` or `pushd`, and `("git <subcommand>",
     folder)` for each git command, at the folder it runs in (its own `-C`s). Each is resolved from where the one
     before it went, from `here`: `~` and `$HOME` are `home`, a relative path is from there. The folder is None where
     it isn't known: a path the shell expands otherwise (`git -C $w`), or a relative one after a move to such a path
-    (`cd $w && git -C ../x`)."""
+    (`cd $w && git -C ../x`) or from a `here` of None."""
     return [(what, at) for what, at, _ in _went(cmd, here, home)]
 
 
@@ -163,7 +176,7 @@ def _went(cmd: str, here: str | None, home: str | None) -> list[tuple[str, str |
     return out
 
 
-def worktree_adds(cmd: str, here: str, home: str | None = None) -> list[str]:
+def worktree_adds(cmd: str, here: str | None, home: str | None = None) -> list[str]:
     """The folders a shell line's `git worktree add`s make, each resolved from where its git runs (`folders`)."""
     out = []
     for what, at, args in _went(cmd, here, home):

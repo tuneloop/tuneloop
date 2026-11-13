@@ -222,6 +222,16 @@ def test_the_harness_resetting_the_shell_folder_is_kept():
     )
 
 
+def test_a_reset_is_the_harness_line_at_the_end_not_text_the_command_printed():
+    """Claude Code says it put the shell back on a line of its own at the end of the result, before any note of its
+    own; a file the command printed can quote the words (this code's own source does, mid-line)."""
+    note = "\n[This command modified 1 file you've previously read: x.md. Call Read before editing.]"
+    reset = step(call("Bash", "shell", {"command": "cd /tmp && ls"}, "x\nShell cwd was reset to /r" + note))
+    assert reset["cwd_after"] == "/r"
+    printed = '64:_CWD_RESET = re.compile(r"Shell cwd was reset to (\\S+)")\n'
+    assert "cwd_after" not in step(call("Bash", "shell", {"command": "grep -n reset plan.py"}, printed))
+
+
 def test_a_shell_that_does_not_keep_its_folder_starts_where_the_agent_says():
     """opencode runs each command in its `workdir`, else the project, and pi
     in the project: neither carries a `cd` to the next command."""
