@@ -1,7 +1,7 @@
 # Tier-free routing: rules name models, price ranks them
 
-Status (2026-11-09): implemented on branch `tierless-routing`, all five steps
-of the order of work below. Not merged. See [Implementation
+Status (2026-11-09): implemented, all five steps of the order of work below,
+in PR #141, merged 2026-11-09. See [Implementation
 notes](#implementation-notes) for what the design left open.
 It replaces the tier ladder described in [auto-routing.md](auto-routing.md)
 and [tier-fallback.md](tier-fallback.md). Those keep the reasoning behind
