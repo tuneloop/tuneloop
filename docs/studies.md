@@ -25,7 +25,10 @@ built under AL-212.
   The shape mirrors a routing block:
   `{rules: [{match, candidates}], default: [candidates]}`. Everything else is
   required; entries are not, so Everything else alone routes every turn to
-  one model.
+  one model. An entry for all signals (a match that states nothing) is
+  Everything else (AL-253): it takes every turn no other entry matches, so
+  it is kept as the default, and Everything else then has no candidates of
+  its own. Both at once, or two such entries, are refused.
 - **A baseline:** the current routing, or one model for the whole session.
 - **A base routing,** with a current-routing baseline only: the lists that
   baseline runs, `{default: [models], rules: [{match, models}]}`. It is the
@@ -703,7 +706,8 @@ Every query is scoped by organization. Making and cancelling a study need
   - It is a **400** when the body is malformed, when an entry's `match` fails
     `checkFilters` (`datasets.ts:377`: an `llm` signal takes only its
     declared values, and a header signal printable text), when the rule has
-    no Everything else, when a model is not offered, when a list a run routes
+    no Everything else (nor an entry for all signals) or both, when a model
+    is not offered, when a list a run routes
     on names a model the Mining key can't be served, when `base` comes with a
     one-model baseline, when it asks for no sessions at all, when a chosen
     session is one a study can't run, or when a limit is passed.
@@ -783,8 +787,10 @@ prep and run starts a sandbox from it.
   - **Try:** a multi-select of the models offered.
 
   Below the entries is an **Everything else** row, with Try alone. It must
-  have a model; its help text says every turn no entry matches goes there,
-  harness prompts included, with nothing behind it. If the When widgets are
+  have a model unless an entry is for all signals, when its help text says
+  to leave it empty; otherwise its help text says every turn no entry
+  matches goes there, harness prompts included. Either way nothing stands
+  behind it. If the When widgets are
   inline in `NewDataset.tsx`, they are lifted out so both dialogs share them.
 - **Baseline:** Base routing (the current routing), or One model with a
   model picker.

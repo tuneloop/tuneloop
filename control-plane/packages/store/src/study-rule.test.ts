@@ -204,6 +204,41 @@ describe('checking a rule', () => {
     expect(check({ rules: [], default: [SONNET, OPUS] })).toEqual({ rule: { rules: [], default: [SONNET, OPUS] } })
   })
 
+  it('takes an entry for all signals as Everything else, which then needs nothing of its own (AL-253)', () => {
+    // Every session on another model: the one entry matches every turn, so it is the default.
+    expect(check({ rules: [{ match: {}, candidates: [SOL, OPUS, SOL] }], default: null })).toEqual({
+      rule: { rules: [], default: [SOL, OPUS] },
+    })
+    // Beside a narrower entry, it is every turn that one doesn't match: Everything else again.
+    expect(
+      check({
+        rules: [
+          { match: {}, candidates: [SOL] },
+          { match: { task_type: ['coding:plan'] }, candidates: [SONNET] },
+        ],
+        default: [],
+      }),
+    ).toEqual({ rule: { rules: [{ match: { task_type: ['coding:plan'] }, candidates: [SONNET] }], default: [SOL] } })
+  })
+
+  it('refuses an entry for all signals beside Everything else’s own candidates, another such entry, or none', () => {
+    expect(check({ rules: [{ match: {}, candidates: [SOL] }], default: [OPUS] })).toMatchObject({
+      error: expect.stringMatching(/entry 1 is for all signals.*Everything else/),
+    })
+    expect(
+      check({
+        rules: [
+          { match: {}, candidates: [SOL] },
+          { match: {}, candidates: [OPUS] },
+        ],
+        default: null,
+      }),
+    ).toMatchObject({ error: expect.stringMatching(/entries 1 and 2 are both for all signals/) })
+    expect(check({ rules: [{ match: {}, candidates: [] }], default: null })).toMatchObject({
+      error: expect.stringMatching(/entry 1 needs at least one candidate/),
+    })
+  })
+
   it('refuses a match on a signal or value the published configuration does not have', () => {
     expect(check({ rules: [{ match: { mood: ['happy'] }, candidates: [SOL] }] })).toMatchObject({
       error: expect.stringMatching(/mood/),
@@ -213,8 +248,7 @@ describe('checking a rule', () => {
     })
   })
 
-  it('refuses an entry that matches nothing, or has no candidates', () => {
-    expect(check({ rules: [{ match: {}, candidates: [SOL] }] })).toMatchObject({ error: expect.any(String) })
+  it('refuses an entry with no candidates', () => {
     expect(check({ rules: [{ match: { task_type: ['coding:plan'] }, candidates: [] }] })).toMatchObject({
       error: expect.any(String),
     })
