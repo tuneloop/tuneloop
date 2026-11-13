@@ -13,6 +13,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
 import {
   config,
+  type AliasReport,
   type BareAliasFallback,
   type CredentialBody,
   type CredentialKind,
@@ -25,7 +26,7 @@ import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
-import { Alert, Field } from '@/components/ui/misc'
+import { Alert, Badge, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
@@ -329,11 +330,12 @@ function NewProvider({
   onDone: (problem: string | null) => void
 }) {
   const { run, busy, error } = useMutate()
-  const [typeId, setTypeId] = useState(vocabulary.provider_type[0]?.id ?? '')
-  const type = typeOf(vocabulary, typeId)
-  // Every catalog model by default, except where the customer deploys models
-  // one at a time and the list is what they deployed.
-  const [models, setModels] = useState<string[]>(type && !type.custom_upstream_ids ? type.models : [])
+  // No type until one is chosen: everything else on the form is the type's, so
+  // nothing else is shown before it -- and a default would be a choice nobody
+  // made.
+  const [typeId, setTypeId] = useState<string | null>(null)
+  const type = typeId ? typeOf(vocabulary, typeId) : undefined
+  const [models, setModels] = useState<string[]>([])
   const [names, setNames] = useState<Record<string, string>>({})
   const kinds = kindsFor(type?.transport ?? 'http')
   const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
@@ -344,6 +346,8 @@ function NewProvider({
   function pickType(id: string) {
     const next = typeOf(vocabulary, id)
     setTypeId(id)
+    // Every catalog model by default, except where the customer deploys models
+    // one at a time and the list is what they deployed.
     setModels(next && !next.custom_upstream_ids ? next.models : [])
     setNames({})
     setKind(kindsFor(next?.transport ?? 'http')[0]!)
@@ -357,7 +361,7 @@ function NewProvider({
     let problem: string | null = null
     const ok = await run(async () => {
       const { id } = await config.createProvider({
-        providerType: typeId,
+        providerType: typeId!,
         providerKey: str('providerKey'),
         region: str('region'),
         endpoint: str('endpoint'),
@@ -379,7 +383,6 @@ function NewProvider({
     if (ok) onDone(problem)
   }
 
-  if (!type) return null
   return (
     <Card>
       <CardHeader>
@@ -390,72 +393,154 @@ function NewProvider({
           bottom, that enables it.
         </CardDescription>
       </CardHeader>
-      <CardBody>
-        <form className="flex flex-col gap-5" onSubmit={submit}>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Type">
-              <Select value={typeId} onChange={(e) => pickType(e.target.value)}>
-                {vocabulary.provider_type.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.id} · {t.billing}
-                  </option>
-                ))}
-              </Select>
-            </Field>
+      <CardBody className="flex flex-col gap-5">
+        {type ? (
+          <ChosenType type={type} onChange={() => setTypeId(null)} />
+        ) : (
+          <TypePicker types={vocabulary.provider_type} existing={existing} onPick={pickType} />
+        )}
+        {type && typeId && (
+          <form className="flex flex-col gap-5" onSubmit={submit}>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label={taken ? 'Name' : 'Name (optional)'}
+                hint={
+                  taken
+                    ? `\`${typeId}\` is taken; a second account of this type needs its own name.`
+                    : `Defaults to ${typeId}. The prefix of every model id it serves.`
+                }
+              >
+                <Input name="providerKey" placeholder={typeId} required={taken} />
+              </Field>
+              {type.transport === 'bedrock' && (
+                <Field label="Region">
+                  <Input name="region" placeholder="us-east-1" required />
+                </Field>
+              )}
+              {type.endpoint_example && (
+                <Field label="Resource address" hint="The resource's address alone, with no path.">
+                  <Input name="endpoint" placeholder={type.endpoint_example} required />
+                </Field>
+              )}
+            </div>
+
             <Field
-              label={taken ? 'Name' : 'Name (optional)'}
+              label="Models"
               hint={
-                taken
-                  ? `\`${typeId}\` is taken; a second account of this type needs its own name.`
-                  : `Defaults to ${typeId}. The prefix of every model id it serves.`
+                type.custom_upstream_ids
+                  ? 'The ones deployed on this resource.'
+                  : 'The ones this account has access to.'
               }
             >
-              <Input name="providerKey" placeholder={typeId} required={taken} />
+              <ModelPicker type={type} selected={models} onChange={setModels} />
             </Field>
-            {type.transport === 'bedrock' && (
-              <Field label="Region">
-                <Input name="region" placeholder="us-east-1" required />
-              </Field>
-            )}
-            {type.endpoint_example && (
-              <Field label="Resource address" hint="The resource's address alone, with no path.">
-                <Input name="endpoint" placeholder={type.endpoint_example} required />
-              </Field>
-            )}
-          </div>
+            {type.custom_upstream_ids && <DeploymentNames models={models} names={names} onChange={setNames} />}
 
-          <Field
-            label="Models"
-            hint={
-              type.custom_upstream_ids ? 'The ones deployed on this resource.' : 'The ones this account has access to.'
-            }
-          >
-            <ModelPicker type={type} selected={models} onChange={setModels} />
-          </Field>
-          {type.custom_upstream_ids && <DeploymentNames models={models} names={names} onChange={setNames} />}
-
-          <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
-            <div className="text-sm font-medium">
-              Credential{' '}
-              <span className="font-normal text-muted-fg">
-                {type.allow_client_credential
-                  ? "— optional: without one, callers' own subscription credentials are forwarded"
-                  : '— can be set later; until then its models answer 403'}
-              </span>
+            <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
+              <div className="text-sm font-medium">
+                Credential{' '}
+                <span className="font-normal text-muted-fg">
+                  {type.allow_client_credential
+                    ? "— optional: without one, callers' own subscription credentials are forwarded"
+                    : '— can be set later; until then its models answer 403'}
+                </span>
+              </div>
+              <KindPicker kinds={kinds} kind={kind} onChange={setKind} />
+              <CredentialInputs kind={kind} required={false} />
             </div>
-            <KindPicker kinds={kinds} kind={kind} onChange={setKind} />
-            <CredentialInputs kind={kind} required={false} />
-          </div>
 
-          {error && <Alert>{error.message}</Alert>}
-          <div>
-            <Button type="submit" disabled={busy}>
-              Add provider
-            </Button>
-          </div>
-        </form>
+            {error && <Alert>{error.message}</Alert>}
+            <div>
+              <Button type="submit" disabled={busy}>
+                Add provider
+              </Button>
+            </div>
+          </form>
+        )}
       </CardBody>
     </Card>
+  )
+}
+
+/** What a group of types is called, by its billing. */
+const BILLING_GROUP: Record<string, string> = {
+  subscription: 'Subscriptions — a plan’s allowance',
+  metered: 'Metered — billed per token',
+}
+
+/** The facts that tell two types apart, beyond the name. */
+function typeFacts(type: ProviderType): string {
+  return [
+    type.custom_upstream_ids
+      ? 'the models you deploy'
+      : type.models.length === 1
+        ? '1 model'
+        : `${type.models.length} models`,
+    type.transport === 'bedrock' ? 'in an AWS region' : null,
+    type.endpoint_example ? 'at your own resource' : null,
+    type.allow_client_credential ? "or callers' own login" : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** Step one: every type in the catalog, by billing, and nothing chosen. */
+function TypePicker({
+  types,
+  existing,
+  onPick,
+}: {
+  types: ProviderType[]
+  existing: ProviderRow[]
+  onPick: (id: string) => void
+}) {
+  // In the catalog's order, grouped by billing in the order billings first appear.
+  const billings = [...new Set(types.map((t) => t.billing))]
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="text-sm font-medium">Choose a provider type</div>
+      {billings.map((billing) => (
+        <section key={billing} className="flex flex-col gap-2" aria-label={billing}>
+          <div className="text-[12px] font-semibold text-muted-fg">{BILLING_GROUP[billing] ?? billing}</div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {types
+              .filter((t) => t.billing === billing)
+              .map((t) => {
+                const added = existing.filter((p) => p.providerType === t.id).length
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onPick(t.id)}
+                    className="flex flex-col items-start gap-1 rounded-control border border-border bg-surface px-3.5 py-3 text-left transition-colors hover:border-primary/50 hover:bg-tint-success/30"
+                  >
+                    <span className="flex w-full items-center gap-2">
+                      <span className="font-mono text-[13px] font-medium">{t.id}</span>
+                      {added > 0 && <Badge className="ml-auto">{added === 1 ? 'added' : `${added} added`}</Badge>}
+                    </span>
+                    <span className="text-[12px] text-muted-fg">{typeFacts(t)}</span>
+                  </button>
+                )
+              })}
+          </div>
+        </section>
+      ))}
+    </div>
+  )
+}
+
+/** Step one, done: the type chosen, and the way back to the list. */
+function ChosenType({ type, onChange }: { type: ProviderType; onChange: () => void }) {
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-control border border-border bg-bg/60 px-3.5 py-2.5">
+      <span className="text-[12px] font-semibold text-muted-fg">Type</span>
+      <span className="font-mono text-[13px] font-medium">{type.id}</span>
+      <Badge>{type.billing}</Badge>
+      <span className="text-[12px] text-muted-fg">{typeFacts(type)}</span>
+      <Button type="button" size="sm" variant="ghost" className="ml-auto" onClick={onChange}>
+        Change
+      </Button>
+    </div>
   )
 }
 
@@ -836,11 +921,40 @@ const FALLBACKS: ReadonlyArray<{ value: BareAliasFallback; label: string }> = [
  * A client asking for `claude-opus-5` rather than `anthropic/claude-opus-5`
  * reaches the first provider, top to bottom, with it enabled. The policy says
  * what happens when that one answers 429, 529 or 503, or cannot be reached. The
- * resulting table is on the Publish screen, computed by the gateway.
+ * resulting table is under it, computed by the gateway.
  */
+/**
+ * The bare-name table the gateway's compiler would generate from the draft:
+ * which provider each bare model name reaches, and what it falls to.
+ *
+ * Only the gateway can compute it -- it comes from the enabled models, the
+ * providers' order and the catalog -- so this asks for a dry run whenever the
+ * draft changes and keeps the table from the last one accepted. A refusal
+ * keeps the previous table rather than blanking it, as the Routing page's rank
+ * prices do: the draft is often invalid for a moment while it is being edited.
+ */
+function useAliasTable(draft: Draft): AliasReport[] | null {
+  const [aliases, setAliases] = useState<AliasReport[] | null>(null)
+  const key = JSON.stringify(draft.compiled)
+  useEffect(() => {
+    let live = true
+    config
+      .validate()
+      .then((report) => {
+        if (live && report.ok) setAliases(report.aliases)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [key])
+  return aliases
+}
+
 function BareNames({ draft, canEdit }: { draft: Draft; canEdit: boolean }) {
   const { run, busy } = useMutate()
   const aliases = draft.rows.aliases
+  const table = useAliasTable(draft)
   return (
     <Card>
       <CardHeader>
@@ -860,11 +974,31 @@ function BareNames({ draft, canEdit }: { draft: Draft; canEdit: boolean }) {
             if (canEdit && !busy) void run(() => config.setBareAliasFallback(value))
           }}
         />
+        {table && table.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            <div className="text-xs text-muted-fg">
+              Who answers each bare name. The first option serves; the next only on a 429, 529, 503 or an unreachable
+              upstream.
+            </div>
+            {table.map((alias) => (
+              <div key={alias.id} className="flex flex-wrap items-center gap-2">
+                <span className="min-w-44 font-mono text-sm">{alias.id}</span>
+                <span className="text-muted-fg">→</span>
+                {alias.options.map((option, i) => (
+                  <span key={option} className="flex items-center gap-1">
+                    <span className="font-mono text-xs">{option}</span>
+                    {i > 0 && alias.fallback && <Badge tone="primary">fallback: {alias.fallback}</Badge>}
+                    {i === 0 && alias.source === 'hand_written' && <Badge tone="warn">hand-written</Badge>}
+                  </span>
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
         {aliases.length > 0 && (
           <div className="flex flex-col gap-2">
             <div className="text-xs text-muted-fg">
-              Written by hand, and taken as written. Change them by pasting an{' '}
-              <code className="font-mono">aliases:</code> section.
+              Written by hand in an imported document, and taken as written. These forms do not edit them.
             </div>
             {aliases.map((alias) => (
               <div key={alias.id} className="flex flex-wrap items-center gap-2 text-sm">

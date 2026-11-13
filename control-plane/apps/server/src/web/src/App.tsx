@@ -13,9 +13,7 @@
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Keys } from '@/pages/Keys'
-import { Providers } from '@/pages/Providers'
-import { Publish } from '@/pages/Publish'
-import { Routing } from '@/pages/Routing'
+import { Gateway } from '@/pages/Gateway'
 import { Benchmarks } from '@/pages/Benchmarks'
 import { BenchmarksV2 } from '@/pages/BenchmarksV2'
 import { GithubInstalled } from '@/pages/GithubInstalled'
@@ -23,16 +21,15 @@ import { GithubSetup } from '@/pages/GithubSetup'
 import { Sessions } from '@/pages/Sessions'
 import { Settings } from '@/pages/Settings'
 import { Usage } from '@/pages/Usage'
-import { ConfigProvider } from '@/config-state'
+import { gatewayTabFor } from '@/lib/gateway-route'
 import { Badge } from '@/components/ui/misc'
 import { navigate, usePath } from '@/router'
 import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
 
 const TABS = [
-  { path: '/', label: 'Providers' },
-  { path: '/routing', label: 'Routing' },
-  { path: '/publish', label: 'Publish' },
+  // Providers, Signals, Routing and Versions, and the bar that publishes them.
+  { path: '/gateway', label: 'Gateway' },
   { path: '/usage', label: 'Usage' },
   { path: '/sessions', label: 'Sessions' },
   // Owners and admins only, as the server decides: a dataset is mined from
@@ -47,15 +44,12 @@ const TABS = [
 /**
  * The tab a path shows. Members lives inside Settings now, so `/members` -- an
  * old bookmark or link -- lands there; any other unknown path (including the
- * `/client/` asset prefix) is Providers, the first tab, with its tab lit.
+ * `/client/` asset prefix) is Gateway, the first tab, with its tab lit.
  */
 function tabFor(path: string): string {
   if (TABS.some((tab) => tab.path === path)) return path
-  return path === '/members' ? '/settings' : '/'
+  return path === '/members' ? '/settings' : '/gateway'
 }
-
-/** The configuration pages share one loader; the rest do not need it. */
-const CONFIG_PATHS = new Set(['/', '/routing', '/publish'])
 
 /** The masthead, tab nav and main column share one measure. */
 const MEASURE = 'mx-auto w-full max-w-[1180px] px-7'
@@ -138,10 +132,8 @@ export function App() {
         </div>
       </nav>
       <main className={cn(MEASURE, 'flex-1 py-7')}>
-        {CONFIG_PATHS.has(tab) ? (
-          <ConfigProvider>
-            {tab === '/routing' ? <Routing /> : tab === '/publish' ? <Publish /> : <Providers />}
-          </ConfigProvider>
+        {tab === '/gateway' ? (
+          <Gateway tab={gatewayTabFor(path) ?? 'providers'} />
         ) : tab === '/usage' ? (
           <Usage />
         ) : tab === '/sessions' ? (

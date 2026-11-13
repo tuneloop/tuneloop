@@ -1,5 +1,6 @@
 export * from './auth'
 export * from './config-import'
+export * from './config-restore'
 export * from './config-routing'
 export * from './config-rows'
 export * from './config-signals'

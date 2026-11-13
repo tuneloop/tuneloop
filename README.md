@@ -85,14 +85,13 @@ For frontend work, `pnpm dev` runs the API under `tsx watch` and
 
 ### 5. Configure, publish, and mint a key
 
-In the UI: add a provider and its credential, add models, set the routing
-ladder, then **Publish**. Or paste the whole thing — the Providers and Routing
-screens both take the untyped YAML the gateway reads, and
-`crates/core/data/legacy-config.yaml` is a complete one to copy. (The typed form in
-`example-config.yaml`, where each provider names a `type:` from the catalog, is what
-`router publish --config` reads; the paste box learns it in a follow-up.) A pasted
-document cannot carry a credential (set those on the provider card afterwards),
-and a `providers:` or `routing:` block replaces that section entirely. The gateway must be reachable to *edit* as well as to
+In the UI, on the **Gateway** tab: add a provider and its credential and pick its
+models, set up signals and routing, then **Publish** from the bar across the top,
+which shows whenever the draft differs from the version running. Or send the whole
+thing to `POST /api/config/import`, which takes the YAML the gateway reads
+(`crates/core/data/example-config.yaml` is a complete one to copy; the UI's paste box
+is gone). An imported document cannot carry a credential (set those on the provider
+card afterwards), and a `providers:` or `routing:` block replaces that section entirely. The gateway must be reachable to *edit* as well as to
 publish — the vocabulary the forms offer and the ~15 invariants are both its,
 which is what stops a second definition of "valid" existing here. A refusal is a
 422 you fix by editing; an unreachable gateway is a 503 an operator fixes.

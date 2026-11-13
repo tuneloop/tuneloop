@@ -124,6 +124,13 @@ org_config_versions(org_id, version, compiled jsonb, published_by, published_at,
 `(id, active_config_version) -> org_config_versions(org_id, version)` prevents the pointer naming a
 version that was never published.
 
+> **AL-255:** the control plane also keeps the rows each version was published from, in its own
+> `config_version_sources`. Rolling back from the UI restores them along with the pointer, so the
+> draft is the running configuration again rather than one Publish from undoing the rollback; and
+> the draft endpoint compares the rows with the running version's to say which sections are
+> unpublished. A version published without them (before AL-255, or by `router publish`) can't be
+> restored from the UI.
+
 The load-bearing property: `compiled` is the **existing `Config` struct as JSON** — same field names,
 same `Provider` / `ModelSpec` / `Routing` / `Classifier` shapes — with the five `*_env` fields
 replaced by one sealed credential. So on the Rust side this is a sibling of the existing loader, and

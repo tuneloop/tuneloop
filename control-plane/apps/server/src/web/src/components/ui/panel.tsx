@@ -2,8 +2,8 @@
  * An inset panel, styled as enterprise's `.notice`.
  *
  * Four copies of this had been written by hand -- the reveal-once secret in
- * `Keys` and `Members`, the import result in `ImportYaml`, and the refusal block
- * in `Publish`. They drifted: three used `bg-muted`, one used `bg-danger/5`, and
+ * `Keys` and `Members`, the old paste box's import result, and the old Publish
+ * page's refusal block. They drifted: three used `bg-muted`, one used `bg-danger/5`, and
  * only one set a text size.
  *
  * `title` is optional because the import result leads with a badge row rather

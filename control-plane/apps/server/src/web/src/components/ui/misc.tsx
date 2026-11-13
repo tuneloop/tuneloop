@@ -66,7 +66,7 @@ export function Badge({
 /**
  * Enterprise's `.notice`: paper, a thin rule, and a 3px coloured edge that
  * carries the tone. `info` is the page-level explainer -- `Routing` and
- * `Publish` both use it for something that is not an error at all.
+ * `Signals` both use it for something that is not an error at all.
  */
 export function Alert({ tone = 'danger', children }: { tone?: 'danger' | 'info'; children: React.ReactNode }) {
   return (
