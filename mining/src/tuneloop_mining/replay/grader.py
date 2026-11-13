@@ -26,8 +26,11 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shlex
+import time
 
+from ..llm import RETRIED
 from ..session import Document, path_of
 from . import harness, history, rubrics
 from .history import _calls_by_block, _content_text, _result_text, is_real_user_event
@@ -39,6 +42,10 @@ BUDGET = (
     5.0  # dollars per cell, Claude Code's --max-budget-usd (it prices the ids it knows; the timeout bounds the rest)
 )
 TIMEOUT_S = 40 * 60  # inside the cell's lease, which is renewed just before (db.LEASE_S)
+# A grader whose model failed it (Claude Code's own retries gave up: "API Error: 503 …", AL-247) is asked once more,
+# this long after, before the cell is left ungraded: twice TIMEOUT_S still fits the lease.
+ASKS, PAUSE_S = 2, 120
+CLAUDE_RETRIES = 15  # Claude Code's own retries of a failed model call: the most it takes (it clamps there; 10 unset)
 HISTORY_CHARS = 250_000  # the conversation before the task; the grader reads it with its tools, not all at once
 OUTSIDE_CLIP = 6_000
 TRACE_RESULT_CLIP = 800  # characters of each tool result in environment.txt
@@ -338,7 +345,11 @@ def inputs(
 def env(model_id: str, folder: str = DIR) -> dict[str, str]:
     """Claude Code's, through the relay, every model it picks pinned to the grader's (or the judge's), with a config
     dir of its own: none of the candidate's hook, settings or MCP servers."""
-    out = {**harness.CLAUDE_CODE.env(model_id), "CLAUDE_CONFIG_DIR": f"{folder}/.claude"}
+    out = {
+        **harness.CLAUDE_CODE.env(model_id),
+        "CLAUDE_CONFIG_DIR": f"{folder}/.claude",
+        "CLAUDE_CODE_MAX_RETRIES": str(CLAUDE_RETRIES),
+    }
     out.pop("TR_ENV_URL", None)
     return out
 
@@ -365,7 +376,8 @@ def command(
 
 
 def parse(stdout: str, code: int | None, stderr: str) -> dict:
-    """{answer (None without one), error, turns} from Claude Code's stream."""
+    """{answer (None without one), error, turns, unavailable} from Claude Code's stream. `unavailable`: it ended on
+    its model failing in a way asking again may mend ("API Error: 503 …", or one with no status), not on its answer."""
     events = []
     for line in stdout.splitlines():
         try:
@@ -381,7 +393,9 @@ def parse(stdout: str, code: int | None, stderr: str) -> dict:
         if final.get("is_error") or not answer
         else None
     )
-    return {"answer": answer, "error": error, "turns": final.get("num_turns")}
+    failed = re.match(r"API Error:\s*(\d{3})?", str(final.get("result") or "")) if final.get("is_error") else None
+    unavailable = bool(failed and (failed.group(1) is None or int(failed.group(1)) in RETRIED))
+    return {"answer": answer, "error": error, "turns": final.get("num_turns"), "unavailable": unavailable}
 
 
 def keep_written(sb, paths: list[str]) -> dict[str, str | None]:
@@ -432,8 +446,14 @@ def ask(sb, files: dict[str, str], model_id: str, wrote: list[str]) -> dict:
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())
     kept = keep_written(sb, wrote) if wrote else {}
-    got = sb.exec(command(model_id), timeout=TIMEOUT_S + 60, env=env(model_id))
-    parsed = parse(got.stdout, got.code, got.stderr)
+    for n in range(ASKS):
+        if n:  # its model failed it: asked again from the start, on the files as the candidate left them
+            time.sleep(PAUSE_S)
+            restore_written(sb, kept)
+        got = sb.exec(command(model_id), timeout=TIMEOUT_S + 60, env=env(model_id))
+        parsed = parse(got.stdout, got.code, got.stderr)
+        if not parsed["unavailable"]:
+            break
     answer = parsed["answer"]
     error = None if answer else f"no grade: {parsed['error']}"
     grade = {

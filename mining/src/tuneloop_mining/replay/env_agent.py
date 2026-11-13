@@ -466,8 +466,9 @@ class Environment:
                 system, [_recordings(calls)], prompt, TOOL, effort=EFFORT, marks=[0], hour=frozenset({0})
             )
             return dict(out.data)
-        except ModelError as e:
-            return {"decision": "no_access", "why": f"no decision from the model: {e}"}
+        except ModelError as e:  # its model has already ridden out what it could (`llm.Model`)
+            # refused this once, never kept: the same call later, or another candidate's, asks again (AL-247)
+            return {"decision": "no_access", "why": f"no decision from the model: {e}", "unanswered": True}
 
     def dispatch(self, method: str, path: str, body: bytes) -> tuple[int, dict]:
         """A request from the hook or the MCP stub, as the relay hands it over."""
@@ -585,6 +586,7 @@ class Environment:
             )
         )
         out = self._ask(command, cwd, calls, asked=asked)
+        unanswered = out.get("unanswered", False)
         if out.get("decision") == "related":
             out = _related(out, calls)
         if out.get("decision") == "run" and stand_in_read:
@@ -595,8 +597,9 @@ class Environment:
             out = {"decision": "run", "why": f"nothing recorded answers it; it runs ({out.get('why', '')})"}
         out.setdefault("exit_code", 0 if out.get("decision") == "respond" else 1)
         out = {**_refused(out), "key": key}
-        with self._lock:
-            self.cache[key] = {k: v for k, v in out.items() if k != "key"}
+        if not unanswered:
+            with self._lock:
+                self.cache[key] = {k: v for k, v in out.items() if k != "key"}
         return out
 
     def _plain_read(
@@ -760,6 +763,7 @@ class Environment:
             asked=f"The agent called the tool `{tool}` of `{server}` with:\n{json.dumps(args, indent=1)}{note}"
             f"\n\nDecide with one of: {', '.join(offer)}.",
         )
+        unanswered = out.get("unanswered", False)
         if (
             out.get("decision") not in offer
         ):  # run means nothing for a tool, and a fetch of a page never read is not rebuilt
@@ -771,8 +775,9 @@ class Environment:
         if out.get("decision") == "related":
             out = _related(out, calls, tool=True)
         out = {**_refused(out, REFUSAL_TOOL), "key": key}
-        with self._lock:
-            self.cache[key] = {k: v for k, v in out.items() if k != "key"}
+        if not unanswered:
+            with self._lock:
+                self.cache[key] = {k: v for k, v in out.items() if k != "key"}
         return out
 
     def call(self, req: dict) -> dict:
