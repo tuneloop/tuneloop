@@ -229,3 +229,72 @@ def test_an_organization_that_cannot_be_labelled_fails_the_study(conn):  # noqa:
     status, error = conn.execute("select status, error from studies").fetchone()
     assert status == "failed" and "no classifier" in error
     assert conn.execute("select count(*) from study_runs").fetchone()[0] == 0
+
+
+def chosen(c, *ids, org_id="o1", study_id="std_1"):
+    """Sessions the study was given by hand, as the control plane writes them when it makes the study: unlabelled."""
+    for s in ids:
+        c.execute(
+            "insert into study_sessions (org_id, study_id, session_id, chosen) values (%s, %s, %s, true)",
+            (org_id, study_id, s),
+        )
+
+
+def test_a_chosen_session_is_kept_whether_or_not_the_rule_touches_it_and_wherever_it_started(conn):  # noqa: F811
+    """The user picked it, so it runs (AL-258): only a start that won't resolve drops it, since then it can't."""
+    org(conn)
+    study(conn, wanted=0)
+    session(conn, "o1", "s-old", days=60)  # before the study's range
+    session(conn, "o1", "s-touched")
+    session(conn, "o1", "s-nostart")
+    session(conn, "o1", "s-other")  # in the range, never chosen
+    chosen(conn, "s-old", "s-touched", "s-nostart")
+    label = Labeller({"s-old": UNTOUCHED, "s-touched": TOUCHED, "s-nostart": TOUCHED, "s-other": TOUCHED})
+    pick.pick_one(conn, db.claim_study(conn), label, resolver(fails={"s-nostart"}))
+    assert kept_rows(conn) == [
+        ("s-nostart", False, "no_start", "acme/app has no commit for s-nostart", 2, 1),
+        ("s-old", True, None, None, 1, 0),
+        ("s-touched", True, None, None, 2, 1),
+    ], "none picked at random, since it wants none"
+    assert conn.execute("select count(*) from study_runs where session_id = 's-old'").fetchone()[0] == 2
+    assert conn.execute("select status, short_reason from studies").fetchone() == ("running", None)
+
+
+def test_the_chosen_sessions_are_labelled_first_then_it_picks_the_ones_it_wants_at_random(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=1)
+    session(conn, "o1", "s-a")
+    for n in range(3):
+        session(conn, "o1", f"s-{n}")
+    chosen(conn, "s-a")
+    label = Labeller({"s-a": UNTOUCHED, **{f"s-{n}": TOUCHED for n in range(3)}})
+    pick.pick_one(conn, db.claim_study(conn), label, resolver())
+    assert label.asked[0][1] == ["s-a"], "the chosen session alone, before any random pick"
+    rows = kept_rows(conn)
+    assert [r[0] for r in rows if r[0] == "s-a"] == ["s-a"] and all(r[1] for r in rows)
+    assert len(rows) == 2, "the chosen one and one at random; the rest of the batch handed back"
+    assert conn.execute("select status, short_reason from studies").fetchone() == ("running", None)
+
+
+def test_a_study_with_chosen_sessions_comes_short_only_of_its_random_ones(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=3)
+    for s in ("s-a", "s-1", "s-2"):
+        session(conn, "o1", s)
+    chosen(conn, "s-a")
+    label = Labeller({"s-a": TOUCHED, "s-1": TOUCHED, "s-2": UNTOUCHED})
+    pick.pick_one(conn, db.claim_study(conn), label, resolver())
+    assert conn.execute("select status, short_reason from studies").fetchone() == (
+        "running",
+        "1 of 3 at random: its range has no more sessions its rule touches",
+    )
+
+
+def test_a_study_none_of_whose_sessions_can_run_fails(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=0)
+    session(conn, "o1", "s-a")
+    chosen(conn, "s-a")
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-a": TOUCHED}), resolver(fails={"s-a"}))
+    status, error = conn.execute("select status, error from studies").fetchone()
+    assert (status, error) == ("failed", "none of the sessions it was given could be run")

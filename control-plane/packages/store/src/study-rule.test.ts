@@ -10,6 +10,7 @@ import {
   checkStudyRule,
   entryName,
   expandStudy,
+  meanSessionCost,
   ruleOf,
   studyEstimate,
   type RoutingBlock,
@@ -296,5 +297,18 @@ describe('limits', () => {
   it('are a guard on configs and runs', () => {
     expect(MAX_STUDY_CONFIGS).toBe(8)
     expect(MAX_STUDY_RUNS).toBe(1000)
+  })
+})
+
+describe("a study's mean session cost before it keeps any (AL-258)", () => {
+  it('weighs the chosen sessions at their own costs and the random ones at the range’s mean', () => {
+    expect(meanSessionCost({ chosenUsd: [9, 3], atRandom: 2, rangeMeanUsd: 1.5 })).toBe(3.75)
+    expect(meanSessionCost({ chosenUsd: [], atRandom: 4, rangeMeanUsd: 2 })).toBe(2)
+    expect(meanSessionCost({ chosenUsd: [9], atRandom: 0, rangeMeanUsd: 2 })).toBe(9)
+  })
+
+  it('leaves out a cost it does not know, and is null only when it knows none', () => {
+    expect(meanSessionCost({ chosenUsd: [null, 4], atRandom: 1, rangeMeanUsd: null })).toBe(4)
+    expect(meanSessionCost({ chosenUsd: [null], atRandom: 3, rangeMeanUsd: null })).toBeNull()
   })
 })

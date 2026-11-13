@@ -147,6 +147,10 @@ def test_a_study_whose_attempts_all_stopped_is_failed(conn):  # noqa: F811
     assert conn.execute("select status, error is not null from studies").fetchone() == ("failed", True)
 
 
+def ids(picked):
+    return sorted(p.session_id for p in picked)
+
+
 def test_sessions_are_picked_in_its_range_in_a_harness_replay_runs_and_never_twice(conn):  # noqa: F811
     org(conn)
     study(conn, since_days=30)
@@ -157,9 +161,9 @@ def test_sessions_are_picked_in_its_range_in_a_harness_replay_runs_and_never_twi
     session(conn, "o1", "s-replay", synthetic="mining")
     session(conn, "o1", "s-unbuilt", doc=False)
     st = db.claim_study(conn, lease_s=300)
-    assert sorted(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
+    assert ids(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
     # Picked and not yet labelled: handed back first, and nothing new.
-    assert sorted(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
+    assert ids(db.pick_sessions(conn, st, 10)) == ["s-codex", "s-in"]
     kept(conn, st, "s-in")
     assert db.record_session(
         conn,

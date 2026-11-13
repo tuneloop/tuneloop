@@ -19,6 +19,10 @@
  * - **Every model in every list a run routes on must be one the Mining key is
  *   served**, the base's included when it is the baseline: runs call on that
  *   key alone.
+ * - **Sessions chosen by hand** (AL-258) are written with the study,
+ *   unlabelled, and refused first when a study can't run one. They run
+ *   wherever they started, touched by the rule or not; the range is for the
+ *   sessions it picks at random besides, of which it may want none.
  * - **Nothing runs here.** The mining service claims the study, picks and
  *   preps its sessions and queues their runs; the replay loop runs them.
  *   Cancelling stops what hasn't started, and retires the study's drafts.
@@ -36,7 +40,7 @@ import { publishedSignals, type PoolSignal } from './datasets'
 import type { DB } from './db'
 import { githubConnection } from './github'
 import { newStudyConfigId, newStudyId } from './ids'
-import { sessionTitle } from './sessions'
+import { REBUILT, sessionTitle } from './sessions'
 import { FROM_SIDE, HARNESSES, MAX_PARALLEL, planningOf, ratingsOf, type CellCheck, type Ratings } from './replay'
 import {
   RoutingDraftRefused,
@@ -51,6 +55,7 @@ import {
   MAX_STUDY_RUNS,
   checkStudyRule,
   expandStudy,
+  meanSessionCost,
   studyEstimate,
   unservedModels,
   type Choice,
@@ -96,6 +101,8 @@ export interface StudySession {
   harness: string
   repo: string | null
   startedAt: string | null
+  /** Chosen by hand when the study was made (AL-258), not picked at random: kept whether or not the rule touches it. */
+  chosen: boolean
   turns: number | null
   touched: number | null
   /** Its prep (the session snapshot and what its runs read): queued until the mining service takes it up. */
@@ -284,7 +291,10 @@ export interface StudyListItem {
   rule: StudyRule
   baselineModel: string | null
   configs: number
+  /** Those it was given by hand and those it picks at random, together. */
   sessionsWanted: number
+  /** Those it was given by hand (AL-258). */
+  sessionsChosen: number
   sessionsKept: number
   /** A run per kept session and config, its own or one it reuses. */
   runs: number
@@ -317,7 +327,7 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   sessionsLabelled: number
   /** Sessions labelled and not kept, by why. */
   dropped: Record<string, number>
-  /** From the kept sessions' own costs once there are any; else from the range's. */
+  /** From the kept sessions' own costs once there are any; else the chosen sessions' own and the range's mean. */
   estimate: StudyEstimate
   /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
   judging: { comparisons: number; judged: number; failed: number; costUsd: number }
@@ -346,7 +356,10 @@ export interface NewStudy {
   /** The lists a current-routing baseline runs, in place of the published routing's; null keeps those. Refused with a one-model baseline. */
   base: StudyBase | null
   baseline: StudyBaseline
+  /** How many it picks at random from the range, besides those chosen: none, when they are all its sessions. */
   sessions: number
+  /** Sessions chosen by hand (AL-258), anywhere in time: kept whether or not the rule touches them. */
+  chosen?: string[]
   since: Date | null
   until: Date | null
   /** Any left out: the organization's mining model, and its `max_sandboxes`. */
@@ -464,6 +477,35 @@ async function pickable(db: DB, orgId: string, since: Date | null, until: Date |
   return { pickable: row?.n ?? 0, meanCostUsd: row?.mean == null ? null : Number(row.mean) }
 }
 
+/**
+ * Why each of the chosen sessions can't be run in a study, or null when every
+ * one can: what `pickable` counts, anywhere in time. Another organization's
+ * session is one there is not.
+ */
+async function unrunnable(db: DB, orgId: string, ids: string[]): Promise<string | null> {
+  if (!ids.length) return null
+  const rows = await db.all<{ id: string; source: string; synthetic: string | null; rebuilt: boolean }>(
+    `SELECT s.session_id AS id, s.source, s.synthetic, ${REBUILT} AS rebuilt
+       FROM sessions s WHERE s.org_id = $1 AND s.session_id = ANY($2)`,
+    [orgId, ids],
+  )
+  const found = new Map(rows.map((r) => [r.id, r]))
+  const why = ids.flatMap((id) => {
+    const s = found.get(id)
+    const reason = !s
+      ? 'no such session'
+      : !s.rebuilt
+        ? 'not rebuilt yet'
+        : s.synthetic !== null
+          ? 'a replay’s own session'
+          : !(HARNESSES as readonly string[]).includes(s.source)
+            ? `run in ${s.source}, which replay does not run`
+            : null
+    return reason ? [`${id} (${reason})`] : []
+  })
+  return why.length ? `a study can't run ${why.join(', ')}` : null
+}
+
 async function supportMeans(db: DB, orgId: string) {
   const planning = await planningOf(db, orgId)
   return { gradeUsd: planning.gradeCost, replayUsd: planning.replayCost }
@@ -564,10 +606,16 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
       `${planned.length} configs: a study runs at most ${MAX_STUDY_CONFIGS} besides its baseline`,
     )
   }
-  const runs = input.sessions * (planned.length + 1)
+  const chosen = [...new Set(input.chosen ?? [])]
+  if (chosen.length + input.sessions === 0) {
+    throw new StudyRefused(400, 'a study with no sessions: choose some, or ask for some at random')
+  }
+  const runs = (chosen.length + input.sessions) * (planned.length + 1)
   if (runs > MAX_STUDY_RUNS) {
     throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
   }
+  const cannot = await unrunnable(db, input.orgId, chosen)
+  if (cannot) throw new StudyRefused(400, cannot)
 
   // Every draft validated before any is written, one at a time, so the first
   // refusal stops the rest.
@@ -610,6 +658,14 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
         input.createdBy,
       ],
     )
+    // Unlabelled, as a random pick is before it is labelled: the mining service labels these first.
+    if (chosen.length) {
+      await tx.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, chosen)
+         SELECT $1, $2, unnest($3::text[]), true`,
+        [input.orgId, id, chosen],
+      )
+    }
     const insertConfig = (
       position: number,
       role: 'baseline' | 'candidate',
@@ -668,6 +724,7 @@ interface StudyRow {
   createdAt: Date
   finishedAt: Date | null
   configs: number
+  sessionsChosen: number
   sessionsKept: number
   runs: number
   runsDone: number
@@ -686,6 +743,8 @@ const STUDY_COLUMNS = `
   s.error, s.select_cost_usd AS "selectCostUsd", s.created_by AS "createdBy", s.created_at AS "createdAt",
   s.finished_at AS "finishedAt",
   (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs,
+  (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.chosen)
+    AS "sessionsChosen",
   (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.kept)
     AS "sessionsKept",
   r.runs, r.done AS "runsDone", r.failed AS "runsFailed", r.reused AS "runsReused", r.cost AS "runCostUsd",
@@ -720,7 +779,9 @@ function listItem(row: StudyRow): StudyListItem {
     rule: row.rule,
     baselineModel: row.baselineModel,
     configs: row.configs,
-    sessionsWanted: row.sessionsWanted,
+    // `sessions_wanted` is those it picks at random (057).
+    sessionsWanted: row.sessionsWanted + row.sessionsChosen,
+    sessionsChosen: row.sessionsChosen,
     sessionsKept: row.sessionsKept,
     runs: row.runs,
     runsDone: row.runsDone,
@@ -759,7 +820,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     id,
   ])
   if (!row) return undefined
-  const [configs, sessions, runs, counts, keptCost, ratings, stats] = await Promise.all([
+  const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats] = await Promise.all([
     db.all<{
       id: string
       role: 'baseline' | 'candidate'
@@ -783,6 +844,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       harness: string | null
       repo: string | null
       startedAt: Date | null
+      chosen: boolean
       turns: number | null
       touched: number | null
       prep: StudySession['prep']
@@ -792,7 +854,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       // Its flags without their detail, which the session's own page reads.
       `SELECT x.session_id AS "sessionId", ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
               s.source AS harness, s.repo,
-              s.started_at AS "startedAt", x.turns, x.touched,
+              s.started_at AS "startedAt", x.chosen, x.turns, x.touched,
               coalesce(p.status, 'queued') AS prep, p.error AS "prepError",
               CASE WHEN p.reference IS NOT NULL THEN jsonb_build_object(
                 'checkouts', jsonb_array_length(coalesce(p.reference -> 'patches', '[]')),
@@ -825,6 +887,12 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept`,
       [orgId, id],
     ),
+    db.all<{ cost: string | number | null }>(
+      `SELECT s.cost_usd AS cost FROM study_sessions x
+         LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+        WHERE x.org_id = $1 AND x.study_id = $2 AND x.chosen`,
+      [orgId, id],
+    ),
     ratingsOf(db, orgId, `study:${id}`),
     db.all<{
       config: string
@@ -849,7 +917,13 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
   for (const c of counts)
     if (c.kept === false) dropped[c.dropped ?? 'dropped'] = (dropped[c.dropped ?? 'dropped'] ?? 0) + c.n
   const mean =
-    keptCost?.mean != null ? Number(keptCost.mean) : (await pickable(db, orgId, row.since, row.until)).meanCostUsd
+    keptCost?.mean != null
+      ? Number(keptCost.mean)
+      : meanSessionCost({
+          chosenUsd: chosenCosts.map((c) => num(c.cost)),
+          atRandom: row.sessionsWanted,
+          rangeMeanUsd: row.sessionsWanted ? (await pickable(db, orgId, row.since, row.until)).meanCostUsd : null,
+        })
   const support = await supportMeans(db, orgId)
   return {
     ...listItem(row),
@@ -874,7 +948,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     dropped,
     estimate: studyEstimate({
       meanSessionUsd: mean,
-      sessions: row.sessionsWanted,
+      sessions: row.sessionsWanted + row.sessionsChosen,
       configs: configs.length,
       reused: row.runsReused,
       gradeUsd: support.gradeUsd,

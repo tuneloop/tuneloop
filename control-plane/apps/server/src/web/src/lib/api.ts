@@ -705,6 +705,8 @@ export interface SessionQuery {
   q?: string
   /** `me`, or a user id. */
   user?: string
+  /** `1`: only sessions a study can run, for the New study dialog to choose from. */
+  runnable?: '1'
 }
 
 export const sessions = {
@@ -1372,6 +1374,8 @@ export interface StudySession {
   harness: string
   repo: string | null
   startedAt: string | null
+  /** Chosen by hand when the study was made, not picked at random: kept whether or not the rule touches it. */
+  chosen: boolean
   turns: number | null
   touched: number | null
   prep: 'queued' | 'running' | 'ok' | 'failed'
@@ -1507,7 +1511,10 @@ export interface StudyListItem {
   rule: StudyRule
   baselineModel: string | null
   configs: number
+  /** Those it was given by hand and those it picks at random, together. */
   sessionsWanted: number
+  /** Those it was given by hand. */
+  sessionsChosen: number
   sessionsKept: number
   /** A run per kept session and config, its own or one it reuses. */
   runs: number
@@ -1565,7 +1572,10 @@ export interface NewStudy {
   /** The lists every config is built from; left out, the published routing's. */
   base?: StudyBase
   baseline: { routing: true } | { model: string }
+  /** How many to pick at random from the range, besides those chosen: none, when they are all its sessions. */
   sessions: number
+  /** Sessions chosen by hand, anywhere in time: run whether or not the rule touches them. */
+  chosen?: string[]
   since?: string
   until?: string
   settings?: Partial<StudySettings>

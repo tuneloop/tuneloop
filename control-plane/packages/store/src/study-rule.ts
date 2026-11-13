@@ -259,3 +259,24 @@ export function studyEstimate(input: {
   const totalUsd = agentsUsd === null && supportUsd === null ? null : (agentsUsd ?? 0) + (supportUsd ?? 0)
   return { runs, agentsUsd, supportUsd, totalUsd }
 }
+
+/**
+ * A study's mean session cost before it has kept any (AL-258): the sessions it
+ * was given by hand at their own costs, and those it picks at random at its
+ * range's mean. A cost not known is left out, so this is null only when none
+ * is.
+ */
+export function meanSessionCost(input: {
+  chosenUsd: ReadonlyArray<number | null>
+  atRandom: number
+  rangeMeanUsd: number | null
+}): number | null {
+  const known = input.chosenUsd.filter((c): c is number => c !== null)
+  let total = known.reduce((a, b) => a + b, 0)
+  let n = known.length
+  if (input.atRandom > 0 && input.rangeMeanUsd !== null) {
+    total += input.rangeMeanUsd * input.atRandom
+    n += input.atRandom
+  }
+  return n ? total / n : null
+}

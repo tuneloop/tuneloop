@@ -109,7 +109,8 @@ export function StudyPage({
         facts={[
           ruleText(study.rule),
           study.baselineModel ? `baseline ${shortModel(study.baselineModel)}` : 'baseline: the base routing',
-          rangeText(study.since, study.until),
+          // The range is the random picks' alone: a study of chosen sessions only has none to show.
+          study.sessionsWanted > study.sessionsChosen ? rangeText(study.since, study.until) : 'chosen sessions only',
           ...(study.force ? ['every run made again'] : []),
           `created ${day(study.createdAt)}`,
         ]}
@@ -131,7 +132,9 @@ export function StudyPage({
         <Fact
           label="Sessions"
           value={`${study.sessionsKept} / ${study.sessionsWanted}`}
-          sub={`${study.sessionsLabelled} labelled`}
+          sub={[study.sessionsChosen ? `${study.sessionsChosen} chosen` : null, `${study.sessionsLabelled} labelled`]
+            .filter(Boolean)
+            .join(' · ')}
         />
         <Fact
           label="Runs"
@@ -243,14 +246,24 @@ export function StudyPage({
                 {study.sessions.map((s) => (
                   <tr key={s.sessionId} className="[&:last-child>td]:border-b-0">
                     <td className={cn(td, 'max-w-[320px]')}>
-                      <button
-                        type="button"
-                        onClick={() => onSession(s.sessionId)}
-                        className="block max-w-full truncate text-left text-primary hover:underline"
-                        title={s.firstPrompt ?? s.title ?? s.sessionId}
-                      >
-                        {s.title || s.sessionId}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onSession(s.sessionId)}
+                          className="block min-w-0 truncate text-left text-primary hover:underline"
+                          title={s.firstPrompt ?? s.title ?? s.sessionId}
+                        >
+                          {s.title || s.sessionId}
+                        </button>
+                        {s.chosen ? (
+                          <span
+                            className="shrink-0 text-[11px] text-subtle"
+                            title="Chosen by hand: run whether or not the rule touches it"
+                          >
+                            chosen
+                          </span>
+                        ) : null}
+                      </div>
                     </td>
                     <td className={td}>{s.harness}</td>
                     <td className={cn(td, 'text-muted-fg')}>{s.repo ?? '—'}</td>
