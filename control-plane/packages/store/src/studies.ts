@@ -373,9 +373,9 @@ const NOT_PUBLISHED =
 const NO_ROUTING = 'Your published configuration does not route: a study’s configs are made from its routing.'
 const NO_CLASSIFIER =
   'Your published configuration has no classifier: a study picks the sessions its rule touches by labelling their turns with it.'
-const NO_SETUP = 'Choose how sandboxes run, and the mining model, on the Benchmarks tab before making a study.'
+const NO_SETUP = 'Choose how sandboxes run, and the mining model, above the studies before making one.'
 const NO_MINING_MODEL =
-  'Choose the mining model on the Benchmarks tab before making a study: its runs call models on its key.'
+  'Choose the mining model in the sandbox setup above the studies before making one: its runs call models on its key.'
 const NO_GITHUB =
   'Install your GitHub App (Settings → GitHub) before making a study: each session starts from your repo’s history.'
 

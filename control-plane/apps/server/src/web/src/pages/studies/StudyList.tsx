@@ -1,6 +1,14 @@
-/** The studies, newest first, and "+ New study". Read again while any is picking or running. */
+/**
+ * The organization's sandbox setup, the studies, newest first, and "+ New
+ * study". The list is read again while any study is picking or running.
+ *
+ * The setup is the Benchmarks tab's panel (`SandboxPanel`), to show and edit
+ * here too: a study's prep runs on its mining model, its judge is drawn from
+ * its judges, and every prep and run starts a sandbox from it.
+ */
 import { useEffect, useState } from 'react'
-import { studies as studiesApi, type StudyListItem } from '@/lib/api'
+import { sandbox as sandboxApi, studies as studiesApi, type SandboxShown, type StudyListItem } from '@/lib/api'
+import { SandboxPanel } from '@/components/SandboxPanel'
 import { Button } from '@/components/ui/button'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
@@ -12,6 +20,15 @@ export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
   const [rows, setRows] = useState<StudyListItem[] | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [creating, setCreating] = useState(false)
+  const [sandbox, setSandbox] = useState<SandboxShown | undefined>(undefined)
+  const [setupError, setSetupError] = useState<Error | null>(null)
+
+  useEffect(() => {
+    sandboxApi
+      .get()
+      .then(setSandbox)
+      .catch((e) => setSetupError(e as Error))
+  }, [])
 
   useEffect(() => {
     let on = true
@@ -56,6 +73,8 @@ export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
         A study runs a routing rule&rsquo;s candidates over whole sessions the rule touches: every combination is a
         routing config, and each session is replayed from its start under every config and the baseline.
       </p>
+      {setupError ? <Alert>{setupError.message}</Alert> : null}
+      {sandbox ? <SandboxPanel shown={sandbox} onChange={setSandbox} /> : null}
       {creating ? <NewStudy onClose={() => setCreating(false)} onCreated={onOpen} /> : null}
       {error && !(rows && transient(error)) ? (
         <Alert>

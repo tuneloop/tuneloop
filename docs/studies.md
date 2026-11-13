@@ -721,7 +721,10 @@ Every query is scoped by organization. Making and cancelling a study need
 **Studies list.** Columns: Name; Rule (`planning: opus | sol · implement:
 deepseek`); Baseline (Base routing, or the model); Configs; Sessions,
 as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
-"+ New study" button.
+"+ New study" button. Above the list is the organization's sandbox setup,
+the Benchmarks tab's `SandboxPanel`, to show and edit (AL-259): a study's
+prep runs on its mining model, its judge is drawn from its judges, and every
+prep and run starts a sandbox from it.
 
 **New study dialog:**
 

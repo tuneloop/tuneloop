@@ -1,9 +1,10 @@
 /**
- * Benchmarks → Sandbox: where the organization's mined tasks are replayed
- * (docs/session-analytics.md, E5 "Setup").
+ * Benchmarks → Sandbox: where the organization's mined tasks and studied
+ * sessions are replayed (docs/session-analytics.md, E5 "Setup"). Shown on
+ * both the Benchmarks and Benchmarks V2 tabs.
  *
- * Until a setup is chosen this is a panel asking for one, and dataset creation
- * waits on it. After, it is a compact line saying what was chosen and how the
+ * Until a setup is chosen this is a panel asking for one, and dataset and
+ * study creation wait on it. After, it is a compact line saying what was chosen and how the
  * mining service's last check of it went, with an Edit that opens the same
  * form. Modal's token secret is never sent back: the form's secret field
  * starts empty, and empty keeps the one stored.
@@ -47,8 +48,8 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
         <CardHeader>
           <CardTitle>Sandboxes</CardTitle>
           <CardDescription>
-            Mined tasks are replayed in sandboxes, each started from a snapshot of its session’s repos. Choose where
-            they run before creating a dataset; you can change it later.
+            Mined tasks and studied sessions are replayed in sandboxes, each started from a snapshot of its session’s
+            repos. Choose where they run before creating a dataset or a study; you can change it later.
           </CardDescription>
         </CardHeader>
         <CardBody>
@@ -374,7 +375,7 @@ function SandboxForm({
         error={fieldError('miningModel')}
         hint={
           miningModels.length
-            ? 'Asked through the gateway for every mining step: which calls reached outside, and the references of text tasks. Its spend shows on Usage under a Mining key.'
+            ? 'Asked through the gateway for every mining step: which calls reached outside, and the references of text tasks. A study’s prep asks it too (the simulated user’s script and the decision list), whatever the study’s own run settings. Its spend shows on Usage under a Mining key.'
             : 'None to pick: publish a configuration with a provider that has a credential of its own.'
         }
       >
@@ -392,7 +393,7 @@ function SandboxForm({
       <Field
         label="Judges"
         error={fieldError('judges')}
-        hint="Task replay compares two models' work on a task with one judge, drawn per pair from these. A judge favours its own model's work, so a panel of different families is fairer. None picked: the mining model judges."
+        hint="Task replay and studies compare two models' work with one judge, drawn per pair from these. A judge favours its own model's work, so a panel of different families is fairer. None picked: the mining model judges."
       >
         <div className="flex flex-col gap-1">
           {[...new Set([...judges, ...miningModels])].map((m) => (
