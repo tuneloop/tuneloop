@@ -10,6 +10,10 @@
  * A session is shown by its title (`session_titles`, which the mining worker
  * writes for the sessions a study keeps), else by the developer's first prompt.
  *
+ * The list leaves out sessions that aren't developer work (`synthetic`: a
+ * replay's own, the mining model's) unless it is asked for them. A link to one
+ * still opens it.
+ *
  * Whose a session is comes from its key: `sessions.key_id` is the key of its
  * newest request, and `api_keys.user_id` the person it belongs to. Every join
  * is scoped by organization as well as by id, as `keys.ts`'s are.
@@ -46,6 +50,8 @@ export interface SessionListItem {
   /** Every request in the session, side calls included, billed and notional together. */
   costUsd: number | null
   owner: SessionOwner | null
+  /** Why it isn't developer work, as its client declared (docs/synthetic-traffic.md); null when it is. */
+  synthetic: string | null
 }
 
 export interface SessionSummary extends SessionListItem {
@@ -62,6 +68,8 @@ export interface SessionListOptions {
   q?: string
   /** Only sessions a study can run (`RUNNABLE`), for the New study dialog to choose from. */
   runnable?: boolean
+  /** Sessions that aren't developer work as well (`sessions.synthetic`), which are left out otherwise. */
+  synthetic?: boolean
   limit?: number
   /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
   before?: { startedAt: Date; id: string }
@@ -82,7 +90,7 @@ export function sessionTitle(alias: string): string {
 const COLUMNS = `s.session_id AS id, ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
                  s.started_at AS "startedAt", s.ended_at AS "endedAt",
                  s.source, s.models, s.n_tool_calls AS "nToolCalls", s.cost_usd AS "costUsd",
-                 u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail"`
+                 u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail", s.synthetic`
 
 /** Only sessions the rebuild has written a document for. */
 export const REBUILT = `EXISTS (SELECT 1 FROM session_blobs b WHERE b.org_id = s.org_id AND b.session_id = s.session_id)`
@@ -107,6 +115,7 @@ interface ListRow {
   ownerId: string | null
   ownerName: string | null
   ownerEmail: string | null
+  synthetic: string | null
 }
 
 function item(row: ListRow): SessionListItem {
@@ -121,6 +130,7 @@ function item(row: ListRow): SessionListItem {
     nToolCalls: row.nToolCalls == null ? null : Number(row.nToolCalls),
     costUsd: row.costUsd == null ? null : Number(row.costUsd),
     owner: row.ownerId && row.ownerEmail ? { id: row.ownerId, name: row.ownerName, email: row.ownerEmail } : null,
+    synthetic: row.synthetic,
   }
 }
 
@@ -149,6 +159,7 @@ export async function listSessions(
   if (options.to) where.push(`s.started_at < ${bind(options.to)}`)
   if (options.ownerId) where.push(`k.user_id = ${bind(options.ownerId)}`)
   if (options.runnable) where.push(RUNNABLE)
+  if (!options.synthetic) where.push('s.synthetic IS NULL')
   if (options.q) {
     const q = bind(literal(options.q))
     where.push(`(${sessionTitle('s')} ILIKE '%' || ${q} || '%' OR s.first_prompt ILIKE '%' || ${q} || '%')`)

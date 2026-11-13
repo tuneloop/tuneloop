@@ -1,8 +1,8 @@
 # Synthetic traffic: keeping it out of analysis
 
-Status: design agreed and built 2026-11-04 (migration 041). Still to do
-elsewhere: the Sessions badge (control plane) and the enterprise pipeline's
-header.
+Status: design agreed and built 2026-11-04 (migration 041). The Sessions
+list leaves them out by default since AL-251. Still to do elsewhere: the
+enterprise pipeline's header.
 
 ## Why
 
@@ -90,7 +90,11 @@ The Mining key itself stays; it still authenticates the mining model's calls.
 ## What it excludes, and what it doesn't
 
 **Out of:**
-- mining session picks, the only consumer today;
+- mining session picks;
+- the sessions a study can be given by hand (AL-258);
+- **the Sessions list, by default** (AL-251). The page has no control for
+  them; `?synthetic=1` in its URL brings them back, each with a badge giving
+  its reason, and a link to one still opens it;
 - PR and ticket linkage, line attribution and cost per artifact (E4, E6) when
   they're built. Add this rule to `docs/session-analytics.md` under E4 so it's
   part of the plan.
@@ -99,9 +103,7 @@ The Mining key itself stays; it still authenticates the mining model's calls.
 - **routing and classification:** a replay has to route exactly as live
   traffic would, or the replay measures nothing;
 - **cost, usage and spend:** it's real money;
-- **rate limits;**
-- **the Sessions list:** synthetic sessions stay listed, with a badge that
-  shows the reason. The badge is control-plane work and can follow.
+- **rate limits.**
 
 A frozen task from a synthetic session can't spread to new datasets.
 `attach_frozen` attaches only tasks whose key is a candidate in the dataset,

@@ -633,6 +633,8 @@ export interface SessionListItem {
   /** Every request in the session, side calls included, billed and notional together. */
   costUsd: number | null
   owner: SessionOwner | null
+  /** Why it isn't developer work (a replay, the mining model), as its client declared; null when it is. */
+  synthetic: string | null
 }
 
 export interface SessionCursor {
@@ -707,6 +709,8 @@ export interface SessionQuery {
   user?: string
   /** `1`: only sessions a study can run, for the New study dialog to choose from. */
   runnable?: '1'
+  /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
+  synthetic?: '1'
 }
 
 export const sessions = {
