@@ -937,9 +937,29 @@ def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_
     assert out.status == "ok", out.error
     first, second = h.contexts
     assert second[: len(first)] == first, "all the decision before was sent, in place, so read from the cache"
-    assert len(second) == len(first) + 2
-    assert second[-2].startswith("ORIGINAL SESSION") and "Option 2 it is." in second[-2]
+    assert len(second) == len(first) + 3
+    assert second[-3].startswith("ORIGINAL SESSION") and "Option 2 it is." in second[-3]
+    assert second[-2] == "YOUR DECISION on the user's message 2: send. Why: fits"
     assert second[-1].startswith("RE-RUN") and "reply 2" in second[-1]
+
+
+def test_a_message_the_simulated_user_skipped_shows_as_skipped_in_its_next_decision(conn):
+    """AL-261: a skipped message's part of the original went on like any message the user sent, and the decision
+    to skip it, with its reason, went nowhere: the next decision read it as part of the re-run."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    skip = {"action": "skip", "message": "", "why": "the candidate already took option 2"}
+    h = Harness(conn, blobs, steps=[skip, {"action": "send", "why": "fits"}])
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    first, second = h.contexts
+    assert second[: len(first)] == first
+    part, decision = second[len(first) :]
+    assert part.startswith("ORIGINAL SESSION, the user's message 2") and "Option 2 it is." in part
+    assert decision == (
+        "YOUR DECISION on the user's message 2: skip, so it never reached the candidate. "
+        "Why: the candidate already took option 2"
+    )
 
 
 def test_a_session_longer_than_the_simulated_users_window_is_squeezed_into_it(conn):

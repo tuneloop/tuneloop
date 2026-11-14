@@ -685,6 +685,7 @@ def _runs(
                     )
                     step = simulator.next_step(sim, before_task, blocks, current, len(script) - k - 1 if current else 0)
                 decisions.append({**step, "script_index": k if current else None})
+                sim_blocks.decided(step, k if current else None)
                 if step["action"] in ("send", "rewrite") and current and times.get(current.get("request_id")):
                     clock = (times[current["request_id"]], ctx.clock())  # when the user sent it in the session
                 if step["action"] in ("send", "rewrite", "skip"):

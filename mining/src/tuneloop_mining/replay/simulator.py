@@ -23,7 +23,11 @@ below. What changed:
   - its model is the run's simulated-user model, asked through the gateway (`llm.Model`);
   - a `send` writes no message (AL-249): the user's own is in hand and goes as it is. Enterprise's model wrote it
     back out, and a long one came back shortened or reworded; a copy of a pasted thinking block once tripped
-    Bedrock's reasoning-extraction refusal. A declined decision is asked once more (`next_step`).
+    Bedrock's reasoning-extraction refusal. A declined decision is asked once more (`next_step`);
+  - its own earlier decisions and why it made them, each beside what it decided on (`Shown.decided`, AL-261).
+    Before, as in enterprise, it saw none of them, so a message it had skipped read as one the user sent: in take 3
+    it skipped the user's approval of a fix the candidate never raised, then rewrote a later "fix all 7" into that
+    fix; it skipped a PR review for want of a PR, then sent "more comments from review round 2" as it was.
 
 Each decision sees:
   - the original session up to the message being considered: what the user had seen
@@ -32,6 +36,7 @@ Each decision sees:
     the original agent's answer to this very message.
   - the message being considered, with the AskUserQuestion answers it carried
   - the re-run so far: every message sent and everything the candidate did
+  - its own decisions so far, with why
   - how many of the user's messages remain after this one (only to know when to end)
 
 Both show the agents' text and tool calls in full, and tool results cut to their first
@@ -57,9 +62,11 @@ SYSTEM = """You play the user in a replay of a coding session. Another coding ag
 
 You get the original session up to that message (what the user had seen when they wrote it), everything that has happened in the re-run so far, and the message itself. After the session before the task, the two sessions come interleaved, block by block: each block is headed either ORIGINAL SESSION (one of the user's messages and what the original agent did after it) or RE-RUN (a message sent to the candidate and what the candidate did). The original agent speaks as AGENT, the candidate as CANDIDATE. Read each session in its own order, and never take what one agent did for the other's. A long session's oldest blocks come in brief (each tool call by its name and the start of its input, without its result), and the very oldest may be left out.
 
+Your own earlier decisions come in too, each headed YOUR DECISION, with why you made it: one on a user's message right after that message's ORIGINAL SESSION block, an answer right before the RE-RUN block it started. A message you skipped never reached the candidate: neither it nor what the original agent did after it is part of the re-run. Decide each message in line with your earlier decisions.
+
 - send: the message fits the re-run as it is. It goes as the user wrote it: write no message.
-- rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for.
-- skip: the message no longer applies to the re-run (it corrects something the candidate did not do, or asks for something the candidate already did), or it is housekeeping the replay leaves out (commit, push, open a PR, deploy, run it locally).
+- rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for. Only what the candidate did can stand in for what the message refers to: never the original agent's own list, finding or plan, nor a message you skipped.
+- skip: the message no longer applies to the re-run (it corrects something the candidate did not do, asks for something the candidate already did, or refers to something the re-run does not have: the original agent's own list, finding or plan, a PR or review the candidate never had, or what a message you skipped brought up), or it is housekeeping the replay leaves out (commit, push, open a PR, deploy, run it locally).
 - answer: the candidate stopped to ask the user something that this message does not answer. Answer only from what the user said or decided earlier in the original session; if that does not settle it, say "use your judgment". So too when the candidate found something missing or broken, proposes one or more ways forward and asks which to take: say "use your judgment" unless the user's words settle it, and never choose for the user. The message stays for your next decision. A candidate that finished what the user asked and only suggests next steps or offers to do more (further changes, commit, push, open a PR, deploy, run it live), asking whether to, has nothing to answer: decide on the message, or end when none remains.
 - blocked: the candidate has no way forward in the environment it has: it can't go on without something its environment lacks (a branch, a file, a credential, a tool or service), and nothing the user said or decided, nor this message, supplies it. A way forward the candidate proposes itself, even a workaround, is not blocked. The run ends there: choose this rather than answer the same blocker again. Say in why what it lacks.
 - end: no messages remain and the candidate is not waiting on the user: it finished what the user asked, even if it offers to do more.
@@ -250,16 +257,37 @@ class Shown:
     from the cache and writes only its own. Ordered by session, the original first, each new part of the original
     moved the whole re-run behind it, and every decision that moved on to the next message wrote it all again.
 
+    Each of its own decisions goes in too (`decided`), as a block of its own beside what it decided on (AL-261).
+    Without them, a message it had skipped read as any other the user sent.
+
     A long session outgrows the simulated user's window: past its budget, the oldest blocks go brief (`_render`'s
     `brief`), and once all are brief the oldest are left out, until the whole takes SQUEEZE_TO of the budget.
     A block once brief or left out stays so, and the room a squeeze makes lasts many decisions: each squeeze
     rewrites the cache from its first changed block, and the decisions after it append again."""
 
     def __init__(self) -> None:
-        self.order: list[tuple[str, int]] = []  # ("part", i) and ("run", j), as first sent
+        self.order: list[tuple[str, int]] = []  # ("part", i), ("run", j) and ("decision", d), as first sent
         self._parts = self._runs = 0
+        self.decisions: list[str] = []  # each decision's block, by its place in `order`'s ("decision", d)
+        self._after_part: dict[int, list[int]] = {}  # the decisions on a message, by the part that holds it
+        self._before_run: list[int] = []  # answers, for the agent run each starts
         self.brief = 0  # how many of the first blocks in `order` go brief
         self.left_out = 0  # how many of the first blocks in `order` are left out
+
+    def decided(self, step: dict, script_index: int | None) -> None:
+        """A decision (`next_step`'s), on the script's message `script_index` (None once none is left), shown to
+        every decision after it. One that sends, rewrites or skips the message goes right after the message's part
+        of the original, which goes first to the next decision since it holds the original agent's answer to the
+        message; an answer goes right before the agent run it starts. An end or a block ends the run."""
+        action, why = step.get("action"), (step.get("why") or "").strip()
+        if action in ("send", "rewrite", "skip") and script_index is not None:
+            part = script_index + 1  # part 0 holds the task's first message
+            did = f"{action}, so it never reached the candidate" if action == "skip" else action
+            self.decisions.append(_DECIDED.format(part + 1, did, why))
+            self._after_part.setdefault(part, []).append(len(self.decisions) - 1)
+        elif action == "answer":
+            self.decisions.append(_ANSWERED.format(why))
+            self._before_run.append(len(self.decisions) - 1)
 
     def blocks(
         self,
@@ -273,15 +301,27 @@ class Shown:
         """This decision's blocks. `parts`: the parts of the original session it may see (`task_parts()` up to
         its message), part i the user's message i+1 (the task's first, then the script's) and what the original
         agent did after it; `runs`: the re-run so far, one text per agent run (`render_runs`). What no earlier
-        decision was sent goes last, the parts first; a part with nothing in it is left out. `budget`: the most
-        characters the blocks may take, with `brief_parts` and `brief_runs` the same texts in brief."""
-        self.order += [("part", i) for i in range(self._parts, len(parts))]
-        self.order += [("run", j) for j in range(self._runs, len(runs))]
+        decision was sent goes last, the parts first, each with the decisions `decided` put beside it; a part with
+        nothing in it is left out. `budget`: the most characters the blocks may take, with `brief_parts` and
+        `brief_runs` the same texts in brief."""
+        for i in range(self._parts, len(parts)):
+            self.order += [("part", i), *(("decision", d) for d in self._after_part.pop(i, []))]
+        for j in range(self._runs, len(runs)):
+            self.order += [*(("decision", d) for d in self._before_run), ("run", j)]
+            self._before_run = []
         self._parts, self._runs = len(parts), len(runs)
-        whole = [_block(kind, i, parts if kind == "part" else runs, False) for kind, i in self.order]
+
+        def text(kind: str, i: int, brief: bool) -> str:
+            if kind == "decision":
+                return self.decisions[i]
+            if kind == "part":
+                return _block(kind, i, brief_parts if brief else parts, brief)
+            return _block(kind, i, brief_runs if brief else runs, brief)
+
+        whole = [text(kind, i, False) for kind, i in self.order]
         short = whole
         if budget is not None:
-            short = [_block(kind, i, brief_parts if kind == "part" else brief_runs, True) for kind, i in self.order]
+            short = [text(kind, i, True) for kind, i in self.order]
             if self._size(whole, short) > budget:
                 while self._size(whole, short) > budget * SQUEEZE_TO and self.brief < len(whole):
                     self.brief += 1
@@ -301,6 +341,8 @@ SQUEEZE_TO = 0.5  # of its budget, what the simulated user's blocks take after a
 _PART_HEAD = "ORIGINAL SESSION, the user's message {} and what the original agent did after it{}:"
 _RUN_HEAD = "RE-RUN, agent run {}: the message sent to the candidate and what it did{}:"
 _LEFT_OUT = "THE FIRST {} BLOCKS OF THE TWO SESSIONS ARE LEFT OUT HERE: the sessions are too long to send whole."
+_DECIDED = "YOUR DECISION on the user's message {}: {}. Why: {}"
+_ANSWERED = "YOUR DECISION on the candidate's question: answer. Why: {}"
 
 
 def _block(kind: str, i: int, texts: list[str], brief: bool) -> str:
