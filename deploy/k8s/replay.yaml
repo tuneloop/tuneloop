@@ -44,7 +44,10 @@ spec:
           image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
           # Cells or comparisons at once in this pod: each holds a thread, and
           # a relay into its sandbox, for as long as it runs (hours, for a cell).
-          args: ["replay", "--parallel", "4"]
+          # The threads share one Python process; 11-13, 3 study runs took
+          # ~90m CPU and ~35Mi each. Past ~10 a pod, add replicas, on a node
+          # without postgres (BestEffort, the first evicted).
+          args: ["replay", "--parallel", "8"]
           env:
             - name: DATABASE_URL
               valueFrom:
