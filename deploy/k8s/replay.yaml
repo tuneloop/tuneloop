@@ -24,8 +24,9 @@
 # threads together, the organization's "Sandboxes at once", and the study's
 # `parallel`.
 #
-# On nodes of their own (replay-nodegroup.yaml, created once before this
-# deploys), off the gateway's and postgres's: a study's load is CPU for hours.
+# On the studies pool with mining (studies-nodegroup.yaml, created once
+# before this deploys), off the gateway's and postgres's nodes: a study's
+# load is CPU for hours.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -45,10 +46,10 @@ spec:
       # cell's outputs in the blob store.
       serviceAccountName: mining
       nodeSelector:
-        tuneloop.io/pool: replay
+        tuneloop.io/pool: studies
       tolerations:
         - key: tuneloop.io/pool
-          value: replay
+          value: studies
           effect: NoSchedule
       containers:
         - name: replay

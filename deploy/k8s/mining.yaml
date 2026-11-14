@@ -15,7 +15,12 @@
 # row is its own claim, with a lease, and `router labels` takes turns per
 # organization), but the repo mirrors are on one volume, which attaches to
 # one node, and two pods syncing into the same mirror aren't locked against
-# each other.
+# each other. Its threads share them: `GitHub.sync` holds a lock.
+#
+# On the studies pool with replay (studies-nodegroup.yaml, created once
+# before this deploys), off postgres's node, where its memory put postgres
+# (BestEffort) first in line for eviction. The pool is in us-east-1b, the
+# mirrors volume's zone.
 #
 # No init container: its tables are the gateway's migrations (033, 034), run
 # by the gateway's init container.
@@ -56,10 +61,16 @@ spec:
       # Creates sandbox pods in their namespace (sandboxes.yaml), and through
       # its IAM role reads and writes the blob store and the snapshot registry.
       serviceAccountName: mining
+      nodeSelector:
+        tuneloop.io/pool: studies
+      tolerations:
+        - key: tuneloop.io/pool
+          value: studies
+          effect: NoSchedule
       containers:
         - name: mining
           image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
-          args: ["snapshot", "--parallel", "4"]
+          args: ["snapshot", "--parallel", "8"]
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -108,12 +119,13 @@ spec:
               mountPath: /var/lib/mirrors
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 250m
+              memory: 1Gi
             # A session's document, a checkout's tar and a snapshot layer in
-            # memory at once, per task in flight.
+            # memory at once, per task in flight. 2Gi at `--parallel 4` was
+            # never measured; 4Gi at 8 until a study's preps are.
             limits:
-              memory: 2Gi
+              memory: 4Gi
       volumes:
         - name: mirrors
           persistentVolumeClaim:
