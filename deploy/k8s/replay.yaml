@@ -20,14 +20,20 @@
 #
 # Any number of replicas can run: a cell, a comparison and a harness layer
 # are each claimed with a lease, within each organization's sandbox cap and
-# each run's own `parallel`.
+# each run's own `parallel`. What runs at once is the least of the replicas'
+# threads together, the organization's "Sandboxes at once", and the study's
+# `parallel`.
+#
+# On the studies pool with mining (studies-nodegroup.yaml, created once
+# before this deploys), off the gateway's and postgres's nodes: a study's
+# load is CPU for hours.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: replay
   namespace: tuneloop
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: replay
@@ -39,12 +45,21 @@ spec:
       # Through its IAM role, reads the tasks' recordings and writes each
       # cell's outputs in the blob store.
       serviceAccountName: mining
+      nodeSelector:
+        tuneloop.io/pool: studies
+      tolerations:
+        - key: tuneloop.io/pool
+          value: studies
+          effect: NoSchedule
       containers:
         - name: replay
           image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
           # Cells or comparisons at once in this pod: each holds a thread, and
           # a relay into its sandbox, for as long as it runs (hours, for a cell).
-          args: ["replay", "--parallel", "4"]
+          # The threads share one Python process, so more at once is more
+          # replicas, not more threads: 11-13, 3 study runs took ~90m CPU and
+          # ~35Mi each.
+          args: ["replay", "--parallel", "8"]
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -75,9 +90,10 @@ spec:
             - name: TUNELOOP_GATEWAY_URL
               value: http://gateway.tuneloop.svc.cluster.local:4318
           resources:
+            # A pod busy at `--parallel 8`, so the scheduler spreads them.
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 750m
+              memory: 768Mi
             # Per cell in flight: its session's document, its history and
             # recordings, and the outputs it keeps (a diff, test logs, the
             # transcript) on their way to the blob store.

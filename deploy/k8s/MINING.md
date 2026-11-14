@@ -103,6 +103,21 @@ About a minute after a save, the mining service checks the setup: the token
 answers, the registry secret exists, and the model answers on the Mining key.
 The tab shows the result.
 
+## 6. The studies node group
+
+Mining and the replay workers run on a tainted node group of their own,
+[`studies-nodegroup.yaml`](studies-nodegroup.yaml). It's in the mirrors
+volume's zone, us-east-1b. Create it before the first deploy that asks for
+it, or both Deployments' pods stay Pending:
+
+```bash
+AWS_PROFILE=<profile> eksctl create nodegroup -f deploy/k8s/studies-nodegroup.yaml
+```
+
+On the first deploy after this, mining moves off its old node. `Recreate`
+stops the old pod first, so the volume detaches before the new pod attaches
+it.
+
 ## Deploys
 
 `deploy.sh` restarts the mining service only when it is idle. A restart
