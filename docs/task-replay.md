@@ -476,6 +476,18 @@ It reads renderings of the original session (`render_original`). Enterprise
 froze those in `host.simulator`. Here they are rendered from `host.session` at
 prep and cached per task.
 
+**Its own decisions** (AL-261). Each decision is shown to every later one,
+with why it was made, as a `YOUR DECISION` block (`Shown.decided`). One on a
+user's message goes right after that message's part of the original, and an
+answer goes right before the agent run it started. Blocks are still only
+appended, so the cache is read as before. Without them, a skipped message
+read like one the user had sent. In take 3, the simulated user skipped the
+user's approval of a fix the candidate never raised, then rewrote a later
+"fix all 7" into that fix. The prompt also says a rewrite may refer only to
+what the candidate did. A message that refers to something the re-run lacks
+(the original agent's own findings, a PR it never had, a skipped message) is
+skipped.
+
 **A busy model** (AL-247). On Bedrock a busy spell lasts minutes. In the
 DeepSeek study, two quick retries, and none for an error inside a 200's
 stream, ended four runs in errors and left one ungraded.

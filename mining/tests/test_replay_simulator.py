@@ -167,6 +167,36 @@ def test_each_decision_sends_the_blocks_the_one_before_sent_and_appends_what_is_
     assert skipped[4].startswith("RE-RUN, agent run 3: the message sent to the candidate and what it did")
 
 
+def test_each_decision_shows_in_every_later_one_beside_what_it_decided_on():
+    """AL-261 (take 3, c90e82e7): the simulated user skipped the user's approval of a fix the candidate never raised,
+    then a PR review because no PR existed. Seeing neither decision, it read both as messages the user had sent,
+    rewrote "fix all 7" into the approved fix, and sent "more comments from review round 2" as it was. Each decision
+    now shows in every later one: one on a message right after that message's part of the original, an answer right
+    before the agent run it started."""
+    shown = simulator.Shown()
+    parts, runs = ["P0", "P1", "P2", "P3"], ["R0", "R1", "R2"]
+    first = shown.blocks(parts[:1], runs[:1])  # about message 2, after the first agent run
+    shown.decided({"action": "skip", "why": "never raised"}, 0)
+    skipped = shown.blocks(parts[:2], runs[:1])  # about message 3
+    shown.decided({"action": "answer", "message": "use your judgment", "why": "not settled"}, 1)
+    answered = shown.blocks(parts[:2], runs[:2])  # message 3 still, after the answer's run
+    shown.decided({"action": "rewrite", "message": "fix the 2", "why": "the candidate found 2"}, 1)
+    rewritten = shown.blocks(parts[:3], runs[:3])  # about message 4, after the rewrite's run
+    for before, after in [(first, skipped), (skipped, answered), (answered, rewritten)]:
+        assert after[: len(before)] == before
+    assert rewritten == [
+        "ORIGINAL SESSION, the user's message 1 and what the original agent did after it:\n\nP0",
+        "RE-RUN, agent run 1: the message sent to the candidate and what it did:\n\nR0",
+        "ORIGINAL SESSION, the user's message 2 and what the original agent did after it:\n\nP1",
+        "YOUR DECISION on the user's message 2: skip, so it never reached the candidate. Why: never raised",
+        "YOUR DECISION on the candidate's question: answer. Why: not settled",
+        "RE-RUN, agent run 2: the message sent to the candidate and what it did:\n\nR1",
+        "ORIGINAL SESSION, the user's message 3 and what the original agent did after it:\n\nP2",
+        "YOUR DECISION on the user's message 3: rewrite. Why: the candidate found 2",
+        "RE-RUN, agent run 3: the message sent to the candidate and what it did:\n\nR2",
+    ]
+
+
 def test_in_brief_a_tool_call_shows_by_its_name_and_the_start_of_its_input_without_its_result():
     """What the user decides on is mostly what the agent said: the brief form a long session's older blocks take
     keeps the messages, the agent's text and the user's own answers, and each other call by name."""
@@ -222,7 +252,9 @@ def test_the_session_before_the_task_and_every_block_live_an_hour():
     assert seen["context"] == ["THE ORIGINAL SESSION BEFORE THE TASK:\n\nBEFORE", "B1", "B2", "B3"]
     # the first block too: a session's other runs read it; the last ends the entry the next decision reads
     assert seen["marks"] == [0, 1, 3] and seen["hour"] == frozenset({0, 1, 3})
-    assert "ORIGINAL SESSION" in seen["system"] and "RE-RUN" in seen["system"], "it is told how the blocks are marked"
+    assert all(head in seen["system"] for head in ("ORIGINAL SESSION", "RE-RUN", "YOUR DECISION")), (
+        "it is told how the blocks are marked"
+    )
     assert seen["tool"]["name"] == "next_step"
 
 
