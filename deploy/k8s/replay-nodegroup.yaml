@@ -1,0 +1,30 @@
+# The replay workers' own nodes (replay.yaml), created once:
+#
+#   AWS_PROFILE=AdministratorAccess-762233744949 \
+#     eksctl create nodegroup -f deploy/k8s/replay-nodegroup.yaml
+#
+# Its taint keeps everything else off them, and replay.yaml asks for them, so a
+# study's load stays off the nodes the gateway and postgres serve from. Create
+# it before deploying replay.yaml: without it the replay pods stay Pending.
+#
+# One m6i.xlarge (4 vCPU, 16 GiB) holds 4 pods at `--parallel 8`: measured
+# 11-13 at ~90m CPU and ~35Mi a study run, on ~360Mi a pod. More nodes:
+# `eksctl scale nodegroup --cluster tuneloop-router --name replay --nodes 2`.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: tuneloop-router
+  region: us-east-1
+managedNodeGroups:
+  - name: replay
+    instanceType: m6i.xlarge
+    amiFamily: AmazonLinux2023
+    desiredCapacity: 1
+    minSize: 1
+    maxSize: 2
+    labels:
+      tuneloop.io/pool: replay
+    taints:
+      - key: tuneloop.io/pool
+        value: replay
+        effect: NoSchedule
