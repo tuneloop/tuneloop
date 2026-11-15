@@ -11,9 +11,13 @@
  * nothing the readers read needs one, and a transcript holds none.
  */
 import { codex, type Rollout } from './codex'
+import type { OcDb } from './enterprise/adapters/opencode/db'
+import { opencode } from './opencode'
+import { pi } from './pi'
+import { blocks, event, toolCall } from './event'
 import { markOpeners } from './openers'
 import type * as E from './enterprise/core/model'
-import type { AssistantMessage, ContentBlock, Document, Event, ToolCall, UserMessage } from './document'
+import type { AssistantMessage, Document, Event, UserMessage } from './document'
 
 /** A transcript line, as the harness wrote it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -30,62 +34,6 @@ export function stripReminders(text: string): string {
     .replace(REMINDER, ' ')
     .replace(/[ \t]+\n/g, '\n')
     .trim()
-}
-
-function blocks(bs: E.ContentBlock[]): ContentBlock[] {
-  return bs.map((b) => ({ ...b }))
-}
-
-function base(e: E.Event) {
-  return {
-    ...(e.uuid ? { uuid: e.uuid } : {}),
-    ...(e.parentUuid ? { parentUuid: e.parentUuid } : {}),
-    ...(e.ts ? { ts: e.ts } : {}),
-    isSidechain: e.isSidechain,
-    ...(e.agentId ? { agentId: e.agentId } : {}),
-  }
-}
-
-/** A user message's blocks, a prompt typed as plain text included: the adapter keeps that only as `text`. */
-function userBlocks(e: E.UserMessage): ContentBlock[] {
-  return e.blocks.length || !e.text ? blocks(e.blocks) : [{ type: 'text', text: e.text }]
-}
-
-function event(e: E.Event): Event {
-  switch (e.kind) {
-    case 'user':
-      return { kind: 'user', ...base(e), text: e.text, blocks: userBlocks(e) }
-    case 'assistant':
-      return {
-        kind: 'assistant',
-        ...base(e),
-        ...(e.model ? { model: e.model } : {}),
-        blocks: blocks(e.blocks),
-        usage: { ...e.usage },
-        ...(e.costUsd !== undefined ? { costUsd: e.costUsd } : {}),
-      }
-    case 'system':
-      return {
-        kind: 'system',
-        ...base(e),
-        ...(e.subtype ? { subtype: e.subtype } : {}),
-        ...(e.text !== undefined ? { text: e.text } : {}),
-      }
-  }
-}
-
-function toolCall(c: E.ToolCall): ToolCall {
-  return {
-    id: c.id,
-    ...(c.parentId ? { parentId: c.parentId } : {}),
-    name: c.name,
-    action: c.action,
-    input: c.input,
-    target: c.target,
-    result: c.result,
-    isSidechain: c.isSidechain,
-    ...(c.ts ? { ts: c.ts } : {}),
-  }
 }
 
 /** Claude Code's own text inside a message that is otherwise the developer's: `turn.rs`'s `is_synthetic`. */
@@ -291,13 +239,36 @@ function claudeCode(s: E.Session, lines: Lines): Pick<Document, 'events' | 'tool
   return { events, toolCalls }
 }
 
-export function conform(s: E.Session, lines: Lines = new Map(), rollouts: Rollout[] = []): Document {
-  const { events, toolCalls, subagents }: Pick<Document, 'events' | 'toolCalls' | 'subagents'> =
-    s.source === 'claude-code'
-      ? { ...claudeCode(s, lines), subagents: s.subagents }
-      : s.source === 'codex'
-        ? codex(s, rollouts)
-        : { events: s.events.map(event), toolCalls: s.toolCalls.map(toolCall), subagents: s.subagents }
+/** What the adapter dropped, for each harness's step: Claude Code's lines by `uuid`, Codex's rollouts, each pi
+ * transcript's entries by its path, OpenCode's rows. */
+export interface Sources {
+  lines?: Lines
+  rollouts?: Rollout[]
+  piFiles?: Map<string, Line[]>
+  opencode?: OcDb
+}
+
+function conformed(s: E.Session, from: Sources): Pick<Document, 'events' | 'toolCalls' | 'subagents'> {
+  switch (s.source) {
+    case 'claude-code':
+      return { ...claudeCode(s, from.lines ?? new Map()), subagents: s.subagents }
+    case 'codex':
+      return codex(s, from.rollouts ?? [])
+    case 'pi': {
+      const file = from.piFiles?.get(s.raw.path)
+      if (!file) throw new Error(`pi session ${s.sessionId}: its transcript was not given`)
+      return pi(s, file)
+    }
+    case 'opencode':
+      if (!from.opencode) throw new Error(`OpenCode session ${s.sessionId}: its rows were not given`)
+      return { ...opencode(s, from.opencode), subagents: s.subagents }
+    default:
+      return { events: s.events.map(event), toolCalls: s.toolCalls.map(toolCall), subagents: s.subagents }
+  }
+}
+
+export function conform(s: E.Session, from: Sources = {}): Document {
+  const { events, toolCalls, subagents } = conformed(s, from)
   return {
     id: s.id,
     sessionId: s.sessionId,

@@ -74,7 +74,7 @@ and since then the one with the fixes. The server side comes from enterprise.
 | Session bundling | plugin-setup `bundle.ts` (a Claude Code session's `<id>/` folder, subagents included; its session key from the transcript) and `codex.ts` (sub-agent threads fold into their root, a fork stays its own session, and each session is keyed so a resume or re-upload replaces the older bundle) | As is |
 | Repo context | plugin-setup `git.ts`: remote, branch, toplevel, every worktree root, git email; `TUNELOOP_EMAIL` overrides the email | As is, extended by piece 7 |
 | Upload | plugin-setup `upload.ts`: gzipped multipart to `/api/ingest/transcript`, Bearer token, content hash | As is, with new parts (pieces 6 to 8) |
-| opencode | plugin-setup `opencode.ts`: read `opencode.db`, normalize on the client | As is |
+| opencode | plugin-setup `opencode.ts`: read `opencode.db` and upload each session's rows as they are (`opencode-raw`); the server loads them into a database in memory for enterprise's adapter | As is |
 | Directory filter | enterprise `config.ts` `cwdAllowed` (`--dir`), added there after the split and missing from plugin-setup | Ported to plugin-setup |
 | Per-harness plugins | plugin-setup `generate/`: a Claude Code plugin or marketplace, a Codex hook (trusted through `codex app-server`, managed-hook artifacts for fleets, a detached upload because Codex allows its hook only a few seconds), an opencode plugin, a pi extension | Not part of import; the way to keep uploading without the gateway (open questions) |
 | Upload route | enterprise `routes/ingest.ts`: hash the bytes, store, parse off the request path | Same path and shape (piece 4) |
