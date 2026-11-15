@@ -1,2 +1,4 @@
 pnpm-lock.yaml
 *.md
+# Copied verbatim from enterprise (`pnpm import-drift` checks them): never reformatted.
+packages/import/src/enterprise
