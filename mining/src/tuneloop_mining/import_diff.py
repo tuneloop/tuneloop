@@ -166,11 +166,15 @@ def _runs(r: Report, cap: Document, imp: Document) -> None:
             r.add("run calls", f"{i}: {len(x.calls)} | {len(y.calls)}")
         if (x.spawn and x.spawn.id) != (y.spawn and y.spawn.id):
             r.add("run spawn", f"{i}: {x.spawn and x.spawn.id} | {y.spawn and y.spawn.id}")
-        for which, doc in (("captured", cap), ("imported", imp)):
+        errors = []
+        for doc in (cap, imp):
             try:
                 doc._subagent_span(i)
+                errors.append(None)
             except SpanError as e:
-                r.add(f"run span error {which}", f"{i}: {_short(str(e))}")
+                errors.append(str(e))
+        if errors[0] != errors[1]:
+            r.add("run span error", f"{i}: {_short(errors[0])} | {_short(errors[1])}")
 
 
 def _start(r: Report, cap: Document, imp: Document) -> None:

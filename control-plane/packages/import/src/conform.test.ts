@@ -308,4 +308,10 @@ describe('a Claude Code transcript, conformed', () => {
     )
     expect(d.events.filter((e) => e.abandoned)).toEqual([])
   })
+
+  it('times a reply written as several lines when its last line was written, as the gateway does', async () => {
+    const d = await one(session(turn))
+    const reply = main(d).find((e) => e.kind === 'assistant')!
+    expect(reply.ts).toBe((turn[4] as { timestamp: string }).timestamp)
+  })
 })

@@ -11,6 +11,7 @@
  * each request's entries, and names the request (`requestId`, the first entry's own id) and what it was
  * (`turnKind`, `requests.turn_kind`'s values): the readers open a turn at a `user` or `subagent` one.
  */
+import { codex, type Rollout } from './codex'
 import type * as E from './enterprise/core/model'
 import type { AssistantMessage, ContentBlock, Document, Event, ToolCall, TurnKind, UserMessage } from './document'
 
@@ -203,6 +204,8 @@ function claudeCodeThread(events: E.Event[], lines: Lines, ctx: Context, subagen
       // A further line of the reply under way: the results written between its lines go after it.
       if (reply && id && reply.id === id) {
         reply.event.blocks.push(...blocks(e.blocks))
+        // The gateway times a reply when it ended: its last line's.
+        if (e.ts) reply.event.ts = e.ts
         reply.event.usage = add(reply.event.usage, e.usage)
         continue
       }
@@ -320,11 +323,13 @@ function claudeCode(s: E.Session, lines: Lines): Pick<Document, 'events' | 'tool
   return { events, toolCalls }
 }
 
-export function conform(s: E.Session, lines: Lines = new Map()): Document {
-  const { events, toolCalls } =
+export function conform(s: E.Session, lines: Lines = new Map(), rollouts: Rollout[] = []): Document {
+  const { events, toolCalls, subagents }: Pick<Document, 'events' | 'toolCalls' | 'subagents'> =
     s.source === 'claude-code'
-      ? claudeCode(s, lines)
-      : { events: s.events.map(event), toolCalls: s.toolCalls.map(toolCall) }
+      ? { ...claudeCode(s, lines), subagents: s.subagents }
+      : s.source === 'codex'
+        ? codex(s, rollouts)
+        : { events: s.events.map(event), toolCalls: s.toolCalls.map(toolCall), subagents: s.subagents }
   return {
     id: s.id,
     sessionId: s.sessionId,
@@ -337,7 +342,7 @@ export function conform(s: E.Session, lines: Lines = new Map()): Document {
     tokens: s.tokens,
     events,
     toolCalls,
-    ...(s.subagents ? { subagents: s.subagents } : {}),
+    ...(subagents ? { subagents } : {}),
     raw: s.raw,
   }
 }
