@@ -1,4 +1,4 @@
-import type { Event, UserMessage } from './document'
+import type { AssistantMessage, Event, UserMessage } from './document'
 
 /**
  * Where turns open: at each message the developer sent. What they sent before the agent answered is one turn (two
@@ -15,4 +15,14 @@ export function markOpeners(events: Event[], subagent: boolean, sent: (e: UserMe
       e.turnKind = subagent ? 'subagent' : 'user'
     }
   }
+}
+
+/**
+ * Whether a reply came back. A call the provider refused (a bad key, a 503) leaves the harness's record of a reply
+ * with nothing in it and nothing billed; the gateway's document has none, and the developer's retry goes with the
+ * message it repeats.
+ */
+export function cameBack(e: AssistantMessage): boolean {
+  const u = e.usage
+  return e.blocks.length > 0 || u.input + u.output + u.cacheRead + u.cacheCreate5m + u.cacheCreate1h > 0
 }
