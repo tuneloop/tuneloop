@@ -44,38 +44,71 @@ export interface Timeline {
 
 const onMain = (t: TranscriptTurn) => !t.agentId && !t.sidechain && !t.abandoned
 
+/** The session's time `cell.py`'s `stamped` puts before each message it sends. */
+const STAMP = /^\[Current time: [^\]\n]*\]\n\n/
+/** How much of a message sent picks out its turn: the page cuts a turn's text to its first 20,000 characters. */
+const HEAD = 200
+const flat = (s: string) => s.replace(STAMP, '').replace(/\s+/g, ' ').trim()
+
+/**
+ * Which main-thread user turns are the messages the cell sent: the first user
+ * turn is the first message; each later message is the first later turn that
+ * starts with it. A turn the harness delivered mid-run (a subagent's message
+ * to the main thread, AL-260) matches none and is shown as it came.
+ */
 export function replayTimeline(turns: TranscriptTurn[], sent: string[], decisions: SimDecision[]): Timeline {
   const items: Item[] = []
-  const prompts: number[] = []
+  const prompts = new Map<number, number>() // global turn index -> the message sent there
+  const heads = sent.map((m) => flat(m).slice(0, HEAD))
+  let next = 0 // the first message sent not yet found
   turns.forEach((t, gi) => {
     if (!onMain(t)) return
-    if (t.role === 'user') {
-      const k = prompts.length
-      prompts.push(gi)
-      items.push({ gi, t: k < sent.length ? { ...t, text: sent[k]! } : t })
-    } else {
+    if (t.role !== 'user') {
       items.push({ gi, t })
+      return
     }
+    if (!prompts.size) {
+      prompts.set(gi, 0)
+      next = 1
+      items.push({ gi, t: { ...t, text: sent.length ? sent[0]! : t.text.replace(STAMP, '') } })
+      return
+    }
+    const text = flat(t.text)
+    const k = heads.findIndex((h, i) => i >= next && text.startsWith(h))
+    if (k >= 0) {
+      prompts.set(gi, k)
+      next = k + 1
+    }
+    items.push({ gi, t: { ...t, text: t.text.replace(STAMP, '') } })
   })
-  // After each run, the decisions up to and including the first that is not a skip.
-  const queue = [...decisions]
+  // After each run, the decisions up to and including the first that is not a skip: the one that sent the next
+  // message, or ended the session. Each shows before the message it sent; one whose message no turn matched,
+  // before the next message that did.
+  const groups: SimDecision[][] = []
+  let got: SimDecision[] = []
+  for (const d of decisions) {
+    got.push(d)
+    if (d.action !== 'skip') {
+      groups.push(got)
+      got = []
+    }
+  }
+  if (got.length) groups.push(got)
   const leading = new Map<number, SimDecision[]>()
-  prompts.forEach((gi, k) => {
-    if (k === 0) return
-    const got: SimDecision[] = []
-    while (queue.length) {
-      const d = queue.shift()!
-      got.push(d)
-      if (d.action !== 'skip') break
-    }
-    leading.set(gi, got)
-  })
-  const numbered = new Map(prompts.map((gi, k) => [gi, k === 0 ? 'task' : `message ${k + 1}`]))
+  let shown = 0
+  for (const [gi, k] of prompts) {
+    if (k === 0) continue
+    leading.set(gi, groups.slice(shown, k).flat())
+    shown = k
+  }
   return {
     items,
     before: (gi) => leading.get(gi) ?? [],
-    tail: queue,
-    tag: (gi) => numbered.get(gi) ?? '',
+    tail: groups.slice(shown).flat(),
+    tag: (gi) => {
+      const k = prompts.get(gi)
+      return k === undefined ? '' : k === 0 ? 'task' : `message ${k + 1}`
+    },
   }
 }
 
