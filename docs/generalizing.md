@@ -145,7 +145,7 @@ No longer applies:
 
 | What | Where | Impact | General version |
 |---|---|---|---|
-| The grader and the pairwise judge are always Claude Code (`claude -p` in the sandbox), at effort `high`. Their $5 and $8 budgets are `--max-budget-usd`, priced by Claude Code's own table, so for a model id it doesn't know only the timeouts bound spend. | `replay/grader.py` `EFFORT`, `BUDGET`; `replay/pairwise.py` `BUDGET`; `replay/cell.py` | quality | A spend cap from the gateway's `requests.cost_usd` |
+| The grader and the pairwise judge are always Claude Code (`claude -p` in the sandbox), at effort `high`. The grader's $5 and the judge's $8–$32 (scaled by evidence size) are `--max-budget-usd`, priced by Claude Code's own table or its fallback for unknown ids, which can differ from gateway spend. | `replay/grader.py` `EFFORT`, `BUDGET`; `replay/pairwise.py` `budget`; `replay/cell.py` | quality | A spend cap from the gateway's `requests.cost_usd` |
 | *(new)* Harness versions are pinned in code for every organization. Every layer installs all four harnesses from the public npm registry, so one failed install fails the layer for all of them. They run on whatever Node major the repo asked for. | `replay/harness.py` `CLAUDE_CODE_VERSION`, `CODEX_VERSION`, `OPENCODE_VERSION`, `PI_VERSION`; `replay/layer.py` | quality | Versions as configuration; a layer per harness |
 | Kubernetes has no stream. | `sandbox/kubernetes.py` `stream` | blocks replay on Kubernetes | The exec websocket held open with stdin |
 | A task replays only on the provider it was frozen on, so switching provider means freezing again. | `replay/cell.py` | quality | Snapshots rebuilt on another provider from the same recipe |
@@ -259,7 +259,7 @@ New in the port:
 | Landing gate: `LANDING_DAYS = 14`, `MIN_KEPT = 0.7`, `MIN_LINES = 10`, the first 200 files | `snapshot.py` |
 | Segmenter: `PROMPT_CHARS = 500`, `MAX_RENDER = 420_000`, `TIERS` | `segment.py` |
 | Verifier: `MAX_TURNS = 60`, `COMMAND_S = 120`, `MAX_TESTS = 6`, `OUTPUT_CLIP = 20_000`, `RECORDED_CLIP = 100_000`; a 2 h lease. Nothing in dollars replaced enterprise's $10. | `verify_agent.py`; `db.py` |
-| Replay: `TEST_S = 600`, the verifier's `TIMEOUT_S = 600`, `COPY_S = 600`, `COMPACT_AT = 0.8`; the grader's 40 min and `TRACE_MAX = 150_000`; the judge's $8, 50 min and `PRIOR = 1.0`; `MIN_TASKS = 10` per routing slice | `replay/tests_check.py`; `replay/verifier.py`; `replay/prep.py`; `replay/cell.py`; `replay/grader.py`; `replay/pairwise.py`; `replay/routing.py` |
+| Replay: `TEST_S = 600`, the verifier's `TIMEOUT_S = 600`, `COPY_S = 600`, `COMPACT_AT = 0.8`; the grader's 40 min and `TRACE_MAX = 150_000`; the judge's $8 per 500,000 evidence characters (min $8, max $32), 50 min and `PRIOR = 1.0`; `MIN_TASKS = 10` per routing slice | `replay/tests_check.py`; `replay/verifier.py`; `replay/prep.py`; `replay/cell.py`; `replay/grader.py`; `replay/pairwise.py`; `replay/routing.py` |
 | Mining: `OVERSAMPLE = 2.5`, `MAX_OVERSAMPLE = 10`; at most 4 drafts and 4 fixes per organization; a 256 KiB cap per file in the leakage scan; `INLINE = 4000` | `mine.py`; `db.py`; `worker.py`; `freeze.py` |
 
 No longer applies: commit attribution (`reference.py` wasn't ported), the

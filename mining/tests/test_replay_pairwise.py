@@ -17,6 +17,37 @@ OPUS, SONNET, HAIKU = (
 
 
 class Pairwise(unittest.TestCase):
+    def test_budget_grows_with_the_supplied_evidence_and_stays_bounded(self):
+        for chars, expected in (
+            (0, 8.0),
+            (500_000, 8.0),
+            (500_001, 16.0),
+            (904_687, 16.0),  # the successful long pair beside AL-267
+            (1_163_402, 24.0),  # AL-267: this pair exhausted $8 before returning a verdict
+            (1_500_001, 32.0),
+            (2_000_001, 32.0),
+        ):
+            with self.subTest(chars=chars):
+                # The allowance depends on both sides and the shared evidence, regardless of file order.
+                files = {"session.txt": "x" * (chars // 2), "b/actions.txt": "y" * (chars - chars // 2)}
+                self.assertEqual(pairwise.budget(files), expected)
+                self.assertEqual(pairwise.budget(dict(reversed(list(files.items())))), expected)
+
+    def test_a_task_pair_uses_the_same_larger_allowance_for_long_evidence(self):
+        task = task_mod.ReplayTask(
+            "tr-x",
+            {"cwd": "/repo", "checkouts": [{"path": "/repo"}]},
+            {"reference": {"kind": "text", "data": {"document": "x" * 1_160_000}}},
+        )
+        final = '{"type":"result","structured_output":{"overall":{"preference":"tie"}},"num_turns":1}'
+        sb = Recorded(answers=[("claude -p", Exec(0, final, ""))])
+        got = pairwise.run(sb, lambda ref: None, task, "judge", {}, {})
+        command = next(c for c in sb.commands if "claude -p" in c)
+        self.assertIn("--max-budget-usd 24.0", command)
+        self.assertIn(f"timeout -k 10 {pairwise.TIMEOUT_S}", command)
+        self.assertEqual(got["answer"]["overall"]["preference"], "tie")
+        self.assertIsNone(got["error"])
+
     def test_every_rubric_is_asked_as_a_comparison_with_an_answer_shape(self):
         self.assertEqual(pairwise.pair_rubric("strategy", {"kind": "text"}), "strategy")
         self.assertEqual(pairwise.pair_rubric("coding:testing", {"kind": "text"}), "answer")

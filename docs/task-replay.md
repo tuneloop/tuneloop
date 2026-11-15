@@ -676,6 +676,10 @@ A port of `pairwise.py` and `routing.py`.
   with no network: the patches and the files written outside the checkouts,
   from blobs.
 - JUDGE.md, the schema and `SCORE` are unchanged.
+- The judge's allowance is $8 per 500,000 characters of its supplied evidence
+  files, rounded up, with an $8 minimum and a $32 ceiling, under Claude Code's
+  own pricing. Its 50-minute timeout still applies; a budget stop without a
+  judgment remains an error.
 
 **Rating.** Once the run has no comparisons left, `rate` and
 `routing.refresh` run for each dataset holding the run's tasks and for the

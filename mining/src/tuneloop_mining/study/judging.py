@@ -215,7 +215,7 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
         "rubric": got["rubric"],
         "turns": got["turns"],
         "blobs": {"session": ctx.blobs.put(got["stream"].encode()), "judge": ctx.blobs.put(got["judge_md"].encode())},
-        "detail": {"patch_notes": got["patch_notes"]},
+        "detail": {"patch_notes": got["patch_notes"], "budget_usd": got["budget_usd"]},
         "preference": (answer or {}).get("overall", {}).get("preference") if answer else None,
         "criteria": criteria,
         "analysis": (answer or {}).get("analysis") if answer else None,
