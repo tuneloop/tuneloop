@@ -8,7 +8,7 @@ harness, in a sandbox started from the task's harness layer. Enterprise's
   files      the hook, the MCP stub and the harness's own config
   runs       up to MAX_RUNS agent runs, one per message: the first is the task's first message with the
              session before it as text above it; after each, the simulated user decides what comes next, unless
-             the support's spend has run past the candidate's (SUPPORT_RATIO, SUPPORT_CEILING_USD)
+             the support's spend has run past its ceiling (SUPPORT_CEILING_USD)
   verifier   the candidate's own patch (from what stood before its first run), the repo's tests, fail-on-base
   grader     Claude Code on the run's grader model, in the same sandbox, then the score (`grader.py`, `score.py`);
              a study's session run passes its own (`study/grade.py`)
@@ -82,11 +82,9 @@ _HERE = Path(__file__).resolve().parent
 
 # What the simulated user and the environment agent (the run's support) may spend, as the gateway priced it, before
 # the run stops ahead of its next decision. S8 (the second study): one candidate's support cost $182.61 beside its own
-# $34.88, the simulated user rewriting the whole session to the cache on every call. A multiple of the candidate's
-# spend, once past a floor (a first decision may write a long session before the task, after a short first run), and
-# a ceiling, whatever the candidate spends.
-SUPPORT_RATIO = 3.0
-SUPPORT_FLOOR_USD = 10.0
+# $34.88, the simulated user rewriting the whole session to the cache on every call. A ceiling only, never a multiple
+# of the candidate's spend: that stopped only candidates cheaper than their support, so a comparison graded them on
+# less of the session than the run beside them.
 SUPPORT_CEILING_USD = 100.0
 
 
@@ -100,9 +98,7 @@ class RunLimits:
     run_timeout_s: int  # one agent run
     sandbox_s: int  # the sandbox's life
     grade: bool  # whether the grader phase runs after the verifier phase
-    support_ratio: float = SUPPORT_RATIO  # support may spend this multiple of the candidate's spend,
-    support_floor_usd: float = SUPPORT_FLOOR_USD  # once past this
-    support_ceiling_usd: float = SUPPORT_CEILING_USD  # and never past this
+    support_ceiling_usd: float = SUPPORT_CEILING_USD  # what support may spend
 
 
 TASK_LIMITS = RunLimits(MAX_RUNS, RUN_TIMEOUT_S, SANDBOX_S, grade=True)
@@ -738,12 +734,9 @@ def _runs(
 def _support_overspent(ctx: Context, cell, limits: RunLimits) -> str | None:
     """Why the run stops for what its simulated user and environment agent have spent (`spend`'s `replay`), once
     capture holds the agent run's calls; None while it keeps within `limits`."""
-    spent = db.spend(ctx.conn, cell.org_id, cell.id)
-    support, agent = spent["replay"], spent["agent"]
+    support = db.spend(ctx.conn, cell.org_id, cell.id)["replay"]
     if support > limits.support_ceiling_usd:
         return f"support spend: ${support:.2f}, past the ${limits.support_ceiling_usd:.2f} ceiling"
-    if support > max(limits.support_ratio * agent, limits.support_floor_usd):
-        return f"support spend: ${support:.2f}, past {limits.support_ratio:g}× the agent's ${agent:.2f}"
     return None
 
 

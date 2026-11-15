@@ -278,10 +278,13 @@ two loops the way task mining and replay split today:
     stops with a reason starting `blocked:` (AL-214). Before, 826f2adf's
     candidate asked about its missing branch for all 13 of its agent runs.
   - a run whose support (the simulated user and the environment agent) has
-    spent more than 3× the candidate's spend, once past $10, or more than
-    $100, stops before its next decision with a reason starting `support
-    spend:`, and is graded on what it did (`cell.SUPPORT_*`, AL-220). In the
-    second study, one candidate's support cost $182.61 beside its own $34.88.
+    spent more than $100 stops before its next decision with a reason
+    starting `support spend:`, and is graded on what it did
+    (`cell.SUPPORT_CEILING_USD`, AL-220). In the second study, one
+    candidate's support cost $182.61 beside its own $34.88. The ceiling is
+    never measured against the candidate's own spend: that stopped only
+    candidates cheaper than their support, so the comparison graded them on
+    less of the session than the run beside them.
   - generous time limits, since a whole session is longer than a task: 2
     hours per agent run (the cell's is 30 minutes) and a 24-hour sandbox (the
     cell's is 3 hours). Each is one constant. No session is dropped for its

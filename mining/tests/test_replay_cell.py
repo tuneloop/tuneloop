@@ -980,24 +980,29 @@ def test_a_session_longer_than_the_simulated_users_window_is_squeezed_into_it(co
     assert out.detail["simulator_context"]["brief"] > 0
 
 
-@pytest.mark.parametrize(
-    "sim_cost, limits, reason",
-    [
-        (3.0, {"support_ratio": 2.0, "support_floor_usd": 1.0}, "support spend: $3.00, past 2× the agent's $1.00"),
-        (3.0, {"support_ceiling_usd": 2.5}, "support spend: $3.00, past the $2.50 ceiling"),
-    ],
-)
-def test_a_run_whose_support_spend_runs_away_stops_with_a_reason_of_its_own(conn, sim_cost, limits, reason):
+def test_a_run_whose_support_spend_runs_away_stops_with_a_reason_of_its_own(conn):
     """a6f94d73's candidate (S8): the simulated user's calls cost $182.61 beside the candidate's $34.88 before
-    anyone looked. Past a multiple of what the candidate has spent, or a ceiling, the run stops before the next
-    decision, and is graded on what it did."""
+    anyone looked. Past a ceiling, the run stops before the next decision, and is graded on what it did."""
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, sim_cost=sim_cost)
-    out = cell_mod.run(h.context(), claimed, limits=dataclasses.replace(cell_mod.TASK_LIMITS, **limits))
-    assert (out.status, out.stopped_reason) == ("ok", reason)
+    h = Harness(conn, blobs, sim_cost=3.0)
+    out = cell_mod.run(h.context(), claimed, limits=dataclasses.replace(cell_mod.TASK_LIMITS, support_ceiling_usd=2.5))
+    assert (out.status, out.stopped_reason) == ("ok", "support spend: $3.00, past the $2.50 ceiling")
     assert len(out.detail["runs"]) == 2 and len(h.contexts) == 1, "the agent's 2 runs at $0.50, a decision at $3"
     assert out.detail.get("grade") is not None, "graded on what it did, as a timed-out run is"
+
+
+def test_support_spend_many_times_the_candidates_own_does_not_stop_a_run(conn):
+    """A stop measured against the candidate's spend cut short only candidates cheaper than their support: one on
+    a model a fifth the price of the simulated user's spent less, so its support passed the multiple sooner, and
+    the comparison graded it on less of the session than the baseline beside it. Below the ceiling, the run goes
+    on whatever the candidate spends."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, sim_cost=12.0)  # a decision at $12: 12× the agent's 2 runs at $0.50, under $100
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
+    assert len(out.detail["runs"]) == 2 and len(h.contexts) == 1
 
 
 def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):
