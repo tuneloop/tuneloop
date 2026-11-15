@@ -18,10 +18,11 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 
-from .session import Call, Document, SpanError
+from .session import Call, Document, SpanError, unix
 
 OPENS = ("user", "subagent")
 
@@ -86,14 +87,23 @@ def _calls(r: Report, cap: Document, imp: Document) -> None:
         r.add("call order", f"first apart at {next(n for n, (p, q) in enumerate(zip(order_a, order_b)) if p != q)}")
 
 
+# A subagent's message to the main thread, inside the sentences Claude Code wraps it in on the wire; the
+# transcript keeps the message alone.
+_AGENT_MESSAGE = re.compile(r"<agent-message\b.*?</agent-message>", re.S)
+
+
 def _turn_key(t) -> str:
-    return " ".join(t.user.split())
+    """What a turn is matched by: what the developer wrote, without the harness's wording around it. "Tool
+    loaded." is Claude Code's text beside a ToolSearch result, on the wire only."""
+    m = _AGENT_MESSAGE.search(t.user)
+    text = m.group(0) if m else t.user
+    return " ".join(" ".join(line for line in text.split("\n") if line.strip() != "Tool loaded.").split())
 
 
 def _turns(r: Report, cap: Document, cap_open: set[str], imp: Document, imp_open: set[str]) -> None:
+    """Turns as the study path reads them: opened only where the developer sent something (`asks`)."""
     ta, tb = cap.turns(cap_open), imp.turns(imp_open)
     r.counts["turns"] = len(ta)
-    asks_a, asks_b = cap.asks(cap_open), imp.asks(imp_open)
     m = difflib.SequenceMatcher(a=[_turn_key(t) for t in ta], b=[_turn_key(t) for t in tb], autojunk=False)
     for op, i1, i2, j1, j2 in m.get_opcodes():
         if op == "equal":
@@ -103,8 +113,6 @@ def _turns(r: Report, cap: Document, cap_open: set[str], imp: Document, imp_open
                 ca, cb = [c.id for c in x.calls], [c.id for c in y.calls]
                 if ca != cb:
                     r.add("turn calls", f"#{x.idx}: {len(ca)} | {len(cb)}, {len(set(ca) ^ set(cb))} not in both")
-                if (x.request_id in asks_a) != (y.request_id in asks_b):
-                    r.add("turn asked", f"#{x.idx}: {x.request_id in asks_a} | {y.request_id in asks_b}")
                 if x.ts is not None and y.ts is not None and abs(x.ts - y.ts) > 5:
                     r.add("turn ts", f"#{x.idx}: {y.ts - x.ts:+.1f}s")
                 aa = [(b.get("type"), b.get("mediaType"), b.get("sha256")) for b in cap.attached(x.request_id)]
@@ -200,12 +208,36 @@ def _marks(r: Report, cap: Document, imp: Document) -> None:
             r.add("system marks", f"{k}: {a.count(k)} | {b.count(k)}")
 
 
+# How far past the captured session's last event an imported one is still compared: a transcript's times are
+# Claude Code's, a capture's the gateway's.
+SLACK_S = 120
+
+
+def _window(captured: dict, imported: dict, r: Report) -> dict:
+    """The imported document cut to the time the capture covers: a session can go on past what the gateway saw (a
+    harness pointed elsewhere, a session still running), and what it never saw is no difference of the import's."""
+    start, end = unix(captured.get("startedAt")), unix(captured.get("endedAt"))
+    if start is None or end is None:
+        return imported
+
+    def inside(ts) -> bool:
+        t = unix(ts)
+        return t is None or start - SLACK_S <= t <= end + SLACK_S
+
+    events = [e for e in imported.get("events") or [] if inside(e.get("ts"))]
+    calls = [c for c in imported.get("toolCalls") or [] if inside(c.get("ts"))]
+    if dropped := len(imported.get("events") or []) - len(events):
+        r.counts["imported events outside the capture"] = dropped
+    return {**imported, "events": events, "toolCalls": calls}
+
+
 def diff(captured: dict, openings: set[str], imported: dict) -> Report:
-    cap, imp = Document(captured), Document(imported)
     r = Report(captured.get("sessionId") or "")
-    imp_open = imported_openings(imported)
+    imported = _window(captured, imported, r)
+    cap, imp = Document(captured), Document(imported)
+    cap_open, imp_open = cap.asks(openings), imp.asks(imported_openings(imported))
     _calls(r, cap, imp)
-    _turns(r, cap, openings, imp, imp_open)
+    _turns(r, cap, cap_open, imp, imp_open)
     _runs(r, cap, imp)
     _start(r, cap, imp)
     _abandoned(r, cap, imp)
