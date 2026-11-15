@@ -352,7 +352,46 @@ def test_a_comparison_is_judged_in_the_sessions_harness_layer_with_a_worktree_pe
     )
     assert criteria["outcome"] == {"preference": "B", "evidence": "e"}
     assert set(kept) == {"session", "judge"}
+    assert detail["budget_usd"] == 8.0
     assert "part of its patches did not apply" in detail["patch_notes"]["b"]
+
+
+@pytest.mark.parametrize("budget_stop", [False, True])
+def test_a_long_pair_gets_a_larger_budget_and_a_stop_without_a_verdict_stays_an_error(conn, monkeypatch, budget_stop):
+    blobs = Blobs()
+    seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    host = conn.execute("select host from session_prep").fetchone()[0]
+    host["session"]["blob"] = blobs.put(
+        json.dumps({"events": [{"kind": "user", "requestId": "r1", "text": "x" * 1_160_000}]}).encode()
+    )
+    conn.execute("update session_prep set host = %s", (json.dumps(host),))
+    judging.close(conn)
+    j = SessionJudge()
+    if budget_stop:
+        original = SessionSandbox.exec
+
+        def stopped(sb, command, *, timeout, env=None):
+            got = original(sb, command, timeout=timeout, env=env)
+            if "claude -p" in command:
+                final = {"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "num_turns": 63}
+                return Exec(1, json.dumps(final), "")
+            return got
+
+        monkeypatch.setattr(SessionSandbox, "exec", stopped)
+    line = judging.judge_one(j.context(conn, blobs), db.claim_comparison(conn))
+    sb = j.started[-1][-1]
+    commands = [c for c in sb.commands if "claude -p" in c]
+    assert "--max-budget-usd 24.0" in commands[0]
+    assert f"timeout -k 10 {pairwise.TIMEOUT_S}" in commands[0]
+    status, preference, error, detail = conn.execute(
+        "select status, preference, error, detail from study_comparisons"
+    ).fetchone()
+    assert detail["budget_usd"] == 24.0
+    if budget_stop:
+        assert status == "error" and preference is None
+        assert error == "no judgment: error_max_budget_usd" and error in line
+    else:
+        assert (status, preference, error) == ("ok", "B_slightly", None)
 
 
 def test_the_judge_has_every_image_the_developer_sent_where_the_session_and_each_side_point_at_it(conn):  # noqa: F811

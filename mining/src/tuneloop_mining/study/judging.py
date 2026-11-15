@@ -25,7 +25,7 @@ from ..replay.task import ReplayTask
 from ..sandbox import Limits, Provider, SandboxError
 from . import db, grade, judge, prep
 
-SANDBOX_S = 2 * 3600
+SANDBOX_S = replay_db.JUDGE_SANDBOX_S
 
 
 def pool(study_id: str) -> str:
@@ -124,6 +124,8 @@ def judge_one(ctx: cell_mod.Context, cmp: db.Comparison) -> str:
     if out["status"] == "waiting":
         db.release_comparison(ctx.conn, cmp, out["error"])
         return f"{name}: waiting ({out['error']})"
+    if out["status"] == "lost":
+        return f"{name}: lost its lease"
     written = db.finish_comparison(
         ctx.conn,
         cmp,
@@ -178,6 +180,8 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
         return {"status": "waiting", "error": "its harness layer is being made"}
     if state != "ok":
         return {"status": "error", "error": f"its harness layer could not be made: {ref}"}
+    if not db.renew_comparison(conn, cmp):
+        return {"status": "lost"}
     sb = provider.start(
         ref,
         network=False,
@@ -185,6 +189,8 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
         labels={"tuneloop.dev/org": cmp.org_id, "tuneloop.dev/kind": "study-judge"},
     )
     try:
+        if not db.renew_comparison(conn, cmp):
+            return {"status": "lost"}
         link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cmp.id}/judge", None)
         try:
             got = judge.run(
@@ -215,7 +221,7 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
         "rubric": got["rubric"],
         "turns": got["turns"],
         "blobs": {"session": ctx.blobs.put(got["stream"].encode()), "judge": ctx.blobs.put(got["judge_md"].encode())},
-        "detail": {"patch_notes": got["patch_notes"]},
+        "detail": {"patch_notes": got["patch_notes"], "budget_usd": got["budget_usd"]},
         "preference": (answer or {}).get("overall", {}).get("preference") if answer else None,
         "criteria": criteria,
         "analysis": (answer or {}).get("analysis") if answer else None,

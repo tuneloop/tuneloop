@@ -173,6 +173,17 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
   worktree at `start` with a side's patches applied works as it does for a
   task. The judge is Claude Code on the judge's model, through the relay as
   the comparison's `judge` part.
+- **Budget:** $8 per 500,000 characters of the supplied evidence files,
+  rounded up, with an $8 minimum and a $32 ceiling; the 50-minute timeout
+  still applies. This is Claude Code's `--max-budget-usd` accounting, which
+  can use fallback prices for an unknown model and differ from gateway spend.
+  The allowance is kept in the comparison's `detail.budget_usd`. A budget
+  stop without structured output remains an error: it is not retried from
+  scratch or turned into a verdict on only part of the evidence.
+- **Ownership:** the comparison's three-hour lease is renewed after preparing
+  the harness layer and after starting the judge sandbox. It covers the
+  sandbox's entire two-hour lifetime, including bundle fetches, worktrees and
+  patch application. A worker that has lost its claim stops before judging.
 - **Inputs:** per side, the run's files (above), and its worktrees with its
   patches applied. Shared: `reference/`, `decisions.json`, `session.txt`,
   the developer's images and files at `/tr/attached/` (the path both sides'

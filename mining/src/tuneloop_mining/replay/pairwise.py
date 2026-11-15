@@ -45,7 +45,9 @@ from . import grader, history, rubrics
 from .task import ReplayTask, text
 
 EFFORT = grader.EFFORT
-BUDGET = 8.0  # dollars per pair, Claude Code's --max-budget-usd
+BUDGET = 8.0  # minimum per pair, in Claude Code's --max-budget-usd accounting
+BUDGET_CHARS = 500_000  # another BUDGET for each block of evidence the judge gets
+MAX_BUDGET = 32.0
 TIMEOUT_S = 50 * 60
 DIR = "/judge"
 ANCHOR = "sonnet"  # rated 1000
@@ -694,6 +696,17 @@ def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], patched: d
     return files
 
 
+def budget(files: dict[str, str]) -> float:
+    """An allowance for reading and checking the pair's evidence, bounded even for very long sessions.
+
+    This is Claude Code's accounting, not gateway dollars: an unknown model can be priced at fallback rates.
+    AL-267's 1.16M-character session pair exhausted $8 before a verdict; it gets $24 here. File size is a proxy
+    for the work, not a prediction of spend: the judge also reads code and runs checks in the worktrees.
+    """
+    blocks = max(1, math.ceil(sum(len(content) for content in files.values()) / BUDGET_CHARS))
+    return min(MAX_BUDGET, BUDGET * blocks)
+
+
 def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
     """Judge cells `a` and `b` (A and B, as drawn) in `sb`. {rubric, judge_version, answer (None without one), error,
     turns, patch_notes, stream, judge_md}."""
@@ -704,7 +717,7 @@ def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())
     got = sb.exec(
-        grader.command(model_id, folder=DIR, prompt=PROMPT, system=SYSTEM, budget=BUDGET, timeout=TIMEOUT_S),
+        grader.command(model_id, folder=DIR, prompt=PROMPT, system=SYSTEM, budget=budget(files), timeout=TIMEOUT_S),
         timeout=TIMEOUT_S + 60,
         env=grader.env(model_id, folder=DIR),
     )

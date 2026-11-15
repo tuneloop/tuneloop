@@ -401,12 +401,11 @@ def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
     # the developer's images and files, where both sides' runs had them and the session points at them
     attachments.put(sb, read, attachments.of_task(task))
     files = inputs(read, task, name, sides, notes, home)
+    budget = pairwise.budget(files)
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())
     got = sb.exec(
-        grader.command(
-            model_id, folder=DIR, prompt=PROMPT, system=SYSTEM, budget=pairwise.BUDGET, timeout=pairwise.TIMEOUT_S
-        ),
+        grader.command(model_id, folder=DIR, prompt=PROMPT, system=SYSTEM, budget=budget, timeout=pairwise.TIMEOUT_S),
         timeout=pairwise.TIMEOUT_S + 60,
         env=grader.env(model_id, folder=DIR),
     )
@@ -417,6 +416,7 @@ def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
         "answer": parsed["answer"],
         "error": None if parsed["answer"] else f"no judgment: {parsed['error']}",
         "turns": parsed["turns"],
+        "budget_usd": budget,
         "patch_notes": notes,
         "stream": got.stdout,
         "judge_md": files["JUDGE.md"],
