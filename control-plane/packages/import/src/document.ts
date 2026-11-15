@@ -26,14 +26,15 @@ interface Base {
   abandoned?: true
 }
 
-/** What a request was, as `requests.turn_kind` names it: a turn opens at a `user` or a `subagent` one. */
-export type TurnKind = 'user' | 'subagent' | 'harness' | 'continuation'
+/** Whose turn a message opens, as `requests.turn_kind` names the two kinds that open one. */
+export type TurnKind = 'user' | 'subagent'
 
 export interface UserMessage extends Base {
   kind: 'user'
-  /** The request that carried it: the gateway's `requests.id`; an import's own, its first entry's id. */
+  /** The gateway's: the request that first carried it (`requests.id`). An import's: the turn it opens or goes with,
+   * named by the turn's first message, on the messages the developer sent only. */
   requestId?: string
-  /** An import's: what its request was. The gateway's document has `requests.turn_kind` for that. */
+  /** An import's: whose turn the message opens. The gateway's document has `requests.turn_kind` for that. */
   turnKind?: TurnKind
   text: string
   blocks: ContentBlock[]

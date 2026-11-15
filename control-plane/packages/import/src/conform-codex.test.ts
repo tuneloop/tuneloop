@@ -61,6 +61,7 @@ async function one(...files: string[]): Promise<Document> {
 const main = (d: Document) => d.events.filter((e) => !e.agentId)
 const requests = (d: Document, agent?: string) =>
   d.events.filter((e): e is UserMessage => e.kind === 'user' && e.agentId === agent)
+const openers = (d: Document) => requests(d).flatMap((e) => (e.turnKind ? [[e.text, e.turnKind]] : []))
 
 describe('a Codex rollout, conformed', () => {
   const asked = () => [
@@ -76,7 +77,7 @@ describe('a Codex rollout, conformed', () => {
     tokens(20),
   ]
 
-  it('makes each request one message and each reply one event, with its usage', async () => {
+  it('makes each reply one event, with its usage, and each message and result one of its own', async () => {
     const d = await one(rollout(MAIN, asked()))
     expect(main(d).map((e) => [e.kind, e.kind === 'system' ? e.subtype : e.blocks.map((b) => b.type)])).toEqual([
       ['system', 'context'],
@@ -90,13 +91,12 @@ describe('a Codex rollout, conformed', () => {
     expect(replies.map((e) => e.usage.input)).toEqual([10, 20])
   })
 
-  it('opens a turn where the developer asked, and goes on where a result came back', async () => {
+  it('opens a turn where the developer asked, and names nothing else', async () => {
     const d = await one(rollout(MAIN, asked()))
-    expect(requests(d).map((e) => [e.text, e.turnKind])).toEqual([
-      ['fix the bug', 'user'],
-      ['', 'continuation'],
+    expect(requests(d).map((e) => [e.text, e.turnKind, !!e.requestId])).toEqual([
+      ['fix the bug', 'user', true],
+      ['', undefined, false],
     ])
-    expect(new Set(requests(d).map((e) => e.requestId)).size).toBe(2)
   })
 
   it("keeps a call's output as the model read it, failed by its exit code", async () => {
@@ -164,7 +164,7 @@ describe('a Codex rollout, conformed', () => {
         tokens(10),
       ]),
     )
-    expect(requests(d).map((e) => [e.text, e.turnKind])).toEqual([[goal, 'user']])
+    expect(openers(d)).toEqual([[goal, 'user']])
   })
 
   it("does not open a turn at a subagent's notice that it finished", async () => {
@@ -176,7 +176,7 @@ describe('a Codex rollout, conformed', () => {
         tokens(30),
       ]),
     )
-    expect(requests(d).filter((e) => e.turnKind === 'user')).toHaveLength(1)
+    expect(openers(d)).toEqual([['fix the bug', 'user']])
   })
 
   describe('a forked subagent', () => {
@@ -245,7 +245,7 @@ describe('a Codex rollout, conformed', () => {
     expect(main(d).find((e) => e.kind === 'assistant')?.ts).toBe(act.timestamp)
   })
 
-  it("opens a turn at a compaction's summary, the history the next request carries", async () => {
+  it('marks a compaction, and opens no turn at its summary, which the developer did not send', async () => {
     const summary = 'Another language model started to solve this problem and produced a summary.'
     const d = await one(
       rollout(MAIN, [
@@ -269,11 +269,7 @@ describe('a Codex rollout, conformed', () => {
     )
     const marks = main(d).flatMap((e) => (e.kind === 'system' && e.subtype !== 'context' ? [e.subtype] : []))
     expect(marks).toEqual(['compact_boundary'])
-    expect(requests(d).map((e) => [e.text, e.turnKind])).toEqual([
-      ['fix the bug', 'user'],
-      ['', 'continuation'],
-      [summary, 'user'],
-    ])
+    expect(openers(d)).toEqual([['fix the bug', 'user']])
   })
 
   it("leaves out the compactor's own reply, which the summary repeats", async () => {
@@ -303,7 +299,7 @@ describe('a Codex rollout, conformed', () => {
     expect(said).toEqual(['it failed'])
   })
 
-  it('times a request when its last item came in', async () => {
+  it('times a turn by the message that opened it', async () => {
     const prompt = msg('user', 'try again')
     const d = await one(
       rollout(MAIN, [

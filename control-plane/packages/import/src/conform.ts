@@ -6,14 +6,14 @@
  * what the capture-vs-transcript diff (`tuneloop_mining.import_diff`) shows the readers missing.
  *
  * Claude Code writes a transcript line per content block, and a tool's result as soon as the tool ran, between the
- * reply's lines. What went over the wire was one reply, and then one request whose new user message holds every
- * user entry since. The gateway's document is made of those, so this makes one event of each reply and one of
- * each request's entries, and names the request (`requestId`, the first entry's own id) and what it was
- * (`turnKind`, `requests.turn_kind`'s values): the readers open a turn at a `user` or `subagent` one.
+ * reply's lines: one reply is one event here, its results after it. A turn opens at each message the developer sent
+ * (`markOpeners`), which is what the readers key turns on (`requestId`, `turnKind`). The import names no request:
+ * nothing the readers read needs one, and a transcript holds none.
  */
 import { codex, type Rollout } from './codex'
+import { markOpeners } from './openers'
 import type * as E from './enterprise/core/model'
-import type { AssistantMessage, ContentBlock, Document, Event, ToolCall, TurnKind, UserMessage } from './document'
+import type { AssistantMessage, ContentBlock, Document, Event, ToolCall, UserMessage } from './document'
 
 /** A transcript line, as the harness wrote it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -96,38 +96,33 @@ const SYNTHETIC =
  * strips, so it is no more what the developer said than the reminder is. */
 const TASK_NOTIFICATION = '<task-notification>'
 
-function texts(e: E.UserMessage): string[] {
-  const ts = e.blocks.length ? e.blocks.flatMap((b) => (b.type === 'text' ? [b.text] : [])) : e.text ? [e.text] : []
-  return ts.map(stripReminders)
-}
-
-/** What a request was, from the user entries it carried: `turn.rs`'s reading of the same request on the wire
- * (`read_anthropic`). Text beside results that is the developer's opens a turn, as does the result that approves a
- * plan; a request of nothing but the harness's own text is the harness's. */
-function kindOf(entries: E.UserMessage[], opensThread: boolean, names: Map<string, string>, lines: Lines): TurnKind {
-  const real = entries.flatMap(texts).filter((t) => t && !SYNTHETIC.test(t) && !t.startsWith(TASK_NOTIFICATION))
-  const results = entries.flatMap((e) => e.blocks.flatMap((b) => (b.type === 'tool_result' ? [b] : [])))
-  if (results.length)
-    return real.length || names.get(results[0]!.toolUseId) === 'ExitPlanMode' ? 'user' : 'continuation'
-  if (opensThread) return 'subagent'
-  // An image the developer pasted is something sent; the adapter keeps no image block, so the line says.
-  if (!real.length) return entries.some((e) => sentFile(e, lines)) ? 'user' : 'harness'
-  return 'user'
-}
-
-function sentFile(e: E.UserMessage, lines: Lines): boolean {
-  const content = e.uuid ? lines.get(e.uuid)?.message?.content : undefined
-  return Array.isArray(content) && content.some((b) => b?.type === 'image' || b?.type === 'document')
+/**
+ * Whether the developer sent a message: `turn.rs`'s reading of what opens a turn, on one message. Text that is left
+ * once the harness's reminders and its own blocks are out, an image or a file, or the result that approves a plan.
+ * Not a compaction's summary, which Claude Code writes and flags (`isCompactSummary`).
+ */
+function sentByDeveloper(e: UserMessage, lines: Lines, names: Map<string, string>): boolean {
+  const line = e.uuid ? lines.get(e.uuid) : undefined
+  if (line?.isCompactSummary) return false
+  const said = e.blocks.flatMap((b) => (b.type === 'text' ? [stripReminders(b.text)] : []))
+  if (said.some((t) => t && !SYNTHETIC.test(t) && !t.startsWith(TASK_NOTIFICATION))) return true
+  // The adapter keeps no image block, so the line says.
+  const content = line?.message?.content
+  if (Array.isArray(content) && content.some((b) => b?.type === 'image' || b?.type === 'document')) return true
+  const first = e.blocks.find((b) => b.type === 'tool_result')
+  return first?.type === 'tool_result' && names.get(first.toolUseId) === 'ExitPlanMode'
 }
 
 /** What Claude Code queued while the agent worked (`queued_command`): a line of its own, hanging off the result it
- * went out beside, or off the one queued before it. */
+ * went out beside, or off the one queued before it. A prompt typed meanwhile, a background task's event, a
+ * subagent's message. */
 function queuedAfter(uuid: string | undefined, children: Map<string, Line[]>, e: E.Event): E.UserMessage[] {
   const out: E.UserMessage[] = []
   const walk = (parent: string | undefined) => {
     for (const line of (parent && children.get(parent)) || []) {
       const a = line.attachment
-      if (a?.type === 'queued_command') {
+      // A subagent's hand-back is Claude Code's own note: the model reads the report as the spawning call's result.
+      if (a?.type === 'queued_command' && a.origin?.handback !== true) {
         const prompt: unknown = a.prompt
         const text =
           typeof prompt === 'string'
@@ -142,7 +137,11 @@ function queuedAfter(uuid: string | undefined, children: Map<string, Line[]>, e:
           kind: 'user',
           uuid: line.uuid,
           parentUuid: line.parentUuid ?? null,
-          ts: typeof line.timestamp === 'string' ? line.timestamp : undefined,
+          // It went out beside the line it hangs off, whenever it was typed: the agent read it then.
+          ts: [line.timestamp, e.ts]
+            .filter((t): t is string => typeof t === 'string')
+            .sort()
+            .at(-1),
           isSidechain: e.isSidechain,
           agentId: e.agentId,
           text,
@@ -156,68 +155,37 @@ function queuedAfter(uuid: string | undefined, children: Map<string, Line[]>, e:
   return out
 }
 
-/** One request's user entries, as the one message it sent. */
-function request(
-  entries: E.UserMessage[],
-  opensThread: boolean,
-  names: Map<string, string>,
-  lines: Lines,
-): UserMessage {
-  const first = entries[0]!
-  return {
-    kind: 'user',
-    ...base(first),
-    requestId: first.uuid ?? '',
-    turnKind: kindOf(entries, opensThread, names, lines),
-    text: entries
-      .map((e) => e.text)
-      .filter(Boolean)
-      .join('\n'),
-    blocks: entries.flatMap(userBlocks),
-  }
-}
-
-/** One thread's events (the main thread's, or a subagent's), each reply and each request made one event. */
+/** One thread's events (the main thread's, or a subagent's), each reply one event and what came in after it. */
 function claudeCodeThread(events: E.Event[], lines: Lines, ctx: Context, subagent: boolean): Event[] {
   const out: Event[] = []
   let reply: { id?: string; event: AssistantMessage } | null = null
-  let pending: E.UserMessage[] = []
-  let requests = 0
-  const flush = () => {
+  // What was written after a reply's first line, its results among it: it goes after the reply, in its order.
+  let after: Event[] = []
+  const close = () => {
     if (reply) out.push(reply.event)
+    out.push(...after)
     reply = null
-    if (pending.length) out.push(request(pending, subagent && requests++ === 0, ctx.names, lines))
-    pending = []
+    after = []
   }
+  const into = () => (reply ? after : out)
   for (const e of events) {
-    if (e.kind === 'user') {
-      // A background task's event goes out as a request of its own, whatever is typed after it.
-      const notification =
-        !e.blocks.some((b) => b.type === 'tool_result') && texts(e).every((t) => t.startsWith(TASK_NOTIFICATION))
-      if (notification) flush()
-      pending.push(e, ...queuedAfter(e.uuid, ctx.attachments, e))
-      if (notification) flush()
-      continue
-    }
     if (e.kind === 'assistant') {
       const id: string | undefined = e.uuid ? lines.get(e.uuid)?.message?.id : undefined
-      // A further line of the reply under way: the results written between its lines go after it.
       if (reply && id && reply.id === id) {
+        // A further line of the reply under way.
         reply.event.blocks.push(...blocks(e.blocks))
         // The gateway times a reply when it ended: its last line's.
         if (e.ts) reply.event.ts = e.ts
         reply.event.usage = add(reply.event.usage, e.usage)
-        continue
+      } else {
+        close()
+        reply = { id, event: event(e) as AssistantMessage }
       }
-      flush()
-      reply = { id, event: event(e) as AssistantMessage }
-      pending.push(...queuedAfter(e.uuid, ctx.attachments, e))
-      continue
-    }
-    flush()
-    out.push(event(e))
+    } else into().push(event(e))
+    into().push(...queuedAfter(e.uuid, ctx.attachments, e).map(event))
   }
-  flush()
+  close()
+  markOpeners(out, subagent, (m) => sentByDeveloper(m, lines, ctx.names))
   const abandoned = abandonedIn(lines, events[0]?.agentId)
   for (const e of out) if (e.uuid && abandoned.has(e.uuid)) e.abandoned = true
   return out
