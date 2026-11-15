@@ -24,7 +24,10 @@ from .. import db as mining_db
 # run without a renewal (the baseline, every test command twice, before its first agent run; the verifier phase after
 # its last), and a lease that long can't lapse under a live cell however many commands it has.
 LEASE_S = 3 * 3600
-JUDGE_LEASE_S = 3600  # a judgment is one Claude Code run of at most `pairwise.TIMEOUT_S`
+# Renewed after the harness layer is ready and after starting the judge sandbox. Cover its whole bounded life,
+# including bundle fetches and worktree preparation, with an hour for startup and writing the result.
+JUDGE_SANDBOX_S = 2 * 3600
+JUDGE_LEASE_S = JUDGE_SANDBOX_S + 3600
 LAYER_LEASE_S = 3600
 MAX_ATTEMPTS = 2  # a cell whose worker died this often is an error
 LAYER_ATTEMPTS = 3
@@ -424,6 +427,16 @@ def claim_comparison(conn, cap: int = MAX_ATTEMPTS) -> Comparison | None:
     with mining_db.claiming(conn):
         row = conn.execute(_CLAIM_COMPARISON, {**_LEASES, "cap": cap}).fetchone()
     return Comparison(*row) if row else None
+
+
+def renew_comparison(conn, cmp: Comparison) -> bool:
+    """Refresh this attempt's claim; False if another worker has taken it or the comparison ended."""
+    row = conn.execute(
+        "update replay_comparisons set claimed_at = now() "
+        "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
+        (cmp.org_id, cmp.id, cmp.attempts),
+    ).fetchone()
+    return row is not None
 
 
 def finish_comparison(

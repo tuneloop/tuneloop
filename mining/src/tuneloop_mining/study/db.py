@@ -880,6 +880,16 @@ def claim_comparison(conn, cap: int = RUN_ATTEMPTS) -> Comparison | None:
     return Comparison(*row) if row else None
 
 
+def renew_comparison(conn, cmp: Comparison) -> bool:
+    """Refresh this attempt's claim; False if another worker has taken it or the comparison ended."""
+    row = conn.execute(
+        "update study_comparisons set claimed_at = now() "
+        "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
+        (cmp.org_id, cmp.id, cmp.attempts),
+    ).fetchone()
+    return row is not None
+
+
 def finish_comparison(
     conn,
     cmp: Comparison,

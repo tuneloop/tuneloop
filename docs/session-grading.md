@@ -180,6 +180,10 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
   The allowance is kept in the comparison's `detail.budget_usd`. A budget
   stop without structured output remains an error: it is not retried from
   scratch or turned into a verdict on only part of the evidence.
+- **Ownership:** the comparison's three-hour lease is renewed after preparing
+  the harness layer and after starting the judge sandbox. It covers the
+  sandbox's entire two-hour lifetime, including bundle fetches, worktrees and
+  patch application. A worker that has lost its claim stops before judging.
 - **Inputs:** per side, the run's files (above), and its worktrees with its
   patches applied. Shared: `reference/`, `decisions.json`, `session.txt`,
   the developer's images and files at `/tr/attached/` (the path both sides'

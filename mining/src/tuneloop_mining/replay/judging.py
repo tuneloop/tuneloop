@@ -22,7 +22,7 @@ from . import db, harness, layer, pairwise, relay, routing
 from . import task as task_mod
 
 SHARE = 1.0  # the share of a run's pairs judged (`pairwise.in_share`): every pair
-SANDBOX_S = 2 * 3600
+SANDBOX_S = db.JUDGE_SANDBOX_S
 
 
 def panel_of(setup: mining_db.Setup | None) -> list[str]:
@@ -126,6 +126,8 @@ def judge_one(ctx: cell_mod.Context, cmp: db.Comparison) -> str:
     if out["status"] == "waiting":
         db.release_comparison(ctx.conn, cmp, out["error"])
         return f"{name}: waiting ({out['error']})"
+    if out["status"] == "lost":
+        return f"{name}: lost its lease"
     written = db.finish_comparison(
         ctx.conn,
         cmp,
@@ -177,6 +179,8 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
         return {"status": "waiting", "error": "its harness layer is being made"}
     if state != "ok":
         return {"status": "error", "error": f"its harness layer could not be made: {ref}"}
+    if not db.renew_comparison(conn, cmp):
+        return {"status": "lost"}
     sb = provider.start(
         ref,
         network=False,
@@ -184,6 +188,8 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
         labels={"tuneloop.dev/org": cmp.org_id, "tuneloop.dev/kind": "replay-judge"},
     )
     try:
+        if not db.renew_comparison(conn, cmp):
+            return {"status": "lost"}
         link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cmp.id}/judge", None)
         try:
             got = pairwise.run(

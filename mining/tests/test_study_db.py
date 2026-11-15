@@ -939,7 +939,10 @@ def test_a_comparison_whose_worker_died_on_its_last_attempt_ends_and_lets_the_st
     queue_all(conn, st)
     for _ in range(replay_db.MAX_ATTEMPTS):
         db.claim_comparison(conn)
-        conn.execute("update study_comparisons set claimed_at = now() - interval '2 hours'")
+        conn.execute(
+            "update study_comparisons set claimed_at = now() - make_interval(secs => %s)",
+            (replay_db.JUDGE_LEASE_S + 60,),
+        )
     (done,) = db.finish_judging(conn)
     assert conn.execute("select status, error from study_comparisons").fetchone() == (
         "error",

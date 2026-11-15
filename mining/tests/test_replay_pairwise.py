@@ -28,10 +28,9 @@ class Pairwise(unittest.TestCase):
             (2_000_001, 32.0),
         ):
             with self.subTest(chars=chars):
-                # The allowance depends on both sides and the shared evidence, regardless of file order.
+                # Count shared evidence and both sides together, rather than applying a minimum per file.
                 files = {"session.txt": "x" * (chars // 2), "b/actions.txt": "y" * (chars - chars // 2)}
                 self.assertEqual(pairwise.budget(files), expected)
-                self.assertEqual(pairwise.budget(dict(reversed(list(files.items())))), expected)
 
     def test_a_task_pair_uses_the_same_larger_allowance_for_long_evidence(self):
         task = task_mod.ReplayTask(

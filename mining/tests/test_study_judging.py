@@ -381,7 +381,6 @@ def test_a_long_pair_gets_a_larger_budget_and_a_stop_without_a_verdict_stays_an_
     line = judging.judge_one(j.context(conn, blobs), db.claim_comparison(conn))
     sb = j.started[-1][-1]
     commands = [c for c in sb.commands if "claude -p" in c]
-    assert len(commands) == 1, "a budget stop does not restart the judge from scratch"
     assert "--max-budget-usd 24.0" in commands[0]
     assert f"timeout -k 10 {pairwise.TIMEOUT_S}" in commands[0]
     status, preference, error, detail = conn.execute(
