@@ -46,7 +46,7 @@ def test_slow_layer_start_and_preparation_keep_the_comparison_owned(conn, compar
 
     monkeypatch.setattr(module.judging.layer, "ensure", slow_layer)
     provider = ctx.provider_of(None)
-    with psycopg.connect(conn.info.dsn, autocommit=True) as rival:
+    with psycopg.connect(URL, autocommit=True, options=conn.info.options) as rival:
 
         class SlowProvider:
             name = provider.name
@@ -87,7 +87,7 @@ def test_slow_layer_start_and_preparation_keep_the_comparison_owned(conn, compar
 @pytest.mark.parametrize("stage", ("layer", "start"))
 def test_a_reclaimed_attempt_never_calls_the_judge_or_overwrites_the_new_owner(conn, comparison, monkeypatch, stage):
     module, judge, table, claimed, ctx = comparison
-    with psycopg.connect(conn.info.dsn, autocommit=True) as rival:
+    with psycopg.connect(URL, autocommit=True, options=conn.info.options) as rival:
 
         def take_over():
             age(conn, table, replay_db.JUDGE_LEASE_S + 60)
