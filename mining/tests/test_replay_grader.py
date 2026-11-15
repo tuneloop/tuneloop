@@ -53,6 +53,30 @@ REVIEW = {
 }
 
 
+AGENT_MESSAGE = (
+    'Another Claude session sent a message:\n<agent-message from="a1">\nRed evidence recorded.\n</agent-message>'
+)
+MESSAGED = {
+    "events": [
+        user("[Current time: Mon 2026-10-30 17:54 UTC]\n\nfix it", "q1"),
+        said(text("Started a helper."), use("a", "Bash")),
+        result("a", "ok"),
+        user(AGENT_MESSAGE, "q2"),
+        said(text("Noted."), use("b", "Bash")),
+        result("b", "2 passed"),
+        user("[Current time: Mon 2026-10-30 18:55 UTC]\n\nthe parser", "q3"),
+        said(use("c", "Edit")),
+        result("c", "updated"),
+        said(text("Fixed.")),
+    ],
+    "toolCalls": [
+        call("a", "Bash", "shell", {"command": "git status"}),
+        call("b", "Bash", "shell", {"command": "pytest"}),
+        call("c", "Edit", "file_write", {"file_path": "/r/parser.py"}),
+    ],
+}
+
+
 class GraderInputs(unittest.TestCase):
     def test_the_conversation_is_messages_and_replies_without_tool_calls(self):
         self.assertEqual(
@@ -73,6 +97,16 @@ class GraderInputs(unittest.TestCase):
         self.assertEqual(
             grader.conversation(doc, ["fix it", "the parser"]),
             "[user]\nfix it\n\n[candidate]\nWhich file?\n\n[user]\nthe parser\n\n[candidate]\nFixed.\n",
+        )
+
+    def test_a_subagents_message_to_the_main_thread_is_shown_as_it_came_never_paired_with_a_message_sent(self):
+        # Claude Code delivers a background subagent's message as a user turn mid-run (AL-260): the session is
+        # shown as it went, so the messages sent after it stay on their own turns
+        self.assertEqual(
+            grader.conversation(MESSAGED, ["fix it", "the parser"]),
+            "[user]\nfix it\n\n[candidate]\nStarted a helper.\n\n"
+            f"[user]\n{AGENT_MESSAGE}\n\n[candidate]\nNoted.\n\n"
+            "[user]\nthe parser\n\n[candidate]\nFixed.\n",
         )
 
     def test_a_harness_marker_quoted_in_the_history_leaves_the_first_message_the_users(self):
@@ -226,9 +260,18 @@ class EnvironmentJudgment(unittest.TestCase):
         entries = [{"command": "sqlite3 db .tables", "decision": "no_access"}]
         got = grader.trace(doc, ["summarize the data"], entries, ["The history was compacted."])
         self.assertTrue(got.startswith("The history was compacted."))
-        self.assertIn("=== agent run 1, after the user said: summarize the data", got)
+        self.assertIn("=== user turn 1: summarize the data", got)
         self.assertIn("[Bash] [environment: refused] [error]\n$ sqlite3 db .tables\nThis command cannot be run.", got)
         self.assertIn("[Read]\n$ /r/a.py\n1 x = 1", got)
+
+    def test_the_trace_lists_each_call_under_the_user_turn_it_followed(self):
+        got = grader.trace(MESSAGED, ["fix it", "the parser"], [])
+        # the message sent second came after the call the subagent's message led to
+        self.assertLess(got.index("$ pytest"), got.index("the parser"))
+        order = ["=== user turn 1: fix it", "$ git status", f"=== user turn 2: {AGENT_MESSAGE[:40]}", "$ pytest"]
+        order += ["=== user turn 3: the parser", "$ /r/parser.py"]
+        at = [got.index(s) for s in order]
+        self.assertEqual(at, sorted(at))
 
     def test_a_subagents_calls_are_in_the_trace_under_the_call_that_spawned_it(self):
         doc = {

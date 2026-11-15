@@ -33,7 +33,7 @@ import time
 from ..llm import RETRIED
 from ..session import Document, path_of
 from . import harness, history, rubrics
-from .history import _calls_by_block, _content_text, _result_text, is_real_user_event
+from .history import _SYNTHETIC, _calls_by_block, _content_text, _result_text, _texts, is_real_user_event
 from .simulator import _main
 from .task import Read, ReplayTask, text
 
@@ -70,13 +70,25 @@ def _clip(s: str, n: int) -> str:
 # --- the candidate's session -------------------------------------------------------------
 
 
-def _runs(doc: dict, sent: list[str]) -> list[tuple[str, list[dict]]]:
-    """(the message sent, the main thread's events of that agent run): a run begins at each of the user's messages."""
+# The session's time `cell.stamped` puts before each message it sends: nothing the candidate was asked.
+_STAMP = re.compile(r"^\[Current time: [^\]\n]*\]\n\n")
+
+
+def _said(e: dict) -> str:
+    """A user turn as the candidate got it: its text blocks without the harness's own or the time stamp."""
+    return "\n".join(_STAMP.sub("", t) for t in _texts(e) if not _SYNTHETIC.search(t))
+
+
+def _turns(doc: dict, sent: list[str]) -> list[tuple[str, list[dict]]]:
+    """(what a user turn on the main thread said, the main thread's events up to the next one), as the session went.
+    The first is the message sent first (`sent[0]`), never the history it carried atop it. A turn the harness
+    delivered mid-run (a subagent's message to the main thread, AL-260) is one too, as it came: the turns are
+    never paired with the messages sent."""
     events = _main(doc)
     starts = [i for i, e in enumerate(events) if is_real_user_event(e)]
     return [
         (
-            sent[k] if k < len(sent) else (events[at].get("text") or ""),
+            sent[0] if k == 0 and sent else _said(events[at]),
             events[at + 1 : (starts[k + 1] if k + 1 < len(starts) else len(events))],
         )
         for k, at in enumerate(starts)
@@ -103,16 +115,16 @@ SHOWN_TO_USER = {"ReportFindings"}
 
 
 def conversation(doc: dict | None, sent: list[str], replies: list[str] = ()) -> str:
-    """The re-run as the user saw it: each message sent, then the candidate's replies (its text, and what it
-    reported through a tool the harness shows the user, once that call went through). With no session rebuilt,
-    each run's last reply as the harness gave it."""
+    """The re-run as the user saw it: each user turn (`_turns`), then the candidate's replies (its text, and what
+    it reported through a tool the harness shows the user, once that call went through). With no session rebuilt,
+    each message sent and its run's last reply as the harness gave it."""
     out = []
     if doc is None:
         for message, reply in zip(sent, replies):
             out += [f"[user]\n{message.strip()}", f"[candidate]\n{(reply or '(no reply)').strip()}"]
         return "\n\n".join(out) + "\n"
     calls, results = _calls_by_block(doc), _results(doc)
-    for message, events in _runs(doc, sent):
+    for message, events in _turns(doc, sent):
         out.append(f"[user]\n{message.strip()}")
         for e in events:
             if e.get("kind") != "assistant":
@@ -208,8 +220,8 @@ def trace(doc: dict | None, sent: list[str], entries: list[dict], notes: list[st
                     got += lines(threads.get(agent) or [], seen | {agent})
         return got
 
-    for n, (message, events) in enumerate(_runs(doc, sent), 1):
-        out.append(f"=== agent run {n}, after the user said: {message.strip()[:300]}")
+    for n, (message, events) in enumerate(_turns(doc, sent), 1):
+        out.append(f"=== user turn {n}: {message.strip()[:300]}")
         out += lines(events, set())
     return _clip("\n\n".join(out), TRACE_MAX) + "\n"
 

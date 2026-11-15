@@ -50,6 +50,53 @@ describe('replayTimeline', () => {
     expect(t.tail.map((d) => d.action)).toEqual(['end'])
   })
 
+  it("shows a subagent's message to the main thread as it came, never as a message sent (AL-260)", () => {
+    const agent = 'Another Claude session sent a message:\n<agent-message from="a1">\nRed evidence.\n</agent-message>'
+    const messaged = [
+      prompt('[Current time: Mon]\n\nfix it'),
+      reply('Started a helper.'),
+      prompt(agent),
+      reply('Noted.'),
+      prompt('[Current time: Mon]\n\nthe parser'),
+      reply('Fixed.'),
+    ]
+    const t = replayTimeline(messaged, ['fix it', 'the parser'], [decide('send'), decide('end')])
+    expect(t.items.map((x) => x.t.text)).toEqual([
+      'fix it',
+      'Started a helper.',
+      agent,
+      'Noted.',
+      'the parser',
+      'Fixed.',
+    ])
+    expect([t.tag(0), t.tag(2), t.tag(4)]).toEqual(['task', '', 'message 2'])
+    expect(t.before(2)).toEqual([])
+    expect(t.before(4).map((d) => d.action)).toEqual(['send'])
+    expect(t.tail.map((d) => d.action)).toEqual(['end'])
+  })
+
+  it('finds a long message by its start, as the page cuts a turn to its first 20,000 characters', () => {
+    const long = 'x'.repeat(30000) + ' the end'
+    const t = replayTimeline(
+      [prompt('fix it'), reply(), prompt('[Current time: Mon]\n\n' + 'x'.repeat(20000) + ' …'), reply()],
+      ['fix it', long],
+      [decide('send')],
+    )
+    expect(t.tag(2)).toBe('message 2')
+    expect(t.before(2).map((d) => d.action)).toEqual(['send'])
+  })
+
+  it('puts the decisions before a message no turn matched before the next one that matched', () => {
+    const t = replayTimeline(
+      [prompt('fix it'), reply(), prompt('[Current time: Mon]\n\nthe parser'), reply()],
+      ['fix it', 'a message the harness never showed', 'the parser'],
+      [decide('rewrite'), decide('send'), decide('end')],
+    )
+    expect(t.tag(2)).toBe('message 3')
+    expect(t.before(2).map((d) => d.action)).toEqual(['rewrite', 'send'])
+    expect(t.tail.map((d) => d.action)).toEqual(['end'])
+  })
+
   it('keeps a prompt it has no message for as the transcript has it', () => {
     const t = replayTimeline([prompt('first'), reply(), prompt('[Request interrupted by user]')], ['first'], [])
     expect(t.items.map((x) => x.t.text)).toEqual(['first', 'r', '[Request interrupted by user]'])
