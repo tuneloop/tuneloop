@@ -5,13 +5,11 @@
  * call, and splits an `exec` program's output by block count. The readers were tuned on the gateway's document
  * instead (`crates/core/src/session`), so this reads the rollout lines again, as the wire carried them:
  *
- * - **Requests and replies.** A reply is the model's items up to the `token_count` that prices it; what comes in
- *   before the next reply (results, messages) is one request, named (`requestId`) and read as `turn.rs` reads it
- *   (`turnKind`): it opens a turn where its last item is a user message that is not a subagent's notice, or, in a
- *   subagent's thread, the message handing it a task.
+ * - **Replies and turns.** A reply is the model's items up to the `token_count` that prices it; what came in after
+ *   it follows it, item by item. A turn opens at each message the developer sent, as for Claude Code.
  * - **Messages.** User text Codex injects (a tagged envelope, AGENTS.md) and developer messages are context marks,
- *   `/goal`'s block is what the developer did (`responses.rs`). A compaction is a `compact_boundary` mark, and the
- *   summary it hands on is in the next request.
+ *   `/goal`'s block is what the developer did (`responses.rs`). A compaction is a `compact_boundary` mark carrying the
+ *   summary it hands on, which opens no turn: nobody sent it.
  * - **Calls,** in the order made, each once, where it was first made: a forked thread's rollout begins with its
  *   parent's history, copied. An `exec` program is the calls in it (enterprise's reader), each with the blocks it
  *   printed by `exec.rs`'s rule, and a `wait` on a running program's cell is the rest of its output.
@@ -20,17 +18,9 @@
 import { createHash } from 'node:crypto'
 import { mapAction, shellPatchBody } from './enterprise/adapters/codex/actions'
 import { extractExecEnvelope, type ExecOperation } from './enterprise/adapters/codex/exec-envelope'
+import { markOpeners } from './openers'
 import type * as E from './enterprise/core/model'
-import type {
-  AssistantMessage,
-  ContentBlock,
-  Document,
-  Event,
-  SubagentMeta,
-  ToolCall,
-  TurnKind,
-  UserMessage,
-} from './document'
+import type { AssistantMessage, ContentBlock, Document, Event, SubagentMeta, ToolCall } from './document'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Line = any
@@ -148,76 +138,59 @@ interface Thread {
   path: string
 }
 
-/** What a request was: `turn.rs`'s `read_responses`, on the items it carried. */
-function kindOf(items: Line[], thread: Thread): TurnKind {
-  if (thread.source === 'guardian_review') return 'harness'
-  const last = items.at(-1)
-  const starts =
-    last?.type === 'message' && last.role === 'user'
-      ? !textOf(last.content).trim().startsWith('<subagent_notification>')
-      : thread.source === 'subagent' && last?.type === 'agent_message'
-  if (!starts) return 'continuation'
-  if (thread.source === 'subagent') return 'subagent'
-  if (thread.source === 'system') return 'harness'
-  return 'user'
-}
-
-/** One thread's rollout as events: each reply one, each request's context marks and then its message. */
+/**
+ * One thread's rollout as events: a reply per model call (its items, up to the `token_count` that prices it), then
+ * what came in after it, each item its own event, in order: a result, a message, a context mark. A turn opens at
+ * each message the developer sent (`markOpeners`), in a thread whose turns are someone's: not Codex's own review
+ * (`guardian_review`) or a thread it started for itself (`system`), as `turn.rs`'s `read_responses` has it.
+ */
 function walk(thread: Thread): Event[] {
   const out: Event[] = []
   const side = { isSidechain: !!thread.agentId, ...(thread.agentId ? { agentId: thread.agentId } : {}) }
   let model: string | undefined
   let reply: AssistantMessage | null = null
-  let pending: { line: Line; index: number }[] = []
+  // What came in after a reply's first item, while it was under way: it goes after the reply.
+  let after: Event[] = []
   let priced: string | null = null
   const close = () => {
     if (reply) out.push(reply)
+    out.push(...after)
     reply = null
+    after = []
   }
-  const request = () => {
-    if (!pending.length) return
-    const items = pending
-    pending = []
-    const blocks: ContentBlock[] = []
-    for (const { line } of items) {
-      const p = line.payload
-      const ts = typeof line.timestamp === 'string' ? { ts: line.timestamp } : {}
-      if (RESULTS.has(p.type)) {
-        blocks.push({
-          type: 'tool_result',
-          toolUseId: String(p.call_id ?? ''),
-          isError: false,
-          content: p.output ?? p.tools ?? null,
-        })
-      } else if (p.type === 'message') {
-        const text = textOf(p.content)
-        const goal = p.role === 'user' ? userGoal(text) : null
-        if (goal !== null) blocks.push({ type: 'text', text: goal })
-        else if (p.role === 'user' && !injected(text)) {
-          blocks.push({ type: 'text', text })
-          for (const part of Array.isArray(p.content) ? p.content : []) {
-            const marker = attached(part)
-            if (marker) blocks.push(marker)
-          }
-        } else out.push({ kind: 'system', ...ts, ...side, subtype: 'context', text })
+  const into = () => (reply ? after : out)
+  /** An item that came in, as its event: a result, a message the developer sent, or a context mark. */
+  const incoming = (line: Line, index: number): Event | null => {
+    const p = line.payload
+    const at = typeof line.timestamp === 'string' ? { ts: line.timestamp } : {}
+    if (RESULTS.has(p.type))
+      return {
+        kind: 'user',
+        ...at,
+        ...side,
+        text: '',
+        blocks: [
+          {
+            type: 'tool_result',
+            toolUseId: String(p.call_id ?? ''),
+            isError: false,
+            content: p.output ?? p.tools ?? null,
+          },
+        ],
       }
-    }
-    if (!blocks.length) return
-    // A request goes out once its last item is in: the gateway times it when it came.
-    const last = items.at(-1)!.line
-    const message: UserMessage = {
-      kind: 'user',
-      ...(typeof last.timestamp === 'string' ? { ts: last.timestamp } : {}),
-      ...side,
-      requestId: `${thread.rollout.id}:${items[0]!.index}`,
-      turnKind: kindOf(
-        items.map((i) => i.line.payload),
-        thread,
-      ),
-      text: blocks.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n'),
-      blocks,
-    }
-    out.push(message)
+    if (p.type !== 'message' || p.role === 'assistant') return null
+    const text = textOf(p.content)
+    const goal = p.role === 'user' ? userGoal(text) : null
+    if (goal === null && (p.role !== 'user' || injected(text)))
+      return { kind: 'system', ...at, ...side, subtype: 'context', text }
+    const blocks: ContentBlock[] = [{ type: 'text', text: goal ?? text }]
+    if (goal === null)
+      for (const part of Array.isArray(p.content) ? p.content : []) {
+        const marker = attached(part)
+        if (marker) blocks.push(marker)
+      }
+    // A rollout item has no id of its own: its thread's, and its place in the file.
+    return { kind: 'user', uuid: `${thread.rollout.id}:${index}`, ...at, ...side, text: goal ?? text, blocks }
   }
 
   thread.rollout.lines.forEach((line: Line, index: number) => {
@@ -236,13 +209,11 @@ function walk(thread: Thread): Event[] {
       return
     }
     if (line?.type === 'compacted' && p) {
-      // The history starts again from what the compaction kept, which the next request carries; its last item is
-      // the summary, the one message in it the conversation has not seen.
+      // The history starts again from what the compaction kept: a mark, with the summary it hands on.
       close()
-      request()
       const summary = Array.isArray(p.replacement_history) ? p.replacement_history.at(-1) : undefined
-      // The compactor's own call, written just before: its reply is the summary, not the agent going on.
       const said = textOf(summary?.content)
+      // The compactor's own call, written just before: its reply is the summary, not the agent going on.
       const prev = out.at(-1)
       if (prev?.kind === 'assistant') {
         const texts = prev.blocks.flatMap((b) => (b.type === 'text' ? [b.text.trim()] : []))
@@ -253,18 +224,15 @@ function walk(thread: Thread): Event[] {
         ...(typeof line.timestamp === 'string' ? { ts: line.timestamp } : {}),
         ...side,
         subtype: 'compact_boundary',
+        ...(said ? { text: said } : {}),
       })
-      if (summary?.type === 'message' && summary.role === 'user')
-        pending.push({ line: { type: 'response_item', timestamp: line.timestamp, payload: summary }, index })
       return
     }
     if (line?.type !== 'response_item' || !p) return
     const block = produced(p)
     if (block) {
-      if (pending.length) {
-        close()
-        request()
-      }
+      // A new model call: what came in since the last one went out with it.
+      if (after.length) close()
       reply ??= {
         kind: 'assistant',
         ...(typeof line.timestamp === 'string' ? { ts: line.timestamp } : {}),
@@ -278,14 +246,12 @@ function walk(thread: Thread): Event[] {
       if (typeof line.timestamp === 'string') reply.ts = line.timestamp
       return
     }
-    const incoming =
-      (p.type === 'message' && p.role !== 'assistant') ||
-      RESULTS.has(p.type) ||
-      (p.type === 'agent_message' && p.recipient === thread.path)
-    if (incoming) pending.push({ line, index })
+    const e = incoming(line, index)
+    if (e) into().push(e)
   })
   close()
-  request()
+  if (thread.source !== 'guardian_review' && thread.source !== 'system')
+    markOpeners(out, thread.source === 'subagent', (m) => m.blocks.some((b) => b.type !== 'tool_result'))
   return out
 }
 

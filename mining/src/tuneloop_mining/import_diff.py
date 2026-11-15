@@ -8,9 +8,13 @@ a turn (`db.openings`: `turn_kind` `user` or `subagent`), `imported.json` the do
 control plane's `@tuneloop/cp-import`). An imported document carries its own openings: the user messages whose
 `turnKind` is one.
 
-Compared as the readers read them, not field by field, since the two name their requests differently (the
-gateway's `requests.id`, the transcript's own ids): calls by the model's own tool-call ids, which both carry; turns
-by what the developer wrote, in order; a subagent's run by its id; the start; attachments; what a rewind left.
+Compared as the readers read them, not field by field, since the two name turns differently (the gateway's
+`requests.id`, the transcript's own ids): calls by the model's own tool-call ids, which both carry; turns by what
+the developer wrote, in order; a subagent's run by its id; the start; attachments; what a rewind left.
+
+Some differences are the import's on purpose, where the gateway's reading follows the wire rather than the
+session: a turn's text leaves out the harness's own text sent with it, and a compaction's summary opens no turn.
+The first is compared away here (`_turn_key`); the second shows as a captured turn the import has not.
 """
 
 from __future__ import annotations
@@ -90,14 +94,20 @@ def _calls(r: Report, cap: Document, imp: Document) -> None:
 # A subagent's message to the main thread, inside the sentences Claude Code wraps it in on the wire; the
 # transcript keeps the message alone.
 _AGENT_MESSAGE = re.compile(r"<agent-message\b.*?</agent-message>", re.S)
+# The harness's own text, which the gateway's turn holds when it went out in the developer's message and an import's
+# turn leaves out: a local command's caveat, echo and output, an interrupt's marker, ToolSearch's note.
+_MACHINERY = re.compile(
+    r"<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr)>"
+    r".*?</\1>|^\[Request interrupted[^\n]*$|^Tool loaded\.$",
+    re.S | re.M,
+)
 
 
 def _turn_key(t) -> str:
-    """What a turn is matched by: what the developer wrote, without the harness's wording around it. "Tool
-    loaded." is Claude Code's text beside a ToolSearch result, on the wire only."""
+    """What a turn is matched by: what the developer wrote, without the harness's text around it, on either side."""
     m = _AGENT_MESSAGE.search(t.user)
-    text = m.group(0) if m else t.user
-    return " ".join(" ".join(line for line in text.split("\n") if line.strip() != "Tool loaded.").split())
+    text = m.group(0) if m else _MACHINERY.sub(" ", t.user)
+    return " ".join(text.split())
 
 
 def _turns(r: Report, cap: Document, cap_open: set[str], imp: Document, imp_open: set[str]) -> None:

@@ -10,7 +10,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }))
 
 const SESSION = '11111111-2222-3333-4444-555555555555'
 let n = 0
-const at = () => `2026-11-14T10:00:${String(n++).padStart(2, '0')}.000Z`
+const at = () => new Date(Date.UTC(2026, 10, 14, 10, 0, n++)).toISOString()
 const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
 function user(uuid: string, content: unknown, extra: Record<string, unknown> = {}) {
@@ -66,6 +66,9 @@ async function one(files: string[]): Promise<Document> {
 }
 
 const main = (d: Document) => d.events.filter((e) => !e.agentId)
+/** The messages that open a turn, or go with the one that does: their turn's id, and whose it is. */
+const openers = (d: Document, agent?: string) =>
+  d.events.flatMap((e) => (e.kind === 'user' && e.agentId === agent && e.turnKind ? [[e.requestId, e.turnKind]] : []))
 
 describe('a Claude Code transcript, conformed', () => {
   // One API reply written as three lines (its thinking, then each call), each call's result written as soon as it
@@ -88,12 +91,13 @@ describe('a Claude Code transcript, conformed', () => {
     expect(first.blocks).toEqual([{ type: 'text', text: 'fix the bug' }])
   })
 
-  it('makes one event of a reply written as several lines, its results after it', async () => {
+  it('makes one event of a reply written as several lines, the results written between them after it', async () => {
     const d = await one(session(turn))
     expect(main(d).map((e) => [e.kind, 'blocks' in e ? e.blocks.map((b) => b.type) : []])).toEqual([
       ['user', ['text']],
       ['assistant', ['thinking', 'tool_use', 'tool_use']],
-      ['user', ['tool_result', 'tool_result']],
+      ['user', ['tool_result']],
+      ['user', ['tool_result']],
       ['assistant', ['text']],
     ])
   })
@@ -104,12 +108,13 @@ describe('a Claude Code transcript, conformed', () => {
     expect(replies.map((e) => e.usage.input)).toEqual([10, 10])
   })
 
-  it('names each request the user messages went in, and which open a turn', async () => {
+  it('opens a turn at the message the developer sent, and names nothing else', async () => {
     const d = await one(session(turn))
     const users = main(d).filter((e): e is UserMessage => e.kind === 'user')
     expect(users.map((e) => [e.requestId, e.turnKind])).toEqual([
       ['u1', 'user'],
-      ['u2', 'continuation'],
+      [undefined, undefined],
+      [undefined, undefined],
     ])
   })
 
@@ -121,7 +126,7 @@ describe('a Claude Code transcript, conformed', () => {
     ])
   })
 
-  it("reads a background task's event as the harness's, not an ask", async () => {
+  it("opens no turn at a background task's event", async () => {
     const d = await one(
       session([
         ...turn,
@@ -129,8 +134,7 @@ describe('a Claude Code transcript, conformed', () => {
         assistant('a5', 'msg_3', { type: 'text', text: 'it finished' }),
       ]),
     )
-    const users = main(d).filter((e): e is UserMessage => e.kind === 'user')
-    expect(users.at(-1)?.turnKind).toBe('harness')
+    expect(openers(d)).toEqual([['u1', 'user']])
   })
 
   it("opens a subagent's thread with its first message", async () => {
@@ -159,41 +163,41 @@ describe('a Claude Code transcript, conformed', () => {
   ]
   const requests = (d: Document) => main(d).filter((e): e is UserMessage => e.kind === 'user')
 
-  it('keeps what the developer typed while the agent worked, in the request it went in, as an ask', async () => {
+  it('keeps what the developer typed while the agent worked as a message, opening a turn', async () => {
     const d = await one(session(working(queued('q1', 'u2', 'also check the docs', { kind: 'human' }))))
-    const last = requests(d).at(-1)!
-    expect([last.requestId, last.turnKind, last.blocks.map((b) => b.type)]).toEqual([
-      'u2',
-      'user',
-      ['tool_result', 'text'],
+    expect(openers(d)).toEqual([
+      ['u1', 'user'],
+      ['q1', 'user'],
     ])
-    expect(last.blocks.at(-1)).toEqual({ type: 'text', text: 'also check the docs' })
+    expect(requests(d).at(-1)?.blocks).toEqual([{ type: 'text', text: 'also check the docs' }])
   })
 
-  it("keeps a subagent's message to the main thread as an ask", async () => {
+  it("opens a turn at a subagent's message to the main thread", async () => {
     const msg = '<agent-message from="a1">\nthe report\n</agent-message>'
     const d = await one(session(working(queued('q1', 'u2', msg, { kind: 'peer', from: 'a1' }))))
-    expect(requests(d).at(-1)?.turnKind).toBe('user')
+    expect(openers(d).at(-1)).toEqual(['q1', 'user'])
   })
 
-  it("reads a background task's event queued beside results as the turn going on", async () => {
+  it("opens no turn at a background task's event queued beside results", async () => {
     const note = '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'
     const d = await one(session(working(queued('q1', 'u2', note, { kind: 'task-notification' }))))
-    expect(requests(d).at(-1)?.turnKind).toBe('continuation')
+    expect(openers(d)).toEqual([['u1', 'user']])
   })
 
-  it('follows a run of queued prompts', async () => {
+  it('makes one turn of what the developer sent before the agent answered', async () => {
     const d = await one(
       session(working(queued('q1', 'u2', 'first', { kind: 'human' }), queued('q2', 'q1', 'second', { kind: 'human' }))),
     )
+    expect(openers(d)).toEqual([
+      ['u1', 'user'],
+      ['q1', 'user'],
+      ['q1', 'user'],
+    ])
     expect(
       requests(d)
-        .at(-1)
-        ?.blocks.filter((b) => b.type === 'text'),
-    ).toEqual([
-      { type: 'text', text: 'first' },
-      { type: 'text', text: 'second' },
-    ])
+        .slice(-2)
+        .map((e) => e.text),
+    ).toEqual(['first', 'second'])
   })
 
   it('opens a turn where a plan is approved', async () => {
@@ -205,10 +209,13 @@ describe('a Claude Code transcript, conformed', () => {
         assistant('a2', 'msg_2', { type: 'text', text: 'starting' }),
       ]),
     )
-    expect(requests(d).map((e) => e.turnKind)).toEqual(['user', 'user'])
+    expect(openers(d)).toEqual([
+      ['u1', 'user'],
+      ['u2', 'user'],
+    ])
   })
 
-  it("reads a request of nothing but the harness's own text as the harness's", async () => {
+  it("opens no turn at the harness's own text", async () => {
     const d = await one(
       session([
         ...turn,
@@ -216,7 +223,7 @@ describe('a Claude Code transcript, conformed', () => {
         user('u5', [{ type: 'text', text: '<local-command-stdout>Set model</local-command-stdout>' }]),
       ]),
     )
-    expect(requests(d).at(-1)?.turnKind).toBe('harness')
+    expect(openers(d)).toEqual([['u1', 'user']])
   })
 
   it('marks what a rewind left as abandoned, and nothing on the branch the session went on with', async () => {
@@ -262,7 +269,22 @@ describe('a Claude Code transcript, conformed', () => {
     expect(main(d).some((e) => e.abandoned)).toBe(false)
   })
 
-  it("makes a background task's event a request of its own, apart from what was typed after it", async () => {
+  it("opens no turn at a compaction's summary, which the developer did not send", async () => {
+    const d = await one(
+      session([
+        ...turn,
+        { type: 'system', subtype: 'compact_boundary', uuid: 'c1', timestamp: at(), sessionId: SESSION },
+        user('u4', 'This session is being continued from a previous conversation.', {
+          isCompactSummary: true,
+          isVisibleInTranscriptOnly: true,
+        }),
+        assistant('a5', 'msg_3', { type: 'text', text: 'carrying on' }),
+      ]),
+    )
+    expect(openers(d)).toEqual([['u1', 'user']])
+  })
+
+  it("opens a turn at what was typed after a background task's event", async () => {
     const d = await one(
       session([
         ...turn,
@@ -271,10 +293,8 @@ describe('a Claude Code transcript, conformed', () => {
         assistant('a5', 'msg_3', { type: 'text', text: 'continuing' }),
       ]),
     )
-    expect(requests(d).map((e) => [e.requestId, e.turnKind])).toEqual([
+    expect(openers(d)).toEqual([
       ['u1', 'user'],
-      ['u2', 'continuation'],
-      ['u4', 'harness'],
       ['u5', 'user'],
     ])
   })
@@ -313,5 +333,22 @@ describe('a Claude Code transcript, conformed', () => {
     const d = await one(session(turn))
     const reply = main(d).find((e) => e.kind === 'assistant')!
     expect(reply.ts).toBe((turn[4] as { timestamp: string }).timestamp)
+  })
+
+  it('starts a turn queued while the agent worked when it went out, beside the result it hangs off', async () => {
+    const typed = {
+      ...queued('q1', 'u2', 'also check the docs', { kind: 'human' }),
+      timestamp: '2026-11-14T09:00:00.000Z',
+    }
+    const d = await one(session(working(typed)))
+    const opener = requests(d).find((e) => e.requestId === 'q1')!
+    expect(Date.parse(opener.ts!)).toBeGreaterThan(Date.parse(typed.timestamp))
+    expect(opener.ts).toBe(main(d).find((e) => e.uuid === 'u2')!.ts)
+  })
+
+  it("keeps no subagent's hand-back, which the model reads as its spawning call's result instead", async () => {
+    const report = '<agent-message from="a1">\n[Subagent hand-back] The final report.\n</agent-message>'
+    const d = await one(session(working(queued('q1', 'u2', report, { kind: 'peer', from: 'a1', handback: true }))))
+    expect(requests(d).map((e) => e.uuid)).toEqual(['u1', 'u2'])
   })
 })
