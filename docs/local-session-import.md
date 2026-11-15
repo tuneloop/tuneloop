@@ -207,7 +207,7 @@ readers) gives these gaps. Each one is a reader that fails or misreads:
 
 | Gap | Who reads it | Adapter output | Filled from |
 |---|---|---|---|
-| `requestId` on user events, and which of them open a turn | `Document.turns`, `asks`, `span`, `attached`; the simulator; decisions; `db.openings` | none, and no request rows, so `turns()` is empty and prep fails (`SpanError`) | the transcript's own id for the message (a Claude Code entry's `uuid`, a Codex turn's id), and an opener flag in the document |
+| `requestId` on user events, and which of them open a turn | `Document.turns`, `asks`, `span`, `attached`; the simulator; decisions; `db.openings` | none, and no request rows, so `turns()` is empty and prep fails (`SpanError`) | on each message the developer sent, the id of its turn's first such message, the harness's own (a Claude Code entry's `uuid`, a Codex rollout item, a pi entry, an OpenCode message), and `turnKind`; no request is named (see Status) |
 | `abandoned` on what a rewind or an edited prompt left behind | `session.py`, the simulator, `segment.py` | none: `parentUuid` is kept as written | Claude Code's `parentUuid` tree: whatever is off the path from the session's last leaf to its root |
 | `git.start` | `start.py`, which raises without a `source` | none: only `project.cwd` and `branch` | the client's start facts (piece 7), under a `source` of their own, ranked first |
 | image and document blocks with a `sha256` | `prep.attachments` | dropped: only text and tool results are kept | the raw transcript's content blocks, with the bytes to the blob store |
@@ -473,3 +473,79 @@ the home folder; reflogs turned off; two machines importing one repo.
    readiness.
 5. **Studies:** classifying from the document, openings, attachments by hash.
 6. **Uncommitted starts** from Claude Code's file history.
+
+## Status
+
+*2026-11-15: step 1 is built; step 2 is next.*
+
+The converter is `control-plane/packages/import` (`@tuneloop/cp-import`):
+
+- `src/enterprise/`: enterprise's parse layer, copied verbatim. `pnpm
+  import-drift` byte-compares it against an enterprise checkout.
+- `group.ts`: `analyze.ts`'s trim, grouping and merge.
+- `build.ts`: the entry. `build(harness, paths)` takes transcript files;
+  `buildOpencode(uploads)` takes plugin-setup's `opencode-raw` rows.
+- The conform step, one module per harness: `conform.ts` (Claude Code),
+  `codex.ts`, `pi.ts`, `opencode.ts`, sharing `event.ts` and `openers.ts`.
+
+**Turns are named, not requests.** The readers key a turn on the message that
+opens it, and a transcript holds no request. So an import puts `requestId`
+and `turnKind` (`user` or `subagent`) only on the messages the developer
+sent; `requestId` is the id of the turn's first such message. A compaction's
+summary opens no turn. A reply the provider refused (nothing in it, nothing
+billed) is no reply, so a retry goes with the message it repeats.
+
+**The diff** is `python -m tuneloop_mining.import_diff`. Run against one
+machine's sessions that the gateway also captured:
+
+| Harness | Sessions | Captured turns the import matches |
+|---|---|---|
+| Claude Code | 108 | 928 of 946 |
+| Codex | 44 | 100 of 105 |
+| pi | 5 | 11 of 11 |
+| OpenCode | 7 | 14 of 16; the other 2 open at the same message |
+
+The scripts that build and total it are not in the repo.
+
+Differences that are expected (the import's on purpose, or the wire's):
+
+- A compaction's summary is a captured turn only (16 Claude Code, 3 Codex).
+- Prompts typed mid-turn show as imported turns only (51): prod rows from
+  before `ddd9ca0` recorded them as `continuation`, and `turn_kind` is never
+  recomputed.
+- The harness's own text sent with a prompt; the diff compares it away.
+- OpenCode's system prompt is a captured `context` mark only. OpenCode doesn't
+  keep it, and no reader reads the mark.
+- A tool's result with an image: the capture keeps what went over the wire,
+  the import what the harness recorded.
+- When OpenCode couldn't read an attached file, it wrote an error into the
+  prompt it sent; its database has the prompt as typed.
+- An MCP call with no arguments: `{"_raw": ""}` captured, `{}` imported.
+- A retry after a call the gateway refused before recording opens at the
+  first try, so its turn starts earlier.
+
+Open in step 1:
+
+- **Attachments:** only Codex fills the markers (`sha256`). Claude Code, pi
+  and OpenCode don't yet. OpenCode's file parts hold data URLs, as Codex's do.
+- **Starts** (`git.start`): piece 7, every harness.
+- **Claude Code:** it stores Bash commands without the model's leading
+  `cd <dir> &&`, which needs a decision (undo the stripping, or accept the
+  difference for imports). Branches a rewind left aren't marked abandoned
+  (6). System marks such as `turn_duration` aren't written.
+- **Codex:** a paginated `/fork` holds no copied history. acorn reads more
+  calls out of an `exec` program than `exec.rs` does. The compaction
+  handling is provisional.
+- **pi and OpenCode, with no local data to check against:** compaction, pi's
+  `!` commands (`bashExecution`) and extension messages, OpenCode's synthetic
+  parts, pi forks. A pi file with branches makes a document per branch, as
+  enterprise splits it.
+- `model.rs` doesn't declare `turnKind`.
+
+Gateway bugs the diff found:
+
+- **AL-271:** a Codex compaction is read as `history_branch`, and the work
+  before it is marked abandoned.
+- **pi's tools are read as `other`** when pi's user agent says `pi`:
+  `Vocabulary::of` in `assemble.rs` maps only the older `Anthropic` label to
+  pi.
