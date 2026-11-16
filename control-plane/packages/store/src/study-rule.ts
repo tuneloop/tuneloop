@@ -273,6 +273,27 @@ export function ruleOf(entries: StudyEntry[], fallback: string[]): StudyRule {
   return { rules, default: fallback.length ? fallback : null }
 }
 
+/**
+ * The baseline a study of models alone starts on: the model its chosen
+ * sessions ran on, so its verdict reads as against what was used. Each
+ * session's first model to reply (a session's `models` are in the order they
+ * first replied), as the first offered model (`provider/model`) that names it:
+ * the one most sessions name, the earliest chosen's on a tie. Null when none
+ * names a model offered.
+ */
+export function usualModel(sessions: ReadonlyArray<{ models: string[] }>, offered: string[]): string | null {
+  const bare = (id: string) => id.slice(id.lastIndexOf('/') + 1)
+  const counts = new Map<string, number>()
+  for (const s of sessions) {
+    const first = s.models[0]
+    const match = first === undefined ? undefined : offered.find((o) => o === first || bare(o) === bare(first))
+    if (match) counts.set(match, (counts.get(match) ?? 0) + 1)
+  }
+  let best: string | null = null
+  for (const [model, n] of counts) if (best === null || n > counts.get(best)!) best = model
+  return best
+}
+
 export interface StudyEstimate {
   runs: number
   /** The candidates' own calls: a mean session's cost for every run. */
