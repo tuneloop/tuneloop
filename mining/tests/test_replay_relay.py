@@ -150,6 +150,7 @@ def post_harness(base, path, body, headers=None, **kw):
 
 def test_a_harness_call_reaches_the_gateway_on_the_mining_key_marked_as_a_replay_cell(relayed):
     body = json.dumps({"model": "bedrock/claude-opus-5-5", "stream": True}).encode()
+    before = time.time()
     r = post_harness(
         relayed["base"],
         "/v1/messages?beta=true",
@@ -180,6 +181,7 @@ def test_a_harness_call_reaches_the_gateway_on_the_mining_key_marked_as_a_replay
     assert h["anthropic-version"] == "2023-06-01"
     assert relayed["relay"].calls[0]["model"] == "bedrock/claude-opus-5-5"
     assert relayed["relay"].calls[0]["part"] == "cell_1/agent-1"
+    assert before <= relayed["relay"].calls[0]["at"] <= time.time(), "when it came, for a study run's progress"
 
 
 def test_a_stream_reaches_the_harness_as_it_arrives(relayed):

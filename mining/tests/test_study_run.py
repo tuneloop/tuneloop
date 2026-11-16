@@ -4,8 +4,12 @@ layer on the session snapshot, the whole session driven by the simulated user,
 the verifier phase, and no task grader. Real Postgres; a scripted sandbox,
 relay and simulated user, as the cell's tests have them."""
 
+import dataclasses
 import json
+import threading
+import time
 
+import psycopg
 import pytest
 
 from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
@@ -302,6 +306,123 @@ def test_a_draft_the_gateway_has_not_loaded_yet_waits_and_one_that_never_loads_i
     study_run.run_one(SessionHarness(conn, blobs, listed=unlisted).context(), again)
     status, error = conn.execute("select status, error from study_runs").fetchone()
     assert status == "error" and "does not serve" in error
+
+
+class _SeenAsked:
+    """The simulated user's model, the run's progress read each time it is asked for a step, or whether the
+    candidate waits on it once no message is left."""
+
+    def __init__(self, model, test):
+        self.model, self.test = model, test
+
+    def structured(self, system, context, prompt, tool, **kw):
+        if tool["name"] in ("next_step", "waiting"):
+            self.test.look("simulator")
+        return self.model.structured(system, context, prompt, tool, **kw)
+
+
+class WatchedHarness(SessionHarness):
+    """The scripted harness, reading the run's progress from its row as each agent run, step and grader sees it."""
+
+    def __init__(self, conn, blobs, **kw):
+        super().__init__(conn, blobs, **kw)
+        self.seen = []  # (what was running, the run's progress then)
+
+    def look(self, during: str) -> None:
+        (p,) = self.conn.execute("select progress from study_runs where id = 'srun_1'").fetchone()
+        self.seen.append((during, p))
+
+    def harness_run(self, command):
+        self.look("agent")
+        return super().harness_run(command)
+
+    def grader_run(self, command):
+        self.look("grader")
+        return super().grader_run(command)
+
+    def context(self):
+        ctx = super().context()
+        return dataclasses.replace(ctx, model_of=lambda *a: _SeenAsked(ctx.model_of(*a), self))
+
+
+def test_a_running_run_shows_its_phase_agent_run_and_message_as_it_goes(conn):  # noqa: F811
+    """What its pages show while it runs (AL-268), written as each phase starts: the agent run, the user message of
+    the session it is on, and the calls relayed in the agent run that just ended."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, later=LATER[:2])
+    h = WatchedHarness(conn, blobs, grade=session_marks())
+    assert "ok" in study_run.run_one(h.context(), claimed)
+
+    messages = 3  # the first, then the two later ones
+    agent = [p for during, p in h.seen if during == "agent"]
+    assert [(p["phase"], p["agent_run"], p["message"], p["messages"]) for p in agent] == [
+        ("agent", n, n, messages) for n in (1, 2, 3)
+    ], "each later message is sent in turn: agent run n is the session's nth message"
+    assert [p["calls"] for p in agent] == [0, 0, 0], "written as it starts, before any call of its own"
+
+    asked = [p for during, p in h.seen if during == "simulator"]
+    assert [(p["phase"], p["agent_run"]) for p in asked] == [("simulator", n) for n in (1, 2, 3)]
+    assert [(p["calls"], p["last_call_at"]) for p in asked] == [(1, 1790000000.0 + n) for n in (1, 2, 3)], (
+        "the one call the agent run just made, and when the relay passed it on"
+    )
+    assert all(p["answers"] == 0 and p["since"] for p in asked)
+
+    ((_, graded),) = [x for x in h.seen if x[0] == "grader"]
+    assert graded["phase"] == "grader" and graded["calls"] == 0
+
+
+def test_progress_counts_its_phases_calls_and_the_environments_answers():
+    written = []
+    p = cell_mod.Progress(written.append, clock=lambda: 100.0)
+    calls, log = [], []
+    p.watch(calls, log)
+    p.phase("agent", part="r/agent-2", agent_run=2, message=2, messages=5)
+    calls += [{"part": "r/agent-1", "at": 10.0}, {"part": "r/agent-2", "at": 20.0}, {"part": "r/agent-2", "at": 30.0}]
+    log.append({"command": "gh pr view 12"})
+    p.write()
+    assert written[-1] == {
+        "phase": "agent",
+        "since": 100.0,
+        "agent_run": 2,
+        "message": 2,
+        "messages": 5,
+        "calls": 2,
+        "last_call_at": 30.0,
+        "answers": 1,
+    }, "the calls of its own agent run; the latest of any"
+    p.phase("verifier")
+    assert written[-1] == {"phase": "verifier", "since": 100.0, "calls": None, "last_call_at": 30.0, "answers": 1}, (
+        "a phase says only its own: no agent run, and no calls of its own to count"
+    )
+
+
+def test_progress_is_written_as_it_starts_then_on_a_timer_changed_or_not():
+    """A snapshot every `PROGRESS_S` though nothing moved: one that stops coming says its worker has."""
+    written, enough = [], threading.Event()
+
+    def write(p):
+        written.append(p)
+        if len(written) >= 3:
+            enough.set()
+
+    p = cell_mod.Progress(write, clock=lambda: 100.0)
+    with p.ticking(every=0.01):
+        assert written == [{"phase": "setup", "since": 100.0, "calls": None, "last_call_at": None, "answers": 0}]
+        assert enough.wait(5), "it went on writing"
+    n = len(written)
+    time.sleep(0.05)
+    assert len(written) == n, "and stops once the run is done"
+    assert all(w == written[0] for w in written)
+
+
+def test_a_progress_write_that_fails_never_stops_the_run():
+    def write(p):
+        raise psycopg.OperationalError("the database went away")
+
+    p = cell_mod.Progress(write)
+    p.phase("agent", part="r/agent-1", agent_run=1)
+    with p.ticking(every=0.01):
+        time.sleep(0.03)
 
 
 def test_session_runs_are_given_longer_than_a_task_cell():

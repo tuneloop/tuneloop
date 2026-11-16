@@ -35,6 +35,7 @@ import json
 import subprocess
 import tarfile
 import threading
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -153,7 +154,8 @@ class Relay:
         self.stream, self.gateway, self.key, self.tag = stream, gateway_url.rstrip("/"), key, tag
         self.environment = environment
         self.heartbeat_s, self.ready_s, self.timeout = heartbeat_s, ready_s, timeout
-        # Each model call relayed: its part, path, model and status, for the cell's record.
+        # Each model call relayed: its part, path, model and status, for the cell's record, and when it came, for a
+        # study run's progress (`cell.Progress`).
         self.calls: list[dict] = []
         self.broken: str | None = None  # why the stream ended, when it ended under the cell
         self._ready = threading.Event()
@@ -242,7 +244,7 @@ class Relay:
     def _forward(self, header: dict, body: bytes) -> None:
         rid = header["id"]
         part = self.tag()
-        call = {"part": part, "path": header.get("path"), "model": _model(body), "status": None}
+        call = {"part": part, "path": header.get("path"), "model": _model(body), "status": None, "at": time.time()}
         self.calls.append(call)
         headers = {
             k: v

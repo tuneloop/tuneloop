@@ -213,6 +213,31 @@ export interface StudyRunSummary {
   verdict: string | null
   /** The study that made it, when this study reuses it (AL-245); null for the study's own. */
   reusedFrom: { studyId: string; studyLabel: string } | null
+  /** What it is doing, while it runs (AL-268); null otherwise. */
+  progress: StudyRunProgress | null
+}
+
+/**
+ * What a running run is doing, as its worker last wrote it (`replay/cell.py` `Progress`): as each phase starts, and
+ * every 30 seconds after whether or not it changed, so an `at` gone stale says the worker has stopped.
+ */
+export interface StudyRunProgress {
+  /** setup, agent, simulator (deciding what follows an agent run), verifier or grader. */
+  phase: string
+  /** In an agent or simulator phase: the agent run, and the session's user message it is on of how many. */
+  agentRun: number | null
+  message: number | null
+  messages: number | null
+  /** The model calls the relay passed on in the phase: its agent run's, or the grader's; null in one with none. */
+  calls: number | null
+  /** When the latest relayed call came, in any phase. */
+  lastCallAt: string | null
+  /** The environment agent's answers so far. */
+  answers: number
+  /** When this attempt began. */
+  since: string | null
+  /** When the worker wrote it. */
+  at: string
 }
 
 /** One of a session's decisions (`study/decisions.py`), which every run of it is graded against. */
@@ -287,6 +312,8 @@ export interface StudyRunResult {
   decisions: StudyDecision[]
   /** The judge's verdicts on it against the study's other configs' runs of the session. */
   comparisons: StudyRunComparison[]
+  /** What it is doing, while it runs (AL-268); null otherwise. */
+  progress: StudyRunProgress | null
 }
 
 export interface StudyListItem {
@@ -1014,13 +1041,17 @@ interface RunSummaryRow {
   score: number | null
   verdict: string | null
   reusedFrom?: StudyRunSummary['reusedFrom']
+  progress: Record<string, unknown> | null
+  progressAt: Date | null
 }
 
-/** A run's summary columns, from `study_runs` under the alias `r`. */
+/** A run's summary columns, from `study_runs` under the alias `r`. Its progress only while it runs: what an ended
+ *  run last wrote is left in its row. */
 const RUN_SUMMARY = `r.id, r.status, r.stopped_reason AS "stoppedReason", r.error, r.seconds,
   r.agent_cost_usd AS agent, r.replay_cost_usd AS support, r.grade_cost_usd AS grade, r.score, r.verdict,
   coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(r.detail -> 'runs') = 'array' THEN r.detail -> 'runs' END), 0)
-    AS "agentRuns"`
+    AS "agentRuns",
+  CASE WHEN r.status = 'running' THEN r.progress END AS progress, r.progress_at AS "progressAt"`
 
 /**
  * Each of study `$2`'s (session, config), as `x`, and the run it reads, as `r`: its own, or the one it reuses
@@ -1048,6 +1079,25 @@ function runSummary(r: RunSummaryRow): StudyRunSummary {
     score: r.score === null ? null : Number(r.score),
     verdict: r.verdict,
     reusedFrom: r.reusedFrom ?? null,
+    progress: progressOf(r.progress, r.progressAt),
+  }
+}
+
+/** The worker's snapshot, its times in its clock's seconds. */
+function progressOf(p: Record<string, unknown> | null, at: Date | null): StudyRunProgress | null {
+  if (!p || !at) return null
+  const n = (x: unknown) => (typeof x === 'number' ? x : null)
+  const time = (x: unknown) => (typeof x === 'number' ? new Date(x * 1000).toISOString() : null)
+  return {
+    phase: typeof p.phase === 'string' ? p.phase : 'setup',
+    agentRun: n(p.agent_run),
+    message: n(p.message),
+    messages: n(p.messages),
+    calls: n(p.calls),
+    lastCallAt: time(p.last_call_at),
+    answers: n(p.answers) ?? 0,
+    since: time(p.since),
+    at: new Date(at).toISOString(),
   }
 }
 
@@ -1159,6 +1209,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     blobs: Object.keys(row.blobs ?? {}),
     decisions: Array.isArray(row.decisions) ? row.decisions : [],
     comparisons,
+    progress: summary.progress,
   }
 }
 

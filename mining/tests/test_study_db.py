@@ -525,6 +525,27 @@ def test_a_running_run_sees_its_study_cancelled_and_a_lapsed_one_is_lost(conn): 
     assert not db.finish_run(conn, run, status="ok", seconds=1.0)
 
 
+def test_a_runs_progress_is_written_only_while_its_claim_is_this_workers(conn):  # noqa: F811
+    """What its pages show while it runs (AL-268): a worker whose claim lapsed, or whose run has ended, writes no
+    more of it, so a late write never stands over the run another worker now holds, or over how it ended."""
+    ready(conn)
+    prep_done(conn, "o1", "s-1")
+    run = db.claim_run(conn, VERSION, GRADE)
+    shown = "select progress, progress_at is not null from study_runs where id = %s"
+    db.note_progress(conn, run, {"phase": "agent", "agent_run": 1})
+    assert conn.execute(shown, (run.id,)).fetchone() == ({"phase": "agent", "agent_run": 1}, True)
+
+    conn.execute("update study_runs set claimed_at = now() - interval '5 hours' where id = %s", (run.id,))
+    taken = db.claim_run(conn, VERSION, GRADE)
+    db.note_progress(conn, taken, {"phase": "setup"})
+    db.note_progress(conn, run, {"phase": "grader"})
+    assert conn.execute(shown, (run.id,)).fetchone()[0] == {"phase": "setup"}, "the lapsed claim's write is dropped"
+
+    assert db.finish_run(conn, taken, status="ok", seconds=1.0)
+    db.note_progress(conn, taken, {"phase": "grader"})
+    assert conn.execute(shown, (run.id,)).fetchone()[0] == {"phase": "setup"}, "nor one after it ended"
+
+
 def test_a_finished_run_keeps_what_came_of_it(conn):  # noqa: F811
     ready(conn)
     prep_done(conn, "o1", "s-1")

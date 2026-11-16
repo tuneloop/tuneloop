@@ -127,7 +127,7 @@ export function FilterChips({ filters }: { filters: Record<string, string[]> | n
 
 export const money = (x: number) => (x > 0 && x < 0.01 ? '<$0.01' : `$${x.toFixed(2)}`)
 
-export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+export { duration, plural } from './fmt'
 
 /** A step above this page: its name, and how to open it. */
 export interface Crumb {
@@ -297,15 +297,6 @@ export function ScoreBar({ score }: { score: number | null }) {
       <span className="font-mono text-[12.5px]">{Math.round(score * 100)}</span>
     </span>
   )
-}
-
-/** Seconds as minutes and seconds, or hours and minutes. */
-export function duration(s: number | null | undefined): string {
-  if (s === null || s === undefined || !isFinite(s)) return '—'
-  const t = Math.round(s)
-  if (t < 60) return `${t}s`
-  if (t < 3600) return `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, '0')}s`
-  return `${Math.floor(t / 3600)}h ${String(Math.floor((t % 3600) / 60)).padStart(2, '0')}m`
 }
 
 /** Open a session in the Sessions view, in a new tab. */

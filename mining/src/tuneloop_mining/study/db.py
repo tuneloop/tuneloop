@@ -666,6 +666,16 @@ def finish_run(
     return row is not None
 
 
+def note_progress(conn, run: Run, progress: dict) -> None:
+    """What the run is doing, for its pages (`cell.Progress`; AL-268), and when it was written. Nothing once the
+    claim is no longer this worker's: its run ended, or it lapsed and another worker holds it."""
+    conn.execute(
+        "update study_runs set progress = %s, progress_at = now() "
+        "where org_id = %s and id = %s and status = 'running' and attempts = %s",
+        (json.dumps(progress), run.org_id, run.id, run.attempts),
+    )
+
+
 def release_run(conn, run: Run, why: str) -> None:
     """Hand a claim back without spending an attempt: the run can't start yet."""
     conn.execute(

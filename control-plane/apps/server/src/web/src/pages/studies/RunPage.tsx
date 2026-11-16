@@ -8,7 +8,8 @@
  * named by it; the replay as one timeline (each
  * message the simulated user sent, what the candidate did, where the
  * environment answered a call); the candidate's changes, a patch per place;
- * and its agent runs and settings.
+ * and its agent runs and settings. While it is queued or running it is read
+ * again, and says what it is doing (AL-268).
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studyRuns as runsApi, type StudyRunResult } from '@/lib/api'
@@ -16,10 +17,22 @@ import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
 import { Comparisons, Grade, ScoreBadge } from '../benchmarks/grade-parts'
 import { HARNESS_NAMES } from '../benchmarks/RunDialog'
-import { OnThisPage, PageHead, Pill, Section, Tag, duration, money, plural, transient } from '../benchmarks/parts'
+import {
+  OnThisPage,
+  PageHead,
+  Pill,
+  POLL_MS,
+  Reconnecting,
+  Section,
+  Tag,
+  duration,
+  money,
+  plural,
+  transient,
+} from '../benchmarks/parts'
 import { Changes, Replay, Settings, replaySub, type ReplayRun } from '../benchmarks/replay-parts'
 import type { Harness } from '@/lib/api'
-import { Fact, runTone } from './parts'
+import { Fact, RunProgress, runTone } from './parts'
 
 type Any = Record<string, unknown>
 const obj = (x: unknown): Any => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Any) : {})
@@ -54,21 +67,34 @@ export function RunPage({
     [r],
   )
 
+  // Read again while it is queued or running, for what it is doing (AL-268), until it ends.
   useEffect(() => {
     let live = true
+    let timer: number | undefined
     setR(null)
     setMissing(false)
     setFailure(null)
-    runsApi
-      .get(id)
-      .then((res) => live && setR(res.run))
-      .catch((e) => {
-        if (!live) return
-        if (e instanceof ApiError && e.status === 404) setMissing(true)
-        else setFailure(e as Error)
-      })
+    const load = () =>
+      runsApi
+        .get(id)
+        .then((res) => {
+          if (!live) return
+          setR(res.run)
+          setFailure(null)
+          if (res.run.status === 'queued' || res.run.status === 'running') timer = window.setTimeout(load, POLL_MS)
+        })
+        .catch((e) => {
+          if (!live) return
+          if (e instanceof ApiError && e.status === 404) setMissing(true)
+          else {
+            setFailure(e as Error)
+            if (transient(e)) timer = window.setTimeout(load, POLL_MS)
+          }
+        })
+    void load()
     return () => {
       live = false
+      window.clearTimeout(timer)
     }
   }, [id])
 
@@ -111,6 +137,7 @@ export function RunPage({
             <>
               <Pill tone={runTone(r.status)}>{r.status}</Pill>
               {r.config.role === 'baseline' ? <Tag>baseline</Tag> : null}
+              {failure && transient(failure) ? <Reconnecting /> : null}
             </>
           }
           actions={r.score !== null ? <ScoreBadge score={r.score} verdict={r.verdict} /> : null}
@@ -148,6 +175,13 @@ export function RunPage({
           sub={`grading ${money(r.costs.grade)} · simulated user and environment ${money(r.costs.support)}`}
         />
       </div>
+
+      {r.progress ? (
+        <div className="flex items-baseline gap-2 rounded-panel border border-border px-3 py-2">
+          <span className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted-fg">Now</span>
+          <RunProgress progress={r.progress} />
+        </div>
+      ) : null}
 
       {r.stoppedReason || r.error ? (
         <div

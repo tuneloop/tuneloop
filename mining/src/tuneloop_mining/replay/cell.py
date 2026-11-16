@@ -27,8 +27,10 @@ import gzip
 import json
 import re
 import tempfile
+import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,6 +85,9 @@ SIM_WAIT_S, SIM_PAUSE_S = 30 * 60, 60
 RERUN_TRIES = (3.0, 5.0, 10.0)
 TRANSCRIPT_TRIES = (0.0, 5.0, 10.0, 20.0, 30.0)
 ENV_LOG_CLIP = 1500
+# How often a study run's progress is written while it runs, whether or not it changed (`Progress`): its pages call
+# a run quiet once a few of these have gone unwritten.
+PROGRESS_S = 30.0
 DEFAULT_WINDOW = 200_000  # Claude Code's own for an id it doesn't know, and the gateway declares nothing
 LONG_WINDOW = 1_000_000  # an id the gateway lists as `[1m]`
 _HERE = Path(__file__).resolve().parent
@@ -191,6 +196,74 @@ class Outcome:
     checks: list = field(default_factory=list)  # the grade's gates and criteria (`score.evaluate`)
 
 
+class Progress:
+    """What a running study run's pages show of it (docs/studies.md, "A run's progress"; AL-268): its phase (setup,
+    agent, simulator, verifier, grader) with what the phase says of itself (its agent run and the session's user
+    message it is on), the model calls the relay passed on in the phase's part and when the latest of any came, and
+    the environment's answers. `write` takes each snapshot, at once on every phase and then every `PROGRESS_S` while
+    `ticking`, changed or not. A replay cell has none to write, and its phases are kept and never written.
+
+    The timer writes from a thread of its own on the run's connection, which psycopg serializes; a write that fails
+    is left for the next, never the run's error."""
+
+    def __init__(self, write: Callable[[dict], None] | None = None, clock: Callable[[], float] = time.time):
+        self._write = write
+        self._lock = threading.Lock()
+        self._since = clock()  # this attempt's start: an earlier attempt's time is not this one's
+        self._phase: dict = {"phase": "setup"}
+        self._part: str | None = None
+        self._calls: list[dict] = []
+        self._log: list[dict] = []
+
+    def watch(self, calls: list[dict], log: list[dict]) -> None:
+        """The relay's calls and the environment's answers, read as they grow."""
+        self._calls, self._log = calls, log
+
+    def phase(self, phase: str, part: str | None = None, **fields) -> None:
+        """A phase begun, written at once: `part` is the relay's tag for its calls, when it has calls of its own."""
+        with self._lock:  # never half of it in a snapshot the timer takes
+            self._phase, self._part = {"phase": phase, **fields}, part
+        self.write()
+
+    def snapshot(self) -> dict:
+        calls = list(self._calls)
+        at = [c["at"] for c in calls if c.get("at") is not None]
+        return {
+            **self._phase,
+            "since": self._since,
+            "calls": sum(1 for c in calls if c.get("part") == self._part) if self._part else None,
+            "last_call_at": max(at) if at else None,
+            "answers": len(self._log),
+        }
+
+    def write(self) -> None:
+        if self._write is None:
+            return
+        with self._lock:  # one snapshot at a time, so the timer's never lands after a newer phase's
+            try:
+                self._write(self.snapshot())
+            except Exception as e:  # its pages a beat behind, never the run's error
+                print(f"progress not written: {type(e).__name__}: {e}"[:300], flush=True)
+
+    @contextmanager
+    def ticking(self, every: float = PROGRESS_S):
+        """Written now, then every `every` until the block ends."""
+        stop = threading.Event()
+
+        def tick() -> None:
+            while not stop.wait(every):
+                self.write()
+
+        self.write()
+        timer = threading.Thread(target=tick, daemon=True, name="progress")
+        timer.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            timer.join()
+
+
 def stamped(message: str, when: float | None) -> str:
     """The message as sent, with the original session's time at it first. The sandbox's clock (and so the date
     in the harness's own prompt) is today's: a model that takes "today" from it misjudges anything the session
@@ -268,15 +341,17 @@ def run(
     renew: Callable[[], str] | None = None,
     wait_unserved: bool = False,
     grade: Callable | None = None,
+    progress: Progress | None = None,
 ) -> Outcome:
     """The cell, end to end. Its row is the caller's to write.
 
     A replay cell runs its frozen task, held by its `replay_cells` lease. A study's session run
     (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, its own lease's renewal and its own
-    grader phase (`grade`: `(ToGrade, Outcome, put) -> None`, in place of `grade_task`); and `wait_unserved`
+    grader phase (`grade`: `(ToGrade, Outcome, put) -> None`, in place of `grade_task`); `wait_unserved`
     while its draft is new, since the gateway serves a draft only from its next reconcile: an unserved model then
-    waits rather than ending the run."""
+    waits rather than ending the run; and the `Progress` its pages read, told of each phase here."""
     conn = ctx.conn
+    progress = progress or Progress()
     setup = mining_db.setup(conn, cell.org_id)
     if setup is None or not setup.mining_key:
         return Outcome("error", error="no sandbox setup, or no mining model chosen")
@@ -332,7 +407,7 @@ def run(
     try:
         _replay(
             ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade or grade_task,
-            sim_window,
+            sim_window, progress,
         )  # fmt: skip
     except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
@@ -357,8 +432,10 @@ def _replay(
     renew: Callable[[], str],
     grade: Callable,
     sim_window: int = DEFAULT_WINDOW,
+    progress: Progress | None = None,
 ) -> None:
     conn, settings, model = ctx.conn, cell.settings, cell.model
+    progress = progress or Progress()
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
     dev_home = home_of(cwd)
     # files the recordings read that the sandbox lacks: there, empty, before anything runs (docs/task-replay.md §5.2)
@@ -412,18 +489,21 @@ def _replay(
     # What the candidate starts on, once prep and the files above are in place: its work is what changes from here.
     stood = verifier.record(sb, home or cwd, dev_home, others=task.other_repos)
     link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
+    progress.watch(link.calls, env.log)
     try:
         _runs(
             ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew, sim_window,
-            follow=lambda: verifier.follow(sb, home or cwd, dev_home, others=task.other_repos),
+            follow=lambda: verifier.follow(sb, home or cwd, dev_home, others=task.other_repos), progress=progress,
         )  # fmt: skip
         if out.status == "ok":
+            progress.phase("verifier")
             found = verifier.run(sb, home or cwd, tests, dev_home, stood=stood)
             out.detail["verifier"] = {k: found[k] for k in ("exit", "log", "tests", "diffstat", "patches")}
             for name, data in found["files"].items():
                 out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)
             if limits.grade:
                 part[0] = "grader"
+                progress.phase("grader", part=f"{cell.id}/grader")
                 _grade(
                     ctx,
                     cell,
@@ -562,10 +642,12 @@ def _runs(
     renew: Callable[[], str] | None = None,
     sim_window: int = DEFAULT_WINDOW,
     follow: Callable[[], None] | None = None,
+    progress: Progress | None = None,
 ) -> None:
     """The candidate's runs, one per user message the simulated user sends; `follow` after each (the branches'
     tips, `verifier.follow`)."""
     renew = renew or (lambda: db.renew(ctx.conn, cell))
+    progress = progress or Progress()
     settings = cell.settings
     key = link.key
     sim = _Patient(_model(ctx, key, settings.get("simulator") or cell.model, cell, "simulator"), ctx, renew)
@@ -609,6 +691,10 @@ def _runs(
     max_runs = limits.max_runs or (len(script) + 1) * ANSWERS_BLOCKED
     for n in range(1, max_runs + 1):
         set_part(n)
+        # the session's user message it is on: the first, then each the script has had sent (or skipped), an answer
+        # to the candidate staying on the message it answers within
+        on = {"agent_run": n, "message": k + 1, "messages": len(script) + 1}
+        progress.phase("agent", part=f"{cell.id}/agent-{n}", **on)
         when = clock[0] + (ctx.clock() - clock[1]) if clock[0] else None
         shown = said if n == 1 else message  # what the user said, never the history atop it
         sent.append(stamped(shown, when))
@@ -663,6 +749,7 @@ def _runs(
             if out.status == "error":
                 out.error = stopped
             break
+        progress.phase("simulator", part=f"{cell.id}/agent-{n}", **on)
         rendered, rendered_brief = _rerun(ctx, cell, session_id, sent, runs)
         if overspent := _support_overspent(ctx, cell, limits):
             stopped = overspent

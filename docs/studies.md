@@ -719,6 +719,37 @@ runs will be reused (AL-245). It shows the most a study makes ("up to N
 runs"). The study page counts only the runs it makes, leaving out those it
 reuses, which cost it nothing.
 
+## A run's progress
+
+A run writes what came of it only when it ends, and one can take hours. So
+while it runs, its worker writes what it is doing (AL-268) to
+`study_runs.progress`, and the time it wrote it to `progress_at` (migration
+059). The cell's `Progress` (`replay/cell.py`) holds it:
+
+- **The phase:**
+  - `setup`;
+  - `agent`, with its agent run and the session's user message it is on, of
+    how many (an answer to the candidate stays on the message it answers);
+  - `simulator`, deciding what follows that agent run;
+  - `verifier`;
+  - `grader`.
+- **The calls of the phase:** the model calls the relay passed on in its part
+  (the agent run's, or the grader's), and when the latest of any came. The
+  relay stamps each call as it arrives, so none of this reads `requests`.
+- **The environment agent's answers** so far, and when this attempt began.
+
+It is written at once as each phase starts, then every `PROGRESS_S` (30
+seconds) from a thread of its own, whether or not it changed. A run's lease
+is renewed only between agent runs, so a dead worker's run reads `running`
+until the lease lapses, up to 4 hours. Instead, a `progress_at` gone three
+minutes stale marks the run quiet on its pages. A write is
+dropped once the claim is no longer the worker's (`note_progress`). A write
+that fails is left for the next one and never becomes the run's error. Only
+study runs write it; a replay cell has no `Progress` to write.
+
+The control plane reads `progress` only while the run is `running`. What an
+ended run last wrote stays in the row, unread.
+
 ## Storage: migration 049
 
 Gateway ledger, as datasets and replay runs are: the control plane creates the
@@ -808,15 +839,16 @@ Every query is scoped by organization. Making and cancelling a study need
     files across them, why it's empty, and each flag's kind and why; null
     until a prep makes one)
     and its run under each config (id, status, why it stopped, time, agent
-    runs, and its agent and support costs);
+    runs, its agent and support costs, and what it is doing while it runs:
+    "A run's progress");
   - how many sessions were dropped, and why;
   - the spend so far, and the re-estimate.
 - **`POST /api/studies/:id/cancel`** marks the study `cancelled`, cancels its
   queued runs (a running one stops at its next lease renewal, as a cell
   does), and retires its drafts.
 - **`GET /api/study-runs/:id`** returns one run for its page: its study,
-  session and config, how it ended, its costs, its `detail` and the names of
-  its blobs. **`GET /api/study-runs/:id/blob?name=`** reads one of them as
+  session and config, how it ended, its costs, its `detail`, the names of
+  its blobs, and its progress while it runs. **`GET /api/study-runs/:id/blob?name=`** reads one of them as
   text, and **`/transcript`** serves the candidate's session as the session
   viewer's transcript. These are the replay-cell routes over `study_runs`,
   sharing their blob reading (`routes/blob-reads.ts`): a blob is read only
@@ -845,7 +877,14 @@ Every query is scoped by organization. Making and cancelling a study need
   - `components/ui`: `Dialog`, `MultiSelect`, `Seg`, `Tile` and
     `ConfirmButton`;
   - `ModelInput`.
-- **Polling:** pages poll while a study is live, as `DatasetList` does.
+- **Polling:** pages poll while a study is live, as `DatasetList` does; a
+  run's page, while the run is queued or running.
+- **A running run** says what it is doing (`pages/studies/progress.ts`), in
+  full on its page ("agent run 3 · message 2 of 7 · 42 calls, the last 8s ago ·
+  5 environment answers · 1h 12m in") and on the session page in place of why
+  it stopped, and in short beneath its status on the study page ("run 3 · 42
+  calls"). Its worker unheard from for three minutes adds, in the warning's
+  colour, "no word from its worker for 12m 00s" ("quiet 12m 00s" in short).
 
 **Studies list.** Columns: Name; Rule (`planning: opus | sol · implement:
 deepseek`); Baseline (Base routing, or the model); Configs; Sessions,

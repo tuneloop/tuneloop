@@ -5,7 +5,8 @@
  * replayed, with its flags, in a frame that scrolls on its own), and its run
  * under each config, the baseline first, each opening its run page. Links to
  * both sit under its header, as a run's page has them. Read again while the
- * study is picking or running.
+ * study is picking or running; a running run says what it is doing where an
+ * ended one says why it stopped.
  */
 import { useEffect, useState } from 'react'
 import { studies as studiesApi, type Study } from '@/lib/api'
@@ -27,7 +28,7 @@ import {
   th,
   transient,
 } from '../benchmarks/parts'
-import { live, runTone } from './parts'
+import { RunProgress, live, runTone } from './parts'
 import { Reference } from './Reference'
 
 export function SessionPage({
@@ -172,7 +173,7 @@ export function SessionPage({
                       {run?.score != null ? Math.round(run.score * 100) : ''}
                     </td>
                     <td className={cn(td, 'max-w-[420px] text-[12.5px]', run?.status === 'error' && 'text-danger')}>
-                      {run?.reason ?? ''}
+                      {run?.progress ? <RunProgress progress={run.progress} /> : (run?.reason ?? '')}
                     </td>
                     <td className={cn(td, 'text-right font-mono')}>{run ? run.agentRuns : ''}</td>
                     <td className={cn(td, 'whitespace-nowrap text-right font-mono text-[12.5px]')}>
