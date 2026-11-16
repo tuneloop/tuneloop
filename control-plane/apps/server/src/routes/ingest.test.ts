@@ -1,0 +1,310 @@
+/**
+ * Sessions uploaded from a developer's machine: the upload route, and the parse loop that makes them sessions.
+ *
+ * Uploads go in as plugin-setup's client sends them (multipart: `meta` and the gzipped bundle) and come out through
+ * the Sessions routes, because what matters is that an imported session reads as any other: listed, owned by the
+ * token's holder, its document opening.
+ */
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { parseDue } from '../import-loop'
+import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
+
+let h: Harness
+let owner: Session
+let member: Session
+let ownerToken: string
+let memberToken: string
+
+const SILENT = { info() {}, warn() {}, error() {} } as never
+
+beforeAll(async () => {
+  h = await createHarness()
+  owner = await signup(h.app, { email: 'owner@acme.test', orgName: 'Acme' })
+  member = await inviteAndAccept(h.app, owner, { email: 'member@acme.test', role: 'member' })
+  ownerToken = await mint(owner)
+  memberToken = await mint(member)
+})
+afterAll(() => h.close())
+
+async function mint(who: Session): Promise<string> {
+  const res = await as(h.app, who, { method: 'POST', url: '/api/import/tokens' })
+  expect(res.statusCode).toBe(201)
+  return res.json().token
+}
+
+// ---- what a client sends ----
+
+let n = 0
+const at = () => new Date(Date.UTC(2026, 10, 14, 10, 0, n++)).toISOString()
+const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+const jsonl = (rows: unknown[]) => rows.map((r) => JSON.stringify(r)).join('\n') + '\n'
+
+/** A Claude Code session's lines: each prompt and its reply. */
+function claudeCode(session: string, prompts: string[]): unknown[] {
+  return prompts.flatMap((prompt, i) => [
+    {
+      type: 'user',
+      uuid: `${session}-u${i}`,
+      timestamp: at(),
+      sessionId: session,
+      message: { role: 'user', content: prompt },
+    },
+    {
+      type: 'assistant',
+      uuid: `${session}-a${i}`,
+      timestamp: at(),
+      sessionId: session,
+      message: {
+        role: 'assistant',
+        id: `msg_${i}`,
+        model: 'claude-opus-5-5',
+        content: [{ type: 'text', text: 'ok' }],
+        usage,
+      },
+    },
+  ])
+}
+
+function bundle(sessionKey: string, primary: string, files: Record<string, string>) {
+  return {
+    bundleVersion: 1,
+    sessionKey,
+    primary,
+    files: Object.entries(files).map(([name, content]) => ({ name, content })),
+  }
+}
+
+const ccBundle = (session: string, prompts: string[]) =>
+  bundle(session, `${session}.jsonl`, { [`${session}.jsonl`]: jsonl(claudeCode(session, prompts)) })
+
+/** The request plugin-setup's `upload.ts` makes. */
+function upload(token: string | null, body: unknown, meta: Record<string, unknown> = {}, raw?: Buffer) {
+  const boundary = '----tuneloop-test'
+  const gz = raw ?? gzipSync(Buffer.from(JSON.stringify(body)))
+  const payload = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="meta"\r\n\r\n` +
+        JSON.stringify({ format: 'claude-code-jsonl', clientVersion: '0.1.0', ...meta }) +
+        `\r\n--${boundary}\r\nContent-Disposition: form-data; name="transcript"; filename="transcript.gz"\r\n` +
+        `Content-Type: application/gzip\r\n\r\n`,
+    ),
+    gz,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ])
+  return h.app.inject({
+    method: 'POST',
+    url: '/api/ingest/transcript',
+    headers: {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    payload,
+  })
+}
+
+async function parseAll(): Promise<void> {
+  while ((await parseDue(h.db, SILENT, { batch: 10 })) > 0);
+}
+
+async function row(sessionId: string) {
+  return h.db.get<Record<string, unknown>>(
+    `SELECT source, key_id AS "keyId", cost_source AS "costSource", captures, parse_version AS "parseVersion",
+            first_prompt AS "firstPrompt", n_tool_calls AS "nToolCalls"
+       FROM sessions WHERE org_id = $1 AND session_id = $2`,
+    [owner.orgId, sessionId],
+  )
+}
+
+async function documentOf(sessionId: string): Promise<any> {
+  const b = await h.db.get<{ gz: Buffer }>(`SELECT gz FROM session_blobs WHERE org_id = $1 AND session_id = $2`, [
+    owner.orgId,
+    sessionId,
+  ])
+  return b ? JSON.parse(gunzipSync(b.gz).toString('utf8')) : undefined
+}
+
+// ---- the tests ----
+
+describe('the upload', () => {
+  it('takes an import token and nothing else', async () => {
+    const body = ccBundle('cc-auth', ['hi'])
+    expect((await upload(null, body)).statusCode).toBe(401)
+    expect((await upload('tl_imp_nobody', body)).statusCode).toBe(401)
+
+    const key = await as(h.app, owner, { method: 'POST', url: '/api/keys', payload: { name: 'laptop' } })
+    expect((await upload(key.json().key, body)).statusCode).toBe(401)
+
+    const revoked = await mint(owner)
+    const keys = (await as(h.app, owner, { method: 'GET', url: '/api/keys' })).json().keys
+    const id = keys.find((k: { prefix: string }) => revoked.startsWith(k.prefix)).id
+    expect((await as(h.app, owner, { method: 'POST', url: `/api/keys/${id}/revoke` })).statusCode).toBe(200)
+    expect((await upload(revoked, body)).statusCode).toBe(401)
+
+    expect((await upload(ownerToken, body)).statusCode).toBe(202)
+  })
+
+  it('is listed among the keys, as an import token', async () => {
+    const keys = (await as(h.app, owner, { method: 'GET', url: '/api/keys' })).json().keys
+    const token = keys.find((k: { prefix: string }) => ownerToken.startsWith(k.prefix))
+    expect(token).toMatchObject({ name: 'Import', kind: 'import', state: 'active' })
+    expect(ownerToken.startsWith('tl_imp_')).toBe(true)
+  })
+
+  it('is stored once however often the same bytes arrive', async () => {
+    const body = ccBundle('cc-twice', ['hi'])
+    const first = await upload(ownerToken, body)
+    const again = await upload(ownerToken, body)
+    expect([first.statusCode, first.json().deduped]).toEqual([202, false])
+    expect([again.statusCode, again.json().deduped, again.json().uploadId]).toEqual([200, true, first.json().uploadId])
+  })
+
+  it('refuses what it can’t read, saying why', async () => {
+    const body = ccBundle('cc-bad', ['hi'])
+    expect((await upload(ownerToken, body, { format: 'aider' })).statusCode).toBe(415)
+    expect((await upload(ownerToken, body, {}, Buffer.from('not gzip'))).statusCode).toBe(400)
+    const unsafe = bundle('cc-bad', 'x.jsonl', { 'x.jsonl': '{}', '../y.jsonl': '{}' })
+    const refused = await upload(ownerToken, unsafe)
+    expect([refused.statusCode, refused.json().error]).toEqual([400, 'invalid bundle: files[1] has an unsafe name'])
+  })
+})
+
+describe('an uploaded session', () => {
+  it('becomes a session like a captured one: listed, its holder’s, its document opening', async () => {
+    expect((await upload(memberToken, ccBundle('cc-listed', ['fix the flaky test', 'thanks']))).statusCode).toBe(202)
+    await parseAll()
+
+    expect(await row('cc-listed')).toMatchObject({
+      source: 'claude-code',
+      costSource: 'import',
+      captures: 0,
+      parseVersion: null,
+      firstPrompt: 'fix the flaky test',
+    })
+    const list = (await as(h.app, member, { method: 'GET', url: '/api/sessions?user=me' })).json()
+    const listed = list.sessions.find((s: { id: string }) => s.id === 'cc-listed')
+    expect(listed).toMatchObject({ title: 'fix the flaky test', owner: { id: member.userId } })
+    const opened = await as(h.app, member, { method: 'GET', url: '/api/sessions/cc-listed' })
+    expect(opened.statusCode).toBe(200)
+    expect((await documentOf('cc-listed')).events.filter((e: { kind: string }) => e.kind === 'user')).toHaveLength(2)
+  })
+
+  it('replaces its document as it grows, and the older upload goes', async () => {
+    await upload(ownerToken, ccBundle('cc-grows', ['one']))
+    await parseAll()
+    await upload(ownerToken, ccBundle('cc-grows', ['one', 'two']))
+    await parseAll()
+    const doc = await documentOf('cc-grows')
+    expect(doc.events.filter((e: { kind: string }) => e.kind === 'user').map((e: { text: string }) => e.text)).toEqual([
+      'one',
+      'two',
+    ])
+    const uploads = await h.db.all(`SELECT id FROM session_uploads WHERE org_id = $1 AND session_key = 'cc-grows'`, [
+      owner.orgId,
+    ])
+    expect(uploads).toHaveLength(1)
+  })
+
+  it('leaves a session the gateway captured as the gateway built it', async () => {
+    // Captured on the same person's gateway key: theirs to import, and still the gateway's document.
+    const key = await as(h.app, owner, { method: 'POST', url: '/api/keys', payload: { name: 'gateway' } })
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at, captures)
+       VALUES ($1, 'cc-captured', 'claude-code', $2, now(), now(), 4)`,
+      [owner.orgId, key.json().id],
+    )
+    await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, 'cc-captured', $2)`, [
+      owner.orgId,
+      gzipSync('{"captured":true}'),
+    ])
+    await upload(ownerToken, ccBundle('cc-captured', ['hi']))
+    await parseAll()
+    expect(await documentOf('cc-captured')).toEqual({ captured: true })
+    const note = await h.db.get<{ parse_note: string; session_ids: string[] }>(
+      `SELECT parse_note, session_ids FROM session_uploads WHERE org_id = $1 AND session_key = 'cc-captured'`,
+      [owner.orgId],
+    )
+    expect(note?.session_ids).toEqual([])
+    expect(note?.parse_note).toMatch(/^kept the document already held for cc-captured/)
+  })
+
+  it('is not someone else’s to replace', async () => {
+    await upload(memberToken, ccBundle('cc-mine', ['mine']))
+    await parseAll()
+    await upload(ownerToken, ccBundle('cc-mine', ['mine', 'and now theirs']))
+    await parseAll()
+    expect((await row('cc-mine'))?.keyId).not.toBeUndefined()
+    expect((await documentOf('cc-mine')).events.filter((e: { kind: string }) => e.kind === 'user')).toHaveLength(1)
+  })
+})
+
+describe('an OpenCode session', () => {
+  let t = Date.UTC(2026, 10, 14, 12, 0, 0)
+  const tokens = { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }
+
+  /** What plugin-setup uploads for one OpenCode session: its row, its messages and their parts. */
+  function rows(id: string, parent: string | null, said: Array<['user' | 'assistant', string]>) {
+    const created = (t += 1000)
+    const messages = said.map(([role], i) => {
+      const at = (t += 1000)
+      const data = role === 'user' ? { role } : { role, modelID: 'claude-opus-5-5', providerID: 'x', tokens, cost: 0 }
+      return {
+        id: `${id}-m${i}`,
+        session_id: id,
+        time_created: at,
+        data: JSON.stringify({ ...data, time: { created: at } }),
+      }
+    })
+    const parts = said.map(([, text], i) => ({
+      id: `${id}-m${i}-p0`,
+      message_id: `${id}-m${i}`,
+      session_id: id,
+      time_created: messages[i]!.time_created,
+      data: JSON.stringify({ type: 'text', text }),
+    }))
+    const session = {
+      id,
+      parent_id: parent,
+      directory: '/repo',
+      title: id,
+      agent: parent ? 'explore' : null,
+      model: null,
+      version: '1.18.30',
+      cost: 0,
+      tokens_input: 0,
+      tokens_output: 0,
+      tokens_reasoning: 0,
+      tokens_cache_read: 0,
+      tokens_cache_write: 0,
+      time_created: created,
+      time_updated: created,
+      branch: null,
+    }
+    return bundle(id, 'session.json', { 'session.json': JSON.stringify({ session, messages, parts, repo: null }) })
+  }
+
+  it('goes into its parent’s document, whichever arrives first', async () => {
+    const child = rows('ses_child', 'ses_root', [
+      ['user', 'find the config'],
+      ['assistant', 'config.toml'],
+    ])
+    expect((await upload(ownerToken, child, { format: 'opencode-raw' })).statusCode).toBe(202)
+    await parseAll()
+    const waiting = await h.db.get<{ parse_note: string }>(
+      `SELECT parse_note FROM session_uploads WHERE org_id = $1 AND session_key = 'ses_child'`,
+      [owner.orgId],
+    )
+    expect(waiting?.parse_note).toBe('waiting for its parent session to be uploaded')
+    expect(await row('ses_child')).toBeUndefined()
+
+    const root = rows('ses_root', null, [
+      ['user', 'where is the config?'],
+      ['assistant', 'It is config.toml.'],
+    ])
+    await upload(ownerToken, root, { format: 'opencode-raw' })
+    await parseAll()
+    const doc = await documentOf('ses_root')
+    expect(doc.events.some((e: { agentId?: string }) => e.agentId === 'ses_child')).toBe(true)
+    expect(await row('ses_child')).toBeUndefined()
+  })
+})
