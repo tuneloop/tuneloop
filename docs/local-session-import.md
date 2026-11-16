@@ -607,8 +607,8 @@ Found by that run, not handled yet:
 Open in step 2:
 
 - **Costs** are not priced: `cost_usd` is null on imported sessions.
-- **Attachments** aren't stored in the blob store, which the control plane
-  can't write to yet.
+- **Attachments** aren't stored in the blob store yet. The control plane can
+  write it since step 4 (`cp-config/blob-store.ts`).
 - **The loop parses in the request process.** A large upload's parse holds
   the event loop while it runs.
 
