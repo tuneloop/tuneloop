@@ -661,6 +661,14 @@ takes each into the organization's mirror, with or without a GitHub App.
   the server already holds; with nothing new, the refs alone go. A partial
   clone is left out and counted. `--no-repos` sends the sessions alone, and
   `--dry-run` lists each repo with its branches and its size on disk.
+- **Other repos a session used** (`reads.ts`): the paths its tool calls'
+  inputs name, by mining's rule (`start.others`), never their results: the
+  path fields, the home-folder paths in a command, the files a Codex patch
+  names. Subagents' transcripts and Codex sub-agent threads count. Each path's
+  repo goes as any other (a repo at the home folder never does), counted as
+  "read by N sessions", and mining checks it out beside the session's own.
+  `--dir` picks sessions alone (decided 2026-11-16): a session it keeps sends
+  the other repos it read, wherever they are.
 - **The control plane** (`routes/import-repos.ts`). `POST /api/import/repos`
   names each repo's mirror and lists the commits the server holds of it, from
   the bundles a mirror has taken. `POST /api/import/repos/bundle` streams the
@@ -706,8 +714,9 @@ built from the mirror stood at the start commit, clean, with 17 branches as
 
 Open in step 4:
 
-- **Other repos a session used** (`start.others`) aren't sent: only the
-  folders a transcript records as its working directory are read.
+- **Relative paths** a session reached through `cd` don't name another repo:
+  following its shell is mining's (`start._shells`), and the client reads
+  absolute and home-folder paths alone.
 - **Starts from the reflog** (piece 7). pi and OpenCode starts are still
   guessed from the default branch, and a checkout in a folder not named like
   its remote finds its mirror only by a commit.

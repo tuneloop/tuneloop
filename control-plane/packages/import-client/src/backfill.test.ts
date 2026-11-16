@@ -100,6 +100,30 @@ describe('a backfill', () => {
     expect(summaries[0]?.skipped).toEqual({ 'never used': 1 })
   })
 
+  it("names the paths a session's tool calls read, its subagents' too, unless repos are left out", async () => {
+    const root = join(home, '.claude')
+    const tool = (path: string) => ({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 't', name: 'Read', input: { file_path: path } }],
+      },
+    })
+    const main = write(join(root, 'projects', '-p', 's-reads.jsonl'), [
+      { type: 'user', sessionId: 's-reads', cwd: join(home, 'app'), message: { role: 'user', content: 'hi' } },
+      tool(join(home, 'lib', 'a.ts')),
+    ])
+    write(join(main.replace(/\.jsonl$/, ''), 'subagents', 'agent-1.jsonl'), [tool(join(home, 'tools', 'b.ts'))])
+
+    const { plan } = await planned()
+    expect(plan.find((e) => e.label === main)?.reads?.sort()).toEqual([
+      join(home, 'lib', 'a.ts'),
+      join(home, 'tools', 'b.ts'),
+    ])
+    const without = await planned({ server: 'http://x', token: 't', noRepos: true })
+    expect(without.plan.find((e) => e.label === main)?.reads).toEqual([])
+  })
+
   it('tells a folder that is gone from one that is no repo', async () => {
     const scratch = mkdtempSync(join(home, 'scratch-'))
     claudeSession(join(home, '.claude'), 's-scratch', scratch)

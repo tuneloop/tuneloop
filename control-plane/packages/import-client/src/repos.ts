@@ -16,7 +16,7 @@
  * (`POST /api/import/repos`). With nothing new there is no bundle, and the refs alone are sent.
  */
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, openAsBlob } from 'node:fs'
+import { existsSync, openAsBlob, realpathSync, statSync } from 'node:fs'
 import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -26,11 +26,14 @@ import { CLIENT_VERSION } from './version'
 const run = promisify(execFile)
 
 /** A session's place: its working folder, and when it started (ms; null when its transcript doesn't say). */
+/** Where a session was: a folder it worked in, or with `read`, a path its tool calls named (`reads.ts`). */
 export interface SessionPlace {
-  cwd: string
+  path: string
   startedAt: number | null
   /** Which session: one that worked in two folders of a repo counts once. */
   session?: string
+  /** A path it named, not a folder it worked in: no word is said when it is in no repo. */
+  read?: boolean
 }
 
 export interface RepoPlan {
@@ -40,7 +43,9 @@ export interface RepoPlan {
   folder: string
   remote: string | null
   defaultBranch: string | null
+  /** Sessions that worked in it, and those that only named paths in it (its other repos'). */
   sessions: number
+  readBy: number
   /** The window's start, in seconds: its first session's start, less an hour. */
   since: number
   branches: string[]
@@ -88,57 +93,98 @@ function piped(argv: string[], input: string): Promise<string> {
   })
 }
 
-/** The repo a folder is in: its common git folder. A folder that's gone is looked for from the nearest one above. */
-async function repoOf(cwd: string): Promise<{ commonDir: string } | { skip: string }> {
-  let at = resolve(cwd)
-  const gone = !existsSync(at)
-  while (!existsSync(at) && dirname(at) !== at) at = dirname(at)
-  const out = await git(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], at)
-  const [commonDir, top] = out?.split('\n') ?? []
-  if (!commonDir) return { skip: gone ? GONE : NOT_A_REPO }
-  // A folder that's gone, under a repo at the home folder or the root (dotfiles): no evidence it was that repo's.
-  if (gone && (!top || top === homedir() || dirname(top) === top)) return { skip: GONE }
-  return { commonDir }
+type Found = { commonDir: string; top: string | null } | { skip: string }
+
+/** The repo a path is in: its common git folder, from the nearest folder at or above it that is still there. */
+function repoFinder(): (path: string) => Promise<Found> {
+  const known = new Map<string, Promise<Found>>()
+  return async (path) => {
+    let at = resolve(path)
+    const gone = !existsSync(at)
+    while (!isFolder(at) && dirname(at) !== at) at = dirname(at)
+    if (!known.has(at)) {
+      known.set(
+        at,
+        git(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], at).then((out) => {
+          const [commonDir, top] = out?.split('\n') ?? []
+          return commonDir ? { commonDir, top: top || null } : { skip: NOT_A_REPO }
+        }),
+      )
+    }
+    const found = await known.get(at)!
+    if ('skip' in found) return { skip: gone ? GONE : NOT_A_REPO }
+    // A path that's gone, under a repo at the home folder or the root (dotfiles): no evidence it was that repo's.
+    if (gone && atHome(found.top)) return { skip: GONE }
+    return found
+  }
 }
 
-/** The repos `places` ran in, each with what to send, and how many sessions had a folder no repo was read for, by
- * why (a session can have both: one folder gone, another in a repo). */
+/** Whether a repo's top is the home folder or the root: git names it by its real path, so the home folder's too. */
+function atHome(top: string | null): boolean {
+  if (!top || dirname(top) === top) return true
+  const home = homedir()
+  return top === home || top === realOr(home)
+}
+
+function realOr(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+function isFolder(path: string): boolean {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The repos `places` were in, each with what to send, and how many sessions had a folder no repo was read for, by
+ * why (a session can have both: one folder gone, another in a repo). A path a session only named counts for a repo
+ * it didn't work in (`readBy`), and goes unsaid when it is in none, or in a repo at the home folder.
+ */
 export async function planRepos(
   places: SessionPlace[],
 ): Promise<{ repos: RepoPlan[]; skipped: Record<string, number> }> {
   const leftOut = new Map<string, Set<string>>()
-  const groups = new Map<string, number[]>()
-  const counted = new Map<string, Set<string>>()
-  const known = new Map<string, Promise<{ commonDir: string } | { skip: string }>>()
+  const groups = new Map<string, { starts: number[]; ran: Set<string>; read: Set<string> }>()
+  const repoOf = repoFinder()
   const now = Date.now() / 1000
-  for (const p of places) {
-    if (!known.has(p.cwd)) known.set(p.cwd, repoOf(p.cwd))
-    const found = await known.get(p.cwd)!
+  for (const [i, p] of places.entries()) {
+    const found = await repoOf(p.path)
+    const who = p.session ?? `#${i}`
     if ('skip' in found) {
-      const left = leftOut.get(found.skip) ?? new Set<string>()
-      left.add(p.session ?? `#${left.size}:${p.cwd}`)
-      leftOut.set(found.skip, left)
+      if (!p.read) leftOut.set(found.skip, (leftOut.get(found.skip) ?? new Set<string>()).add(who))
       continue
     }
-    const starts = groups.get(found.commonDir) ?? []
-    starts.push(p.startedAt === null ? now - UNKNOWN_START_S : p.startedAt / 1000)
-    groups.set(found.commonDir, starts)
-    const sessions = counted.get(found.commonDir) ?? new Set<string>()
-    sessions.add(p.session ?? `#${sessions.size}:${p.cwd}:${p.startedAt}`)
-    counted.set(found.commonDir, sessions)
+    if (p.read && atHome(found.top)) continue
+    const g = groups.get(found.commonDir) ?? { starts: [], ran: new Set<string>(), read: new Set<string>() }
+    g.starts.push(p.startedAt === null ? now - UNKNOWN_START_S : p.startedAt / 1000)
+    ;(p.read ? g.read : g.ran).add(who)
+    groups.set(found.commonDir, g)
   }
   const skipped: Record<string, number> = Object.fromEntries([...leftOut].map(([why, s]) => [why, s.size]))
   const repos: RepoPlan[] = []
-  for (const [commonDir, starts] of [...groups.entries()].sort()) {
-    const n = counted.get(commonDir)!.size
-    const plan = await planRepo(commonDir, Math.floor(Math.min(...starts)) - MARGIN_S, n)
-    if ('skip' in plan) skipped[plan.skip] = (skipped[plan.skip] ?? 0) + n
-    else repos.push(plan)
+  for (const [commonDir, g] of [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const readBy = [...g.read].filter((s) => !g.ran.has(s)).length
+    const plan = await planRepo(commonDir, Math.floor(Math.min(...g.starts)) - MARGIN_S, g.ran.size, readBy)
+    if ('skip' in plan) {
+      if (g.ran.size) skipped[plan.skip] = (skipped[plan.skip] ?? 0) + g.ran.size
+    } else repos.push(plan)
   }
   return { repos, skipped }
 }
 
-async function planRepo(commonDir: string, since: number, sessions: number): Promise<RepoPlan | { skip: string }> {
+async function planRepo(
+  commonDir: string,
+  since: number,
+  sessions: number,
+  readBy: number,
+): Promise<RepoPlan | { skip: string }> {
   const g = (args: string[], input?: string) => git(args, commonDir, input)
   // A partial clone: a promisor remote (`clone --filter` marks one so), or the older extension naming one.
   const promisors = (await g(['config', '--get-regexp', '^remote\\..*\\.promisor$'])) ?? ''
@@ -207,6 +253,7 @@ async function planRepo(commonDir: string, since: number, sessions: number): Pro
     remote,
     defaultBranch,
     sessions,
+    readBy,
     since,
     branches,
     refs,
@@ -365,6 +412,7 @@ async function sendRepo(
         shallow: plan.shallow,
         clientVersion: CLIENT_VERSION,
         sessions: plan.sessions,
+        readBy: plan.readBy,
       }),
     )
     let bytes = 0

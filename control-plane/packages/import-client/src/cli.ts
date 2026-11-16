@@ -13,8 +13,9 @@ const USAGE = `${CLIENT_NAME} ${CLIENT_VERSION}
 
   Upload the sessions Claude Code, Codex, pi and OpenCode have kept on this
   machine to a Tuneloop control plane, so studies can re-run them, and the
-  git history of the repos they ran in, so each session can start where it
-  did: the branches in use while they ran, read from this machine's clones.
+  git history of the repos they ran in or read from, so each session can
+  start where it did: the branches in use while they ran, read from this
+  machine's clones.
 
   Usage:
     ${CLIENT_NAME} --server <url> --token <import token> [options]
@@ -24,7 +25,8 @@ const USAGE = `${CLIENT_NAME} ${CLIENT_VERSION}
     --since <days>     Only sessions active in the last N days
     --limit <n>        At most N sessions per harness, newest first
     --dir <path>       Only sessions that ran in this folder or under it
-                       (repeat it, or separate folders with commas)
+                       (repeat it, or separate folders with commas); the
+                       other repos those sessions read still go
     --no-repos         Send the sessions alone, none of their repos' history
     --dry-run          List what would be sent, by harness and repo, and send nothing
     --quiet            No progress output
@@ -111,6 +113,13 @@ export function preview(planned: BackfillProgress[], summaries: SourceSummary[])
   return lines.join('\n') + '\n'
 }
 
+/** How a repo's sessions used it: worked in it, or only named paths in it. */
+function used(r: RepoPlan): string {
+  const plural = (n: number) => `${n} session${n === 1 ? '' : 's'}`
+  if (!r.sessions) return `read by ${plural(r.readBy)}`
+  return r.readBy ? `${plural(r.sessions)}, read by ${r.readBy} more` : plural(r.sessions)
+}
+
 /** A dry run's repos: each one, with what of its history would go, and the sessions no repo was read for. */
 export function previewRepos(repos: RepoPlan[], skipped: Record<string, number>): string {
   const lines = ['', 'Repos, sent beside their sessions so studies can start each from its history:']
@@ -123,7 +132,7 @@ export function previewRepos(repos: RepoPlan[], skipped: Record<string, number>)
       ...(r.shallow.length ? ['shallow'] : []),
     ]
     lines.push(
-      `  ${r.folder.padEnd(24)} ${(r.remote ?? '(no remote)').padEnd(44)} ${String(r.sessions).padStart(4)} sessions`,
+      `  ${r.folder.padEnd(24)} ${(r.remote ?? '(no remote)').padEnd(44)} ${used(r)}`,
       `  ${''.padEnd(24)} ${what.join('; ')}; up to ${mb(r.onDisk)} the first time`,
     )
   }
@@ -151,9 +160,13 @@ function reportRepos(results: RepoResult[], skipped: Record<string, number>): st
 function placesOf(events: BackfillProgress[]): SessionPlace[] {
   return events
     .filter((e) => e.status === 'planned' || e.status === 'uploaded' || e.status === 'deduped')
-    .flatMap((e) =>
-      (e.cwds ?? []).map((cwd) => ({ cwd, startedAt: e.startedAt ?? null, session: `${e.source}:${e.label}` })),
-    )
+    .flatMap((e) => {
+      const at = { startedAt: e.startedAt ?? null, session: `${e.source}:${e.label}` }
+      return [
+        ...(e.cwds ?? []).map((path) => ({ path, ...at })),
+        ...(e.reads ?? []).map((path) => ({ path, ...at, read: true })),
+      ]
+    })
 }
 
 function report(summaries: SourceSummary[]): string {
