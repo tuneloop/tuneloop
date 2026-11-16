@@ -245,6 +245,36 @@ def test_each_image_a_message_carried_is_kept_on_its_entry_from_the_request_that
     assert blobs.get(png["sha256"]) == PNG and blobs.get(jpeg["sha256"]) == JPEG
 
 
+def test_the_instruction_files_claude_code_loaded_at_the_start_are_kept_from_the_first_request(conn, mirrors, tmp_path):  # noqa: F811
+    """AL-269: the user's CLAUDE.md and auto-memory index never reach the gateway as files; the first request's
+    instructions block is the only copy, so each is kept, with what it is, for every run to lay in."""
+    root, commit = mirrors
+    blobs = LocalBlobs(tmp_path / "blobs")
+    kept_in_a_study(conn, commit, talked(commit))
+    memory = "/Users/b/.claude/projects/-Users-b-router/memory/MEMORY.md"
+    shown = (
+        "<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions."
+        " IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written."
+        "\n\nContents of /Users/b/.claude/CLAUDE.md (user's private global instructions for all projects):\n\nBe terse."
+        f"\n\nContents of {memory} (user's auto-memory, persists across conversations):\n\n# Memory Index"
+        "\n</system-reminder>\n"
+    )
+    body = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": shown}, {"type": "text", "text": "read a.py"}]}
+        ]
+    }
+    conn.execute("update requests set request_blob = %s where id = 's1-r1'", (blobs.put(json.dumps(body).encode()),))
+
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert "ok" in line, line
+    (sandbox,) = conn.execute("select sandbox from session_prep").fetchone()
+    assert [(f["path"], f["kind"], blobs.get(f["blob"])) for f in sandbox["instructions"]] == [
+        ("/Users/b/.claude/CLAUDE.md", "user", b"Be terse.\n"),
+        (memory, "memory", b"# Memory Index\n"),
+    ]
+
+
 def test_a_session_a_task_would_be_dropped_for_is_kept_with_each_gate_as_a_flag(conn, mirrors, tmp_path):  # noqa: F811
     """A misfit read, a diverged step, unlanded lines and a call the replay can't take: each is recorded on the
     prep, which is ok, so we learn how often each happens over whole sessions."""

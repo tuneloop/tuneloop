@@ -589,6 +589,37 @@ developer keeps handoffs in gitignored `.claude/experiments/<topic>/`, and
 - **Known gap:** a file a command makes without naming it (a script's
   output), then read whole, counts as found there.
 
+### What Claude Code loaded at the start
+
+Claude Code loads its user's instruction files itself when a session starts:
+`~/.claude/CLAUDE.md` and rules, the auto-memory index (`MEMORY.md`), a
+`CLAUDE.local.md`, a `CLAUDE.md` above the checkout. None of them reaches the
+gateway as a file, and a run's Claude Code, with its own config folder
+(`/root/.claude`), found none of them: the candidate never learned the
+memories existed (AL-269).
+
+- **Kept at prep** (`study.prep.instructions`, prep VERSION 18): the first
+  request's instructions block ("Contents of <path> (<what it is>):", Claude
+  Code 2.1.288 to 2.1.325 alike) is the only copy, so each file's text is
+  read from it (`replay/instructions.py`), with its kind. An organization's
+  managed file, one Claude Code quotes as unverified, and a kind it doesn't
+  name yet are left out. Claude Code loads only the first 200 lines of
+  `MEMORY.md` and drops the rest silently, so the index shown is what a
+  laid-in copy loads again.
+- **A run starts with them** (`stand_ins.make`), where the sandbox lacks
+  them: a user file from `~/.claude` at the same place in `/root/.claude`
+  (one from a config folder of another name is not placed); every other file
+  where the session had it, in a checkout excluded as above. Its Claude Code
+  keeps its memory in the session's memory folder (`autoMemoryDirectory` in
+  its user settings), so the index it loads, and the memory files the
+  recordings read, are where the session had them. A recorded read of the
+  index reads that file; each memory file the session read stays a
+  stand-in, and one it never read is asked about as any file the sandbox
+  lacks.
+- **Not covered:** a session whose Claude Code showed no index (no
+  `MEMORY.md` yet) keeps Claude Code's own memory folder; Codex, opencode
+  and pi have instruction files of their own, still missing.
+
 ## Reusing runs
 
 A study runs only what no study has run yet (AL-245). When picking keeps a

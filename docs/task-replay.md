@@ -1021,7 +1021,9 @@ One PR each:
      recorded write names, or a temporary one, gets none (the session may have
      made it); one in a checkout goes in its repo's `info/exclude` (a
      worktree's `.git` is a file), out of the graded diff. A file in a
-     checkout the recordings show whole is written instead (AL-235). Each
+     checkout the recordings show whole is written instead (AL-235), as is
+     each instruction file Claude Code loaded at the session's start, its
+     user's CLAUDE.md and memory index (AL-269, docs/studies.md). Each
      stand-in is listed with the device, inode, size and date of the file
      made, and `hook.py` treats a path as one only while the file there still
      has them (AL-237): once the candidate moves it away and puts its own file

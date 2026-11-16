@@ -42,6 +42,7 @@ from ..draft import DRAFT_VERSION, Candidate, Snapshot
 from ..freeze import halves as frozen_halves
 from ..mirror import Mirror
 from ..plan import build_plan, unix_of
+from ..replay import instructions as replay_instructions
 from ..session import Document, SpanError
 from ..spec import TaskSpec
 from ..start import Checkout, Others
@@ -62,8 +63,10 @@ from ..start import Checkout, Others
 # version is prepped again (AL-241); 16: none of those files in a worktree the session made, which its own
 # `git worktree add` then found already there (AL-242); 17: a relative folder goes from where Claude Code's shell
 # stood after the calls before, so a `cd ..` from a worktree's subfolder no longer flags `unmirrored_repo`, and a
-# result that only quotes "Shell cwd was reset to" moves no shell in the reference (AL-244).
-VERSION = 17
+# result that only quotes "Shell cwd was reset to" moves no shell in the reference (AL-244); 18: the instruction files
+# Claude Code loaded at the start (the user's CLAUDE.md, the auto-memory index), from the first request, which every
+# run lays in (AL-269).
+VERSION = 18
 
 
 def task_id(session_id: str) -> str:
@@ -231,6 +234,16 @@ def attachments(doc: Document, sandbox: dict, host: dict, body_of: Callable[[str
     sandbox["input_attachments"] = _fetched(doc.attached(first), lambda: body_of(first), blobs)
     for m in host["replay"]:
         m["attachments"] = _fetched(doc.attached(m["request_id"]), lambda rid=m["request_id"]: body_of(rid), blobs)
+
+
+def instructions(sandbox: dict, host: dict, body_of: Callable[[str], dict | None], blobs: Blobs) -> None:
+    """The instruction files Claude Code loaded at the session's start (AL-269), from the instructions block of the
+    captured request that opened it (`replay.instructions.of`): `sandbox["instructions"]`, [{path, kind, blob}],
+    which every run lays in where its sandbox lacks them. The developer's own copies never reach the gateway."""
+    found = replay_instructions.of(body_of(host["source"]["first_request_id"]))
+    sandbox["instructions"] = [
+        {"path": f["path"], "kind": f["kind"], "blob": blobs.put(f["text"].encode())} for f in found
+    ]
 
 
 def _fetched(markers: list[dict], body: Callable[[], dict | None], blobs: Blobs) -> list[dict]:

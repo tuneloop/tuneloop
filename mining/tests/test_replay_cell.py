@@ -312,6 +312,7 @@ def seed(
     tests=None,
     session=None,
     script=None,
+    instructions=None,
 ):
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
@@ -351,6 +352,12 @@ def seed(
         "started": 1790000000,
         "history": {"blob": blobs.put(json.dumps(history).encode())},
         **({"tests": tests} if tests is not None else {}),  # the verifier's, frozen into the task
+        # the files Claude Code loaded at the session's start, from its first request (AL-269): [(path, kind, text)]
+        **(
+            {"instructions": [{"path": p, "kind": k, "blob": blobs.put(t.encode())} for p, k, t in instructions]}
+            if instructions
+            else {}
+        ),
     }
     host = {
         "source": {"first_request_id": "r1", "last_request_id": "r2"},
@@ -413,6 +420,39 @@ def test_a_file_the_recordings_read_that_the_sandbox_lacks_is_there_as_a_stand_i
         {"path": "/Users/dev/.tuneloop/tuneloop.sqlite", "dev": 2049, "ino": 77, "size": 0, "mtime": 1788000000}
     ], "with what identifies the file made there (AL-237)"
     assert any("truncate -s 0 /Users/dev/.tuneloop/tuneloop.sqlite" in c for c in sb.commands)
+
+
+MEMORY_DIR = "/Users/dev/.claude/projects/-Users-dev-app/memory"
+
+
+def test_the_users_instructions_and_memory_index_are_where_the_candidates_claude_code_loads_them(conn):
+    """AL-269: the files Claude Code loaded at the session's start are laid in before it runs, the user's own in
+    its config folder, and its memory is kept in the session's memory folder, where the index is."""
+    blobs = Blobs()
+    kept = [
+        ("/Users/dev/.claude/CLAUDE.md", "user", "Be terse.\n"),
+        (f"{MEMORY_DIR}/MEMORY.md", "memory", "# Memory Index\n"),
+    ]
+    claimed = seed(conn, blobs, instructions=kept)
+    h = Harness(conn, blobs)
+    original = h.provider.start
+
+    def start(image, **kw):  # the cell's sandbox has neither
+        sb = original(image, **kw)
+        sb.answers.insert(0, ("[ -e", Exec(0, f"{harness.CLAUDE_CONFIG}/CLAUDE.md\n{MEMORY_DIR}/MEMORY.md\n", "")))
+        return sb
+
+    h.provider.start = start
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    sb = h.provider.started[-1][2]
+    assert sb.files[f"{harness.CLAUDE_CONFIG}/CLAUDE.md"] == b"Be terse.\n"
+    assert sb.files[f"{MEMORY_DIR}/MEMORY.md"] == b"# Memory Index\n"
+    settings = json.loads(sb.files[f"{harness.CLAUDE_CONFIG}/settings.json"])
+    assert settings["autoMemoryDirectory"] == MEMORY_DIR
+    first_run = next(i for i, c in enumerate(sb.commands) if "claude -p" in c)
+    laid = next(i for i, c in enumerate(sb.commands) if f"touch -d @1790000000 {MEMORY_DIR}/MEMORY.md" in c)
+    assert laid < first_run
 
 
 def test_each_outside_program_the_session_ran_is_first_on_the_candidate_s_path(conn):

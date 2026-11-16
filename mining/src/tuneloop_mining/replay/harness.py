@@ -111,8 +111,12 @@ class ClaudeCode:
         request leaves, and so does the gateway."""
         return f"{model}[1m]" if f"{model}[1m]" in listed else model
 
-    def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
-        hooks = {
+    def files(
+        self, model_id: str, window: int, mcp_tools: dict[str, list[str]], memory: str | None = None
+    ) -> dict[str, bytes]:
+        """Its user settings: the hook, and (AL-269) its auto memory kept in the session's memory folder, where the
+        session's index is laid in (`instructions.memory`), rather than under this config folder."""
+        settings = {
             "hooks": {
                 "PreToolUse": [
                     {
@@ -125,9 +129,11 @@ class ClaudeCode:
                 ],
             }
         }
+        if memory:
+            settings["autoMemoryDirectory"] = memory
         servers = {n: {"command": "python3", "args": [f"{TR}/mcp_stub.py", n]} for n in _servers(mcp_tools)}
         return {
-            f"{CLAUDE_CONFIG}/settings.json": json.dumps(hooks).encode(),
+            f"{CLAUDE_CONFIG}/settings.json": json.dumps(settings).encode(),
             f"{TR}/mcp-config.json": json.dumps({"mcpServers": servers}).encode(),
             f"{TR}/mcp.json": json.dumps(mcp_tools).encode(),
         }
@@ -210,7 +216,9 @@ class Pi:
         """The bare id: pi takes the window from its provider config, never from the id."""
         return model
 
-    def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
+    def files(
+        self, model_id: str, window: int, mcp_tools: dict[str, list[str]], memory: str | None = None
+    ) -> dict[str, bytes]:  # memory: Claude Code's alone, for now (AL-269)
         d = self._dir()
         models = {
             "providers": {
@@ -342,7 +350,9 @@ class OpenCode:
         """The bare id: opencode takes the window from its provider config."""
         return model
 
-    def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
+    def files(
+        self, model_id: str, window: int, mcp_tools: dict[str, list[str]], memory: str | None = None
+    ) -> dict[str, bytes]:  # memory: Claude Code's alone, for now (AL-269)
         d, pinned = self._dir(), f"{PROVIDER}/{model_id}"
         model = {
             "reasoning": True,
@@ -469,7 +479,9 @@ class Codex:
         """The bare id: Codex sends `[1m]` on as part of the id, and takes the window from its catalog."""
         return model
 
-    def files(self, model_id: str, window: int, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
+    def files(
+        self, model_id: str, window: int, mcp_tools: dict[str, list[str]], memory: str | None = None
+    ) -> dict[str, bytes]:  # memory: Claude Code's alone, for now (AL-269)
         h, v = self._home(), _toml
         config = [
             f"model = {v(model_id)}",

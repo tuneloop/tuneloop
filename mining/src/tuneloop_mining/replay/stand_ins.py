@@ -15,6 +15,11 @@ A file in a checkout that git lacks (a gitignored handoff) whose reads the draft
 there when the session started, so it is start state git can't give (AL-235): read whole, it is written there as the
 recordings show it (`whole`), and the session's reference starts with it too; read in part, it is a stand-in, whatever
 its name.
+
+The instruction files Claude Code loaded at the session's start (its user's CLAUDE.md, its auto-memory index) are
+laid in too, as its first request showed them (`instructions.placed`, AL-269): Claude Code loads them itself, not
+through a tool the hook sees, so a stand-in's lines would never reach it. One the recordings also read is that file,
+not a stand-in.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ import re
 import shlex
 from datetime import UTC, datetime, timedelta
 
-from . import file_reads
+from . import file_reads, instructions
 from . import task as task_mod
 
 MAX_SIZE = 256 * 2**20  # bytes: a larger stand-in is empty (it would only fill the sandbox's disk)
@@ -150,10 +155,14 @@ def _made(sb, paths: list[str]) -> list[dict]:
 
 
 def make(sb, task: task_mod.ReplayTask, read, home: str | None) -> list[dict]:
-    """Lay in the files the recordings show whole in a checkout, and make the stand-ins, where the sandbox lacks
-    them; the stand-ins, with what identifies the file made at each (`_made`), for /tr/placeholders.json."""
+    """Lay in the instruction files Claude Code loaded and the files the recordings show whole in a checkout, and
+    make the stand-ins, where the sandbox lacks them; the stand-ins, with what identifies the file made at each
+    (`_made`), for /tr/placeholders.json."""
     inside, started = _inside(task, read, home), task.sandbox.get("started")
-    texts = {p: text for p, s in inside.items() if (text := _text(s)) is not None}
+    texts = {
+        **instructions.placed(task, read, home),
+        **{p: text for p, s in inside.items() if (text := _text(s)) is not None},
+    }
     wanted = [p for p in candidates(task, read, home) if p["path"] not in texts]
     for path in inside:  # read in part: a stand-in whatever its name, though the session wrote it later
         if path not in texts and not any(p["path"] == path for p in wanted):
