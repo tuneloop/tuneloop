@@ -190,5 +190,8 @@ def test_what_a_cells_calls_cost_is_summed_from_the_gateways_requests_by_part(co
         )
     got = db.spend(conn, "o1", "c1")
     assert got == {"agent": pytest.approx(0.75), "grade": pytest.approx(0.2), "replay": pytest.approx(0.15)}
-    assert db.candidate_sessions(conn, "o1", "c1") == ["sess"]
-    assert db.calls_captured(conn, "o1", "c1", "agent-2") == 1
+    every = db.costs_of(conn, "o1", ["c1", "c2", "c3"])
+    assert every == {
+        "c1": {"agent": pytest.approx(0.75), "grade": 0.2, "replay": pytest.approx(0.15), "judge": 0.0},
+        "c2": {"agent": 9.0, "grade": 0.0, "replay": 0.0, "judge": 0.0},
+    }, "one read for many, and none for one capture holds nothing of"

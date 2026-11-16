@@ -224,6 +224,7 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
         mining_key_of=lambda setup: "tl_sk_mining",
         document_of=lambda org, sid: None,
         model_of=lambda u, k, m, headers: SimModel(t, headers),
+        sleep=lambda s: None,  # no capture to wait on: each rebuild comes back empty at once
     )
     out = cell_mod.run(ctx, claimed)
     assert out.status == "ok", (out.error, out.detail.get("runs"))
@@ -309,6 +310,7 @@ def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811
         mining_key_of=lambda setup: "tl_sk_mining",
         document_of=lambda org, sid: None,
         model_of=lambda u, k, m, headers: SimModel(t, headers),
+        sleep=lambda s: None,  # no capture to wait on: each rebuild comes back empty at once
     )
     out = cell_mod.run(ctx, claimed)
     h = claimed.harness

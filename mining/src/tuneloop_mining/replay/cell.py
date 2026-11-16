@@ -74,7 +74,14 @@ SIM_CONTEXT_AT = 0.8
 # run holds its sandbox and lease and asks again, a pause apart, for up to this long, then ends in an error. A busy
 # spell on Bedrock lasts minutes, and an errored run loses what it spent and its pair (AL-247).
 SIM_WAIT_S, SIM_PAUSE_S = 30 * 60, 60
-CAPTURE_WAIT_S = 60  # for the gateway's capture to hold an agent run's calls
+# The candidate's session is rebuilt from capture, by the session its harness reported, and capture writes behind
+# the calls: a rebuild is tried after each delay in turn until it holds the agent run just ended
+# (`simulator.holds_runs`). After each agent run, for the simulated user, which reads the replies the harness
+# printed if capture never catches up; for the grader and the transcript kept, for longer, the first try at once
+# (the verifier phase ran since), and then graded on what capture held (AL-263). Never counted in capture by the
+# cell's header: no index holds it, so each count read all of `requests`.
+RERUN_TRIES = (3.0, 5.0, 10.0)
+TRANSCRIPT_TRIES = (0.0, 5.0, 10.0, 20.0, 30.0)
 ENV_LOG_CLIP = 1500
 DEFAULT_WINDOW = 200_000  # Claude Code's own for an id it doesn't know, and the gateway declares nothing
 LONG_WINDOW = 1_000_000  # an id the gateway lists as `[1m]`
@@ -424,7 +431,6 @@ def _replay(
                     grader_id,
                     candidate,
                     sb,
-                    link,
                     env.log,
                     found["files"],
                     baseline,
@@ -459,7 +465,6 @@ def _grade(
     grader_id: str,
     candidate: Candidate,
     sb,
-    link,
     entries: list[dict],
     files: dict[str, bytes],
     baseline: dict | None,
@@ -469,24 +474,14 @@ def _grade(
     renew: Callable[[], str],
     grade: Callable,
 ) -> None:
-    """The grader phase, in the same sandbox, then the score (§5.7), once the candidate's session holds every call
-    of its last run: `grade`, a task's (`grade_task`) or a study's session run's."""
+    """The grader phase, in the same sandbox, then the score (§5.7), on the candidate's session as capture holds it
+    (`TRANSCRIPT_TRIES`): `grade`, a task's (`grade_task`) or a study's session run's."""
     held = renew()  # the grader can take most of a lease
     if held != "mine":
         out.status, out.stopped_reason = held, _HELD[held]
         return
     runs = out.detail.get("runs") or []
-    last = max(
-        (
-            int(c["part"].rsplit("-", 1)[1])
-            for c in link.calls
-            if str(c.get("part") or "").startswith(f"{cell.id}/agent-")
-        ),
-        default=0,
-    )
-    if last:
-        _wait_captured(ctx, cell, link, f"agent-{last}")
-    seen["doc"] = doc = _candidate_document(ctx, cell, out)
+    seen["doc"] = doc = _candidate_document(ctx, cell, out, TRANSCRIPT_TRIES)
     notes = grader.history_notes(out.detail.get("history"), candidate.window) if out.detail.get("history") else []
     g = ToGrade(
         sb=sb,
@@ -633,6 +628,8 @@ def _runs(
         )
         result = adapter.parse(got.stdout)
         session_id = result.session or session_id
+        # as each run ends, so a cell that breaks off later still keeps the session it rebuilds its transcript from
+        out.detail["session_id"], out.detail["runs"] = session_id, runs
         out.blobs[f"runs/{n}"] = ctx.blobs.put(got.stdout.encode())
         runs.append(
             {
@@ -665,7 +662,7 @@ def _runs(
             if out.status == "error":
                 out.error = stopped
             break
-        rendered, rendered_brief = _rerun(ctx, cell, link, n, sent, runs)
+        rendered, rendered_brief = _rerun(ctx, cell, session_id, sent, runs)
         if overspent := _support_overspent(ctx, cell, limits):
             stopped = overspent
             break
@@ -753,44 +750,61 @@ def _answers_in_a_row(decisions: list[dict]) -> int:
     return n
 
 
-def _rerun(ctx: Context, cell, link, n: int, sent: list[str], runs: list[dict]) -> tuple[list[str], list[str]]:
+def _rerun(ctx: Context, cell, session: str | None, sent: list[str], runs: list[dict]) -> tuple[list[str], list[str]]:
     """The re-run so far, whole and in brief, from the candidate's own session as the gateway rebuilds it once
-    capture holds this run's calls; else what the harness itself said, so a slow capture never stops the cell."""
-    _wait_captured(ctx, cell, link, f"agent-{n}")
-    sessions = db.candidate_sessions(ctx.conn, cell.org_id, cell.id)
-    doc = ctx.document_of(cell.org_id, sessions[0]) if sessions else None
-    if doc:
-        rendered = simulator.render_runs(doc, sent)
-        if len(rendered) == len(sent):
-            return rendered, simulator.render_runs(doc, sent, brief=True)
+    capture holds this run (`RERUN_TRIES`); else what the harness itself said, so a slow capture never stops the
+    cell."""
+    doc, short = _rebuilt(ctx, cell, session, runs, RERUN_TRIES)
+    if doc is not None and short is None:
+        return simulator.render_runs(doc, sent), simulator.render_runs(doc, sent, brief=True)
     said = [f"USER: {m}\n\nCANDIDATE: {r.get('reply') or '(no reply)'}" for m, r in zip(sent, runs)]
     return said, said
 
 
-def _wait_captured(ctx: Context, cell, link, part: str) -> None:
-    """Until the gateway's capture holds the calls of this part that the relay saw answered, or a minute."""
-    want = sum(1 for c in link.calls if c["part"] == f"{cell.id}/{part}" and c.get("status"))
-    deadline = ctx.clock() + CAPTURE_WAIT_S
-    while db.calls_captured(ctx.conn, cell.org_id, cell.id, part) < want and ctx.clock() < deadline:
-        ctx.sleep(1.0)
+def _rebuilt(
+    ctx: Context, cell, session: str | None, runs: list[dict], tries: tuple[float, ...]
+) -> tuple[dict | None, str | None]:
+    """The candidate's session rebuilt from capture, a rebuild after each of `tries`' delays until one holds its
+    `runs` whole (`simulator.holds_runs`, on the last run's reply when it ended well); and None, or why the last
+    rebuild falls short (no rebuild at all when it is the only one). (None, None) for a cell whose harness never
+    reported a session."""
+    if not session:
+        return None, None
+    last = runs[-1] if runs else {}
+    reply = (last.get("reply") or "") if last.get("ok") else ""
+    doc, short = None, None
+    for delay in tries:
+        if delay:
+            ctx.sleep(delay)
+        try:
+            got = ctx.document_of(cell.org_id, session)
+        except Exception as e:  # not in capture yet, or not rebuilt: tried again, then read around
+            short = f"{type(e).__name__}: {e}"[:300]
+            continue
+        if got is None:
+            short = f"no session {session} in capture"
+            continue
+        doc = got
+        if simulator.holds_runs(doc, len(runs), reply):
+            return doc, None
+        short = f"the rebuilt session lacks agent run {len(runs)}'s reply"
+    return doc, short
 
 
-def _candidate_document(ctx: Context, cell, out: Outcome) -> dict | None:
-    """The candidate's whole session, rebuilt from capture; None, recorded, when it can't be."""
-    sessions = db.candidate_sessions(ctx.conn, cell.org_id, cell.id)
-    out.detail["candidate_sessions"] = sessions
-    if not sessions:
-        return None
-    try:
-        return ctx.document_of(cell.org_id, sessions[0])
-    except Exception as e:  # the grader and the result page read around its absence
-        out.detail["transcript_error"] = f"{type(e).__name__}: {e}"[:300]
-        return None
+def _candidate_document(ctx: Context, cell, out: Outcome, tries: tuple[float, ...]) -> dict | None:
+    """The candidate's whole session, rebuilt from capture once it holds every agent run (`tries`), or as capture
+    held it at the last try, the cell saying so; None, recorded, when no rebuild came back. The grader and the
+    result page read around what is missing."""
+    doc, short = _rebuilt(ctx, cell, out.detail.get("session_id"), out.detail.get("runs") or [], tries)
+    if short:
+        out.detail["capture_behind" if doc is not None else "transcript_error"] = short
+    return doc
 
 
 def _outputs(ctx: Context, cell: db.Cell, out: Outcome, seen: dict) -> None:
-    """The candidate's whole session, rebuilt from capture, kept as its transcript."""
-    doc = seen["doc"] if "doc" in seen else _candidate_document(ctx, cell, out)
+    """The candidate's whole session, rebuilt from capture, kept as its transcript: the grader's, or for a cell never
+    graded (an error, a cancel), which only the result page reads, one rebuild a moment later."""
+    doc = seen["doc"] if "doc" in seen else _candidate_document(ctx, cell, out, RERUN_TRIES[:1])
     if doc:
         out.blobs["transcript"] = ctx.blobs.put(gzip.compress(json.dumps(doc).encode()))
 

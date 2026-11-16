@@ -108,6 +108,7 @@ def close(conn, version: int = prep.VERSION, boot: int = routing.BOOT) -> dict[s
             moved["judging"].append((org_id, study_id))
     with conn.transaction():
         for st in db.finish_judging(conn):
+            db.reprice(conn, st)  # the costs it is rated on, whole once judging is over
             rate(conn, st, boot=boot)
             moved["done"].append((st.org_id, st.id))
     return moved

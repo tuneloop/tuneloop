@@ -973,6 +973,32 @@ def runs_of(conn, org_id: str, ids: list[str]) -> dict[str, dict]:
     return {i: {"detail": d, "blobs": b} for i, d, b in rows}
 
 
+def reprice(conn, st: Judged) -> None:
+    """The study's own session runs and comparisons costed again from capture once it is done, as a replay run's
+    are (`replay_db.reprice`). A run it reuses is the study's that made it, costed when that study was done."""
+    key = (st.org_id, st.id)
+    runs = [
+        r[0]
+        for r in conn.execute(
+            "select id from study_runs where org_id = %s and study_id = %s and reuses is null", key
+        ).fetchall()
+    ]
+    cmps = [r[0] for r in conn.execute("select id from study_comparisons where org_id = %s and study_id = %s", key)]
+    costs = replay_db.costs_of(conn, st.org_id, runs + cmps)
+    for i in runs:
+        if c := costs.get(i):
+            conn.execute(
+                "update study_runs set agent_cost_usd = %s, grade_cost_usd = %s, replay_cost_usd = %s "
+                "where org_id = %s and id = %s",
+                (c["agent"], c["grade"], c["replay"], st.org_id, i),
+            )
+    for i in cmps:
+        if c := costs.get(i):
+            conn.execute(
+                "update study_comparisons set cost_usd = %s where org_id = %s and id = %s", (c["judge"], st.org_id, i)
+            )
+
+
 def finish_judging(conn) -> list[Judged]:
     """Judging studies with no comparison left, marked done: the update is the claim, so one worker rates each.
     Left means its own, or a judging study's between two runs it reads, which it did not queue again (`judged`).
