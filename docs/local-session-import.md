@@ -480,8 +480,9 @@ the home folder; reflogs turned off; two machines importing one repo.
 
 ## Status
 
-*2026-11-16: steps 1 and 2 are built. The client changes (step 3) are
-next, after deciding where the client lives.*
+*2026-11-16: steps 1 and 2 are built, and imported sessions open their
+turns and record their starts. The client (step 3) moves into this repo:
+plugin-setup's backfill only, served by the control plane.*
 
 ### Step 1: the converter
 
@@ -535,7 +536,6 @@ Open in step 1:
 
 - **Attachments:** only Codex fills the markers (`sha256`). Claude Code, pi
   and OpenCode don't yet. OpenCode's file parts hold data URLs, as Codex's do.
-- **Starts** (`git.start`): piece 7, every harness.
 - **Claude Code:** it stores Bash commands without the model's leading
   `cd <dir> &&`, which needs a decision (undo the stripping, or accept the
   difference for imports). Branches a rewind left aren't marked abandoned
@@ -619,3 +619,29 @@ Open in step 2:
   so there is nothing to check against yet.
 - **The loop parses in the request process.** A large upload's parse holds
   the event loop while it runs.
+
+### Toward studies on imports
+
+- **Openings.** The worker reads a turn's opening from `requests.turn_kind`,
+  and an import has no request rows. `worker._openings` now adds what the
+  document declares (`Document.declared_openings`: `turnKind`), so spans,
+  drafts and study prep see an imported session's turns.
+- **Starts from the transcript** (`start.ts`), in the gateway's order. Claude
+  Code records the git status block it sends as a `session_context`
+  attachment (`attachment.context.gitStatus`), in every session run in a
+  repo here, 2.1.288 to 2.1.325; the import reads the main thread's first,
+  under the gateway's source, `claude_code_git_status`. A Codex rollout's
+  `session_meta.git` gives the full commit, the branch and the remote, under
+  a source of its own, `codex_session_meta` (declared in `model.rs`).
+  Otherwise, and for pi and OpenCode, the working directory alone. The
+  reflog (piece 7) is still the client's.
+- **Diffed** against the captured starts: Claude Code matches in all 108
+  sessions. Codex matches commit and remote in all 44, and differs as
+  expected: the source, a branch only the rollout has, `dirty` only the
+  turn header has, and, once, the folder (the rollout's is where the session
+  ran, below the checkout; the header names the checkout, and `_root` walks
+  up to it either way).
+
+Still open for studies: picking (`router labels` claims turns from
+`requests`), attachments by hash, and a repo for each session where the
+GitHub App doesn't mirror it.

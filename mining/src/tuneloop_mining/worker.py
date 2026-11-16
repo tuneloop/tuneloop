@@ -240,8 +240,7 @@ def snapshot_one(
         if raw is None:
             return finish("dropped", ["the session's document is gone"])
         doc = Document(raw)
-        ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
-        span = doc.span(task.agent_id, task.first_request_id, task.last_request_id, db.openings(conn, task.org_id, ids))
+        span = doc.span(task.agent_id, task.first_request_id, task.last_request_id, _openings(conn, task.org_id, doc))
         started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None) or span.start
         github.sync(task.org_id)
         mirrors = Mirrors(settings.mirror_dir, task.org_id, github.token(task.org_id))
@@ -664,8 +663,10 @@ def draft_one(
 
 
 def _openings(conn, org_id: str, doc: Document) -> set[str]:
+    """The requests that open a turn: the captured ones' rows say (`turn_kind`), and an imported document, which
+    has no rows, says itself (`turnKind`)."""
     ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
-    return db.openings(conn, org_id, ids)
+    return db.openings(conn, org_id, ids) | doc.declared_openings()
 
 
 def _snapshot_of(doc: Document, row: dict, key: str) -> Snapshot:
