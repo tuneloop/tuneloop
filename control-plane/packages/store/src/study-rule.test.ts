@@ -11,8 +11,11 @@ import {
   entryName,
   expandStudy,
   meanSessionCost,
+  routesBySignals,
   ruleOf,
+  sameAsBaseline,
   studyEstimate,
+  usualModel,
   type RoutingBlock,
   type StudyRule,
 } from './study-rule'
@@ -134,6 +137,63 @@ describe('combinations', () => {
       rule({ rules: [{ match: { task_type: ['coding:explore'] }, candidates: [HAIKU] }], default: [OPUS] }),
     )
     expect(configs[0]!.sameAsBase).toBe(false)
+  })
+})
+
+describe('a study of models alone (docs/local-session-import.md, piece 9)', () => {
+  const alone: StudyRule = { rules: [], default: [SONNET, SOL] }
+
+  it('makes a config of each model it tries, which runs as that model, with nothing published to route by', () => {
+    for (const base of [null, BASE]) {
+      const { configs } = expandStudy(base, alone)
+      expect(configs.map((c) => [c.label, c.model])).toEqual([
+        [SONNET, SONNET],
+        [SOL, SOL],
+      ])
+    }
+    expect(
+      expandStudy(BASE, { rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }).configs[0]!.model,
+    ).toBeNull()
+  })
+
+  it('leaves out the baseline’s own model, as a config equal to the base routing is left out', () => {
+    const [sonnet, sol] = expandStudy(null, alone).configs
+    expect([sameAsBaseline(sonnet!, { model: SONNET }), sameAsBaseline(sol!, { model: SONNET })]).toEqual([true, false])
+    const same = expandStudy({ ...BASE, default: [SONNET], rules: [] }, alone).configs[0]!
+    expect([sameAsBaseline(same, { routing: true }), sameAsBaseline(same, { model: OPUS })]).toEqual([true, false])
+  })
+
+  it('routes by signals only with an entry that names one, or the current routing as its baseline', () => {
+    expect(routesBySignals(alone, { model: OPUS })).toBe(false)
+    expect(routesBySignals({ rules: [{ match: {}, candidates: [SONNET] }], default: null }, { model: OPUS })).toBe(
+      false,
+    )
+    expect(
+      routesBySignals({ rules: [{ match: { task_type: [] }, candidates: [SONNET] }], default: null }, { model: OPUS }),
+    ).toBe(false)
+    expect(routesBySignals(alone, { routing: true })).toBe(true)
+    expect(
+      routesBySignals({ rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }, { model: OPUS }),
+    ).toBe(true)
+  })
+})
+
+describe('the model chosen sessions ran on', () => {
+  const offered = [OPUS, OPUS_BEDROCK, SOL, SONNET]
+
+  it('is the offered model most of them first replied with, named as its provider serves it', () => {
+    const sessions = [
+      { models: ['claude-opus-5-5', 'claude-haiku-4-5'] },
+      { models: ['sol'] },
+      { models: ['bedrock/claude-opus-5-5'] },
+    ]
+    expect(usualModel(sessions, offered)).toBe(OPUS)
+  })
+
+  it('is the first chosen session’s on a tie, and none when no session names a model offered', () => {
+    expect(usualModel([{ models: ['sol'] }, { models: ['claude-sonnet-5'] }], offered)).toBe(SOL)
+    expect(usualModel([{ models: ['big-pickle'] }, { models: [] }], offered)).toBeNull()
+    expect(usualModel([], offered)).toBeNull()
   })
 })
 

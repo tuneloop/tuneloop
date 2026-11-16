@@ -13,6 +13,7 @@ import fastifyCookie from '@fastify/cookie'
 import fastifyMultipart from '@fastify/multipart'
 import fastifyStatic from '@fastify/static'
 import type { BlobReader, MasterKey, Validator } from '@tuneloop/cp-config'
+import type { BlobWriter } from '@tuneloop/cp-config/blob-store'
 import {
   DEFAULT_BASE_IMAGE,
   githubClient,
@@ -26,7 +27,10 @@ import { registerConfigRoutes } from './routes/config'
 import { registerDatasetRoutes } from './routes/datasets'
 import { registerTaskRoutes } from './routes/tasks'
 import { registerGithubRoutes } from './routes/github'
+import { registerImportRepoRoutes } from './routes/import-repos'
 import { MAX_UPLOAD_BYTES, registerIngestRoutes } from './routes/ingest'
+import { registerImportClientRoutes } from './routes/import-client'
+import { loadImportClient, type ImportClient } from './import-client'
 import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
@@ -57,6 +61,13 @@ export interface AppDeps {
   configKey?: MasterKey | null
   /** The gateway's blob store, for a frozen task's patch and recorded outputs. Null without a gateway. */
   blobs?: BlobReader | null
+  /**
+   * The blob store itself, written for imported repos' bundles (`routes/import-repos.ts`): `BLOB_S3_BUCKET` or
+   * `ROUTER_BLOB_DIR`, as the gateway has it. Null refuses repos with a 503; sessions still import.
+   */
+  blobWriter?: BlobWriter | null
+  /** The largest repo bundle taken; `MAX_REPO_BUNDLE_BYTES` when absent. */
+  maxRepoBundleBytes?: number
   /** GitHub's API, for connecting an organization's App. A fake in tests. */
   github?: GithubClient
   /**
@@ -66,6 +77,8 @@ export interface AppDeps {
   sandboxProviders?: readonly DeploymentSandboxProvider[]
   /** The image sandboxes start from when an organization names none; ours when absent. */
   defaultBaseImage?: string
+  /** The import client to hand out (`import-client.ts`); the build's when absent, none when null. */
+  importClient?: ImportClient | null
   logLevel?: string
 }
 
@@ -105,6 +118,15 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerKeyRoutes(app, { db: deps.db })
   registerIngestRoutes(app, { db: deps.db })
+  registerImportRepoRoutes(app, {
+    db: deps.db,
+    blobs: deps.blobWriter ?? null,
+    ...(deps.maxRepoBundleBytes ? { maxBundleBytes: deps.maxRepoBundleBytes } : {}),
+  })
+  registerImportClientRoutes(app, {
+    client: deps.importClient === undefined ? loadImportClient() : deps.importClient,
+    publicOrigin,
+  })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })

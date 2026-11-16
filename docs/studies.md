@@ -14,6 +14,11 @@ built under AL-212.
   ([draft-routing-configs.md](draft-routing-configs.md)).
 - **A shorter pipeline.** Runs go session snapshot → harness layer → run.
   Task mining's later stages are not used.
+- **Two paths** (built 2026-11-16: docs/local-session-import.md, piece 9 and
+  Status, step 5). A whole-session study, models to try against a baseline
+  model with no rule entries, runs each model as itself with no draft, needs
+  no signals, classifier or published routing, and is the dialog's first
+  form. A rule with entries, as below, is the advanced path.
 
 ## What a study is
 
@@ -60,6 +65,10 @@ built under AL-212.
   published routing sends them. So the arms of a study differ only where the
   rule says, and a config is what publishing the rule as the whole routing
   would serve.
+- **A config with no entries is its one model** (2026-11-16): it runs as that
+  model, as a one-model baseline does, with no draft, and its identity is
+  `model:<m>`. One equal to a one-model baseline is left out, as one equal to
+  the base is with a current-routing baseline.
 - **Nothing stands behind Everything else.** Its list is the one model, with
   no fallback. A request that model can't serve, such as a long-context turn
   past a small window, fails visibly, as it would if the config were
@@ -163,6 +172,9 @@ Notes:
   one-model baseline of another model, that touches nearly every session.
 - **Labelling spends the organization's classifier** on turns that no request
   labelled before. The study records what it spent.
+- **A study with no draft labels nothing** (2026-11-16): models alone
+  against a one-model baseline. Each session's turns come from its document,
+  every one touched, so its exposure is 1 and nothing is spent.
 - **`build_draft` moves to core** (`crates/gateway/src/reconcile.rs:451`), so
   `router labels` builds a draft's `Routing` exactly as the gateway serves
   it.
@@ -699,8 +711,10 @@ Every query is scoped by organization. Making and cancelling a study need
   - the default run settings (`runOptions`' defaults);
   - how many sessions in the range could be picked, and their mean cost;
   - `planningOf`'s means;
-  - `unready`, a sentence or null: nothing published, no routing, no
-    classifier, no working Mining key, or no sandbox setup (`unreadyFor`).
+  - `unready`, a sentence or null: nothing published, no working Mining key,
+    no sandbox setup, or no repos;
+  - `unreadySignals`, a sentence or null: what routing by signals, or a
+    current-routing baseline, needs besides, a routing and a classifier.
 - **`POST /api/studies`** takes
   `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings}`
   and answers 201 with `{study}`. `base` is the lists a current-routing
@@ -779,7 +793,11 @@ the Benchmarks tab's `SandboxPanel`, to show and edit (AL-259): a study's
 prep runs on its mining model, its judge is drawn from its judges, and every
 prep and run starts a sandbox from it.
 
-**New study dialog:**
+**New study dialog:** it opens on a study of models alone: Models to try, a
+baseline model prefilled from the chosen sessions, the sessions and the run
+settings (docs/local-session-import.md, piece 9). The rule's entries, the
+current-routing baseline and the base routing below are in "Route by
+signals", a section closed beneath them; Everything else is Models to try.
 
 - **Name.**
 - **Rule:** a row per entry, and "+ Add entry". Its help text says each
@@ -1007,7 +1025,9 @@ Where the code decided something this design did not say.
   entry can be removed, so a study can change the default alone.
 - **Readiness** (`unready`, and a 409 on create): something published that
   routes, a classifier, a sandbox setup with the mining model and its key, and
-  an installed GitHub App.
+  its repos: an installed GitHub App, or a repo imported from a developer's
+  machine (docs/local-session-import.md, step 4). A study with no draft asks
+  for neither the routing nor the classifier (`unreadySignals`).
 - **Checked in a browser** against a local control plane, with a stub
   validator and seeded rows: the New study dialog (entries, the default,
   preview, estimate, create), the study page with picked sessions, preps and

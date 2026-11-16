@@ -16,8 +16,9 @@ import { opencode } from './opencode'
 import { pi } from './pi'
 import { blocks, event, toolCall } from './event'
 import { markOpeners } from './openers'
+import { claudeCodeStart, codexStart } from './start'
 import type * as E from './enterprise/core/model'
-import type { AssistantMessage, Document, Event, UserMessage } from './document'
+import type { AssistantMessage, Document, Event, GitStart, UserMessage } from './document'
 
 /** A transcript line, as the harness wrote it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -267,8 +268,21 @@ function conformed(s: E.Session, from: Sources): Pick<Document, 'events' | 'tool
   }
 }
 
+/** Where the session started, from its harness's own record (`start.ts`). */
+function startOf(s: E.Session, from: Sources): GitStart | undefined {
+  switch (s.source) {
+    case 'claude-code':
+      return claudeCodeStart(s.sessionId, from.lines?.values() ?? [], s.project.cwd)
+    case 'codex':
+      return codexStart(from.rollouts?.find((r) => r.id === s.sessionId)?.meta, s.project.cwd)
+    default:
+      return s.project.cwd ? { source: 'working_directory', cwd: s.project.cwd } : undefined
+  }
+}
+
 export function conform(s: E.Session, from: Sources = {}): Document {
   const { events, toolCalls, subagents } = conformed(s, from)
+  const start = startOf(s, from)
   return {
     id: s.id,
     sessionId: s.sessionId,
@@ -282,6 +296,7 @@ export function conform(s: E.Session, from: Sources = {}): Document {
     events,
     toolCalls,
     ...(subagents ? { subagents } : {}),
+    ...(start ? { git: { start } } : {}),
     raw: s.raw,
   }
 }

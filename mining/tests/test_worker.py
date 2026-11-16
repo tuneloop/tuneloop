@@ -92,6 +92,29 @@ def stored(conn, doc):  # noqa: F811
     )
 
 
+def test_an_imported_session_opens_its_turns_where_its_document_says(conn):  # noqa: F811
+    # No request rows: an import names its turns on the developer's messages (`turnKind`).
+    doc = document("a" * 40)
+    doc["events"][0]["turnKind"] = "user"
+    doc["events"][2]["turnKind"] = "subagent"
+    doc["events"].append({"kind": "user", "requestId": "s1-r1", "ts": at(12), "blocks": []})  # joins s1-r1's turn
+    assert worker._openings(conn, "o1", worker.Document(doc)) == {"s1-r1", "s1-r2"}
+    assert worker._openings(conn, "o1", worker.Document(document("a" * 40))) == set()
+
+
+def test_a_study_that_labels_nothing_counts_a_sessions_turns_from_its_document(conn):  # noqa: F811
+    """Models alone against a one-model baseline: picking reads the main thread's turns as prep does, an import's
+    from what its document declares."""
+    seed(conn, sessions=())
+    count = worker.turn_counter(conn)
+    assert count("o1", "s1") == 0, "no document"
+    doc = document("a" * 40)
+    doc["events"][0]["blocks"] = doc["events"][2]["blocks"] = [{"type": "text", "text": "go"}]
+    doc["events"][0]["turnKind"] = doc["events"][2]["turnKind"] = "user"
+    stored(conn, doc)
+    assert count("o1", "s1") == 2
+
+
 class GitHub:
     def sync(self, org):
         pass

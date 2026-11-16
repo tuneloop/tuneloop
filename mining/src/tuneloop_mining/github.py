@@ -186,6 +186,13 @@ def installed(conn) -> list[str]:
     return [org for (org,) in rows]
 
 
+def installed_for(conn, org_id: str) -> bool:
+    """Whether the organization's App is installed. One that has none, or one not installed yet, reaches nothing on
+    GitHub, and its mirrors are its imports alone (docs/local-session-import.md, piece 6)."""
+    row = conn.execute("select 1 from org_github where org_id = %s and installation_id is not null", (org_id,))
+    return row.fetchone() is not None
+
+
 def app_for(conn, key: ConfigKey | None, org_id: str, http: Http = send) -> App:
     """The organization's App (`org_github`), its key opened. Refused while
     it has none, or one not installed: there is nothing it can reach yet."""

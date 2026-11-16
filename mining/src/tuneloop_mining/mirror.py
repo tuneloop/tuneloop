@@ -25,6 +25,15 @@ machines ran to make the history being read. The installation token
 so it is never written into a remote URL, a config file or a process's
 arguments. A partial clone fetches the contents it lacks on later commands
 too, which is why every command carries it.
+
+**Repos imported from a developer's machine** (docs/local-session-import.md, piece 6) come as git bundles the client
+cut from the developer's own clone (`Mirrors.intake`), into the same mirror the App fills, or one of their own where
+there is no App. Each machine's refs go under `IMPORTED<machine>/`: its branches, its remote-tracking branches, and
+the commits its reflogs named that no ref reaches (`kept/`). No fetch from GitHub prunes them, and no later bundle
+does either, since an older session had a branch deleted since. A bundle carries every file its commits reach, so an
+imported mirror lacks nothing; one the App joins later (`Mirrors.open`) takes GitHub's history as a partial clone's.
+A mirror is named by its remote (`repo_of_remote`): `owner/name` on GitHub, as the App names it, `host/path`
+elsewhere, and `local/<machine>/<folder>` for a repo with no remote, laid out as `<root>/<org>/<name>.git`.
 """
 
 from __future__ import annotations
@@ -57,15 +66,57 @@ FILL_S = 90 * 86400
 FILLED = "tuneloop-filled.json"
 
 
+# Under a mirror, each machine's imported refs (`Mirrors.intake`): IMPORTED<machine>/heads/*, /remotes/origin/*, /kept/*.
+IMPORTED = "refs/imported/"
+# Where a developer's ref goes under its machine's IMPORTED, by the namespace it had there.
+_IMPORTED_AS = {"refs/heads/": "heads/", "refs/remotes/origin/": "remotes/origin/", "refs/tuneloop/kept/": "kept/"}
+# In a mirror's git dir: the bundles it has taken (`Mirrors.intake`), by id.
+TAKEN = "tuneloop-bundles.json"
+
+# A remote as a URL (`https://`, `ssh://`, `git://`; a user and a port are no part of the name), or scp-like
+# (`[user@]host:path`, as git also prints a push's `To github.com:owner/name.git`). A local path is no remote.
+_URL_REMOTE = re.compile(
+    r"^(?:ssh|git|https?|git\+ssh|ssh\+git)://(?:[^@/\s]+@)?(?P<host>[A-Za-z0-9_.-]+)(?::\d+)?/(?P<path>.+)$", re.I
+)
+_SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[A-Za-z0-9_.-]+):(?!/)(?P<path>.+)$")
+# One segment of a mirror's name: no folder above it, and nothing `all` would take for a mirror or a clone of one.
+_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
 def repo_of_remote(remote: str | None) -> str | None:
-    """`owner/name` from a GitHub remote in any of its forms (an ssh one also as `git push` prints it, no `git@`)."""
+    """The name of the mirror a remote's repo is in: `owner/name` on GitHub, as the App names it, else `host/path`
+    (the host lowercased). None for a local path, or a name that can't be a folder under the mirrors. The control
+    plane names imported repos by the same rule (`repoOfRemote`): both test against
+    mining/tests/fixtures/remote-names.json."""
     if not remote:
         return None
-    m = re.match(
-        r"^(?:(?:git@)?github\.com:|ssh://git@github\.com/|https?://(?:[^@/]+@)?github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$",
-        remote.strip(),
+    r = remote.strip()
+    m = _URL_REMOTE.match(r) or (None if "://" in r else _SCP_REMOTE.match(r))
+    if not m:
+        return None
+    path = re.sub(r"\.git$", "", m.group("path").strip("/")).strip("/")
+    host = m.group("host").lower()
+    name = path if host == "github.com" else f"{host}/{path}"
+    return name if valid_name(name) else None
+
+
+def valid_name(name: str) -> bool:
+    """Whether `name` can be a mirror's: segments that stay below the mirrors' folder, none of them a git dir."""
+    parts = name.split("/")
+    return len(parts) >= 2 and all(
+        _SEGMENT.match(p) and p not in (".", "..") and not p.endswith((".git", ".cloning")) for p in parts
     )
-    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def remote_url(name: str) -> str | None:
+    """Where a checkout's `origin` points for the mirror `name` (never reached: a sandbox has no network). None for a
+    repo with no remote (`local/<machine>/<folder>`): its checkout has none either."""
+    parts = name.split("/")
+    if parts[0] == "local" and len(parts) == 3:
+        return None
+    if len(parts) == 2 and "." not in parts[0]:
+        return f"https://github.com/{name}.git"
+    return f"https://{name}.git"
 
 
 class Mirror:
@@ -114,22 +165,52 @@ class Mirror:
 
     def branches(self, at: float | None = None) -> dict[str, str]:
         """{branch: its ref}: each branch GitHub has; each one a sync saw that GitHub has deleted since (under
-        SEEN); and each one GitHub deleted before any sync saw it, at the head of the pull request that had it
-        (`recovered`; of several, the one `pull_at` picks for the time `at`). Of one name, a branch GitHub has wins,
-        then a sync's record, then a pull request's. A recovered name a checkout can't hold beside one already here
-        (`fix` beside `fix/x`, or the reverse) is left out, as `remember_branches` drops such a record: of two
-        recovered, the one whose pull request closed later stays."""
+        SEEN); each one a developer's machine sent (`IMPORTED`), its remote-tracking branch (what its checkout's
+        `origin/<name>` was) before its own; and each one GitHub deleted before any sync saw it, at the head of the
+        pull request that had it (`recovered`; of several, the one `pull_at` picks for the time `at`). Of one name, a
+        branch GitHub has wins, then a sync's record, then an import's (of two machines, the first by id), then a
+        pull request's. A name a checkout can't hold beside one already here (`fix` beside `fix/x`, or the reverse)
+        is left out, as `remember_branches` drops such a record: of two recovered, the one whose pull request closed
+        later stays."""
         out: dict[str, str] = {}
-        for ref in self.git("for-each-ref", "--format=%(refname)", "refs/heads", SEEN.rstrip("/")).split():
+        tracked: dict[str, str] = {}
+        own: dict[str, str] = {}
+        refs = self.git("for-each-ref", "--format=%(refname)", "refs/heads", SEEN.rstrip("/"), IMPORTED.rstrip("/"))
+        for ref in refs.split():
             if ref.startswith("refs/heads/"):
                 out[ref.removeprefix("refs/heads/")] = ref
-            else:
+            elif ref.startswith(SEEN):
                 out.setdefault(ref.removeprefix(SEEN), ref)
+            else:
+                _, _, kind = ref.removeprefix(IMPORTED).partition("/")
+                if kind.startswith("remotes/origin/"):
+                    tracked.setdefault(kind.removeprefix("remotes/origin/"), ref)
+                elif kind.startswith("heads/"):
+                    own.setdefault(kind.removeprefix("heads/"), ref)
+
+        def clash(name: str) -> bool:
+            return any(name == n or n.startswith(name + "/") or name.startswith(n + "/") for n in out)
+
+        for name, ref in [*tracked.items(), *own.items()]:
+            if name != "HEAD" and not clash(name):
+                out[name] = ref
         last_closed = lambda pulls: max(math.inf if c is None else c for _, c in pulls)  # noqa: E731
         for name, pulls in sorted(self.recovered().items(), key=lambda kv: (-last_closed(kv[1]), kv[0])):
-            if not any(name == n or n.startswith(name + "/") or name.startswith(n + "/") for n in out):
+            if not clash(name):
                 out[name] = f"refs/pull/{pull_at(pulls, at)}/head"
         return out
+
+    def has_origin(self) -> bool:
+        """Whether the App fills it: an imported repo's mirror has no remote until the App reaches the repo."""
+        return "origin" in self.git("remote").split()
+
+    def taken(self) -> list[str]:
+        """The bundles it has taken (`Mirrors.intake`), by id, oldest first."""
+        try:
+            record = json.loads((self.path / TAKEN).read_text())
+        except (OSError, ValueError):
+            return []
+        return [b for b in record if isinstance(b, str)] if isinstance(record, list) else []
 
     def branch_ref(self, branch: str, at: float | None = None) -> str:
         """The ref to read `branch` at (as `branches` picks it for `at`), else the name as given."""
@@ -274,6 +355,10 @@ class MirrorError(Exception):
     """A git command a mirror needed failed."""
 
 
+class MissingHistory(MirrorError):
+    """A bundle builds on commits the mirror lacks: an earlier bundle it never took, or a mirror lost since."""
+
+
 class Mirrors:
     """An organization's mirrors, laid out by `open`."""
 
@@ -281,12 +366,22 @@ class Mirrors:
         self.root, self.org, self.token = Path(root), org, token
 
     def all(self) -> list[Mirror]:
+        """Every mirror here, by name: each `<name>.git` folder below the organization's, at any depth (`owner/name`,
+        `host/group/sub/name`), and none being made (`.cloning`)."""
         base = self.root / self.org
-        return [
-            Mirror(p, f"{p.parent.name}/{p.name.removesuffix('.git')}", self.token)
-            for p in sorted(base.glob("*/*.git"))
-            if p.is_dir()
-        ]
+        out = []
+        for here, folders, _ in os.walk(base):
+            folders.sort()
+            for f in folders:
+                if f.endswith(".git"):
+                    path = Path(here) / f
+                    out.append(Mirror(path, path.relative_to(base).as_posix().removesuffix(".git"), self.token))
+            folders[:] = [f for f in folders if not f.endswith((".git", ".cloning"))]
+        return sorted(out, key=lambda m: m.name)
+
+    def at(self, name: str) -> Mirror:
+        """The mirror `name` has, or would have: where `open` and `intake` lay it out."""
+        return Mirror(self.root / self.org / f"{name}.git", name, self.token)
 
     def named(self, full_name: str | None) -> Mirror | None:
         return next((m for m in self.all() if full_name and m.name.lower() == full_name.lower()), None)
@@ -303,8 +398,11 @@ class Mirrors:
         is. `full_name` is `owner/name`; `url` is what to clone."""
         mirror = Mirror(self.root / self.org / f"{full_name}.git", full_name, self.token)
         if (mirror.path / "HEAD").exists():
-            # The URL again, in case the repo was renamed or moved since.
-            mirror.must("remote", "set-url", "origin", url, what="point the mirror at its repo")
+            if mirror.has_origin():
+                # The URL again, in case the repo was renamed or moved since.
+                mirror.must("remote", "set-url", "origin", url, what="point the mirror at its repo")
+            else:
+                _adopt(mirror, url)  # an import made it: GitHub's history comes as a partial clone's
             _fetch_what_github_serves(mirror)  # a mirror cloned before SEEN fetched `+refs/*:refs/*`
             mirror.remember_branches()
             mirror.must("fetch", "--prune", "--quiet", "origin", what="fetch the mirror")
@@ -326,6 +424,54 @@ class Mirrors:
             )
             _fetch_what_github_serves(partial)
             partial.path.rename(mirror.path)
+        return mirror
+
+    def intake(
+        self,
+        name: str,
+        bundle: Path | str | None,
+        machine: str,
+        refs: dict[str, str],
+        shallow: list[str] = (),
+        default_branch: str | None = None,
+        bundle_id: str | None = None,
+    ) -> Mirror:
+        """Take what a developer's machine sent of a repo into the repo's mirror, made if it isn't here: a git bundle
+        the client cut from the developer's clone (None: nothing was new), and its refs as the developer had them
+        (`refs/heads/*`, `refs/remotes/origin/*`, `refs/tuneloop/kept/*`), which go under IMPORTED<machine>/ and
+        are never pruned, since an older session had a branch deleted since. `shallow`: the shallow list of the
+        clone it came from, without which git won't take a shallow clone's bundle; a mark goes once the mirror
+        holds what lies behind it. A mirror with no remote takes the developer's default branch as its HEAD; the
+        App's sets its own. `bundle_id` is recorded as taken (`Mirror.taken`).
+
+        Raises MissingHistory when the bundle builds on commits the mirror lacks, and MirrorError for anything
+        else; a mirror the bundle would have made is then not made."""
+        if not valid_name(name):
+            raise MirrorError(f"{name!r} can't name a mirror")
+        if not re.fullmatch(r"[0-9a-f]{12,64}", machine or ""):
+            raise MirrorError(f"{machine!r} can't name a machine")
+        mirror = Mirror(self.root / self.org / f"{name}.git", name, self.token)
+        fresh = not (mirror.path / "HEAD").exists()
+        into = Mirror(mirror.path.with_name(mirror.path.name + ".cloning"), name, self.token) if fresh else mirror
+        if fresh:
+            # Made beside its place and moved in whole, as `open` clones one.
+            shutil.rmtree(into.path, ignore_errors=True)
+            into.path.parent.mkdir(parents=True, exist_ok=True)
+            into.must("init", "-q", "--bare", str(into.path), what="make the mirror", cwd=into.path.parent)
+        try:
+            _take(into, bundle, f"{IMPORTED}{machine}/", refs, list(shallow))
+            if default_branch and not into.has_origin() and _SEGMENT.match(default_branch.replace("/", "")):
+                into.must("symbolic-ref", "HEAD", f"refs/heads/{default_branch}", what="set the default branch")
+            if bundle_id:
+                partial = into.path / f"{TAKEN}.writing"
+                partial.write_text(json.dumps([*[b for b in into.taken() if b != bundle_id], bundle_id]))
+                os.replace(partial, into.path / TAKEN)
+        except BaseException:
+            if fresh:
+                shutil.rmtree(into.path, ignore_errors=True)
+            raise
+        if fresh:
+            into.path.rename(mirror.path)
         return mirror
 
     def sync(self, repos, pulls: Callable[[str, float], list[Pull]] | None = None) -> list[tuple]:
@@ -380,3 +526,85 @@ def _fetch_what_github_serves(mirror: Mirror) -> None:
     mirror.must("config", "--replace-all", "remote.origin.fetch", REFSPECS[0], what="narrow the mirror's fetch")
     for spec in REFSPECS[1:]:
         mirror.must("config", "--add", "remote.origin.fetch", spec, what="narrow the mirror's fetch")
+
+
+def _adopt(mirror: Mirror, url: str) -> None:
+    """An imported repo's mirror, taking the App now that it reaches the repo: `origin` at GitHub, as a partial
+    clone's (`clone --filter=blob:none` sets the same), so GitHub's history comes as commits and trees alone."""
+    for key, value in [
+        ("core.repositoryformatversion", "1"),
+        ("remote.origin.url", url),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("extensions.partialClone", "origin"),
+    ]:
+        mirror.must("config", key, value, what="point the mirror at its repo")
+
+
+def _take(mirror: Mirror, bundle: Path | str | None, under: str, refs: dict[str, str], shallow: list[str]) -> None:
+    if shallow:
+        held = (mirror.path / "shallow").read_text().split() if (mirror.path / "shallow").exists() else []
+        wanted = sorted({*held, *(s for s in shallow if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", s))})
+        (mirror.path / "shallow").write_text("".join(f"{s}\n" for s in wanted))
+    if bundle is not None:
+        verified = mirror.run("bundle", "verify", str(bundle))  # `-q` drops the reason too
+        if verified.returncode:
+            if "lacks these prerequisite" in verified.stderr:
+                raise MissingHistory(f"the bundle builds on commits the mirror lacks: {verified.stderr.strip()[-300:]}")
+            raise MirrorError(f"git could not read the bundle: {verified.stderr.strip()[-300:]}")
+        specs = [f"+{ns}*:{under}{as_}*" for ns, as_ in _IMPORTED_AS.items()]
+        # The maintenance a fetch starts runs before it returns, not detached (git 2.47 on detaches it by default): a
+        # mirror being made is moved into place next, and nothing may still be writing it then.
+        mirror.must(
+            *("-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"),
+            *("fetch", "-q", "--no-tags", "--no-write-fetch-head", str(bundle), *specs),
+            what="fetch the bundle",
+        )
+    # The refs as the developer had them: a bundle leaves out a ref at a commit the mirror already held, and with
+    # nothing new there is no bundle at all.
+    moves = []
+    for ref, sha in sorted(refs.items()):
+        ns = next((ns for ns in _IMPORTED_AS if ref.startswith(ns)), None)
+        rest = ref[len(ns) :] if ns else ""
+        if not ns or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha or "") or not _ref_name(rest):
+            continue
+        moves.append((f"{under}{_IMPORTED_AS[ns]}{rest}", sha))
+    if moves:
+        held = mirror.run("cat-file", "--batch-check", input="".join(f"{sha}^{{commit}}\n" for _, sha in moves))
+        present = [not line.endswith("missing") for line in held.stdout.splitlines()]
+        script = "".join(f"update {ref} {sha}\n" for (ref, sha), ok in zip(moves, present) if ok)
+        if script:
+            mirror.must("update-ref", "--stdin", input=script, what="move the imported branches")
+    _unshallow_what_is_held(mirror)
+
+
+def _ref_name(rest: str) -> bool:
+    """A branch's name as `update-ref` takes one, conservatively: a fetch took any other from the bundle itself."""
+    return bool(
+        re.fullmatch(r"[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*", rest)
+        and ".." not in rest
+        and "@{" not in rest
+        and not rest.endswith((".lock", "."))
+        and not any(p.startswith(".") for p in rest.split("/"))
+    )
+
+
+def _unshallow_what_is_held(mirror: Mirror) -> None:
+    """Each shallow mark whose commit's parents the mirror now holds (another machine's full clone sent them, or
+    GitHub's) goes, so the mirror's history reaches as far as anyone's does."""
+    path = mirror.path / "shallow"
+    if not path.exists():
+        return
+    marks = path.read_text().split()
+    keep = []
+    for sha in marks:
+        raw = mirror.run("cat-file", "commit", sha).stdout
+        parents = [line.split()[1] for line in raw.split("\n\n", 1)[0].splitlines() if line.startswith("parent ")]
+        listed = mirror.run("cat-file", "--batch-check", input="".join(f"{p}\n" for p in parents)).stdout
+        if not parents or any(line.endswith("missing") for line in listed.splitlines()):
+            keep.append(sha)
+    if keep != marks:
+        if keep:
+            path.write_text("".join(f"{s}\n" for s in keep))
+        else:
+            path.unlink()

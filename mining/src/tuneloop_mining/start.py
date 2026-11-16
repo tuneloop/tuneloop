@@ -8,7 +8,8 @@ says which of the organization's repos it is or where the repo's root is. This
 resolves it:
 
   repo     a header's remote, else the mirror that holds the commit, else the
-           mirror whose name the working directory carries
+           mirror whose name the working directory carries; a mirror is the
+           GitHub App's or an import's (`mirror.py`)
   commit   the full hash; with a working directory alone, the default branch
            where it stood when the session started (`guessed`), which the
            planner's anchors then check against what the session read
@@ -103,12 +104,12 @@ def _repo_and_commit(start: dict, cwd: str, mirrors: Mirrors, started: float) ->
     if mirror is None:
         # The working directory's folders, deepest first, against the mirrors' names.
         names = [p for p in reversed(cwd.strip("/").split("/")) if p]
-        mirror = next(
-            (m for name in names for m in mirrors.all() if m.name.split("/")[1].lower() == name.lower()), None
-        )
+        held = mirrors.all()
+        mirror = next((m for name in names for m in held if _last(m.name) == name.lower()), None)
     if mirror is None:
         raise StartError(
-            f"no mirrored repo holds {cwd}{f' at {rev}' if rev else ''}: is it installed on the GitHub App?"
+            f"no mirrored repo holds {cwd}{f' at {rev}' if rev else ''}: "
+            "import it from the Import tab, or install the GitHub App on it"
         )
     if rev:
         full = mirror.full_sha(rev)
@@ -429,9 +430,15 @@ def _repo_folder(path: str, home: str | None, mirrors: Mirrors) -> tuple[str, li
     parts = path[len(top) :].strip("/").split("/")
     for n in range(1, len(parts) + 1):
         name = parts[n - 1].lower()
-        if held := [m for m in mirrors.all() if m.name.split("/")[1].lower() == name]:
+        if held := [m for m in mirrors.all() if _last(m.name) == name]:
             return f"{top}/{'/'.join(parts[:n])}", held
     return None
+
+
+def _last(name: str) -> str:
+    """A mirror's repo as a folder would be named for it: its name's last part (`router` of `acme/router`, of
+    `gitlab.com/group/router`, of `local/<machine>/router`), lowercased."""
+    return name.rsplit("/", 1)[-1].lower()
 
 
 def _held(mirror: Mirror, commit: str, rels: list[str]) -> int:

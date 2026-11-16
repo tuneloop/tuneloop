@@ -14,6 +14,7 @@ import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Keys } from '@/pages/Keys'
 import { Gateway } from '@/pages/Gateway'
+import { Import } from '@/pages/Import'
 import { Benchmarks } from '@/pages/Benchmarks'
 import { BenchmarksV2 } from '@/pages/BenchmarksV2'
 import { GithubInstalled } from '@/pages/GithubInstalled'
@@ -32,6 +33,8 @@ const TABS = [
   { path: '/gateway', label: 'Gateway' },
   { path: '/usage', label: 'Usage' },
   { path: '/sessions', label: 'Sessions' },
+  // Sessions from a developer's machine, for a deployment the gateway hasn't seen them through.
+  { path: '/import', label: 'Import' },
   // Owners and admins only, as the server decides: a dataset is mined from
   // everyone's sessions.
   { path: '/benchmarks', label: 'Benchmarks', admins: true },
@@ -138,6 +141,8 @@ export function App() {
           <Usage />
         ) : tab === '/sessions' ? (
           <Sessions />
+        ) : tab === '/import' ? (
+          <Import canStudy={me.user.role !== 'member'} />
         ) : tab === '/benchmarks' ? (
           <Benchmarks />
         ) : tab === '/benchmarks-v2' ? (

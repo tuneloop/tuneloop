@@ -25,7 +25,7 @@ export { parseBundle, type SessionBundle }
  * The import's version: what the parse loop compares each stored upload against. Bump it with any change to what a
  * transcript becomes, and every upload is parsed again.
  */
-export const IMPORT_VERSION = 1
+export const IMPORT_VERSION = 3 // 2: `git.start` from the transcript; 3: priced at the gateway's table
 
 /** The formats an upload may name, and the harness each one is. */
 export const FORMATS = {

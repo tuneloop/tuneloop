@@ -24,6 +24,10 @@ class Blobs(Protocol):
 
     def get(self, ref: str) -> bytes: ...
 
+    def save(self, ref: str, path: Path) -> None:
+        """The blob's bytes, decompressed into `path` as they stream: for one too big to hold (a repo's bundle)."""
+        ...
+
 
 def _compress(data: bytes) -> bytes:
     return zstandard.ZstdCompressor(level=3).compress(data)
@@ -32,6 +36,13 @@ def _compress(data: bytes) -> bytes:
 def _decompress(frame: bytes) -> bytes:
     # A stream read: the gateway's frames don't record their size.
     return zstandard.ZstdDecompressor().stream_reader(frame).read()
+
+
+def _decompress_into(frame, path: Path) -> None:
+    part = Path(path).with_name(Path(path).name + ".part")
+    with open(part, "wb") as out:
+        zstandard.ZstdDecompressor().copy_stream(frame, out)
+    part.replace(path)
 
 
 def s3_key(prefix: str, ref: str) -> str:
@@ -58,6 +69,10 @@ class LocalBlobs:
     def get(self, ref: str) -> bytes:
         return _decompress(self._path(ref).read_bytes())
 
+    def save(self, ref: str, path: Path) -> None:
+        with open(self._path(ref), "rb") as frame:
+            _decompress_into(frame, path)
+
 
 class S3Blobs:
     def __init__(self, bucket: str, prefix: str = "blobs", client=None):
@@ -78,6 +93,9 @@ class S3Blobs:
     def get(self, ref: str) -> bytes:
         body = self.client.get_object(Bucket=self.bucket, Key=s3_key(self.prefix, ref))["Body"].read()
         return _decompress(body)
+
+    def save(self, ref: str, path: Path) -> None:
+        _decompress_into(self.client.get_object(Bucket=self.bucket, Key=s3_key(self.prefix, ref))["Body"], path)
 
 
 def from_env() -> Blobs:

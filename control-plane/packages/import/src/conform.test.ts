@@ -346,6 +346,61 @@ describe('a Claude Code transcript, conformed', () => {
     expect(opener.ts).toBe(main(d).find((e) => e.uuid === 'u2')!.ts)
   })
 
+  /** Claude Code's context for the session, as it records it once the session starts: its git status block. */
+  const context = (uuid: string, gitStatus: string | undefined, extra: Record<string, unknown> = {}) => ({
+    type: 'attachment',
+    uuid,
+    parentUuid: 'u1',
+    timestamp: at(),
+    sessionId: SESSION,
+    cwd: '/r',
+    isSidechain: false,
+    attachment: { type: 'session_context', context: { ...(gitStatus ? { gitStatus } : {}), userEmail: 'd@x' } },
+    ...extra,
+  })
+  const status = (branch: string, head: string, changed: string[]) =>
+    [
+      'This is the git status at the start of the conversation.',
+      `Current branch: ${branch}`,
+      '',
+      'Main branch (you will usually use this for PRs): main',
+      '',
+      'Git user: D',
+      '',
+      'Status:',
+      ...(changed.length ? changed : ['(clean)']),
+      '',
+      'Recent commits:',
+      `${head} the latest`,
+      '0000001 an older one',
+    ].join('\n')
+
+  it("starts where Claude Code's git status block says, the first on the main thread", async () => {
+    const d = await one(
+      session([
+        { ...turn[0], cwd: '/r' },
+        context('x1', status('feat', 'abc1234', [' M src/a.py', 'R  old.py -> new.py', '?? notes.md'])),
+        ...turn.slice(1),
+        context('x2', status('later', 'def5678', [])),
+      ]),
+    )
+    expect(d.git?.start).toEqual({
+      source: 'claude_code_git_status',
+      cwd: '/r',
+      branch: 'feat',
+      commit: 'abc1234',
+      dirty: true,
+      dirtyFiles: ['src/a.py', 'new.py', 'notes.md'],
+    })
+  })
+
+  it('starts at the working directory alone when Claude Code saw no repo', async () => {
+    const d = await one(
+      session([{ ...turn[0], cwd: '/scratch' }, context('x1', undefined, { cwd: '/scratch' }), ...turn.slice(1)]),
+    )
+    expect(d.git?.start).toEqual({ source: 'working_directory', cwd: '/scratch' })
+  })
+
   it("keeps no subagent's hand-back, which the model reads as its spawning call's result instead", async () => {
     const report = '<agent-message from="a1">\n[Subagent hand-back] The final report.\n</agent-message>'
     const d = await one(session(working(queued('q1', 'u2', report, { kind: 'peer', from: 'a1', handback: true }))))

@@ -76,7 +76,9 @@ export interface SubagentMeta {
   toolUseId?: string
 }
 
-export type GitSource = 'tuneloop_header' | 'codex_header' | 'claude_code_git_status' | 'working_directory'
+/** `codex_session_meta` is an import's: a Codex rollout's own record of its checkout (`session_meta.git`). */
+export type GitSource =
+  'tuneloop_header' | 'codex_header' | 'codex_session_meta' | 'claude_code_git_status' | 'working_directory'
 
 export interface GitStart {
   source: GitSource
