@@ -107,9 +107,11 @@ def close(conn, boot: int = routing.BOOT) -> dict[str, list[tuple[str, str]]]:
         queue(conn, run)
         moved["judging"].append((run.org_id, run.id))
     for run in db.finish_judging(conn):  # done first, then rated: a worker that dies between leaves the last ratings
+        db.reprice(conn, run)  # the costs it is rated on, whole once judging is over
         rate(conn, run, boot=boot)
         moved["done"].append((run.org_id, run.id))
     for run in db.rate_cancelled(conn):
+        db.reprice(conn, run)
         rate(conn, run, boot=boot)
         moved["rated"].append((run.org_id, run.id))
     return moved

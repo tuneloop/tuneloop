@@ -10,7 +10,7 @@ import psycopg
 import pytest
 
 from test_replay_cell import URL, Blobs, conn  # noqa: F401  (conn: the schema fixture)
-from test_replay_judging import Judge, JudgeSandbox
+from test_replay_judging import Judge, JudgeSandbox, captured
 from tuneloop_mining.replay import attachments, pairwise
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db, judge, judging, prep
@@ -213,6 +213,29 @@ def test_a_study_with_nothing_to_compare_is_rated_and_done_at_once(conn):  # noq
     conn.execute("update study_runs set status = 'error', score = null where config_id = 'std_1-c'")
     assert judging.close(conn) == {"judging": [("o1", "std_1")], "done": [("o1", "std_1")]}
     assert conn.execute("select status from studies").fetchone() == ("done",)
+
+
+def test_once_a_study_is_done_its_runs_and_comparisons_are_costed_again_from_what_capture_holds(conn):  # noqa: F811
+    """As a replay run's are (AL-263): each wrote its cost as it finished, while capture could still be writing."""
+    seed(conn, Blobs(), configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    judging.close(conn)
+    first, *others = [r[0] for r in conn.execute("select id from study_comparisons order by id").fetchall()]
+    conn.execute("update study_comparisons set status = 'ok', preference = 'A_clearly', cost_usd = 0.1")
+    for rid, part, cost in [
+        ("q1", "srun_s1_b/agent-1", 0.5),
+        ("q2", "srun_s1_b/grader", 0.25),
+        ("q3", "srun_s1_b/simulator", 0.125),
+        ("q4", f"{first}/judge", 0.375),
+    ]:
+        captured(conn, rid, part, cost)
+    assert judging.close(conn, boot=50)["done"] == [("o1", "std_1")]
+    costs = conn.execute("select id, agent_cost_usd, grade_cost_usd, replay_cost_usd from study_runs order by id")
+    assert [(i, *(None if c is None else float(c) for c in cs)) for i, *cs in costs.fetchall()] == [
+        ("srun_s1_b", 0.5, 0.25, 0.125),
+        ("srun_s1_c", 1.5, None, None),  # capture holds none of its calls: what it wrote stands
+    ]
+    judged = dict(conn.execute("select id, cost_usd from study_comparisons").fetchall())
+    assert {i: float(c) for i, c in judged.items()} == {first: 0.375, **{i: 0.1 for i in others}}
 
 
 def test_a_run_a_study_reuses_is_judged_against_its_own_candidate_and_rated_in_its_own_pool(conn):  # noqa: F811

@@ -198,6 +198,47 @@ def test_a_run_cancelled_while_judging_is_rated_with_what_it_judged_once_its_run
     assert conn.execute("select status from replay_runs").fetchone() == ("cancelled",)
 
 
+def captured(conn, rid: str, part: str, cost: float) -> None:
+    """One call in the gateway's capture, tagged `part` and priced at `cost`."""
+    conn.execute(
+        "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+        "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+        "cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
+        "'gateway', 1, 1, %s, %s)",
+        (rid, cost, json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})),
+    )
+
+
+def test_once_a_run_is_done_its_costs_are_read_again_from_what_capture_holds(conn):  # noqa: F811
+    """A cell reads its costs as it finishes, and a comparison as it does, while capture can still be writing their
+    last calls (AL-263). Once the run is done, each is costed again from capture, before its pools are rated."""
+    blobs = Blobs()
+    kept = seed(conn, blobs, tasks=("tr-1",), judges=("bedrock/judge-a",))
+    run_with(conn, "run_1", [OPUS, HAIKU], ["tr-1"], kept, {})
+    judging.close(conn, boot=20)
+    opus, haiku = (f"run_1-tr-1-{m.split('-')[-3]}" for m in (OPUS, HAIKU))
+    (cmp,) = [r[0] for r in conn.execute("select id from replay_comparisons").fetchall()]
+    conn.execute("update replay_comparisons set status = 'ok', preference = 'A_slightly', cost_usd = 0.1")
+    for rid, part, cost in [
+        ("q1", f"{opus}/agent-1", 0.5),
+        ("q2", f"{opus}/agent-2", 0.25),
+        ("q3", f"{opus}/grader", 0.125),  # written after the cell finished
+        ("q4", f"{opus}/simulator", 0.0625),
+        ("q5", f"{opus}/environment", 0.0625),
+        ("q6", f"{cmp}/judge", 0.375),
+    ]:
+        captured(conn, rid, part, cost)
+    assert judging.close(conn, boot=20)["done"] == [("o1", "run_1")]
+    costs = conn.execute(
+        "select id, agent_cost_usd, grade_cost_usd, replay_cost_usd from replay_cells order by id"
+    ).fetchall()
+    assert [(i, *(None if c is None else float(c) for c in cs)) for i, *cs in costs] == [
+        (haiku, 0.2, None, None),  # capture holds none of its calls: what it wrote stands
+        (opus, 0.75, 0.125, 0.125),
+    ]
+    assert float(conn.execute("select cost_usd from replay_comparisons").fetchone()[0]) == 0.375
+
+
 def test_a_cancelled_runs_comparison_whose_worker_stopped_answering_ends_and_does_not_hold_its_rating(conn):  # noqa: F811
     blobs = Blobs()
     kept = seed(conn, blobs, tasks=("tr-1",))

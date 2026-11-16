@@ -579,8 +579,16 @@ Mining key, tagged with the cell. When the agent runs are done:
   it runs `router labels`. It writes the document out gzipped and stores
   nothing, so it takes no claim from the workers that rebuild sessions for
   good.
-- The worker first checks that capture holds every agent run's requests,
-  counted by header. If any are missing, the cell is left ungraded.
+- The session is the one the harness reported, as its own output names it
+  (`harness.py`'s `parse`); the gateway keeps it by the same id. It is never
+  looked up in capture by the cell's header, which no index holds (AL-263).
+- Capture writes behind the calls, so the worker rebuilds until the document
+  holds every agent run, the last one ending in the reply the harness
+  printed (`simulator.holds_runs`), a few tries a few seconds apart
+  (`cell.TRANSCRIPT_TRIES`). If it never does, the cell is graded on what
+  capture held, and its detail says so (`capture_behind`). The simulated
+  user's view of the re-run is rebuilt the same way after each agent run
+  (`cell.RERUN_TRIES`), and falls back to the replies the harness printed.
 - From that document come the conversation the grader reads
   (`conversation.txt`), the tool trace with the environment's answers
   (`environment.txt`), and the result page's Replay timeline.
@@ -733,9 +741,14 @@ over `requests` on the Mining key, by header:
 - **Run spend:** its cells plus its comparisons.
 - **Dataset spend:** mining plus its runs.
 
-Costs are written onto the cell when it finishes, and once more after capture
-settles, since the capture writer is asynchronous. Capture drops records when
-its queue fills (session-analytics open decision 7), so a cost can come out
+Costs are read as capture holds them, without waiting for it: the support
+spend after each agent run (for its ceiling), a cell's costs when it
+finishes, a comparison's when it does. The capture writer is asynchronous,
+so each can miss its last calls. Once a run is done (or rated cancelled),
+after judging, its cells and comparisons are costed again from capture in
+one read (`db.reprice`), before its pools are rated; a study's own runs and
+comparisons the same way when it is done. Capture drops records when its
+queue fills (session-analytics open decision 7), so a cost can still come out
 low. Sandbox compute isn't counted, as in enterprise.
 
 **Replay traffic isn't a developer's sessions.** Every call a run makes

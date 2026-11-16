@@ -203,6 +203,28 @@ def render_runs(candidate: dict, sent: list[str], brief: bool = False) -> list[s
     return out
 
 
+def holds_runs(candidate: dict, runs: int, reply: str) -> bool:
+    """Whether the candidate's session, as rebuilt from capture, holds its `runs` agent runs whole: a message on
+    its main thread for each, and the last run's text holding `reply`, the reply the harness printed (or the start
+    of it, as a run keeps it), spacing aside. Capture writes behind the calls, so a rebuild made as a run ends can
+    lack its last call. A run that printed no reply (cut off) is held by its message alone."""
+    events = _main(candidate)
+    starts = [i for i, e in enumerate(events) if is_real_user_event(e)]
+    if len(starts) != runs:
+        return False
+    want = "".join(reply.split())
+    if not want or not starts:
+        return True
+    said = "".join(
+        "".join(str(b.get("text") or "").split())
+        for e in events[starts[-1] + 1 :]
+        if e.get("kind") == "assistant"
+        for b in e.get("blocks") or []
+        if isinstance(b, dict) and b.get("type") == "text"
+    )
+    return want in said
+
+
 WAITING = {
     "name": "waiting",
     "description": "Whether the agent is waiting on its user.",

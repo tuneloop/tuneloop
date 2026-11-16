@@ -291,6 +291,22 @@ def test_the_rerun_is_one_text_per_agent_run_from_the_candidates_own_session():
     assert runs[1] == f"USER: {sent[1]}\n\nCANDIDATE: Done."
 
 
+def test_a_rebuild_holds_the_runs_once_the_last_ends_in_the_reply_the_harness_printed():
+    """Capture writes behind the calls (AL-263): a session rebuilt as a run ends can hold every message sent and
+    not yet the run's last call, so the reply the harness printed says whether the rebuild has caught up."""
+    looking = agent(
+        {"type": "text", "text": "Looking."},
+        {"type": "tool_use", "id": "c1", "name": "shell", "input": {"command": ["ls"]}},
+    )
+    behind = {"events": [user("add a parser"), agent({"type": "text", "text": "Two ways."}), user("use 2"), looking]}
+    caught_up = {"events": [*behind["events"], agent({"type": "text", "text": "Done:\nthe parser  is in."})]}
+    assert simulator.holds_runs(caught_up, 2, "Done: the parser is in."), "spacing aside"
+    assert simulator.holds_runs(caught_up, 2, "Done: the parser is in."[:9]), "a reply kept clipped"
+    assert not simulator.holds_runs(behind, 2, "Done: the parser is in."), "the run's last call not yet in"
+    assert not simulator.holds_runs({"events": behind["events"][:2]}, 2, "Two ways."), "nor its message"
+    assert simulator.holds_runs(behind, 2, ""), "a run that printed no reply (cut off) is held by its message"
+
+
 def test_a_cheap_look_says_whether_the_candidate_is_waiting_on_its_user():
     m = FakeModel({"waiting": True, "why": "it asked"})
     assert simulator.waiting_on_user(m, "Which file should I change?") is True

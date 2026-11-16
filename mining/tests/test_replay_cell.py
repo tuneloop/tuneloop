@@ -476,8 +476,10 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
     assert ("cell_1/simulator", "next_step") in h.asked and ("cell_1/simulator", "waiting") in h.asked
-    assert out.detail["candidate_sessions"] == ["cand-sess"]
-    assert json.loads(gzip.decompress(blobs.get(out.blobs["transcript"])))["sessionId"] == "cand-sess"
+    # the session the harness reported, never one looked up in capture by the cell's header (AL-263): capture's
+    # rows here say `cand-sess`
+    assert out.detail["session_id"] == "sess-1"
+    assert json.loads(gzip.decompress(blobs.get(out.blobs["transcript"])))["sessionId"] == "sess-1"
     assert b"set up the project" in blobs.get(out.blobs["history"])
     (tests,) = conn.execute("select tests from replay_task_prep").fetchone()
     assert [(t["workdir"], t["command"]) for t in tests] == [("", "npm test --silent")], (
@@ -686,7 +688,7 @@ def test_a_simulated_user_whose_model_is_out_waits_and_is_asked_again_without_en
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
-    assert waits == [cell_mod.SIM_PAUSE_S] * 2
+    assert waits.count(cell_mod.SIM_PAUSE_S) == 2
 
 
 def test_a_simulated_user_whose_model_stays_out_ends_the_run_in_an_error_once_it_has_waited(conn):
@@ -709,6 +711,60 @@ def test_a_run_cancelled_while_its_simulated_user_waits_stops_as_cancelled(conn)
     out = cell_mod.run(ctx, claimed)
     assert (out.status, out.stopped_reason) == ("cancelled", "the run was cancelled")
     assert "grade" not in out.detail
+
+
+def lagging(ctx: cell_mod.Context, behind: int) -> tuple[cell_mod.Context, list[str]]:
+    """The context with capture `behind` rebuilds behind the calls: each of those lacks the agent run's last call,
+    and each after it holds it, its reply marked as capture's own; and the sessions asked for."""
+    rebuild, asked = ctx.document_of, []
+
+    def document_of(org, session):
+        asked.append(session)
+        doc = rebuild(org, session)
+        *before, last = doc["events"]
+        if len(asked) <= behind:
+            return {**doc, "events": before}
+        said = last["blocks"][0]["text"]
+        return {**doc, "events": [*before, {**last, "blocks": [{"type": "text", "text": f"{said}, from capture"}]}]}
+
+    return dataclasses.replace(ctx, document_of=document_of), asked
+
+
+def test_a_rebuild_without_the_runs_last_call_is_made_again_a_moment_later(conn):
+    """AL-263: the cell counted the run's calls in capture by its header, a scan of all of `requests`, every second
+    until they were all there. It rebuilds the candidate's session instead, a moment after the run, and again a
+    little later while the rebuild lacks the reply the harness printed."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    ctx, waits = clocked(h.context())
+    ctx, asked = lagging(ctx, behind=1)
+    out = cell_mod.run(ctx, claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    assert asked == ["sess-1"] * 4, "after run 1 twice, after run 2, and for the grader"
+    assert waits == list(cell_mod.RERUN_TRIES[:2]) + list(cell_mod.RERUN_TRIES[:1]) + [
+        d for d in cell_mod.TRANSCRIPT_TRIES[:1] if d
+    ]
+    assert "reply 1, from capture" in h.contexts[0][-1], "the simulated user read the rebuild that caught up"
+    assert "capture_behind" not in out.detail
+
+
+def test_a_cell_whose_capture_never_catches_up_is_graded_on_what_it_holds(conn):
+    """The simulated user reads the replies the harness printed instead; the grader, and the transcript kept,
+    what capture held at the last try. The cell says so."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    ctx, waits = clocked(h.context())
+    ctx, asked = lagging(ctx, behind=10**6)
+    out = cell_mod.run(ctx, claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    assert waits == list(cell_mod.RERUN_TRIES) * 2 + [d for d in cell_mod.TRANSCRIPT_TRIES if d]
+    assert "from capture" not in h.contexts[0][-1] and "CANDIDATE: reply 1" in h.contexts[0][-1]
+    assert out.verdict != "ungraded" and out.detail["grade"]["ok"]
+    assert out.detail["capture_behind"] == "the rebuilt session lacks agent run 2's reply"
+    kept = json.loads(gzip.decompress(blobs.get(out.blobs["transcript"])))
+    assert [e["kind"] for e in kept["events"]] == ["user", "assistant", "user"], "as capture held it"
 
 
 def test_a_support_model_the_gateway_does_not_serve_is_an_error_before_any_sandbox(conn):
@@ -788,7 +844,7 @@ def test_a_decision_the_simulated_user_declines_is_asked_again_and_the_run_goes_
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
-    assert waits == []
+    assert cell_mod.SIM_PAUSE_S not in waits
 
 
 def test_a_send_declined_twice_goes_out_as_it_is(conn):
@@ -1009,9 +1065,14 @@ def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, cancel_after=1)
-    out = cell_mod.run(h.context(), claimed)
+    ctx, waits = clocked(h.context())
+    ctx, asked = lagging(ctx, behind=10**6)
+    out = cell_mod.run(ctx, claimed)
     assert (out.status, out.stopped_reason) == ("cancelled", "the run was cancelled")
     assert len(out.detail["runs"]) == 1
+    # ungraded, its transcript is only the result page's: one rebuild, a moment later, kept as capture holds it
+    assert (asked, waits) == (["sess-1"], list(cell_mod.RERUN_TRIES[:1]))
+    assert "transcript" in out.blobs and out.detail["capture_behind"]
 
 
 def test_a_cell_whose_start_cannot_be_recorded_is_an_error_and_the_candidate_never_runs(conn):

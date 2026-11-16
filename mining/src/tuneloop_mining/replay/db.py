@@ -614,9 +614,14 @@ def keep_decisions(conn, org_id: str, task_id: str, made: dict[str, dict]) -> No
 # -- what the gateway captured of a cell ---------------------------------------------
 
 
+def _kind(part: str) -> str:
+    return "agent" if part.startswith("agent-") else {"grader": "grade", "judge": "judge"}.get(part, "replay")
+
+
 def spend(conn, org_id: str, cell_id: str) -> dict[str, float]:
-    """What a cell's calls cost, as the gateway priced them: the candidate's (`agent`), the grader's (`grade`), and
-    the simulated user's and environment agent's together (`replay`)."""
+    """What a cell's calls cost so far, as the gateway priced them: the candidate's (`agent`), the grader's
+    (`grade`), and the simulated user's and environment agent's together (`replay`). Read as capture holds them,
+    which writes behind the calls, so the last of them can be missing until `reprice`."""
     rows = conn.execute(
         f"select split_part({_PART}, '/', 2), coalesce(sum(cost_usd), 0) from requests "
         f"where org_id = %s and {_PART} like %s group by 1",
@@ -624,19 +629,8 @@ def spend(conn, org_id: str, cell_id: str) -> dict[str, float]:
     ).fetchall()
     out = {"agent": 0.0, "grade": 0.0, "replay": 0.0}
     for part, cost in rows:
-        kind = "agent" if part.startswith("agent-") else "grade" if part == "grader" else "replay"
-        out[kind] += float(cost)
+        out[_kind(part)] += float(cost)
     return out
-
-
-def candidate_sessions(conn, org_id: str, cell_id: str) -> list[str]:
-    """The sessions the candidate's calls opened, first first: what its transcript is rebuilt from."""
-    rows = conn.execute(
-        f"select session_id from requests where org_id = %s and {_PART} like %s and session_id is not null "
-        "group by session_id order by min(received_at)",
-        (org_id, f"{cell_id}/agent-%"),
-    ).fetchall()
-    return [r[0] for r in rows]
 
 
 def part_spend(conn, org_id: str, part: str) -> float:
@@ -648,10 +642,44 @@ def part_spend(conn, org_id: str, part: str) -> float:
     )
 
 
-def calls_captured(conn, org_id: str, cell_id: str, part: str) -> int:
-    return conn.execute(
-        f"select count(*) from requests where org_id = %s and {_PART} = %s", (org_id, f"{cell_id}/{part}")
-    ).fetchone()[0]
+def costs_of(conn, org_id: str, ids: list[str]) -> dict[str, dict[str, float]]:
+    """What the gateway priced each of `ids`' calls at (cells', a study's session runs', comparisons'), by
+    `spend`'s kinds and `judge`: one read of capture for all of them. One capture holds no call of is left out."""
+    if not ids:
+        return {}
+    rows = conn.execute(
+        "select split_part(part, '/', 1), split_part(part, '/', 2), coalesce(sum(cost_usd), 0) "
+        f"from (select {_PART} as part, cost_usd from requests where org_id = %s) r "
+        "where split_part(part, '/', 1) = any(%s) group by 1, 2",
+        (org_id, ids),
+    ).fetchall()
+    out: dict[str, dict[str, float]] = {}
+    for owner, part, cost in rows:
+        kinds = out.setdefault(owner, {"agent": 0.0, "grade": 0.0, "replay": 0.0, "judge": 0.0})
+        kinds[_kind(part)] += float(cost)
+    return out
+
+
+def reprice(conn, run: Run) -> None:
+    """The run's cells and comparisons costed again from capture, once it is done or rated cancelled: each wrote
+    its cost as it finished, while capture could still be writing its last calls (docs/task-replay.md §7). One
+    capture holds no call of keeps what it wrote."""
+    key = (run.org_id, run.id)
+    cells = [r[0] for r in conn.execute("select id from replay_cells where org_id = %s and run_id = %s", key)]
+    cmps = [r[0] for r in conn.execute("select id from replay_comparisons where org_id = %s and run_id = %s", key)]
+    costs = costs_of(conn, run.org_id, cells + cmps)
+    for i in cells:
+        if c := costs.get(i):
+            conn.execute(
+                "update replay_cells set agent_cost_usd = %s, grade_cost_usd = %s, replay_cost_usd = %s "
+                "where org_id = %s and id = %s",
+                (c["agent"], c["grade"], c["replay"], run.org_id, i),
+            )
+    for i in cmps:
+        if c := costs.get(i):
+            conn.execute(
+                "update replay_comparisons set cost_usd = %s where org_id = %s and id = %s", (c["judge"], run.org_id, i)
+            )
 
 
 def _json(value) -> str | None:
