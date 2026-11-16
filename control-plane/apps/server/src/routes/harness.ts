@@ -22,6 +22,7 @@ import {
 import type { DeploymentSandboxProvider, GithubClient } from '@tuneloop/cp-store'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
 import { buildApp } from '../app'
+import type { ImportClient } from '../import-client'
 
 /**
  * A stand-in for the gateway's validator.
@@ -214,6 +215,8 @@ export async function createHarness(
     defaultBaseImage?: string
     /** The gateway's blob store; none when absent, as with no gateway configured. */
     blobs?: BlobReader
+    /** The import client to hand out; none when absent, so no test depends on a build. */
+    importClient?: ImportClient | null
   } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
@@ -233,6 +236,7 @@ export async function createHarness(
     cookieSecure: false,
     publicOrigin: 'https://cp.example',
     logLevel: 'silent',
+    importClient: options.importClient ?? null,
     ...(options.github ? { github: options.github } : {}),
     ...(options.sandboxProviders ? { sandboxProviders: options.sandboxProviders } : {}),
     ...(options.defaultBaseImage ? { defaultBaseImage: options.defaultBaseImage } : {}),

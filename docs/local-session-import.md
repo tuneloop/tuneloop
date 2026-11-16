@@ -30,10 +30,10 @@ sign-up.
    with the server and a token filled in:
 
    ```sh
-   npx tuneloop-plugin-setup --server <origin> --token <import token> \
-     --harness all --backfill --since 14 --dry-run   # what would be sent
-   npx tuneloop-plugin-setup --server <origin> --token <import token> \
-     --harness all --backfill --since 14
+   npx -y <origin>/api/import/client/tuneloop-import-<hash>.tgz \
+     --server <origin> --token <import token> --dry-run   # what would be sent
+   npx -y <origin>/api/import/client/tuneloop-import-<hash>.tgz \
+     --server <origin> --token <import token>
    ```
 
 3. Imported sessions appear on the Sessions tab, marked as imported.
@@ -41,11 +41,11 @@ sign-up.
 
 ## Decisions
 
-- **The client is `tuneloop-plugin-setup`**, our npm package (the ingest
-  client split out of enterprise), extended, not a new tool (Reuse, below).
-  *Since reopened (2026-11-15):* the client may move into this repo and be
-  served by the control plane, under a name of its own. Undecided. The
-  server takes plugin-setup's upload as it is, so either client works.
+- **The client is in this repo and the control plane serves it**
+  (decided 2026-11-16): `tuneloop-import`, plugin-setup's backfill taken
+  for one-time imports, none of its per-harness plugin setup (Reuse, below).
+  The server still takes plugin-setup's upload as it is, so either client
+  works.
 - **Only the session path is taken.** Environment capture, such as the
   skills inventory, is not ported.
 - **The client runs on the developer's machine; the services run in
@@ -68,9 +68,11 @@ sign-up.
 
 ## Reuse
 
-The client is `tuneloop-plugin-setup` (repo `tuneloop/tuneloop-plugin-setup`,
-0.2.0 on npm): the ingest client split out of enterprise's `packages/ingest`,
-and since then the one with the fixes. The server side comes from enterprise.
+The client is taken from `tuneloop-plugin-setup` (repo
+`tuneloop/tuneloop-plugin-setup`, 0.2.0 on npm): the ingest client split out
+of enterprise's `packages/ingest`, and since then the one with the fixes. Its
+backfill is copied into this repo (Status, step 3). The server side comes
+from enterprise.
 
 | Piece | From | Here |
 |---|---|---|
@@ -79,12 +81,11 @@ and since then the one with the fixes. The server side comes from enterprise.
 | Repo context | plugin-setup `git.ts`: remote, branch, toplevel, every worktree root, git email; `TUNELOOP_EMAIL` overrides the email | As is, extended by piece 7 |
 | Upload | plugin-setup `upload.ts`: gzipped multipart to `/api/ingest/transcript`, Bearer token, content hash | As is, with new parts (pieces 6 to 8) |
 | opencode | plugin-setup `opencode.ts`: read `opencode.db` and upload each session's rows as they are (`opencode-raw`); the server loads them into a database in memory for enterprise's adapter | As is |
-| Directory filter | enterprise `config.ts` `cwdAllowed` (`--dir`), added there after the split and missing from plugin-setup | Ported to plugin-setup |
+| Directory filter | enterprise `config.ts` `cwdAllowed` (`--dir`), added there after the split and missing from plugin-setup | Ported |
 | Per-harness plugins | plugin-setup `generate/`: a Claude Code plugin or marketplace, a Codex hook (trusted through `codex app-server`, managed-hook artifacts for fleets, a detached upload because Codex allows its hook only a few seconds), an opencode plugin, a pi extension | Not part of import; the way to keep uploading without the gateway (open questions) |
 | Upload route | enterprise `routes/ingest.ts`: hash the bytes, store, parse off the request path | Same path and shape (piece 4) |
 | Parsers | enterprise `packages/core/src/adapters/{claude-code,codex,pi,opencode}/parse.ts`, `core/model.ts` | As is, then a conform step of ours (piece 5) |
 | Merging a session's files | enterprise `core/merge.ts` (`trimInheritedPrefix`, `mergeSessions`), grouping by root, `assignSeq`, as `apps/worker/src/analyze.ts` runs them | As is |
-| Fallback distribution | enterprise `apps/server/src/routes/install.ts`: the server hands out the client and an installer with its URL baked in | Only for deployments without npm access |
 
 The parsers are OSS tuneloop's sync surface: enterprise keeps them
 file-compatible with `tuneloop/tuneloop` and checks drift with
@@ -121,9 +122,8 @@ plugin-setup's backfill, with these changes:
 - **A preview before anything is sent**: sessions per repo and harness, the
   repos, how big each bundle is, which branches go, and what is skipped and
   why (no repo, a repo that is gone, a filter).
-- **The client version it reports is the package's.** `upload.ts` sends
-  `CLIENT_VERSION = '0.1.0'` while the package is 0.2.0, and the server's
-  version check (piece 2) depends on it.
+- **The client version it reports is its own.** plugin-setup's `upload.ts`
+  sends `CLIENT_VERSION = '0.1.0'` while the package is 0.2.0.
 - **Node 22**, as the package requires (`engines`); reading opencode's
   database is what needs it.
 - **No Node at all, under compose:** `docker compose run --rm import ...`
@@ -135,15 +135,13 @@ plugin-setup's backfill, with these changes:
 
 ### 2. Distribution, and where the client posts
 
-- **The client comes from npm** (`npx tuneloop-plugin-setup`), as it does for
-  enterprise's users today. For an open-source product a public package is
-  the usual way in, and it needs no installer.
-- **Version drift is the cost.** The upload carries its client version, and
-  the server answers a client too old for it with an error naming the version
-  it needs. A deployment without npm access falls back to the control plane
-  handing out the client, as enterprise's `install.ts` does.
-- **The server URL and the token are flags**, since plugin-setup keeps no
-  config file. The Import page fills `--server` with the control plane's
+- **The control plane serves the client** as an npm tarball, and `npx` runs
+  it from that URL. The URL names the tarball's content hash: npx keeps what
+  it installed under the URL it came from, so a fixed name would never be
+  fetched again. Each deployment hands out the client it was built with, so
+  there is no version drift and no npm package to publish.
+- **The server URL and the token are flags**; the client keeps no config
+  file. The Import page fills `--server` with the control plane's
   configured public origin, or else the origin the page was opened at. A
   developer who can open the page can reach the endpoint, because they are one
   origin. Under compose that is `http://localhost:4400`, which works because
@@ -450,8 +448,6 @@ the home folder; reflogs turned off; two machines importing one repo.
 - **Uploading without the gateway:** offer plugin-setup's per-harness plugins
   to an organization that never sets up the gateway, or leave the gateway as
   the only ongoing path?
-- **Client distribution:** npm (proposed), with the control plane handing out
-  the client only where npm can't be reached, or the control plane always.
 - **Where parsing runs:** the control plane's process (proposed), or a worker
   of its own.
 - **How the adapters are shared:** copied with a drift check (proposed first),
@@ -480,9 +476,8 @@ the home folder; reflogs turned off; two machines importing one repo.
 
 ## Status
 
-*2026-11-16: steps 1 and 2 are built, and imported sessions open their
-turns and record their starts. The client (step 3) moves into this repo:
-plugin-setup's backfill only, served by the control plane.*
+*2026-11-16: steps 1 to 3 are built (the converter, the server, the
+client), and imported sessions open their turns and record their starts.*
 
 ### Step 1: the converter
 
@@ -604,7 +599,7 @@ Found by that run, not handled yet:
   guardian_review` names a parent, but plugin-setup folds only
   `thread_source: subagent` into its root, so it uploads a guardian thread as
   a session of its own (3 of the 15). The gateway makes them side calls that
-  are never mined. The import should skip them.
+  are never mined. The import's own client skips them (step 3).
 - **A Codex `/fork` arrives without its parent.** plugin-setup uploads a fork
   as its own session, so its inherited history isn't trimmed
   (`trimInheritedPrefix` needs the parent in the same set). The step-1 smoke
@@ -615,10 +610,38 @@ Open in step 2:
 - **Costs** are not priced: `cost_usd` is null on imported sessions.
 - **Attachments** aren't stored in the blob store, which the control plane
   can't write to yet.
-- **The client version check** (piece 2): plugin-setup always reports 0.1.0,
-  so there is nothing to check against yet.
 - **The loop parses in the request process.** A large upload's parse holds
   the event loop while it runs.
+
+### Step 3: the client
+
+`control-plane/packages/import-client` is plugin-setup's backfill (0.2.0,
+6e722b0): its discovery, bundles, Codex grouping, OpenCode reader, git
+context and upload, without the live hooks, the plugin generators or the
+skills report. On top of it:
+
+- **Every harness by default** (`--harness` narrows it), `CLAUDE_CONFIG_DIR`
+  for Claude Code, `XDG_DATA_HOME` for OpenCode, and `--dir` (enterprise's
+  `cwdAllowed`).
+- **OpenCode is cut by `--since` and `--limit` too**, a session and its
+  subagents together, so no subagent goes without its root.
+- **Left out, and counted:** Codex guardian threads (`thread_source:
+  guardian_review`), and Codex threads opened and never used (nothing past
+  `session_meta`), which made empty sessions.
+- **`--dry-run` previews** sessions and sizes by harness and repo, a folder
+  that no longer exists, and what is left out with why.
+- **Its version is its own** (0.3.0, above plugin-setup's), and `node:sqlite`
+  loads only for OpenCode, so a Node without it still imports the rest.
+
+The server's build bundles it to `dist/import-client/cli.js`; the server
+packs that into the tarball at startup (`import-client.ts`) and serves it at
+`/api/import/client/<file>`, public like the upload. `GET
+/api/import/client` names it for the **Import** tab, which mints a token on
+request and shows the dry run and the upload, filled in.
+
+Run end to end (2026-11-16): the built server on the scratch database, the
+command from the page through `npx -y` from that URL: 24 sessions from the
+last two days uploaded and parsed, every repo session with a start commit.
 
 ### Toward studies on imports
 

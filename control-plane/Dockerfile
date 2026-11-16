@@ -42,6 +42,7 @@ COPY apps/server/package.json apps/server/
 COPY packages/config/package.json packages/config/
 COPY packages/store/package.json packages/store/
 COPY packages/import/package.json packages/import/
+COPY packages/import-client/package.json packages/import-client/
 
 # Everything, including the tooling, so the SPA and the server bundle can be
 # built. Nothing from this stage reaches the runtime image except `dist/`.
