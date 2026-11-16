@@ -39,6 +39,7 @@ import type { ValidationError, Validator } from '@tuneloop/cp-config'
 import { publishedSignals, type PoolSignal } from './datasets'
 import type { DB } from './db'
 import { githubConnection } from './github'
+import { hasImportedRepo } from './repo-bundles'
 import { newStudyConfigId, newStudyId } from './ids'
 import { REBUILT, sessionTitle } from './sessions'
 import { FROM_SIDE, HARNESSES, MAX_PARALLEL, planningOf, ratingsOf, type CellCheck, type Ratings } from './replay'
@@ -389,8 +390,9 @@ const NO_CLASSIFIER =
 const NO_SETUP = 'Choose how sandboxes run, and the mining model, above the studies before making one.'
 const NO_MINING_MODEL =
   'Choose the mining model in the sandbox setup above the studies before making one: its runs call models on its key.'
-const NO_GITHUB =
-  'Install your GitHub App (Settings → GitHub) before making a study: each session starts from your repo’s history.'
+const NO_REPOS =
+  'Bring your repos in before making a study, from the Import tab or with your GitHub App (Settings → GitHub): each ' +
+  'session starts from its repo’s history.'
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -438,7 +440,7 @@ export function configIdentity(config: { model: string } | { routing: Record<str
 }
 
 async function readiness(db: DB, orgId: string) {
-  const [published, setup, github] = await Promise.all([
+  const [published, setup, github, imported] = await Promise.all([
     db.get<{ compiled: Record<string, unknown> }>(
       `SELECT v.compiled FROM organizations o
          JOIN org_config_versions v ON v.org_id = o.id AND v.version = o.active_config_version
@@ -447,6 +449,7 @@ async function readiness(db: DB, orgId: string) {
     ),
     sandboxSetup(db, orgId),
     githubConnection(db, orgId),
+    hasImportedRepo(db, orgId),
   ])
   const routing = isObject(published?.compiled.routing) ? (published!.compiled.routing as RoutingBlock) : null
   const why = !published
@@ -459,8 +462,8 @@ async function readiness(db: DB, orgId: string) {
           ? NO_SETUP
           : !setup.miningModel || !setup.hasMiningKey
             ? NO_MINING_MODEL
-            : !github?.installed
-              ? NO_GITHUB
+            : !github?.installed && !imported
+              ? NO_REPOS
               : null
   return { why, setup, routing }
 }

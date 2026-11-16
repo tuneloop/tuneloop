@@ -108,7 +108,7 @@ export function registerIngestRoutes(app: FastifyInstance, deps: IngestDeps): vo
   })
 }
 
-function bearer(header: string | undefined): string | null {
+export function bearer(header: string | undefined): string | null {
   const match = header ? /^Bearer\s+(.+)$/i.exec(header.trim()) : null
   return match ? match[1]!.trim() : null
 }

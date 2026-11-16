@@ -62,6 +62,9 @@ const PUBLIC_API = new Set([
   // A developer's machine uploading its sessions. The import token is the
   // credential, checked in the handler (`routes/ingest.ts`).
   '/api/ingest/transcript',
+  // The repos those sessions ran in, on the same token (`routes/import-repos.ts`).
+  '/api/import/repos',
+  '/api/import/repos/bundle',
   // The import client that makes those uploads, fetched by `npx` from a terminal (`routes/import-client.ts`).
   '/api/import/client/:file',
 ])
