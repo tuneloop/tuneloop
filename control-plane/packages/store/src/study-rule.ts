@@ -40,6 +40,27 @@ export interface StudyRule {
   default: string[] | null
 }
 
+/**
+ * The reasoning efforts a config's runs may start their harness with (AL-270): every harness is given the one
+ * rung, and the gateway rounds it to what each model a turn routes to declares (`rung_for`). Claude Code's own
+ * ladder; null is the harness's own default.
+ */
+export const STUDY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type StudyEffort = (typeof STUDY_EFFORTS)[number]
+
+/** A study's efforts: the baseline's, and the one every candidate runs at. */
+export interface StudyEfforts {
+  baseline: StudyEffort | null
+  candidates: StudyEffort | null
+}
+
+const NO_EFFORT: StudyEfforts = { baseline: null, candidates: null }
+
+/** A config's label with its effort, when it has one. */
+export function effortLabel(label: string, effort: StudyEffort | null): string {
+  return effort ? `${label} · effort ${effort}` : label
+}
+
 /** What a config took: a model per entry, in order, and the default's. */
 export interface Choice {
   rules: string[]
@@ -67,8 +88,13 @@ export interface PlannedConfig {
   choice: Choice
   /** The choice as a routing of its own, with the settings of the block it was made from. */
   routing: RoutingBlock
+  /** The candidates' effort; null is the harness's own. */
+  effort: StudyEffort | null
   label: string
-  /** Its routing is the base's: the same rules, in any order, and the same default. */
+  /**
+   * It runs as the base does: the same rules, in any order, the same default, and the baseline's effort. A
+   * config at another effort than the baseline's is never the base, whatever it routes by.
+   */
   sameAsBase: boolean
 }
 
@@ -125,15 +151,28 @@ function combinations(rule: StudyRule): Choice[] {
 }
 
 /**
- * The rule's configs, each with the settings of `base` and compared with its
- * lists. Which of them run is the caller's to decide by the baseline: one
- * equal to the base is dropped only when the base is the baseline.
+ * The rule's configs, each with the settings of `base`, at the candidates'
+ * effort, and compared with its lists and the baseline's effort. Efforts make
+ * no configs of their own. Which of them run is the caller's to decide by the
+ * baseline: one equal to the base is dropped only when the base is the
+ * baseline.
  */
-export function expandStudy(base: RoutingBlock, rule: StudyRule): { configs: PlannedConfig[] } {
+export function expandStudy(
+  base: RoutingBlock,
+  rule: StudyRule,
+  efforts: StudyEfforts = NO_EFFORT,
+): { configs: PlannedConfig[] } {
+  const effort = efforts.candidates
   return {
     configs: combinations(rule).map((choice) => {
       const routing = placeChoice(base, rule, choice)
-      return { choice, routing, label: labelOf(rule, choice), sameAsBase: sameRouting(routing, base) }
+      return {
+        choice,
+        routing,
+        effort,
+        label: effortLabel(labelOf(rule, choice), effort),
+        sameAsBase: effort === efforts.baseline && sameRouting(routing, base),
+      }
     }),
   }
 }

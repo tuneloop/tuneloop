@@ -47,6 +47,9 @@ class Study:
     until: datetime | None
     attempts: int
     claimed_at: datetime
+    # Some candidate runs at another effort than the baseline (AL-270): its harness asks every turn otherwise,
+    # whatever model the turn routes to, so every turn is touched.
+    every_turn: bool = False
 
 
 _CLAIM_STUDY = """
@@ -89,7 +92,13 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
             (org_id, id),
         ).fetchall()
     ]
-    return Study(org_id, id, base, model, candidates, wanted, since, until, attempts, claimed_at)
+    (every_turn,) = conn.execute(
+        "select coalesce(bool_or(c.effort is distinct from b.effort), false) from study_configs c "
+        "join study_configs b on b.org_id = c.org_id and b.study_id = c.study_id and b.role = 'baseline' "
+        "where c.org_id = %s and c.study_id = %s and c.role = 'candidate'",
+        (org_id, id),
+    ).fetchone()
+    return Study(org_id, id, base, model, candidates, wanted, since, until, attempts, claimed_at, every_turn)
 
 
 def add_select_cost(conn, st: Study, spent_usd: float) -> None:
@@ -537,6 +546,8 @@ class Run:
     # When its config's draft was made; None for the one-model baseline. The gateway loads a new draft on its
     # next reconcile, so a run of a new draft may find it not served yet (`run.DRAFT_LOAD_WAIT_S`).
     draft_created_at: datetime | None = None
+    # The effort its config starts the harness with (AL-270); None is the harness's own.
+    effort: str | None = None
 
 
 _CLAIM_RUN = (
@@ -586,14 +597,16 @@ def claim_run(conn, version: int, grade_version: int, cap: int = RUN_ATTEMPTS) -
     if not row:
         return None
     org_id, id, study_id, session_id, config_id, harness, attempts = row
-    model, settings, draft_created_at = conn.execute(
-        "select coalesce(k.model, d.routing ->> 'model_id'), s.settings, d.created_at from study_configs k "
+    model, settings, draft_created_at, effort = conn.execute(
+        "select coalesce(k.model, d.routing ->> 'model_id'), s.settings, d.created_at, k.effort from study_configs k "
         "join studies s on s.org_id = k.org_id and s.id = k.study_id "
         "left join routing_drafts d on d.org_id = k.org_id and d.id = k.draft_id "
         "where k.org_id = %s and k.study_id = %s and k.id = %s",
         (org_id, study_id, config_id),
     ).fetchone()
-    return Run(org_id, id, study_id, session_id, config_id, harness, attempts, model, settings, draft_created_at)
+    return Run(
+        org_id, id, study_id, session_id, config_id, harness, attempts, model, settings, draft_created_at, effort
+    )
 
 
 def renew_run(conn, run: Run) -> str:

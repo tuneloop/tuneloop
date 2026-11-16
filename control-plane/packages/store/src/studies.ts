@@ -54,6 +54,7 @@ import {
   MAX_STUDY_CONFIGS,
   MAX_STUDY_RUNS,
   checkStudyRule,
+  effortLabel,
   expandStudy,
   meanSessionCost,
   studyEstimate,
@@ -61,13 +62,15 @@ import {
   type Choice,
   type RoutingBlock,
   type StudyBase,
+  type StudyEffort,
+  type StudyEfforts,
   type StudyEstimate,
   type StudyRule,
 } from './study-rule'
 
 export type StudyStatus = 'selecting' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
 
-/** A replay run's settings, without effort: a session's harness sends what it sends. */
+/** A replay run's settings, without effort: that is each config's own (`StudyConfig.effort`, AL-270). */
 export interface StudySettings {
   /** Runs it runs at once. */
   parallel: number
@@ -91,6 +94,8 @@ export interface StudyConfig {
   servedAs: string
   /** What each entry took; null for the baseline. */
   choice: Choice | null
+  /** The effort its runs start their harness with (AL-270); null is the harness's own. */
+  effort: StudyEffort | null
 }
 
 export interface StudySession {
@@ -364,6 +369,8 @@ export interface NewStudy {
   until: Date | null
   /** Any left out: the organization's mining model, and its `max_sandboxes`. */
   settings: Partial<StudySettings>
+  /** The baseline's effort and the candidates' (AL-270); left out, the harness's own. */
+  effort?: Partial<StudyEfforts>
   /** Run every config of every session again, reusing no earlier study's run (AL-245). */
   force?: boolean
   createdBy: string
@@ -422,10 +429,16 @@ function ruleAsCompared(rule: unknown): unknown {
  * compiled routing without the id it is served under, its rules in any order
  * (the narrowest match wins). The mining service's keep reuses another
  * study's run of the session for a config with the same identity, when the
- * rest of what makes a run matches (migrations/056_study_run_reuse.sql).
+ * rest of what makes a run matches (migrations/056_study_run_reuse.sql). An
+ * effort it has follows, `|effort:<rung>` (AL-270); one at the harness's own
+ * has none, the identity every config had before.
  */
-export function configIdentity(config: { model: string } | { routing: Record<string, unknown> }): string {
-  if ('model' in config) return `model:${config.model}`
+export function configIdentity(
+  config: { model: string } | { routing: Record<string, unknown> },
+  effort: StudyEffort | null = null,
+): string {
+  const suffix = effort ? `|effort:${effort}` : ''
+  if ('model' in config) return `model:${config.model}${suffix}`
   const { model_id: _served, ...routing } = config.routing
   if (Array.isArray(routing.rules)) {
     routing.rules = routing.rules
@@ -434,7 +447,7 @@ export function configIdentity(config: { model: string } | { routing: Record<str
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([, r]) => r)
   }
-  return `routing:${createHash('sha256').update(canonical(routing)).digest('hex')}`
+  return `routing:${createHash('sha256').update(canonical(routing)).digest('hex')}${suffix}`
 }
 
 async function readiness(db: DB, orgId: string) {
@@ -590,7 +603,11 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
   const baseRouting: RoutingBlock = input.base
     ? { ...published, default: input.base.default, rules: input.base.rules }
     : published
-  const expanded = expandStudy(baseRouting, rule).configs
+  const efforts: StudyEfforts = {
+    baseline: input.effort?.baseline ?? null,
+    candidates: input.effort?.candidates ?? null,
+  }
+  const expanded = expandStudy(baseRouting, rule, efforts).configs
   const unserved = unservedModels(
     [...(routingBaseline ? [baseRouting] : []), ...expanded.map((c) => c.routing)],
     offered,
@@ -672,13 +689,15 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
       label: string,
       runs: { draft: ValidatedDraft } | { model: string },
       choice: Choice | null,
+      effort: StudyEffort | null,
     ) => {
       const draftId = 'draft' in runs ? runs.draft.id : null
       const model = 'model' in runs ? runs.model : null
-      const identity = configIdentity('draft' in runs ? { routing: runs.draft.routing } : runs)
+      const identity = configIdentity('draft' in runs ? { routing: runs.draft.routing } : runs, effort)
       return tx.run(
-        `INSERT INTO study_configs (org_id, study_id, id, role, draft_id, model, identity, choice, label, position)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        `INSERT INTO study_configs (org_id, study_id, id, role, draft_id, model, identity, choice, label, position,
+                                    effort)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
         [
           input.orgId,
           id,
@@ -690,16 +709,21 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
           choice ? JSON.stringify(choice) : null,
           label,
           position,
+          effort,
         ],
       )
     }
-    if (baseDraft) await insertConfig(0, 'baseline', 'Base routing', { draft: baseDraft }, null)
-    else {
-      const model = (input.baseline as { model: string }).model
-      await insertConfig(0, 'baseline', model, { model }, null)
-    }
+    const baselineLabel = baseDraft ? 'Base routing' : (input.baseline as { model: string }).model
+    await insertConfig(
+      0,
+      'baseline',
+      effortLabel(baselineLabel, efforts.baseline),
+      baseDraft ? { draft: baseDraft } : { model: (input.baseline as { model: string }).model },
+      null,
+      efforts.baseline,
+    )
     for (const [i, config] of planned.entries()) {
-      await insertConfig(i + 1, 'candidate', config.label, { draft: drafts[i]! }, config.choice)
+      await insertConfig(i + 1, 'candidate', config.label, { draft: drafts[i]! }, config.choice, config.effort)
     }
   })
   return (await readStudy(db, input.orgId, id))!
@@ -829,8 +853,10 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       model: string | null
       servedAs: string | null
       choice: Choice | null
+      effort: StudyEffort | null
     }>(
-      `SELECT c.id, c.role, c.label, c.draft_id AS "draftId", c.model, c.choice, d.routing ->> 'model_id' AS "servedAs"
+      `SELECT c.id, c.role, c.label, c.draft_id AS "draftId", c.model, c.choice, c.effort,
+              d.routing ->> 'model_id' AS "servedAs"
          FROM study_configs c
          LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
         WHERE c.org_id = $1 AND c.study_id = $2

@@ -21,6 +21,7 @@ function study(): Pick<Study, 'configs' | 'results'> {
     model: null,
     servedAs: '',
     choice: null,
+    effort: null,
   })
   return {
     configs: [

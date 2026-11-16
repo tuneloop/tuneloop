@@ -50,12 +50,14 @@ def study(
     settings=SETTINGS,
     candidate=None,
     force=False,
+    baseline_effort=None,
+    candidate_effort=None,
 ):
     """A study as the control plane makes one: a candidate on a draft of its
     own, and its baseline, the base routing's draft or one model (which has no
-    base). Each config's identity is its model, or its draft's own unless
-    `candidate` names the candidate's: what another study's config must share
-    for its runs to be reused."""
+    base), each at its effort (None: the harness's own). Each config's identity
+    is its model, or its draft's own unless `candidate` names the candidate's:
+    what another study's config must share for its runs to be reused."""
     base = None if baseline_model else f"base{id[-1]}"
     if base:
         draft(c, org_id, base)
@@ -68,20 +70,20 @@ def study(
     )
     if baseline_model:
         c.execute(
-            "insert into study_configs (org_id, study_id, id, role, model, identity, label, position) "
-            "values (%s, %s, %s, 'baseline', %s, %s, %s, 0)",
-            (org_id, id, f"{id}-b", baseline_model, f"model:{baseline_model}", baseline_model),
+            "insert into study_configs (org_id, study_id, id, role, model, identity, label, position, effort) "
+            "values (%s, %s, %s, 'baseline', %s, %s, %s, 0, %s)",
+            (org_id, id, f"{id}-b", baseline_model, f"model:{baseline_model}", baseline_model, baseline_effort),
         )
     else:
         c.execute(
-            "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position) "
-            "values (%s, %s, %s, 'baseline', %s, %s, 'Published routing', 0)",
-            (org_id, id, f"{id}-b", base, f"routing:{base}"),
+            "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position, effort) "
+            "values (%s, %s, %s, 'baseline', %s, %s, 'Published routing', 0, %s)",
+            (org_id, id, f"{id}-b", base, f"routing:{base}", baseline_effort),
         )
     c.execute(
-        "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position) "
-        "values (%s, %s, %s, 'candidate', %s, %s, 'planning: sonnet', 1)",
-        (org_id, id, f"{id}-c", f"cand{id[-1]}", f"routing:{candidate or 'cand' + id[-1]}"),
+        "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position, effort) "
+        "values (%s, %s, %s, 'candidate', %s, %s, 'planning: sonnet', 1, %s)",
+        (org_id, id, f"{id}-c", f"cand{id[-1]}", f"routing:{candidate or 'cand' + id[-1]}", candidate_effort),
     )
 
 
@@ -137,6 +139,16 @@ def test_a_selecting_study_is_claimed_once_and_a_lapsed_claim_is_taken_over(conn
     assert again.attempts == 2
     assert not db.renew_study(conn, st), "the first worker lost it"
     assert db.renew_study(conn, again)
+
+
+@pytest.mark.parametrize(
+    "baseline, candidate, every_turn",
+    [(None, None, False), ("high", "high", False), ("high", "max", True), (None, "high", True)],
+)
+def test_a_candidate_at_another_effort_than_the_baseline_reaches_every_turn(conn, baseline, candidate, every_turn):  # noqa: F811
+    org(conn)
+    study(conn, baseline_effort=baseline, candidate_effort=candidate)
+    assert db.claim_study(conn, lease_s=300).every_turn is every_turn
 
 
 def test_a_study_whose_attempts_all_stopped_is_failed(conn):  # noqa: F811
@@ -463,6 +475,7 @@ def test_a_run_waits_for_its_sessions_prep_then_names_its_configs_model(conn):  
         1,
     )
     assert run.settings == SETTINGS
+    assert run.effort is None, "the harness's own"
     assert db.claim_run(conn, VERSION, GRADE) is None
 
 
@@ -471,6 +484,16 @@ def test_a_one_model_baseline_runs_on_its_model(conn):  # noqa: F811
     prep_done(conn, "o1", "s-1")
     models = {db.claim_run(conn, VERSION, GRADE).model, db.claim_run(conn, VERSION, GRADE).model}
     assert models == {"bedrock/claude-opus-5-5", "tuneloop-auto-cand1"}
+
+
+def test_a_run_takes_its_configs_effort(conn):  # noqa: F811
+    ready(conn, baseline_model="bedrock/claude-opus-5-5", baseline_effort="medium", candidate_effort="max")
+    prep_done(conn, "o1", "s-1")
+    runs = [db.claim_run(conn, VERSION, GRADE), db.claim_run(conn, VERSION, GRADE)]
+    assert {(r.model, r.effort) for r in runs} == {
+        ("bedrock/claude-opus-5-5", "medium"),
+        ("tuneloop-auto-cand1", "max"),
+    }
 
 
 def test_a_study_runs_no_more_at_once_than_its_parallel_setting_or_the_sandbox_cap(conn):  # noqa: F811
