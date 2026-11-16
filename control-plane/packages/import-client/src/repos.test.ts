@@ -61,8 +61,8 @@ describe('which repos an import sends', () => {
   it('is each session’s repo once, with the branches in use while its sessions ran', async () => {
     const { dev, base, amended, feature } = clone()
     const { repos } = await planRepos([
-      { cwd: dev, startedAt: (T0 + 50) * 1000 },
-      { cwd: join(dev, 'sub'), startedAt: (T0 + 60) * 1000 }, // a folder below the checkout: the same repo
+      { path: dev, startedAt: (T0 + 50) * 1000 },
+      { path: join(dev, 'sub'), startedAt: (T0 + 60) * 1000 }, // a folder below the checkout: the same repo
     ])
     expect(repos).toHaveLength(1)
     const [r] = repos as [RepoPlan]
@@ -81,8 +81,45 @@ describe('which repos an import sends', () => {
     const { dev } = clone()
     const gone = join(dev, '.claude', 'worktrees', 'fix-it')
     mkdirSync(join(dev, '.claude', 'worktrees'), { recursive: true })
-    const { repos } = await planRepos([{ cwd: gone, startedAt: (T0 + 50) * 1000 }])
+    const { repos } = await planRepos([{ path: gone, startedAt: (T0 + 50) * 1000 }])
     expect(repos.map((r) => r.folder)).toEqual(['router'])
+  })
+
+  it('takes the repos a session only read, counted apart from the ones it ran in', async () => {
+    const { dev } = clone()
+    const lib = join(root, 'lib')
+    mkdirSync(lib)
+    git(lib, ['init', '-q', '-b', 'main'], T0 - DAY)
+    commit(lib, 'l.rs', T0 - DAY)
+    const plain = join(root, 'plain')
+    mkdirSync(plain)
+    const at = (T0 + 50) * 1000
+    const { repos, skipped } = await planRepos([
+      { path: dev, startedAt: at, session: 's1' },
+      { path: join(dev, 'a.rs'), startedAt: at, session: 's1', read: true }, // its own repo: nothing more
+      { path: join(lib, 'l.rs'), startedAt: at, session: 's1', read: true },
+      { path: join(lib, 'gone', 'since.rs'), startedAt: at, session: 's2', read: true },
+      { path: join(plain, 'x.txt'), startedAt: at, session: 's1', read: true }, // in no repo: no word of it
+    ])
+    expect(repos.map((r) => [r.folder, r.sessions, r.readBy])).toEqual([
+      ['lib', 0, 2],
+      ['router', 1, 0],
+    ])
+    expect(repos[0]!.refs).toEqual({ 'refs/heads/main': git(lib, ['rev-parse', 'HEAD']) })
+    expect(skipped).toEqual({})
+  })
+
+  it('takes no repo at the home folder for a read', async () => {
+    const saved = process.env.HOME
+    process.env.HOME = root // a dotfiles repo: whatever lies under it is no evidence of a repo
+    try {
+      git(root, ['init', '-q', '-b', 'main'], T0)
+      mkdirSync(join(root, 'notes'))
+      const { repos } = await planRepos([{ path: join(root, 'notes', 'a.md'), startedAt: null, read: true }])
+      expect(repos).toEqual([])
+    } finally {
+      process.env.HOME = saved
+    }
   })
 
   it('leaves out, and counts, what it can’t send', async () => {
@@ -93,9 +130,9 @@ describe('which repos an import sends', () => {
     git(dev, ['config', 'uploadpack.allowFilter', 'true'])
     git(root, ['clone', '-q', '--no-local', '--filter=blob:none', `file://${dev}`, partial])
     const { repos, skipped } = await planRepos([
-      { cwd: scratch, startedAt: null },
-      { cwd: join(root, 'nowhere', 'at-all'), startedAt: null },
-      { cwd: partial, startedAt: null },
+      { path: scratch, startedAt: null },
+      { path: join(root, 'nowhere', 'at-all'), startedAt: null },
+      { path: partial, startedAt: null },
     ])
     expect(repos).toEqual([])
     expect(skipped).toEqual({
@@ -133,7 +170,7 @@ describe('sending a repo', () => {
   it('sends the whole history once, and the developer’s repo is left as it was', async () => {
     const { dev, amended } = clone()
     const before = git(dev, ['for-each-ref'])
-    const { repos } = await planRepos([{ cwd: dev, startedAt: (T0 + 50) * 1000 }])
+    const { repos } = await planRepos([{ path: dev, startedAt: (T0 + 50) * 1000 }])
     const { sent, fetchImpl } = server()
     const results = await sendRepos(repos, opts(fetchImpl))
 
@@ -154,7 +191,7 @@ describe('sending a repo', () => {
 
   it('sends only what the server lacks, and its refs alone when that is nothing', async () => {
     const { dev, base, feature, amended } = clone()
-    const { repos } = await planRepos([{ cwd: dev, startedAt: (T0 + 50) * 1000 }])
+    const { repos } = await planRepos([{ path: dev, startedAt: (T0 + 50) * 1000 }])
     const unknown = 'f'.repeat(40) // another machine's commit, which this one has never had
     const some = server([base, unknown])
     await sendRepos(repos, opts(some.fetchImpl))
@@ -169,7 +206,7 @@ describe('sending a repo', () => {
 
   it('says so, and sends nothing, when the server takes no repos', async () => {
     const { dev } = clone()
-    const { repos } = await planRepos([{ cwd: dev, startedAt: null }])
+    const { repos } = await planRepos([{ path: dev, startedAt: null }])
     const refusing = (async () =>
       Response.json({ error: 'this control plane has no blob store' }, { status: 503 })) as unknown as typeof fetch
     const results = await sendRepos(repos, opts(refusing))

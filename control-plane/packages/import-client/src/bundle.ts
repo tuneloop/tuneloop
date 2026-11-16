@@ -70,6 +70,11 @@ export async function buildBundle(transcriptPath: string, opts: BuildBundleOptio
   }
 }
 
+/** A Claude Code session's other transcripts: its `<id>/` folder's (subagents). None for a harness without one. */
+export async function sessionFiles(transcriptPath: string): Promise<string[]> {
+  return (await walkSession(sessionDir(transcriptPath))).filter((f) => f.endsWith('.jsonl'))
+}
+
 async function walkSession(dir: string): Promise<string[]> {
   let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>
   try {
