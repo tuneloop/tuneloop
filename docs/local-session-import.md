@@ -872,3 +872,48 @@ Still open for studies, in order:
 1. **Attachments** by hash.
 2. **Picking by signals on imports:** `router labels` claims turns from
    `requests`. The advanced path only.
+
+### Next: a study end to end on one machine
+
+The goal (the user's, 2026-11-16): a study of imported sessions run on a
+developer's own machine, everything under docker compose, the replays in
+Docker containers, no Modal. Nothing like it has run yet; CI has run the
+Docker provider only through replay cells. What is left, in order:
+
+- **A `docker-compose.yml`** (none exists): Postgres, the gateway and its
+  `router migrate`, the `router sessions` loop, the control plane and its
+  migrator, the mining worker (`snapshot`) and the replay loop (`replay`),
+  sharing one `TUNELOOP_CONFIG_KEY`. Redis isn't needed.
+- **Shared volumes:** one blob folder (`ROUTER_BLOB_DIR`) for the gateway,
+  the control plane, mining and replay, and a mirrors volume for mining.
+- **Docker sandboxes, not Modal:** the host's `/var/run/docker.sock` mounted
+  into the mining and replay containers, `SANDBOX_PROVIDERS=docker` on the
+  control plane, Docker picked in the sandbox setup. Sandboxes need no
+  network: the relay carries their calls.
+- **Images built locally:** the gateway (root `Dockerfile`), the control
+  plane (`control-plane/Dockerfile`) and mining (`mining/Dockerfile` with
+  `ROUTER_IMAGE`). Each exists; they have never been one compose build.
+- **A sandbox base image for arm64:** `ghcr.io/tuneloop/sandbox:1` is
+  amd64 only, so an Apple Silicon machine runs it emulated (slow; libfaketime
+  under emulation untested). Build `mining/sandbox-image` for the host and set
+  it as the organization's base image.
+- **`router sessions` must run:** grading reads a run's candidate session
+  as the gateway rebuilds it, though imports themselves never use it.
+- **A metered provider published:** an Anthropic API key or Bedrock. A
+  subscription can't serve the Mining key, which every run and the grader
+  call on.
+- **The organization set up in the UI:** sign up, then the sandbox setup
+  (Docker, the mining model), which mints the Mining key.
+- **Import from the host:** the Import tab's `npx` command against
+  `http://localhost:4400`; sessions and repo bundles land in the shared blob
+  folder, and the mining worker fills the mirrors from them.
+- **Prep's first real Docker run:** session snapshot, harness layer,
+  reference replay and decisions have run only in tests and the dry run, so
+  expect fixes here.
+- **A small first study:** one or two imported sessions against two models.
+  It spends real money: the candidates, the simulated user, the grader and
+  the judge.
+- **The stacked PRs landed** (#196 to #202 and step 5's), with compose on top.
+- **Known gaps that may show:** an imported session's attachments don't
+  reach its runs yet (attachments by hash, above), and Claude Code's stripped
+  `cd <dir> &&` is undecided (step 1).
