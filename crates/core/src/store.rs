@@ -255,6 +255,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "060_import_keys",
         include_str!("../../../migrations/060_import_keys.sql"),
     ),
+    (
+        "061_repo_bundles",
+        include_str!("../../../migrations/061_repo_bundles.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the

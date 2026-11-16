@@ -123,13 +123,15 @@ def test_mirrors_sync_in_the_background_so_a_branch_deleted_before_any_snapshot_
     assert "org_beta" not in out, "an App not installed yet isn't tried"
 
 
-def test_an_organization_without_an_installed_app_is_refused(conn, tmp_path):  # noqa: F811
-    gh = github_for(conn, tmp_path, Answers())
-    with pytest.raises(GitHubError, match="has not connected GitHub"):
-        gh.token("org_alpha")
-    connected(conn, installation_id=None)
-    with pytest.raises(GitHubError, match="registered but not installed"):
-        gh.sync("org_alpha")
+def test_an_organization_without_an_installed_app_has_no_token_and_asks_nothing_of_github(conn, tmp_path):  # noqa: F811
+    """Its repos may come from imports instead (docs/local-session-import.md, piece 6), so none is no error."""
+    gh = github_for(conn, tmp_path, Answers())  # asked anything, it fails
+    assert gh.token("org_alpha") is None
+    gh.sync("org_alpha")
+    connected(conn, installation_id=None)  # registered, not installed: nothing to reach yet
+    gh.settings.mirror_every_s = 0
+    gh.sync("org_alpha")
+    assert gh.token("org_alpha") is None
 
 
 def test_mirror_by_hand_syncs_now_and_says_what_each_repo_holds(conn, tmp_path):  # noqa: F811
