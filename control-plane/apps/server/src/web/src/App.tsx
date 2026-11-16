@@ -142,7 +142,7 @@ export function App() {
         ) : tab === '/sessions' ? (
           <Sessions />
         ) : tab === '/import' ? (
-          <Import />
+          <Import canStudy={me.user.role !== 'member'} />
         ) : tab === '/benchmarks' ? (
           <Benchmarks />
         ) : tab === '/benchmarks-v2' ? (

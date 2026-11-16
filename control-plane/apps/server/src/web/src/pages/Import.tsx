@@ -9,9 +9,13 @@
  * The token is minted when the developer asks for the command, not when the page opens: it is shown once (only its
  * hash is stored), and a page left open should not leave tokens behind. It can upload sessions and their repos,
  * nothing else, and the Keys tab revokes it.
+ *
+ * Then, for those who can make one, the way to a first study (docs/local-session-import.md, piece 9): New study on
+ * Benchmarks V2, opened on the viewer's latest imported sessions (`?new=imported`).
  */
-import { useEffect, useState } from 'react'
-import { imports } from '@/lib/api'
+import { useCallback, useEffect, useState } from 'react'
+import { imports, sessions as sessionsApi } from '@/lib/api'
+import { navigate } from '@/router'
 import { Button } from '@/components/ui/button'
 import { Panel } from '@/components/ui/panel'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -42,7 +46,56 @@ function Command({ label, text }: { label: string; text: string }) {
   )
 }
 
-export function Import() {
+/** How many of the viewer's imported sessions New study opens with: a first study's worth, more chosen there. */
+export const IMPORTED_CHOSEN = 10
+
+/** The viewer's imported sessions a study can run, newest first: the first page's worth. */
+export const importedSessions = () => sessionsApi.list({ imported: '1', runnable: '1', user: 'me' })
+
+/** The way from an import to a study of it: how many the viewer has imported, and New study opened on them. */
+function StudyThem() {
+  const [count, setCount] = useState<{ n: number; more: boolean } | null>(null)
+  const [error, setError] = useState<Error | null>(null)
+  const load = useCallback(() => {
+    setError(null)
+    importedSessions().then(
+      (res) => setCount({ n: res.sessions.length, more: res.nextCursor !== null }),
+      (err: Error) => setError(err),
+    )
+  }, [])
+  useEffect(load, [load])
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Study them</CardTitle>
+        <CardDescription>
+          Re-run your imported sessions on other models: each runs from its first turn to its last on every model you
+          try, and is graded against what the session itself did.
+        </CardDescription>
+      </CardHeader>
+      <CardBody>
+        {error ? <Alert>{error.message}</Alert> : null}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="button" disabled={!count?.n} onClick={() => navigate('/benchmarks-v2?new=imported')}>
+            New study of my imported sessions
+          </Button>
+          <span className="text-[13px] text-muted-fg">
+            {count === null
+              ? 'Looking for your imported sessions…'
+              : count.n === 0
+                ? 'None imported yet: run the command above, then check again.'
+                : `${count.more ? `${count.n}+` : count.n} imported; it starts with the latest ${Math.min(count.n, IMPORTED_CHOSEN)}.`}
+          </span>
+          <button type="button" className="text-[13px] text-primary hover:underline" onClick={load}>
+            Check again
+          </button>
+        </div>
+      </CardBody>
+    </Card>
+  )
+}
+
+export function Import({ canStudy }: { canStudy: boolean }) {
   const [client, setClient] = useState<{ client: string; server: string } | null>(null)
   const [token, setToken] = useState<string | null>(null)
   const [error, setError] = useState<Error | null>(null)
@@ -108,6 +161,7 @@ export function Import() {
           </div>
         </CardBody>
       </Card>
+      {canStudy ? <StudyThem /> : null}
     </div>
   )
 }

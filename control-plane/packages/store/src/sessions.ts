@@ -68,6 +68,8 @@ export interface SessionListOptions {
   q?: string
   /** Only sessions a study can run (`RUNNABLE`), for the New study dialog to choose from. */
   runnable?: boolean
+  /** Only sessions imported from a developer's machine (`cost_source = 'import'`), for the Import tab's study. */
+  imported?: boolean
   /** Sessions that aren't developer work as well (`sessions.synthetic`), which are left out otherwise. */
   synthetic?: boolean
   limit?: number
@@ -159,6 +161,7 @@ export async function listSessions(
   if (options.to) where.push(`s.started_at < ${bind(options.to)}`)
   if (options.ownerId) where.push(`k.user_id = ${bind(options.ownerId)}`)
   if (options.runnable) where.push(RUNNABLE)
+  if (options.imported) where.push(`s.cost_source = 'import'`)
   if (!options.synthetic) where.push('s.synthetic IS NULL')
   if (options.q) {
     const q = bind(literal(options.q))
