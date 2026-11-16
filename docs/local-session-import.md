@@ -37,7 +37,11 @@ sign-up.
    ```
 
 3. Imported sessions appear on the Sessions tab, marked as imported.
-4. A new study picks from them as from captured sessions.
+4. **A new study runs them on other models** (piece 9): choose the models to
+   try and the sessions, and each session runs start to end once per model,
+   graded against what the session itself did. No signals, classifier or
+   routing are set up for it. Studies that route turns by signals are the
+   advanced option, there when wanted.
 
 ## Decisions
 
@@ -65,6 +69,11 @@ sign-up.
 - **A session's start is read, not guessed.** The client records each
   session's repo, root, commit and branch from the harness's own record and
   git's reflog, and the server takes them as declared.
+- **The first study needs no signals** (decided 2026-11-16). Re-running whole
+  sessions on another model is the study an imported session is for, and it
+  routes nothing, so signals, a classifier and a published routing are not
+  asked for. A study that routes turns by signals stays, as the advanced path
+  (piece 9).
 
 ## Reuse
 
@@ -375,7 +384,49 @@ lines around each change.
 
 ### 9. Studies on imported sessions
 
-What reads captured requests in the study path today, and what changes:
+Two paths, one kind of study ([studies.md](studies.md)). The first is the one
+the Import page leads to; the second is today's study, for when routing by
+signals is the question.
+
+**Whole sessions on other models.** Each session runs from its first turn to
+its last on one model, once per model tried. In a study's own terms: a rule
+with no entries, Everything else's candidates the models tried, and a
+one-model baseline. Each config is one model for every turn, and runs, grading
+and judging are as for any study.
+
+- **What it asks for:**
+  - the models to try, at least one, each one the Mining key is served;
+  - a baseline model, prefilled with the model most of the chosen sessions
+    ran on (the documents record it), so the verdict reads as "against what
+    you used";
+  - the sessions: chosen by hand (the Import page offers the ones just
+    imported) and N more at random from a range, as today;
+  - the run settings, as today.
+- **What it doesn't ask for:** signals, a classifier, or a published routing.
+  Readiness is a published configuration whose providers serve the models,
+  a sandbox setup with its mining model and key, and repos (an import, or
+  the GitHub App).
+- **Its configs are drafts of their own.** A config is `{model_id: <the
+  study's>, default: [model]}` with no rules, validated by the gateway like
+  any draft. Today a draft is served under the published routing's
+  `model_id`, so a study can't be made without a published routing; a
+  whole-session config names its own, and with one model and no rules the
+  routing's other settings decide nothing.
+- **Picking labels nothing.** With no entries, every turn of a session takes
+  the config's model, so every session is touched by every candidate that
+  isn't the baseline model, with an exposure of 1. A session is kept when its
+  start resolves. `router labels` isn't called, so an imported session needs
+  no classifying on this path.
+- **The dialog opens on it.** New study shows Models to try, Baseline, the
+  sessions and the run settings. "Route by signals" is a section below,
+  closed, that adds the rule's entries and the current-routing baseline; it
+  is offered when the published configuration has signals and a classifier,
+  and says what is missing otherwise.
+
+**Studies that route by signals** (the advanced path) are today's: entries
+per signal, Everything else, a current-routing or one-model baseline, and the
+base routing ([studies.md](studies.md)). On imported sessions they need more
+than captured sessions do:
 
 - **Picking (`router labels`).** The classifier claims turns from `requests`
   (`turn_kind`, the request body, its headers) and writes status on those
@@ -384,10 +435,14 @@ What reads captured requests in the study path today, and what changes:
   assistant text, the tools used), which enterprise's `extractTurns` built
   from the same model. Labels go in `classifications`, whose `request_id` has
   no foreign key to `requests`. Signals read from headers have none to read.
+- **Readiness** adds a published routing with signals, and a classifier.
+
+On both paths:
+
 - **Which user messages open a turn** (`db.openings`, from
   `requests.turn_kind`): the imported document carries it (piece 5).
 - **Attachments**: by hash from the blob store (pieces 4 and 5).
-- **Readiness**: a GitHub App, or an imported repo for each session picked.
+- **Repos**: a GitHub App, or an imported repo for each session picked.
 - Everything else (prep, runs, grading, judging) reads the document or the
   run's own traffic, which still goes through the gateway.
 
@@ -468,8 +523,13 @@ the home folder; reflogs turned off; two machines importing one repo.
    Import page.
 4. **Repos and starts:** bundles, start facts, intake into the mirror,
    readiness.
-5. **Studies:** classifying from the document, openings, attachments by hash.
-6. **Uncommitted starts** from Claude Code's file history.
+5. **Whole-session studies** (piece 9): readiness by path, configs with a
+   `model_id` of their own, picking without labels, and the dialog's first
+   form. This is what the onboarding flow needs.
+6. **Attachments by hash**, on both paths.
+7. **Studies that route by signals, on imports:** classifying from the
+   document.
+8. **Uncommitted starts** from Claude Code's file history.
 
 ## Status
 
@@ -753,5 +813,10 @@ Open in step 4:
 
 Still open for studies, in order:
 
-1. **Picking:** `router labels` claims turns from `requests`.
+1. **Whole-session studies** (piece 9): a study of models alone, with no
+   signals, classifier or published routing. Readiness asks for all three
+   today, a config is served under the published routing's `model_id`, and
+   picking labels every turn first.
 2. **Attachments** by hash.
+3. **Picking by signals on imports:** `router labels` claims turns from
+   `requests`. The advanced path only.
