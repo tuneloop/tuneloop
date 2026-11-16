@@ -1,0 +1,4 @@
+# The image installs its own environment (uv sync); a developer's is for macOS.
+.venv
+**/__pycache__
+.pytest_cache

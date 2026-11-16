@@ -4,3 +4,6 @@ spool
 blobs
 *.md
 scripts
+.claude
+control-plane
+mining

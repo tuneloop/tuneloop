@@ -1,0 +1,209 @@
+# Everything on one machine (docs/local-session-import.md, "A study end to
+# end on one machine"): Postgres, the gateway, the session rebuilder, the
+# control plane, and the mining and replay workers, with sandboxes as Docker
+# containers on this machine's own daemon.
+#
+#   echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # once
+#   docker compose up --build -d
+#   open http://localhost:4400
+#
+# README.md ("With Docker Compose") is the walkthrough. The control plane is
+# on http://localhost:4400 and the gateway on http://localhost:4318. What is
+# kept between runs is in named volumes (postgres, blobs, spool, mirrors);
+# `docker compose down -v` drops them. Needs Compose 2.17 or later, for the
+# mining image's `service:` build context.
+#
+# The deployed shape is deploy/k8s; this follows it, service for service,
+# with three differences: one folder of blobs shared by every service in
+# place of S3, Docker sandboxes in place of Modal or Kubernetes, and no Redis
+# (one gateway keeps its tables in memory).
+
+name: tuneloop
+
+x-database: &database
+  DATABASE_URL: postgres://tuneloop:tuneloop@postgres:5432/tuneloop
+
+# The master key every published credential is sealed with, the same in each
+# service that opens one or asks the gateway's internal routes. From `.env`.
+x-config-key: &config-key
+  TUNELOOP_CONFIG_KEY: ${TUNELOOP_CONFIG_KEY:?set TUNELOOP_CONFIG_KEY in .env, e.g. openssl rand -hex 32}
+
+# The gateway's image: the gateway, and the `router` CLI beside it.
+x-router-build: &router-build
+  context: .
+  dockerfile: Dockerfile
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: tuneloop
+      POSTGRES_PASSWORD: tuneloop
+      POSTGRES_DB: tuneloop
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    # On loopback only, for psql from the host.
+    ports:
+      - "127.0.0.1:${TUNELOOP_POSTGRES_PORT:-5434}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tuneloop", "-d", "tuneloop"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # The gateway's migrations, which own `organizations` and everything the
+  # data plane reads; the control plane's come after.
+  migrate:
+    image: tuneloop-router:local
+    build: *router-build
+    entrypoint: ["router", "migrate"]
+    environment:
+      <<: *database
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  gateway:
+    image: tuneloop-router:local
+    build: *router-build
+    environment:
+      <<: [*database, *config-key]
+      ROUTER_BIND: 0.0.0.0:4318
+      ROUTER_BLOB_DIR: /data/blobs
+      ROUTER_SPOOL_DIR: /data/spool
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - blobs:/data/blobs
+      - spool:/data/spool
+    ports:
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Rebuilds sessions from the gateway's capture once they go quiet. Imports
+  # never need it; a study does, since grading reads each run's candidate
+  # session as rebuilt from what the gateway captured.
+  sessions:
+    image: tuneloop-router:local
+    build: *router-build
+    entrypoint: ["router", "sessions"]
+    environment:
+      <<: *database
+      ROUTER_BLOB_DIR: /data/blobs
+    volumes:
+      - blobs:/data/blobs
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  control-plane-migrate:
+    image: tuneloop-control-plane:local
+    build: control-plane
+    entrypoint: ["node", "apps/server/dist/migrate-cli.js"]
+    environment:
+      <<: *database
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  control-plane:
+    image: tuneloop-control-plane:local
+    build: control-plane
+    # Root, unlike the image's `node`: it writes imported repos into the blob
+    # folder, whose fan-out folders the gateway (root) may have made first.
+    user: "0"
+    environment:
+      <<: [*database, *config-key]
+      TUNELOOP_GATEWAY_URL: http://gateway:4318
+      # No CONTROL_PLANE_ORIGIN: with nothing in front rewriting Host, the
+      # request's own is right, so http://localhost:4400 and
+      # http://127.0.0.1:4400 both pass the CSRF check and both give the
+      # Import tab a command that reaches this machine.
+      # Plain http on localhost: a Secure cookie would never be sent.
+      CONTROL_PLANE_COOKIE_INSECURE: "1"
+      ROUTER_BLOB_DIR: /data/blobs
+      SANDBOX_PROVIDERS: docker
+      SANDBOX_BASE_IMAGE: tuneloop-sandbox:local
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - blobs:/data/blobs
+    ports:
+      - "127.0.0.1:4400:4400"
+    depends_on:
+      control-plane-migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+  # The image every sandbox starts from, built for this machine's own
+  # architecture (the published one is linux/amd64 alone). Nothing runs from
+  # this service; it is here so `up --build` builds the image.
+  sandbox-image:
+    image: tuneloop-sandbox:local
+    build: mining/sandbox-image
+    entrypoint: ["true"]
+    restart: "no"
+
+  # Sessions snapshotted, tasks drafted and frozen, and a study's picking and
+  # prep. Sandboxes are containers on this machine's daemon, through its socket.
+  mining:
+    image: tuneloop-mining:local
+    build: &mining-build
+      context: mining
+      # The `router` binary comes from the gateway's image, built above.
+      args:
+        ROUTER_IMAGE: tuneloop-router
+      additional_contexts:
+        tuneloop-router: service:gateway
+    command: ["snapshot", "--parallel", "2"]
+    environment:
+      <<: [*database, *config-key]
+      ROUTER_BLOB_DIR: /data/blobs
+      ROUTER_MIRROR_DIR: /var/lib/mirrors
+      TUNELOOP_GATEWAY_URL: http://gateway:4318
+      SANDBOX_BASE_IMAGE: tuneloop-sandbox:local
+    volumes:
+      - blobs:/data/blobs
+      - mirrors:/var/lib/mirrors
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      control-plane-migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_started
+      sandbox-image:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # The cells of a study's runs, their grading and judging. A cell's sandbox
+  # has no network: its model and tool calls come back over the exec stream
+  # to this container, which sends them to the gateway.
+  replay:
+    image: tuneloop-mining:local
+    build: *mining-build
+    command: ["replay", "--parallel", "2"]
+    environment:
+      <<: [*database, *config-key]
+      ROUTER_BLOB_DIR: /data/blobs
+      TUNELOOP_GATEWAY_URL: http://gateway:4318
+    volumes:
+      - blobs:/data/blobs
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      control-plane-migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_started
+      sandbox-image:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  postgres:
+  blobs:
+  spool:
+  mirrors:
