@@ -1,7 +1,7 @@
 # Local session import
 
-Status (2026-11-16): the converter, the server, the client and repos are
-built; see [Status](#status). A way to bring a
+Status (2026-11-16): the converter, the server, the client, repos and
+whole-session studies are built; see [Status](#status). A way to bring a
 developer's existing coding-agent sessions, and the repos they ran in, into a
 deployment that has never seen them, so a first study can run minutes after
 sign-up.
@@ -207,7 +207,8 @@ plugin-setup's backfill, with these changes:
   workers under compose, S3 on Kubernetes.
 - **Costs** are priced from the transcript's token usage with our price
   table (`crates/core/data/models.json`), not enterprise's copy, and marked
-  `cost_source = 'import'`.
+  `cost_source = 'import'`. The control plane holds no copy of the table, as
+  it holds no YAML parser: the parse loop asks the gateway (step 5).
 
 ### 5. Document fidelity
 
@@ -406,12 +407,11 @@ and judging are as for any study.
   Readiness is a published configuration whose providers serve the models,
   a sandbox setup with its mining model and key, and repos (an import, or
   the GitHub App).
-- **Its configs are drafts of their own.** A config is `{model_id: <the
-  study's>, default: [model]}` with no rules, validated by the gateway like
-  any draft. Today a draft is served under the published routing's
-  `model_id`, so a study can't be made without a published routing; a
-  whole-session config names its own, and with one model and no rules the
-  routing's other settings decide nothing.
+- **Its configs are models, not drafts** (decided 2026-11-16). A config of
+  one model for every turn runs as that model, as a one-model baseline
+  always has: no draft, no validator, and no published routing whose
+  `model_id` a draft is served under. Its identity is `model:<m>`, so a run
+  of a session on that model is reused by any study, in either role.
 - **Picking labels nothing.** With no entries, every turn of a session takes
   the config's model, so every session is touched by every candidate that
   isn't the baseline model, with an exposure of 1. A session is kept when its
@@ -536,7 +536,8 @@ the home folder; reflogs turned off; two machines importing one repo.
 *2026-11-16: steps 1 to 3 are built (the converter, the server, the
 client), imported sessions open their turns and record their starts, and
 the client sends their repos, which the mining worker takes into the
-organization's mirror (step 4, repos).*
+organization's mirror (step 4, repos). A study of models alone can be made
+of them, with nothing routed (step 5).*
 
 ### Step 1: the converter
 
@@ -666,7 +667,6 @@ Found by that run, not handled yet:
 
 Open in step 2:
 
-- **Costs** are not priced: `cost_usd` is null on imported sessions.
 - **Attachments** aren't stored in the blob store yet. The control plane can
   write it since step 4 (`cp-config/blob-store.ts`).
 - **The loop parses in the request process.** A large upload's parse holds
@@ -811,12 +811,109 @@ Open in step 4:
 - **Repos** (step 4): imported sessions' starts resolve in mirrors filled
   from the developer's clones.
 
+- **Whole-session studies** (step 5).
+
+### Step 5: whole-session studies
+
+A study of models alone, with no signals, classifier or published routing:
+the onboarding path (piece 9).
+
+- **Configs of one model** (`createStudy`, `study-rule.ts`). A rule with no
+  entries makes a config of each model it tries, which runs as that model,
+  with no draft. One equal to a one-model baseline is left out, as one equal
+  to the base routing is. Drafts, and with them the published routing and
+  the validator, are made only for entries or a current-routing baseline
+  (`routesBySignals`).
+- **Readiness by path.** Every study needs providers, a sandbox setup with
+  its mining model and key, and repos (`unready`). Routing by signals, or a
+  current-routing baseline, also needs a published routing and a classifier
+  (`unreadySignals`).
+- **Picking labels nothing** when a study has no draft (`pick.py`). Each
+  session's main-thread turns come from its document, as prep reads them
+  (`worker.turn_counter`), and every turn is touched: exposure 1, nothing
+  spent. A one-model candidate against the base routing is compared turn by
+  turn, as before.
+- **Prep needed no change.** Its document steps (openings, the whole-thread
+  span, the draft, the halves, the decisions' conversation) pass for every
+  imported session with turns in the scratch database (116 of 121; the
+  other 5 are plugin-setup's uploads of Codex guardian and never-used
+  threads, which the import client now leaves out). Where the step-4 mirrors
+  were filled, every start that resolves builds its reference's replay plan:
+  63, none dropped. A prep test pins declared openings.
+- **Prices.** The gateway's `POST /internal/price` prices calls named by
+  their model alone (`pricing::price_of_model`: a Bedrock id by its vendor,
+  else every list by `price_for`'s rules, a leading `provider/` dropped; the
+  lists that answer must agree, so an open model hosts serve at different
+  rates is unpriced). The parse loop sends every reply's model and tokens and
+  writes the sum as `cost_usd`; none when nothing is priced or the gateway
+  can't be asked. IMPORT_VERSION 3 prices the stored uploads.
+- **The dialog** opens on Models to try and a baseline model, prefilled with
+  the one the chosen sessions first replied with (`usualModel`). "Route by
+  signals", closed below, holds the entries, the current-routing baseline
+  and the base routing, and says what is missing when the organization
+  can't route.
+- **From the Import tab**, "New study of my imported sessions" opens New
+  study (`/benchmarks-v2?new=imported`) on the viewer's latest ten (the
+  sessions list's hidden `imported=1`), none at random.
+
+Checked in a browser against a local control plane with the fake validator:
+an organization with providers alone made a study of two models from its
+imported sessions, with no draft validated.
+
+Open in step 5:
+
+- **A live study on imported sessions** (sandboxes and model spend): not run
+  yet.
+- The study page shows the rule as authored, so a model equal to the
+  baseline is still listed under "tries".
+
 Still open for studies, in order:
 
-1. **Whole-session studies** (piece 9): a study of models alone, with no
-   signals, classifier or published routing. Readiness asks for all three
-   today, a config is served under the published routing's `model_id`, and
-   picking labels every turn first.
-2. **Attachments** by hash.
-3. **Picking by signals on imports:** `router labels` claims turns from
+1. **Attachments** by hash.
+2. **Picking by signals on imports:** `router labels` claims turns from
    `requests`. The advanced path only.
+
+### Next: a study end to end on one machine
+
+The goal (the user's, 2026-11-16): a study of imported sessions run on a
+developer's own machine, everything under docker compose, the replays in
+Docker containers, no Modal. Nothing like it has run yet; CI has run the
+Docker provider only through replay cells. What is left, in order:
+
+- **A `docker-compose.yml`** (none exists): Postgres, the gateway and its
+  `router migrate`, the `router sessions` loop, the control plane and its
+  migrator, the mining worker (`snapshot`) and the replay loop (`replay`),
+  sharing one `TUNELOOP_CONFIG_KEY`. Redis isn't needed.
+- **Shared volumes:** one blob folder (`ROUTER_BLOB_DIR`) for the gateway,
+  the control plane, mining and replay, and a mirrors volume for mining.
+- **Docker sandboxes, not Modal:** the host's `/var/run/docker.sock` mounted
+  into the mining and replay containers, `SANDBOX_PROVIDERS=docker` on the
+  control plane, Docker picked in the sandbox setup. Sandboxes need no
+  network: the relay carries their calls.
+- **Images built locally:** the gateway (root `Dockerfile`), the control
+  plane (`control-plane/Dockerfile`) and mining (`mining/Dockerfile` with
+  `ROUTER_IMAGE`). Each exists; they have never been one compose build.
+- **A sandbox base image for arm64:** `ghcr.io/tuneloop/sandbox:1` is
+  amd64 only, so an Apple Silicon machine runs it emulated (slow; libfaketime
+  under emulation untested). Build `mining/sandbox-image` for the host and set
+  it as the organization's base image.
+- **`router sessions` must run:** grading reads a run's candidate session
+  as the gateway rebuilds it, though imports themselves never use it.
+- **A metered provider published:** an Anthropic API key or Bedrock. A
+  subscription can't serve the Mining key, which every run and the grader
+  call on.
+- **The organization set up in the UI:** sign up, then the sandbox setup
+  (Docker, the mining model), which mints the Mining key.
+- **Import from the host:** the Import tab's `npx` command against
+  `http://localhost:4400`; sessions and repo bundles land in the shared blob
+  folder, and the mining worker fills the mirrors from them.
+- **Prep's first real Docker run:** session snapshot, harness layer,
+  reference replay and decisions have run only in tests and the dry run, so
+  expect fixes here.
+- **A small first study:** one or two imported sessions against two models.
+  It spends real money: the candidates, the simulated user, the grader and
+  the judge.
+- **The stacked PRs landed** (#196 to #202 and step 5's), with compose on top.
+- **Known gaps that may show:** an imported session's attachments don't
+  reach its runs yet (attachments by hash, above), and Claude Code's stripped
+  `cd <dir> &&` is undecided (step 1).

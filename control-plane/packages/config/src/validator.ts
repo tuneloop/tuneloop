@@ -171,6 +171,22 @@ export interface Validator {
    * provider no type matches throws `ConversionRefused`.
    */
   convert(document: unknown): Promise<{ document: unknown; notes: string[] }>
+  /**
+   * What each call cost at the gateway's price table, in USD, or null for a
+   * model it can't price: an imported session's calls, each named by its model
+   * alone (docs/local-session-import.md, piece 4).
+   *
+   * **There is no price table in this package either**, for the reason there
+   * is no YAML parser: a captured session and an imported one are priced by
+   * one table and one lookup, so a study's estimate weighs them alike.
+   */
+  price(calls: PricedCall[]): Promise<Array<number | null>>
+}
+
+/** One call to price: its model, as the transcript names it, and its tokens. */
+export interface PricedCall {
+  model: string
+  usage: { input: number; output: number; cacheRead: number; cacheCreate5m: number; cacheCreate1h: number }
 }
 
 /** A provider in a pasted document that no provider type matches. */
@@ -290,6 +306,13 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
     async convert(document) {
       const answer = await call<{ document: unknown; notes?: string[] }>('/internal/config/convert', { document }, true)
       return { document: answer.document, notes: answer.notes ?? [] }
+    },
+    async price(calls) {
+      const answer = await call<{ calls?: Array<{ usd?: unknown }> }>('/internal/price', { calls })
+      if (!Array.isArray(answer?.calls) || answer.calls.length !== calls.length) {
+        throw new ValidatorUnavailable('the price table answered something this client cannot read')
+      }
+      return answer.calls.map((c) => (typeof c?.usd === 'number' ? c.usd : null))
     },
   }
 }

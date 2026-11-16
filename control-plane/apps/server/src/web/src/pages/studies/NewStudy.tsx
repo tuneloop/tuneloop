@@ -1,12 +1,20 @@
 /**
- * "+ New study" (docs/studies.md): a rule's entries, each a match on the
- * published signals and the models to try for it, and the models to try for
- * Everything else (the default); each config is exactly one model per entry
- * plus one for Everything else. Then a baseline, and with a current-routing
- * one the base routing it runs, starting as the published lists, to swap out
- * models the Mining key can't be served; its sessions, chosen by hand from
- * any time and run whether or not the rule touches them (AL-258), and how
- * many more to pick at random from when; and the settings the runs take. Starting it picks the sessions and runs
+ * "+ New study" (docs/studies.md). It opens on a study of models alone
+ * (docs/local-session-import.md, piece 9): the models to try, each running
+ * every session start to end as the one model for every turn, against a
+ * baseline model, prefilled with the one the chosen sessions ran on. It needs
+ * no signals, classifier or published routing.
+ *
+ * "Route by signals", closed below, is the advanced study: a rule's entries,
+ * each a match on the published signals and the models to try for it, the
+ * models to try becoming Everything else (the default); each config is then
+ * exactly one model per entry plus one for Everything else. It adds the
+ * current routing as a baseline, with the base routing it runs, starting as
+ * the published lists, to swap out models the Mining key can't be served.
+ *
+ * Either way: its sessions, chosen by hand from any time and run whether or
+ * not the rule touches them (AL-258), and how many more to pick at random from
+ * when; and the settings the runs take. Starting it picks the sessions and runs
  * them: there is no second step. A session an earlier study already ran a
  * config of the same way reuses that run unless re-running is asked for, and
  * which will isn't known until sessions are picked, so the runs shown are the
@@ -24,8 +32,10 @@ import {
   expandStudy,
   meanSessionCost,
   ruleOf,
+  sameAsBaseline,
   studyEstimate,
   unservedModels,
+  usualModel,
   type StudyBase,
   type StudyEntry,
   type StudyRule,
@@ -70,15 +80,30 @@ const textOf = (base: StudyBase): BaseText => ({
   rules: base.rules.map((r) => ({ match: r.match, models: r.models.join(', ') })),
 })
 
-export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
+export function NewStudy({
+  onClose,
+  onCreated,
+  initialChosen = [],
+}: {
+  onClose: () => void
+  onCreated: (id: string) => void
+  /** Sessions it opens with chosen: those just imported, from the Import tab. */
+  initialChosen?: SessionListItem[]
+}) {
   const [name, setName] = useState('')
   const [baseText, setBaseText] = useState<BaseText | null>(null)
+  // "Route by signals", open: the rule's entries and a current-routing baseline. Closed, a study of models alone.
+  const [bySignals, setBySignals] = useState(false)
   const [entries, setEntries] = useState<StudyEntry[]>([EMPTY_ENTRY])
+  // The models to try; Everything else's once the study routes by signals.
   const [fallback, setFallback] = useState<string[]>([])
-  const [baseline, setBaseline] = useState<Baseline>('routing')
+  const [baselineKind, setBaselineKind] = useState<Baseline>('routing')
   const [baselineModel, setBaselineModel] = useState('')
-  const [chosen, setChosen] = useState<SessionListItem[]>([])
-  const [sessions, setSessions] = useState('10')
+  // Picked by hand: then the chosen sessions no longer prefill it.
+  const [baselinePicked, setBaselinePicked] = useState(false)
+  const [chosen, setChosen] = useState<SessionListItem[]>(initialChosen)
+  // None at random when it opens on chosen sessions: those just imported are the study.
+  const [sessions, setSessions] = useState(initialChosen.length ? '0' : '10')
   const sessionRange = useSessionRange('30')
   const [parallel, setParallel] = useState('')
   const [support, setSupport] = useState<Record<Role, string>>({ grader: '', simulator: '', environment: '' })
@@ -112,8 +137,19 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
 
   const data = options?.data ?? null
   const current = options?.key === rangeKey && !loadError
-  // An entry with nothing picked is left out, so a study can change the default alone.
-  const rule: StudyRule = useMemo(() => ruleOf(entries, fallback), [entries, fallback])
+  // The baseline the chosen sessions ran on, until one is picked by hand.
+  useEffect(() => {
+    if (baselinePicked || !data) return
+    const usual = usualModel(chosen, data.models)
+    if (usual) setBaselineModel(usual)
+  }, [chosen, data, baselinePicked])
+  // Closed, the baseline is one model; open, the current routing too.
+  const baseline: Baseline = bySignals ? baselineKind : 'model'
+  // An entry with nothing picked is left out, so a study can change the default alone. Closed, there are none.
+  const rule: StudyRule = useMemo(
+    () => (bySignals ? ruleOf(entries, fallback) : ruleOf([], fallback)),
+    [bySignals, entries, fallback],
+  )
   // An entry for all signals is Everything else (AL-253), which then needs no models of its own.
   const forAll = rule.rules.some((e) => Object.keys(e.match).length === 0)
   const checked = useMemo(() => (data ? checkStudyRule(rule, data.signals, data.models) : null), [data, rule])
@@ -125,19 +161,24 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
       },
     [baseText],
   )
+  // A rule with no entries needs nothing published to route by: its configs are its models.
   const planned = useMemo(() => {
-    if (!base || !checked || 'error' in checked) return null
+    if (!checked || 'error' in checked) return null
     return expandStudy(base, checked.rule).configs
   }, [base, checked])
   // As the server checks it: every config's lists, and the base's when the baseline runs it.
   const unserved = useMemo(
     () =>
-      data && base && planned
-        ? unservedModels([...(baseline === 'routing' ? [base] : []), ...planned.map((c) => c.routing)], data.models)
+      data && planned
+        ? unservedModels(
+            [...(baseline === 'routing' && base ? [base] : []), ...planned.map((c) => c.routing)],
+            data.models,
+          )
         : null,
     [data, base, planned, baseline],
   )
-  const runsOn = planned ? planned.filter((c) => !(baseline === 'routing' && c.sameAsBase)) : []
+  const against = baseline === 'routing' ? { routing: true as const } : { model: baselineModel }
+  const runsOn = planned ? planned.filter((c) => !sameAsBaseline(c, against)) : []
   // Those picked at random, besides the chosen.
   const wanted = Math.round(Number(sessions))
   const total = chosen.length + (wanted > 0 ? wanted : 0)
@@ -168,35 +209,43 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
           ? 'Loading…'
           : data.unready
             ? data.unready
-            : checked && 'error' in checked
-              ? sentence(checked.error)
-              : unserved
-                ? sentence(unserved)
-                : !runsOn.length
-                  ? 'Every combination is the base routing, which is the baseline: try other models.'
-                  : runsOn.length > data.limits.configs
-                    ? `${runsOn.length} configs: a study runs at most ${data.limits.configs} besides its baseline.`
-                    : !(wanted >= 0)
-                      ? 'Ask for 0 or more sessions at random.'
-                      : total < 1
-                        ? 'Choose a session, or ask for some at random.'
-                        : total * configs > data.limits.runs
-                          ? `${total * configs} runs: a study runs at most ${data.limits.runs}.`
-                          : baseline === 'model' && !baselineModel
-                            ? 'Pick the baseline’s model.'
-                            : !(parallelN >= 1)
-                              ? 'Run at least one at a time.'
-                              : null
+            : bySignals && data.unreadySignals
+              ? data.unreadySignals
+              : !bySignals && !fallback.length
+                ? 'Pick the models to try.'
+                : checked && 'error' in checked
+                  ? sentence(checked.error)
+                  : unserved
+                    ? sentence(unserved)
+                    : baseline === 'model' && !baselineModel
+                      ? 'Pick the baseline’s model.'
+                      : !runsOn.length
+                        ? baseline === 'routing'
+                          ? 'Every combination is the base routing, which is the baseline: try other models.'
+                          : 'Every model it tries is the baseline’s: try another.'
+                        : runsOn.length > data.limits.configs
+                          ? `${runsOn.length} configs: a study runs at most ${data.limits.configs} besides its baseline.`
+                          : !(wanted >= 0)
+                            ? 'Ask for 0 or more sessions at random.'
+                            : total < 1
+                              ? 'Choose a session, or ask for some at random.'
+                              : total * configs > data.limits.runs
+                                ? `${total * configs} runs: a study runs at most ${data.limits.runs}.`
+                                : !(parallelN >= 1)
+                                  ? 'Run at least one at a time.'
+                                  : null
 
   async function submit() {
-    if (why || !checked || 'error' in checked || !base) return
+    if (why || !checked || 'error' in checked || (baseline === 'routing' && !base)) return
     setBusy(true)
     setError(null)
     try {
       const { study } = await studiesApi.create({
         label: name.trim(),
         rule: checked.rule,
-        ...(baseline === 'routing' ? { base, baseline: { routing: true } } : { baseline: { model: baselineModel } }),
+        ...(baseline === 'routing'
+          ? { base: base!, baseline: { routing: true } }
+          : { baseline: { model: baselineModel } }),
         sessions: wanted,
         chosen: chosen.map((s) => s.id),
         ...sessionRange.range,
@@ -254,69 +303,29 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
           <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Plans on Sonnet?" autoFocus />
         </Field>
 
-        <div className="flex flex-col gap-3">
-          <Label>Rule</Label>
-          <p className="-mt-2 text-[12px] text-muted-fg">
-            Each config is exactly these entries, one model each, plus Everything else. None of the published
-            routing&rsquo;s rules are in it.
-          </p>
-          {entries.map((entry, i) => (
-            <div key={i} className="flex flex-col gap-2.5 rounded-control border border-border bg-muted px-3 py-3">
-              <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
-                When
-                <button
-                  type="button"
-                  className="ml-auto text-[12px] font-normal normal-case tracking-normal text-muted-fg hover:text-danger"
-                  onClick={() => setEntries((es) => es.filter((_, j) => j !== i))}
-                >
-                  Remove
-                </button>
-              </div>
-              <SignalPicker
-                signals={data?.signals ?? []}
-                value={entry.match}
-                onChange={(signal, values) => setEntry(i, { ...entry, match: { ...entry.match, [signal]: values } })}
-              />
-              <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Try</div>
-              <MultiSelect
-                all="Pick models"
-                noun="models"
-                options={models}
-                value={entry.candidates}
-                onChange={(candidates) => setEntry(i, { ...entry, candidates })}
-              />
-            </div>
-          ))}
-          <button
-            type="button"
-            className="self-start text-[13px] text-primary hover:underline"
-            onClick={() => setEntries((es) => [...es, EMPTY_ENTRY])}
-          >
-            + Add entry
-          </button>
-          <div className="flex flex-col gap-2 rounded-control border border-dashed border-border px-3 py-3">
-            <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
-              Everything else <span className="font-normal normal-case tracking-normal">(the default list)</span>
-            </div>
-            <MultiSelect all="Pick models" noun="models" options={models} value={fallback} onChange={setFallback} />
-            <p className="text-[12px] text-muted-fg">
-              {forAll
+        <Field label={bySignals ? 'Everything else' : 'Models to try'}>
+          <MultiSelect all="Pick models" noun="models" options={models} value={fallback} onChange={setFallback} />
+          <p className="mt-1 text-[12px] text-muted-fg">
+            {!bySignals
+              ? 'Each runs every session from its first turn to its last, as the one model for every turn, and is graded against what the session itself did.'
+              : forAll
                 ? 'An entry for all signals is Everything else, so leave this empty: every turn no other entry matches goes to that entry’s models.'
-                : 'Every turn no entry matches goes here, harness prompts such as titles included.'}{' '}
-              Nothing stands behind it: a request its model can&rsquo;t serve fails, as it would if published.
-            </p>
-          </div>
-        </div>
+                : 'The default list: every turn no entry below matches goes here, harness prompts such as titles included. Nothing stands behind it: a request its model can’t serve fails, as it would if published.'}
+          </p>
+        </Field>
 
         <Field label="Baseline">
           <div className="flex flex-wrap items-center gap-3">
-            <Seg options={BASELINES} value={baseline} onChange={setBaseline} />
+            {bySignals ? <Seg options={BASELINES} value={baselineKind} onChange={setBaselineKind} /> : null}
             {baseline === 'model' ? (
               <Select
                 aria-label="Baseline model"
                 className="w-[280px]"
                 value={baselineModel}
-                onChange={(e) => setBaselineModel(e.target.value)}
+                onChange={(e) => {
+                  setBaselinePicked(true)
+                  setBaselineModel(e.target.value)
+                }}
               >
                 {(data?.models ?? []).map((m) => (
                   <option key={m} value={m}>
@@ -326,38 +335,13 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
               </Select>
             ) : null}
           </div>
-        </Field>
-
-        {baseline === 'routing' && baseText ? (
-          <div className="flex flex-col gap-2">
-            <Label>Base routing</Label>
-            <p className="-mt-1 text-[12px] text-muted-fg">
-              What the baseline runs: the published routing. Its runs call on the Mining key, so swap out any model that
-              key can&rsquo;t be served, such as a subscription&rsquo;s. The configs don&rsquo;t use it.
+          {baseline === 'model' ? (
+            <p className="mt-1 text-[12px] text-muted-fg">
+              One model for every turn, so each verdict reads as against it: the model the chosen sessions ran on, until
+              another is picked.
             </p>
-            <div className="flex flex-col gap-2.5 rounded-control border border-border px-3 py-3">
-              {baseText.rules.map((r, i) => (
-                <BaseList
-                  key={i}
-                  label={entryName(r.match)}
-                  value={r.models}
-                  onChange={(models) =>
-                    setBaseText((b) => b && { ...b, rules: b.rules.map((x, j) => (j === i ? { ...x, models } : x)) })
-                  }
-                  choices={choices}
-                  servable={servable}
-                />
-              ))}
-              <BaseList
-                label="Everything else"
-                value={baseText.default}
-                onChange={(text) => setBaseText((b) => b && { ...b, default: text })}
-                choices={choices}
-                servable={servable}
-              />
-            </div>
-          </div>
-        ) : null}
+          ) : null}
+        </Field>
 
         <div className="flex flex-col gap-2">
           <Label>Sessions</Label>
@@ -380,8 +364,12 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
             <>
               <b className="font-mono text-fg">{data.sessions.pickable}</b>{' '}
               {data.sessions.pickable === 1 ? 'session' : 'sessions'} started in this range
-              {data.sessions.meanCostUsd !== null ? <> · {money(data.sessions.meanCostUsd)} each on average</> : null}.
-              Those at random are picked from the ones the rule touches
+              {data.sessions.meanCostUsd !== null ? (
+                <> · {money(data.sessions.meanCostUsd)} each on average</>
+              ) : null}.{' '}
+              {bySignals
+                ? 'Those at random are picked from the ones the rule touches'
+                : 'Those at random are picked from these'}
               {chosen.length ? '; the range is theirs alone' : ''}.
             </>
           ) : (
@@ -421,6 +409,97 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
           Re-run existing runs: run every config of every session again, reusing none an earlier study made
         </label>
 
+        <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
+          <button
+            type="button"
+            className="flex items-center gap-2 text-left text-[13px] font-medium disabled:cursor-not-allowed"
+            aria-expanded={bySignals}
+            disabled={!bySignals && Boolean(data?.unreadySignals)}
+            onClick={() => setBySignals((open) => !open)}
+          >
+            <span aria-hidden>{bySignals ? '▾' : '▸'}</span>
+            Route by signals
+          </button>
+          <p className="-mt-2 text-[12px] text-muted-fg">
+            {!bySignals && data?.unreadySignals
+              ? data.unreadySignals
+              : 'Entries that send the turns a signal matches to other models, and the current routing as a baseline. Each config is exactly these entries, one model each, plus Everything else; none of the published routing’s rules are in it.'}
+          </p>
+          {bySignals ? (
+            <>
+              {entries.map((entry, i) => (
+                <div key={i} className="flex flex-col gap-2.5 rounded-control border border-border bg-muted px-3 py-3">
+                  <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
+                    When
+                    <button
+                      type="button"
+                      className="ml-auto text-[12px] font-normal normal-case tracking-normal text-muted-fg hover:text-danger"
+                      onClick={() => setEntries((es) => es.filter((_, j) => j !== i))}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                  <SignalPicker
+                    signals={data?.signals ?? []}
+                    value={entry.match}
+                    onChange={(signal, values) =>
+                      setEntry(i, { ...entry, match: { ...entry.match, [signal]: values } })
+                    }
+                  />
+                  <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Try</div>
+                  <MultiSelect
+                    all="Pick models"
+                    noun="models"
+                    options={models}
+                    value={entry.candidates}
+                    onChange={(candidates) => setEntry(i, { ...entry, candidates })}
+                  />
+                </div>
+              ))}
+              <button
+                type="button"
+                className="self-start text-[13px] text-primary hover:underline"
+                onClick={() => setEntries((es) => [...es, EMPTY_ENTRY])}
+              >
+                + Add entry
+              </button>
+              {baseline === 'routing' && baseText ? (
+                <div className="flex flex-col gap-2">
+                  <Label>Base routing</Label>
+                  <p className="-mt-1 text-[12px] text-muted-fg">
+                    What the baseline runs: the published routing. Its runs call on the Mining key, so swap out any
+                    model that key can&rsquo;t be served, such as a subscription&rsquo;s. The configs don&rsquo;t use
+                    it.
+                  </p>
+                  <div className="flex flex-col gap-2.5 rounded-control border border-border px-3 py-3">
+                    {baseText.rules.map((r, i) => (
+                      <BaseList
+                        key={i}
+                        label={entryName(r.match)}
+                        value={r.models}
+                        onChange={(models) =>
+                          setBaseText(
+                            (b) => b && { ...b, rules: b.rules.map((x, j) => (j === i ? { ...x, models } : x)) },
+                          )
+                        }
+                        choices={choices}
+                        servable={servable}
+                      />
+                    ))}
+                    <BaseList
+                      label="Everything else"
+                      value={baseText.default}
+                      onChange={(text) => setBaseText((b) => b && { ...b, default: text })}
+                      choices={choices}
+                      servable={servable}
+                    />
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+
         {planned ? (
           <div className="flex flex-col gap-1.5">
             <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Configs</div>
@@ -433,7 +512,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
                 </span>
               </li>
               {planned.map((c) => {
-                const dropped = baseline === 'routing' && c.sameAsBase
+                const dropped = sameAsBaseline(c, against)
                 return (
                   <li key={c.label} className={cn(dropped && 'text-subtle line-through')}>
                     {c.label}

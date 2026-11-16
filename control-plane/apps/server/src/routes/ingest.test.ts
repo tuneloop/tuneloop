@@ -104,13 +104,13 @@ function upload(token: string | null, body: unknown, meta: Record<string, unknow
 }
 
 async function parseAll(): Promise<void> {
-  while ((await parseDue(h.db, SILENT, { batch: 10 })) > 0);
+  while ((await parseDue(h.db, SILENT, { batch: 10, pricer: h.validator })) > 0);
 }
 
 async function row(sessionId: string) {
   return h.db.get<Record<string, unknown>>(
     `SELECT source, key_id AS "keyId", cost_source AS "costSource", captures, parse_version AS "parseVersion",
-            first_prompt AS "firstPrompt", n_tool_calls AS "nToolCalls"
+            first_prompt AS "firstPrompt", n_tool_calls AS "nToolCalls", cost_usd AS "costUsd"
        FROM sessions WHERE org_id = $1 AND session_id = $2`,
     [owner.orgId, sessionId],
   )
@@ -228,6 +228,26 @@ describe('an uploaded session', () => {
     expect(note?.parse_note).toMatch(/^kept the document already held for cc-captured/)
   })
 
+  it('is listed by the `imported` filter, as the Import tab asks for those it can start a study of', async () => {
+    await upload(ownerToken, ccBundle('cc-study-me', ['study me']))
+    await parseAll()
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, first_request_at, last_request_at, started_at, captures)
+       VALUES ($1, 'cc-gateway', 'claude-code', now(), now(), now(), 3)`,
+      [owner.orgId],
+    )
+    await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, 'cc-gateway', $2)`, [
+      owner.orgId,
+      gzipSync('{}'),
+    ])
+    const listed = async (url: string) =>
+      (await as(h.app, owner, { method: 'GET', url })).json().sessions.map((s: { id: string }) => s.id)
+    const imported = await listed('/api/sessions?imported=1&runnable=1')
+    expect(imported).toContain('cc-study-me')
+    expect(imported).not.toContain('cc-gateway')
+    expect(await listed('/api/sessions?runnable=1')).toContain('cc-gateway')
+  })
+
   it('is not someone else’s to replace', async () => {
     await upload(memberToken, ccBundle('cc-mine', ['mine']))
     await parseAll()
@@ -235,6 +255,38 @@ describe('an uploaded session', () => {
     await parseAll()
     expect((await row('cc-mine'))?.keyId).not.toBeUndefined()
     expect((await documentOf('cc-mine')).events.filter((e: { kind: string }) => e.kind === 'user')).toHaveLength(1)
+  })
+})
+
+describe('an uploaded session’s cost', () => {
+  const each = { input: 10, output: 5, cacheRead: 0, cacheCreate5m: 0, cacheCreate1h: 0 }
+
+  it('is what its calls cost at the gateway’s price table, each reply once', async () => {
+    h.validator.prices = { 'claude-opus-5-5': 0.01 }
+    await upload(ownerToken, ccBundle('cc-priced', ['one', 'two']))
+    await parseAll()
+    expect(h.validator.priced.at(-1)).toEqual([
+      { model: 'claude-opus-5-5', usage: each },
+      { model: 'claude-opus-5-5', usage: each },
+    ])
+    expect((await row('cc-priced'))?.costUsd).toBeCloseTo(0.3) // two replies of 15 tokens at 0.01
+  })
+
+  it('is none when the table prices none of its calls, or the gateway can’t be asked; parsed either way', async () => {
+    h.validator.prices = {}
+    await upload(ownerToken, ccBundle('cc-unpriced', ['one']))
+    await parseAll()
+    expect(await row('cc-unpriced')).toMatchObject({ costSource: 'import', costUsd: null })
+
+    h.validator.prices = { 'claude-opus-5-5': 0.01 }
+    h.validator.unavailable = true
+    try {
+      await upload(ownerToken, ccBundle('cc-gateway-down', ['one']))
+      await parseAll()
+      expect(await row('cc-gateway-down')).toMatchObject({ costSource: 'import', costUsd: null })
+    } finally {
+      h.validator.unavailable = false
+    }
   })
 })
 

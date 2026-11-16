@@ -24,8 +24,9 @@ from tuneloop_mining.study import prep
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 
-def kept_in_a_study(conn, commit, doc=None):  # noqa: F811
-    """Session s1 kept by a live study, with its document, its turns' requests and a mining model chosen."""
+def kept_in_a_study(conn, commit, doc=None, requests=True):  # noqa: F811
+    """Session s1 kept by a live study, with its document, its turns' requests (none for an import) and a mining
+    model chosen."""
     seed(conn, sessions=())
     conn.execute("insert into organizations (id, name, slug) values ('o1', 'o1', 'o1')")
     conn.execute(
@@ -40,7 +41,8 @@ def kept_in_a_study(conn, commit, doc=None):  # noqa: F811
         "values ('o1', 'std_1', 'l', '{}', 'base1', 1, '{}', 'u')"
     )
     stored(conn, doc or document(commit))
-    requested(conn, ("s1-r1", "s1-r2"))
+    if requests:
+        requested(conn, ("s1-r1", "s1-r2"))
     with_mining_model(conn)
     conn.execute(
         "insert into study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at) "
@@ -172,6 +174,21 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
 
     # Prepped once, for every study that runs it.
     assert study_db.claim_prep(conn, prep.VERSION) is None
+
+
+def test_an_imported_session_is_prepped_from_the_turns_its_document_declares(conn, mirrors, tmp_path):  # noqa: F811
+    """An import has no request rows: its developer's messages say which open a turn (`turnKind`), and its prep
+    reads them as a captured session's rows (docs/local-session-import.md, piece 9)."""
+    root, commit = mirrors
+    doc = talked(commit)
+    doc["events"][0]["turnKind"] = doc["events"][2]["turnKind"] = "user"
+    kept_in_a_study(conn, commit, doc, requests=False)
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert "ok" in line, line
+    sandbox, host = conn.execute("select sandbox, host from session_prep").fetchone()
+    assert sandbox["input"] == "read a.py"
+    assert [m["user"] for m in host["replay"]] == ["now set x to 2"]
+    assert (host["source"]["first_request_id"], host["source"]["last_request_id"]) == ("s1-r1", "s1-r2")
 
 
 def test_a_background_tasks_event_is_no_message_of_the_simulated_users(conn, mirrors, tmp_path):  # noqa: F811

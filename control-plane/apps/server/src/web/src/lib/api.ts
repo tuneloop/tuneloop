@@ -717,6 +717,8 @@ export interface SessionQuery {
   user?: string
   /** `1`: only sessions a study can run, for the New study dialog to choose from. */
   runnable?: '1'
+  /** `1`: only sessions imported from a developer's machine, for the Import tab to start a study of. */
+  imported?: '1'
   /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
   synthetic?: '1'
 }
@@ -1575,7 +1577,10 @@ export interface StudyOptions {
   sessions: { pickable: number; meanCostUsd: number | null }
   planning: { gradeUsd: number | null; replayUsd: number | null }
   limits: { configs: number; runs: number }
+  /** What the organization must do before any study, or null. */
   unready: string | null
+  /** What else routing by signals, or a current-routing baseline, needs: a routing and a classifier; or null. */
+  unreadySignals: string | null
 }
 
 export interface NewStudy {

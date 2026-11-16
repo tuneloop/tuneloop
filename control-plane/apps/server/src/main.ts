@@ -71,7 +71,7 @@ const app = await buildApp({
 })
 
 // Uploaded sessions into documents (docs/local-session-import.md), beside the API.
-const imports = startImportLoop(db, app.log)
+const imports = startImportLoop(db, app.log, { pricer: validator })
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
