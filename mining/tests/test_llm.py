@@ -373,6 +373,22 @@ def test_the_system_prompt_lives_an_hour_so_no_hour_long_entry_follows_a_shorter
     assert all(r["body"]["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"} for r in sent)
 
 
+def test_a_call_can_send_its_context_as_several_user_messages_the_prompt_ending_the_last(gateway):
+    """AL-265: OpenAI's GPT-5.6 and later read a cache entry back only at a message end a later prompt shares,
+    so a call that resends an earlier one's input says where each of its messages began."""
+    url, replies, sent = gateway
+    replies += [stream(("tool", "answer", {"x": 1})) for _ in range(2)]
+    model(url).structured("sys", ["a", "b", "", "c", "d"], "p", TOOL, starts=[2], marks=[0, 4])
+    model(url).structured("sys", ["a", "p0"], "p", TOOL, starts=[2])  # nothing new: the prompt is a message alone
+    texts = [[[b["text"] for b in m["content"]] for m in r["body"]["messages"]] for r in sent]
+    assert texts == [[["a", "b"], ["c", "d", "p"]], [["a", "p0"], ["p"]]], "an empty block is still left out"
+    assert all(m["role"] == "user" for r in sent for m in r["body"]["messages"])
+    assert [[("cache_control" in b) for b in m["content"]] for m in sent[0]["body"]["messages"]] == [
+        [True, False],
+        [False, True, False],
+    ], "marks name places in the context, whichever message holds them"
+
+
 def test_a_call_can_say_which_context_blocks_end_cache_entries_and_which_live_an_hour(gateway):
     url, replies, sent = gateway
     replies.append(stream(("tool", "answer", {"x": 1})))

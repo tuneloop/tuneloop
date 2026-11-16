@@ -181,6 +181,7 @@ class SimModel:
             return Answer({"waiting": self.test.waiting, "why": "asked" if self.test.waiting else "done"}, Usage())
         if tool["name"] == "next_step":
             self.test.contexts.append(context)
+            self.test.starts.append(kw.get("starts"))
             if self.test.sim_cost:
                 self.test._capture(f"sim-{len(self.test.contexts)}", part, "sim-sess", self.test.sim_cost)
             if self.test.steps:
@@ -219,6 +220,7 @@ class Harness:
         self.steps = list(steps or [])  # the simulated user's decisions, in turn
         self.waiting = waiting  # whether the candidate's last reply waits on the user, once no message is left
         self.contexts = []  # the context blocks of each decision the simulated user was asked for
+        self.starts = []  # and where each of its user messages after the first began
         self.sim_cost = sim_cost  # what the gateway prices each of those decisions at
         self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
         # the gateway's GET /v1/models, by id
@@ -1025,7 +1027,8 @@ def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_
     was sent the whole original session as one block, new every time: about 900k tokens written to the cache a
     call, and none read back. And with the original's blocks first, each new one moved the whole re-run behind
     it, so it was written again too. Each decision now sends everything the one before it sent, in place, and
-    appends a block for the message's part of the original and one for the agent run it got."""
+    appends a block for the message's part of the original and one for the agent run it got. And what the decision
+    before was asked stays in place, ending its message (AL-265): OpenAI reads its cache back only at a message end."""
     blobs = Blobs()
     claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
     h = Harness(conn, blobs)
@@ -1033,7 +1036,9 @@ def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_
     assert out.status == "ok", out.error
     first, second = h.contexts
     assert second[: len(first)] == first, "all the decision before was sent, in place, so read from the cache"
-    assert len(second) == len(first) + 3
+    assert len(second) == len(first) + 4
+    assert second[len(first)].endswith("Call next_step.") and "use option 2" in second[len(first)]
+    assert h.starts == [[], [len(first) + 1]], "the first decision's ask ends its message; the second's starts after"
     assert second[-3].startswith("ORIGINAL SESSION") and "Option 2 it is." in second[-3]
     assert second[-2] == "YOUR DECISION on the user's message 2: send. Why: fits"
     assert second[-1].startswith("RE-RUN") and "reply 2" in second[-1]
@@ -1050,7 +1055,8 @@ def test_a_message_the_simulated_user_skipped_shows_as_skipped_in_its_next_decis
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     first, second = h.contexts
     assert second[: len(first)] == first
-    part, decision = second[len(first) :]
+    ask, part, decision = second[len(first) :]
+    assert ask.endswith("Call next_step.")
     assert part.startswith("ORIGINAL SESSION, the user's message 2") and "Option 2 it is." in part
     assert decision == (
         "YOUR DECISION on the user's message 2: skip, so it never reached the candidate. "
@@ -1074,6 +1080,25 @@ def test_a_session_longer_than_the_simulated_users_window_is_squeezed_into_it(co
     budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
     assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True]
     assert out.detail["simulator_context"]["brief"] > 0
+
+
+def test_the_asks_each_decision_resends_count_against_the_simulated_users_window(conn):
+    """AL-265: each decision's ask stays in place in the ones after it, and never goes brief: beside a long message
+    the user wrote, the blocks alone fitting the window was not enough, and the gateway would refuse the decision.
+    The blocks leave room for the asks, and the squeeze that makes it starts the messages again as one."""
+    blobs = Blobs()
+    long = [{**TWO_MESSAGES[0], "user": "use option 2. " + "the log said this. " * 200}, TWO_MESSAGES[1]]
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=long)
+    window = 2700  # tokens: the second decision's blocks fit, but not beside the first decision's ask
+    listed = {m: {"id": m} for m in (MODEL, *SUPPORT)} | {
+        "bedrock/sim": {"id": "bedrock/sim", "max_input_tokens": window}
+    }
+    h = Harness(conn, blobs, listed=listed)
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
+    assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True]
+    assert h.starts[1] == [], "the squeeze rewrote the blocks the first decision was sent: one message again"
 
 
 def test_a_run_whose_support_spend_runs_away_stops_with_a_reason_of_its_own(conn):

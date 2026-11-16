@@ -15,9 +15,10 @@ sessions the gateway rebuilds from mining's calls are never mined.
 
 One shape of call, `structured`: a system prompt, context blocks (what other
 calls repeat, such as a session's rendering, cached), the per-call prompt, and
-the answer as a tool call whose input is the result. A tool rather than
-`output_config.format`, because a tool reaches every model the gateway
-translates to. The tool is offered with `tool_choice` auto, since Opus thinks
+the answer as a tool call whose input is the result. The context is one user
+message, or several when a call resends an earlier one's as they went. A tool
+rather than `output_config.format`, because a tool reaches every model the
+gateway translates to. The tool is offered with `tool_choice` auto, since Opus thinks
 and refuses a forced tool, and a reply without it is asked again once.
 
 And one turn of an agent's conversation, `converse`, for the verifier's loop
@@ -109,12 +110,20 @@ class Model:
         max_tokens: int = 32000,
         marks: list[int] | None = None,
         hour: frozenset[int] = frozenset(),
+        starts: list[int] | None = None,
     ) -> Answer:
         """`tool` is {name, description, input_schema}; the answer is its call's
         input. The last three non-empty `context` blocks end cache entries:
         put what changes least first. `marks` names the blocks instead, by
         their place in `context`, and those in `hour` live an hour: what every
-        cell of a task reads again (the simulated user's session)."""
+        cell of a task reads again (the simulated user's session).
+
+        `starts`: where in `context` each user message after the first
+        begins, the prompt ending the last; a start past the context makes the
+        prompt a message alone. For a call that resends an earlier one's
+        messages as they went: OpenAI's GPT-5.6 and later cache a prompt only
+        to the end of its last message, and read an entry back only at a
+        message end a later prompt shares (AL-265)."""
         kept = [(i, c) for i, c in enumerate(context) if c]
         blocks = [{"type": "text", "text": c} for _, c in kept]
         ends = (
@@ -126,11 +135,21 @@ class Model:
             blocks[n]["cache_control"] = (
                 {"type": "ephemeral", "ttl": "1h"} if kept[n][0] in hour else {"type": "ephemeral"}
             )
+        messages, pending = [[]], sorted(starts or [])
+        for (i, _), block in zip(kept, blocks):
+            while pending and i >= pending[0]:
+                pending.pop(0)
+                if messages[-1]:
+                    messages.append([])
+            messages[-1].append(block)
+        if pending and messages[-1]:
+            messages.append([])
+        messages[-1].append({"type": "text", "text": prompt})
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
             "system": _system(system),
-            "messages": [{"role": "user", "content": [*blocks, {"type": "text", "text": prompt}]}],
+            "messages": [{"role": "user", "content": content} for content in messages],
             "tools": [tool],
             "tool_choice": {"type": "auto"},
             "output_config": {"effort": effort},

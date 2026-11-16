@@ -47,7 +47,8 @@ AskUserQuestion stay whole.
 It never sees the user's later messages, the reference or the recorded outputs.
 After the session before the task, the original session's parts and the re-run's agent
 runs come interleaved, each block where it was first needed and headed with its session
-(`Shown`): a decision re-reads every block the one before it was sent from the cache.
+(`Shown`): a decision re-reads every block the one before it was sent from the cache. Each decision is asked in a
+message of its own after the earlier decisions' messages, resent as they went (`Asked`).
 """
 
 from __future__ import annotations
@@ -62,7 +63,7 @@ SYSTEM = """You play the user in a replay of a coding session. Another coding ag
 
 You get the original session up to that message (what the user had seen when they wrote it), everything that has happened in the re-run so far, and the message itself. After the session before the task, the two sessions come interleaved, block by block: each block is headed either ORIGINAL SESSION (one of the user's messages and what the original agent did after it) or RE-RUN (a message sent to the candidate and what the candidate did). The original agent speaks as AGENT, the candidate as CANDIDATE. Read each session in its own order, and never take what one agent did for the other's. A long session's oldest blocks come in brief (each tool call by its name and the start of its input, without its result), and the very oldest may be left out.
 
-Your own earlier decisions come in too, each headed YOUR DECISION, with why you made it: one on a user's message right after that message's ORIGINAL SESSION block, an answer right before the RE-RUN block it started. A message you skipped never reached the candidate: neither it nor what the original agent did after it is part of the re-run. Decide each message in line with your earlier decisions.
+Your own earlier decisions come in too, each headed YOUR DECISION, with why you made it: one on a user's message right after that message's ORIGINAL SESSION block, an answer right before the RE-RUN block it started. A message you skipped never reached the candidate: neither it nor what the original agent did after it is part of the re-run. Decide each message in line with your earlier decisions. What each earlier decision was asked stays where it was, in a message of its own: decide only what the last message asks.
 
 - send: the message fits the re-run as it is. It goes as the user wrote it: write no message.
 - rewrite: the message is right for the re-run but refers to the original agent's output in a way that does not match what the candidate did ("option 3", "the second one", a name or file the candidate did not use). Restate it in terms of the re-run, changing nothing else the user asked for. Only what the candidate did can stand in for what the message refers to: never the original agent's own list, finding or plan, nor a message you skipped.
@@ -380,12 +381,48 @@ def before_block(before_task: str) -> str:
     return f"THE ORIGINAL SESSION BEFORE THE TASK:\n\n{before_task or '(the task starts the session)'}"
 
 
-def next_step(model, before_task: str, blocks: list[str], current: dict | None, remaining: int) -> dict:
+class Asked:
+    """What one cell's simulated user has been asked, message by message (AL-265). A decision sends the messages
+    of the ones before it again, as they went, and one of its own: the blocks they lacked, its ask last. Sent as
+    one message that ended in an ask changing every decision, no decision read from OpenAI's cache what the one
+    before it wrote: GPT-5.6 and later cache a prompt only to the end of its last message, and read an entry back
+    only at a message end a later prompt shares. Anthropic caches by block, whichever message holds it.
+
+    Once the blocks no longer start with those sent (a squeeze rewrote the oldest, `Shown`), the messages start
+    again as one."""
+
+    def __init__(self) -> None:
+        self.messages: list[list[str]] = []  # each message's blocks as sent, its ask last
+
+    def ask_chars(self) -> int:
+        """What the earlier asks take, in characters: room the blocks' budget leaves them, since they never go
+        brief (a squeeze drops them, starting the messages again)."""
+        return sum(len(message[-1]) for message in self.messages)
+
+    def send(self, context: list[str], ask: str) -> tuple[list[str], list[int]]:
+        """The blocks to send before `ask` (the earlier messages', then what is new in `context`), and where each
+        message after the first starts among them (`llm.Model.structured`'s `starts`)."""
+        held = [b for message in self.messages for b in message[:-1]]
+        if context[: len(held)] != held:
+            self.messages, held = [], []
+        blocks, starts = [], []
+        for message in self.messages:
+            blocks += message
+            starts.append(len(blocks))
+        blocks += context[len(held) :]
+        self.messages.append([*context[len(held) :], ask])
+        return blocks, starts
+
+
+def next_step(
+    model, before_task: str, blocks: list[str], current: dict | None, remaining: int, asked: Asked | None = None
+) -> dict:
     """The decision. `blocks`: the original session up to the message being considered and the re-run so far, as
     the cell's `Shown` interleaves them; `current`: the message ({user, answers}), or None when all have been sent
-    or skipped; `remaining`: how many messages come after it. A `send` carries `current`'s text, whatever the
-    model wrote. A declined decision is asked once more: the refusal is the provider's classifier, which the same
-    decision passed in other runs. Declined again, one that was sending the message sends it; any other raises."""
+    or skipped; `remaining`: how many messages come after it; `asked`: what the cell's earlier decisions were
+    asked (None: no decision came before). A `send` carries `current`'s text, whatever the model wrote. A
+    declined decision is asked once more: the refusal is the provider's classifier, which the same decision
+    passed in other runs. Declined again, one that was sending the message sends it; any other raises."""
     if current:
         answers = "".join(
             f"\n(with it, the user answered: {a.get('question')} -> {a.get('answer')!r})"
@@ -410,23 +447,25 @@ def next_step(model, before_task: str, blocks: list[str], current: dict | None, 
     # has the next decision write everything again. The session before the task and the first block end entries
     # of their own, since every model's cell of the task (or run of the session) reads them; the last ends the
     # entry the next decision reads back.
-    context = [before_block(before_task), *(blocks or ["(nothing yet)"])]
+    ask = f"{now}\n\nCall next_step."
+    context, starts = (asked or Asked()).send([before_block(before_task), *(blocks or ["(nothing yet)"])], ask)
     marks = sorted({0, 1, len(context) - 1})
-    for asked in range(2):
+    for attempt in range(2):
         try:
             step = model.structured(
                 SYSTEM,
                 context,
-                f"{now}\n\nCall next_step.",
+                ask,
                 TOOL,
                 effort="low",
                 max_tokens=8000,
                 marks=marks,
                 hour=frozenset(marks),
+                starts=starts,
             ).data
             break
         except Declined as e:
-            if not asked:
+            if not attempt:
                 continue
             if current and _deciding(e) == "send":
                 return {
