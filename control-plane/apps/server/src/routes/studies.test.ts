@@ -434,6 +434,67 @@ describe('creating a study', () => {
   })
 })
 
+describe('effort (AL-270)', () => {
+  const efforts = async (id: string) =>
+    (
+      await h.db.all<{ effort: string | null }>(
+        `SELECT effort FROM study_configs WHERE org_id = $1 AND study_id = $2 ORDER BY position`,
+        [owner.orgId, id],
+      )
+    ).map((r) => r.effort)
+
+  it("starts the baseline at its effort and every candidate at the candidates', each labelled with it", async () => {
+    const res = await create(owner, { ...PLANNING, effort: { baseline: 'medium', candidates: 'max' } })
+    expect(res.statusCode).toBe(201)
+    const { study } = res.json()
+    expect(study.configs.map((c: any) => [c.role, c.label, c.effort])).toEqual([
+      ['baseline', 'Base routing · effort medium', 'medium'],
+      ['candidate', `coding:plan: ${SONNET} · default: ${OPUS} · effort max`, 'max'],
+      ['candidate', `coding:plan: ${HAIKU} · default: ${OPUS} · effort max`, 'max'],
+    ])
+    expect(await efforts(study.id)).toEqual(['medium', 'max', 'max'])
+  })
+
+  it('labels a one-model baseline with its effort too', async () => {
+    const res = await create(owner, { ...PLANNING, baseline: { model: OPUS }, effort: { baseline: 'high' } })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().study.configs.map((c: any) => [c.label, c.effort])).toEqual([
+      [`${OPUS} · effort high`, 'high'],
+      [`coding:plan: ${SONNET} · default: ${OPUS}`, null],
+      [`coding:plan: ${HAIKU} · default: ${OPUS}`, null],
+    ])
+  })
+
+  it("runs every config at the harness's own effort when none is given", async () => {
+    const res = await create(owner, PLANNING)
+    expect(res.statusCode).toBe(201)
+    expect(await efforts(res.json().study.id)).toEqual([null, null, null])
+  })
+
+  it("keeps a combination that is the base routing when its effort is not the baseline's", async () => {
+    const rule = { rules: [{ match: EXPLORE, candidates: [HAIKU, SONNET] }], default: [OPUS] }
+    const other = await create(owner, { ...PLANNING, rule, effort: { baseline: 'high', candidates: 'max' } })
+    expect(other.statusCode).toBe(201)
+    expect(other.json().study.configs.map((c: any) => c.label)).toEqual([
+      'Base routing · effort high',
+      `coding:explore: ${HAIKU} · default: ${OPUS} · effort max`,
+      `coding:explore: ${SONNET} · default: ${OPUS} · effort max`,
+    ])
+    const same = await create(owner, { ...PLANNING, rule, effort: { baseline: 'high', candidates: 'high' } })
+    expect(same.json().study.configs.map((c: any) => c.label)).toEqual([
+      'Base routing · effort high',
+      `coding:explore: ${SONNET} · default: ${OPUS} · effort high`,
+    ])
+  })
+
+  it('refuses an effort that is not a rung, and writes nothing', async () => {
+    const before = await count('studies', owner.orgId)
+    expect((await create(owner, { ...PLANNING, effort: { baseline: 'ultra' } })).statusCode).toBe(400)
+    expect((await create(owner, { ...PLANNING, effort: { candidates: 'none' } })).statusCode).toBe(400)
+    expect(await count('studies', owner.orgId)).toBe(before)
+  })
+})
+
 describe('the base routing, and models the Mining key cannot be served', () => {
   const REVIEWING = {
     label: 'reviews on sonnet?',
@@ -1064,6 +1125,21 @@ describe('reusing runs (AL-245)', () => {
     const [a, b] = [await identities((await made(PLANNING)).id), await identities((await made(PLANNING)).id)]
     expect(a[0]).toMatch(/^routing:/)
     expect(b).toEqual(a)
+  })
+
+  it('takes in an effort a config has (AL-270); one at the harness’s own keeps the identity it had', async () => {
+    const plain = await identities((await made({ ...PLANNING, rule: TWO, baseline: { model: OPUS } })).id)
+    const unset = { baseline: null, candidates: null }
+    expect(
+      await identities((await made({ ...PLANNING, rule: TWO, baseline: { model: OPUS }, effort: unset })).id),
+    ).toEqual(plain)
+    const high = { baseline: 'high', candidates: 'high' }
+    const [one, two] = [
+      await identities((await made({ ...PLANNING, rule: TWO, baseline: { model: OPUS }, effort: high })).id),
+      await identities((await made({ ...PLANNING, rule: TWO, baseline: { model: OPUS }, effort: high })).id),
+    ]
+    expect(one).toEqual([`${plain[0]}|effort:high`, `${plain[1]}|effort:high`])
+    expect(two).toEqual(one)
   })
 
   it('keeps whether it runs every config again, whatever was run before', async () => {

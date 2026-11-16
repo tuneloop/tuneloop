@@ -37,6 +37,22 @@ def test_with_a_one_model_baseline_a_turn_is_touched_when_a_candidate_routes_it_
     assert pick.touch(routes, ["cand1"], OPUS) == pick.Touch(turns=2, touched=1)
 
 
+def test_a_candidate_at_another_effort_than_the_baseline_touches_every_turn_wherever_it_routes():
+    """AL-270: the harness asks every turn at the candidate's effort, so a turn
+    routed to the baseline's own models is still asked otherwise."""
+    routes = {"r1": lists(OPUS, SONNET), "r2": lists(OPUS, OPUS)}
+    assert pick.touch(routes, ["cand1"], "base1", every_turn=True) == pick.Touch(turns=2, touched=2)
+    assert pick.touch({}, ["cand1"], "base1", every_turn=True) == pick.Touch(turns=0, touched=0)
+
+
+def test_a_study_of_effort_alone_keeps_the_sessions_its_routing_does_not_move(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=5, baseline_effort="medium", candidate_effort="max")
+    session(conn, "o1", "s-b")
+    pick.pick_one(conn, db.claim_study(conn), Labeller({"s-b": UNTOUCHED}), resolver())
+    assert kept_rows(conn) == [("s-b", True, None, None, 1, 1)]
+
+
 class Labeller:
     """`router labels` as the study asks it: every session's turns routed by
     the drafts it names, here from a table of routes."""

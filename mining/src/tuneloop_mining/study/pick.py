@@ -41,15 +41,24 @@ class Touch:
     touched: int
 
 
-def touch(routes: dict[str, dict[str, list[str]]], candidates: list[str], baseline: str | list[str]) -> Touch:
+def touch(
+    routes: dict[str, dict[str, list[str]]],
+    candidates: list[str],
+    baseline: str | list[str],
+    every_turn: bool = False,
+) -> Touch:
     """A session's turns, and those some candidate routes to other models than
     the baseline does. `baseline` is the base routing's draft, whose list for
     each turn `routes` holds beside the candidates', or a one-model baseline's
-    list, `[model]`, which takes every turn."""
+    list, `[model]`, which takes every turn. With `every_turn`, some candidate
+    runs at another effort than the baseline (AL-270), which asks every turn
+    otherwise, whatever it routes to."""
 
     def of(lists: dict[str, list[str]]) -> list[str] | None:
         return baseline if isinstance(baseline, list) else lists.get(baseline)
 
+    if every_turn:
+        return Touch(len(routes), len(routes))
     hit = sum(1 for lists in routes.values() if any(lists.get(c) != of(lists) for c in candidates))
     return Touch(len(routes), hit)
 
@@ -93,7 +102,7 @@ def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) ->
         for p in picked:
             if not p.chosen and kept >= st.sessions_wanted:
                 continue  # handed back below, never looked at
-            t = touch(answer.routes.get(p.session_id) or {}, st.candidates, baseline)
+            t = touch(answer.routes.get(p.session_id) or {}, st.candidates, baseline, st.every_turn)
             dropped = detail = None
             if t.touched == 0 and not p.chosen:
                 dropped = "untouched"

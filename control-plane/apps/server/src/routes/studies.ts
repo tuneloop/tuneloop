@@ -35,6 +35,7 @@ import { ValidatorUnavailable, type BlobReader, type Validator } from '@tuneloop
 import {
   MAX_PARALLEL,
   MAX_STUDY_RUNS,
+  STUDY_EFFORTS,
   StudyRefused,
   canEditConfig,
   canMineDatasets,
@@ -101,6 +102,10 @@ const createSchema = z.object({
       environment: model.optional(),
     })
     .default({}),
+  /** The effort the baseline's runs start their harness with, and every candidate's (AL-270); null or left out, the harness's own. */
+  effort: z
+    .object({ baseline: z.enum(STUDY_EFFORTS).nullish(), candidates: z.enum(STUDY_EFFORTS).nullish() })
+    .default({}),
   /** Run every config of every session again, reusing no earlier study's run of it (AL-245). */
   force: z.boolean().default(false),
 })
@@ -143,6 +148,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         since: dateOf(body.since),
         until: dateOf(body.until),
         settings: body.settings,
+        effort: { baseline: body.effort.baseline ?? null, candidates: body.effort.candidates ?? null },
         force: body.force,
         createdBy: v.userId,
       })

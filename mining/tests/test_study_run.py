@@ -44,7 +44,7 @@ def session_marks() -> dict:
     }
 
 
-def seed(conn, blobs, later=LATER):  # noqa: F811
+def seed(conn, blobs, later=LATER, effort=None):  # noqa: F811
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
         "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')"
@@ -64,8 +64,9 @@ def seed(conn, blobs, later=LATER):  # noqa: F811
         (json.dumps(settings),),
     )
     conn.execute(
-        "insert into study_configs (org_id, study_id, id, role, draft_id, label, position) "
-        "values ('o1', 'std_1', 'cfg_c', 'candidate', 'cand1', 'planning: sonnet', 1)"
+        "insert into study_configs (org_id, study_id, id, role, draft_id, label, position, effort) "
+        "values ('o1', 'std_1', 'cfg_c', 'candidate', 'cand1', 'planning: sonnet', 1, %s)",
+        (effort,),
     )
     conn.execute(
         "insert into sessions (org_id, session_id, source, first_request_at, last_request_at) "
@@ -192,7 +193,7 @@ def test_a_session_runs_from_its_start_one_agent_run_per_user_turn(conn):  # noq
     runs = [c for c in sb.commands if "claude -p" in c and "--json-schema" not in c]
     assert len(runs) == 1 + len(LATER), "the first message, then every later one the simulated user sent"
     assert f"--model {MODEL} " in runs[0], "the config's served id: the draft routes its calls"
-    assert "--effort" not in runs[0], "a session's harness sends what it sends"
+    assert "--effort" not in runs[0], "a config with no effort: the harness's own"
     assert any(c.startswith("bash /tr/verify.sh") for c in sb.commands), "the verifier phase still ran"
     assert ("srun_1/simulator", "next_step") in h.asked, "its calls are tagged with the run, so costs sum by it"
 
@@ -206,6 +207,17 @@ def test_a_session_runs_from_its_start_one_agent_run_per_user_turn(conn):  # noq
     assert [d["script_index"] for d in detail["simulator"] if d["action"] == "send"] == list(range(len(LATER)))
     assert "history" not in detail, "it starts where the session did"
     assert conn.execute("select count(*) from replay_task_prep where task_id = 'ses:s1'").fetchone()[0] == 1
+
+
+def test_a_run_starts_its_harness_at_its_configs_effort_every_agent_run(conn):  # noqa: F811
+    blobs = Blobs()
+    claimed = seed(conn, blobs, effort="max")
+    h = SessionHarness(conn, blobs, grade=session_marks())
+    assert "ok" in study_run.run_one(h.context(), claimed)
+    runs = [c for c in h.provider.started[-1][2].commands if "claude -p" in c and "--json-schema" not in c]
+    assert len(runs) == 1 + len(LATER) and all("--effort max " in c for c in runs)
+    (detail,) = conn.execute("select detail from study_runs where id = 'srun_1'").fetchone()
+    assert detail["settings"]["effort"] == "max", "what its run page shows"
 
 
 def test_a_run_is_graded_against_its_sessions_reference_and_decisions_after_the_verifier(conn):  # noqa: F811

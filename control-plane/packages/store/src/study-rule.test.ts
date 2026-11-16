@@ -8,6 +8,7 @@ import {
   MAX_STUDY_CONFIGS,
   MAX_STUDY_RUNS,
   checkStudyRule,
+  effortLabel,
   entryName,
   expandStudy,
   meanSessionCost,
@@ -134,6 +135,44 @@ describe('combinations', () => {
       rule({ rules: [{ match: { task_type: ['coding:explore'] }, candidates: [HAIKU] }], default: [OPUS] }),
     )
     expect(configs[0]!.sameAsBase).toBe(false)
+  })
+})
+
+describe('effort (AL-270)', () => {
+  const ALONE = { default: [OPUS], rules: [] }
+
+  it('gives every candidate the candidates’ effort, in its label too, and makes no config of its own', () => {
+    const { configs } = expandStudy(
+      BASE,
+      rule({ rules: [{ match: IMPLEMENT, candidates: [SONNET, HAIKU] }], default: [OPUS] }),
+      { baseline: 'medium', candidates: 'max' },
+    )
+    expect(configs.map((c) => [c.effort, c.label])).toEqual([
+      ['max', `coding:implement: ${SONNET} · default: ${OPUS} · effort max`],
+      ['max', `coding:implement: ${HAIKU} · default: ${OPUS} · effort max`],
+    ])
+  })
+
+  it('is the harness’s own when none is given: no effort, and the label as before', () => {
+    const [config] = expandStudy(BASE, rule({ default: [SONNET] })).configs
+    expect(config).toMatchObject({ effort: null, label: `default: ${SONNET}` })
+  })
+
+  it('marks a combination the base only when its effort is the baseline’s too', () => {
+    expect(
+      expandStudy(ALONE, rule({ default: [OPUS] }), { baseline: 'high', candidates: 'high' }).configs[0]!.sameAsBase,
+    ).toBe(true)
+    expect(
+      expandStudy(ALONE, rule({ default: [OPUS] }), { baseline: 'high', candidates: 'max' }).configs[0]!.sameAsBase,
+    ).toBe(false)
+    expect(
+      expandStudy(ALONE, rule({ default: [OPUS] }), { baseline: null, candidates: 'high' }).configs[0]!.sameAsBase,
+    ).toBe(false)
+  })
+
+  it('labels the baseline with its effort, when it has one', () => {
+    expect(effortLabel('Base routing', 'high')).toBe('Base routing · effort high')
+    expect(effortLabel(OPUS, null)).toBe(OPUS)
   })
 })
 

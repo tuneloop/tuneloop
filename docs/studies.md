@@ -40,9 +40,11 @@ built under AL-212.
   since the rule decides which sessions it touches. A chosen session runs
   wherever it started, touched or not ("Sessions chosen by hand"). Either
   part may be empty, not both.
+- **Effort** (AL-270): the effort the baseline's runs start their harness
+  at, and the one every candidate's do ("Effort", below).
 - **Run settings:** the simulated user's, the environment agent's and the
   grader's models, and how many runs go at once. They are the Run models
-  dialog's, without effort.
+  dialog's, without effort, which is each config's own.
 - **Its configs:** every combination of the entries' and Everything else's
   candidates, each a routing draft of its own, plus the baseline.
 - **Its runs:** one per kept session and config, the baseline's included.
@@ -91,16 +93,55 @@ built under AL-212.
   The candidates are offered models already, so in practice only the base
   is ever refused, and only when it is the baseline.
 - **A combination equal to the base** has the base's default and the base's
-  rules, in any order, each with the same models. With a current-routing
-  baseline it is that baseline, so it is not made twice, and the dialog
-  shows it as "same as baseline". Since the base's default may name several
-  models and a config's names one, few combinations are.
+  rules, in any order, each with the same models, and the baseline's effort.
+  With a current-routing baseline it is that baseline, so it is not made
+  twice, and the dialog shows it as "same as baseline". Since the base's
+  default may name several models and a config's names one, few
+  combinations are. At another effort it is a config of its own.
 - **Limits:**
   - at most 8 configs besides the baseline;
   - at most 1,000 runs (sessions × configs, the baseline included), the same
     limit a replay run has on cells (`MAX_CELLS`).
 
   These are guards. Cost and combinations are still deferred work.
+
+## Effort
+
+A study sets two efforts (AL-270): the baseline's, and one that every
+candidate runs at. Each is a rung, `low`, `medium`, `high`, `xhigh` or `max`,
+or null for the harness's own default. The New study dialog starts both at
+`high`.
+
+- **Each config keeps its own** (`study_configs.effort`, migration 058). A
+  run's claim reads it into the cell's settings, and the cell starts every
+  agent run with it, as a replay cell does: `--effort` for Claude Code,
+  `model_reasoning_effort` (and its subagents') for Codex, `--variant` for
+  opencode, `--thinking` for pi. Claude Code's subagents are sent it too,
+  and pinned Codex 0.166 sends `max` as given (both checked against a stub,
+  2026-11-16).
+- **One rung for every harness, and for the whole run.** The harness asks
+  every turn at it, whatever model the turn routes to, and the gateway
+  rounds it to the rungs that model declares (`rung_for`). A different
+  effort per routed model would be routing's to set, not the harness's.
+- **Efforts make no configs.** Candidates differ by what they route; the
+  efforts only set how each config is asked.
+- **The harness's own default isn't neutral,** which is why the dialog
+  doesn't start there. With no `--effort`, Claude Code 2.1.318 sends
+  `medium` for an id it knows as Claude (`bedrock/claude-opus-5-5`, a
+  one-model baseline) and `high` for any other (every draft's served id).
+  Before AL-270 a one-model Claude baseline ran at `medium` and its
+  candidates at `high`. Codex gives every id its catalog default, `medium`.
+- **A candidate at another effort than the baseline touches every turn**
+  when picking (`pick.touch`), whatever it routes to: each turn is asked
+  otherwise. A study of effort alone, Everything else on the baseline's
+  model, picks from every session in its range.
+- **It is part of a config's identity** when set (`|effort:<rung>`), so a
+  run made at one effort is never reused for another. A config at the
+  harness's own has the identity it had before, and still reuses runs made
+  then.
+- **Labels carry it:** `… · effort max`, and `Base routing · effort high`.
+  The study, session and run pages show it that way, and the run page's
+  settings show the effort the run was started with.
 
 ## Drafts
 
@@ -142,7 +183,8 @@ dataset, and works through it a few sessions at a time:
      with a current-routing baseline, or `[model]` with a one-model one.
      Lists are compared as models, so a routine implement turn the published
      routing already sends to Sonnet is touched by a Sonnet candidate against
-     an all-Opus baseline;
+     an all-Opus baseline. Every turn is touched when a candidate's effort
+     isn't the baseline's ("Effort");
    - its start resolves (`start.resolve`, against the organization's mirror),
      because a session with no start can't be run.
 
@@ -632,7 +674,8 @@ match:
   `configIdentity` in `studies.ts`). For a one-model baseline that is
   `model:<model>`. Otherwise it is a hash of the draft's compiled routing
   without its served `model_id`, with rules compared in any order. Each study
-  writes new drafts, so the draft id can't be the identity;
+  writes new drafts, so the draft id can't be the identity. A config's
+  effort follows when it has one, `|effort:<rung>` (AL-270);
 - the studies' simulated user, environment agent and grader;
 - the prep version and the grade version (`grade.VERSION`) the run was
   claimed at. Every prep or grade bump ends reuse. A grade is made inside the
@@ -733,10 +776,12 @@ Every query is scoped by organization. Making and cancelling a study need
   - `unready`, a sentence or null: nothing published, no routing, no
     classifier, no working Mining key, or no sandbox setup (`unreadyFor`).
 - **`POST /api/studies`** takes
-  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings}`
+  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings, effort?: {baseline?, candidates?}}`
   and answers 201 with `{study}`. `base` is the lists a current-routing
   baseline runs; without it, the published routing's. `sessions` is how many
   to pick at random (0 or more), and `chosen` the session ids chosen by hand.
+  An effort left out or null is the harness's own; one that isn't a rung is
+  a 400.
   - It is a **400** when the body is malformed, when an entry's `match` fails
     `checkFilters` (`datasets.ts:377`: an `llm` signal takes only its
     declared values, and a header signal printable text), when the rule has
@@ -828,6 +873,10 @@ prep and run starts a sandbox from it.
   inline in `NewDataset.tsx`, they are lifted out so both dialogs share them.
 - **Baseline:** Base routing (the current routing), or One model with a
   model picker.
+- **Effort** (AL-270): Baseline and Candidates, each a select of the rungs
+  and Harness default, both starting at `high`. Its help text says the
+  harness starts every turn at it whatever model the turn routes to, and
+  that a candidate at another effort than the baseline touches every turn.
 - **Base routing,** after the baseline and only with the current-routing
   one: a row per published rule, its match and then its models, and an
   Everything else row for the default. Each list is one comma-separated
@@ -994,8 +1043,8 @@ Where the code decided something this design did not say.
   and keep `TASK_LIMITS` (8 runs, 30 minutes, 3 hours, graded). Study runs
   pass the prep, `SESSION_LIMITS` (a run per user turn and per answer, 2
   hours a run, a 24-hour sandbox, no task grader; the session grader since
-  AL-212) and their own lease, `STUDY_RUN_LEASE_S` (4 hours). Effort is the
-  harness's own, since the settings carry none.
+  AL-212) and their own lease, `STUDY_RUN_LEASE_S` (4 hours). Their effort
+  is their config's (AL-270, "Effort"); before, it was the harness's own.
 - **Closing** happens in the replay loop's pass (`db.close_studies`). The
   queued runs of a session whose prep failed for good, and runs whose last
   attempt stopped without finishing, become errors. A study that is done

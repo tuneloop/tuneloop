@@ -6,7 +6,9 @@
  * one the base routing it runs, starting as the published lists, to swap out
  * models the Mining key can't be served; its sessions, chosen by hand from
  * any time and run whether or not the rule touches them (AL-258), and how
- * many more to pick at random from when; and the settings the runs take. Starting it picks the sessions and runs
+ * many more to pick at random from when; the effort the baseline and the
+ * candidates start their harness at (AL-270), `high` for both unless changed;
+ * and the settings the runs take. Starting it picks the sessions and runs
  * them: there is no second step. A session an earlier study already ran a
  * config of the same way reuses that run unless re-running is asked for, and
  * which will isn't known until sessions are picked, so the runs shown are the
@@ -19,7 +21,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type SessionListItem, type StudyOptions } from '@/lib/api'
 import { modelList } from '@/lib/model-suggest'
 import {
+  STUDY_EFFORTS,
   checkStudyRule,
+  effortLabel,
   entryName,
   expandStudy,
   meanSessionCost,
@@ -27,6 +31,8 @@ import {
   studyEstimate,
   unservedModels,
   type StudyBase,
+  type StudyEffort,
+  type StudyEfforts,
   type StudyEntry,
   type StudyRule,
 } from '@/lib/study-rule'
@@ -59,6 +65,14 @@ const BASELINES: ReadonlyArray<{ value: Baseline; label: string }> = [
 
 const EMPTY_ENTRY: StudyEntry = { match: {}, candidates: [] }
 
+/** Every rung, and the harness's own default (no effort passed: ''). */
+const EFFORT_CHOICES: ReadonlyArray<{ value: '' | StudyEffort; label: string }> = [
+  ...STUDY_EFFORTS.map((e) => ({ value: e, label: e })),
+  { value: '', label: 'Harness default' },
+]
+/** Both start here, so the baseline and the candidates are asked alike unless changed (AL-270). */
+const DEFAULT_EFFORT: StudyEffort = 'high'
+
 /** The base's lists as edited: each a comma-separated field, in fallback order, as the Routing page's are. */
 interface BaseText {
   default: string
@@ -77,6 +91,14 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
   const [fallback, setFallback] = useState<string[]>([])
   const [baseline, setBaseline] = useState<Baseline>('routing')
   const [baselineModel, setBaselineModel] = useState('')
+  const [effortOf, setEffortOf] = useState<Record<keyof StudyEfforts, '' | StudyEffort>>({
+    baseline: DEFAULT_EFFORT,
+    candidates: DEFAULT_EFFORT,
+  })
+  const efforts: StudyEfforts = useMemo(
+    () => ({ baseline: effortOf.baseline || null, candidates: effortOf.candidates || null }),
+    [effortOf],
+  )
   const [chosen, setChosen] = useState<SessionListItem[]>([])
   const [sessions, setSessions] = useState('10')
   const sessionRange = useSessionRange('30')
@@ -127,8 +149,8 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
   )
   const planned = useMemo(() => {
     if (!base || !checked || 'error' in checked) return null
-    return expandStudy(base, checked.rule).configs
-  }, [base, checked])
+    return expandStudy(base, checked.rule, efforts).configs
+  }, [base, checked, efforts])
   // As the server checks it: every config's lists, and the base's when the baseline runs it.
   const unserved = useMemo(
     () =>
@@ -201,6 +223,7 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
         chosen: chosen.map((s) => s.id),
         ...sessionRange.range,
         settings: { parallel: parallelN, ...support },
+        effort: efforts,
         force,
       })
       onCreated(study.id)
@@ -328,6 +351,38 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
           </div>
         </Field>
 
+        <div className="flex flex-col gap-2">
+          <Label>Effort</Label>
+          <p className="-mt-1 text-[12px] text-muted-fg">
+            What the harness starts every turn at, whatever model the turn routes to; the gateway rounds it to the rungs
+            each model has. A candidate at another effort than the baseline touches every turn.
+          </p>
+          <div className="flex flex-wrap items-end gap-5">
+            {(
+              [
+                ['baseline', 'Baseline'],
+                ['candidates', 'Candidates'],
+              ] as const
+            ).map(([who, label]) => (
+              <div key={who} className="flex flex-col gap-1.5">
+                <Label htmlFor={`study-effort-${who}`}>{label}</Label>
+                <Select
+                  id={`study-effort-${who}`}
+                  className="w-[180px]"
+                  value={effortOf[who]}
+                  onChange={(e) => setEffortOf((s) => ({ ...s, [who]: e.target.value as '' | StudyEffort }))}
+                >
+                  {EFFORT_CHOICES.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            ))}
+          </div>
+        </div>
+
         {baseline === 'routing' && baseText ? (
           <div className="flex flex-col gap-2">
             <Label>Base routing</Label>
@@ -429,7 +484,11 @@ export function NewStudy({ onClose, onCreated }: { onClose: () => void; onCreate
                 <span className="font-medium">Baseline</span>
                 <span className="text-muted-fg">
                   {' '}
-                  · {baseline === 'routing' ? 'the base routing' : baselineModel || 'pick a model'}
+                  ·{' '}
+                  {effortLabel(
+                    baseline === 'routing' ? 'the base routing' : baselineModel || 'pick a model',
+                    efforts.baseline,
+                  )}
                 </span>
               </li>
               {planned.map((c) => {

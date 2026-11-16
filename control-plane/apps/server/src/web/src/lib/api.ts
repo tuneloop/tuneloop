@@ -13,7 +13,7 @@
  */
 
 import type { Headline, Planning, RoutingEvidence } from './replay-rules'
-import type { Choice, StudyBase, StudyEstimate, StudyRule } from './study-rule'
+import type { Choice, StudyBase, StudyEffort, StudyEfforts, StudyEstimate, StudyRule } from './study-rule'
 export type { Headline, RoutingEvidence, Slice } from './replay-rules'
 export interface FieldProblem {
   path: string
@@ -1368,6 +1368,8 @@ export interface StudyConfig {
   /** The model id its runs name: a draft's served id, or the one-model baseline's model. */
   servedAs: string
   choice: Choice | null
+  /** The effort its runs start their harness with; null is the harness's own. */
+  effort: StudyEffort | null
 }
 
 export interface StudySession {
@@ -1583,6 +1585,8 @@ export interface NewStudy {
   since?: string
   until?: string
   settings?: Partial<StudySettings>
+  /** The baseline's effort and every candidate's; null or left out, the harness's own. */
+  effort?: Partial<StudyEfforts>
   /** Run every config of every session again, reusing no earlier study's run of it. */
   force?: boolean
 }
