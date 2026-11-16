@@ -7,8 +7,8 @@
  * server and a fresh import token filled in.
  *
  * The token is minted when the developer asks for the command, not when the page opens: it is shown once (only its
- * hash is stored), and a page left open should not leave tokens behind. It can upload sessions and nothing else,
- * and the Keys tab revokes it.
+ * hash is stored), and a page left open should not leave tokens behind. It can upload sessions and their repos,
+ * nothing else, and the Keys tab revokes it.
  */
 import { useEffect, useState } from 'react'
 import { imports } from '@/lib/api'
@@ -65,7 +65,8 @@ export function Import() {
           <CardTitle>Import sessions from your machine</CardTitle>
           <CardDescription>
             Upload the sessions Claude Code, Codex, pi and OpenCode have kept on your computer, so studies can re-run
-            them as they do the gateway's. Run the command on that computer; it needs Node 22 or later.
+            them as they do the gateway's, and the history of the repos they ran in, read from your own clones, so each
+            one starts where it did. Run the command on that computer; it needs Node 22 or later.
           </CardDescription>
         </CardHeader>
         <CardBody>
@@ -90,7 +91,7 @@ export function Import() {
           ) : (
             <Panel
               title="Your import command"
-              caption="The token in it is shown once and can only upload sessions. Revoke it on the Keys tab."
+              caption="The token in it is shown once and can only upload sessions and their repos. Revoke it on the Keys tab."
             >
               <Command label="First, see what would be sent (nothing is uploaded):" text={command(true)} />
               <Command label="Then upload:" text={command(false)} />
@@ -100,8 +101,10 @@ export function Import() {
             Every harness is read by default. Narrow it with <code className="font-mono">--since 14</code> (days),{' '}
             <code className="font-mono">--dir ~/work/repo</code> (only sessions that ran there),{' '}
             <code className="font-mono">--harness claude-code,codex</code> and{' '}
-            <code className="font-mono">--limit 20</code>. Claude Code deletes its transcripts after 30 days unless told
-            otherwise, so older sessions may be gone. Imported sessions appear on the Sessions tab, owned by you.
+            <code className="font-mono">--limit 20</code>. A repo sends the branches in use while its sessions ran;{' '}
+            <code className="font-mono">--no-repos</code> sends the sessions alone. Claude Code deletes its transcripts
+            after 30 days unless told otherwise, so older sessions may be gone. Imported sessions appear on the Sessions
+            tab, owned by you.
           </div>
         </CardBody>
       </Card>
