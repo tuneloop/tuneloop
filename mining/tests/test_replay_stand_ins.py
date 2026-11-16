@@ -143,3 +143,42 @@ def test_a_file_the_sandbox_has_is_never_overwritten_from_a_recording():
     sb = Recorded(answers=[("[ -e", Exec(0, "", ""))])
     assert stand_ins.make(sb, task([whole]), a.get, "/Users/dev") == []
     assert sb.files == {} and len(sb.commands) == 1, "only the probe ran"
+
+
+MEMORY_DIR = "/Users/dev/.claude/projects/-Users-dev-p-app/memory"
+
+
+def test_the_instruction_files_claude_code_loaded_are_laid_in_where_the_sandbox_lacks_them_and_get_no_stand_in():
+    """AL-269: Claude Code loads its user's CLAUDE.md and auto-memory index itself, never through a tool the hook
+    sees, so a stand-in can't fill them: each is written as the first request showed it, dated the task's start.
+    The index the session read in part is that file, not a stand-in; the memory file it read is still one. A file
+    the sandbox has (the checkout's CLAUDE.md) is git's; one in a checkout is none of the candidate's work."""
+    index, local, project = f"{MEMORY_DIR}/MEMORY.md", f"{CHECKOUT}/CLAUDE.local.md", f"{CHECKOUT}/CLAUDE.md"
+    part, a = read_of(index, ["# Memory Index"], limit=1)
+    note, b = read_of(f"{MEMORY_DIR}/a.md", ["---", "name: a"])
+    t = task([part, note])
+    kept = {
+        index: ("memory", "# Memory Index\n- [A](a.md) — hook\n"),
+        "/Users/dev/.claude/CLAUDE.md": ("user", "Be terse.\n"),
+        local: ("local", "Mine.\n"),
+        project: ("project", "# App\n"),
+    }
+    t.sandbox["instructions"] = [{"path": p, "kind": k, "blob": f"sha:{p}"} for p, (k, _) in kept.items()]
+    blobs = {**a, **b, **{f"sha:{p}": text.encode() for p, (_, text) in kept.items()}}
+    lacks = ["/root/.claude/CLAUDE.md", index, local, f"{MEMORY_DIR}/a.md"]
+    sb = Recorded(
+        answers=[
+            ("[ -e", Exec(0, "".join(p + "\n" for p in lacks), "")),
+            ("stat -c", stat_of(f"{MEMORY_DIR}/a.md", index)),
+        ]
+    )
+    made = stand_ins.make(sb, t, blobs.get, "/Users/dev")
+    assert [p["path"] for p in made] == [f"{MEMORY_DIR}/a.md"]
+    assert sb.files == {
+        index: b"# Memory Index\n- [A](a.md) \xe2\x80\x94 hook\n",
+        "/root/.claude/CLAUDE.md": b"Be terse.\n",
+        local: b"Mine.\n",
+    }
+    script = next(c for c in sb.commands if "truncate" in c)
+    assert f"touch -d @{START} {index}" in script and f"truncate -s 0 {index}" not in script
+    assert """printf '%s\\n' CLAUDE.local.md >> "$x\"""" in script

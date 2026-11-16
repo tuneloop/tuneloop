@@ -469,7 +469,9 @@ def prep_one(
             blobs=blobs,
             others=elsewhere.checkouts,
         )
-        study_prep.attachments(doc, sandbox, host, lambda rid: db.request_body(conn, job.org_id, rid, blobs), blobs)
+        body_of = lambda rid: db.request_body(conn, job.org_id, rid, blobs)  # noqa: E731
+        study_prep.attachments(doc, sandbox, host, body_of, blobs)
+        study_prep.instructions(sandbox, host, body_of, blobs)
         # The gitignored files the session read whole, which every run lays in (`stand_ins.make`): its start too.
         found_whole = stand_ins.whole(
             replay_task.ReplayTask(study_prep.task_id(job.session_id), sandbox, host), blobs.get, home_of(snap.root)

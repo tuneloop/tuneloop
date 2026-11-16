@@ -15,7 +15,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import sandbox_under_test as sut
-from test_replay_cell import Blobs, Harness, SimModel, conn, full_marks, seed  # noqa: F401  (conn: the schema fixture)
+from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
+    MEMORY_DIR,
+    Blobs,
+    Harness,
+    SimModel,
+    conn,
+    full_marks,
+    seed,
+)
 from test_replay_harness_live import _responses_sse
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import db
@@ -190,7 +198,11 @@ def test_real_claude_code_replays_a_task_through_the_relay_with_no_network(conn,
     provider = sut.provider()
     blobs = Blobs()
     image = task_image(provider)
-    claimed = seed(conn, blobs, ref=image, provider=provider.name)
+    kept = [  # what the session's Claude Code loaded at its start (AL-269)
+        ("/Users/dev/.claude/CLAUDE.md", "user", "al269 user marker: be terse.\n"),
+        (f"{MEMORY_DIR}/MEMORY.md", "memory", "# Memory Index\n\n- [Probe](probe.md) — al269 memory marker\n"),
+    ]
+    claimed = seed(conn, blobs, ref=image, provider=provider.name, instructions=kept)
     conn.execute(  # the organization runs it too; the CLI's login stands in for its token
         "update org_sandbox set provider = %s, modal_token_id = %s, modal_token_secret = %s",
         (provider.name, *(("cli", '{"sealed": true}') if provider.name == "modal" else (None, None))),
@@ -241,6 +253,15 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
     listing = [s for s in sent if s["method"] == "GET" and "x-tuneloop-replay-cell" not in s["headers"]]
     assert listing and listing[0]["headers"]["x-tuneloop-key"] == "tl_sk_mining", "the worker's own look, on the key"
     print("betas:", sorted({s["headers"].get("anthropic-beta", "") for s in calls}))
+    opening = next(
+        json.loads(s["body"])
+        for s in calls
+        if s["headers"]["x-tuneloop-replay-cell"] == "cell_1/agent-1" and not s["path"].endswith("count_tokens")
+    )
+    shown = json.dumps(opening["messages"][0])
+    assert f"Contents of {MEMORY_DIR}/MEMORY.md (user's auto-memory" in shown and "al269 memory marker" in shown
+    assert "Contents of /root/.claude/CLAUDE.md (user's private global" in shown and "al269 user marker" in shown
+    assert MEMORY_DIR in json.dumps(opening.get("system")), "its memory is kept where the session's was"
     assert db.prep(conn, "o1", "tr-1", cell_mod.PREP_VERSION) is not None
 
 

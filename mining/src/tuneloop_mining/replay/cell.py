@@ -48,6 +48,7 @@ from . import (
     grader,
     harness,
     history,
+    instructions,
     layer,
     prep,
     relay,
@@ -392,7 +393,8 @@ def _replay(
     for path, data in cli_stub.files(task_mod.programs(task), harness.TR).items():  # first on every run's PATH
         sb.put(path, data, mode=0o755)
     sb.put("/tr/placeholders.json", json.dumps(placeholders).encode())
-    for path, data in adapter.files(candidate.model_id, candidate.window, task_mod.mcp_tools(task)).items():
+    memory = instructions.memory(task)  # where the session's memory index was laid in (`stand_ins.make`)
+    for path, data in adapter.files(candidate.model_id, candidate.window, task_mod.mcp_tools(task), memory).items():
         sb.put(path, data)
 
     part = ["agent-0"]  # what the relay tags the calls with: the agent run in progress, then the grader

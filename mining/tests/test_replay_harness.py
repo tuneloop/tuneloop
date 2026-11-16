@@ -23,6 +23,17 @@ def test_its_settings_send_shell_and_reads_to_the_hook_and_its_mcp_config_offers
     assert json.loads(files["/tr/mcp.json"]) == {"atlassian": ["getJiraIssue"]}
 
 
+def test_its_auto_memory_is_kept_where_the_sessions_was_so_the_index_and_recorded_reads_line_up():
+    """AL-269: Claude Code keeps auto memory under its config folder (`/root/.claude` in the sandbox) unless a user
+    setting points elsewhere; the session's folder, where its index is laid in, is that setting. With none, the
+    setting is left out and Claude Code keeps its own."""
+    folder = "/Users/dev/.claude/projects/-Users-dev-p-app/memory"
+    files = CC.files("bedrock/claude-sonnet-5-5", 200_000, {}, memory=folder)
+    assert json.loads(files[f"{harness.CLAUDE_CONFIG}/settings.json"])["autoMemoryDirectory"] == folder
+    files = CC.files("bedrock/claude-sonnet-5-5", 200_000, {})
+    assert "autoMemoryDirectory" not in json.loads(files[f"{harness.CLAUDE_CONFIG}/settings.json"])
+
+
 def test_every_model_it_picks_is_the_candidate_and_it_reaches_only_the_relay():
     env = CC.env("bedrock/claude-sonnet-5-5")
     assert env["ANTHROPIC_BASE_URL"] == relay.HARNESS_URL
