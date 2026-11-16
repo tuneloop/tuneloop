@@ -665,6 +665,11 @@ last two days uploaded and parsed, every repo session with a start commit.
   ran, below the checkout; the header names the checkout, and `_root` walks
   up to it either way).
 
-Still open for studies: picking (`router labels` claims turns from
-`requests`), attachments by hash, and a repo for each session where the
-GitHub App doesn't mirror it.
+Still open for studies, in order:
+
+1. **Repos (piece 6).** An import has no GitHub App, so nothing fills the
+   mirror and every start fails to resolve ("no mirrored repo holds …")
+   until the client bundles the developer's clones and the server fetches
+   them in. Until then no imported session can be studied.
+2. **Picking:** `router labels` claims turns from `requests`.
+3. **Attachments** by hash.
