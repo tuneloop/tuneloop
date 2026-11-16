@@ -59,6 +59,9 @@ const PUBLIC_API = new Set([
   '/api/github/links/setup',
   '/api/github/created',
   '/api/github/installed',
+  // A developer's machine uploading its sessions. The import token is the
+  // credential, checked in the handler (`routes/ingest.ts`).
+  '/api/ingest/transcript',
 ])
 
 /** Whether a route must carry a valid session to proceed. */

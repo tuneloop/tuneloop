@@ -17,6 +17,7 @@ import {
 import { openDb } from '@tuneloop/cp-store'
 import { buildApp } from './app'
 import { loadServerConfig } from './config'
+import { startImportLoop } from './import-loop'
 
 const config = loadServerConfig()
 const db = openDb(config.databaseUrl)
@@ -63,11 +64,15 @@ const app = await buildApp({
   logLevel: config.logLevel,
 })
 
+// Uploaded sessions into documents (docs/local-session-import.md), beside the API.
+const imports = startImportLoop(db, app.log)
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     app.log.info(`${signal} -- closing`)
     void app
       .close()
+      .then(() => imports.stop())
       .then(() => db.close())
       .then(() => process.exit(0))
   })

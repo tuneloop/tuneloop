@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
 import fastifyCookie from '@fastify/cookie'
+import fastifyMultipart from '@fastify/multipart'
 import fastifyStatic from '@fastify/static'
 import type { BlobReader, MasterKey, Validator } from '@tuneloop/cp-config'
 import {
@@ -25,6 +26,7 @@ import { registerConfigRoutes } from './routes/config'
 import { registerDatasetRoutes } from './routes/datasets'
 import { registerTaskRoutes } from './routes/tasks'
 import { registerGithubRoutes } from './routes/github'
+import { MAX_UPLOAD_BYTES, registerIngestRoutes } from './routes/ingest'
 import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
@@ -88,6 +90,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   })
 
   await app.register(fastifyCookie)
+  // Uploaded sessions (`routes/ingest.ts`): one bundle and its `meta` per request. Only multipart requests reach it.
+  await app.register(fastifyMultipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 4 } })
 
   const cookieSecure = deps.cookieSecure ?? true
   const publicOrigin = deps.publicOrigin ?? null
@@ -100,6 +104,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerKeyRoutes(app, { db: deps.db })
+  registerIngestRoutes(app, { db: deps.db })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })

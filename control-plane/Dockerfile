@@ -41,6 +41,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/server/package.json apps/server/
 COPY packages/config/package.json packages/config/
 COPY packages/store/package.json packages/store/
+COPY packages/import/package.json packages/import/
 
 # Everything, including the tooling, so the SPA and the server bundle can be
 # built. Nothing from this stage reaches the runtime image except `dist/`.
