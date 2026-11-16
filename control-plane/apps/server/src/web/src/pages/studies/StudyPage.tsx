@@ -30,7 +30,7 @@ import {
   th,
   transient,
 } from '../benchmarks/parts'
-import { Fact, StudyStatusBadge, flagName, live, ruleText, runTone, shortModel } from './parts'
+import { Fact, RunProgress, StudyStatusBadge, flagName, live, ruleText, runTone, shortModel } from './parts'
 import { againstBaseline, studyView, type AgainstBaseline } from './results'
 
 const DROPPED: Record<string, string> = {
@@ -285,31 +285,34 @@ export function StudyPage({
                       return (
                         <td key={c.id} className={td}>
                           {run ? (
-                            <button
-                              type="button"
-                              onClick={() => onRun(run.id)}
-                              title={
-                                [
-                                  run.verdict,
-                                  run.reason,
-                                  run.reusedFrom ? `reused from ${run.reusedFrom.studyLabel}` : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(' · ') || undefined
-                              }
-                              className="inline-flex items-center gap-1 hover:opacity-80"
-                            >
-                              {run.score !== null ? (
-                                <Pill tone={scoreTone(run.score)}>{Math.round(run.score * 100)}</Pill>
-                              ) : (
-                                <Pill tone={runTone(run.status)}>{run.status}</Pill>
-                              )}
-                              {run.reusedFrom ? (
-                                <span className="text-[11px] text-subtle" aria-label="reused">
-                                  ↺
-                                </span>
-                              ) : null}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onRun(run.id)}
+                                title={
+                                  [
+                                    run.verdict,
+                                    run.reason,
+                                    run.reusedFrom ? `reused from ${run.reusedFrom.studyLabel}` : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ') || undefined
+                                }
+                                className="inline-flex items-center gap-1 hover:opacity-80"
+                              >
+                                {run.score !== null ? (
+                                  <Pill tone={scoreTone(run.score)}>{Math.round(run.score * 100)}</Pill>
+                                ) : (
+                                  <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                                )}
+                                {run.reusedFrom ? (
+                                  <span className="text-[11px] text-subtle" aria-label="reused">
+                                    ↺
+                                  </span>
+                                ) : null}
+                              </button>
+                              {run.progress ? <RunProgress progress={run.progress} short /> : null}
+                            </>
                           ) : (
                             <span className="text-subtle">—</span>
                           )}

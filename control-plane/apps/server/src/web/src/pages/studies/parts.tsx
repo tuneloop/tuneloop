@@ -1,7 +1,9 @@
 /** What the study pages share: a study's status, and how its rule reads. */
-import type { StudyStatus } from '@/lib/api'
+import type { StudyRunProgress, StudyStatus } from '@/lib/api'
 import { entryName, type StudyRule } from '@/lib/study-rule'
 import { Badge } from '@/components/ui/misc'
+import { duration } from '../benchmarks/fmt'
+import { progressLine, progressShort, quietFor } from './progress'
 
 /** Whether a study is still picking, running or judging: its pages read it again. */
 export const live = (status: StudyStatus) => status === 'selecting' || status === 'running' || status === 'judging'
@@ -21,6 +23,27 @@ export function StudyStatusBadge({ status }: { status: StudyStatus }) {
 /** How a run's or a prep's status reads: ok, error, running, or anything else (queued, cancelled). */
 export const runTone = (status: string): 'good' | 'mid' | 'bad' | 'none' =>
   status === 'ok' ? 'good' : status === 'error' ? 'bad' : status === 'running' ? 'mid' : 'none'
+
+/**
+ * What a running run is doing (AL-268), in full, or short for a cell of the study's table with the full line on
+ * hover; and, once its worker has gone quiet, how long since it was heard from, in the warning's colour. Read at
+ * each render, which the pages' polling brings every few seconds.
+ */
+export function RunProgress({ progress, short = false }: { progress: StudyRunProgress; short?: boolean }) {
+  const now = Date.now()
+  const quiet = quietFor(progress, now)
+  const line = progressLine(progress, now)
+  return (
+    <div className="text-[12px] text-muted-fg" title={short ? line : undefined}>
+      {short ? progressShort(progress) : line}
+      {quiet !== null ? (
+        <span className="text-warn">
+          {short ? ` · quiet ${duration(quiet)}` : ` · no word from its worker for ${duration(quiet)}`}
+        </span>
+      ) : null}
+    </div>
+  )
+}
 
 /**
  * What each flag on a session's reference says (`snapshot.verdict`): a gate

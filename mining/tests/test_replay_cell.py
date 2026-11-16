@@ -241,7 +241,9 @@ class Harness:
     def harness_run(self, command):
         self.runs += 1
         part = self.relay.tag()
-        self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": 200})
+        # when the relay passed it on: one a second from the session's start, run by run
+        at = 1790000000.0 + self.runs
+        self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": 200, "at": at})
         self._capture(f"req-{self.runs}", part, "cand-sess", 0.5)
         if self.cancel_after and self.runs >= self.cancel_after:
             self.conn.execute("update replay_runs set status = 'cancelled'")

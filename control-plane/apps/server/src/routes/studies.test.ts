@@ -695,6 +695,7 @@ describe('reading studies', () => {
             score: 0.75,
             verdict: 'partial',
             reusedFrom: null,
+            progress: null,
           },
           // An error's reason is its error, as a cell's is.
           [study.configs[0].id]: expect.objectContaining({ id: 'srun_b', status: 'error', agentRuns: 0 }),
@@ -841,6 +842,52 @@ describe('a study run', () => {
     })
     expect(run.blobs.sort()).toEqual(['transcript', 'verifier/agent.patch'])
     expect(JSON.stringify(run)).not.toContain(PATCH)
+  })
+
+  it('shows what a running run is doing, and nothing of it once the run has ended (AL-268)', async () => {
+    // What the worker writes (`cell.Progress`), times in its clock's seconds.
+    const progress = {
+      phase: 'agent',
+      agent_run: 3,
+      message: 2,
+      messages: 7,
+      calls: 42,
+      last_call_at: 1790000000.5,
+      answers: 5,
+      since: 1789996000,
+    }
+    await h.db.run(
+      `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'running' ELSE status END, progress = $3,
+              progress_at = '2026-11-16T12:00:00Z'
+        WHERE org_id = $1 AND study_id = $2`,
+      [owner.orgId, study.id, JSON.stringify(progress)],
+    )
+    try {
+      const shown = {
+        phase: 'agent',
+        agentRun: 3,
+        message: 2,
+        messages: 7,
+        calls: 42,
+        lastCallAt: new Date(1790000000500).toISOString(),
+        answers: 5,
+        since: new Date(1789996000000).toISOString(),
+        at: '2026-11-16T12:00:00.000Z',
+      }
+      const { run } = (await as(h.app, owner, { method: 'GET', url: runUrl('srun_queued') })).json()
+      expect(run.progress).toEqual(shown)
+      const runs = (await read(owner, study.id)).json().study.sessions[0].runs
+      expect(runs[study.configs[0]!.id].progress).toEqual(shown)
+      expect(runs[study.configs[1]!.id].progress, 'what an ended run last wrote stays unread').toBeNull()
+      expect((await as(h.app, owner, { method: 'GET', url: runUrl('srun_open') })).json().run.progress).toBeNull()
+    } finally {
+      await h.db.run(
+        `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'queued' ELSE status END, progress = null,
+                progress_at = null
+          WHERE org_id = $1 AND study_id = $2`,
+        [owner.orgId, study.id],
+      )
+    }
   })
 
   it("shows its session by the session's title once it has one", async () => {

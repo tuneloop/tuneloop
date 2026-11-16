@@ -1448,6 +1448,27 @@ export interface StudyRunSummary {
   verdict: string | null
   /** The study that made it, when this study reuses it; null for the study's own. */
   reusedFrom: { studyId: string; studyLabel: string } | null
+  /** What it is doing, while it runs (AL-268); null otherwise. */
+  progress: StudyRunProgress | null
+}
+
+/** What a running run is doing, as its worker last wrote it: as each phase starts, and every 30 seconds after. */
+export interface StudyRunProgress {
+  /** setup, agent, simulator (deciding what follows an agent run), verifier or grader. */
+  phase: string
+  /** In an agent or simulator phase: the agent run, and the session's user message it is on of how many. */
+  agentRun: number | null
+  message: number | null
+  messages: number | null
+  /** The model calls relayed in the phase: its agent run's, or the grader's; null in one with none. */
+  calls: number | null
+  /** When the latest relayed call came, in any phase. */
+  lastCallAt: string | null
+  answers: number
+  /** When this attempt began. */
+  since: string | null
+  /** When the worker wrote it: gone stale, the worker has stopped. */
+  at: string
 }
 
 /** One of a session's decisions, which every run of it is graded against. */
@@ -1508,6 +1529,8 @@ export interface StudyRunResult {
   /** Its session's decisions: what its grade marks. */
   decisions: StudyDecision[]
   comparisons: StudyRunComparison[]
+  /** What it is doing, while it runs; null otherwise. */
+  progress: StudyRunProgress | null
 }
 
 export interface StudyListItem {
