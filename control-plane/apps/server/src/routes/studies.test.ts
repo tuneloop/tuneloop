@@ -138,9 +138,9 @@ async function connectGithub(orgId: string) {
   )
 }
 
-async function setUp(who: Session, compiled: Record<string, unknown> = COMPILED) {
+async function setUp(who: Session, compiled: Record<string, unknown> = COMPILED, github = true) {
   await publishSnapshot(h.db, { orgId: who.orgId, compiled, publishedBy: who.userId, label: null })
-  await connectGithub(who.orgId)
+  if (github) await connectGithub(who.orgId)
   const saved = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
@@ -258,6 +258,18 @@ describe('what a study can be made with', () => {
 
   it('is for owners and admins', async () => {
     expect((await options(member)).statusCode).toBe(403)
+  })
+
+  it('needs its repos from a GitHub App or an import, either one', async () => {
+    const importer = await signup(h.app, { email: 'owner@importer-studies.test', orgName: 'Importer Co' })
+    await setUp(importer, COMPILED, false)
+    expect((await options(importer)).json().unready).toMatch(/Import tab.*GitHub App/)
+    await h.db.run(
+      `INSERT INTO repo_bundles (org_id, id, user_id, key_id, machine_id, repo, refs)
+       VALUES ($1, 'rb_1', $2, 'k', 'ee55ee55ee55', 'acme/app', '{}')`,
+      [importer.orgId, importer.userId],
+    )
+    expect((await options(importer)).json().unready).toBeNull()
   })
 })
 

@@ -7,6 +7,7 @@
  * store directly would verify the queries and none of the authorization, which
  * is the half that matters here.
  */
+import type { BlobWriter } from '@tuneloop/cp-config/blob-store'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import {
   BlobsUnavailable,
@@ -217,6 +218,9 @@ export async function createHarness(
     blobs?: BlobReader
     /** The import client to hand out; none when absent, so no test depends on a build. */
     importClient?: ImportClient | null
+    /** The blob store imported repos are written to; none when absent, as with neither variable set. */
+    blobWriter?: BlobWriter | null
+    maxRepoBundleBytes?: number
   } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
@@ -241,6 +245,8 @@ export async function createHarness(
     ...(options.sandboxProviders ? { sandboxProviders: options.sandboxProviders } : {}),
     ...(options.defaultBaseImage ? { defaultBaseImage: options.defaultBaseImage } : {}),
     ...(options.blobs ? { blobs: options.blobs } : {}),
+    ...(options.blobWriter ? { blobWriter: options.blobWriter } : {}),
+    ...(options.maxRepoBundleBytes ? { maxRepoBundleBytes: options.maxRepoBundleBytes } : {}),
   })
   return {
     app,

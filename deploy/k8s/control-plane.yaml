@@ -25,6 +25,9 @@ spec:
       labels:
         app: control-plane
     spec:
+      # Its own, for the blob store: it writes the repos an import sends
+      # (docs/local-session-import.md, piece 6). Below.
+      serviceAccountName: control-plane
       initContainers:
         # The control plane's own migration ledger, `control_plane_migrations`.
         # **It is not the gateway's**, and the split is ownership by reader:
@@ -100,6 +103,20 @@ spec:
             # session cookie is both correct and required. Setting that
             # variable in a deployed environment would make the session cookie
             # travel over plain HTTP between a proxy and this pod.
+            # The gateway's blob store, which an import's repos go into as git
+            # bundles for the mining worker to fetch into the organization's
+            # mirror (`routes/import-repos.ts`). The gateway's variables, so the
+            # two share one store. The ServiceAccount below needs S3 access for
+            # it; without, an import still sends sessions and says its repos
+            # were refused.
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
             - name: LOG_LEVEL
               value: info
           readinessProbe:
@@ -138,6 +155,20 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: control-plane
+  namespace: tuneloop
+  # For IRSA, the gateway's S3 policy (Get, Put, Head and List on the blobs
+  # bucket), as mining has it (MINING.md):
+  #   eksctl create iamserviceaccount --cluster <cluster> --namespace tuneloop \
+  #     --name control-plane --role-name tuneloop-control-plane \
+  #     --attach-policy-arn arn:aws:iam::<account>:policy/<the gateway's S3 policy> \
+  #     --override-existing-serviceaccounts --approve
+  # which annotates this account:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/tuneloop-control-plane
 ---
 apiVersion: v1
 kind: Service

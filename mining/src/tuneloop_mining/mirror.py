@@ -448,7 +448,7 @@ class Mirrors:
         else; a mirror the bundle would have made is then not made."""
         if not valid_name(name):
             raise MirrorError(f"{name!r} can't name a mirror")
-        if not re.fullmatch(r"[0-9a-f]{8,64}", machine or ""):
+        if not re.fullmatch(r"[0-9a-f]{12,64}", machine or ""):
             raise MirrorError(f"{machine!r} can't name a machine")
         mirror = Mirror(self.root / self.org / f"{name}.git", name, self.token)
         fresh = not (mirror.path / "HEAD").exists()
