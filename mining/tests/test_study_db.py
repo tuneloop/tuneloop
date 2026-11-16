@@ -52,16 +52,20 @@ def study(
     force=False,
     baseline_effort=None,
     candidate_effort=None,
+    candidate_model=None,
 ):
     """A study as the control plane makes one: a candidate on a draft of its
-    own, and its baseline, the base routing's draft or one model (which has no
-    base), each at its effort (None: the harness's own). Each config's identity
-    is its model, or its draft's own unless `candidate` names the candidate's:
-    what another study's config must share for its runs to be reused."""
+    own, or of one model (`candidate_model`, a rule with no entries, which has
+    no draft), and its baseline, the base routing's draft or one model (which
+    has no base), each at its effort (None: the harness's own). Each config's
+    identity is its model, or its draft's own unless `candidate` names the
+    candidate's: what another study's config must share for its runs to be
+    reused."""
     base = None if baseline_model else f"base{id[-1]}"
     if base:
         draft(c, org_id, base)
-    draft(c, org_id, f"cand{id[-1]}")
+    if not candidate_model:
+        draft(c, org_id, f"cand{id[-1]}")
     c.execute(
         "insert into studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, "
         "settings, force, created_by) "
@@ -80,6 +84,13 @@ def study(
             "values (%s, %s, %s, 'baseline', %s, %s, 'Published routing', 0, %s)",
             (org_id, id, f"{id}-b", base, f"routing:{base}", baseline_effort),
         )
+    if candidate_model:
+        c.execute(
+            "insert into study_configs (org_id, study_id, id, role, model, identity, label, position, effort) "
+            "values (%s, %s, %s, 'candidate', %s, %s, %s, 1, %s)",
+            (org_id, id, f"{id}-c", candidate_model, f"model:{candidate_model}", candidate_model, candidate_effort),
+        )
+        return
     c.execute(
         "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position, effort) "
         "values (%s, %s, %s, 'candidate', %s, %s, 'planning: sonnet', 1, %s)",
