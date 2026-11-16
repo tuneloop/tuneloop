@@ -190,8 +190,9 @@ describe('a study of models alone (docs/local-session-import.md, piece 9)', () =
         [SOL, SOL],
       ])
     }
-    expect(expandStudy(BASE, { rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }).configs[0]!.model)
-      .toBeNull()
+    expect(
+      expandStudy(BASE, { rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }).configs[0]!.model,
+    ).toBeNull()
   })
 
   it('leaves out the baseline’s own model, as a config equal to the base routing is left out', () => {
@@ -211,12 +212,16 @@ describe('a study of models alone (docs/local-session-import.md, piece 9)', () =
 
   it('routes by signals only with an entry that names one, or the current routing as its baseline', () => {
     expect(routesBySignals(alone, { model: OPUS })).toBe(false)
-    expect(routesBySignals({ rules: [{ match: {}, candidates: [SONNET] }], default: null }, { model: OPUS })).toBe(false)
-    expect(routesBySignals({ rules: [{ match: { task_type: [] }, candidates: [SONNET] }], default: null }, { model: OPUS }))
-      .toBe(false)
+    expect(routesBySignals({ rules: [{ match: {}, candidates: [SONNET] }], default: null }, { model: OPUS })).toBe(
+      false,
+    )
+    expect(
+      routesBySignals({ rules: [{ match: { task_type: [] }, candidates: [SONNET] }], default: null }, { model: OPUS }),
+    ).toBe(false)
     expect(routesBySignals(alone, { routing: true })).toBe(true)
-    expect(routesBySignals({ rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }, { model: OPUS }))
-      .toBe(true)
+    expect(
+      routesBySignals({ rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }, { model: OPUS }),
+    ).toBe(true)
   })
 })
 
