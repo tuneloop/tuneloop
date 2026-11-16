@@ -413,6 +413,21 @@ def start_resolver(conn, github, settings: Settings) -> study_pick.Resolve:
     return resolve_start
 
 
+def turn_counter(conn) -> study_pick.Count:
+    """A session's main-thread turns, from its document, as its prep reads them (`study_prep.candidate`): what
+    picking counts for a study that labels nothing, models alone against a one-model baseline. A session with no
+    document has none."""
+
+    def count(org_id: str, session_id: str) -> int:
+        raw = db.document(conn, org_id, session_id)
+        if raw is None:
+            return 0
+        doc = Document(raw)
+        return len(doc.turns(doc.asks(_openings(conn, org_id, doc))))
+
+    return count
+
+
 def prep_one(
     conn,
     job: study_db.PrepJob,
@@ -1043,7 +1058,8 @@ def run(
             # Studies (docs/studies.md): sessions picked, then each kept one prepped for its runs.
             st = study_db.claim_study(conn)
             if st is not None:
-                print(study_pick.pick_one(conn, st, label, start_resolver(conn, github, settings)), flush=True)
+                resolve, count = start_resolver(conn, github, settings), turn_counter(conn)
+                print(study_pick.pick_one(conn, st, label, resolve, count), flush=True)
             prepping = study_db.claim_prep(conn, study_prep.VERSION) if settings.gateway_url else None
             if prepping is not None:
                 print(prep_one(conn, prepping, settings, github, blobs, key), flush=True)
