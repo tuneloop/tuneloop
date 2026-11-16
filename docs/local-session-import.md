@@ -1,6 +1,7 @@
 # Local session import
 
-Status (2026-11-13): design only, nothing built. A way to bring a
+Status (2026-11-16): the converter and the server are built; see
+[Status](#status). A way to bring a
 developer's existing coding-agent sessions, and the repos they ran in, into a
 deployment that has never seen them, so a first study can run minutes after
 sign-up.
@@ -42,6 +43,9 @@ sign-up.
 
 - **The client is `tuneloop-plugin-setup`**, our npm package (the ingest
   client split out of enterprise), extended, not a new tool (Reuse, below).
+  *Since reopened (2026-11-15):* the client may move into this repo and be
+  served by the control plane, under a name of its own. Undecided. The
+  server takes plugin-setup's upload as it is, so either client works.
 - **Only the session path is taken.** Environment capture, such as the
   skills inventory, is not ported.
 - **The client runs on the developer's machine; the services run in
@@ -476,7 +480,10 @@ the home folder; reflogs turned off; two machines importing one repo.
 
 ## Status
 
-*2026-11-15: step 1 is built; step 2 is next.*
+*2026-11-16: steps 1 and 2 are built. The client changes (step 3) are
+next, after deciding where the client lives.*
+
+### Step 1: the converter
 
 The converter is `control-plane/packages/import` (`@tuneloop/cp-import`):
 
@@ -549,3 +556,66 @@ Gateway bugs the diff found:
 - **pi's tools are read as `other`** when pi's user agent says `pi`:
   `Vocabulary::of` in `assemble.rs` maps only the older `Anthropic` label to
   pi.
+
+### Step 2: the server
+
+The server takes plugin-setup's upload as it is today, so its published
+client works against it unchanged.
+
+- **The import token** is an `api_keys` row of kind `import` (gateway
+  migration 058). `POST /api/import/tokens` mints one for the viewer
+  (`tl_imp_…`); the Keys tab lists it and revokes it. `Store::active_keys`
+  loads only kind `gateway`, so the gateway refuses it. An imported session's
+  `key_id` is its token, so its owner comes through `api_keys.user_id` as a
+  captured session's does, and no reader changed.
+- **`POST /api/ingest/transcript`** (`routes/ingest.ts`) checks the token,
+  the format, the gzip and the bundle, stores the upload in
+  `session_uploads` (control-plane migration 016) and answers. The same bytes
+  twice are one upload.
+- **The parse loop** (`import-loop.ts`, in the control plane's process)
+  claims uploads under a lease, writes each bundle to a temporary folder for
+  the adapters, and writes the `sessions` row and `session_blobs` document.
+  An upload is due until it has been parsed under the current
+  `IMPORT_VERSION` (`packages/import/src/upload.ts`), so a bump parses every
+  stored upload again.
+- **The import marker is `cost_source = 'import'`.** An imported row has no
+  captures and no `parse_version`, and its `first_prompt` follows
+  `assemble.rs`'s rule (`summary.ts`).
+- **Captured wins.** The import never writes over a row that has captures, a
+  row the gateway opened, someone else's session, or a document that ends
+  later. `router sessions` skips an imported row until the gateway captures
+  the session; its rebuild then replaces the document and sets `cost_source`
+  back to `gateway`.
+- **A session that grew** arrives with a new hash. Its document is replaced,
+  and its older uploads are deleted once the new one parses.
+- **OpenCode** uploads one bundle per session. A subagent's rows go into its
+  root's document, so each parse builds the whole family from each session's
+  newest upload. A subagent that arrives before its root waits for it.
+
+Run end to end (2026-11-16): plugin-setup 0.2.0's backfill against the built
+server on a scratch database, from one machine's sessions. All 87 uploads
+parsed (15 Claude Code, 15 Codex, 15 pi, 42 OpenCode). The Sessions API lists
+85 sessions, each with its owner: OpenCode's 2 subagents went into their
+roots. A second backfill stored only the session that had grown since.
+
+Found by that run, not handled yet:
+
+- **Codex guardian threads become sessions.** A thread with `thread_source:
+  guardian_review` names a parent, but plugin-setup folds only
+  `thread_source: subagent` into its root, so it uploads a guardian thread as
+  a session of its own (3 of the 15). The gateway makes them side calls that
+  are never mined. The import should skip them.
+- **A Codex `/fork` arrives without its parent.** plugin-setup uploads a fork
+  as its own session, so its inherited history isn't trimmed
+  (`trimInheritedPrefix` needs the parent in the same set). The step-1 smoke
+  built forks with their parents, so the diff didn't show it.
+
+Open in step 2:
+
+- **Costs** are not priced: `cost_usd` is null on imported sessions.
+- **Attachments** aren't stored in the blob store, which the control plane
+  can't write to yet.
+- **The client version check** (piece 2): plugin-setup always reports 0.1.0,
+  so there is nothing to check against yet.
+- **The loop parses in the request process.** A large upload's parse holds
+  the event loop while it runs.
