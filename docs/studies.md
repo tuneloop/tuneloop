@@ -14,6 +14,10 @@ built under AL-212.
   ([draft-routing-configs.md](draft-routing-configs.md)).
 - **A shorter pipeline.** Runs go session snapshot → harness layer → run.
   Task mining's later stages are not used.
+- **Two paths** (planned, 2026-11-16: docs/local-session-import.md, piece 9).
+  A whole-session study, models to try against a baseline model with no
+  rule entries, needs no signals, classifier or published routing, and is the
+  dialog's first form. A rule with entries, as below, is the advanced path.
 
 ## What a study is
 
@@ -1132,7 +1136,8 @@ Where the code decided something this design did not say.
 - **Readiness** (`unready`, and a 409 on create): something published that
   routes, a classifier, a sandbox setup with the mining model and its key, and
   its repos: an installed GitHub App, or a repo imported from a developer's
-  machine (docs/local-session-import.md, step 4).
+  machine (docs/local-session-import.md, step 4). A whole-session study
+  (planned) asks for neither the routing nor the classifier.
 - **Checked in a browser** against a local control plane, with a stub
   validator and seeded rows: the New study dialog (entries, the default,
   preview, estimate, create), the study page with picked sessions, preps and
