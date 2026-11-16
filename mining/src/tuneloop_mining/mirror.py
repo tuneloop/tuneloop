@@ -553,7 +553,13 @@ def _take(mirror: Mirror, bundle: Path | str | None, under: str, refs: dict[str,
                 raise MissingHistory(f"the bundle builds on commits the mirror lacks: {verified.stderr.strip()[-300:]}")
             raise MirrorError(f"git could not read the bundle: {verified.stderr.strip()[-300:]}")
         specs = [f"+{ns}*:{under}{as_}*" for ns, as_ in _IMPORTED_AS.items()]
-        mirror.must("fetch", "-q", "--no-tags", "--no-write-fetch-head", str(bundle), *specs, what="fetch the bundle")
+        # The maintenance a fetch starts runs before it returns, not detached (git 2.47 on detaches it by default): a
+        # mirror being made is moved into place next, and nothing may still be writing it then.
+        mirror.must(
+            *("-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"),
+            *("fetch", "-q", "--no-tags", "--no-write-fetch-head", str(bundle), *specs),
+            what="fetch the bundle",
+        )
     # The refs as the developer had them: a bundle leaves out a ref at a commit the mirror already held, and with
     # nothing new there is no bundle at all.
     moves = []
