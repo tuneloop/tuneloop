@@ -278,6 +278,53 @@ pub struct Tokens {
     pub cache_creation_1h: u64,
 }
 
+/// Look up a price for a model named alone, with no provider: what a
+/// harness's transcript records (docs/local-session-import.md, piece 4).
+///
+/// A Bedrock id names its vendor, so it is priced as [`price_for`] prices it.
+/// Otherwise a leading `provider/` is dropped, and every list is searched by
+/// [`price_for`]'s rules in its order: an exact id or one with its date
+/// snapshot stripped, then, only if no list has that, the longest prefix. The
+/// lists that answer at the first rule that finds one must agree on every
+/// rate: an open model several hosts serve at different prices has no one
+/// price, so it has none here.
+pub fn price_of_model(model: &str) -> Option<ModelPrice> {
+    if let Some(price) = unwrap_bedrock(model).and_then(|(vendor, inner)| price_for(vendor, &inner))
+    {
+        return Some(price);
+    }
+    let bare = model.rsplit_once('/').map_or(model, |(_, m)| m);
+    let lists = table().values();
+    let exact: Vec<ModelPrice> = lists
+        .clone()
+        .filter_map(|list| {
+            list.get(bare)
+                .or_else(|| strip_date(bare).and_then(|s| list.get(s)))
+                .copied()
+        })
+        .collect();
+    let found = if exact.is_empty() {
+        let prefixed: Vec<(usize, ModelPrice)> = lists
+            .filter_map(|list| {
+                list.iter()
+                    .filter(|(key, _)| bare.starts_with(key.as_str()))
+                    .max_by_key(|(key, _)| key.len())
+                    .map(|(key, price)| (key.len(), *price))
+            })
+            .collect();
+        let longest = prefixed.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        prefixed
+            .into_iter()
+            .filter(|(n, _)| *n == longest)
+            .map(|(_, price)| price)
+            .collect()
+    } else {
+        exact
+    };
+    let first = *found.first()?;
+    found.iter().all(|price| *price == first).then_some(first)
+}
+
 /// Price one request.
 ///
 /// Neither `client_credential` nor `subscription` suppresses the figure; both
@@ -308,24 +355,8 @@ pub fn cost_of(
     let Some(price) = price_for(upstream, model) else {
         return Cost::absent(CostAbsent::UnknownModel);
     };
-
-    // Cache creation is reported both as a total and as a 5m/1h split. Trust
-    // the split where it is present and attribute any remainder to 5m, so a
-    // response that reports only the total still prices rather than vanishing.
-    let split = tokens.cache_creation_5m + tokens.cache_creation_1h;
-    let unattributed = tokens.cache_creation_total.saturating_sub(split);
-
-    let per_million = |count: u64, rate: f64| (count as f64) * rate / 1_000_000.0;
-    let usd = per_million(tokens.input, price.input)
-        // Thinking tokens are a share of output, not an addition to it, so
-        // they are already counted here.
-        + per_million(tokens.output, price.output)
-        + per_million(tokens.cache_read, price.cache_read)
-        + per_million(tokens.cache_creation_5m + unattributed, price.cache_write_5m)
-        + per_million(tokens.cache_creation_1h, price.cache_write_1h);
-
     Cost {
-        usd: Some(usd),
+        usd: Some(usd_at(&price, tokens)),
         table_version: PRICE_TABLE_VERSION.to_string(),
         absent: None,
         basis: Some(if subscription || client_credential {
@@ -336,9 +367,64 @@ pub fn cost_of(
     }
 }
 
+/// What `tokens` cost at `price`, in USD.
+pub fn usd_at(price: &ModelPrice, tokens: Tokens) -> f64 {
+    // Cache creation is reported both as a total and as a 5m/1h split. Trust
+    // the split where it is present and attribute any remainder to 5m, so a
+    // response that reports only the total still prices rather than vanishing.
+    let split = tokens.cache_creation_5m + tokens.cache_creation_1h;
+    let unattributed = tokens.cache_creation_total.saturating_sub(split);
+
+    let per_million = |count: u64, rate: f64| (count as f64) * rate / 1_000_000.0;
+    per_million(tokens.input, price.input)
+        // Thinking tokens are a share of output, not an addition to it, so
+        // they are already counted here.
+        + per_million(tokens.output, price.output)
+        + per_million(tokens.cache_read, price.cache_read)
+        + per_million(tokens.cache_creation_5m + unattributed, price.cache_write_5m)
+        + per_million(tokens.cache_creation_1h, price.cache_write_1h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transcript names its model alone, with no provider beside it
+    /// (docs/local-session-import.md, piece 4): priced where every list that
+    /// names it agrees on every rate, and not where two hosts differ.
+    #[test]
+    fn a_model_named_without_its_provider_is_priced_where_every_list_naming_it_agrees() {
+        let anthropic = |m| price_for("anthropic", m);
+        assert_eq!(
+            price_of_model("claude-opus-5-5"),
+            anthropic("claude-opus-5-5")
+        );
+        assert!(price_of_model("claude-opus-5-5").is_some());
+        assert_eq!(
+            price_of_model("gpt-6.1-sol"),
+            price_for("openai", "gpt-6.1-sol")
+        );
+        // A provider's own name for it, a date snapshot, a Bedrock id.
+        assert_eq!(
+            price_of_model("bedrock/claude-haiku-5-5"),
+            anthropic("claude-haiku-5-5")
+        );
+        assert_eq!(
+            price_of_model("claude-opus-5-5-20261001"),
+            anthropic("claude-opus-5-5")
+        );
+        assert_eq!(
+            price_of_model("us.anthropic.claude-opus-5-v1:0"),
+            anthropic("claude-opus-5")
+        );
+        // Two hosts at one rate, and three that differ on the cache write.
+        assert_eq!(
+            price_of_model("minimax-m3"),
+            price_for("together", "minimax-m3")
+        );
+        assert_eq!(price_of_model("qwen3.8-max"), None);
+        assert_eq!(price_of_model("big-pickle"), None);
+    }
 
     /// Only a model free outright rebuilds a prefix for free. A `0.0`
     /// cache-write rate is recorded for hosts that bill no cache creation
