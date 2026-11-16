@@ -87,7 +87,24 @@ def test_remotes_in_their_forms_name_the_repo():
         "github.com:acme/router.git",  # an ssh remote as `git push` prints it (`To github.com:…`)
     ):
         assert repo_of_remote(remote) == "acme/router", remote
-    assert repo_of_remote("git@gitlab.com:acme/router.git") is None
+    assert repo_of_remote("git@gitlab.com:acme/router.git") == "gitlab.com/acme/router", (
+        "another host's: its own mirror"
+    )
+
+
+def test_a_working_directory_named_like_another_hosts_mirror_starts_there(mirrors, tmp_path):
+    m, commits = mirrors
+    deep = tmp_path / "mirrors" / "org1" / "gitlab.example.com" / "group" / "sub"
+    deep.mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(tmp_path / "work"), str(deep / "tools.git"))
+    got = resolve(doc({"source": "working_directory", "cwd": "/Users/b/src/tools"}), m, started=DAY(2))
+    assert (got.repo, got.commit, got.guessed) == ("gitlab.example.com/group/sub/tools", commits[0], True)
+
+
+def test_a_start_no_mirror_holds_says_how_to_bring_its_repo_in(mirrors):
+    m, _ = mirrors
+    with pytest.raises(StartError, match="import it from the Import tab, or install the GitHub App on it"):
+        resolve(doc({"source": "working_directory", "cwd": "/Users/b/src/elsewhere"}), m, started=DAY(2))
 
 
 def test_a_short_hash_finds_its_repo_and_full_commit(mirrors):

@@ -1692,3 +1692,51 @@ def in_flight(conn: psycopg.Connection) -> dict[str, int]:
         if n:
             held[step] = n
     return held
+
+
+# --- repos imported from developers' machines (docs/local-session-import.md, piece 6) -----------------------------
+
+
+@dataclass
+class RepoBundle:
+    """One upload of a repo (`repo_bundles`): what `mirror.Mirrors.intake` takes."""
+
+    org_id: str
+    id: str
+    repo: str
+    machine_id: str
+    refs: dict[str, str]
+    shallow: list[str]
+    default_branch: str | None
+    blob: str | None
+    attempts: int
+
+
+def repo_bundles(conn, org_id: str, max_attempts: int) -> list[RepoBundle]:
+    """The organization's imported bundles not given up on, each repo's oldest first: each builds on those before."""
+    rows = conn.execute(
+        "select org_id, id, repo, machine_id, refs, shallow, default_branch, blob, attempts from repo_bundles "
+        "where org_id = %s and attempts < %s order by repo, received_at, id",
+        (org_id, max_attempts),
+    ).fetchall()
+    return [RepoBundle(*r[:4], dict(r[4] or {}), list(r[5] or []), *r[6:]) for r in rows]
+
+
+def bundle_taken(conn, org_id: str, bundle_id: str) -> None:
+    """A mirror took it: from now on its refs' commits are the server's, which the next import leaves out."""
+    conn.execute(
+        "update repo_bundles set taken_at = coalesce(taken_at, now()), error = null where org_id = %s and id = %s",
+        (org_id, bundle_id),
+    )
+
+
+def bundle_failed(conn, org_id: str, bundle_id: str, error: str) -> None:
+    conn.execute(
+        "update repo_bundles set attempts = attempts + 1, error = %s where org_id = %s and id = %s",
+        (error[:1000], org_id, bundle_id),
+    )
+
+
+def importing_orgs(conn) -> list[str]:
+    """The organizations with a repo imported: their mirrors are synced whether or not they have an App."""
+    return [org for (org,) in conn.execute("select distinct org_id from repo_bundles order by org_id").fetchall()]
