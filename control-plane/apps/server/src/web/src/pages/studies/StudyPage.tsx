@@ -166,7 +166,12 @@ export function StudyPage({
                   : 'once its runs end'
           }
         />
-        <Fact label="Labelling" value={money(study.selectCostUsd)} sub="picking its sessions" />
+        {/* A study with no draft (models alone, against one model) routes nothing, so it labels nothing. */}
+        {study.configs.some((c) => c.draftId) ? (
+          <Fact label="Labelling" value={money(study.selectCostUsd)} sub="picking its sessions" />
+        ) : (
+          <Fact label="Labelling" value="—" sub="none: each config is one model" />
+        )}
       </div>
 
       {rated || study.results.stats.length ? (

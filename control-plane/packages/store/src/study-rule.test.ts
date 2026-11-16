@@ -12,8 +12,11 @@ import {
   entryName,
   expandStudy,
   meanSessionCost,
+  routesBySignals,
   ruleOf,
+  sameAsBaseline,
   studyEstimate,
+  usualModel,
   type RoutingBlock,
   type StudyRule,
 } from './study-rule'
@@ -155,7 +158,7 @@ describe('effort (AL-270)', () => {
 
   it('is the harness’s own when none is given: no effort, and the label as before', () => {
     const [config] = expandStudy(BASE, rule({ default: [SONNET] })).configs
-    expect(config).toMatchObject({ effort: null, label: `default: ${SONNET}` })
+    expect(config).toMatchObject({ effort: null, label: SONNET })
   })
 
   it('marks a combination the base only when its effort is the baseline’s too', () => {
@@ -173,6 +176,66 @@ describe('effort (AL-270)', () => {
   it('labels the baseline with its effort, when it has one', () => {
     expect(effortLabel('Base routing', 'high')).toBe('Base routing · effort high')
     expect(effortLabel(OPUS, null)).toBe(OPUS)
+  })
+})
+
+describe('a study of models alone (docs/local-session-import.md, piece 9)', () => {
+  const alone: StudyRule = { rules: [], default: [SONNET, SOL] }
+
+  it('makes a config of each model it tries, which runs as that model, with nothing published to route by', () => {
+    for (const base of [null, BASE]) {
+      const { configs } = expandStudy(base, alone)
+      expect(configs.map((c) => [c.label, c.model])).toEqual([
+        [SONNET, SONNET],
+        [SOL, SOL],
+      ])
+    }
+    expect(expandStudy(BASE, { rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }).configs[0]!.model)
+      .toBeNull()
+  })
+
+  it('leaves out the baseline’s own model, as a config equal to the base routing is left out', () => {
+    const [sonnet, sol] = expandStudy(null, alone).configs
+    expect([sameAsBaseline(sonnet!, { model: SONNET }), sameAsBaseline(sol!, { model: SONNET })]).toEqual([true, false])
+    const same = expandStudy({ ...BASE, default: [SONNET], rules: [] }, alone).configs[0]!
+    expect([sameAsBaseline(same, { routing: true }), sameAsBaseline(same, { model: OPUS })]).toEqual([true, false])
+  })
+
+  it('keeps the baseline’s own model at another effort than the baseline’s (AL-270)', () => {
+    const [sonnet] = expandStudy(null, alone, { baseline: 'high', candidates: 'max' }).configs
+    expect(sonnet!.label).toBe(`${SONNET} · effort max`)
+    expect(sameAsBaseline(sonnet!, { model: SONNET }, 'high')).toBe(false)
+    const [same] = expandStudy(null, alone, { baseline: 'high', candidates: 'high' }).configs
+    expect(sameAsBaseline(same!, { model: SONNET }, 'high')).toBe(true)
+  })
+
+  it('routes by signals only with an entry that names one, or the current routing as its baseline', () => {
+    expect(routesBySignals(alone, { model: OPUS })).toBe(false)
+    expect(routesBySignals({ rules: [{ match: {}, candidates: [SONNET] }], default: null }, { model: OPUS })).toBe(false)
+    expect(routesBySignals({ rules: [{ match: { task_type: [] }, candidates: [SONNET] }], default: null }, { model: OPUS }))
+      .toBe(false)
+    expect(routesBySignals(alone, { routing: true })).toBe(true)
+    expect(routesBySignals({ rules: [{ match: IMPLEMENT, candidates: [SONNET] }], default: [OPUS] }, { model: OPUS }))
+      .toBe(true)
+  })
+})
+
+describe('the model chosen sessions ran on', () => {
+  const offered = [OPUS, OPUS_BEDROCK, SOL, SONNET]
+
+  it('is the offered model most of them first replied with, named as its provider serves it', () => {
+    const sessions = [
+      { models: ['claude-opus-5-5', 'claude-haiku-4-5'] },
+      { models: ['sol'] },
+      { models: ['bedrock/claude-opus-5-5'] },
+    ]
+    expect(usualModel(sessions, offered)).toBe(OPUS)
+  })
+
+  it('is the first chosen session’s on a tie, and none when no session names a model offered', () => {
+    expect(usualModel([{ models: ['sol'] }, { models: ['claude-sonnet-5'] }], offered)).toBe(SOL)
+    expect(usualModel([{ models: ['big-pickle'] }, { models: [] }], offered)).toBeNull()
+    expect(usualModel([], offered)).toBeNull()
   })
 })
 

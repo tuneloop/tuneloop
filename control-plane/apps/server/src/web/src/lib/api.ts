@@ -1600,7 +1600,10 @@ export interface StudyOptions {
   sessions: { pickable: number; meanCostUsd: number | null }
   planning: { gradeUsd: number | null; replayUsd: number | null }
   limits: { configs: number; runs: number }
+  /** What the organization must do before any study, or null. */
   unready: string | null
+  /** What else routing by signals, or a current-routing baseline, needs: a routing and a classifier; or null. */
+  unreadySignals: string | null
 }
 
 export interface NewStudy {
