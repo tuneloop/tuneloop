@@ -1,7 +1,7 @@
 # Local session import
 
-Status (2026-11-16): the converter and the server are built; see
-[Status](#status). A way to bring a
+Status (2026-11-16): the converter, the server, the client, repos and
+whole-session studies are built; see [Status](#status). A way to bring a
 developer's existing coding-agent sessions, and the repos they ran in, into a
 deployment that has never seen them, so a first study can run minutes after
 sign-up.
@@ -37,7 +37,11 @@ sign-up.
    ```
 
 3. Imported sessions appear on the Sessions tab, marked as imported.
-4. A new study picks from them as from captured sessions.
+4. **A new study runs them on other models** (piece 9): choose the models to
+   try and the sessions, and each session runs start to end once per model,
+   graded against what the session itself did. No signals, classifier or
+   routing are set up for it. Studies that route turns by signals are the
+   advanced option, there when wanted.
 
 ## Decisions
 
@@ -65,6 +69,11 @@ sign-up.
 - **A session's start is read, not guessed.** The client records each
   session's repo, root, commit and branch from the harness's own record and
   git's reflog, and the server takes them as declared.
+- **The first study needs no signals** (decided 2026-11-16). Re-running whole
+  sessions on another model is the study an imported session is for, and it
+  routes nothing, so signals, a classifier and a published routing are not
+  asked for. A study that routes turns by signals stays, as the advanced path
+  (piece 9).
 
 ## Reuse
 
@@ -198,7 +207,8 @@ plugin-setup's backfill, with these changes:
   workers under compose, S3 on Kubernetes.
 - **Costs** are priced from the transcript's token usage with our price
   table (`crates/core/data/models.json`), not enterprise's copy, and marked
-  `cost_source = 'import'`.
+  `cost_source = 'import'`. The control plane holds no copy of the table, as
+  it holds no YAML parser: the parse loop asks the gateway (step 5).
 
 ### 5. Document fidelity
 
@@ -252,10 +262,10 @@ checkout, a sibling `../repo-x` and `.claude/worktrees/x` are one repo and
 one bundle. A worktree removed since still has its commits in that folder.
 A folder that is no repo, or no longer exists, is reported in the preview.
 
-**Identity.** A repo is named by its remote, normalized to `host/path`
-(`github.com/owner/name`, `gitlab.example.com/group/sub/name`). The mirror's
-`<org>/<owner>/<name>.git` layout assumes GitHub's two levels and needs to
-take the host and a deeper path. With several remotes, `origin` is the name,
+**Identity.** A repo is named by its remote: `owner/name` on GitHub, as the
+App names it, so an import and the App fill one mirror, and `host/path`
+elsewhere (`gitlab.example.com/group/sub/name`). Mirrors sit at
+`<org>/<name>.git`, at any depth. With several remotes, `origin` is the name,
 since a fork's upstream is not where the developer pushes. A repo with no
 remote gets a local name from its root folder and the client's machine id,
 and can't be matched with anyone else's. The same repo from two machines, or
@@ -277,18 +287,17 @@ those refs reach. Git fetches from it as from a remote.
   those commits there, and bundles from it. Nothing is ever written into the
   developer's repo. Commits git has already garbage-collected (about two weeks
   after nothing reaches them) are gone.
-- **Which branches** is a privacy choice (piece 10). The default is the
-  branches the sessions touched, the default branch, and their remote-tracking
-  refs.
+- **Which branches** is a privacy choice (piece 10). The default (decided
+  2026-11-16) is the branches in use while the sessions ran, read from the
+  reflogs, the default branch, and their remote-tracking refs.
 - **Shallow clones** (`git clone --depth N`) send their `.git/shallow` list
   with the bundle. A bundle from a shallow repo can't be cloned on its own
   ("remote did not send all necessary objects"); with the list written into
   the mirror before the fetch, it can, and the mirror is as shallow as the
   developer's clone.
 - **Partial clones** (`--filter=blob:none`) lack old file versions, and
-  bundling one makes git fetch them from the developer's remote first, which
-  needs their network and credentials. The client says so in the preview.
-  Untested.
+  bundling one would make git fetch them from the developer's remote first,
+  with their network and credentials. The client leaves one out and counts it.
 - **Git LFS** files are not in git, so a bundle carries only their pointers.
   The client sends the LFS objects the start commits point to, from
   `.git/lfs/objects`. The GitHub path has the same gap today: the mirror
@@ -297,9 +306,10 @@ those refs reach. Git fetches from it as from a remote.
   `.git/modules/<name>`. The GitHub path has this gap too: its fetches pass
   `--recurse-submodules=no`.
 
-**On the server**, the bundle goes to the blob store and the mining worker
-fetches it into the organization's mirror, the same mirror the GitHub App
-fills. Refs go under a namespace per machine (`refs/imported/<machine>/…`),
+**On the server**, the bundle goes to the blob store, kept (decided
+2026-11-16), and the mining worker fetches it into the organization's
+mirror, the same mirror the GitHub App fills. Refs go under a namespace per
+machine (`refs/imported/<machine>/…`),
 so two developers' branches never overwrite each other's, and objects are
 shared. An organization that later connects the App gets GitHub's refs in the
 same mirror. Snapshots read it as they read any mirror.
@@ -375,7 +385,48 @@ lines around each change.
 
 ### 9. Studies on imported sessions
 
-What reads captured requests in the study path today, and what changes:
+Two paths, one kind of study ([studies.md](studies.md)). The first is the one
+the Import page leads to; the second is today's study, for when routing by
+signals is the question.
+
+**Whole sessions on other models.** Each session runs from its first turn to
+its last on one model, once per model tried. In a study's own terms: a rule
+with no entries, Everything else's candidates the models tried, and a
+one-model baseline. Each config is one model for every turn, and runs, grading
+and judging are as for any study.
+
+- **What it asks for:**
+  - the models to try, at least one, each one the Mining key is served;
+  - a baseline model, prefilled with the model most of the chosen sessions
+    ran on (the documents record it), so the verdict reads as "against what
+    you used";
+  - the sessions: chosen by hand (the Import page offers the ones just
+    imported) and N more at random from a range, as today;
+  - the run settings, as today.
+- **What it doesn't ask for:** signals, a classifier, or a published routing.
+  Readiness is a published configuration whose providers serve the models,
+  a sandbox setup with its mining model and key, and repos (an import, or
+  the GitHub App).
+- **Its configs are models, not drafts** (decided 2026-11-16). A config of
+  one model for every turn runs as that model, as a one-model baseline
+  always has: no draft, no validator, and no published routing whose
+  `model_id` a draft is served under. Its identity is `model:<m>`, so a run
+  of a session on that model is reused by any study, in either role.
+- **Picking labels nothing.** With no entries, every turn of a session takes
+  the config's model, so every session is touched by every candidate that
+  isn't the baseline model, with an exposure of 1. A session is kept when its
+  start resolves. `router labels` isn't called, so an imported session needs
+  no classifying on this path.
+- **The dialog opens on it.** New study shows Models to try, Baseline, the
+  sessions and the run settings. "Route by signals" is a section below,
+  closed, that adds the rule's entries and the current-routing baseline; it
+  is offered when the published configuration has signals and a classifier,
+  and says what is missing otherwise.
+
+**Studies that route by signals** (the advanced path) are today's: entries
+per signal, Everything else, a current-routing or one-model baseline, and the
+base routing ([studies.md](studies.md)). On imported sessions they need more
+than captured sessions do:
 
 - **Picking (`router labels`).** The classifier claims turns from `requests`
   (`turn_kind`, the request body, its headers) and writes status on those
@@ -384,10 +435,14 @@ What reads captured requests in the study path today, and what changes:
   assistant text, the tools used), which enterprise's `extractTurns` built
   from the same model. Labels go in `classifications`, whose `request_id` has
   no foreign key to `requests`. Signals read from headers have none to read.
+- **Readiness** adds a published routing with signals, and a classifier.
+
+On both paths:
+
 - **Which user messages open a turn** (`db.openings`, from
   `requests.turn_kind`): the imported document carries it (piece 5).
 - **Attachments**: by hash from the blob store (pieces 4 and 5).
-- **Readiness**: a GitHub App, or an imported repo for each session picked.
+- **Repos**: a GitHub App, or an imported repo for each session picked.
 - Everything else (prep, runs, grading, judging) reads the document or the
   run's own traffic, which still goes through the gateway.
 
@@ -452,12 +507,9 @@ the home folder; reflogs turned off; two machines importing one repo.
   of its own.
 - **How the adapters are shared:** copied with a drift check (proposed first),
   or a package.
-- **Which branches go by default:** the sessions' branches and the default
-  branch (proposed), or all.
 - **The import marker:** `cost_source = 'import'`, or a column of its own.
 - **Claude Code through our assembler** (piece 5): only if the diff says the
   conform step can't match it.
-- **The mirror layout** for non-GitHub hosts and deeper paths.
 
 ## Order of work
 
@@ -471,13 +523,21 @@ the home folder; reflogs turned off; two machines importing one repo.
    Import page.
 4. **Repos and starts:** bundles, start facts, intake into the mirror,
    readiness.
-5. **Studies:** classifying from the document, openings, attachments by hash.
-6. **Uncommitted starts** from Claude Code's file history.
+5. **Whole-session studies** (piece 9): readiness by path, configs with a
+   `model_id` of their own, picking without labels, and the dialog's first
+   form. This is what the onboarding flow needs.
+6. **Attachments by hash**, on both paths.
+7. **Studies that route by signals, on imports:** classifying from the
+   document.
+8. **Uncommitted starts** from Claude Code's file history.
 
 ## Status
 
 *2026-11-16: steps 1 to 3 are built (the converter, the server, the
-client), and imported sessions open their turns and record their starts.*
+client), imported sessions open their turns and record their starts, and
+the client sends their repos, which the mining worker takes into the
+organization's mirror (step 4, repos). A study of models alone can be made
+of them, with nothing routed (step 5).*
 
 ### Step 1: the converter
 
@@ -607,9 +667,8 @@ Found by that run, not handled yet:
 
 Open in step 2:
 
-- **Costs** are not priced: `cost_usd` is null on imported sessions.
-- **Attachments** aren't stored in the blob store, which the control plane
-  can't write to yet.
+- **Attachments** aren't stored in the blob store yet. The control plane can
+  write it since step 4 (`cp-config/blob-store.ts`).
 - **The loop parses in the request process.** A large upload's parse holds
   the event loop while it runs.
 
@@ -643,6 +702,90 @@ Run end to end (2026-11-16): the built server on the scratch database, the
 command from the page through `npx -y` from that URL: 24 sessions from the
 last two days uploaded and parsed, every repo session with a start commit.
 
+### Step 4: repos
+
+The client sends the repos of the sessions it sent, and the mining worker
+takes each into the organization's mirror, with or without a GitHub App.
+
+- **The client** (`packages/import-client/src/repos.ts`, 0.4.0). One repo
+  per common git folder among the folders the sessions worked in (each
+  transcript's `cwd` values; a folder removed since, such as a cleaned-up
+  `.claude/worktrees/x`, is looked for from the nearest folder above it,
+  short of a repo at the home folder). From `git log -g --all`, over a window
+  from the repo's first session's start, less an hour: the default branch;
+  every branch a worktree has checked out, HEAD moved to or from, or that
+  moved; their remote-tracking branches; and the commits those reflogs name
+  in the window, and where each stood when it opened, that none of them
+  reaches, as `refs/tuneloop/kept/<commit>`. The bundle is cut from a
+  temporary bare repo that borrows the developer's objects, less the commits
+  the server already holds; with nothing new, the refs alone go. A partial
+  clone is left out and counted. `--no-repos` sends the sessions alone, and
+  `--dry-run` lists each repo with its branches and its size on disk.
+- **Other repos a session used** (`reads.ts`): the paths its tool calls'
+  inputs name, by mining's rule (`start.others`), never their results: the
+  path fields, the home-folder paths in a command, the files a Codex patch
+  names. Subagents' transcripts and Codex sub-agent threads count. Each path's
+  repo goes as any other (a repo at the home folder never does), counted as
+  "read by N sessions", and mining checks it out beside the session's own.
+  `--dir` picks sessions alone (decided 2026-11-16): a session it keeps sends
+  the other repos it read, wherever they are.
+- **The control plane** (`routes/import-repos.ts`). `POST /api/import/repos`
+  names each repo's mirror and lists the commits the server holds of it, from
+  the bundles a mirror has taken. `POST /api/import/repos/bundle` streams the
+  bundle into the blob store and writes a `repo_bundles` row (gateway
+  migration 059). The control plane now writes the blob store itself
+  (`cp-config/blob-store.ts`: the gateway's layout and variables), through a
+  temporary file, so a bundle is never held in memory and nothing partial is
+  stored. With no store configured both routes answer 503, and the client
+  still sends the sessions. On Kubernetes the control plane's new
+  `control-plane` ServiceAccount needs the gateway's S3 policy through IRSA
+  (`deploy/k8s/control-plane.yaml`).
+- **Names.** `owner/name` on GitHub, as the App names it, so an import and
+  the App share a mirror; `host/path` elsewhere; `local/<machine>/<folder>`
+  with no remote. Mining (`mirror.repo_of_remote`) and the control plane
+  (`cp-import/repos.ts`) test against one fixture,
+  `mining/tests/fixtures/remote-names.json`. Mirrors are listed at any depth,
+  and a working folder matches a mirror by its name's last part.
+- **The mirror** (`Mirrors.intake`). Each machine's refs go under
+  `refs/imported/<machine>/{heads,remotes/origin,kept}/`, and nothing prunes
+  them. `Mirror.branches` reads them after GitHub's branches and the sync's
+  record, a remote-tracking branch before the developer's own. A shallow
+  clone's bundle is taken with its shallow list, and a mark goes once the
+  mirror holds what lies behind it. A mirror an import made takes the App
+  later as a partial clone. A checkout of a repo with no remote has no
+  `origin`, and its branches are local ones.
+- **The worker.** `GitHub.sync` takes each bundle a mirror hasn't
+  (`tuneloop-bundles.json` in the mirror), each repo's oldest first, so a
+  mirror lost since is made again from its bundles. One that won't take is
+  tried three times, and its repo's later bundles wait for it. An
+  organization with no App has no token and asks nothing of GitHub, and the
+  background sync covers every organization with an import.
+- **Readiness.** A study needs a GitHub App or an imported repo.
+
+Run end to end (2026-11-16) on the scratch database: the built server and
+client, over two days of one machine's sessions, sent one repo (5.4 MB, 17
+branches, 7 commits no branch reached); a second run sent 12 KB. The worker
+took both. Of the organization's imported sessions, every declared start
+resolved in the imported mirror (Claude Code 13 of 13, Codex 15 of 15); pi
+and OpenCode sessions in that repo resolved to the default branch, guessed;
+the rest ran in scratch folders, or in repos that run didn't send. A checkout
+built from the mirror stood at the start commit, clean, with 17 branches as
+`origin/*`.
+
+Open in step 4:
+
+- **Relative paths** a session reached through `cd` don't name another repo:
+  following its shell is mining's (`start._shells`), and the client reads
+  absolute and home-folder paths alone.
+- **Starts from the reflog** (piece 7). pi and OpenCode starts are still
+  guessed from the default branch, and a checkout in a folder not named like
+  its remote finds its mirror only by a commit.
+- LFS objects and submodules aren't sent; partial clones are left out.
+- Two machines' branches of one name: the first machine by id wins.
+- A bundle the worker gives up on is said only in its log.
+- Datasets (Benchmarks) still need the App: mining one from imports needs
+  `router labels` to read them first.
+
 ### Toward studies on imports
 
 - **Openings.** The worker reads a turn's opening from `requests.turn_kind`,
@@ -665,11 +808,112 @@ last two days uploaded and parsed, every repo session with a start commit.
   ran, below the checkout; the header names the checkout, and `_root` walks
   up to it either way).
 
+- **Repos** (step 4): imported sessions' starts resolve in mirrors filled
+  from the developer's clones.
+
+- **Whole-session studies** (step 5).
+
+### Step 5: whole-session studies
+
+A study of models alone, with no signals, classifier or published routing:
+the onboarding path (piece 9).
+
+- **Configs of one model** (`createStudy`, `study-rule.ts`). A rule with no
+  entries makes a config of each model it tries, which runs as that model,
+  with no draft. One equal to a one-model baseline is left out, as one equal
+  to the base routing is. Drafts, and with them the published routing and
+  the validator, are made only for entries or a current-routing baseline
+  (`routesBySignals`).
+- **Readiness by path.** Every study needs providers, a sandbox setup with
+  its mining model and key, and repos (`unready`). Routing by signals, or a
+  current-routing baseline, also needs a published routing and a classifier
+  (`unreadySignals`).
+- **Picking labels nothing** when a study has no draft (`pick.py`). Each
+  session's main-thread turns come from its document, as prep reads them
+  (`worker.turn_counter`), and every turn is touched: exposure 1, nothing
+  spent. A one-model candidate against the base routing is compared turn by
+  turn, as before.
+- **Prep needed no change.** Its document steps (openings, the whole-thread
+  span, the draft, the halves, the decisions' conversation) pass for every
+  imported session with turns in the scratch database (116 of 121; the
+  other 5 are plugin-setup's uploads of Codex guardian and never-used
+  threads, which the import client now leaves out). Where the step-4 mirrors
+  were filled, every start that resolves builds its reference's replay plan:
+  63, none dropped. A prep test pins declared openings.
+- **Prices.** The gateway's `POST /internal/price` prices calls named by
+  their model alone (`pricing::price_of_model`: a Bedrock id by its vendor,
+  else every list by `price_for`'s rules, a leading `provider/` dropped; the
+  lists that answer must agree, so an open model hosts serve at different
+  rates is unpriced). The parse loop sends every reply's model and tokens and
+  writes the sum as `cost_usd`; none when nothing is priced or the gateway
+  can't be asked. IMPORT_VERSION 3 prices the stored uploads.
+- **The dialog** opens on Models to try and a baseline model, prefilled with
+  the one the chosen sessions first replied with (`usualModel`). "Route by
+  signals", closed below, holds the entries, the current-routing baseline
+  and the base routing, and says what is missing when the organization
+  can't route.
+- **From the Import tab**, "New study of my imported sessions" opens New
+  study (`/benchmarks-v2?new=imported`) on the viewer's latest ten (the
+  sessions list's hidden `imported=1`), none at random.
+
+Checked in a browser against a local control plane with the fake validator:
+an organization with providers alone made a study of two models from its
+imported sessions, with no draft validated.
+
+Open in step 5:
+
+- **A live study on imported sessions** (sandboxes and model spend): not run
+  yet.
+- The study page shows the rule as authored, so a model equal to the
+  baseline is still listed under "tries".
+
 Still open for studies, in order:
 
-1. **Repos (piece 6).** An import has no GitHub App, so nothing fills the
-   mirror and every start fails to resolve ("no mirrored repo holds …")
-   until the client bundles the developer's clones and the server fetches
-   them in. Until then no imported session can be studied.
-2. **Picking:** `router labels` claims turns from `requests`.
-3. **Attachments** by hash.
+1. **Attachments** by hash.
+2. **Picking by signals on imports:** `router labels` claims turns from
+   `requests`. The advanced path only.
+
+### Next: a study end to end on one machine
+
+The goal (the user's, 2026-11-16): a study of imported sessions run on a
+developer's own machine, everything under docker compose, the replays in
+Docker containers, no Modal. Nothing like it has run yet; CI has run the
+Docker provider only through replay cells. What is left, in order:
+
+- **A `docker-compose.yml`** (none exists): Postgres, the gateway and its
+  `router migrate`, the `router sessions` loop, the control plane and its
+  migrator, the mining worker (`snapshot`) and the replay loop (`replay`),
+  sharing one `TUNELOOP_CONFIG_KEY`. Redis isn't needed.
+- **Shared volumes:** one blob folder (`ROUTER_BLOB_DIR`) for the gateway,
+  the control plane, mining and replay, and a mirrors volume for mining.
+- **Docker sandboxes, not Modal:** the host's `/var/run/docker.sock` mounted
+  into the mining and replay containers, `SANDBOX_PROVIDERS=docker` on the
+  control plane, Docker picked in the sandbox setup. Sandboxes need no
+  network: the relay carries their calls.
+- **Images built locally:** the gateway (root `Dockerfile`), the control
+  plane (`control-plane/Dockerfile`) and mining (`mining/Dockerfile` with
+  `ROUTER_IMAGE`). Each exists; they have never been one compose build.
+- **A sandbox base image for arm64:** `ghcr.io/tuneloop/sandbox:1` is
+  amd64 only, so an Apple Silicon machine runs it emulated (slow; libfaketime
+  under emulation untested). Build `mining/sandbox-image` for the host and set
+  it as the organization's base image.
+- **`router sessions` must run:** grading reads a run's candidate session
+  as the gateway rebuilds it, though imports themselves never use it.
+- **A metered provider published:** an Anthropic API key or Bedrock. A
+  subscription can't serve the Mining key, which every run and the grader
+  call on.
+- **The organization set up in the UI:** sign up, then the sandbox setup
+  (Docker, the mining model), which mints the Mining key.
+- **Import from the host:** the Import tab's `npx` command against
+  `http://localhost:4400`; sessions and repo bundles land in the shared blob
+  folder, and the mining worker fills the mirrors from them.
+- **Prep's first real Docker run:** session snapshot, harness layer,
+  reference replay and decisions have run only in tests and the dry run, so
+  expect fixes here.
+- **A small first study:** one or two imported sessions against two models.
+  It spends real money: the candidates, the simulated user, the grader and
+  the judge.
+- **The stacked PRs landed** (#196 to #202 and step 5's), with compose on top.
+- **Known gaps that may show:** an imported session's attachments don't
+  reach its runs yet (attachments by hash, above), and Claude Code's stripped
+  `cd <dir> &&` is undecided (step 1).

@@ -7,12 +7,14 @@
  * store directly would verify the queries and none of the authorization, which
  * is the half that matters here.
  */
+import type { BlobWriter } from '@tuneloop/cp-config/blob-store'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import {
   BlobsUnavailable,
   type BlobReader,
   ConversionRefused,
   MasterKey,
+  type PricedCall,
   SourceParseError,
   ValidatorUnavailable,
   type ValidationReport,
@@ -46,6 +48,10 @@ export interface FakeValidator extends Validator {
   parsed: string[]
   /** Notes the next `convert` reports. */
   conversionNotes: string[]
+  /** The fake's price table: USD per token of any kind, by model. A model not in it is unpriced. */
+  prices: Record<string, number>
+  /** Every list of calls it was asked to price, newest last. */
+  priced: PricedCall[][]
 }
 
 const VOCABULARY: Vocabulary = {
@@ -122,6 +128,8 @@ export function fakeValidator(): FakeValidator {
     seen: [],
     parsed: [],
     conversionNotes: [],
+    prices: {},
+    priced: [],
     /**
      * An accepting verdict hands back a snapshot, as the real one does: the
      * document it was sent, marked. The real one expands typed providers; this
@@ -182,6 +190,14 @@ export function fakeValidator(): FakeValidator {
       }
       return { document, notes: fake.conversionNotes }
     },
+    async price(calls) {
+      if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
+      fake.priced.push(calls)
+      return calls.map(({ model, usage: u }) => {
+        const rate = fake.prices[model]
+        return rate === undefined ? null : rate * (u.input + u.output + u.cacheRead + u.cacheCreate5m + u.cacheCreate1h)
+      })
+    },
   }
   return fake
 }
@@ -217,6 +233,9 @@ export async function createHarness(
     blobs?: BlobReader
     /** The import client to hand out; none when absent, so no test depends on a build. */
     importClient?: ImportClient | null
+    /** The blob store imported repos are written to; none when absent, as with neither variable set. */
+    blobWriter?: BlobWriter | null
+    maxRepoBundleBytes?: number
   } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
@@ -241,6 +260,8 @@ export async function createHarness(
     ...(options.sandboxProviders ? { sandboxProviders: options.sandboxProviders } : {}),
     ...(options.defaultBaseImage ? { defaultBaseImage: options.defaultBaseImage } : {}),
     ...(options.blobs ? { blobs: options.blobs } : {}),
+    ...(options.blobWriter ? { blobWriter: options.blobWriter } : {}),
+    ...(options.maxRepoBundleBytes ? { maxRepoBundleBytes: options.maxRepoBundleBytes } : {}),
   })
   return {
     app,

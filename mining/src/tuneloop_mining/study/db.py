@@ -41,6 +41,9 @@ class Study:
     baseline_model: str | None
     # Its candidate configs' drafts: what a turn is compared with the baseline on.
     candidates: list[str]
+    # Its candidate configs of one model each (a rule with no entries): every turn goes to that model, so none
+    # needs a draft to route it (docs/local-session-import.md, piece 9).
+    models: list[str]
     # How many to keep at random, besides the sessions it was given by hand (AL-258).
     sessions_wanted: int
     since: datetime | None
@@ -81,15 +84,13 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
     if not row:
         return None
     org_id, id, base, model, wanted, since, until, attempts, claimed_at = row
-    candidates = [
-        r[0]
-        for r in conn.execute(
-            "select distinct draft_id from study_configs where org_id = %s and study_id = %s "
-            "and role = 'candidate' and draft_id is not null order by draft_id",
-            (org_id, id),
-        ).fetchall()
-    ]
-    return Study(org_id, id, base, model, candidates, wanted, since, until, attempts, claimed_at)
+    configs = conn.execute(
+        "select draft_id, model from study_configs where org_id = %s and study_id = %s and role = 'candidate'",
+        (org_id, id),
+    ).fetchall()
+    candidates = sorted({d for d, _ in configs if d is not None})
+    models = sorted({m for d, m in configs if d is None and m is not None})
+    return Study(org_id, id, base, model, candidates, models, wanted, since, until, attempts, claimed_at)
 
 
 def add_select_cost(conn, st: Study, spent_usd: float) -> None:

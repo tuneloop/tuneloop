@@ -5,4 +5,4 @@
  * reports 0.1.0), the client this one was taken from, so the server can tell the two apart.
  */
 export const CLIENT_NAME = 'tuneloop-import'
-export const CLIENT_VERSION = '0.3.0'
+export const CLIENT_VERSION = '0.4.0'
