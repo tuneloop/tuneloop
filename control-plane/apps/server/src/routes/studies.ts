@@ -4,12 +4,13 @@
  * - `GET /api/studies/options?since&until`: what the New study dialog offers,
  *   and what must be done before one can be made.
  * - `POST /api/studies`: make one, on the published routing or on a `base`
- *   given in its place, over sessions chosen by hand and as many more as it
- *   asks for at random (AL-258). Every config's routing draft is validated by the
- *   gateway before anything is written; a refusal writes nothing (400 for what
- *   was asked, a model the Mining key can't be served among them, 409 for what
- *   the organization must do first, 422 with the validator's errors, 503 when
- *   it cannot be reached).
+ *   given in its place, or of models alone, over sessions chosen by hand and
+ *   as many more as it asks for at random (AL-258). Every config's routing
+ *   draft is validated by the gateway before anything is written, and a config
+ *   of one model has none; a refusal writes nothing (400 for what was asked, a
+ *   model the Mining key can't be served among them, 409 for what the
+ *   organization must do first, 422 with the validator's errors, 503 when it
+ *   cannot be reached or there is none).
  * - `GET /api/studies` and `GET /api/studies/:id`: what the mining service has
  *   picked and run so far.
  * - `POST /api/studies/:id/cancel`: stop it, and retire its drafts.
@@ -56,7 +57,7 @@ import { parseOr400 } from './validate'
 
 export interface StudyDeps {
   db: DB
-  /** Null when no gateway is configured: every create is then a 503. */
+  /** Null when no gateway is configured: a create with a draft to validate is then a 503. */
   validator: Validator | null
   /** The gateway's blob store; null when no gateway is configured. */
   blobs: BlobReader | null
@@ -133,9 +134,6 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
     const body = parseOr400(createSchema, request.body, reply)
     if (!body) return
-    if (!deps.validator) {
-      return reply.code(503).send({ error: 'a study’s drafts are validated by the gateway: set TUNELOOP_GATEWAY_URL' })
-    }
     try {
       const study = await createStudy(deps.db, deps.validator, {
         orgId: v.orgId,

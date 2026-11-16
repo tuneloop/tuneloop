@@ -250,10 +250,11 @@ describe('what a study can be made with', () => {
     expect(body.limits).toEqual({ configs: 8, runs: 1000 })
   })
 
-  it('says what is missing when the organization cannot run one', async () => {
+  it('says what is missing to route by signals, apart from what every study needs', async () => {
     const res = await options(unclassified)
     expect(res.statusCode).toBe(200)
-    expect(res.json().unready).toMatch(/classifier/)
+    expect(res.json()).toMatchObject({ unready: null, unreadySignals: expect.stringMatching(/classifier/) })
+    expect((await options(owner)).json().unreadySignals).toBeNull()
   })
 
   it('is for owners and admins', async () => {
@@ -352,12 +353,12 @@ describe('creating a study', () => {
     expect(new Set(study.configs.slice(1).map((c: any) => c.draftId)).size).toBe(2)
   })
 
-  it('sends every turn no entry matches to Everything else’s model, with nothing behind it', async () => {
+  it('runs Everything else alone as its one model, with no draft and nothing behind it', async () => {
     const res = await create(owner, { ...PLANNING, rule: { rules: [], default: [SONNET] } })
     expect(res.statusCode).toBe(201)
-    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
-    expect(sent[1]).toMatchObject({ default: [SONNET], rules: [] })
-    expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
+    expect(h.validator.seen).toHaveLength(1) // the base routing's draft alone
+    const config = res.json().study.configs[1]
+    expect([config.label, config.model, config.draftId, config.servedAs]).toEqual([SONNET, SONNET, null, SONNET])
   })
 
   it('takes an entry for all signals as Everything else, with none of its own (AL-253)', async () => {
@@ -366,9 +367,8 @@ describe('creating a study', () => {
       rule: { rules: [{ match: {}, candidates: [SONNET] }], default: null },
     })
     expect(res.statusCode).toBe(201)
-    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
-    expect(sent[1]).toMatchObject({ default: [SONNET], rules: [] })
-    expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
+    expect(h.validator.seen).toHaveLength(1)
+    expect(res.json().study.configs[1]).toMatchObject({ label: SONNET, model: SONNET, draftId: null })
   })
 
   it('is for owners and admins', async () => {
@@ -504,6 +504,104 @@ describe('effort (AL-270)', () => {
     expect((await create(owner, { ...PLANNING, effort: { baseline: 'ultra' } })).statusCode).toBe(400)
     expect((await create(owner, { ...PLANNING, effort: { candidates: 'none' } })).statusCode).toBe(400)
     expect(await count('studies', owner.orgId)).toBe(before)
+  })
+})
+
+describe('a study of models alone (docs/local-session-import.md, piece 9)', () => {
+  // Providers published, and nothing else: no signals, no classifier, no routing. An organization that imported
+  // its sessions and has never routed a request.
+  let plain: Session
+  const MODELS = {
+    label: 'sonnet or haiku for whole sessions?',
+    rule: { rules: [], default: [SONNET, HAIKU] },
+    baseline: { model: OPUS },
+    sessions: 2,
+  }
+  const identities = async (orgId: string, id: string) =>
+    (
+      await h.db.all<{ identity: string }>(
+        `SELECT identity FROM study_configs WHERE org_id = $1 AND study_id = $2 ORDER BY position`,
+        [orgId, id],
+      )
+    ).map((r) => r.identity)
+
+  beforeAll(async () => {
+    plain = await signup(h.app, { email: 'owner@plain-studies.test', orgName: 'Plain Co' })
+    await setUp(plain, { providers: COMPILED.providers })
+  })
+
+  it('can be made with no routing or classifier, which only routing by signals needs', async () => {
+    const body = (await options(plain)).json()
+    expect(body.unready).toBeNull()
+    expect(body.unreadySignals).toMatch(/does not route/)
+    expect(body.base).toBeNull()
+    expect(body.models).toEqual([HAIKU, OPUS, SONNET])
+  })
+
+  it('runs each model it tries as that model, as a one-model baseline runs: no draft, and no validator', async () => {
+    h.validator.unavailable = true
+    const res = await create(plain, MODELS)
+    expect(res.statusCode).toBe(201)
+    const { study } = res.json()
+    expect(study.configs.map((c: any) => [c.role, c.label, c.model, c.draftId, c.servedAs])).toEqual([
+      ['baseline', OPUS, OPUS, null, OPUS],
+      ['candidate', SONNET, SONNET, null, SONNET],
+      ['candidate', HAIKU, HAIKU, null, HAIKU],
+    ])
+    expect(study.configs[1].choice).toEqual({ rules: [], default: SONNET })
+    expect(h.validator.seen).toHaveLength(0)
+    expect(await count('routing_drafts', plain.orgId)).toBe(0)
+    // The same model, whichever study runs it and in which role: another study's run of a session is reused.
+    expect(await identities(plain.orgId, study.id)).toEqual([`model:${OPUS}`, `model:${SONNET}`, `model:${HAIKU}`])
+  })
+
+  it("leaves out the baseline's own model, and refuses a study that tries only that", async () => {
+    const res = await create(plain, { ...MODELS, rule: { rules: [], default: [OPUS, SONNET] } })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().study.configs.map((c: any) => c.label)).toEqual([OPUS, SONNET])
+    const before = await count('studies', plain.orgId)
+    const alone = await create(plain, { ...MODELS, rule: { rules: [], default: [OPUS] } })
+    expect(alone.statusCode).toBe(400)
+    expect(alone.json().error).toMatch(/baseline/)
+    expect(await count('studies', plain.orgId)).toBe(before)
+  })
+
+  it("keeps the baseline's own model when the candidates run at another effort (AL-270)", async () => {
+    const res = await create(plain, {
+      ...MODELS,
+      rule: { rules: [], default: [OPUS, SONNET] },
+      effort: { baseline: 'high', candidates: 'max' },
+    })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().study.configs.map((c: any) => [c.label, c.model, c.effort])).toEqual([
+      [`${OPUS} · effort high`, OPUS, 'high'],
+      [`${OPUS} · effort max`, OPUS, 'max'],
+      [`${SONNET} · effort max`, SONNET, 'max'],
+    ])
+  })
+
+  it('needs a routing and a classifier to route by signals, or to run the current routing', async () => {
+    const before = await count('studies', plain.orgId)
+    const entries = await create(plain, {
+      ...MODELS,
+      rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: [OPUS] },
+    })
+    expect(entries.statusCode).toBe(409)
+    expect(entries.json().error).toMatch(/does not route/)
+    const current = await create(plain, { ...MODELS, baseline: { routing: true } })
+    expect(current.statusCode).toBe(409)
+    expect(await count('studies', plain.orgId)).toBe(before)
+  })
+
+  it('runs the current routing, as its baseline, as a draft, and each model it tries as itself', async () => {
+    const res = await create(owner, { ...MODELS, baseline: { routing: true } })
+    expect(res.statusCode).toBe(201)
+    expect(h.validator.seen).toHaveLength(1)
+    expect(res.json().study.configs.map((c: any) => [c.role, c.label, c.model])).toEqual([
+      ['baseline', 'Base routing', null],
+      ['candidate', SONNET, SONNET],
+      ['candidate', HAIKU, HAIKU],
+    ])
   })
 })
 
