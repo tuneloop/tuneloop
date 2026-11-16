@@ -123,6 +123,7 @@ def sent(event: dict) -> bool:
 
 
 ATTACHED = ("image", "document")
+OPENS = ("user", "subagent")  # the turn kinds that open a turn (`requests.turn_kind`, an import's `turnKind`)
 
 
 def attachments(event: dict) -> list[dict]:
@@ -336,6 +337,16 @@ class Document:
                 if command := running.pop((c.agent, str(c.input.get("session_id"))), None):
                     command.exit_code, command.is_error = c.exit_code, c.exit_code != 0
                     command.polled, command.left_running = True, False
+
+    def declared_openings(self) -> set[str]:
+        """The turns an imported document names itself (docs/local-session-import.md, Status): the `requestId` of
+        each user message whose `turnKind` opens one. A captured document declares none; its openings are its
+        request rows' (`db.openings`)."""
+        return {
+            e["requestId"]
+            for e in self.events
+            if e.get("kind") == "user" and e.get("requestId") and e.get("turnKind") in OPENS
+        }
 
     def attached(self, request_id: str) -> list[dict]:
         """The images and files the developer sent with a turn: the rebuild's markers (`attachments`) in the

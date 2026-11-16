@@ -92,6 +92,16 @@ def stored(conn, doc):  # noqa: F811
     )
 
 
+def test_an_imported_session_opens_its_turns_where_its_document_says(conn):  # noqa: F811
+    # No request rows: an import names its turns on the developer's messages (`turnKind`).
+    doc = document("a" * 40)
+    doc["events"][0]["turnKind"] = "user"
+    doc["events"][2]["turnKind"] = "subagent"
+    doc["events"].append({"kind": "user", "requestId": "s1-r1", "ts": at(12), "blocks": []})  # joins s1-r1's turn
+    assert worker._openings(conn, "o1", worker.Document(doc)) == {"s1-r1", "s1-r2"}
+    assert worker._openings(conn, "o1", worker.Document(document("a" * 40))) == set()
+
+
 class GitHub:
     def sync(self, org):
         pass

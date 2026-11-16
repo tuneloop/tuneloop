@@ -30,17 +30,6 @@ from dataclasses import asdict, dataclass, field
 
 from .session import Call, Document, SpanError, unix
 
-OPENS = ("user", "subagent")
-
-
-def imported_openings(doc: dict) -> set[str]:
-    """An imported document's openings: what its user messages say they are (`turnKind`)."""
-    return {
-        e["requestId"]
-        for e in doc.get("events") or []
-        if e.get("kind") == "user" and e.get("requestId") and e.get("turnKind") in OPENS
-    }
-
 
 @dataclass
 class Report:
@@ -251,7 +240,7 @@ def diff(captured: dict, openings: set[str], imported: dict) -> Report:
     r = Report(captured.get("sessionId") or "")
     imported = _window(captured, imported, r)
     cap, imp = Document(captured), Document(imported)
-    cap_open, imp_open = cap.asks(openings), imp.asks(imported_openings(imported))
+    cap_open, imp_open = cap.asks(openings), imp.asks(imp.declared_openings())
     _calls(r, cap, imp)
     _turns(r, cap, cap_open, imp, imp_open)
     _runs(r, cap, imp)
