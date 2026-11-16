@@ -11,9 +11,10 @@ dataset to snapshot (`db.claim_task`) and takes it through:
 
   document  the session's stored document, and which of its requests open a
             turn, for the task's span
-  start     where the session started, against the organization's mirrors,
-            kept from its GitHub App (`GitHub`), whose installation token
-            git carries for the contents it fetches
+  start     where the session started, against the organization's mirrors
+            (`GitHub`): the repos its GitHub App reaches, whose installation
+            token git carries for the contents it fetches, and the repos its
+            developers imported (docs/local-session-import.md, piece 6)
   session   the session's snapshot, made once and shared by its tasks
   run       the plan, the commits it needs, both phases, the gates
   rows      the task's snapshot row: its image, starting state and reference
@@ -52,9 +53,10 @@ and a kept session titled (`title_one`), for every page that shows it.
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key, each tagged with the dataset the claim came from.
 
-Beside the claims, a thread syncs every installed organization's mirrors
-every `mirror_every_s` (`GitHub.keep_synced`), so a branch is recorded while
-GitHub still has it, not only when a snapshot happens to be made.
+Beside the claims, a thread syncs every organization's mirrors every
+`mirror_every_s` (`GitHub.keep_synced`), so a branch is recorded while GitHub
+still has it, and an imported repo is taken in, not only when a snapshot
+happens to be made.
 """
 
 from __future__ import annotations
@@ -62,9 +64,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 
 from . import db, fix, freeze, github, image, mine, outside, sandbox, snapshot, titles, verify, verify_agent
 from .blobs import Blobs
@@ -115,55 +119,98 @@ class Settings:
         )
 
 
+# Tries at taking one imported repo's bundle into its mirror before it is given up on.
+BUNDLE_ATTEMPTS = 3
+
+
 @dataclass
 class GitHub:
-    """An organization's installation token and repo mirrors, from the App it
-    connected (`github.py`, `mirror.py`), shared by the worker's threads."""
+    """An organization's repo mirrors, shared by the worker's threads: the repos its GitHub App reaches
+    (`github.py`), with an installation token git carries for the contents it fetches, and the repos its developers
+    imported (`repo_bundles`, `mirror.Mirrors.intake`). An organization may have either, or both, in one mirror."""
 
     settings: Settings
     key: ConfigKey | None = None  # opens the App's sealed key
     http: github.Http = github.send  # GitHub's API
+    blobs: Blobs | None = None  # where imported repos' bundles are; none: no imports are taken
     _tokens: dict[str, github.Token] = field(default_factory=dict)
     _synced: dict[str, float] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
-    def _app(self, org: str) -> github.App:
+    def _app(self, org: str) -> github.App | None:
+        """The organization's App, or None while it has none installed."""
         with db.connect(self.settings.database_url) as conn:
+            if not github.installed_for(conn, org):
+                return None
             return github.app_for(conn, self.key, org, http=self.http)
 
-    def _token(self, org: str) -> github.Token:
+    def _token(self, org: str) -> github.Token | None:
         with self._lock:
             held = self._tokens.get(org)
             if held is None or not held.fresh(600):  # a fetch can take a while
-                held = self._tokens[org] = self._app(org).token()
+                app = self._app(org)
+                if app is None:
+                    return None
+                held = self._tokens[org] = app.token()
             return held
 
-    def token(self, org: str) -> str:
-        return self._token(org).token
+    def token(self, org: str) -> str | None:
+        """The installation token git carries to GitHub; None with no App installed."""
+        held = self._token(org)
+        return held.token if held else None
 
     def sync(self, org: str) -> None:
-        """Every repo the App reaches, cloned or fetched, at most every
-        `mirror_every_s`. A repo that won't clone is said and left out."""
+        """Every repo the App reaches, cloned or fetched, at most every `mirror_every_s` (a repo that won't clone
+        is said and left out), then every imported repo's bundles the mirrors haven't taken (`take_bundles`)."""
         with self._lock:
-            if time.time() - self._synced.get(org, 0) < self.settings.mirror_every_s:
-                return
-            token, app = self._token(org), self._app(org)
-            repos = app.repos(token)
-            pulls = lambda name, since: app.pulls(token, name, since)  # noqa: E731
-            for repo, error in Mirrors(self.settings.mirror_dir, org, token.token).sync(repos, pulls=pulls):
-                if error is not None:
-                    print(f"{org} {repo.full_name}: {error}", flush=True)
-            self._synced[org] = time.time()
+            if time.time() - self._synced.get(org, 0) >= self.settings.mirror_every_s:
+                app = self._app(org)
+                if app is not None:
+                    token = self._token(org)
+                    repos = app.repos(token)
+                    pulls = lambda name, since: app.pulls(token, name, since)  # noqa: E731
+                    for repo, error in Mirrors(self.settings.mirror_dir, org, token.token).sync(repos, pulls=pulls):
+                        if error is not None:
+                            print(f"{org} {repo.full_name}: {error}", flush=True)
+                self._synced[org] = time.time()
+            self.take_bundles(org)
+
+    def take_bundles(self, org: str) -> None:
+        """Each imported repo's bundles that its mirror hasn't taken (`Mirror.taken`), oldest first, so a mirror
+        lost since is made again from all of them. One that won't take is said and tried again at the next sync, up
+        to BUNDLE_ATTEMPTS; what comes after it in its repo waits until then, since it builds on it."""
+        if self.blobs is None:
+            return
+        with self._lock, db.connect(self.settings.database_url) as conn:
+            mirrors = Mirrors(self.settings.mirror_dir, org)
+            done: set[str] = set()  # repos whose next bundle didn't take this round
+            for b in db.repo_bundles(conn, org, BUNDLE_ATTEMPTS):
+                if b.repo in done or b.id in mirrors.at(b.repo).taken():
+                    continue
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = None
+                        if b.blob:
+                            path = Path(tmp) / "repo.bundle"
+                            self.blobs.save(b.blob, path)
+                        mirrors.intake(b.repo, path, b.machine_id, b.refs, b.shallow, b.default_branch, bundle_id=b.id)
+                except Exception as e:  # one bundle's failure is said, not the end of the others
+                    db.bundle_failed(conn, org, b.id, f"{type(e).__name__}: {e}")
+                    print(f"{org} {b.repo}: bundle {b.id} not taken: {type(e).__name__}: {e}"[:500], flush=True)
+                    done.add(b.repo)
+                    continue
+                db.bundle_taken(conn, org, b.id)
 
     def keep_synced(self, sleep=time.sleep) -> None:
-        """Each organization whose App is installed, synced every `mirror_every_s`, whether or not a snapshot is
-        being made: a sync records each branch under `mirror.SEEN` before its fetch prunes the ones GitHub deleted,
-        so a branch deleted after its merge is kept once any sync has seen it. One organization's failure, or the
-        database's, is said, and the next round tries again."""
+        """Each organization whose App is installed or that has imported a repo, synced every `mirror_every_s`,
+        whether or not a snapshot is being made: a sync records each branch under `mirror.SEEN` before its fetch
+        prunes the ones GitHub deleted, so a branch deleted after its merge is kept once any sync has seen it, and an
+        imported repo is in its mirror before a study asks for it. One organization's failure, or the database's,
+        is said, and the next round tries again."""
         while True:
             try:
                 with db.connect(self.settings.database_url) as conn:
-                    orgs = github.installed(conn)
+                    orgs = sorted({*github.installed(conn), *db.importing_orgs(conn)})
                 for org in orgs:
                     try:
                         self.sync(org)
@@ -240,8 +287,7 @@ def snapshot_one(
         if raw is None:
             return finish("dropped", ["the session's document is gone"])
         doc = Document(raw)
-        ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
-        span = doc.span(task.agent_id, task.first_request_id, task.last_request_id, db.openings(conn, task.org_id, ids))
+        span = doc.span(task.agent_id, task.first_request_id, task.last_request_id, _openings(conn, task.org_id, doc))
         started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None) or span.start
         github.sync(task.org_id)
         mirrors = Mirrors(settings.mirror_dir, task.org_id, github.token(task.org_id))
@@ -365,6 +411,21 @@ def start_resolver(conn, github, settings: Settings) -> study_pick.Resolve:
         resolve(doc, Mirrors(settings.mirror_dir, org_id, github.token(org_id)), started)
 
     return resolve_start
+
+
+def turn_counter(conn) -> study_pick.Count:
+    """A session's main-thread turns, from its document, as its prep reads them (`study_prep.candidate`): what
+    picking counts for a study that labels nothing, models alone against a one-model baseline. A session with no
+    document has none."""
+
+    def count(org_id: str, session_id: str) -> int:
+        raw = db.document(conn, org_id, session_id)
+        if raw is None:
+            return 0
+        doc = Document(raw)
+        return len(doc.turns(doc.asks(_openings(conn, org_id, doc))))
+
+    return count
 
 
 def prep_one(
@@ -664,8 +725,10 @@ def draft_one(
 
 
 def _openings(conn, org_id: str, doc: Document) -> set[str]:
+    """The requests that open a turn: the captured ones' rows say (`turn_kind`), and an imported document, which
+    has no rows, says itself (`turnKind`)."""
     ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
-    return db.openings(conn, org_id, ids)
+    return db.openings(conn, org_id, ids) | doc.declared_openings()
 
 
 def _snapshot_of(doc: Document, row: dict, key: str) -> Snapshot:
@@ -952,7 +1015,7 @@ def run(
     interval: float = 30.0,
     label: mine.Label | None = None,
 ) -> None:
-    github = GitHub(settings, key)
+    github = GitHub(settings, key, blobs=blobs)
     label = label or mine.router_labels(settings.router, settings.database_url)
 
     def loop() -> None:
@@ -995,7 +1058,8 @@ def run(
             # Studies (docs/studies.md): sessions picked, then each kept one prepped for its runs.
             st = study_db.claim_study(conn)
             if st is not None:
-                print(study_pick.pick_one(conn, st, label, start_resolver(conn, github, settings)), flush=True)
+                resolve, count = start_resolver(conn, github, settings), turn_counter(conn)
+                print(study_pick.pick_one(conn, st, label, resolve, count), flush=True)
             prepping = study_db.claim_prep(conn, study_prep.VERSION) if settings.gateway_url else None
             if prepping is not None:
                 print(prep_one(conn, prepping, settings, github, blobs, key), flush=True)

@@ -29,6 +29,16 @@ import type { DB } from './db'
 
 /** What a key looks like to anyone who sees one. Matches `PUBLIC_PREFIX`. */
 export const KEY_PUBLIC_PREFIX = 'tl_sk_'
+/**
+ * What an import token looks like: a key of kind `import`, which uploads a developer's local sessions to the control
+ * plane (docs/local-session-import.md, piece 3) and does nothing else. The gateway never loads one
+ * (`Store::active_keys`), so the format is this module's alone, and differs so a token is told from a gateway key at
+ * a glance.
+ */
+export const IMPORT_PUBLIC_PREFIX = 'tl_imp_'
+
+/** `api_keys.kind`: a key the gateway serves, or an import token. */
+export type KeyKind = 'gateway' | 'import'
 /** Characters of the raw key kept in `api_keys.prefix`. Matches `PREFIX_LEN`. */
 export const KEY_PREFIX_LEN = 12
 /** Random bytes behind the prefix: 192 bits. Matches `KEY_BYTES`. */
@@ -76,8 +86,8 @@ export function keyPrefix(raw: string): string {
 }
 
 /** Mint a key from the platform CSPRNG. Only the hash is ever stored. */
-export function mintKey(): MintedKey {
-  const raw = KEY_PUBLIC_PREFIX + randomBytes(KEY_BYTES).toString('hex')
+export function mintKey(kind: KeyKind = 'gateway'): MintedKey {
+  const raw = (kind === 'import' ? IMPORT_PUBLIC_PREFIX : KEY_PUBLIC_PREFIX) + randomBytes(KEY_BYTES).toString('hex')
   return {
     raw,
     id: `k_${randomBytes(KEY_ID_BYTES).toString('hex')}`,
@@ -95,6 +105,7 @@ export function mintKey(): MintedKey {
 export interface GatewayKey {
   id: string
   name: string
+  kind: KeyKind
   prefix: string
   createdAt: Date
   /** Null means no expiry. Enforced in the gateway at request time. */
@@ -111,7 +122,7 @@ export interface GatewayKey {
 /** Over `k`, an `api_keys` row or a CTE shaped like one. The join is scoped
  * by org as well as id, so a key can never be labelled with another
  * organization's user. */
-const KEY_COLUMNS = `k.id, k.name, k.prefix, k.created_at AS "createdAt",
+const KEY_COLUMNS = `k.id, k.name, k.kind, k.prefix, k.created_at AS "createdAt",
                      k.expires_at AS "expiresAt", k.revoked_at AS "revokedAt",
                      k.user_id AS "userId", u.email AS "userEmail", u.name AS "userName"`
 const WITH_USER = `LEFT JOIN users u ON u.id = k.user_id AND u.org_id = k.org_id`
@@ -161,7 +172,7 @@ export interface CreatedKey extends GatewayKey {
  */
 export async function createKey(
   db: DB,
-  input: { orgId: string; userId: string; name: string; expiresInDays: number | null },
+  input: { orgId: string; userId: string; name: string; expiresInDays: number | null; kind?: KeyKind },
 ): Promise<CreatedKey | undefined> {
   return db.tx(async (tx) => {
     const holder = await tx.get(
@@ -170,18 +181,20 @@ export async function createKey(
     )
     if (!holder) return undefined
 
-    const minted = mintKey()
+    const kind = input.kind ?? 'gateway'
+    const minted = mintKey(kind)
     const ms = input.expiresInDays === null ? null : String(input.expiresInDays * 24 * 60 * 60 * 1000)
     const row = await tx.get<GatewayKey>(
       `WITH k AS (
-         INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, expires_at)
+         INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, expires_at, kind)
          VALUES ($1, $2, $3, $4, $5, $6,
                  CASE WHEN $7::double precision IS NULL THEN NULL
-                      ELSE now() + $7::double precision * interval '1 millisecond' END)
+                      ELSE now() + $7::double precision * interval '1 millisecond' END,
+                 $8)
          RETURNING *
        )
        SELECT ${KEY_COLUMNS} FROM k ${WITH_USER}`,
-      [minted.id, input.orgId, input.userId, input.name, minted.prefix, minted.hash, ms],
+      [minted.id, input.orgId, input.userId, input.name, minted.prefix, minted.hash, ms, kind],
     )
     return { ...row!, raw: minted.raw }
   })
@@ -229,4 +242,26 @@ export async function revokeKey(db: DB, orgId: string, id: string): Promise<Revo
   // exists somewhere else is not a key this caller may be told about.
   const existing = await db.get(`SELECT 1 FROM api_keys WHERE id = $1 AND org_id = $2`, [id, orgId])
   return existing ? 'already-revoked' : 'missing'
+}
+
+/** Whose an import token is: what an upload made with it belongs to. */
+export interface ImportTokenHolder {
+  keyId: string
+  orgId: string
+  userId: string
+}
+
+/**
+ * The holder of a presented import token, while it works: not revoked, not expired, and held by an active member.
+ * Undefined for anything else, a gateway key included, which a route answers the same way as a token nobody minted.
+ */
+export async function findImportToken(db: DB, raw: string): Promise<ImportTokenHolder | undefined> {
+  return db.get<ImportTokenHolder>(
+    `SELECT k.id AS "keyId", k.org_id AS "orgId", k.user_id AS "userId"
+       FROM api_keys k
+       JOIN users u ON u.id = k.user_id AND u.org_id = k.org_id AND u.status = 'active'
+      WHERE k.hash = $1 AND k.kind = 'import' AND k.revoked_at IS NULL
+        AND (k.expires_at IS NULL OR k.expires_at > now())`,
+    [hashKey(raw)],
+  )
 }

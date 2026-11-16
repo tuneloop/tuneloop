@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 from . import toolchain
-from .mirror import Mirror, fill_mirror
+from .mirror import Mirror, fill_mirror, remote_url
 from .sandbox.base import Limits, Provider
 from .start import Checkout
 
@@ -71,16 +71,19 @@ def build_checkout(start: Checkout, started: float, into: Path, extra: list[str]
     of `extra` (its worktrees' commits, which no branch may reach yet).
     Returns the tips.
 
-    It is a clone as a developer's is: `origin` a remote (at GitHub, never
-    reached: the sandbox has no network) with its HEAD on the default
-    branch, and that branch a local one too. Without the remote, git won't
-    make a local branch from origin's (`git worktree add <path> <branch>`,
-    `git checkout <branch>`); without the local default branch, `git log
-    main` exits 128 and whatever was chained after it never runs."""
+    It is a clone as a developer's is: `origin` a remote (where the repo's
+    mirror says, `mirror.remote_url`; never reached: the sandbox has no
+    network) with its HEAD on the default branch, and that branch a local
+    one too. Without the remote, git won't make a local branch from
+    origin's (`git worktree add <path> <branch>`, `git checkout <branch>`);
+    without the local default branch, `git log main` exits 128 and whatever
+    was chained after it never runs. A repo that had no remote (an
+    import's) has none here either, and its branches are local ones."""
     mirror = start.mirror
     tips = tips_at(mirror, started)
     default = mirror.default_branch() or "main"
     branch = start.branch or default
+    url = remote_url(start.repo)
     into.mkdir(parents=True, exist_ok=True)
     _git(into, "init", "-q", "-b", branch)
     wanted = list(dict.fromkeys([start.commit, *sorted(set(tips.values())), *extra]))
@@ -88,14 +91,20 @@ def build_checkout(start: Checkout, started: float, into: Path, extra: list[str]
     # Any commit by hash, from a mirror that only advertises its branches.
     upload = "git -c uploadpack.allowAnySHA1InWant=true upload-pack"
     _git(into, "fetch", "-q", "--no-tags", f"--upload-pack={upload}", str(mirror.path), *wanted, env=mirror.env())
-    for name, tip in tips.items():
-        _git(into, "update-ref", f"refs/remotes/origin/{name}", tip)
-    _git(into, "remote", "add", "origin", f"https://github.com/{start.repo}.git")
-    if default in tips:
-        _git(into, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{default}")
+    if url:
+        for name, tip in tips.items():
+            _git(into, "update-ref", f"refs/remotes/origin/{name}", tip)
+        _git(into, "remote", "add", "origin", url)
+        if default in tips:
+            _git(into, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{default}")
     _git(into, "checkout", "-q", "-B", branch, start.commit)
-    if default in tips and default != branch:
+    if url and default in tips and default != branch:
         _git(into, "branch", "-q", "--track", default, f"origin/{default}")
+    if not url:
+        # A repo with no remote (an import's `local/…`): its branches are the developer's own, as they had them.
+        for name, tip in tips.items():
+            if name != branch:
+                _git(into, "update-ref", f"refs/heads/{name}", tip)
     _git(into, "tag", "-f", "base", start.commit)
     return tips
 

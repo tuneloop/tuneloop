@@ -10,8 +10,11 @@ export default defineConfig({
       // '@tuneloop/cp-store' would otherwise swallow '@tuneloop/cp-store/...'.
       { find: /^@tuneloop\/cp-config\/(.*)$/, replacement: r('./packages/config/src/$1') },
       { find: /^@tuneloop\/cp-store\/(.*)$/, replacement: r('./packages/store/src/$1') },
+      { find: /^@tuneloop\/cp-import-client\/(.*)$/, replacement: r('./packages/import-client/src/$1') },
+      { find: /^@tuneloop\/cp-import\/(.*)$/, replacement: r('./packages/import/src/$1') },
       { find: '@tuneloop/cp-config', replacement: r('./packages/config/src/index.ts') },
       { find: '@tuneloop/cp-store', replacement: r('./packages/store/src/index.ts') },
+      { find: '@tuneloop/cp-import', replacement: r('./packages/import/src/index.ts') },
     ],
   },
   test: {

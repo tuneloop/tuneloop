@@ -1,0 +1,24 @@
+{
+  "_": "A remote, as `git remote get-url` or a push's `To <remote>` line shows it, and the mirror name it gives (null: none). mining's `mirror.repo_of_remote` and the control plane's `repoOfRemote` both test against this table, so the two name a repo alike.",
+  "cases": [
+    ["git@github.com:tuneloop/router.git", "tuneloop/router"],
+    ["github.com:tuneloop/router.git", "tuneloop/router"],
+    ["https://github.com/tuneloop/router", "tuneloop/router"],
+    ["https://x-access-token:ghs_abc@github.com/tuneloop/router.git", "tuneloop/router"],
+    ["ssh://git@github.com/tuneloop/router.git", "tuneloop/router"],
+    ["https://GitHub.com/Tuneloop/Router.git/", "Tuneloop/Router"],
+    ["git@gitlab.com:group/sub/name.git", "gitlab.com/group/sub/name"],
+    ["https://gitlab.example.com:8443/group/sub/name.git", "gitlab.example.com/group/sub/name"],
+    ["ssh://git@bitbucket.org:22/team/repo.git", "bitbucket.org/team/repo"],
+    ["git://git.kernel.org/pub/scm/git/git.git", "git.kernel.org/pub/scm/git/git"],
+    ["git@github-work:tuneloop/router.git", "github-work/tuneloop/router"],
+    ["https://github.mycorp.com/team/app", "github.mycorp.com/team/app"],
+    ["git@example.com:../../etc/passwd", null],
+    ["https://example.com/a/x.git/b", null],
+    ["/Users/me/src/router.git", null],
+    ["file:///Users/me/src/router.git", null],
+    ["../router", null],
+    ["", null],
+    [null, null]
+  ]
+}

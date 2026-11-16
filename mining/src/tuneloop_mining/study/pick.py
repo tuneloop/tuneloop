@@ -7,7 +7,9 @@ A claimed study works a few sessions at a time:
   label   their turns, with the organization's own classifier, and every turn
           routed by every candidate's draft, and by the base routing's when
           that is the baseline (`router labels --drafts`): the gateway's own
-          reading of both, not a second copy
+          reading of both, not a second copy. A study with no draft at all
+          (models alone against a one-model baseline) labels nothing: every
+          turn goes to each model, so its turns are counted from the document
   keep    a session whose start resolves against the mirror, since a session
           with no start can't be run, and, when it was picked at random, some
           turn of which a candidate routes to other models than the baseline
@@ -33,6 +35,8 @@ BATCH = 5  # sessions labelled at a time
 
 # (org, session) -> None, or StartError when its start can't be placed.
 Resolve = Callable[[str, str], None]
+# (org, session) -> its main thread's turns, from its document: what a study that labels nothing reads.
+Count = Callable[[str, str], int]
 
 
 @dataclass
@@ -41,20 +45,24 @@ class Touch:
     touched: int
 
 
-def touch(routes: dict[str, dict[str, list[str]]], candidates: list[str], baseline: str | list[str]) -> Touch:
+Side = str | list[str]  # a draft, whose list for each turn `routes` holds, or one model's list, for every turn
+
+
+def touch(routes: dict[str, dict[str, list[str]]], candidates: list[Side], baseline: Side) -> Touch:
     """A session's turns, and those some candidate routes to other models than
-    the baseline does. `baseline` is the base routing's draft, whose list for
-    each turn `routes` holds beside the candidates', or a one-model baseline's
-    list, `[model]`, which takes every turn."""
+    the baseline does. Each side is a draft, whose list for each turn `routes`
+    holds (the base routing's, a candidate's), or one model's list, `[model]`,
+    which takes every turn (a one-model baseline, a candidate of a rule with no
+    entries)."""
 
-    def of(lists: dict[str, list[str]]) -> list[str] | None:
-        return baseline if isinstance(baseline, list) else lists.get(baseline)
+    def of(side: Side, lists: dict[str, list[str]]) -> list[str] | None:
+        return side if isinstance(side, list) else lists.get(side)
 
-    hit = sum(1 for lists in routes.values() if any(lists.get(c) != of(lists) for c in candidates))
+    hit = sum(1 for lists in routes.values() if any(of(c, lists) != of(baseline, lists) for c in candidates))
     return Touch(len(routes), hit)
 
 
-def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve) -> str:
+def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve, count: Count) -> str:
     """Pick a claimed study's sessions until it has them or its range runs
     out. A log line.
 
@@ -65,7 +73,7 @@ def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve) -> str:
     attempts are spent. Sessions labelled before it stay as they were."""
     name = f"study {st.org_id} {st.id}"
     try:
-        return _pick(conn, st, label, resolve, name)
+        return _pick(conn, st, label, resolve, count, name)
     except mine.Refused as e:
         db.fail_study(conn, st, f"its sessions can't be labelled: {e}")
         return f"{name}: failed ({e})"
@@ -78,22 +86,30 @@ def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve) -> str:
         return f"{name}: handed back for another attempt ({why})"
 
 
-def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, name: str) -> str:
-    baseline: str | list[str]
+def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, count: Count, name: str) -> str:
+    baseline: Side
     if st.baseline_model:
         baseline, drafts = [st.baseline_model], st.candidates
     else:
         baseline, drafts = st.base_draft_id, [st.base_draft_id, *st.candidates]
+    sides: list[Side] = [*st.candidates, *([m] for m in st.models)]
     kept = db.kept_count(conn, st, chosen=False)  # those picked at random
     while picked := db.pick_sessions(conn, st, BATCH, more=kept < st.sessions_wanted):
-        answer = label(st.org_id, [p.session_id for p in picked], drafts)
-        db.add_select_cost(conn, st, answer.spent_usd)
+        routes: dict[str, dict[str, dict[str, list[str]]]] = {}
+        if drafts:
+            answer = label(st.org_id, [p.session_id for p in picked], drafts)
+            db.add_select_cost(conn, st, answer.spent_usd)
+            routes = answer.routes
         if not db.renew_study(conn, st):
             return f"{name}: lost its lease"
         for p in picked:
             if not p.chosen and kept >= st.sessions_wanted:
                 continue  # handed back below, never looked at
-            t = touch(answer.routes.get(p.session_id) or {}, st.candidates, baseline)
+            if drafts:
+                t = touch(routes.get(p.session_id) or {}, sides, baseline)
+            else:  # every turn goes to each side's one model
+                turns = count(st.org_id, p.session_id)
+                t = Touch(turns, turns if any(side != baseline for side in sides) else 0)
             dropped = detail = None
             if t.touched == 0 and not p.chosen:
                 dropped = "untouched"

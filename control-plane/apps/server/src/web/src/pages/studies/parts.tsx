@@ -44,10 +44,12 @@ export const flagName = (kind: string, size: 'short' | 'long' = 'short') => FLAG
 /** A model id without its provider, as a label reads it: `claude-opus-5-5`. */
 export const shortModel = (model: string) => model.slice(model.indexOf('/') + 1)
 
-/** `coding:plan: opus | sol · everything else: sonnet` */
+/** `coding:plan: opus | sol · everything else: sonnet`, or `tries: sonnet | sol` for a study of models alone. */
 export function ruleText(rule: StudyRule): string {
+  const models = (rule.default ?? []).map(shortModel).join(' | ')
+  if (!rule.rules.length) return models ? `tries: ${models}` : ''
   const parts = rule.rules.map((e) => `${entryName(e.match)}: ${e.candidates.map(shortModel).join(' | ')}`)
-  if (rule.default?.length) parts.push(`everything else: ${rule.default.map(shortModel).join(' | ')}`)
+  if (models) parts.push(`everything else: ${models}`)
   return parts.join(' · ')
 }
 

@@ -316,6 +316,23 @@ describe('a Codex rollout, conformed', () => {
     expect(requests(d).at(-1)?.ts).toBe(prompt.timestamp)
   })
 
+  it('starts where the rollout says its checkout was', async () => {
+    const git = { commit_hash: 'a'.repeat(40), branch: 'feat', repository_url: 'git@github.com:o/r.git' }
+    const d = await one(rollout(MAIN, [meta(MAIN, { git }), ...asked().slice(1)]))
+    expect(d.git?.start).toEqual({
+      source: 'codex_session_meta',
+      cwd: '/r',
+      remote: 'git@github.com:o/r.git',
+      branch: 'feat',
+      commit: 'a'.repeat(40),
+    })
+  })
+
+  it('starts at the working directory alone when the rollout names no checkout', async () => {
+    const d = await one(rollout(MAIN, asked()))
+    expect(d.git?.start).toEqual({ source: 'working_directory', cwd: '/r' })
+  })
+
   it('keeps an argument a program computes as written, once', async () => {
     const d = await one(
       rollout(MAIN, [
