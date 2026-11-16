@@ -115,6 +115,8 @@ export interface ImportedSession {
   models: string[]
   tokens: { input: number; output: number; cacheCreate5m: number; cacheCreate1h: number; cacheRead: number }
   firstPrompt: string | null
+  /** Its calls at the gateway's price table; null when none could be priced. */
+  costUsd: number | null
   contentHash: string
   /** The document, gzipped, as `session_blobs` keeps it. */
   gz: Buffer
@@ -137,9 +139,9 @@ export async function writeImportedSession(
        INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
                              provider, started_at, ended_at, n_tool_calls, models,
                              tok_input, tok_output, tok_cache_create_5m, tok_cache_create_1h, tok_cache_read,
-                             cost_source, content_hash, first_prompt, captures, rebuilt_captures)
+                             cost_source, content_hash, first_prompt, captures, rebuilt_captures, cost_usd)
        VALUES ($1, $2, $3, $4, coalesce($6, $7, now()), coalesce($7, $6, now()),
-               $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'import', $15, $16, 0, 0)
+               $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'import', $15, $16, 0, 0, $18)
        ON CONFLICT (org_id, session_id) DO UPDATE SET
            source = excluded.source, key_id = excluded.key_id,
            first_request_at = excluded.first_request_at, last_request_at = excluded.last_request_at,
@@ -148,7 +150,8 @@ export async function writeImportedSession(
            tok_input = excluded.tok_input, tok_output = excluded.tok_output,
            tok_cache_create_5m = excluded.tok_cache_create_5m, tok_cache_create_1h = excluded.tok_cache_create_1h,
            tok_cache_read = excluded.tok_cache_read,
-           content_hash = excluded.content_hash, first_prompt = excluded.first_prompt
+           content_hash = excluded.content_hash, first_prompt = excluded.first_prompt,
+           cost_usd = excluded.cost_usd
        WHERE sessions.cost_source = 'import' AND sessions.captures = 0
          AND (sessions.ended_at IS NULL OR excluded.ended_at IS NULL OR excluded.ended_at >= sessions.ended_at)
          AND (sessions.key_id = excluded.key_id
@@ -180,6 +183,7 @@ export async function writeImportedSession(
       s.contentHash,
       s.firstPrompt,
       s.gz,
+      s.costUsd,
     ],
   )
   return written !== undefined

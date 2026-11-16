@@ -6,9 +6,14 @@
  * sessions, under a lease, so two control planes share the work and one that dies mid-parse hands its uploads on.
  * An upload is due until it has been parsed under the current `IMPORT_VERSION`, so a change to the import parses
  * every stored upload again.
+ *
+ * A session's cost is its calls priced by the gateway (`Validator.price`), since the price table is the gateway's
+ * alone. One the gateway can't be asked about, or with no gateway configured, is written with no cost rather than
+ * held back: the session is there to study, and its estimate says the cost is unknown.
  */
 import { gunzipSync, gzipSync } from 'node:zlib'
 import type { FastifyBaseLogger } from 'fastify'
+import type { PricedCall, Validator } from '@tuneloop/cp-config'
 import {
   buildOpencode,
   documentsOf,
@@ -38,6 +43,8 @@ export interface ImportLoopOptions {
   maxAttempts?: number
   /** The wait between passes that found nothing. */
   idleMs?: number
+  /** The gateway, which prices each session's calls; null or absent prices none. */
+  pricer?: Pick<Validator, 'price'> | null
 }
 
 const DEFAULTS = { leaseSeconds: 600, batch: 5, maxAttempts: 3, idleMs: 5_000 }
@@ -58,7 +65,7 @@ export async function parseDue(db: DB, log: FastifyBaseLogger, options: ImportLo
   })
   for (const upload of claimed) {
     try {
-      const parsed = await parseUpload(db, upload)
+      const parsed = await parseUpload(db, upload, o.pricer ?? null, log)
       const recorded = await finishUpload(db, upload, { importVersion: IMPORT_VERSION, ...parsed })
       if (!recorded) log.warn({ upload: upload.id }, 'import: the claim lapsed before the parse finished')
       else log.info({ upload: upload.id, sessions: parsed.sessionIds, note: parsed.note }, 'import: parsed')
@@ -72,7 +79,12 @@ export async function parseDue(db: DB, log: FastifyBaseLogger, options: ImportLo
 }
 
 /** Parse one upload and write the sessions it makes. */
-export async function parseUpload(db: DB, upload: ClaimedUpload): Promise<Parsed> {
+export async function parseUpload(
+  db: DB,
+  upload: ClaimedUpload,
+  pricer: Pick<Validator, 'price'> | null = null,
+  log?: FastifyBaseLogger,
+): Promise<Parsed> {
   let docs: Document[]
   if (upload.format === 'opencode-raw') {
     // A subagent's rows go into its root's document, so the whole family is built, from each session's newest upload.
@@ -89,9 +101,10 @@ export async function parseUpload(db: DB, upload: ClaimedUpload): Promise<Parsed
   }
   if (!docs.length) return { sessionIds: [], note: 'no session in it' }
 
+  const costs = await costsOf(docs, pricer, log)
   const written: string[] = []
   const kept: string[] = []
-  for (const doc of docs) {
+  for (const [i, doc] of docs.entries()) {
     const summary = summaryOf(doc)
     const ok = await writeImportedSession(
       db,
@@ -100,6 +113,7 @@ export async function parseUpload(db: DB, upload: ClaimedUpload): Promise<Parsed
         sessionId: doc.sessionId,
         source: doc.source,
         ...summary,
+        costUsd: costs[i] ?? null,
         contentHash: upload.contentHash,
         gz: gzipSync(JSON.stringify(doc)),
       },
@@ -112,6 +126,40 @@ export async function parseUpload(db: DB, upload: ClaimedUpload): Promise<Parsed
       ? `kept the document already held for ${kept.join(', ')}: captured by the gateway, someone else's, or newer`
       : null,
   }
+}
+
+/**
+ * Each document's cost: every reply's model and tokens, a subagent's too, priced by the gateway in one call and
+ * summed. Null for a document none of whose replies the table prices, and for every one when there is no gateway or
+ * it can't be asked.
+ */
+async function costsOf(
+  docs: Document[],
+  pricer: Pick<Validator, 'price'> | null,
+  log?: FastifyBaseLogger,
+): Promise<Array<number | null>> {
+  const calls = docs.map((doc) =>
+    doc.events.flatMap((e): PricedCall[] =>
+      e.kind === 'assistant' && e.model ? [{ model: e.model, usage: e.usage }] : [],
+    ),
+  )
+  const all = calls.flat()
+  if (!pricer || all.length === 0) return docs.map(() => null)
+  let usd: Array<number | null>
+  try {
+    usd = await pricer.price(all)
+  } catch (error) {
+    log?.warn(
+      { error: error instanceof Error ? error.message : String(error) },
+      'import: its calls could not be priced',
+    )
+    return docs.map(() => null)
+  }
+  let at = 0
+  return calls.map((mine) => {
+    const priced = usd.slice(at, (at += mine.length)).filter((c): c is number => c !== null)
+    return priced.length ? priced.reduce((a, b) => a + b, 0) : null
+  })
 }
 
 function bundleOf(gz: Buffer) {

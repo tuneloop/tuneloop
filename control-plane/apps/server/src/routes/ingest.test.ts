@@ -104,13 +104,13 @@ function upload(token: string | null, body: unknown, meta: Record<string, unknow
 }
 
 async function parseAll(): Promise<void> {
-  while ((await parseDue(h.db, SILENT, { batch: 10 })) > 0);
+  while ((await parseDue(h.db, SILENT, { batch: 10, pricer: h.validator })) > 0);
 }
 
 async function row(sessionId: string) {
   return h.db.get<Record<string, unknown>>(
     `SELECT source, key_id AS "keyId", cost_source AS "costSource", captures, parse_version AS "parseVersion",
-            first_prompt AS "firstPrompt", n_tool_calls AS "nToolCalls"
+            first_prompt AS "firstPrompt", n_tool_calls AS "nToolCalls", cost_usd AS "costUsd"
        FROM sessions WHERE org_id = $1 AND session_id = $2`,
     [owner.orgId, sessionId],
   )
@@ -235,6 +235,38 @@ describe('an uploaded session', () => {
     await parseAll()
     expect((await row('cc-mine'))?.keyId).not.toBeUndefined()
     expect((await documentOf('cc-mine')).events.filter((e: { kind: string }) => e.kind === 'user')).toHaveLength(1)
+  })
+})
+
+describe('an uploaded session’s cost', () => {
+  const each = { input: 10, output: 5, cacheRead: 0, cacheCreate5m: 0, cacheCreate1h: 0 }
+
+  it('is what its calls cost at the gateway’s price table, each reply once', async () => {
+    h.validator.prices = { 'claude-opus-5-5': 0.01 }
+    await upload(ownerToken, ccBundle('cc-priced', ['one', 'two']))
+    await parseAll()
+    expect(h.validator.priced.at(-1)).toEqual([
+      { model: 'claude-opus-5-5', usage: each },
+      { model: 'claude-opus-5-5', usage: each },
+    ])
+    expect((await row('cc-priced'))?.costUsd).toBeCloseTo(0.3) // two replies of 15 tokens at 0.01
+  })
+
+  it('is none when the table prices none of its calls, or the gateway can’t be asked; parsed either way', async () => {
+    h.validator.prices = {}
+    await upload(ownerToken, ccBundle('cc-unpriced', ['one']))
+    await parseAll()
+    expect(await row('cc-unpriced')).toMatchObject({ costSource: 'import', costUsd: null })
+
+    h.validator.prices = { 'claude-opus-5-5': 0.01 }
+    h.validator.unavailable = true
+    try {
+      await upload(ownerToken, ccBundle('cc-gateway-down', ['one']))
+      await parseAll()
+      expect(await row('cc-gateway-down')).toMatchObject({ costSource: 'import', costUsd: null })
+    } finally {
+      h.validator.unavailable = false
+    }
   })
 })
 
