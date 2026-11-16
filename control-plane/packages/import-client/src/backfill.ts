@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { cwdFromContent, groupIntoSessions } from './bundle'
+import { cwdFromContent, cwdsFromContent, groupIntoSessions, startOfContent } from './bundle'
 import { codexSessionsRoot, groupCodexSessions } from './codex'
 import { repoName } from './git'
 import { collectOpencodeBundles, type OpencodeSession } from './opencode'
@@ -35,6 +35,9 @@ interface SessionPlan {
    * the newest bundle. Null when the harness has no in-content id. */
   sessionKey: string | null
   cwd?: string | null
+  /** Every folder it worked in, and when it began (ms): the repos sent beside it (`repos.ts`). */
+  cwds?: string[]
+  startedAt?: number | null
   /** A Codex thread found and never sent: a guardian's, or one never used. */
   guardian?: boolean
   unused?: boolean
@@ -65,6 +68,8 @@ export interface BackfillOptions {
   dryRun?: boolean
   /** Only sessions whose working folder is one of these or under one (`--dir`). */
   dirs?: string[]
+  /** Sessions alone: no repo is read for them (`--no-repos`). */
+  noRepos?: boolean
   onProgress?: (event: BackfillProgress) => void
 }
 
@@ -81,6 +86,9 @@ export interface BackfillProgress {
   cwd?: string
   repo?: string | null
   folderGone?: boolean
+  /** The session's folders and start, for the repos sent beside it; on every session planned, sent or already there. */
+  cwds?: string[]
+  startedAt?: number | null
 }
 
 export interface SourceSummary {
@@ -130,9 +138,14 @@ export async function backfill(opts: BackfillOptions): Promise<SourceSummary[]> 
     const unused = ordered.filter((p) => p.unused).length
     if (unused) skipped[UNUSED] = unused
     ordered = ordered.filter((p) => !p.guardian && !p.unused)
-    if (opts.dirs?.length || opts.dryRun) {
-      // The folder a session ran in is in its transcript, so the filter and the preview read it.
-      for (const plan of ordered) plan.cwd = cwdFromContent(await readFile(plan.primary, 'utf8').catch(() => ''))
+    if (opts.dirs?.length || opts.dryRun || !opts.noRepos) {
+      // The folders a session ran in are in its transcript, so the filter, the preview and its repos read them.
+      for (const plan of ordered) {
+        const content = await readFile(plan.primary, 'utf8').catch(() => '')
+        plan.cwd = cwdFromContent(content)
+        plan.cwds = cwdsFromContent(content)
+        plan.startedAt = startOfContent(content)
+      }
     }
     if (opts.dirs?.length) {
       const kept = ordered.filter((p) => cwdAllowed(p.cwd, opts.dirs!))
@@ -203,8 +216,9 @@ async function uploadFiles(
       if (index >= files.length) return
       const plan = files[index]!
       const path = plan.primary
+      const placed = { cwds: plan.cwds ?? [], startedAt: plan.startedAt ?? null }
       const emit = (status: BackfillProgress['status'], extra?: Partial<BackfillProgress>) =>
-        opts.onProgress?.({ source, index, total: files.length, label: path, status, ...extra })
+        opts.onProgress?.({ source, index, total: files.length, label: path, status, ...placed, ...extra })
 
       if (opts.dryRun) {
         const info = await stat(path).catch(() => null)
@@ -325,8 +339,9 @@ async function uploadOpencode(opts: BackfillOptions): Promise<SourceSummary | nu
       const index = next++
       if (index >= bundles.length) return
       const { bundle, session } = bundles[index]!
+      const placed = { cwds: session.directory ? [session.directory] : [], startedAt: session.created || null }
       const emit = (status: BackfillProgress['status'], extra?: Partial<BackfillProgress>) =>
-        opts.onProgress?.({ source: 'opencode', index, total: count, label: session.id, status, ...extra })
+        opts.onProgress?.({ source: 'opencode', index, total: count, label: session.id, status, ...placed, ...extra })
 
       if (opts.dryRun) {
         const bytes = bundle.files.reduce((n, f) => n + Buffer.byteLength(f.content), 0)

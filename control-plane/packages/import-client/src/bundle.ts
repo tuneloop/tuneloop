@@ -125,3 +125,36 @@ export function groupIntoSessions(paths: string[]): string[] {
   const owned = new Set(paths.map((p) => sessionDir(p) + '/'))
   return paths.filter((p) => ![...owned].some((dir) => p.startsWith(dir)))
 }
+
+/** Every folder a transcript records the session working in, in order, each once (Claude Code's `cwd` on each entry,
+ * Codex's `session_meta` and `turn_context`): the repos it ran in. At most `max`. */
+export function cwdsFromContent(content: string, max = 20): string[] {
+  const out: string[] = []
+  for (const line of content.split('\n')) {
+    if (!line.includes('"cwd"')) continue
+    try {
+      const parsed = JSON.parse(line) as { cwd?: unknown; payload?: { cwd?: unknown } }
+      const cwd = typeof parsed.cwd === 'string' ? parsed.cwd : parsed.payload?.cwd
+      if (typeof cwd === 'string' && cwd && !out.includes(cwd)) out.push(cwd)
+      if (out.length >= max) break
+    } catch {
+      // Not a line we can read.
+    }
+  }
+  return out
+}
+
+/** When a transcript begins: its first entry's `timestamp` (ms), or null when none says. */
+export function startOfContent(content: string): number | null {
+  for (const line of content.split('\n').slice(0, 500)) {
+    if (!line.includes('"timestamp"')) continue
+    try {
+      const at = (JSON.parse(line) as { timestamp?: unknown }).timestamp
+      const ms = typeof at === 'string' ? Date.parse(at) : typeof at === 'number' ? (at > 1e12 ? at : at * 1000) : NaN
+      if (Number.isFinite(ms)) return ms
+    } catch {
+      // Not a line we can read.
+    }
+  }
+  return null
+}
