@@ -579,6 +579,7 @@ def _runs(
     asked = [m.get("request_id") for m in script]
     parts, brief_parts = (simulator.task_parts(session, first, asked, brief=b) for b in (False, True))
     sim_blocks = simulator.Shown()  # what the simulated user has been sent, in the order it was sent
+    sim_asked = simulator.Asked()  # and in which messages, with what each decision was asked
     # the most characters its blocks may take, beside the session before the task
     sim_budget = int(sim_window * SIM_CONTEXT_AT * history.CHARS_PER_TOKEN) - len(simulator.before_block(before_task))
     times = _times(session)
@@ -676,9 +677,14 @@ def _runs(
                     step = {"action": "end", "message": "", "why": "no messages remain; the candidate is not waiting"}
                 else:
                     blocks = sim_blocks.blocks(
-                        so_far, rendered, brief_parts=brief_parts, brief_runs=rendered_brief, budget=sim_budget
+                        so_far,
+                        rendered,
+                        brief_parts=brief_parts,
+                        brief_runs=rendered_brief,
+                        budget=sim_budget - sim_asked.ask_chars(),
                     )
-                    step = simulator.next_step(sim, before_task, blocks, current, len(script) - k - 1 if current else 0)
+                    remaining = len(script) - k - 1 if current else 0
+                    step = simulator.next_step(sim, before_task, blocks, current, remaining, sim_asked)
                 decisions.append({**step, "script_index": k if current else None})
                 sim_blocks.decided(step, k if current else None)
                 if step["action"] in ("send", "rewrite") and current and times.get(current.get("request_id")):

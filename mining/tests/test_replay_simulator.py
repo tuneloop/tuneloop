@@ -258,6 +258,28 @@ def test_the_session_before_the_task_and_every_block_live_an_hour():
     assert seen["tool"]["name"] == "next_step"
 
 
+def test_each_decision_resends_the_earlier_messages_as_they_went_and_adds_one_of_its_own():
+    """AL-265: sent as one message that ended in an ask changing every decision, no decision read from OpenAI's
+    cache what the one before it wrote (GPT-5.6 and later read an entry back only at a message end). Each earlier
+    ask stays where it was; a squeeze, which rewrites the oldest blocks, starts the messages again as one."""
+    m, asked = FakeModel({"action": "send", "message": "", "why": "-"}), simulator.Asked()
+    before = simulator.before_block("BEFORE")
+    simulator.next_step(m, "BEFORE", ["B1", "B2"], {"user": "one", "answers": []}, 3, asked)
+    simulator.next_step(m, "BEFORE", ["B1", "B2", "B3", "D1"], {"user": "two", "answers": []}, 2, asked)
+    simulator.next_step(m, "BEFORE", ["B1", "B2", "B3", "D1"], None, 0, asked)  # nothing new: the ask alone
+    squeezed = ["LEFT OUT 1", "B2", "B3", "D1", "B4"]
+    simulator.next_step(m, "BEFORE", squeezed, {"user": "three", "answers": []}, 1, asked)
+    simulator.next_step(m, "BEFORE", [*squeezed, "B5"], {"user": "four", "answers": []}, 0, asked)
+    one, two, three, four, five = m.seen
+    assert (one["context"], one["starts"]) == ([before, "B1", "B2"], [])
+    assert (two["context"], two["starts"]) == ([before, "B1", "B2", one["prompt"], "B3", "D1"], [4])
+    assert (three["context"], three["starts"]) == ([*two["context"], two["prompt"]], [4, 7])
+    assert (four["context"], four["starts"]) == ([before, *squeezed], [])
+    assert (five["context"], five["starts"]) == ([before, *squeezed, four["prompt"], "B5"], [7])
+    # the session before the task, the first block, and the end of the newest message's context
+    assert [s["marks"] for s in m.seen] == [[0, 1, 2], [0, 1, 5], [0, 1, 6], [0, 1, 5], [0, 1, 7]]
+
+
 def test_the_message_being_decided_on_carries_its_answers_and_how_many_remain():
     m = FakeModel({"action": "send", "message": "use option 2", "why": "fits"})
     got = simulator.next_step(
