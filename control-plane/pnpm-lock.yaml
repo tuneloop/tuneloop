@@ -59,6 +59,9 @@ importers:
       '@tuneloop/cp-import':
         specifier: workspace:^
         version: link:../../packages/import
+      '@tuneloop/cp-import-client':
+        specifier: workspace:^
+        version: link:../../packages/import-client
       '@tuneloop/cp-store':
         specifier: workspace:*
         version: link:../../packages/store
@@ -126,6 +129,8 @@ importers:
       acorn:
         specifier: ^8.17.0
         version: 8.18.0
+
+  packages/import-client: {}
 
   packages/store:
     dependencies:

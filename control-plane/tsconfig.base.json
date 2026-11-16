@@ -19,7 +19,8 @@
       "@tuneloop/cp-store": ["./packages/store/src/index.ts"],
       "@tuneloop/cp-store/*": ["./packages/store/src/*"],
       "@tuneloop/cp-import": ["./packages/import/src/index.ts"],
-      "@tuneloop/cp-import/*": ["./packages/import/src/*"]
+      "@tuneloop/cp-import/*": ["./packages/import/src/*"],
+      "@tuneloop/cp-import-client/*": ["./packages/import-client/src/*"]
     }
   }
 }

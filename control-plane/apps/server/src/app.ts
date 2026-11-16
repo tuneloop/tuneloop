@@ -27,6 +27,8 @@ import { registerDatasetRoutes } from './routes/datasets'
 import { registerTaskRoutes } from './routes/tasks'
 import { registerGithubRoutes } from './routes/github'
 import { MAX_UPLOAD_BYTES, registerIngestRoutes } from './routes/ingest'
+import { registerImportClientRoutes } from './routes/import-client'
+import { loadImportClient, type ImportClient } from './import-client'
 import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
@@ -66,6 +68,8 @@ export interface AppDeps {
   sandboxProviders?: readonly DeploymentSandboxProvider[]
   /** The image sandboxes start from when an organization names none; ours when absent. */
   defaultBaseImage?: string
+  /** The import client to hand out (`import-client.ts`); the build's when absent, none when null. */
+  importClient?: ImportClient | null
   logLevel?: string
 }
 
@@ -105,6 +109,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerKeyRoutes(app, { db: deps.db })
   registerIngestRoutes(app, { db: deps.db })
+  registerImportClientRoutes(app, {
+    client: deps.importClient === undefined ? loadImportClient() : deps.importClient,
+    publicOrigin,
+  })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })

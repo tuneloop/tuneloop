@@ -154,6 +154,14 @@ export const keys = {
     ),
 }
 
+/** Importing a developer's local sessions (docs/local-session-import.md). */
+export const imports = {
+  /** The client this deployment serves, and the server it uploads to; a 503 when it was built without one. */
+  client: () => api.get<{ client: string; server: string; version: string }>('/api/import/client'),
+  /** An import token for the viewer, shown once: it can upload sessions and do nothing else. */
+  mintToken: () => api.post<{ id: string; prefix: string; token: string }>('/api/import/tokens'),
+}
+
 export const invites = {
   preview: (token: string) =>
     api.get<{ email: string; role: OrgRole; orgName: string; expiresAt: string }>(
