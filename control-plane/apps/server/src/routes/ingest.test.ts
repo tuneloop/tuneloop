@@ -228,6 +228,26 @@ describe('an uploaded session', () => {
     expect(note?.parse_note).toMatch(/^kept the document already held for cc-captured/)
   })
 
+  it('is listed by the `imported` filter, as the Import tab asks for those it can start a study of', async () => {
+    await upload(ownerToken, ccBundle('cc-study-me', ['study me']))
+    await parseAll()
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, first_request_at, last_request_at, started_at, captures)
+       VALUES ($1, 'cc-gateway', 'claude-code', now(), now(), now(), 3)`,
+      [owner.orgId],
+    )
+    await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, 'cc-gateway', $2)`, [
+      owner.orgId,
+      gzipSync('{}'),
+    ])
+    const listed = async (url: string) =>
+      (await as(h.app, owner, { method: 'GET', url })).json().sessions.map((s: { id: string }) => s.id)
+    const imported = await listed('/api/sessions?imported=1&runnable=1')
+    expect(imported).toContain('cc-study-me')
+    expect(imported).not.toContain('cc-gateway')
+    expect(await listed('/api/sessions?runnable=1')).toContain('cc-gateway')
+  })
+
   it('is not someone else’s to replace', async () => {
     await upload(memberToken, ccBundle('cc-mine', ['mine']))
     await parseAll()

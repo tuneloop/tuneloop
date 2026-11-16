@@ -123,7 +123,8 @@ export function NewStudy({
   // Picked by hand: then the chosen sessions no longer prefill it.
   const [baselinePicked, setBaselinePicked] = useState(false)
   const [chosen, setChosen] = useState<SessionListItem[]>(initialChosen)
-  const [sessions, setSessions] = useState('10')
+  // None at random when it opens on chosen sessions: those just imported are the study.
+  const [sessions, setSessions] = useState(initialChosen.length ? '0' : '10')
   const sessionRange = useSessionRange('30')
   const [parallel, setParallel] = useState('')
   const [support, setSupport] = useState<Record<Role, string>>({ grader: '', simulator: '', environment: '' })
