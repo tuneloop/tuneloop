@@ -5,12 +5,16 @@
  */
 import { parseArgs } from 'node:util'
 import { backfill, HARNESSES, type BackfillOptions, type BackfillProgress, type SourceSummary } from './backfill'
+import { machineId } from './machine-id'
+import { planRepos, sendRepos, type RepoPlan, type RepoResult, type SessionPlace } from './repos'
 import { CLIENT_NAME, CLIENT_VERSION } from './version'
 
 const USAGE = `${CLIENT_NAME} ${CLIENT_VERSION}
 
   Upload the sessions Claude Code, Codex, pi and OpenCode have kept on this
-  machine to a Tuneloop control plane, so studies can re-run them.
+  machine to a Tuneloop control plane, so studies can re-run them, and the
+  git history of the repos they ran in, so each session can start where it
+  did: the branches in use while they ran, read from this machine's clones.
 
   Usage:
     ${CLIENT_NAME} --server <url> --token <import token> [options]
@@ -21,6 +25,7 @@ const USAGE = `${CLIENT_NAME} ${CLIENT_VERSION}
     --limit <n>        At most N sessions per harness, newest first
     --dir <path>       Only sessions that ran in this folder or under it
                        (repeat it, or separate folders with commas)
+    --no-repos         Send the sessions alone, none of their repos' history
     --dry-run          List what would be sent, by harness and repo, and send nothing
     --quiet            No progress output
     --version, --help
@@ -43,6 +48,7 @@ export function options(argv: string[]): Options {
       concurrency: { type: 'string' },
       dir: { type: 'string', multiple: true },
       'dry-run': { type: 'boolean' },
+      'no-repos': { type: 'boolean' },
       quiet: { type: 'boolean' },
     },
     strict: true,
@@ -65,6 +71,7 @@ export function options(argv: string[]): Options {
     concurrency: count(values.concurrency),
     ...(dirs.length ? { dirs } : {}),
     dryRun: values['dry-run'] === true,
+    noRepos: values['no-repos'] === true,
     quiet: values.quiet === true,
   }
 }
@@ -104,6 +111,51 @@ export function preview(planned: BackfillProgress[], summaries: SourceSummary[])
   return lines.join('\n') + '\n'
 }
 
+/** A dry run's repos: each one, with what of its history would go, and the sessions no repo was read for. */
+export function previewRepos(repos: RepoPlan[], skipped: Record<string, number>): string {
+  const lines = ['', 'Repos, sent beside their sessions so studies can start each from its history:']
+  if (!repos.length) lines.push('  none')
+  for (const r of repos) {
+    const kept = Object.keys(r.refs).filter((ref) => ref.startsWith('refs/tuneloop/kept/')).length
+    const what = [
+      `${r.branches.length} branch${r.branches.length === 1 ? '' : 'es'} (${r.branches.join(', ')})`,
+      ...(kept ? [`${kept} commit${kept === 1 ? '' : 's'} no branch reaches`] : []),
+      ...(r.shallow.length ? ['shallow'] : []),
+    ]
+    lines.push(
+      `  ${r.folder.padEnd(24)} ${(r.remote ?? '(no remote)').padEnd(44)} ${String(r.sessions).padStart(4)} sessions`,
+      `  ${''.padEnd(24)} ${what.join('; ')}; up to ${mb(r.onDisk)} the first time`,
+    )
+  }
+  const left = Object.entries(skipped).map(([why, n]) => `  ${n} session${n === 1 ? '' : 's'}: ${why}`)
+  if (left.length) lines.push('', 'No repo read for:', ...left)
+  return lines.join('\n') + '\n'
+}
+
+function reportRepos(results: RepoResult[], skipped: Record<string, number>): string {
+  if (!results.length && !Object.keys(skipped).length) return ''
+  const sent = results.filter((r) => r.status === 'sent')
+  const parts = [
+    `${sent.length} sent (${mb(sent.reduce((n, r) => n + r.bytes, 0))})`,
+    `${results.filter((r) => r.status === 'unchanged').length} already there`,
+    ...Object.entries(skipped).map(([why, n]) => `${n} session${n === 1 ? '' : 's'} with no repo: ${why}`),
+  ]
+  const lines = ['', `  ${'repos'.padEnd(12)} ${parts.join(', ')}`]
+  for (const r of results.filter((r) => r.status === 'failed')) {
+    lines.push(`  ${''.padEnd(12)} FAILED ${r.folder}: ${r.error}`)
+  }
+  return lines.join('\n') + '\n'
+}
+
+/** Where each session ran, from the backfill's progress: the repos to send. */
+function placesOf(events: BackfillProgress[]): SessionPlace[] {
+  return events
+    .filter((e) => e.status === 'planned' || e.status === 'uploaded' || e.status === 'deduped')
+    .flatMap((e) =>
+      (e.cwds ?? []).map((cwd) => ({ cwd, startedAt: e.startedAt ?? null, session: `${e.source}:${e.label}` })),
+    )
+}
+
 function report(summaries: SourceSummary[]): string {
   if (summaries.length === 0) return 'No sessions found on this machine.\n'
   const lines: string[] = ['']
@@ -137,11 +189,13 @@ export async function main(argv: string[]): Promise<number> {
   }
   const { quiet, ...opts } = o
   const planned: BackfillProgress[] = []
+  const placed: BackfillProgress[] = []
   const tty = process.stdout.isTTY && !quiet
   const summaries = await backfill({
     ...opts,
     onProgress: (e) => {
       if (e.status === 'planned') planned.push(e)
+      placed.push(e)
       if (quiet || (opts.dryRun && e.status === 'planned')) return
       const name = e.label.split('/').pop() ?? e.label
       const line = `  ${e.source} ${e.index + 1}/${e.total} ${e.status.padEnd(8)} ${name}${e.error ? ` — ${e.error}` : ''}`
@@ -150,6 +204,26 @@ export async function main(argv: string[]): Promise<number> {
     },
   })
   if (tty) process.stdout.write('\r\x1b[2K')
-  if (!quiet) process.stdout.write(opts.dryRun ? preview(planned, summaries) : report(summaries))
-  return summaries.some((s) => s.failed > 0) ? 1 : 0
+  const repos = opts.noRepos ? null : await planRepos(placesOf(placed))
+  if (opts.dryRun) {
+    if (!quiet)
+      process.stdout.write(preview(planned, summaries) + (repos ? previewRepos(repos.repos, repos.skipped) : ''))
+    return 0
+  }
+  if (!quiet) process.stdout.write(report(summaries))
+  let failedRepos = false
+  if (repos) {
+    const results = await sendRepos(repos.repos, {
+      server: opts.server,
+      token: opts.token,
+      machineId: machineId(),
+      onRepo: (r) => {
+        if (!quiet && tty) process.stdout.write(`\r\x1b[2K  repos ${r.status.padEnd(9)} ${r.folder}`.slice(0, 100))
+      },
+    })
+    if (tty) process.stdout.write('\r\x1b[2K')
+    if (!quiet) process.stdout.write(reportRepos(results, repos.skipped))
+    failedRepos = results.some((r) => r.status === 'failed')
+  }
+  return summaries.some((s) => s.failed > 0) || failedRepos ? 1 : 0
 }
