@@ -1007,7 +1007,8 @@ Where the code decided something this design did not say.
   entry can be removed, so a study can change the default alone.
 - **Readiness** (`unready`, and a 409 on create): something published that
   routes, a classifier, a sandbox setup with the mining model and its key, and
-  an installed GitHub App.
+  its repos: an installed GitHub App, or a repo imported from a developer's
+  machine (docs/local-session-import.md, step 4).
 - **Checked in a browser** against a local control plane, with a stub
   validator and seeded rows: the New study dialog (entries, the default,
   preview, estimate, create), the study page with picked sessions, preps and

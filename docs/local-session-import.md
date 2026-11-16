@@ -1,7 +1,7 @@
 # Local session import
 
-Status (2026-11-16): the converter and the server are built; see
-[Status](#status). A way to bring a
+Status (2026-11-16): the converter, the server, the client and repos are
+built; see [Status](#status). A way to bring a
 developer's existing coding-agent sessions, and the repos they ran in, into a
 deployment that has never seen them, so a first study can run minutes after
 sign-up.
@@ -252,10 +252,10 @@ checkout, a sibling `../repo-x` and `.claude/worktrees/x` are one repo and
 one bundle. A worktree removed since still has its commits in that folder.
 A folder that is no repo, or no longer exists, is reported in the preview.
 
-**Identity.** A repo is named by its remote, normalized to `host/path`
-(`github.com/owner/name`, `gitlab.example.com/group/sub/name`). The mirror's
-`<org>/<owner>/<name>.git` layout assumes GitHub's two levels and needs to
-take the host and a deeper path. With several remotes, `origin` is the name,
+**Identity.** A repo is named by its remote: `owner/name` on GitHub, as the
+App names it, so an import and the App fill one mirror, and `host/path`
+elsewhere (`gitlab.example.com/group/sub/name`). Mirrors sit at
+`<org>/<name>.git`, at any depth. With several remotes, `origin` is the name,
 since a fork's upstream is not where the developer pushes. A repo with no
 remote gets a local name from its root folder and the client's machine id,
 and can't be matched with anyone else's. The same repo from two machines, or
@@ -277,18 +277,17 @@ those refs reach. Git fetches from it as from a remote.
   those commits there, and bundles from it. Nothing is ever written into the
   developer's repo. Commits git has already garbage-collected (about two weeks
   after nothing reaches them) are gone.
-- **Which branches** is a privacy choice (piece 10). The default is the
-  branches the sessions touched, the default branch, and their remote-tracking
-  refs.
+- **Which branches** is a privacy choice (piece 10). The default (decided
+  2026-11-16) is the branches in use while the sessions ran, read from the
+  reflogs, the default branch, and their remote-tracking refs.
 - **Shallow clones** (`git clone --depth N`) send their `.git/shallow` list
   with the bundle. A bundle from a shallow repo can't be cloned on its own
   ("remote did not send all necessary objects"); with the list written into
   the mirror before the fetch, it can, and the mirror is as shallow as the
   developer's clone.
 - **Partial clones** (`--filter=blob:none`) lack old file versions, and
-  bundling one makes git fetch them from the developer's remote first, which
-  needs their network and credentials. The client says so in the preview.
-  Untested.
+  bundling one would make git fetch them from the developer's remote first,
+  with their network and credentials. The client leaves one out and counts it.
 - **Git LFS** files are not in git, so a bundle carries only their pointers.
   The client sends the LFS objects the start commits point to, from
   `.git/lfs/objects`. The GitHub path has the same gap today: the mirror
@@ -297,9 +296,10 @@ those refs reach. Git fetches from it as from a remote.
   `.git/modules/<name>`. The GitHub path has this gap too: its fetches pass
   `--recurse-submodules=no`.
 
-**On the server**, the bundle goes to the blob store and the mining worker
-fetches it into the organization's mirror, the same mirror the GitHub App
-fills. Refs go under a namespace per machine (`refs/imported/<machine>/…`),
+**On the server**, the bundle goes to the blob store, kept (decided
+2026-11-16), and the mining worker fetches it into the organization's
+mirror, the same mirror the GitHub App fills. Refs go under a namespace per
+machine (`refs/imported/<machine>/…`),
 so two developers' branches never overwrite each other's, and objects are
 shared. An organization that later connects the App gets GitHub's refs in the
 same mirror. Snapshots read it as they read any mirror.
@@ -452,12 +452,9 @@ the home folder; reflogs turned off; two machines importing one repo.
   of its own.
 - **How the adapters are shared:** copied with a drift check (proposed first),
   or a package.
-- **Which branches go by default:** the sessions' branches and the default
-  branch (proposed), or all.
 - **The import marker:** `cost_source = 'import'`, or a column of its own.
 - **Claude Code through our assembler** (piece 5): only if the diff says the
   conform step can't match it.
-- **The mirror layout** for non-GitHub hosts and deeper paths.
 
 ## Order of work
 
@@ -477,7 +474,9 @@ the home folder; reflogs turned off; two machines importing one repo.
 ## Status
 
 *2026-11-16: steps 1 to 3 are built (the converter, the server, the
-client), and imported sessions open their turns and record their starts.*
+client), imported sessions open their turns and record their starts, and
+the client sends their repos, which the mining worker takes into the
+organization's mirror (step 4, repos).*
 
 ### Step 1: the converter
 
@@ -643,6 +642,81 @@ Run end to end (2026-11-16): the built server on the scratch database, the
 command from the page through `npx -y` from that URL: 24 sessions from the
 last two days uploaded and parsed, every repo session with a start commit.
 
+### Step 4: repos
+
+The client sends the repos of the sessions it sent, and the mining worker
+takes each into the organization's mirror, with or without a GitHub App.
+
+- **The client** (`packages/import-client/src/repos.ts`, 0.4.0). One repo
+  per common git folder among the folders the sessions worked in (each
+  transcript's `cwd` values; a folder removed since, such as a cleaned-up
+  `.claude/worktrees/x`, is looked for from the nearest folder above it,
+  short of a repo at the home folder). From `git log -g --all`, over a window
+  from the repo's first session's start, less an hour: the default branch;
+  every branch a worktree has checked out, HEAD moved to or from, or that
+  moved; their remote-tracking branches; and the commits those reflogs name
+  in the window, and where each stood when it opened, that none of them
+  reaches, as `refs/tuneloop/kept/<commit>`. The bundle is cut from a
+  temporary bare repo that borrows the developer's objects, less the commits
+  the server already holds; with nothing new, the refs alone go. A partial
+  clone is left out and counted. `--no-repos` sends the sessions alone, and
+  `--dry-run` lists each repo with its branches and its size on disk.
+- **The control plane** (`routes/import-repos.ts`). `POST /api/import/repos`
+  names each repo's mirror and lists the commits the server holds of it, from
+  the bundles a mirror has taken. `POST /api/import/repos/bundle` streams the
+  bundle into the blob store and writes a `repo_bundles` row (gateway
+  migration 059). The control plane now writes the blob store itself
+  (`cp-config/blob-store.ts`: the gateway's layout and variables), through a
+  temporary file, so a bundle is never held in memory and nothing partial is
+  stored. With no store configured both routes answer 503, and the client
+  still sends the sessions. On Kubernetes the control plane's new
+  `control-plane` ServiceAccount needs the gateway's S3 policy through IRSA
+  (`deploy/k8s/control-plane.yaml`).
+- **Names.** `owner/name` on GitHub, as the App names it, so an import and
+  the App share a mirror; `host/path` elsewhere; `local/<machine>/<folder>`
+  with no remote. Mining (`mirror.repo_of_remote`) and the control plane
+  (`cp-import/repos.ts`) test against one fixture,
+  `mining/tests/fixtures/remote-names.json`. Mirrors are listed at any depth,
+  and a working folder matches a mirror by its name's last part.
+- **The mirror** (`Mirrors.intake`). Each machine's refs go under
+  `refs/imported/<machine>/{heads,remotes/origin,kept}/`, and nothing prunes
+  them. `Mirror.branches` reads them after GitHub's branches and the sync's
+  record, a remote-tracking branch before the developer's own. A shallow
+  clone's bundle is taken with its shallow list, and a mark goes once the
+  mirror holds what lies behind it. A mirror an import made takes the App
+  later as a partial clone. A checkout of a repo with no remote has no
+  `origin`, and its branches are local ones.
+- **The worker.** `GitHub.sync` takes each bundle a mirror hasn't
+  (`tuneloop-bundles.json` in the mirror), each repo's oldest first, so a
+  mirror lost since is made again from its bundles. One that won't take is
+  tried three times, and its repo's later bundles wait for it. An
+  organization with no App has no token and asks nothing of GitHub, and the
+  background sync covers every organization with an import.
+- **Readiness.** A study needs a GitHub App or an imported repo.
+
+Run end to end (2026-11-16) on the scratch database: the built server and
+client, over two days of one machine's sessions, sent one repo (5.4 MB, 17
+branches, 7 commits no branch reached); a second run sent 12 KB. The worker
+took both. Of the organization's imported sessions, every declared start
+resolved in the imported mirror (Claude Code 13 of 13, Codex 15 of 15); pi
+and OpenCode sessions in that repo resolved to the default branch, guessed;
+the rest ran in scratch folders, or in repos that run didn't send. A checkout
+built from the mirror stood at the start commit, clean, with 17 branches as
+`origin/*`.
+
+Open in step 4:
+
+- **Other repos a session used** (`start.others`) aren't sent: only the
+  folders a transcript records as its working directory are read.
+- **Starts from the reflog** (piece 7). pi and OpenCode starts are still
+  guessed from the default branch, and a checkout in a folder not named like
+  its remote finds its mirror only by a commit.
+- LFS objects and submodules aren't sent; partial clones are left out.
+- Two machines' branches of one name: the first machine by id wins.
+- A bundle the worker gives up on is said only in its log.
+- Datasets (Benchmarks) still need the App: mining one from imports needs
+  `router labels` to read them first.
+
 ### Toward studies on imports
 
 - **Openings.** The worker reads a turn's opening from `requests.turn_kind`,
@@ -665,11 +739,10 @@ last two days uploaded and parsed, every repo session with a start commit.
   ran, below the checkout; the header names the checkout, and `_root` walks
   up to it either way).
 
+- **Repos** (step 4): imported sessions' starts resolve in mirrors filled
+  from the developer's clones.
+
 Still open for studies, in order:
 
-1. **Repos (piece 6).** An import has no GitHub App, so nothing fills the
-   mirror and every start fails to resolve ("no mirrored repo holds …")
-   until the client bundles the developer's clones and the server fetches
-   them in. Until then no imported session can be studied.
-2. **Picking:** `router labels` claims turns from `requests`.
-3. **Attachments** by hash.
+1. **Picking:** `router labels` claims turns from `requests`.
+2. **Attachments** by hash.
