@@ -877,43 +877,63 @@ Still open for studies, in order:
 
 The goal (the user's, 2026-11-16): a study of imported sessions run on a
 developer's own machine, everything under docker compose, the replays in
-Docker containers, no Modal. Nothing like it has run yet; CI has run the
-Docker provider only through replay cells. What is left, in order:
+Docker containers, no Modal. CI has run the Docker provider only through
+replay cells.
 
-- **A `docker-compose.yml`** (none exists): Postgres, the gateway and its
-  `router migrate`, the `router sessions` loop, the control plane and its
-  migrator, the mining worker (`snapshot`) and the replay loop (`replay`),
-  sharing one `TUNELOOP_CONFIG_KEY`. Redis isn't needed.
-- **Shared volumes:** one blob folder (`ROUTER_BLOB_DIR`) for the gateway,
-  the control plane, mining and replay, and a mirrors volume for mining.
-- **Docker sandboxes, not Modal:** the host's `/var/run/docker.sock` mounted
-  into the mining and replay containers, `SANDBOX_PROVIDERS=docker` on the
-  control plane, Docker picked in the sandbox setup. Sandboxes need no
-  network: the relay carries their calls.
-- **Images built locally:** the gateway (root `Dockerfile`), the control
-  plane (`control-plane/Dockerfile`) and mining (`mining/Dockerfile` with
-  `ROUTER_IMAGE`). Each exists; they have never been one compose build.
-- **A sandbox base image for arm64:** `ghcr.io/tuneloop/sandbox:1` is
-  amd64 only, so an Apple Silicon machine runs it emulated (slow; libfaketime
-  under emulation untested). Build `mining/sandbox-image` for the host and set
-  it as the organization's base image.
-- **`router sessions` must run:** grading reads a run's candidate session
-  as the gateway rebuilds it, though imports themselves never use it.
-- **A metered provider published:** an Anthropic API key or Bedrock. A
-  subscription can't serve the Mining key, which every run and the grader
-  call on.
-- **The organization set up in the UI:** sign up, then the sandbox setup
-  (Docker, the mining model), which mints the Mining key.
-- **Import from the host:** the Import tab's `npx` command against
-  `http://localhost:4400`; sessions and repo bundles land in the shared blob
-  folder, and the mining worker fills the mirrors from them.
+**`docker-compose.yml`**, at the root, and README's "With Docker Compose" is
+the walkthrough a new user follows:
+
+- **Services**, as `deploy/k8s` has them: Postgres 16, `router migrate`,
+  the gateway, `router sessions` (grading reads a run's candidate session as
+  it rebuilds it), the control plane's migrator and server, the mining
+  worker (`snapshot`) and the replay loop (`replay`), all sharing one
+  `TUNELOOP_CONFIG_KEY` from `.env`. No Redis: one gateway keeps its tables
+  in memory.
+- **Volumes:** one blob folder (`ROUTER_BLOB_DIR=/data/blobs`) for the
+  gateway, `router sessions`, the control plane, mining and replay, in place
+  of S3; the mirrors for mining; the gateway's spool; Postgres. The control
+  plane runs as root here, since it writes into fan-out folders the gateway
+  (root) may have made.
+- **Docker sandboxes:** the host's `/var/run/docker.sock` in the mining and
+  replay containers (sandboxes run beside them, and need no network: the
+  relay carries their calls), and `SANDBOX_PROVIDERS=docker` on the control
+  plane.
+- **One build:** the gateway's image (root `Dockerfile`), the control
+  plane's, and mining's, which takes `router` from the gateway's image
+  through a `service:gateway` build context (Compose 2.17+), so no image
+  needs to be in a registry. The root `.dockerignore` now leaves out
+  `.claude`, `control-plane` and `mining`, so worktrees and `node_modules`
+  stay out of the gateway's build context.
+- **The sandbox base image for this machine's architecture:**
+  `ghcr.io/tuneloop/sandbox:1` is amd64 only. Compose builds
+  `mining/sandbox-image` natively as `tuneloop-sandbox:local` and names it
+  the deployment's default (`SANDBOX_BASE_IMAGE`, on the control plane and
+  mining), so an organization sets no image of its own. The driver already
+  finds libfaketime under `aarch64-linux-gnu`.
+- **No `CONTROL_PLANE_ORIGIN`:** nothing in front rewrites Host, so
+  `localhost` and `127.0.0.1` both pass the CSRF check and get an Import
+  command that reaches the machine.
+
+Checked so far: `docker compose config`; mining's Docker tests
+(`test_e2e_docker.py`, `test_offline_docker.py`) on Docker Desktop, arm64;
+the mining build resolving the gateway's stages through its context. The
+first `docker compose up` is the user's, as a new user would do it.
+
+Left, in order:
+
+- **Onboarding in the UI:** sign up, a provider billed per token published
+  (a subscription can't serve the Mining key, which prep, the grader and the
+  judge call on), the sandbox setup (Docker, the mining model), which mints
+  the Mining key.
+- **Import from the host:** the Import tab's `npx` command; sessions and
+  repo bundles land in the shared blob folder, and the mining worker fills
+  the mirrors from them.
 - **Prep's first real Docker run:** session snapshot, harness layer,
   reference replay and decisions have run only in tests and the dry run, so
   expect fixes here.
 - **A small first study:** one or two imported sessions against two models.
-  It spends real money: the candidates, the simulated user, the grader and
-  the judge.
-- **The stacked PRs landed** (#196 to #202 and step 5's), with compose on top.
+  It spends real money: the candidates, the simulated user (the candidate
+  unless a study names one), the grader and the judge.
 - **Known gaps that may show:** an imported session's attachments don't
   reach its runs yet (attachments by hash, above), and Claude Code's stripped
   `cd <dir> &&` is undecided (step 1).
