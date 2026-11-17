@@ -259,6 +259,8 @@ def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
     class Provider:
         def start(self, image, *, network=False, limits=None, labels=None):
             assert (image, network) == ("session-image", False)
+            # AL-275: the Docker provider names the image it commits by its sandbox's kind.
+            assert labels == {"tuneloop.dev/org": "o", "tuneloop.dev/kind": "task-snapshot"}
             return box
 
     p = {
@@ -276,7 +278,7 @@ def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
         "user_home": "/Users/b",
         "needs": [],
     }
-    ran = snapshot.run(Provider(), "session-image", p, pack=b"PACK")
+    ran = snapshot.run(Provider(), "session-image", p, pack=b"PACK", labels={"tuneloop.dev/org": "o"})
     assert ran["ref"] == "task-image" and box.closed
     driver_runs = [i for i, c in enumerate(box.commands) if "driver.py" in c]
     assert len(driver_runs) == 2 and driver_runs[0] < box.commands.index("<snapshot>") < driver_runs[1]

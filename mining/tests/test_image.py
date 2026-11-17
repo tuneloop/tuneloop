@@ -186,6 +186,22 @@ def test_a_session_snapshot_lays_the_checkout_in_installs_and_snapshots(tmp_path
     assert json.loads(json.dumps(summary))["installs"]
 
 
+def test_a_session_snapshot_sandbox_says_what_it_makes(tmp_path):
+    """AL-275: the Docker provider names the image it commits by its sandbox's kind."""
+    m, c = mirror(tmp_path)
+
+    class Provider:
+        name = "recorded"
+        labels = []
+
+        def start(self, image_ref, *, network=False, limits=None, labels=None):
+            self.labels.append(labels)
+            return Recorded()
+
+    image.session_snapshot(Provider(), "base:1", start(m, c["m1"]), started=DAY(3), labels={"tuneloop.dev/org": "o"})
+    assert Provider.labels == [{"tuneloop.dev/org": "o", "tuneloop.dev/kind": "session-snapshot"}]
+
+
 def test_a_session_snapshot_holds_each_other_repo_the_session_used_at_its_own_path(tmp_path):
     """AL-223: the session's other mirrored repos are checkouts too, each at the session's path for it, installed and
     tagged `start` as the start's is. The start's installs run last, so its toolchain is the one left as the default."""

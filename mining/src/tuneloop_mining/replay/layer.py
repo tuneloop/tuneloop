@@ -12,6 +12,7 @@ cache, made with each provider's own snapshots.
 from __future__ import annotations
 
 from ..sandbox import Limits, Provider, SandboxError
+from ..sandbox.base import KIND
 from . import db, harness
 
 INSTALL_TIMEOUT_S = 900
@@ -46,9 +47,7 @@ def ensure(conn, provider: Provider, org_id: str, snapshot: dict) -> tuple[str, 
     if state != "mine":
         return state, got
     try:
-        ref = build(
-            provider, snapshot["ref"], labels={"tuneloop.dev/org": org_id, "tuneloop.dev/kind": "harness-layer"}
-        )
+        ref = build(provider, snapshot["ref"], labels={"tuneloop.dev/org": org_id, KIND: "harness-layer"})
     except SandboxError as e:
         db.finish_layer(conn, org_id, key, b, ref=None, error=str(e)[:500])
         return "failed", str(e)

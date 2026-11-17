@@ -35,7 +35,13 @@ class FakeContainer:
 
     def commit(self, **kw):
         self.commits.append(kw)
-        return SimpleNamespace(id="sha256:5a9")
+        image_id = "sha256:5a9c0ffee0123456789"
+
+        def tag(repository, tag=None):
+            self.fake.tags.append((image_id, repository, tag))
+            return True
+
+        return SimpleNamespace(id=image_id, tag=tag)
 
     def remove(self, force=False):
         assert force
@@ -50,7 +56,7 @@ class FakeDocker:
 
     def __init__(self):
         self.container = FakeContainer(self)
-        self.runs, self.timeouts, self.closed = [], [], 0
+        self.runs, self.timeouts, self.closed, self.tags = [], [], 0, []
         self.now, self.exec_takes = 100.0, 1.0
         self.exit_code, self.output = 0, (b"hi\n", None)
         self.archive, self.auto_removed, self.down = b"", False, False
@@ -161,10 +167,21 @@ def test_get_tar_is_relative_to_the_directory(provider, fake):
 
 def test_snapshot_commits_with_the_image_own_command(provider, fake):
     sb = provider.start("debian:12")
-    assert sb.snapshot() == "sha256:5a9"
+    assert sb.snapshot() == "sha256:5a9c0ffee0123456789"
     # Not sleep: a snapshot run elsewhere starts as its base image would.
     assert fake.container.commits == [{"conf": {"Entrypoint": None, "Cmd": ["bash"]}}]
     assert fake.container.removes == 0
+
+
+def test_a_snapshot_is_named_for_what_its_sandbox_makes(provider, fake):
+    """AL-275: an untagged commit is dangling, and `docker image prune` deletes it under the row that names it.
+    The tag is the image's own id, so it never moves to a later image and leaves this one dangling."""
+    labels = {"tuneloop.dev/org": "o", "tuneloop.dev/kind": "harness-layer"}
+    ref = provider.start("debian:12", labels=labels).snapshot()
+    assert fake.tags == [(ref, "tuneloop-harness-layer", "5a9c0ffee012")]
+
+    provider.start("debian:12").snapshot()
+    assert fake.tags[-1][1:] == ("tuneloop-snapshot", "5a9c0ffee012"), "a sandbox that says nothing still gets a name"
 
 
 def test_close_is_safe_twice_and_after_auto_removal(provider, fake):
@@ -222,6 +239,24 @@ def test_round_trip_on_a_real_daemon(real):
         if again:
             again.close()
             docker.from_env().images.remove(image, force=True)
+
+
+@pytest.mark.docker
+def test_a_snapshot_on_a_real_daemon_is_named_and_labelled_so_a_prune_leaves_it(real):
+    labels = {"tuneloop.dev/org": "o-test", "tuneloop.dev/kind": "session-snapshot"}
+    sb = real.start("debian:bookworm-slim", limits=Limits(cpu=1, memory_mb=512, timeout_s=300), labels=labels)
+    try:
+        image = sb.snapshot()
+    finally:
+        sb.close()
+    client = docker.from_env()
+    try:
+        got = client.images.get(image)
+        assert got.tags == [f"tuneloop-session-snapshot:{image.removeprefix('sha256:')[:12]}"]
+        assert labels.items() <= (got.labels or {}).items(), "found by organization and kind"
+        assert image not in {i.id for i in client.images.list(filters={"dangling": True})}
+    finally:
+        client.images.remove(image, force=True)
 
 
 def test_dockers_multiplexed_output_comes_back_as_stdout_alone():

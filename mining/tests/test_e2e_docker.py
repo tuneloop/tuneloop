@@ -13,6 +13,7 @@ import textwrap
 
 import pytest
 
+import sandbox_under_test as sut
 from tuneloop_mining import image, snapshot
 from tuneloop_mining.mirror import Mirrors
 from tuneloop_mining.plan import build_plan
@@ -45,6 +46,14 @@ def base_image():
     return BASE
 
 
+@pytest.fixture
+def made():
+    """The images a test commits, removed after it, children first: they are tagged, so no prune takes them."""
+    refs = []
+    yield refs
+    sut.remove(refs[::-1])
+
+
 def git(d, *a):
     env = {
         "GIT_AUTHOR_DATE": "1761700000 +0000",
@@ -59,7 +68,7 @@ def at(second):
     return f"2025-10-29T10:00:{second:02d}.000Z"
 
 
-def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path, base_image):
+def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path, base_image, made):
     from tuneloop_mining.sandbox import provider_for
 
     work = tmp_path / "work"
@@ -121,7 +130,9 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
     provider = provider_for("docker")
 
     session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000)
+    made.append(session_ref)
     ran = snapshot.run(provider, session_ref, p, image.needs_pack(start.mirror, p["needs"], have=[start.commit]))
+    made.append(ran["ref"])
     v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
     assert v["reference"]["patch"].count("+x = 11") == 1, v
 
@@ -141,7 +152,7 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
         box.close()
 
 
-def test_a_task_in_a_worktree_the_session_entered_has_its_reference_from_there(tmp_path, base_image):
+def test_a_task_in_a_worktree_the_session_entered_has_its_reference_from_there(tmp_path, base_image, made):
     """EnterWorktree under an ignored `.claude/`, as Claude Code makes them:
     the work is the worktree's, and the main checkout never sees it."""
     from tuneloop_mining.sandbox import provider_for
@@ -206,7 +217,9 @@ def test_a_task_in_a_worktree_the_session_entered_has_its_reference_from_there(t
     provider = provider_for("docker")
 
     session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000)
+    made.append(session_ref)
     ran = snapshot.run(provider, session_ref, p)
+    made.append(ran["ref"])
     v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
     assert json.loads(ran["task"]["task.json"])["checkout"] == wt
     assert v["status"] == "ok" and "+x = 2" in v["reference"]["patch"], v
@@ -219,7 +232,7 @@ def test_a_task_in_a_worktree_the_session_entered_has_its_reference_from_there(t
         box.close()
 
 
-def test_a_whole_sessions_reference_is_what_its_calls_changed_where_they_made_it(tmp_path, base_image):
+def test_a_whole_sessions_reference_is_what_its_calls_changed_where_they_made_it(tmp_path, base_image, made):
     """A study's session prep (`study/prep.py`): its whole main thread replayed from the session snapshot. Its
     first turn edits the checkout; its second makes a worktree with a command and edits there. The reference keeps
     both, a patch per checkout labelled by where it is and what it was diffed from, and nothing is flagged."""
@@ -282,6 +295,7 @@ def test_a_whole_sessions_reference_is_what_its_calls_changed_where_they_made_it
     start = resolve(doc, Mirrors(tmp_path / "m", "o1"), started=1761730000)
     provider = provider_for("docker")
     session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000)
+    made.append(session_ref)
     blobs = LocalBlobs(tmp_path / "blobs")
 
     got = prep.reference(
@@ -299,7 +313,7 @@ def test_a_whole_sessions_reference_is_what_its_calls_changed_where_they_made_it
 
 
 @pytest.mark.parametrize("wt", ["/home/dev/router-b", "/home/dev/router/.claude/worktrees/b"])
-def test_a_session_that_worked_in_a_worktree_made_before_it_has_its_reference_there(tmp_path, base_image, wt):
+def test_a_session_that_worked_in_a_worktree_made_before_it_has_its_reference_there(tmp_path, base_image, wt, made):
     """AL-230, 26abd7a1 (PR #141): the session started in the main checkout and worked in a sibling worktree an
     earlier session made, on branch `b` (the main checkout's `git worktree list` says so); or in one inside the main
     checkout, as Claude Code makes them, which this repo doesn't ignore. The snapshot has it, made from the start's
@@ -365,6 +379,7 @@ def test_a_session_that_worked_in_a_worktree_made_before_it_has_its_reference_th
     assert [(c.path, c.branch, c.commit, c.worktree) for c in found.checkouts] == [(wt, "b", on_b, True)]
     provider = provider_for("docker")
     session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000, others=found.checkouts)
+    made.append(session_ref)
     blobs = LocalBlobs(tmp_path / "blobs")
 
     got = prep.reference(
