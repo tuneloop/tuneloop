@@ -28,11 +28,9 @@ x-database: &database
 x-config-key: &config-key
   TUNELOOP_CONFIG_KEY: ${TUNELOOP_CONFIG_KEY:?set TUNELOOP_CONFIG_KEY in .env, e.g. openssl rand -hex 32}
 
-# The gateway's image: the gateway, and the `router` CLI beside it.
-x-router-build: &router-build
-  context: .
-  dockerfile: Dockerfile
-
+# Each image is built by one service and only named by the others that run
+# it. Services that build the same tag race to save it at the end, and on
+# Docker's containerd image store the losers fail with `already exists`.
 services:
   postgres:
     image: postgres:16
@@ -64,7 +62,6 @@ services:
   # restart leaves it exited: the schema is already in the volume.
   migrate:
     image: tuneloop-router:local
-    build: *router-build
     entrypoint: ["router", "migrate"]
     environment:
       <<: *database
@@ -74,7 +71,8 @@ services:
 
   gateway:
     image: tuneloop-router:local
-    build: *router-build
+    # The gateway, and the `router` CLI beside it.
+    build: .
     environment:
       <<: [*database, *config-key]
       ROUTER_BIND: 0.0.0.0:4318
@@ -96,7 +94,6 @@ services:
   # session as rebuilt from what the gateway captured.
   sessions:
     image: tuneloop-router:local
-    build: *router-build
     entrypoint: ["router", "sessions"]
     environment:
       <<: *database
@@ -110,7 +107,6 @@ services:
 
   control-plane-migrate:
     image: tuneloop-control-plane:local
-    build: control-plane
     entrypoint: ["node", "apps/server/dist/migrate-cli.js"]
     environment:
       <<: *database
@@ -161,7 +157,7 @@ services:
   # prep. Sandboxes are containers on this machine's daemon, through its socket.
   mining:
     image: tuneloop-mining:local
-    build: &mining-build
+    build:
       context: mining
       # The `router` binary comes from the gateway's image, built above.
       args:
@@ -193,7 +189,6 @@ services:
   # to this container, which sends them to the gateway.
   replay:
     image: tuneloop-mining:local
-    build: *mining-build
     command: ["replay", "--parallel", "2"]
     environment:
       <<: [*database, *config-key]
