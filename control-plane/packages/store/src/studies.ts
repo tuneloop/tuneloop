@@ -113,6 +113,8 @@ export interface StudySession {
   /** Its prep (the session snapshot and what its runs read): queued until the mining service takes it up. */
   prep: 'queued' | 'running' | 'ok' | 'failed'
   prepError: string | null
+  /** The step its prep is on, while it runs (AL-274); null otherwise. */
+  prepProgress: StudyPrepProgress | null
   /**
    * What its prep's reference holds, as the study page marks it: how many checkouts its calls changed and files
    * across them, why it is empty, and its flags. Null until a prep that made one.
@@ -125,6 +127,19 @@ export interface StudySession {
   } | null
   /** Each config's run, by config id. */
   runs: Record<string, StudyRunSummary>
+}
+
+/**
+ * The step a running prep is on, as its worker last wrote it (`study/prep.py` `Steps`): as each step starts, and
+ * every 30 seconds after whether or not it changed, so an `at` gone stale says the worker has stopped.
+ */
+export interface StudyPrepProgress {
+  /** snapshot, classify, draft, reference or decisions. */
+  step: string
+  /** When the step began. */
+  since: string | null
+  /** When the worker wrote it. */
+  at: string
 }
 
 /**
@@ -206,8 +221,6 @@ export interface StudyRunSummary {
   seconds: number | null
   /** The candidate's calls, the simulated user's and environment agent's together, and the grader's. */
   costs: { agent: number; support: number; grade: number }
-  /** How many times the harness ran: the first message, then each the simulated user sent. */
-  agentRuns: number
   /** Its grade (`study/grade.py`); null when it has none yet, or its grader gave no answer. */
   score: number | null
   verdict: string | null
@@ -859,7 +872,7 @@ export async function listStudies(db: DB, orgId: string): Promise<StudyListItem[
  * older version's while the new one waits.
  */
 const LATEST_PREP = `LEFT JOIN LATERAL (
-           SELECT status, error, reference FROM session_prep sp
+           SELECT status, error, reference, progress, progress_at FROM session_prep sp
             WHERE sp.org_id = x.org_id AND sp.session_id = x.session_id
             ORDER BY sp.version DESC LIMIT 1
          ) p ON true`
@@ -902,13 +915,18 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       touched: number | null
       prep: StudySession['prep']
       prepError: string | null
+      prepProgress: Record<string, unknown> | null
+      prepProgressAt: Date | null
       reference: StudySession['reference']
     }>(
-      // Its flags without their detail, which the session's own page reads.
+      // Its flags without their detail, which the session's own page reads. Its prep's progress only while the
+      // prep runs: what an ended one last wrote is left in its row.
       `SELECT x.session_id AS "sessionId", ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
               s.source AS harness, s.repo,
               s.started_at AS "startedAt", x.chosen, x.turns, x.touched,
               coalesce(p.status, 'queued') AS prep, p.error AS "prepError",
+              CASE WHEN p.status = 'running' THEN p.progress END AS "prepProgress",
+              p.progress_at AS "prepProgressAt",
               CASE WHEN p.reference IS NOT NULL THEN jsonb_build_object(
                 'checkouts', jsonb_array_length(coalesce(p.reference -> 'patches', '[]')),
                 'files', (SELECT coalesce(sum(jsonb_array_length(coalesce(c -> 'files', '[]'))), 0)::int
@@ -991,10 +1009,11 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     finishedAt: iso(row.finishedAt),
     createdBy: row.createdBy,
     configs: configs.map((c) => ({ ...c, servedAs: c.model ?? c.servedAs ?? '' })),
-    sessions: sessions.map((s) => ({
+    sessions: sessions.map(({ prepProgressAt, ...s }) => ({
       ...s,
       harness: s.harness ?? 'unknown',
       startedAt: iso(s.startedAt),
+      prepProgress: prepProgressOf(s.prepProgress, prepProgressAt),
       runs: byRun.get(s.sessionId) ?? {},
     })),
     sessionsLabelled: counts.reduce((n, c) => n + c.n, 0),
@@ -1037,7 +1056,6 @@ interface RunSummaryRow {
   agent: string | number | null
   support: string | number | null
   grade: string | number | null
-  agentRuns: number
   score: number | null
   verdict: string | null
   reusedFrom?: StudyRunSummary['reusedFrom']
@@ -1049,8 +1067,6 @@ interface RunSummaryRow {
  *  run last wrote is left in its row. */
 const RUN_SUMMARY = `r.id, r.status, r.stopped_reason AS "stoppedReason", r.error, r.seconds,
   r.agent_cost_usd AS agent, r.replay_cost_usd AS support, r.grade_cost_usd AS grade, r.score, r.verdict,
-  coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(r.detail -> 'runs') = 'array' THEN r.detail -> 'runs' END), 0)
-    AS "agentRuns",
   CASE WHEN r.status = 'running' THEN r.progress END AS progress, r.progress_at AS "progressAt"`
 
 /**
@@ -1075,7 +1091,6 @@ function runSummary(r: RunSummaryRow): StudyRunSummary {
     reason: r.status === 'error' ? (r.error ?? r.stoppedReason) : r.stoppedReason,
     seconds: num(r.seconds),
     costs: { agent: Number(r.agent ?? 0), support: Number(r.support ?? 0), grade: Number(r.grade ?? 0) },
-    agentRuns: r.agentRuns,
     score: r.score === null ? null : Number(r.score),
     verdict: r.verdict,
     reusedFrom: r.reusedFrom ?? null,
@@ -1087,7 +1102,6 @@ function runSummary(r: RunSummaryRow): StudyRunSummary {
 function progressOf(p: Record<string, unknown> | null, at: Date | null): StudyRunProgress | null {
   if (!p || !at) return null
   const n = (x: unknown) => (typeof x === 'number' ? x : null)
-  const time = (x: unknown) => (typeof x === 'number' ? new Date(x * 1000).toISOString() : null)
   return {
     phase: typeof p.phase === 'string' ? p.phase : 'setup',
     agentRun: n(p.agent_run),
@@ -1096,6 +1110,19 @@ function progressOf(p: Record<string, unknown> | null, at: Date | null): StudyRu
     calls: n(p.calls),
     lastCallAt: time(p.last_call_at),
     answers: n(p.answers) ?? 0,
+    since: time(p.since),
+    at: new Date(at).toISOString(),
+  }
+}
+
+/** A time the worker wrote, in its clock's seconds. */
+const time = (x: unknown) => (typeof x === 'number' ? new Date(x * 1000).toISOString() : null)
+
+/** The prep worker's snapshot (`study/prep.py` `Steps`). */
+function prepProgressOf(p: Record<string, unknown> | null, at: Date | null): StudyPrepProgress | null {
+  if (!p || !at) return null
+  return {
+    step: typeof p.step === 'string' ? p.step : 'snapshot',
     since: time(p.since),
     at: new Date(at).toISOString(),
   }

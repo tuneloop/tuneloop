@@ -30,7 +30,17 @@ import {
   th,
   transient,
 } from '../benchmarks/parts'
-import { Fact, RunProgress, StudyStatusBadge, flagName, live, ruleText, runTone, shortModel } from './parts'
+import {
+  Fact,
+  PrepProgress,
+  RunProgress,
+  StudyStatusBadge,
+  flagName,
+  live,
+  ruleText,
+  runTone,
+  shortModel,
+} from './parts'
 import { againstBaseline, studyView, type AgainstBaseline } from './results'
 
 const DROPPED: Record<string, string> = {
@@ -233,7 +243,7 @@ export function StudyPage({
                   <th className={th}>Repo</th>
                   <th className={th}>Started</th>
                   <th className={cn(th, 'text-right')}>Touched</th>
-                  <th className={th}>Prep</th>
+                  <th className={th}>Preparing</th>
                   <th className={th}>Reference</th>
                   {study.configs.map((c) => (
                     <th key={c.id} className={th} title={c.label}>
@@ -276,6 +286,7 @@ export function StudyPage({
                     </td>
                     <td className={td} title={s.prepError ?? undefined}>
                       <Pill tone={runTone(s.prep === 'failed' ? 'error' : s.prep)}>{s.prep}</Pill>
+                      {s.prepProgress ? <PrepProgress progress={s.prepProgress} /> : null}
                     </td>
                     <td className={td}>
                       <ReferenceMark reference={s.reference} />

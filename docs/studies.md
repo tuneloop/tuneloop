@@ -755,6 +755,34 @@ study runs write it; a replay cell has no `Progress` to write.
 The control plane reads `progress` only while the run is `running`. What an
 ended run last wrote stays in the row, unread.
 
+## A prep's progress
+
+A prep writes what came of it only when it ends, and one can take many
+minutes: a session snapshot, then mining-model calls with nothing to show
+for them. So while it runs, the mining worker says which step it is on
+(AL-274). `study/prep.py`'s `Steps` holds it. The steps, in order:
+
+- `snapshot`: the session snapshot, with placing its start and its other
+  repos in their mirrors;
+- `classify`: its calls classified (`outside.classify`);
+- `draft`: `draft.draft`, and the halves its runs read;
+- `reference`: the reference replay;
+- `decisions`: the decision list.
+
+**The worker's log** has a line as each step finishes, with how long it took
+("session prep o1 s1: reference replay took 150.0s"). A failure's line names
+the step it was in ("failed in the reference replay after 63.0s (…)").
+
+**The study page** reads the step from `session_prep.progress`
+(`{step, since}`, `since` being when the step began) and the time it was
+written from `progress_at` (migration 062). They are written as each step
+starts, then every `PROGRESS_S` (30 seconds) from a thread of its own, as a
+run's progress is, so a `progress_at` gone three minutes stale marks the prep
+quiet. A write is dropped once the claim is no longer the worker's
+(`note_prep_progress`). A write that fails is left for the next one and
+never becomes the prep's error. The control plane reads `progress` only while
+the prep is `running`. What an ended prep last wrote stays in the row, unread.
+
 ## Storage: migration 049
 
 Gateway ledger, as datasets and replay runs are: the control plane creates the
@@ -792,6 +820,8 @@ rows and the mining service works them. The migration is
   `study_configs.identity`.
 - **057** adds `study_sessions.chosen` and lets `studies.sessions_wanted` be
   0 ("Sessions chosen by hand").
+- **062** adds `session_prep.progress` and `progress_at` ("A prep's
+  progress").
 
 ## Control plane
 
@@ -839,13 +869,14 @@ Every query is scoped by organization. Making and cancelling a study need
     entry took;
   - its kept sessions, each with its title (its first prompt until one is
     written, "The session's title") and first prompt, harness, repo,
-    start, whether it was chosen by hand, turns, touched turns, its
-    reference in brief (checkouts changed,
+    start, whether it was chosen by hand, turns, touched turns, its prep's
+    status and error, and the step it is on while it runs ("A prep's
+    progress"), its reference in brief (checkouts changed,
     files across them, why it's empty, and each flag's kind and why; null
     until a prep makes one)
-    and its run under each config (id, status, why it stopped, time, agent
-    runs, its agent and support costs, and what it is doing while it runs:
-    "A run's progress");
+    and its run under each config (id, status, why it stopped, time, its
+    agent and support costs, and what it is doing while it runs: "A run's
+    progress");
   - how many sessions were dropped, and why;
   - the spend so far, and the re-estimate.
 - **`POST /api/studies/:id/cancel`** marks the study `cancelled`, cancels its
@@ -884,12 +915,25 @@ Every query is scoped by organization. Making and cancelling a study need
   - `ModelInput`.
 - **Polling:** pages poll while a study is live, as `DatasetList` does; a
   run's page, while the run is queued or running.
+- **What runs and preps say while they run** is in words a new user knows,
+  not ours (AL-274). The agent run is never named: "agent run 3" reads as the
+  whole session run three times over, so a run says the session's message
+  the agent is on instead.
 - **A running run** says what it is doing (`pages/studies/progress.ts`), in
-  full on its page ("agent run 3 · message 2 of 7 · 42 calls, the last 8s ago ·
-  5 environment answers · 1h 12m in") and on the session page in place of why
-  it stopped, and in short beneath its status on the study page ("run 3 · 42
-  calls"). Its worker unheard from for three minutes adds, in the warning's
-  colour, "no word from its worker for 12m 00s" ("quiet 12m 00s" in short).
+  full on its page ("Running agent on message 2 of 7 · 42 model calls, the
+  last 8s ago · 5 commands answered from the original session · 1h 12m so
+  far") and on the session page in place of why it stopped, and in short
+  beneath its status on the study page ("on message 2 of 7 · 42 model
+  calls", the full line on hover). Its worker unheard from for three minutes
+  adds, in the warning's colour, "No update for 12m 00s: the run may have
+  stopped." ("no update for 12m 00s" in short).
+- **A running prep** says the step it is on and how long it has been on it,
+  beneath its status in the study page's Preparing column: "setting up the
+  repo", "checking commands run", "writing the script", "building the
+  reference" or "listing decisions made", with "· 2m 10s". On hover it says
+  what the step does and why ("Building the reference every run is graded
+  against: …. On this step for 2m 10s."). Its worker unheard from for three
+  minutes adds "no update for 12m 00s".
 
 **Studies list.** Columns: Name; Rule (`planning: opus | sol · implement:
 deepseek`); Baseline (Base routing, or the model); Configs; Sessions,
@@ -972,8 +1016,9 @@ prep and run starts a sandbox from it.
   patch: its checkout, branch, what it was diffed from, files and landed
   share, the files no commit holds, and the diff (`DiffView`). Or why there
   is none.
-- **Runs:** a row per config, the baseline first: status, why it stopped,
-  agent runs, time, and agent and support costs. A row opens its run.
+- **Runs:** a row per config, the baseline first: status, why it stopped
+  (or, while it runs, what it is doing), time, and agent and support costs.
+  A row opens its run.
 
 **Run page,** opened from a run's status on the study page or a row on the
 session page. It is a task replay's result page, and shares its sections
@@ -981,13 +1026,15 @@ session page. It is a task replay's result page, and shares its sections
 AL-212, in `grade-parts.tsx`):
 
 - **Header:** the config, its status, harness, repo and served id; tiles for
-  time, agent runs, and agent and support costs; why it stopped.
+  time, messages sent to the agent (answers to its questions included), and
+  agent and support costs; why it stopped.
 - **Replay:** the candidate's transcript as one timeline, with each of the
   simulated user's decisions (send, rewrite, skip, answer, blocked, end) and the
-  environment agent's answers in place.
+  environment agent's answers in place. Its subtitle counts the messages
+  sent, then what was skipped and played back.
 - **Changes:** the candidate's patch.
-- **Runs and settings:** each agent run's time, API calls and reply, and the
-  run's settings.
+- **Settings:** the run's settings. The page names no agent run (AL-274):
+  the task replay's per-run table is left out.
 
 ## Order of work
 
