@@ -8,6 +8,7 @@ fakes. Slow: the layer installs every harness from npm, and the base image runs
 under emulation on an arm64 host. So it runs only with `--slow`: nightly in CI
 (`.github/workflows/nightly.yml`), not on every pull request."""
 
+import dataclasses
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -276,24 +277,23 @@ def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_netw
         "update org_sandbox set provider = %s, modal_token_id = %s, modal_token_secret = %s",
         (provider.name, *(("cli", '{"sealed": true}') if provider.name == "modal" else (None, None))),
     )
+    cells = [first]
     for h in ("opencode", "pi"):
         conn.execute(
-            "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by) "
-            "select org_id, %s, dataset_id, label, %s, models, settings, cells, created_by from replay_runs "
-            "where id = 'run_1'",
+            "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, status, "
+            "created_by) select org_id, %s, dataset_id, label, %s, models, settings, cells, status, created_by "
+            "from replay_runs where id = 'run_1'",
             (f"run_{h}", h),
         )
         conn.execute(
-            "insert into replay_cells (org_id, id, run_id, task_id, model, harness) "
-            "values ('o1', %s, %s, 'tr-1', 'bedrock/claude-sonnet-5-5', %s)",
+            "insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, attempts, claimed_at) "
+            "values ('o1', %s, %s, 'tr-1', 'bedrock/claude-sonnet-5-5', %s, 'running', 1, now())",
             (f"cell_{h}", f"run_{h}", h),
         )
+        cells.append(dataclasses.replace(first, id=f"cell_{h}", run_id=f"run_{h}", harness=h))
     try:
-        claimed = first
-        for h in ("codex", "opencode", "pi"):
-            assert claimed is not None and claimed.harness == h, claimed
+        for claimed in cells:
             _replay_in(conn, gateway, provider, blobs, claimed)
-            claimed = db.claim_cell(conn)
     finally:
         sut.remove([r for (r,) in conn.execute("select ref from replay_images where ref is not null")] + [image])
 

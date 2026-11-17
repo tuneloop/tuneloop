@@ -1,7 +1,7 @@
 # The mining service
 
 What the mining service (`mining/`, [`mining.yaml`](mining.yaml); design in
-`docs/session-analytics.md`, E5–E7) needs once, before `deploy/deploy.sh` can
+`docs/studies.md`) needs once, before `deploy/deploy.sh` can
 build and roll it. Every deploy after that builds its image on the router image
 of the same commit and rolls it after the gateway.
 
@@ -20,7 +20,7 @@ aws ecr create-repository --repository-name tuneloop-mining --region <region>
 ## 2. The service account
 
 The mining service reads session documents from the blob store and writes
-frozen tasks to it, so its ServiceAccount, `tuneloop/mining`, needs the same
+each session's prep to it, so its ServiceAccount, `tuneloop/mining`, needs the same
 S3 access as the gateway's: Get, Put, Head and List on the blobs bucket.
 With eksctl and IRSA, attach the gateway's policy:
 
@@ -44,7 +44,7 @@ The pod reads `DATABASE_URL`, `TUNELOOP_CONFIG_KEY` and `BLOB_S3_BUCKET` from
 Sandboxes start from ours, `ghcr.io/tuneloop/sandbox:<n>`, which is public:
 nothing to set up. A deployment that mirrors it, or starts from another,
 names it in `SANDBOX_BASE_IMAGE` on both the mining Deployment and the control
-plane (which shows it on the Benchmarks tab). It must be public too, since an
+plane (which shows it on the Session Replay tab). It must be public too, since an
 organization keeps a registry secret only for an image of its own.
 
 A tag is never pushed twice: the image reference is part of every session
@@ -56,11 +56,11 @@ snapshotted again from it.
 Snapshots check repos out from mirrors the service keeps, cloned with the
 organization's GitHub App. An owner or admin registers it in the control
 plane's Settings for their GitHub organization, then installs it on the repos
-to mine.
+to replay.
 
 ## 5. The sandbox setup, per organization
 
-On the Benchmarks tab, an owner or admin chooses:
+On the Session Replay tab, an owner or admin chooses:
 
 - **Where sandboxes run.** Modal, with a token from their own Modal workspace
   (Settings → API Tokens). The token's secret is sealed under the organization
@@ -94,7 +94,7 @@ On the Benchmarks tab, an owner or admin chooses:
   `AWS_ROLE_ARN` with `AWS_REGION` (Modal's OIDC) works in place of the keys;
   `SERVICE_ACCOUNT_JSON` is Google Artifact Registry's, and
   `REGISTRY_USERNAME` with `REGISTRY_PASSWORD` any other registry's.
-- **How many sandboxes at once**, across all its datasets.
+- **How many sandboxes at once**, across all its studies.
 - **The mining model**, one its published configuration serves on a
   credential of its own. Saving mints a "Mining" key for the admin who saved,
   and mining's calls show on Usage under it.
@@ -121,8 +121,8 @@ it.
 ## Deploys
 
 `deploy.sh` restarts the mining service only when it is idle. A restart
-strands each task in progress until its claim's lease lapses (up to four hours
-for a snapshot), so the script first asks the running pod
+strands each claim in progress until its lease lapses (up to four hours for a
+session's prep), so the script first asks the running pod
 (`python -m tuneloop_mining busy`). A busy one keeps its previous image, and
 the script ends by saying so. Roll it once it's idle:
 
@@ -133,51 +133,50 @@ deploy/deploy.sh --only mining --skip-build
 `--only mining` alone rebuilds the mining image on the router image already in
 ECR (`:latest`), for a change to `mining/` only.
 
-## Task replay
+## Replay
 
-Task replay's worker ([`replay.yaml`](replay.yaml); design in
-`docs/task-replay.md`) runs the cells of the runs started from a dataset's
-"Run models": a frozen task replayed by a candidate model in Claude Code,
-Codex, opencode or pi, graded, then judged against the other models on the
-same tasks and rated. It is the mining image in a Deployment of its own, with
-the same ServiceAccount, so it needs nothing beyond sections 1, 2 and 5:
+The replay worker ([`replay.yaml`](replay.yaml); design in `docs/studies.md`)
+runs a study's session runs: a kept session replayed under each config in its
+own harness (Claude Code, Codex, opencode or pi), graded, then judged against
+the other configs on the same sessions and rated. It is the mining image in a
+Deployment of its own, with the same ServiceAccount, so it needs nothing
+beyond sections 1, 2 and 5:
 
-- **Sandboxes on Modal** (or Docker). A cell's sandbox has no network: the
+- **Sandboxes on Modal** (or Docker). A run's sandbox has no network: the
   harness's calls come back over the provider's exec stream to the worker,
   which sends them to the gateway on the organization's Mining key. Kubernetes
   sandboxes have no such stream yet, so an organization on them can't run
-  models.
+  studies.
 - **The worker reaches the gateway's Service and Modal's API.** Nothing has to
   reach the sandbox, and the sandbox reaches nothing.
-- **The models**, picked per run from those the organization's published
+- **The models**, picked per study from those the organization's published
   configuration serves. The grader, simulated user and environment agent
-  default to the mining model, and the judges to the Benchmarks tab's judge
+  default to the mining model, and the judges to the Session Replay tab's judge
   panel (the mining model when none is chosen). All are asked on the Mining
   key and show on Usage under it, marked `x-tuneloop-synthetic: replay` so
   they are never mined.
-- **The sandbox cap** on the Benchmarks tab counts mining's sandboxes and
-  replay's together: snapshots, verifications, harness layers, cells and
-  judgments.
+- **The sandbox cap** on the Session Replay tab counts mining's sandboxes and
+  replay's together: session preps, harness layers, runs and judgments.
 
-The first cell of a task makes its harness layer: a sandbox from the task's
-snapshot, with network, that installs every harness at its pinned version and
-is snapshotted, once per task and harness bundle. Every later cell of that task
-starts from it.
+The first run of a session makes its harness layer: a sandbox from the
+session's snapshot, with network, that installs every harness at its pinned
+version and is snapshotted, once per session and harness bundle. Every later
+run of that session starts from it.
 
 `deploy.sh` rolls the worker after the gateway, whose migrations make its
 tables and whose model listing carries each model's window, and only while it
 holds nothing: it asks `python -m tuneloop_mining busy --replay`, as it asks
-mining. A busy one keeps its image (a cell runs for up to three hours, and a
-restart loses what it spent); roll it once it's idle:
+mining. A busy one keeps its image (a run goes for hours, and a restart loses
+what it spent); roll it once it's idle:
 
 ```bash
 deploy/deploy.sh --only replay --skip-build
 ```
 
-## The first datasets
+## The first studies
 
-Mining starts from rebuilt sessions. A release that bumps the session parser
-(`PARSE_VERSION`) rebuilds every session once, oldest first, so a dataset of
+Studies start from rebuilt sessions. A release that bumps the session parser
+(`PARSE_VERSION`) rebuilds every session once, oldest first, so a study of
 recent sessions waits for the whole backlog. The sessions worker is
 I/O-bound and safe to run several of; scale it up for the backlog, and back
 to one after (`deploy.sh` resets it too):

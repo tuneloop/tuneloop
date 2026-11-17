@@ -72,7 +72,7 @@ returning s.org_id, s.id, s.base_draft_id, s.baseline_model, s.sessions_wanted, 
 def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: int = PICK_ATTEMPTS) -> Study | None:
     """The oldest study still picking sessions, claimed. A study whose last
     attempt stopped without saying how it ended has nothing left to claim it
-    with, and is failed here, as a dataset is."""
+    with, and is failed here."""
     conn.execute(
         "update studies set status = 'failed', claimed_at = null, finished_at = now(), "
         "error = 'the last of its ' || attempts || ' attempts to pick sessions stopped without finishing' "
@@ -398,7 +398,7 @@ def claim_prep(conn, version: int, lease_s: float = mining_db.LEASE_PREP_S, cap:
     with mining_db.claiming(conn):
         row = conn.execute(
             _CLAIM_PREP,
-            {"version": version, "lease": lease_s, "cap": cap, "verify_lease": mining_db.LEASE_VERIFY_S},
+            {"version": version, "lease": lease_s, "cap": cap},
         ).fetchone()
     return PrepJob(*row) if row else None
 

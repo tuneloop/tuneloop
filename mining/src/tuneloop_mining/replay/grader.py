@@ -376,7 +376,7 @@ def command(
     timeout: int = TIMEOUT_S,
 ) -> str:
     """One read-only Claude Code run over `folder`, answering in the shape of `folder`/schema.json: the grader's, and
-    the pairwise judge's (`pairwise.run`)."""
+    a study's pairwise judge's (`study/judge.py`)."""
     q = shlex.quote
     return (
         f"mkdir -p {folder}/.claude && cd {folder} && timeout -k 10 {timeout} claude -p {q(prompt)} "

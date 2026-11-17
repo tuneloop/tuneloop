@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is n
 
 def kept_in_a_study(conn, commit, doc=None):  # noqa: F811
     """Session s1 kept by a live study, with its document, its turns' requests and a mining model chosen."""
-    seed(conn, sessions=())
+    seed(conn)
     conn.execute("insert into organizations (id, name, slug) values ('o1', 'o1', 'o1')")
     conn.execute(
         "insert into api_keys (id, org_id, user_id, name, prefix, hash) values ('k1', 'o1', 'u', 'm', 'p', 'h')"
@@ -117,7 +117,7 @@ def prep_one(conn, root, tmp_path, box, model=None, replay=None):  # noqa: F811
         LocalBlobs(tmp_path / "blobs"),
         ConfigKey.from_hex(KEY_HEX),
         provider_of=lambda setup, key: Provider(box, replay),
-        model_of=lambda setup, key, settings, dataset: model or ScriptedModel(NO_DECISIONS),
+        model_of=lambda setup, key, settings: model or ScriptedModel(NO_DECISIONS),
     )
 
 

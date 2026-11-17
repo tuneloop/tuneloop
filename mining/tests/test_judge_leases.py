@@ -1,9 +1,8 @@
-"""Comparison ownership through slow harness layers, sandbox startup and pair preparation, for both queues."""
+"""A study comparison's ownership through slow harness layers, sandbox startup and pair preparation."""
 
 import psycopg
 import pytest
 
-import test_replay_judging as replay
 import test_study_judging as study
 from test_replay_cell import URL, Blobs, conn  # noqa: F401
 from tuneloop_mining.replay import db as replay_db
@@ -11,16 +10,11 @@ from tuneloop_mining.replay import db as replay_db
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 
-@pytest.fixture(params=("replay", "study"))
-def comparison(request, conn):
+@pytest.fixture
+def comparison(conn):
     blobs = Blobs()
-    if request.param == "replay":
-        kept = replay.seed(conn, blobs, tasks=("tr-1",))
-        replay.run_with(conn, "run_1", [replay.OPUS, replay.SONNET], ["tr-1"], kept, {})
-        module, judge, table = replay, replay.Judge(), "replay_comparisons"
-    else:
-        study.seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",))
-        module, judge, table = study, study.SessionJudge(), "study_comparisons"
+    study.seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    module, judge, table = study, study.SessionJudge(), "study_comparisons"
     module.judging.close(conn, boot=20)
     claimed = module.db.claim_comparison(conn)
     assert claimed is not None

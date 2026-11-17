@@ -1,10 +1,10 @@
-"""A study's judging, and what comes of it (docs/session-grading.md, "The pairwise judge"): task replay's
-(`replay/judging.py`), with a study's configs as the sides and its sessions as the tasks.
+"""A study's judging, and what comes of it (docs/session-grading.md, "The pairwise judge"), with a study's configs
+as the sides and its sessions as the tasks.
 
   queue   when a study's runs have all ended: every two configs' graded runs of each session, the baseline's
           included, not yet compared under this judge version, each with its A and B and its judge drawn per pair
           (`pairwise.assign`, `pairwise.judge_of`); the study is judging
-  judge   a comparison, claimed as a replay's is: Claude Code on the judge's model in a sandbox started from the
+  judge   a comparison, claimed with a lease: Claude Code on the judge's model in a sandbox started from the
           session's harness layer, the one its runs used, with no network, its calls through the relay as
           `<comparison>/judge` (`judge.run`)
   rate    when a judging study has no comparison left: one pool, `study:<id>`, overall only (a session has no
@@ -19,13 +19,20 @@ from collections import defaultdict
 from .. import db as mining_db
 from ..replay import cell as cell_mod
 from ..replay import db as replay_db
-from ..replay import harness, layer, pairwise, relay, routing
-from ..replay.judging import panel_of
+from ..replay import harness, layer, pairwise, relay
 from ..replay.task import ReplayTask
 from ..sandbox import Limits, Provider, SandboxError
 from . import db, grade, judge, prep
 
 SANDBOX_S = replay_db.JUDGE_SANDBOX_S
+BOOT = 1000  # bootstrap resamples behind each rating's interval (`pairwise.rated`)
+
+
+def panel_of(setup: mining_db.Setup | None) -> list[str]:
+    """The organization's judge panel; the mining model alone when it has none."""
+    if setup and setup.judges:
+        return list(setup.judges)
+    return [setup.mining_model] if setup and setup.mining_model else []
 
 
 def pool(study_id: str) -> str:
@@ -85,7 +92,7 @@ def queue(conn, st: db.Judged) -> int:
     return queued
 
 
-def rate(conn, st: db.Judged, boot: int = routing.BOOT) -> None:
+def rate(conn, st: db.Judged, boot: int = BOOT) -> None:
     """The study's ratings: its comparisons and its runs' own grades, one pool, the baseline at 1000."""
     panel = panel_of(mining_db.setup(conn, st.org_id))
     js, runs = db.judgments(conn, st.org_id, st.id), db.graded_runs(conn, st.org_id, st.id)
@@ -93,7 +100,7 @@ def rate(conn, st: db.Judged, boot: int = routing.BOOT) -> None:
     replay_db.save_ratings(conn, st.org_id, pool(st.id), rows)
 
 
-def close(conn, version: int = prep.VERSION, boot: int = routing.BOOT) -> dict[str, list[tuple[str, str]]]:
+def close(conn, version: int = prep.VERSION, boot: int = BOOT) -> dict[str, list[tuple[str, str]]]:
     """Move studies along: those whose runs have all ended to judging, their comparisons queued; those judging with
     none left to done, rated. Each move is claimed by the update that makes it, so the worker's threads never queue
     or rate a study twice. {judging: [(org, study)], done: [(org, study)]}.

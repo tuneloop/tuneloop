@@ -102,28 +102,3 @@ def test_two_projects_each_run_their_own_suite_and_are_gated_on_their_own_baseli
         base = tests_check.evaluate_fail_on_base(trial)
         assert (base["outcome"], base["score"]) == ("real", 1.0), base
     assert "return 3" in _must(box, f"cat {HOME}/a/lib.py"), "the candidate's source is put back for the grader"
-
-
-def test_the_verifier_drops_a_command_that_needs_a_service_or_runs_too_long_and_keeps_one_that_ran(box):
-    from tuneloop_mining import verify_agent
-
-    root = "/work/named"
-    box.put(f"{root}/web/README", b"x\n")
-    case = "<testsuites><testsuite><testcase classname='t' name='a'/></testsuite></testsuites>"
-    named = [
-        {"workdir": "web", "command": f'printf "{case}" > "$TR_JUNIT"', "why": "a suite that writes JUnit"},
-        {
-            "workdir": "",
-            "command": "python3 -c \"import socket; socket.create_connection(('127.0.0.1', 5432), timeout=2)\"",
-            "why": "a suite that needs Postgres",
-        },
-        {"workdir": "", "command": "sleep 30", "why": "a suite too slow for the limit"},
-    ]
-    kept, dropped = verify_agent.run_tests(box, named, root, test_s=3)
-    assert [(t["workdir"], t["run"]["source"], t["run"]["passed"]) for t in kept] == [("web", "junit", 1)]
-    assert [t["reason"] for t in dropped] == [
-        "it exited 1 at the task's start, with no per-test report",
-        "it took longer than 3 seconds",
-    ]
-    assert "Connection refused" in dropped[0]["log"], "what it printed says why"
-    assert _must(box, f"ls -A {root}").split() == ["web"], "the runs happened in a copy"

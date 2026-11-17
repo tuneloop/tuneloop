@@ -400,16 +400,16 @@ def seed(
         "environment": "bedrock/env",
     }
     conn.execute(
-        "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by) "
-        "values ('o1', 'run_1', 'd1', 'l', %s, '{bedrock/claude-sonnet-5-5}', %s, 1, 'u')",
+        "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, status, "
+        "created_by) values ('o1', 'run_1', 'd1', 'l', %s, '{bedrock/claude-sonnet-5-5}', %s, 1, 'running', 'u')",
         (harness_name, json.dumps(settings)),
     )
     conn.execute(
-        "insert into replay_cells (org_id, id, run_id, task_id, model, harness) "
-        "values ('o1', 'cell_1', 'run_1', 'tr-1', 'bedrock/claude-sonnet-5-5', %s)",
+        "insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, attempts, claimed_at) "
+        "values ('o1', 'cell_1', 'run_1', 'tr-1', 'bedrock/claude-sonnet-5-5', %s, 'running', 1, now())",
         (harness_name,),
     )
-    return db.claim_cell(conn)
+    return db.Cell("o1", "cell_1", "run_1", "tr-1", "bedrock/claude-sonnet-5-5", harness_name, 1, settings)
 
 
 def test_a_file_the_recordings_read_that_the_sandbox_lacks_is_there_as_a_stand_in(conn):
@@ -1306,7 +1306,7 @@ def test_a_cell_whose_start_cannot_be_recorded_is_an_error_and_the_candidate_nev
 
 
 def test_every_harness_a_run_may_name_has_an_adapter():
-    (migration,) = (Path(__file__).parents[2] / "migrations").glob("*_replay_runs.sql")
+    (migration,) = (Path(__file__).parents[2] / "migrations").glob("*_studies.sql")
     sql = migration.read_text()
     allowed = re.search(r"harness\s+text\s+not null check \(harness in \(([^)]*)\)\)", sql).group(1)
     assert {h.strip(" '") for h in allowed.split(",")} == set(harness.ADAPTERS)
@@ -1329,74 +1329,6 @@ def test_a_cell_waits_while_another_worker_makes_its_harness_layer(conn):
     )
     out = cell_mod.run(Harness(conn, blobs).context(), claimed)
     assert out.status == "waiting"
-
-
-from tuneloop_mining.replay import loop  # noqa: E402
-
-
-def outcome(status, **kw):
-    return cell_mod.Outcome(status, **kw)
-
-
-def test_a_cells_outcome_is_written_with_its_costs_as_the_gateway_priced_them(conn):
-    blobs = Blobs()
-    claimed = seed(conn, blobs)
-    conn.execute(
-        "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
-        "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
-        "cost_usd, record) values ('q1', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
-        "'gateway', 1, 1, 0.75, %s)",
-        (json.dumps({"request_headers": {"x-tuneloop-replay-cell": "cell_1/agent-1"}}),),
-    )
-    checks = [
-        {
-            "name": "grader:implement",
-            "kind": "judge",
-            "score": 0.9,
-            "weight": 3.0,
-            "passed": True,
-            "detail": "d",
-            "informational": False,
-        }
-    ]
-    line = loop.replay_one(
-        Harness(conn, blobs).context(),
-        claimed,
-        runner=lambda ctx, c: outcome(
-            "ok",
-            stopped_reason="the simulated user ended",
-            detail={"runs": [1]},
-            blobs={"transcript": "sha"},
-            score=0.9,
-            verdict="resolved",
-            checks=checks,
-        ),
-    )
-    assert "ok" in line
-    row = conn.execute(
-        "select status, stopped_reason, agent_cost_usd, detail, blobs, score, verdict, checks from replay_cells"
-    ).fetchone()
-    assert row[:3] == ("ok", "the simulated user ended", 0.75)
-    assert (row[3], row[4]) == ({"runs": [1]}, {"transcript": "sha"})
-    assert (round(row[5], 3), row[6], row[7]) == (0.9, "resolved", checks)
-    assert loop.close(conn, boot=10) == {"judging": [("o1", "run_1")], "done": [("o1", "run_1")], "rated": []}, (
-        "one model: nothing to judge, so rated and done at once"
-    )
-    assert conn.execute("select status from replay_runs").fetchone() == ("done",)
-
-
-def test_a_cell_waiting_on_its_layer_is_handed_back_and_one_that_crashed_is_an_error(conn):
-    blobs = Blobs()
-    claimed = seed(conn, blobs)
-    loop.replay_one(Harness(conn, blobs).context(), claimed, runner=lambda ctx, c: outcome("waiting", error="layer"))
-    assert conn.execute("select status, attempts from replay_cells").fetchone() == ("queued", 0)
-    again = db.claim_cell(conn)
-
-    def crash(ctx, c):
-        raise RuntimeError("boom")
-
-    loop.replay_one(Harness(conn, blobs).context(), again, runner=crash)
-    assert conn.execute("select status, error from replay_cells").fetchone() == ("error", "RuntimeError: boom")
 
 
 def test_a_cells_lease_outlives_its_sandbox():
