@@ -65,8 +65,10 @@ from ..start import Checkout, Others
 # stood after the calls before, so a `cd ..` from a worktree's subfolder no longer flags `unmirrored_repo`, and a
 # result that only quotes "Shell cwd was reset to" moves no shell in the reference (AL-244); 18: the instruction files
 # Claude Code loaded at the start (the user's CLAUDE.md, the auto-memory index), from the first request, which every
-# run lays in (AL-269).
-VERSION = 18
+# run lays in (AL-269); 19: a Claude Code line's `cd`s move the replay's shell only when the line exits 0 and is the
+# main thread's (also where the session's other repos are looked for), its zsh keeps `nomatch` on as Claude Code's
+# does (AL-273), and a relative EnterWorktree path goes from where the shell stands (AL-246).
+VERSION = 19
 
 
 def task_id(session_id: str) -> str:

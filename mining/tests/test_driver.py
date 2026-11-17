@@ -94,10 +94,12 @@ def sh(command, **more):
     return {"kind": "shell", "tool": "Bash", "command": command, "error": False, "timeout": 30, "result": "", **more}
 
 
-def run(drv, steps, cwd, checkouts=(), shell="/bin/bash", phase="before"):
+def run(drv, steps, cwd, checkouts=(), shell="/bin/bash", phase="before", zsh_options=None):
     """`steps` taken by run_steps from `cwd`, as main() takes them: (a log line per step, the shell's state after)."""
     p = plan(cwd, numbered(*steps), checkouts, phase)
-    state = {"cwd": p["cwd"], "home": p["home"], "shell": shell}
+    if zsh_options:
+        p["zsh_options"] = zsh_options
+    state = {**drv.start_state(p), "shell": shell}
     trees = drv.Trees([c["path"] for c in p["checkouts"] if not c.get("remove")])
     trees.changed()
     log = io.StringIO()
@@ -304,6 +306,54 @@ def test_the_shells_folder_carries_to_the_next_command_until_the_harness_resets_
     assert state["cwd"] == str(tmp_path)
 
 
+def test_a_line_whose_folder_is_kept_only_on_exit_0_moves_the_shell_only_when_it_exits_0(drv, tmp_path, shell):
+    """Claude Code reads its shell's folder back only after a line that exits 0 (`… && eval '<line>' && pwd -P >|
+    <file>`): a `cd <worktree> && grep … | grep -v x` that matched nothing left it where it was, so the session's
+    next relative `cd` went from there (AL-273)."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    steps = [
+        sh("cd sub && grep -q nothing /dev/null", ok_codes=[0, 1], cd_kept="exit 0"),
+        sh("pwd > here.txt"),
+        sh("cd sub && grep -q nothing /dev/null || true", ok_codes=[0, 1], cd_kept="exit 0"),
+        sh("pwd > here.txt"),
+    ]
+    recs, state = run(drv, steps, tmp_path, shell=shell)
+    assert [(r["status"], r["rc"]) for r in recs] == [("ok", 1), ("ok", 0), ("ok", 0), ("ok", 0)]
+    assert [r["cwd"] for r in recs] == [str(tmp_path), str(tmp_path), str(sub), str(sub)]
+    assert (tmp_path / "here.txt").read_text() == f"{tmp_path}\n"
+    assert (sub / "here.txt").read_text() == f"{sub}\n"
+
+
+def test_a_line_whose_folder_is_never_kept_moves_no_shell(drv, tmp_path, shell):
+    """A Claude Code subagent's line starts where the main thread's shell stands, and its `cd`s are thrown away
+    (AL-246); so are a main-thread line's that failed (AL-273). The next line runs where the one before it left the
+    shell, and a line that keeps its folder still moves it."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    steps = [sh("cd sub", cd_kept="never"), sh("pwd > here.txt"), sh("cd sub"), sh("pwd > here.txt")]
+    recs, state = run(drv, steps, tmp_path, shell=shell)
+    assert [r["cwd"] for r in recs] == [str(tmp_path), str(tmp_path), str(sub), str(sub)]
+    assert (tmp_path / "here.txt").read_text() == f"{tmp_path}\n"
+    assert state["cwd"] == str(sub)
+
+
+CLAUDE_CODE_ZSH = "NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST"
+
+
+@pytest.mark.skipif(not os.path.exists("/bin/zsh"), reason="no zsh here")
+def test_zsh_runs_with_the_plans_options(drv, tmp_path):
+    """Claude Code's zsh keeps `nomatch` on (its wrapper sets only the four options above), so a glob that matches
+    nothing fails the line there, and must here: run, `grep … --include=*.ts | grep -v x` exited 0 where the
+    recording's exited 1 (AL-273). A plan that names none keeps the driver's own, which leave such a glob as it is."""
+    (rec,), _ = run(
+        drv, [sh("echo --include=*.zzqq", error=True)], tmp_path, shell="/bin/zsh", zsh_options=CLAUDE_CODE_ZSH
+    )
+    assert (rec["status"], rec["rc"]) == ("ok", 1)
+    (rec,), _ = run(drv, [sh("echo --include=*.zzqq", error=True)], tmp_path, shell="/bin/zsh")
+    assert (rec["status"], rec["rc"]) == ("diverged", 0)
+
+
 def test_a_command_that_outlives_its_timeout_is_killed_and_diverges(drv, tmp_path, shell):
     t0 = time.time()
     (rec,), _ = run(drv, [sh("sleep 20", timeout=1)], tmp_path, shell=shell)
@@ -386,6 +436,23 @@ def test_a_worktree_the_harness_made_is_made_at_head_and_the_shell_works_there_u
     assert git(app, "rev-parse", "feature") == first
     assert not wt.exists()
     assert (app / "here.txt").read_text() == f"{app}\n"
+
+
+def test_a_worktree_entered_by_a_relative_path_is_found_from_where_the_shell_stands(drv, tmp_path, shell):
+    """Claude Code's EnterWorktree resolves its `path` from the shell's folder (`resolve(getCwd(), path)`), so after
+    a `cd crates`, `../wt` is beside `crates`, not beside the folder the session started in (AL-246)."""
+    app = tmp_path / "app"
+    (app / "crates").mkdir(parents=True)
+    (app / "wt").mkdir()
+    steps = [
+        sh("cd crates"),
+        {"kind": "worktree", "tool": "EnterWorktree", "path": "../wt", "created": False},
+        sh("pwd > here.txt"),
+    ]
+    recs, state = run(drv, steps, app, shell=shell)
+    assert [r["status"] for r in recs] == ["ok"] * 3
+    assert (recs[2]["cwd"], state["cwd"]) == (str(app / "wt"), str(app / "wt"))
+    assert (app / "wt" / "here.txt").read_text() == f"{app / 'wt'}\n"
 
 
 def test_an_offline_fetch_moves_origin_where_the_plan_says_and_succeeds(drv, tmp_path, shell):

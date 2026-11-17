@@ -244,9 +244,11 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
 def _shells(doc: Document, start: Checkout) -> list[str | None]:
     """Where each call ran, in `doc.calls`' order: its own `workdir`, else where its shell stood, None where that isn't
     known. Claude Code keeps the session's shell from one call to the next, and only the main thread moves it: a line
-    leaves it where its last `cd` went (`rules.folders`), the harness puts it back where a result says so ("Shell cwd
-    was reset to …"), EnterWorktree moves it into the worktree and ExitWorktree back to where the session started. A
-    line left running in the background moves it not at all. A subagent's line runs where it stands and its `cd`s are
+    leaves it where its last `cd` went (`rules.folders`), but one that failed where it was (Claude Code reads the
+    folder back only after a line that exits 0; one ending in a grep may have exited 1 unseen, and still moves it),
+    the harness puts it back where a result says so ("Shell cwd was reset to …"), EnterWorktree moves it into the
+    worktree and ExitWorktree back to where the session started. A line left running in the background moves it not
+    at all. A subagent's line runs where it stands and its `cd`s are
     thrown away ("Agent threads always have their cwd reset between bash calls"), but for a subagent's in a worktree
     of its own (`isolation: worktree`), which the wire never names. A harness that starts each command afresh
     (`rules.FRESH_SHELL`: Codex, opencode, pi) starts it where the session started."""
@@ -269,6 +271,8 @@ def _shells(doc: Document, start: Checkout) -> list[str | None]:
         if not keeps or c.agent is not None or workdir:
             continue
         if c.action == "shell" and not i.get("run_in_background"):
+            if doc.source == "claude-code" and c.is_error:
+                continue  # Claude Code reads its folder back only after a line that exits 0 (AL-273)
             for what, d in rules.folders(command_of(c), here, start.home):
                 if what == "cd":
                     shell = d

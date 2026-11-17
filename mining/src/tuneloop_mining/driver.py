@@ -72,6 +72,8 @@ there for the host and the logs.
   faketime       false: commands run at the real time, not the recorded one. Defaults to true
   redact         a regex for key-like strings, or null. The planner has already redacted what matches in the steps
                  (its first three characters, then "-REDACTED") and marked each step it changed `redacted`
+  zsh_options    optional: the options zsh runs each line with, as the harness set them (Claude Code's leave
+                 `nomatch` on, so a glob that matches nothing fails the line). Defaults to ZSH_OPTIONS
 
 Every step has kind; n (its place in the session's calls; a step the planner adds may carry a string, "move-<n>");
 turn; agent (recorded: "main", a subagent's id, or "harness" / "snapshot" for a step the planner adds); tool (the
@@ -90,6 +92,9 @@ redacted. Per kind:
   shell          command; error (the recording failed); timeout (seconds, default 600); result (the recorded output,
                  logged on a divergence); ok_codes (optional: the exits that count as success, default [0]);
                  exit_unknown (optional: the recording kept no exit status, so any exit is taken);
+                 cd_kept (optional: when the folder the line leaves the shell in is the next line's, as the harness
+                 reads it back: "never" (a Claude Code subagent's line, or one whose recording failed) or "exit 0"
+                 (only if it exits 0 here: a Claude Code line whose recording exited 0 or 1). Absent: always);
                  cwd_after (optional: where the harness put the shell back after it); expect_tree (optional: the tree
                  of the commit the command made, checked against HEAD's in the checkout whose HEAD it moved, else in
                  the shell's folder); expect_commit (optional: that commit); adopt (optional: true: a match takes
@@ -104,9 +109,9 @@ redacted. Per kind:
                  branches the command names that the session's output showed: each made first, in each checkout's
                  repo that lacks it and holds the commit, as GitHub may have deleted it since); shows (recorded:
                  {ref: commit}, what the command's own output showed)
-  worktree       path; branch (defaults to the path's last part); created (true: the harness made it, so it is made
-                 if missing, from base, else from HEAD); base (optional: the ref it was made from, e.g. origin/HEAD;
-                 HEAD when the checkout lacks it). The shell moves there
+  worktree       path (a relative one from the shell's folder); branch (defaults to the path's last part); created
+                 (true: the harness made it, so it is made if missing, from base, else from HEAD); base (optional:
+                 the ref it was made from, e.g. origin/HEAD; HEAD when the checkout lacks it). The shell moves there
   exit_worktree  remove (true: the worktree is removed). The shell goes back to home
   move           checkout; to: the checkout put on commit `to`, with its uncommitted work carried on top
   program        source: a Codex `exec` program the planner couldn't read call by call (an input it computes, a
@@ -141,6 +146,7 @@ PUSHED = os.path.join(WORK, "pushed")  # the phase's offline pushes: a line per 
 MAX_FILE = 2_000_000  # bytes: a larger file of the starting state stays in the image only
 CLIP = 2000
 REDACT = None  # the planner's pattern for key-like strings (plan["redact"])
+ZSH_OPTIONS = "nonomatch noextendedglob nobareglobqual"  # a plan's harness that names none of its own
 FAKETIME_LIB = next(
     (
         p
@@ -599,7 +605,8 @@ def shell(step, state, faketime):
     command = step["command"] if step.get("error") else new_branches(step["command"])
     with open(SCRIPT, "w") as f:
         f.write(
-            f"[ -n \"$ZSH_VERSION\" ] && setopt nonomatch noextendedglob nobareglobqual\ntrap 'pwd -P > {CWD_FILE}' EXIT\n"
+            f'[ -n "$ZSH_VERSION" ] && setopt {" ".join(map(shlex.quote, state["zsh_options"].split()))}\n'
+            + f"trap 'pwd -P > {CWD_FILE}' EXIT\n"
             + (offline_fetch(step.get("fetch_tips")) if OFFLINE_FETCH in command else "")
             + (OFFLINE_PUSH_FN.replace("@PUSHED@", shlex.quote(PUSHED)) if OFFLINE_PUSH in command else "")
             + f"cd {shlex.quote(cwd)} || exit 97\n{command}\n"
@@ -655,7 +662,8 @@ def shell(step, state, faketime):
             pass
     output = read(STDOUT) or ""
     new_cwd = (read(CWD_FILE) or "").strip()
-    if new_cwd and os.path.isdir(new_cwd):
+    kept = step.get("cd_kept")
+    if new_cwd and os.path.isdir(new_cwd) and (kept is None or kept == "exit 0" and rc == 0):
         state["cwd"] = new_cwd
     if step.get("cwd_after"):
         state["cwd"] = step["cwd_after"]  # the harness put the shell back (Claude Code: "Shell cwd was reset to …")
@@ -816,7 +824,7 @@ def program_call(tool, arg, want, home, state, faketime, deadline):
 
 
 def worktree(step, state):
-    path = step["path"]
+    path = os.path.normpath(os.path.join(state["cwd"], step["path"]))  # Claude Code: `resolve(getCwd(), path)`
     if step.get("created") and not os.path.isdir(path):
         repo = git(state["cwd"], "rev-parse", "--show-toplevel").stdout.strip() or state["home"]
         base = step.get("base")
@@ -1042,6 +1050,17 @@ def export_state(plan, marks, outside_paths, trees=None):
     return state
 
 
+def start_state(plan):
+    """The shell as a phase starts: its folder, where the harness started, the shell its lines run in, and zsh's
+    options."""
+    return {
+        "cwd": plan["cwd"],
+        "home": plan.get("home") or plan["cwd"],
+        "shell": "/usr/bin/zsh" if os.path.exists("/usr/bin/zsh") else "/bin/bash",
+        "zsh_options": plan.get("zsh_options") or ZSH_OPTIONS,
+    }
+
+
 def run_steps(plan, steps, state, trees, log, phase, faketime):
     """Take each step; a line per step in `log`. Returns the paths written outside every checkout."""
     outside = []
@@ -1177,11 +1196,7 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     phase = plan.get("phase", "before")
     faketime = plan.get("faketime", True)
-    state = {
-        "cwd": plan["cwd"],
-        "home": plan.get("home") or plan["cwd"],
-        "shell": "/usr/bin/zsh" if os.path.exists("/usr/bin/zsh") else "/bin/bash",
-    }
+    state = start_state(plan)
     notes = prepare(plan) if phase == "before" else []
     trees = Trees([c["path"] for c in plan["checkouts"] if not c.get("remove")])
     trees.discover()  # phase task: the worktrees phase before made are in the snapshot

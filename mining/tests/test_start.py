@@ -150,7 +150,7 @@ def test_a_session_the_mirrors_cant_place_says_why(mirrors):
         resolve(Document({"source": "claude-code", "events": [], "toolCalls": []}), m, started=DAY(2))
 
 
-def shell_call(command, workdir=None, raw="", id="s", background=False):
+def shell_call(command, workdir=None, raw="", id="s", background=False, error=False):
     i = (
         {"command": command}
         | ({"workdir": workdir} if workdir else {})
@@ -161,7 +161,7 @@ def shell_call(command, workdir=None, raw="", id="s", background=False):
         "name": "Bash",
         "action": "shell",
         "input": i,
-        "result": {"raw": raw},
+        "result": {"raw": raw} | ({"isError": True} if error else {}),
         "ts": "2026-10-29T10:00:00Z",
     }
 
@@ -569,6 +569,22 @@ def test_a_relative_cd_goes_from_where_the_lines_before_left_the_shell(mirrors):
     start = resolve(d, m, started=DAY(2))
     found = others(d, start, m, started=DAY(2))
     assert (found.checkouts, found.unmirrored) == ([], [])
+
+
+def test_a_failed_lines_cd_leaves_the_shell_where_it_was(mirrors):
+    """Claude Code reads its shell's folder back only after a line that exits 0 (`… && eval '<line>' && pwd -P >|
+    <file>`): a `cd crates && cargo build` that failed left the shell where the session started, so the next line's
+    `cd ../projects/web` went from there (AL-273)."""
+    m, _ = mirrors
+    d = started_in_router(
+        [
+            shell_call("cd crates && cargo build", raw="error[E0425]: cannot find value", error=True),
+            shell_call("cd ../projects/web && cat src/app.ts", raw="export {}\nShell cwd was reset to /Users/b/router"),
+        ]
+    )
+    start = resolve(d, m, started=DAY(2))
+    found = others(d, start, m, started=DAY(2))
+    assert [(c.repo, c.path) for c in found.checkouts] == [("acme/web", "/Users/b/projects/web")]
 
 
 def test_what_git_printed_after_a_relative_cd_is_from_where_the_shell_stood(mirrors):

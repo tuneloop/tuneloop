@@ -67,6 +67,7 @@ def _driver_plan(plan: dict, phase: str, cwd: str, task_checkout: str | None = N
         "faketime": plan["faketime"],
         "redact": plan["redact"],
         "needs": plan.get("needs") or [],
+        **({"zsh_options": plan["zsh_options"]} if plan.get("zsh_options") else {}),
     }
 
 
