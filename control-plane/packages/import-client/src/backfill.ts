@@ -15,6 +15,7 @@ import { codexSessionsRoot, groupCodexSessions } from './codex'
 import { repoName } from './git'
 import { collectOpencodeBundles, type OpencodeSession } from './opencode'
 import { readsOf } from './reads'
+import { repoAbove } from './repos'
 import { upload, uploadBundle, type UploadResult } from './upload'
 import { walkFiles } from './walk'
 
@@ -84,8 +85,8 @@ export interface BackfillProgress {
   status: 'uploaded' | 'deduped' | 'failed' | 'planned'
   bytes?: number
   error?: string
-  /** A dry run's: the session's working folder, and the repo it is in (its main checkout's folder name), or
-   * whether the folder is gone (a removed worktree, say). */
+  /** A dry run's: the session's working folder, and the repo it is in (its main checkout's folder name), and
+   * whether the folder is gone (a removed worktree, say), when its repo is the one above it that is still there. */
   cwd?: string
   repo?: string | null
   folderGone?: boolean
@@ -196,7 +197,8 @@ function expandHome(path: string): string {
 
 type Where = Pick<BackfillProgress, 'cwd' | 'repo' | 'folderGone'>
 
-/** A dry run's folder facts for each session: its repo, asked of git once per folder, or that the folder is gone. */
+/** A dry run's folder facts for each session: its repo, asked of git once per folder; for a folder that is gone,
+ * the repo the repos sent find it in (`repoAbove`), so a removed worktree's sessions are listed under their repo. */
 function reposOf(): (cwd: string | null | undefined) => Promise<Where> {
   const known = new Map<string, Promise<Where>>()
   return (cwd) => {
@@ -206,7 +208,7 @@ function reposOf(): (cwd: string | null | undefined) => Promise<Where> {
         cwd,
         existsSync(cwd)
           ? repoName(cwd).then((repo) => ({ cwd, repo }))
-          : Promise.resolve({ cwd, repo: null, folderGone: true }),
+          : repoAbove(cwd).then((repo) => ({ cwd, repo, folderGone: true })),
       )
     return known.get(cwd)!
   }

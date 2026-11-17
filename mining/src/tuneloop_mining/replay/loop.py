@@ -10,7 +10,9 @@ Then it moves runs along: those whose cells have all ended to judging, and
 those with nothing left to judge to done, their pools rated (`judging.close`);
 and studies the same way, from running to judging to done
 (`study.judging.close`). A cell, comparison or session run waiting on another
-worker's harness layer is handed back without spending an attempt.
+worker's harness layer is handed back without spending an attempt, and the
+pass, which did nothing, pauses `WAIT_S` before the next: else it takes the
+same claim again at once, as fast as the database answers.
 """
 
 from __future__ import annotations
@@ -27,6 +29,11 @@ from ..study import prep as study_prep
 from ..study import run as study_run
 from . import cell as cell_mod
 from . import db, judging, routing
+
+# A pass whose claim was handed back to wait (each of the four writes `<name>: waiting (<why>)`) looks again after
+# this, sooner than an idle pass's `interval`: what it waits on, a harness layer, is being made already.
+WAITING = ": waiting ("
+WAIT_S = 5.0
 
 
 def replay_one(ctx: cell_mod.Context, claimed: db.Cell, runner=cell_mod.run) -> str:
@@ -95,32 +102,36 @@ def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: in
         conn = mining_db.connect(settings.database_url)
         ctx = context(conn, settings, blobs, key)
         while True:
+            line = None
             claimed = db.claim_cell(conn)
             if claimed is not None:
-                print(replay_one(ctx, claimed), flush=True)
+                line = replay_one(ctx, claimed)
             else:
                 claimed = db.claim_comparison(conn)
                 if claimed is not None:
-                    print(judging.judge_one(ctx, claimed), flush=True)
+                    line = judging.judge_one(ctx, claimed)
                 else:
                     # A study's session runs (docs/studies.md), once their session is prepped.
                     claimed = study_db.claim_run(conn, study_prep.VERSION, study_grade.VERSION)
                     if claimed is not None:
-                        print(study_run.run_one(ctx, claimed), flush=True)
+                        line = study_run.run_one(ctx, claimed)
                     else:
                         claimed = study_db.claim_comparison(conn)
                         if claimed is not None:
-                            print(study_judging.judge_one(ctx, claimed), flush=True)
+                            line = study_judging.judge_one(ctx, claimed)
+            if line is not None:
+                print(line, flush=True)
             for state, runs in close(conn).items():
                 for org, run_id in runs:
                     print(f"run {org} {run_id}: {state}", flush=True)
             for state, studies in study_judging.close(conn, study_prep.VERSION).items():
                 for org, study_id in studies:
                     print(f"study {org} {study_id}: {state}", flush=True)
-            if claimed is None:
+            waited = line is not None and WAITING in line
+            if claimed is None or waited:
                 if once:
                     return
-                time.sleep(interval)
+                time.sleep(min(interval, WAIT_S) if waited else interval)
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(parallel)]
     for t in threads:

@@ -45,8 +45,11 @@ services:
     # On loopback only, for psql from the host.
     ports:
       - "127.0.0.1:${TUNELOOP_POSTGRES_PORT:-5434}:5432"
+    # Over TCP: on a fresh volume the image first runs a server for its
+    # init scripts that listens on the Unix socket alone, and a socket check
+    # passes then, before the real server is up for the other containers.
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "tuneloop", "-d", "tuneloop"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "tuneloop", "-d", "tuneloop"]
       interval: 2s
       timeout: 5s
       retries: 30
