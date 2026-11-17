@@ -65,7 +65,10 @@ def test_a_session_whose_calls_changed_nothing_is_graded_on_what_it_told_the_use
     assert "outcome" not in names and "scope" in names
 
 
-def test_a_session_run_is_gated_on_its_patches_and_the_suite_as_an_implement_cell_is():
+def test_a_session_run_is_scored_by_its_grader_alone_until_its_gates_are_back(monkeypatch):
+    assert score.spec_for({"type": "session", "gt_git": True}) is score.GRADER_SPECS["session"]
+    assert score.spec_for({"type": "session", "gt_git": False}) is score.GRADER_SPECS["session"]
+    monkeypatch.setattr(score, "SESSION_GATES", True)  # back on: gated as an implement cell is (AL-277)
     assert score.spec_for({"type": "session", "gt_git": True}) is score.GRADER_SPECS["implement"]
     assert score.spec_for({"type": "session", "gt_git": False}) is score.GRADER_SPECS["text"]
 

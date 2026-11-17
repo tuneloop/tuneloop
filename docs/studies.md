@@ -300,7 +300,9 @@ two loops the way task mining and replay split today:
     findings are kept per session (`db.findings`), so a session that task
     mining already classified isn't asked again.
   - The test command is `prep.tests_of`'s guess from the checkout's root
-    markers, with its baseline at the start. No verifier picks tests.
+    markers, with its baseline at the start. No verifier picks tests. For
+    now a study's runs run no tests (`SESSION_LIMITS.tests`, AL-277), so
+    none is guessed or measured.
   - It is stored in the halves a cell reads (`replay/task.py`'s `sandbox` and
     `host`). It is keyed by session and prep version, not by study, so a
     session in two studies is prepped once.
@@ -352,7 +354,8 @@ two loops the way task mining and replay split today:
     so it outlasts any one run.
 
   - the verifier phase runs: the candidate's patches, and the tests on the
-    final tree, which piece 5 hands the grader. The task grader does not run:
+    final tree, which piece 5 hands the grader. For now it takes the patches
+    only (AL-277): the grader is told the tests weren't run. The task grader does not run:
     the session grader replaces it ([session-grading.md](session-grading.md)).
 
   Per-run files are written as today. The candidate makes its own worktrees,
