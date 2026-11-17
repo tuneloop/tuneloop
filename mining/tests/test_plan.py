@@ -247,6 +247,20 @@ def test_a_shell_that_does_not_keep_its_folder_starts_where_the_agent_says():
     assert "cwd_after" not in step(call("Bash", "shell", {"command": "cd sub && ls"}))
 
 
+def test_claude_code_keeps_a_lines_folder_only_when_the_line_exits_0():
+    """Claude Code runs each line as `… && eval '<line>' && pwd -P >| <file>` and starts the next where the file says,
+    so a line's `cd`s stay only when the whole line exits 0 (AL-273). A line ending in a grep exited 0 or 1, which
+    the wire doesn't say: the replay's own exit decides."""
+    failed = call("Bash", "shell", {"command": "cd sub && make gen"}, "make: *** [gen] Error 2", is_error=True)
+    assert step(failed)["cd_kept"] == "never"
+    assert step(call("Bash", "shell", {"command": "cd sub && grep -rn x . | grep -v y"}))["cd_kept"] == "exit 0"
+    assert "cd_kept" not in step(call("Bash", "shell", {"command": "cd sub && make gen"}))
+    opencode = plan.Context(source="opencode", cwd="/r")
+    assert "cd_kept" not in step(call("bash", "shell", {"command": "cd sub && make gen"}, "x", is_error=True), opencode)
+    codex = step(codex_call("exec_command", "shell", {"cmd": "cd sub && make gen"}, "x", exit_code=2), CODEX)
+    assert "cd_kept" not in codex
+
+
 def test_credentials_are_redacted_not_skipped_and_credential_stores_are_skipped():
     script = f"python3 - <<'PY'\nopen('t.rs','w').write('let k = \"{FAKE_KEY}\";')\nPY"
     s = step(call("Bash", "shell", {"command": script}))
@@ -267,7 +281,8 @@ def test_a_check_line_still_moves_the_shell_as_its_cd_did():
     """Claude Code's shell keeps its folder from one command to the next, so a check line skipped whole took its `cd`
     with it, and every later relative path ran from the wrong folder (AL-203: `cd mining && uv run pytest … | grep`,
     then `mv crates/core/examples/x.rs …` found no file). Its `cd`s run, with any exit taken: each that starts its
-    chain, and one after a check only when the recording shows the check passed (its exit 0, in the last chain)."""
+    chain, and one after a check only when the recording shows the check passed (its exit 0, in the last chain).
+    Claude Code keeps none when the line failed (AL-273)."""
     moved = step(call("Bash", "shell", {"command": "cd mining && uv run pytest tests/x.py -q 2>&1 | grep -E 'passed'"}))
     assert (moved["kind"], moved["command"], moved["exit_unknown"]) == ("shell", "cd mining", True)
     for cmd, cds in (
@@ -285,7 +300,9 @@ def test_a_check_line_still_moves_the_shell_as_its_cd_did():
     ):
         assert step(call("Bash", "shell", {"command": cmd}))["kind"] == "skip", why
     failed = call("Bash", "shell", {"command": "cd sub && cargo build && cd target"}, "error[E0425]", is_error=True)
-    assert step(failed)["command"] == "cd sub", "the build failed or passed: only the first cd is known to have run"
+    assert step(failed)["kind"] == "skip", "Claude Code read no folder back after a line that failed"
+    pi = plan.Context(source="pi", cwd="/r")
+    assert step(failed, pi)["command"] == "cd sub", "the build failed or passed: only the first cd is known to have run"
     reset = step(call("Bash", "shell", {"command": "cd /tmp && pytest"}, "1 passed\nShell cwd was reset to /r"))
     assert (reset["command"], reset["cwd_after"]) == ("cd /tmp", "/r")
     opencode = plan.Context(source="opencode", cwd="/r")
@@ -606,6 +623,18 @@ def test_a_tasks_plan_replays_what_came_before_it_then_its_own_calls(tmp_path):
     assert (p["cwd"], p["home"], p["task_checkout"], p["base"]) == ("/r", "/r", "/r", commits[1])
     assert p["started"] == int(unix(at(10)))
     assert p["needs"] == [commits[1]]
+
+
+def test_a_claude_code_plan_runs_zsh_with_claude_codes_options(tmp_path):
+    """Claude Code's wrapper sets these and leaves `nomatch` on (2.1.326), so a glob that matches nothing fails a
+    line as it did on the developer's machine (AL-273). Another harness's plan names none: the driver keeps its own."""
+    repo, commits = tiny_repo(tmp_path)
+    calls, events = [raw_call("c1", "Bash", "shell", {"command": "ls"}, "a.py", 2)], [user("r1", 1), said("c1", 2)]
+    cc = session(calls, events)
+    options = plan.build_plan(cc, cc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[1]))["zsh_options"]
+    assert options == "NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST"
+    oc = session(calls, events, source="opencode")
+    assert "zsh_options" not in plan.build_plan(oc, oc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[1]))
 
 
 def test_a_read_that_fits_a_later_commit_is_where_the_tree_moved(tmp_path):

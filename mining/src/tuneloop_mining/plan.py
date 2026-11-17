@@ -139,12 +139,15 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
     """A recorded call as a step for the driver (without n, turn, agent), with
     credentials redacted. `checks`: run the commands that only test, type-check,
     lint or build too."""
+    kept = _cd_kept(call, ctx)
     if not checks and call.action == "shell" and not _background(call) and rules.only_checks(command_of(call)):
-        step = _moves_of(call, ctx)
+        step = _moves_of(call, ctx) if kept != "never" else None
         if step is None:
             return {"kind": "skip", "why": "a check: tests, types, lint or build"}
     else:
         step = _step_of(call, ctx)
+    if step["kind"] == "shell" and kept:
+        step["cd_kept"] = kept
     if not checks and step["kind"] == "shell" and not step["error"]:
         lighter = rules.without_checks(step["command"])
         if lighter != step["command"]:
@@ -155,6 +158,18 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
             True  # the driver compares it with the file redacted the same way, and never puts a file back from it
         )
     return out
+
+
+def _cd_kept(call: Call, ctx: Context) -> str | None:
+    """When the folder a shell line leaves Claude Code's shell in is where its next line starts (the driver's
+    `cd_kept`). Claude Code runs a line as `<setup> && eval '<line>' && pwd -P >| <file>` (2.1.326), so a line
+    whose recording failed keeps none of its `cd`s (AL-273). A line ending in a grep exited 0 or 1, which its result
+    doesn't say: kept only if it exits 0 in the replay. None: kept, and for every other harness as it was."""
+    if ctx.source != "claude-code" or call.action != "shell":
+        return None
+    if call.is_error:
+        return "never"
+    return "exit 0" if _no_match_ok(command_of(call)) else None
 
 
 def _background(call: Call) -> bool:
@@ -1234,4 +1249,5 @@ def build_plan(
         "user_home": start.home,
         "needs": sorted(needs),
         "skipped": skipped,
+        **({"zsh_options": options} if (options := rules.ZSH_OPTIONS.get(doc.source)) else {}),
     }

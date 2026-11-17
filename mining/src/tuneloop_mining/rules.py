@@ -131,6 +131,9 @@ WORKTREE_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on 
 
 # Agents whose shell doesn't keep a `cd` from one command to the next.
 FRESH_SHELL = {"opencode", "Anthropic", "codex"}
+# The zsh options an agent runs each line with, beyond zsh's own defaults: Claude Code's wrapper sets these and leaves
+# `nomatch` on (2.1.326, `setopt` before its `eval`).
+ZSH_OPTIONS = {"claude-code": "NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST"}
 # What Claude Code adds to a command's result when it put the shell back in the session's folder (the line left it
 # outside the session's folders): a line of its own, at the end but for notes of its own ("[This command modified …]").
 # A file the command printed can quote the words too, mid-line.

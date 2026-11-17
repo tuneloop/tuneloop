@@ -582,6 +582,14 @@ def test_the_driver_is_told_which_commits_came_from_origin():
     assert snapshot._driver_plan(plan, "task", "/app")["needs"] == ["c0ffee"]
 
 
+def test_the_driver_is_told_the_zsh_options_the_harness_ran_its_lines_with():
+    plan = {"checkouts": [], "task": [], "home": "/app", "task_checkout": "/app", "base": None, "started": 1,
+            "faketime": True, "redact": None}  # fmt: skip
+    assert "zsh_options" not in snapshot._driver_plan(plan, "task", "/app")
+    told = snapshot._driver_plan({**plan, "zsh_options": "NO_EXTENDED_GLOB"}, "task", "/app")
+    assert told["zsh_options"] == "NO_EXTENDED_GLOB"
+
+
 def test_a_sessions_patch_in_another_repo_keeps_its_repo_and_is_checked_against_that_repo():
     """AL-223: a session that changed two repos has a patch in each, labelled with its repo, and each patch's
     landing evidence comes from its own repo's mirror."""
