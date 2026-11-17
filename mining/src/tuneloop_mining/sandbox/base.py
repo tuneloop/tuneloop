@@ -23,6 +23,11 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Protocol
 
+# The label a sandbox that makes an image carries, saying what the image will
+# be: `session-snapshot`, `task-snapshot` or `harness-layer`. The Docker
+# provider names the images it commits after it.
+KIND = "tuneloop.dev/kind"
+
 
 @dataclass(frozen=True)
 class Limits:

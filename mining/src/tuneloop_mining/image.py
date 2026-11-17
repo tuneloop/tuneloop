@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import toolchain
 from .mirror import Mirror, fill_mirror, remote_url
-from .sandbox.base import Limits, Provider
+from .sandbox.base import KIND, Limits, Provider
 from .start import Checkout
 
 # 3: the checkout has `origin` as a remote, its HEAD, and the default branch locally; origin's branches include
@@ -221,7 +221,7 @@ def session_snapshot(
         for i, w in enumerate(worktrees):
             built.append((w, toolchain.installs(_files_at(repo, w.commit, Path(tmp) / f"worktree-{i}")), None))
         built.append(own)
-    box = provider.start(base_image, network=True, limits=Limits(), labels=labels)
+    box = provider.start(base_image, network=True, limits=Limits(), labels={**(labels or {}), KIND: "session-snapshot"})
     failed = []
     try:
         if start.home:

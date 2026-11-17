@@ -7,6 +7,13 @@ A sandbox is a container idling in `sleep`, with no network unless asked
 `auto_remove`, so when the sleep ends the container is gone even if nobody
 closed it. A snapshot is `docker commit`, and its reference is the image id.
 
+A commit is tagged `tuneloop-<kind>:<its short id>`, the kind from its
+sandbox's `tuneloop.dev/kind` label (`tuneloop-snapshot` with none), and keeps
+the sandbox's labels (organization, kind). Untagged, it would be dangling, and
+`docker image prune` would delete it under the rows that name it. The tag is
+the image's own id, never a key two images could share, so a tag never moves
+to a later image and leaves an earlier one dangling.
+
 A stream is a low-level exec with stdin attached, on a socket of its own.
 Without a TTY Docker multiplexes the command's output: each part is an 8-byte
 header (which stream, and how long) and its bytes. `demux` keeps stdout.
@@ -40,7 +47,7 @@ import docker
 import docker.errors
 
 from . import deadline
-from .base import Exec, Limits, SandboxError
+from .base import KIND, Exec, Limits, SandboxError
 
 CONTROL_TIMEOUT = 60  # everything but exec and commit
 COMMIT_TIMEOUT = 1800  # writing a large container's layer
@@ -89,7 +96,8 @@ class DockerProvider:
             config = container.image.attrs.get("Config") or {}
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker could not start {image}: {e}") from e
-        return DockerSandbox(self, container, {"Entrypoint": config.get("Entrypoint"), "Cmd": config.get("Cmd")})
+        base_command = {"Entrypoint": config.get("Entrypoint"), "Cmd": config.get("Cmd")}
+        return DockerSandbox(self, container, base_command, f"tuneloop-{(labels or {}).get(KIND) or 'snapshot'}")
 
     def check(self) -> None:
         try:
@@ -100,8 +108,9 @@ class DockerProvider:
 
 
 class DockerSandbox:
-    def __init__(self, provider: DockerProvider, container, base_command: dict):
+    def __init__(self, provider: DockerProvider, container, base_command: dict, repository: str):
         self._provider, self._container, self._base_command = provider, container, base_command
+        self._repository = repository  # what its snapshots are named
         self._closed = False
 
     def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
@@ -164,8 +173,9 @@ class DockerSandbox:
         try:
             with closing(self._provider._connect(COMMIT_TIMEOUT)) as client:
                 image = client.containers.get(self._container.id).commit(conf=self._base_command)
+                image.tag(self._repository, tag=image.id.removeprefix("sha256:")[:12])
         except docker.errors.DockerException as e:
-            raise SandboxError(f"docker commit failed: {e}") from e
+            raise SandboxError(f"docker could not commit and name the snapshot: {e}") from e
         return image.id
 
     def close(self) -> None:

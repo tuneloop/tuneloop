@@ -57,6 +57,7 @@ Then open <http://localhost:4400> and go through the UI in this order:
 | Postgres | `127.0.0.1:5434`, user, password and database `tuneloop` |
 | Logs | `docker compose logs -f mining replay` (or any service) |
 | Stop | `docker compose down`; `down -v` also drops the volumes: the database, blobs and repo mirrors |
+| Disk | Each studied session keeps a snapshot and a harness layer, often a few GB each: `docker images --filter label=tuneloop.dev/kind`. `docker image prune` leaves them; `prune -a` deletes them, and the studies that use them can't run again |
 
 The mining and replay containers are given this machine's Docker socket, to
 start sandboxes beside them. Anything holding that socket controls Docker
