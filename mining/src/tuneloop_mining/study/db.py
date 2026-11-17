@@ -440,6 +440,16 @@ def finish_prep(
     return row is not None
 
 
+def note_prep_progress(conn, job: PrepJob, progress: dict) -> None:
+    """The step the prep is on, for its study's page (`prep.Steps`; AL-274), and when it was written. Nothing once
+    the claim is no longer this worker's: its prep ended, or it lapsed and another worker holds it."""
+    conn.execute(
+        "update session_prep set progress = %s, progress_at = now() "
+        "where org_id = %s and session_id = %s and version = %s and status = 'running' and attempts = %s",
+        (json.dumps(progress), job.org_id, job.session_id, job.version, job.attempts),
+    )
+
+
 def release_prep(conn, job: PrepJob, why: str) -> None:
     """Hand a claim back without spending an attempt: the prep can't go on yet
     (another worker is making its session snapshot). A first attempt goes back

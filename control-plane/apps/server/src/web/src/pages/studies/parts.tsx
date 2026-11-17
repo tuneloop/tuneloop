@@ -1,9 +1,8 @@
 /** What the study pages share: a study's status, and how its rule reads. */
-import type { StudyRunProgress, StudyStatus } from '@/lib/api'
+import type { StudyPrepProgress, StudyRunProgress, StudyStatus } from '@/lib/api'
 import { entryName, type StudyRule } from '@/lib/study-rule'
 import { Badge } from '@/components/ui/misc'
-import { duration } from '../benchmarks/fmt'
-import { progressLine, progressShort, quietFor } from './progress'
+import { prepLine, prepShort, progressLine, progressShort, quietFor, quietNote } from './progress'
 
 /** Whether a study is still picking, running or judging: its pages read it again. */
 export const live = (status: StudyStatus) => status === 'selecting' || status === 'running' || status === 'judging'
@@ -33,14 +32,30 @@ export function RunProgress({ progress, short = false }: { progress: StudyRunPro
   const now = Date.now()
   const quiet = quietFor(progress, now)
   const line = progressLine(progress, now)
+  const full = quiet !== null ? `${line} · ${quietNote(quiet, 'run', false)}` : line
   return (
-    <div className="text-[12px] text-muted-fg" title={short ? line : undefined}>
+    <div className="text-[12px] text-muted-fg" title={short ? full : undefined}>
       {short ? progressShort(progress) : line}
-      {quiet !== null ? (
-        <span className="text-warn">
-          {short ? ` · quiet ${duration(quiet)}` : ` · no word from its worker for ${duration(quiet)}`}
-        </span>
-      ) : null}
+      {quiet !== null ? <span className="text-warn"> · {quietNote(quiet, 'run', short)}</span> : null}
+    </div>
+  )
+}
+
+/**
+ * The step a running prep is on (AL-274), short for a cell of the study's table with the full line on hover; and,
+ * once its worker has gone quiet, how long since it was heard from, in the warning's colour.
+ */
+export function PrepProgress({ progress }: { progress: StudyPrepProgress }) {
+  const now = Date.now()
+  const quiet = quietFor(progress, now)
+  const line = prepLine(progress, now)
+  return (
+    <div
+      className="text-[12px] text-muted-fg"
+      title={quiet !== null ? `${line} ${quietNote(quiet, 'prep', false)}` : line}
+    >
+      {prepShort(progress, now)}
+      {quiet !== null ? <span className="text-warn"> · {quietNote(quiet, 'prep', true)}</span> : null}
     </div>
   )
 }

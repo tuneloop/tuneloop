@@ -8,8 +8,9 @@
  * named by it; the replay as one timeline (each
  * message the simulated user sent, what the candidate did, where the
  * environment answered a call); the candidate's changes, a patch per place;
- * and its agent runs and settings. While it is queued or running it is read
- * again, and says what it is doing (AL-268).
+ * and its settings. While it is queued or running it is read again, and says
+ * what it is doing (AL-268). It never names an agent run (AL-274): it counts
+ * the messages sent to the agent instead.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studyRuns as runsApi, type StudyRunResult } from '@/lib/api'
@@ -30,7 +31,7 @@ import {
   plural,
   transient,
 } from '../benchmarks/parts'
-import { Changes, Replay, Settings, replaySub, type ReplayRun } from '../benchmarks/replay-parts'
+import { Changes, Replay, SettingsFacts, replayTail, type ReplayRun } from '../benchmarks/replay-parts'
 import type { Harness } from '@/lib/api'
 import { Fact, RunProgress, runTone } from './parts'
 
@@ -125,7 +126,8 @@ export function RunPage({
     )
   }
 
-  const agentRuns = Array.isArray(r.detail.runs) ? r.detail.runs.length : 0
+  // each time the harness ran, it was sent a message: the session's first, a later one, or an answer to its question
+  const sent = Array.isArray(r.detail.runs) ? r.detail.runs.length : 0
   const grade = obj(r.detail.grade)
   return (
     <div className="flex flex-col gap-7">
@@ -155,7 +157,7 @@ export function RunPage({
             ...(r.comparisons.length ? ([['bmJudge', 'Judge']] as Array<[string, string]>) : []),
             ['bmReplay', 'Replay'],
             ['bmChanges', 'Changes'],
-            ['bmRuns', 'Runs and settings'],
+            ['bmSettings', 'Settings'],
           ]}
         />
       </div>
@@ -167,7 +169,7 @@ export function RunPage({
           sub={r.verdict ?? (r.status === 'ok' ? 'not graded yet' : r.status)}
         />
         <Fact label="Time" value={duration(r.seconds)} sub={r.status} />
-        <Fact label="Agent runs" value={String(agentRuns)} sub="the harness, once per message sent" />
+        <Fact label="Messages sent" value={String(sent)} sub="to the agent, answers to its questions included" />
         <Fact label="Agent" value={money(r.costs.agent)} sub="the candidate's calls" />
         <Fact
           label="Support"
@@ -229,7 +231,11 @@ export function RunPage({
         </Section>
       ) : null}
 
-      <Section id="bmReplay" title="Replay" sub={replaySub(r.detail)}>
+      <Section
+        id="bmReplay"
+        title="Replay"
+        sub={[`${plural(sent, 'message')} sent`, ...replayTail(r.detail)].join(' · ')}
+      >
         <Replay run={run} />
       </Section>
 
@@ -237,8 +243,8 @@ export function RunPage({
         <Changes run={run} />
       </Section>
 
-      <Section id="bmRuns" title="Runs and settings">
-        <Settings run={run} />
+      <Section id="bmSettings" title="Settings">
+        <SettingsFacts run={run} />
       </Section>
     </div>
   )

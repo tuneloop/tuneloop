@@ -135,7 +135,6 @@ export function SessionPage({
                 <th className={th}>Status</th>
                 <th className={cn(th, 'text-right')}>Score</th>
                 <th className={th}>Why it stopped</th>
-                <th className={cn(th, 'text-right')}>Agent runs</th>
                 <th className={cn(th, 'text-right')}>Time</th>
                 <th className={cn(th, 'text-right')}>Agent</th>
                 <th className={cn(th, 'text-right')}>Support</th>
@@ -175,7 +174,6 @@ export function SessionPage({
                     <td className={cn(td, 'max-w-[420px] text-[12.5px]', run?.status === 'error' && 'text-danger')}>
                       {run?.progress ? <RunProgress progress={run.progress} /> : (run?.reason ?? '')}
                     </td>
-                    <td className={cn(td, 'text-right font-mono')}>{run ? run.agentRuns : ''}</td>
                     <td className={cn(td, 'whitespace-nowrap text-right font-mono text-[12.5px]')}>
                       {run ? duration(run.seconds) : ''}
                     </td>

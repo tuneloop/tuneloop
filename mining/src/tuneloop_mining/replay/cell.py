@@ -251,23 +251,29 @@ class Progress:
             except Exception as e:  # its pages a beat behind, never the run's error
                 print(f"progress not written: {type(e).__name__}: {e}"[:300], flush=True)
 
-    @contextmanager
     def ticking(self, every: float = PROGRESS_S):
         """Written now, then every `every` until the block ends."""
-        stop = threading.Event()
+        return beating(self.write, every, self)
 
-        def tick() -> None:
-            while not stop.wait(every):
-                self.write()
 
-        self.write()
-        timer = threading.Thread(target=tick, daemon=True, name="progress")
-        timer.start()
-        try:
-            yield self
-        finally:
-            stop.set()
-            timer.join()
+@contextmanager
+def beating(write: Callable[[], None], every: float = PROGRESS_S, value=None):
+    """`write` now, then every `every` from a thread of its own until the block ends: a study run's progress
+    (`Progress`), and a session prep's (`study.prep.Steps`)."""
+    stop = threading.Event()
+
+    def tick() -> None:
+        while not stop.wait(every):
+            write()
+
+    write()
+    timer = threading.Thread(target=tick, daemon=True, name="progress")
+    timer.start()
+    try:
+        yield value
+    finally:
+        stop.set()
+        timer.join()
 
 
 def stamped(message: str, when: float | None) -> str:

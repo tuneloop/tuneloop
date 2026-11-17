@@ -33,6 +33,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import threading
+import time
 from collections.abc import Callable
 from functools import cache
 
@@ -42,6 +44,7 @@ from ..draft import DRAFT_VERSION, Candidate, Snapshot
 from ..freeze import halves as frozen_halves
 from ..mirror import Mirror
 from ..plan import build_plan, unix_of
+from ..replay import cell as cell_mod
 from ..replay import instructions as replay_instructions
 from ..session import Document, SpanError
 from ..spec import TaskSpec
@@ -69,6 +72,70 @@ from ..start import Checkout, Others
 # main thread's (also where the session's other repos are looked for), its zsh keeps `nomatch` on as Claude Code's
 # does (AL-273), and a relative EnterWorktree path goes from where the shell stands (AL-246).
 VERSION = 19
+
+# A prep's steps, in the order it takes them (`Steps`), each as its log lines name it.
+STEPS = {
+    "snapshot": "session snapshot",
+    "classify": "call classification",
+    "draft": "draft",
+    "reference": "reference replay",
+    "decisions": "decision list",
+}
+
+
+class Steps:
+    """What a developer sees of a prep while it runs (docs/studies.md, "A prep's progress"; AL-274): the step it is
+    on, written for its study's page as `{step, since}` as each starts and then every `PROGRESS_S` while `ticking`,
+    changed or not, as a run's progress is (`cell.Progress`); and in the worker's log, each step as it finishes,
+    with how long it took, and a failure with the step it was in. A write that fails is left for the next, never
+    the prep's error."""
+
+    def __init__(
+        self,
+        name: str,
+        write: Callable[[dict], None] | None = None,
+        clock: Callable[[], float] = time.time,
+        log: Callable[[str], None] | None = None,
+    ):
+        self._name, self._write, self._clock = name, write, clock
+        self._log = log or (lambda line: print(line, flush=True))
+        self._lock = threading.Lock()
+        self._step: str | None = None
+        self._since = 0.0
+
+    def step(self, step: str) -> None:
+        """`step` begun: the one before it logged as done, and this one written at once."""
+        self.done()
+        with self._lock:  # never a step without its own start in what the timer writes
+            self._step, self._since = step, self._clock()
+        self.write()
+
+    def done(self) -> None:
+        """The step it is on finished: logged with how long it took."""
+        with self._lock:
+            step, self._step = self._step, None
+        if step:
+            self._log(f"{self._name}: {STEPS[step]} took {self._clock() - self._since:.1f}s")
+
+    def failed(self, why: str) -> str:
+        """The line a failure is logged as: the step it was in, and how long into it."""
+        where = f" in the {STEPS[self._step]} after {self._clock() - self._since:.1f}s" if self._step else ""
+        return f"{self._name}: failed{where} ({why[:200]})"
+
+    def write(self) -> None:
+        if self._write is None:
+            return
+        with self._lock:  # one write at a time, so the timer's never lands after a newer step's
+            if self._step is None:
+                return
+            try:
+                self._write({"step": self._step, "since": self._since})
+            except Exception as e:  # its study's page a beat behind, never the prep's error
+                print(f"progress not written: {type(e).__name__}: {e}"[:300], flush=True)
+
+    def ticking(self, every: float = cell_mod.PROGRESS_S):
+        """Written now, then every `every` until the block ends."""
+        return cell_mod.beating(self.write, every, self)
 
 
 def task_id(session_id: str) -> str:

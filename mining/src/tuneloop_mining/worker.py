@@ -442,14 +442,24 @@ def prep_one(
     then `draft.draft` over its whole main thread against it, kept as the
     halves its runs read, then its reference, replayed from the snapshot, and
     its decision list. A replay that doesn't finish, or a mining model that
-    gives no list, fails the prep, to be tried again. A log line."""
-    model_of = model_of or model_for_setup
+    gives no list, fails the prep, to be tried again. A log line, after one
+    as each step finishes; the step it is on written for its study's page as
+    it goes (`study_prep.Steps`)."""
+    steps = study_prep.Steps(
+        f"session prep {job.org_id} {job.session_id}", lambda p: study_db.note_prep_progress(conn, job, p)
+    )
+    with steps.ticking():
+        return _prep(conn, job, settings, github, blobs, key, provider_of, model_of or model_for_setup, steps)
+
+
+def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps: study_prep.Steps) -> str:
     name = f"session prep {job.org_id} {job.session_id}"
 
     def fail(why: str) -> str:
         study_db.finish_prep(conn, job, status="failed", snapshot_key=None, sandbox=None, host=None, error=why[:500])
-        return f"{name}: failed ({why[:200]})"
+        return steps.failed(why)
 
+    steps.step("snapshot")
     try:
         raw = db.document(conn, job.org_id, job.session_id)
         if raw is None:
@@ -503,6 +513,7 @@ def prep_one(
         snap = study_prep.snapshot_of(doc, session_key, start.repo, start.path, elsewhere.checkouts)
         # Trees only, which a partial clone holds whole: nothing is fetched.
         present = lambda base, rel: bool(start.mirror.git("ls-tree", base, "--", rel).strip())  # noqa: E731
+        steps.step("classify")
         model = model_of(setup, key, settings, None)
         with db.session_lock(conn, job.org_id, job.session_id):
             have, learned = db.findings(conn, job.org_id, job.session_id), db.org_programs(conn, job.org_id)
@@ -516,6 +527,7 @@ def prep_one(
             db.save_findings(conn, job.org_id, job.session_id, setup.mining_model, found)
         if found.failed:
             return fail("classify-calls: " + "; ".join(found.failed[:3]))
+        steps.step("draft")
         have = db.findings(conn, job.org_id, job.session_id)
         untracked = study_prep.untracked_of(start, elsewhere.checkouts, elsewhere.made)
         spec = draft(doc, cand, snap, openings, present, have.classes, have.writes, learned, untracked)
@@ -537,6 +549,7 @@ def prep_one(
         found_whole = stand_ins.whole(
             replay_task.ReplayTask(study_prep.task_id(job.session_id), sandbox, host), blobs.get, home_of(snap.root)
         )
+        steps.step("reference")
         reference = study_prep.reference(
             doc,
             cand,
@@ -550,6 +563,7 @@ def prep_one(
             others=elsewhere,
             files=found_whole,
         )
+        steps.step("decisions")
         decided = study_decisions.extract(model, raw, cand.first_request_id)
     except snapshot.RunError as e:
         return fail(f"its replay did not finish: {e}")
@@ -557,6 +571,7 @@ def prep_one(
         return fail(str(e))
     except Exception as e:
         return fail(f"{type(e).__name__}: {e}")
+    steps.done()
     if not study_db.finish_prep(
         conn,
         job,

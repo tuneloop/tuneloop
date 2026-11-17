@@ -1396,6 +1396,8 @@ export interface StudySession {
   touched: number | null
   prep: 'queued' | 'running' | 'ok' | 'failed'
   prepError: string | null
+  /** The step its prep is on, while it runs (AL-274); null otherwise. */
+  prepProgress: StudyPrepProgress | null
   /** What its prep's reference holds, as the study page marks it; null until a prep that made one. */
   reference: {
     checkouts: number
@@ -1451,8 +1453,6 @@ export interface StudyRunSummary {
   seconds: number | null
   /** The candidate's calls, the simulated user's and environment agent's together, and the grader's. */
   costs: { agent: number; support: number; grade: number }
-  /** How many times the harness ran. */
-  agentRuns: number
   /** Its grade; null when it has none yet, or its grader gave no answer. */
   score: number | null
   verdict: string | null
@@ -1460,6 +1460,16 @@ export interface StudyRunSummary {
   reusedFrom: { studyId: string; studyLabel: string } | null
   /** What it is doing, while it runs (AL-268); null otherwise. */
   progress: StudyRunProgress | null
+}
+
+/** The step a running prep is on, as its worker last wrote it: as each step starts, and every 30 seconds after. */
+export interface StudyPrepProgress {
+  /** snapshot, classify, draft, reference or decisions. */
+  step: string
+  /** When the step began. */
+  since: string | null
+  /** When the worker wrote it: gone stale, the worker has stopped. */
+  at: string
 }
 
 /** What a running run is doing, as its worker last wrote it: as each phase starts, and every 30 seconds after. */
