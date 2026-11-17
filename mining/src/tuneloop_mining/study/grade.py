@@ -36,8 +36,9 @@ TRANSCRIPT_TOTAL = None  # the grader reads session.txt with its tools: it is gi
 
 # How a run is graded: what the grader is given and asked, and how its answer is scored. A run is made under the
 # version that claimed it, and a study reuses only runs made under its own (AL-245): a grade can't be redone without
-# the run's sandbox, so bumping this makes every run again. Bump it for a change that moves grades.
-VERSION = 1
+# the run's sandbox, so bumping this makes every run again. Bump it for a change that moves grades. 2: no tests and
+# no gates, the grader alone (AL-277).
+VERSION = 2
 
 
 def rubric_of(reference: dict | None) -> str:
@@ -145,6 +146,7 @@ def grade_md(
     has_tests: bool,
     has_baseline: bool,
     attached: bool = False,
+    tests_run: bool = True,
 ) -> str:
     rubric = rubrics.RUBRICS[name]
     by_repo = several_repos(checkouts)
@@ -164,20 +166,26 @@ def grade_md(
         out += [f"  - `patches/{p['file']}`: {_place(p, by_repo)}\n" for p in places]
     else:
         out.append("- The candidate changed no files.\n")
-    out.append(
-        f"- The verifier ran in `{work_dir}`, the place"
-        + (f" in {checkouts[0].get('repo')}" if by_repo else "")
-        + " with the most files changed"
-        + (
-            ": the repo's tests, a command per project, each in `/logs/verifier/tests/<n>/` (`command`, `workdir`, "
-            "`log`, `exit`, `junit.xml`), and the candidate's own new tests re-run with its source changes reverted "
-            "(`onbase.log`, `onbase.exit`, `junit-onbase.xml` there)"
-            if has_tests
-            else "; the repo has no test command"
+    if not tests_run:
+        out.append(
+            "- The repo's tests were not run for this grade. Where running them settles a question, run them yourself "
+            "in the candidate's places.\n"
         )
-        + (". `/grader/baseline.json` is the suite as it stood at the start." if has_baseline else ".")
-        + "\n"
-    )
+    else:
+        out.append(
+            f"- The verifier ran in `{work_dir}`, the place"
+            + (f" in {checkouts[0].get('repo')}" if by_repo else "")
+            + " with the most files changed"
+            + (
+                ": the repo's tests, a command per project, each in `/logs/verifier/tests/<n>/` (`command`, "
+                "`workdir`, `log`, `exit`, `junit.xml`), and the candidate's own new tests re-run with its source "
+                "changes reverted (`onbase.log`, `onbase.exit`, `junit-onbase.xml` there)"
+                if has_tests
+                else "; the repo has no test command"
+            )
+            + (". `/grader/baseline.json` is the suite as it stood at the start." if has_baseline else ".")
+            + "\n"
+        )
     ref_patches = reference.get("patches") or []
     if ref_patches:
         out.append(
@@ -271,6 +279,7 @@ def inputs(
     baseline: dict | None,
     notes: list[str] = (),
     held: set[str] | None = None,
+    tests_run: bool = True,
 ) -> dict[str, str]:
     """{path under /grader: content}. `held`: the blobs of the developer's images and files, which are files in
     the sandbox (`replay/attachments.py`)."""
@@ -289,6 +298,7 @@ def inputs(
             has_tests=has_tests,
             has_baseline=baseline is not None,
             attached=bool(held),
+            tests_run=tests_run,
         ),
         "session.txt": decisions_mod.conversation(session, first, total=TRANSCRIPT_TOTAL, held=held or set()) + "\n",
         "decisions.json": json.dumps(decisions, indent=1),
@@ -344,6 +354,7 @@ def phase(g: ToGrade, out: Outcome, put) -> None:
         baseline=g.baseline,
         notes=g.notes,
         held=attachments.held(g.task),
+        tests_run=g.tests_run,
     )
     wrote = grader.written(g.doc, [c["path"] for c in g.task.sandbox.get("checkouts") or []])
     got = grader.ask(g.sb, files, g.model_id, wrote)

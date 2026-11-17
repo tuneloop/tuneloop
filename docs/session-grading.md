@@ -98,7 +98,9 @@ judge read a cell's today (`grader.inputs`, `pairwise.side`).
 - `outside.json` and `written/`: its calls to outside systems, and the files
   it wrote outside its checkouts.
 - `patches/`: one patch per worktree or branch, labelled (above).
-- The tests on the final tree, from the verifier phase.
+- The tests on the final tree, from the verifier phase. Off for now
+  (AL-277): `GRADE.md` says they weren't run, and the grader runs them where
+  that settles a question.
 - `simulator.txt` (my call): each of the simulated user's decisions, with its
   reason. It explains a short run; it doesn't excuse one (Option A).
 
@@ -158,6 +160,8 @@ label, the host scores it):
 - **Quality:** correctness and tests, as the implement rubric asks them.
 
 The score is composed with the verifier's gates as a cell's is (`score.py`).
+For now it is the grader's alone (`score.SESSION_GATES`, AL-277): no gates,
+no fail-on-base, no files_touched.
 A session with an empty reference is graded on decisions, scope and what it
 told the user (my call).
 
@@ -268,6 +272,7 @@ confirmed.
   outcome, not twice.
 - Gates: a session whose reference has patches is gated as an implement cell
   is (changed files, existing tests). An empty one is gated on output only.
+  Both are off for now, with the tests they read (AL-277).
 - `cell.run` takes the grader phase as `grade`, and `SESSION_LIMITS.grade` is
   now true. The study's grader gets the reference and decisions on its
   task's host (`host.study`).

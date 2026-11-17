@@ -112,12 +112,17 @@ class RunLimits:
     sandbox_s: int  # the sandbox's life
     grade: bool  # whether the grader phase runs after the verifier phase
     support_ceiling_usd: float = SUPPORT_CEILING_USD  # what support may spend
+    # Whether the repo's tests run: the baseline in prep, and the suite and fail-on-base in the verifier phase. Off,
+    # the verifier phase takes the candidate's patches only, and the grader is told the tests were not run.
+    tests: bool = True
 
 
 TASK_LIMITS = RunLimits(MAX_RUNS, RUN_TIMEOUT_S, SANDBOX_S, grade=True)
 # Generous on purpose: no session is dropped for its length (docs/studies.md, decisions). Graded by the session
-# grader its run passes (`study/grade.py`).
-SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=True)
+# grader its run passes (`study/grade.py`). No tests for now (AL-277): a cold build of the suite twice in setup and
+# twice more after the candidate cost most of a run on a laptop; the gates that read them are off with them
+# (`score.SESSION_GATES`).
+SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=True, tests=False)
 
 
 def gateway_listing(gateway_url: str, key: str) -> dict[str, dict]:
@@ -182,6 +187,7 @@ class ToGrade:
     work_dir: str
     notes: list[str]
     detail: dict  # the cell's detail so far: its simulated user's decisions, its verifier phase
+    tests_run: bool = True  # whether the repo's tests ran (`RunLimits.tests`)
 
 
 @dataclass
@@ -441,13 +447,16 @@ def _replay(
     # files the recordings read that the sandbox lacks: there, empty, before anything runs (docs/task-replay.md §5.2)
     placeholders = stand_ins.make(sb, task, ctx.blobs.get, dev_home)
 
-    # What a task's cells share, made by its first.
-    made = db.prep(conn, cell.org_id, task.id, PREP_VERSION)
-    if made is None:
-        tests = prep.tests_of(sb, task.sandbox, home) if home else []
-        made = (tests, prep.baseline(sb, home, tests, dev_home) if home else None)
-        db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, tests=made[0], baseline=made[1])
-    tests, baseline = made
+    # What a task's cells share, made by its first. A run with no tests neither reads nor keeps it: kept with none, it
+    # would serve none once its runs have tests again.
+    tests, baseline = [], None
+    if limits.tests:
+        made = db.prep(conn, cell.org_id, task.id, PREP_VERSION)
+        if made is None:
+            tests = prep.tests_of(sb, task.sandbox, home) if home else []
+            made = (tests, prep.baseline(sb, home, tests, dev_home) if home else None)
+            db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, tests=made[0], baseline=made[1])
+        tests, baseline = made
     out.detail["settings"] = {
         "harness": cell.harness,
         "effort": settings.get("effort"),
@@ -520,6 +529,7 @@ def _replay(
                     seen,
                     renew,
                     grade,
+                    tests_run=limits.tests,
                 )
     finally:
         link.close()
@@ -554,6 +564,8 @@ def _grade(
     seen: dict,
     renew: Callable[[], str],
     grade: Callable,
+    *,
+    tests_run: bool = True,
 ) -> None:
     """The grader phase, in the same sandbox, then the score (§5.7), on the candidate's session as capture holds it
     (`TRANSCRIPT_TRIES`): `grade`, a task's (`grade_task`) or a study's session run's."""
@@ -577,6 +589,7 @@ def _grade(
         work_dir=(files.get("work_dir") or b"").decode(errors="replace").strip() or work,
         notes=notes,
         detail=out.detail,
+        tests_run=tests_run,
     )
     grade(g, out, ctx.blobs.put)
 
