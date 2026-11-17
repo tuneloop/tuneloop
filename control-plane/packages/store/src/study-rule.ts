@@ -282,7 +282,7 @@ export interface StudyEstimate {
   runs: number
   /** The candidates' own calls: a mean session's cost for every run. */
   agentsUsd: number | null
-  /** The simulated user, the environment agent and grading: replay's means per cell, for every run. */
+  /** The simulated user, the environment agent and grading: their means per study run so far, for every run. */
   supportUsd: number | null
   totalUsd: number | null
 }
@@ -290,7 +290,7 @@ export interface StudyEstimate {
 /**
  * What a study will cost, before it runs: every run (sessions × configs, the
  * baseline included) costs a mean session's own, plus replay's support agents
- * and grading per cell. A part with no mean is left out of the total, which
+ * and grading per run. A part with no mean is left out of the total, which
  * is null only with neither: before any replay, the sessions' own cost is the
  * estimate.
  */

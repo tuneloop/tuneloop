@@ -653,6 +653,12 @@ describe('reading studies', () => {
     }
   })
 
+  it("estimates a run's support from the study runs that came out ok", async () => {
+    // srun_a came out ok; srun_b's error costs say little of what a run costs.
+    const { planning } = (await options(owner)).json()
+    expect(planning).toEqual({ gradeUsd: 0.2, replayUsd: 0.5 })
+  })
+
   it('lists them with what they hold so far', async () => {
     const res = await as(h.app, owner, { method: 'GET', url: '/api/studies' })
     expect(res.statusCode).toBe(200)

@@ -388,7 +388,7 @@ export interface StudyOptions {
   defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
   /** Sessions in the range a study could pick, and their mean cost. */
   sessions: { pickable: number; meanCostUsd: number | null }
-  /** Replay's means per cell, for the support agents' part of the estimate. */
+  /** The support agents' and grading's means per study run so far, for that part of the estimate. */
   planning: { gradeUsd: number | null; replayUsd: number | null }
   limits: { configs: number; runs: number }
   unready: string | null
@@ -559,10 +559,13 @@ async function unrunnable(db: DB, orgId: string, ids: string[]): Promise<string 
   return why.length ? `a study can't run ${why.join(', ')}` : null
 }
 
-/** The grader's and the replay's own agents' mean cost per replayed cell, of those that came out ok. */
+/**
+ * The grader's and the replay's own agents' (simulated user, environment) mean cost per study run, over every
+ * study's runs that came out ok: a failure's cost says little of what a run costs.
+ */
 async function supportMeans(db: DB, orgId: string) {
   const row = await db.get<{ grade: string | number | null; replay: string | number | null }>(
-    `SELECT AVG(grade_cost_usd) AS grade, AVG(replay_cost_usd) AS replay FROM replay_cells
+    `SELECT AVG(grade_cost_usd) AS grade, AVG(replay_cost_usd) AS replay FROM study_runs
       WHERE org_id = $1 AND status = 'ok'`,
     [orgId],
   )
