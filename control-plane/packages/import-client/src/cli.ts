@@ -3,6 +3,8 @@
  * (docs/local-session-import.md). The control plane serves this client, and its Import page shows the command with
  * the server and a token filled in.
  */
+import { homedir } from 'node:os'
+import { basename, dirname, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import { backfill, HARNESSES, type BackfillOptions, type BackfillProgress, type SourceSummary } from './backfill'
 import { machineId } from './machine-id'
@@ -85,8 +87,13 @@ function count(v: string | undefined): number | undefined {
 
 const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`
 
-/** A dry run's preview: what would go, by harness and repo, and what wouldn't, with why. */
-export function preview(planned: BackfillProgress[], summaries: SourceSummary[]): string {
+/** A dry run's preview: what would go, by harness and repo, and what wouldn't, with why; then the repos, unless
+ * `--no-repos`; and last, that nothing was sent. */
+export function preview(
+  planned: BackfillProgress[],
+  summaries: SourceSummary[],
+  repos: { repos: RepoPlan[]; skipped: Record<string, number> } | null = null,
+): string {
   const lines: string[] = ['', 'Would upload:']
   const groups = new Map<string, { sessions: number; bytes: number }>()
   for (const e of planned) {
@@ -109,8 +116,15 @@ export function preview(planned: BackfillProgress[], summaries: SourceSummary[])
   if (skipped.length) lines.push('', 'Left out:', ...skipped)
   const failed = summaries.filter((s) => s.failed > 0 && s.found === 0)
   for (const s of failed) lines.push('', `  ${s.source}: could not be read`)
-  lines.push('', 'Nothing was sent. Run the same command without --dry-run to upload.')
-  return lines.join('\n') + '\n'
+  const reposPart = repos ? previewRepos(repos.repos, repos.skipped) : ''
+  return lines.join('\n') + '\n' + reposPart + '\nNothing was sent. Run the same command without --dry-run to upload.\n'
+}
+
+/** Where a repo is on this machine, as a developer would write it: its main checkout, or a bare repo's folder. */
+function whereIs(r: RepoPlan): string {
+  const path = basename(r.commonDir) === '.git' ? dirname(r.commonDir) : r.commonDir
+  const home = homedir()
+  return path === home || path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path
 }
 
 /** How a repo's sessions used it: worked in it, or only named paths in it. */
@@ -120,7 +134,8 @@ function used(r: RepoPlan): string {
   return r.readBy ? `${plural(r.sessions)}, read by ${r.readBy} more` : plural(r.sessions)
 }
 
-/** A dry run's repos: each one, with what of its history would go, and the sessions no repo was read for. */
+/** A dry run's repos: each one, where it is, with what of its history would go, and the sessions no repo was read
+ * for. */
 export function previewRepos(repos: RepoPlan[], skipped: Record<string, number>): string {
   const lines = ['', 'Repos, sent beside their sessions so studies can start each from its history:']
   if (!repos.length) lines.push('  none')
@@ -133,6 +148,7 @@ export function previewRepos(repos: RepoPlan[], skipped: Record<string, number>)
     ]
     lines.push(
       `  ${r.folder.padEnd(24)} ${(r.remote ?? '(no remote)').padEnd(44)} ${used(r)}`,
+      `  ${''.padEnd(24)} ${whereIs(r)}`,
       `  ${''.padEnd(24)} ${what.join('; ')}; up to ${mb(r.onDisk)} the first time`,
     )
   }
@@ -219,8 +235,7 @@ export async function main(argv: string[]): Promise<number> {
   if (tty) process.stdout.write('\r\x1b[2K')
   const repos = opts.noRepos ? null : await planRepos(placesOf(placed))
   if (opts.dryRun) {
-    if (!quiet)
-      process.stdout.write(preview(planned, summaries) + (repos ? previewRepos(repos.repos, repos.skipped) : ''))
+    if (!quiet) process.stdout.write(preview(planned, summaries, repos))
     return 0
   }
   if (!quiet) process.stdout.write(report(summaries))

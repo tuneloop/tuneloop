@@ -119,6 +119,14 @@ function repoFinder(): (path: string) => Promise<Found> {
   }
 }
 
+/** The repo a folder removed since was in, by the rule above, as its main checkout's folder name: the dry run's
+ * label, which a removed worktree would otherwise go without. Null for none. */
+export async function repoAbove(path: string): Promise<string | null> {
+  const found = await repoFinder()(path)
+  if ('skip' in found) return null
+  return basename(basename(found.commonDir) === '.git' ? dirname(found.commonDir) : (found.top ?? found.commonDir))
+}
+
 /** Whether a repo's top is the home folder or the root: git names it by its real path, so the home folder's too. */
 function atHome(top: string | null): boolean {
   if (!top || dirname(top) === top) return true
@@ -143,9 +151,10 @@ function isFolder(path: string): boolean {
 }
 
 /**
- * The repos `places` were in, each with what to send, and how many sessions had a folder no repo was read for, by
- * why (a session can have both: one folder gone, another in a repo). A path a session only named counts for a repo
- * it didn't work in (`readBy`), and goes unsaid when it is in none, or in a repo at the home folder.
+ * The repos `places` were in, each with what to send, and how many sessions no repo was read for at all, by why: one
+ * that worked in a repo has it, though another of its folders is gone (a sibling worktree removed since) or in none.
+ * A path a session only named counts for a repo it didn't work in (`readBy`), and goes unsaid when it is in none, or
+ * in a repo at the home folder.
  */
 export async function planRepos(
   places: SessionPlace[],
@@ -167,14 +176,22 @@ export async function planRepos(
     ;(p.read ? g.read : g.ran).add(who)
     groups.set(found.commonDir, g)
   }
-  const skipped: Record<string, number> = Object.fromEntries([...leftOut].map(([why, s]) => [why, s.size]))
   const repos: RepoPlan[] = []
+  const inRepo = new Set<string>()
   for (const [commonDir, g] of [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const readBy = [...g.read].filter((s) => !g.ran.has(s)).length
     const plan = await planRepo(commonDir, Math.floor(Math.min(...g.starts)) - MARGIN_S, g.ran.size, readBy)
     if ('skip' in plan) {
-      if (g.ran.size) skipped[plan.skip] = (skipped[plan.skip] ?? 0) + g.ran.size
-    } else repos.push(plan)
+      for (const who of g.ran) leftOut.set(plan.skip, (leftOut.get(plan.skip) ?? new Set<string>()).add(who))
+    } else {
+      repos.push(plan)
+      for (const who of g.ran) inRepo.add(who)
+    }
+  }
+  const skipped: Record<string, number> = {}
+  for (const [why, sessions] of leftOut) {
+    const n = [...sessions].filter((who) => !inRepo.has(who)).length
+    if (n) skipped[why] = n
   }
   return { repos, skipped }
 }

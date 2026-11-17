@@ -687,8 +687,9 @@ skills report. On top of it:
 - **Left out, and counted:** Codex guardian threads (`thread_source:
   guardian_review`), and Codex threads opened and never used (nothing past
   `session_meta`), which made empty sessions.
-- **`--dry-run` previews** sessions and sizes by harness and repo, a folder
-  that no longer exists, and what is left out with why.
+- **`--dry-run` previews** sessions and sizes by harness and repo (a
+  removed worktree's under the repo it was a worktree of), a folder that no
+  longer exists, and what is left out with why.
 - **Its version is its own** (0.3.0, above plugin-setup's), and `node:sqlite`
   loads only for OpenCode, so a Node without it still imports the rest.
 
@@ -720,7 +721,8 @@ takes each into the organization's mirror, with or without a GitHub App.
   temporary bare repo that borrows the developer's objects, less the commits
   the server already holds; with nothing new, the refs alone go. A partial
   clone is left out and counted. `--no-repos` sends the sessions alone, and
-  `--dry-run` lists each repo with its branches and its size on disk.
+  `--dry-run` lists each repo with its folder, its branches and its size on
+  disk, and counts the sessions no repo was read for at all.
 - **Other repos a session used** (`reads.ts`): the paths its tool calls'
   inputs name, by mining's rule (`start.others`), never their results: the
   path fields, the home-folder paths in a command, the files a Codex patch
