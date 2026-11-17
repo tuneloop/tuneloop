@@ -7,7 +7,11 @@ scripted sandbox and mining model."""
 import base64
 import hashlib
 import json
+import re
+import threading
+import time
 
+import psycopg
 import pytest
 
 from test_db import URL, conn, seed  # noqa: F401  (the schema fixture)
@@ -172,6 +176,87 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
 
     # Prepped once, for every study that runs it.
     assert study_db.claim_prep(conn, prep.VERSION) is None
+
+
+def test_a_prep_shows_each_step_as_it_starts_and_logs_each_as_it_finishes(conn, mirrors, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """What a developer sees of a prep while it runs (AL-274): the step it is on, written for its study's page as
+    each starts, and in the worker's log each step as it finishes, with how long it took."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    written, note = [], study_db.note_prep_progress
+
+    def noted(c, job, progress):
+        note(c, job, progress)
+        written.append(progress)
+
+    monkeypatch.setattr(study_db, "note_prep_progress", noted)
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert "ok" in line, line
+    steps = ["snapshot", "classify", "draft", "reference", "decisions"]
+    assert list(dict.fromkeys(p["step"] for p in written)) == steps, "each step, in the order it takes them"
+    assert all(isinstance(p["since"], float) for p in written), "when the step began"
+    assert conn.execute("select progress ->> 'step', progress_at is not null from session_prep").fetchone() == (
+        "decisions",
+        True,
+    ), "written to its row; what a finished prep last wrote stays, unread"
+
+    logged = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("session prep o1 s1: ")]
+    assert [re.sub(r" took \d+\.\ds$", " took", ln) for ln in logged] == [
+        "session prep o1 s1: session snapshot took",
+        "session prep o1 s1: call classification took",
+        "session prep o1 s1: draft took",
+        "session prep o1 s1: reference replay took",
+        "session prep o1 s1: decision list took",
+    ]
+
+
+class Clock:
+    def __init__(self, *times):
+        self.times = list(times)
+
+    def __call__(self):
+        return self.times.pop(0)
+
+
+def test_each_prep_step_is_logged_with_how_long_it_took_and_a_failure_with_the_step_it_was_in():
+    logged = []
+    steps = prep.Steps("session prep o1 s1", clock=Clock(100.0, 342.25, 342.25, 412.5), log=logged.append)
+    steps.step("snapshot")
+    steps.step("classify")
+    assert logged == ["session prep o1 s1: session snapshot took 242.2s"]
+    assert steps.failed("classify-calls: the model is down") == (
+        "session prep o1 s1: failed in the call classification after 70.2s (classify-calls: the model is down)"
+    )
+
+
+def test_a_preps_step_is_written_as_it_starts_then_on_a_timer_changed_or_not():
+    """Every `PROGRESS_S` though nothing moved, as a run's is: one that stops coming says its worker has stopped."""
+    written, enough = [], threading.Event()
+
+    def write(p):
+        written.append(p)
+        if len(written) >= 3:
+            enough.set()
+
+    steps = prep.Steps("session prep o1 s1", write, clock=lambda: 100.0, log=lambda line: None)
+    with steps.ticking(every=0.01):
+        steps.step("reference")
+        assert written[0] == {"step": "reference", "since": 100.0}
+        assert enough.wait(5), "it went on writing"
+    n = len(written)
+    time.sleep(0.05)
+    assert len(written) == n, "and stops once the prep is done"
+    assert all(w == written[0] for w in written)
+
+
+def test_a_preps_progress_write_that_fails_never_stops_the_prep():
+    def write(p):
+        raise psycopg.OperationalError("the database went away")
+
+    steps = prep.Steps("session prep o1 s1", write, log=lambda line: None)
+    with steps.ticking(every=0.01):
+        steps.step("draft")
+        time.sleep(0.03)
 
 
 def test_a_background_tasks_event_is_no_message_of_the_simulated_users(conn, mirrors, tmp_path):  # noqa: F811
@@ -380,7 +465,7 @@ def test_a_replay_that_cannot_finish_fails_the_prep_to_be_tried_again(conn, mirr
     kept_in_a_study(conn, commit, talked(commit))
     broken = ScriptedDriver([{"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n"}])
     line = prep_one(conn, root, tmp_path, Recorded(), replay=broken)
-    assert "failed" in line
+    assert re.match(r"session prep o1 s1: failed in the reference replay after \d+\.\ds \(", line), line
     status, error, reference = conn.execute("select status, error, reference from session_prep").fetchone()
     assert (status, reference) == ("failed", None)
     assert "driver failed before the task" in error
@@ -404,7 +489,7 @@ def test_a_session_snapshot_that_cannot_be_made_fails_the_prep(conn, mirrors, tm
     kept_in_a_study(conn, commit, talked(commit))
     broken = Recorded(answers=[("git tag -f start", Exec(1, "", "the install broke"))])
     line = prep_one(conn, root, tmp_path, broken)
-    assert "failed" in line
+    assert line.startswith("session prep o1 s1: failed in the session snapshot after "), line
     status, error = conn.execute("select status, error from session_prep").fetchone()
     assert status == "failed" and "session's snapshot" in error
 

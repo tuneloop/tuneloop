@@ -691,14 +691,13 @@ describe('reading studies', () => {
             reason: 'the simulated user ended',
             seconds: 312.5,
             costs: { agent: 1, support: 0.5, grade: 0.2 },
-            agentRuns: 2,
             score: 0.75,
             verdict: 'partial',
             reusedFrom: null,
             progress: null,
           },
           // An error's reason is its error, as a cell's is.
-          [study.configs[0].id]: expect.objectContaining({ id: 'srun_b', status: 'error', agentRuns: 0 }),
+          [study.configs[0].id]: expect.objectContaining({ id: 'srun_b', status: 'error' }),
         },
       }),
     ])
@@ -1120,8 +1119,42 @@ describe('a kept session waiting for its prep', () => {
   it("shows the queued prep, not an older version's", async () => {
     const { study } = (await read(owner, id)).json()
     expect(study.sessions).toEqual([
-      expect.objectContaining({ sessionId: 's-wait', prep: 'queued', prepError: null, reference: null }),
+      expect.objectContaining({
+        sessionId: 's-wait',
+        prep: 'queued',
+        prepError: null,
+        reference: null,
+        prepProgress: null,
+      }),
     ])
+  })
+
+  it('shows the step a running prep is on, and nothing of it once the prep has ended (AL-274)', async () => {
+    // What the worker writes (`study/prep.py` `Steps`), its time in its clock's seconds.
+    const progressed = (status: string) =>
+      h.db.run(
+        `UPDATE session_prep SET status = $2, progress = $3, progress_at = '2026-11-17T12:00:00Z'
+          WHERE org_id = $1 AND session_id = 's-wait' AND version = 5`,
+        [owner.orgId, status, JSON.stringify({ step: 'reference', since: 1790000000.5 })],
+      )
+    try {
+      await progressed('running')
+      const [running] = (await read(owner, id)).json().study.sessions
+      expect(running.prepProgress).toEqual({
+        step: 'reference',
+        since: new Date(1790000000500).toISOString(),
+        at: '2026-11-17T12:00:00.000Z',
+      })
+      await progressed('ok')
+      const [ended] = (await read(owner, id)).json().study.sessions
+      expect(ended.prepProgress, 'what an ended prep last wrote stays unread').toBeNull()
+    } finally {
+      await h.db.run(
+        `UPDATE session_prep SET status = 'queued', progress = null, progress_at = null
+          WHERE org_id = $1 AND session_id = 's-wait' AND version = 5`,
+        [owner.orgId],
+      )
+    }
   })
 })
 

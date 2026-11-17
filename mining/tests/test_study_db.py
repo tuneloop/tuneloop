@@ -366,6 +366,31 @@ def test_a_released_prep_is_claimed_again_without_spending_an_attempt(conn):  # 
     assert again.attempts == 1
 
 
+def test_a_preps_progress_is_written_only_while_its_claim_is_this_workers(conn):  # noqa: F811
+    """The step its study's page shows while it runs (AL-274): a worker whose claim lapsed, or whose prep has
+    ended, writes no more of it, so a late write never stands over the prep another worker now holds."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    job = db.claim_prep(conn, VERSION)
+    shown = "select progress, progress_at is not null from session_prep where session_id = 's-1'"
+    db.note_prep_progress(conn, job, {"step": "classify", "since": 100.0})
+    assert conn.execute(shown).fetchone() == ({"step": "classify", "since": 100.0}, True)
+
+    conn.execute("update session_prep set claimed_at = now() - interval '5 hours'")
+    taken = db.claim_prep(conn, VERSION)
+    db.note_prep_progress(conn, taken, {"step": "snapshot", "since": 200.0})
+    db.note_prep_progress(conn, job, {"step": "reference", "since": 150.0})
+    assert conn.execute(shown).fetchone()[0] == {"step": "snapshot", "since": 200.0}, "the lapsed claim's is dropped"
+
+    assert db.finish_prep(conn, taken, status="ok", snapshot_key="sk", sandbox={}, host={}, error=None)
+    db.note_prep_progress(conn, taken, {"step": "decisions", "since": 300.0})
+    assert conn.execute(shown).fetchone()[0] == {"step": "snapshot", "since": 200.0}, "nor one after it ended"
+
+
 # ---- titles ----
 
 

@@ -35,21 +35,26 @@ export interface ReplayRun {
   transcript: () => Promise<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>
 }
 
+const count = (xs: Any[], key: string, v: string) => xs.filter((x) => x[key] === v).length
+
 export function replaySub(d: Any): string {
   const sim = arr(d.simulator)
-  const env = arr(d.environment)
-  const count = (xs: Any[], key: string, v: string) => xs.filter((x) => x[key] === v).length
   const sent = count(sim, 'action', 'send') + count(sim, 'action', 'rewrite') + count(sim, 'action', 'answer')
+  return [plural(arr(d.runs).length, 'agent run'), sent ? plural(sent, 'message') + ' sent' : '', ...replayTail(d)]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** What the replay's simulated user skipped and its environment did with the calls it was asked: after its counts. */
+export function replayTail(d: Any): string[] {
+  const sim = arr(d.simulator)
+  const env = arr(d.environment)
   return [
-    plural(arr(d.runs).length, 'agent run'),
-    sent ? plural(sent, 'message') + ' sent' : '',
     count(sim, 'action', 'skip') ? `${count(sim, 'action', 'skip')} skipped` : '',
     count(env, 'decision', 'respond') ? `${plural(count(env, 'decision', 'respond'), 'call')} played back` : '',
     count(env, 'decision', 'related') ? `${count(env, 'decision', 'related')} related` : '',
     count(env, 'decision', 'no_access') ? `${count(env, 'decision', 'no_access')} refused` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ')
+  ].filter(Boolean)
 }
 
 /** A blob of the run's, read when asked for. */
@@ -238,25 +243,7 @@ function OnePatch({ run, name }: { run: ReplayRun; name: string }) {
 }
 
 export function Settings({ run }: { run: ReplayRun }) {
-  const d = run.detail
-  const runs = arr(d.runs)
-  const s = obj(d.settings)
-  const hist = obj(d.history)
-  const cut = Number(hist.results_cut ?? 0) + Number(hist.items_left_out ?? 0) + Number(hist.inputs_cut ?? 0)
-  const facts: Array<[string, string]> = [
-    ['Harness', HARNESS_NAMES[run.harness as Harness] ?? run.harness],
-    ['Model id', str(s.model_id) || run.model],
-    ['Window', s.window ? `${Number(s.window).toLocaleString('en-US')} tokens` : '—'],
-    ['Effort', str(s.effort) || 'default'],
-    ['History', !Object.keys(hist).length ? 'none' : cut ? 'text, cut to fit' : 'text, whole'],
-    ['Test baseline', s.baseline ? 'yes' : 'no'],
-    // a test command per project (`workdir` empty for the root); a cell from before had one, `test_cmd`
-    ...(str(s.test_cmd) ? ([['Tests', str(s.test_cmd)]] as Array<[string, string]>) : []),
-    ...arr(s.tests).map(
-      (t) => ['Tests', str(t.workdir) ? `${str(t.workdir)}: ${str(t.command)}` : str(t.command)] as [string, string],
-    ),
-    ...Object.entries(obj(s.support_models)).map(([k, v]) => [words(k), String(v)] as [string, string]),
-  ]
+  const runs = arr(run.detail.runs)
   return (
     <div className="flex flex-col gap-3">
       {runs.length ? (
@@ -289,13 +276,38 @@ export function Settings({ run }: { run: ReplayRun }) {
       ) : (
         <p className="text-[13px] italic text-muted-fg">No agent run.</p>
       )}
-      <div className="flex flex-wrap gap-x-5 gap-y-1 text-[12.5px]">
-        {facts.map(([k, v]) => (
-          <span key={k}>
-            <span className="text-muted-fg">{k}</span> <span className="font-mono text-[12px]">{v}</span>
-          </span>
-        ))}
-      </div>
+      <SettingsFacts run={run} />
+    </div>
+  )
+}
+
+/** A run's settings, as a line of facts: its harness, model id, window, effort, history, tests and support models. */
+export function SettingsFacts({ run }: { run: ReplayRun }) {
+  const d = run.detail
+  const s = obj(d.settings)
+  const hist = obj(d.history)
+  const cut = Number(hist.results_cut ?? 0) + Number(hist.items_left_out ?? 0) + Number(hist.inputs_cut ?? 0)
+  const facts: Array<[string, string]> = [
+    ['Harness', HARNESS_NAMES[run.harness as Harness] ?? run.harness],
+    ['Model id', str(s.model_id) || run.model],
+    ['Window', s.window ? `${Number(s.window).toLocaleString('en-US')} tokens` : '—'],
+    ['Effort', str(s.effort) || 'default'],
+    ['History', !Object.keys(hist).length ? 'none' : cut ? 'text, cut to fit' : 'text, whole'],
+    ['Test baseline', s.baseline ? 'yes' : 'no'],
+    // a test command per project (`workdir` empty for the root); a cell from before had one, `test_cmd`
+    ...(str(s.test_cmd) ? ([['Tests', str(s.test_cmd)]] as Array<[string, string]>) : []),
+    ...arr(s.tests).map(
+      (t) => ['Tests', str(t.workdir) ? `${str(t.workdir)}: ${str(t.command)}` : str(t.command)] as [string, string],
+    ),
+    ...Object.entries(obj(s.support_models)).map(([k, v]) => [words(k), String(v)] as [string, string]),
+  ]
+  return (
+    <div className="flex flex-wrap gap-x-5 gap-y-1 text-[12.5px]">
+      {facts.map(([k, v]) => (
+        <span key={k}>
+          <span className="text-muted-fg">{k}</span> <span className="font-mono text-[12px]">{v}</span>
+        </span>
+      ))}
     </div>
   )
 }
