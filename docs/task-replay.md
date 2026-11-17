@@ -488,6 +488,27 @@ what the candidate did. A message that refers to something the re-run lacks
 (the original agent's own findings, a PR it never had, a skipped message) is
 skipped.
 
+**The final decision** (AL-264). Once none of the user's messages remain,
+the decision reads both sessions like any other. Before, a cheap look at the
+candidate's last reply decided whether to ask it at all. A candidate that
+agreed a plan and stopped without asking read as finished, and the run ended
+on an empty patch, scored 0, where the original agent had gone on to make
+the change. The final decision may also:
+
+- nudge the candidate with a fixed message (`NUDGE`, "Go ahead and implement
+  it."), once per run. The cell opens a nudge only when the session's
+  reference has changes and the candidate has none (`changes.py changed`
+  counts the places `pick` would keep). With a nudge open, an end is a
+  nudge.
+- send or rewrite a message it skipped (held), once each, when what the
+  message refers to now exists in the re-run. Only the final decision sees
+  the held messages, so none goes out of order mid-session.
+
+The tool is the same for every decision, so each one still reads the one
+before it from the cache, and what a decision may choose is in its ask. A
+choice it doesn't offer is asked once more. Made again, it ends the run,
+graded, as a declined decision does.
+
 **A busy model** (AL-247). On Bedrock a busy spell lasts minutes. In the
 DeepSeek study, two quick retries, and none for an error inside a 200's
 stream, ended four runs in errors and left one ungraded.

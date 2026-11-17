@@ -70,8 +70,9 @@ def simulator_text(steps: list[dict], script: list[dict]) -> str:
     out = []
     for n, s in enumerate(steps, 1):
         k = s.get("script_index")
+        late = ", skipped earlier and sent once none was left" if s.get("held") is not None else ""  # AL-264
         about = (
-            f" the session's message {k + 2}: {(script[k].get('user') or '').strip()[:600]!r}"
+            f" the session's message {k + 2}{late}: {(script[k].get('user') or '').strip()[:600]!r}"
             if isinstance(k, int) and 0 <= k < len(script)
             else " no message of the session's (none was left)"
         )

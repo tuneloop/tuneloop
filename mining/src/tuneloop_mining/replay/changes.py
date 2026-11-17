@@ -13,6 +13,9 @@ used (AL-223, a study's run: `<other>`, each a checkout of its own repo):
                                                    after its last: <out>/agent.patch, <out>/work_dir, a patch
                                                    per place in <out>/patches/ listed in <out>/patches.json, and
                                                    the tree agent.patch is from on stdout
+  python3 changes.py changed <home> <record> [<seen>]
+                                                   between its runs: how many places `pick` would keep, on
+                                                   stdout (whether it has changed anything yet, AL-264)
 
 `pick` reads places as mining's driver reads a session's reference (driver.py `write_patches`), so a run is
 compared like with like: each branch, and each worktree with a detached HEAD. A branch ends at the tree of the
@@ -325,19 +328,30 @@ def changed(home, a, b):
     return [n for n in raw(home, "diff", "--name-only", "-z", "--no-renames", a, b).split("\0") if n]
 
 
-def pick(home, stood, out, seen=None):
-    """Writes the candidate's patches, the first of the home repo's again as agent.patch, and where that one's work
-    is; returns the tree agent.patch is from ("" for none). `seen`: what `follow` kept. `stood["others"]`: each
-    other repo's record, whose places are patches too."""
+def repos_of(home, stood, seen=None):
+    """[(folder, its record, what `follow` kept of it)]: the home repo, then each other repo `stood["others"]`
+    records."""
     seen = seen or {}
     repos = [(home, stood, {k: v for k, v in seen.items() if k != "others"})]
-    repos += [(o, r, (seen.get("others") or {}).get(o)) for o, r in (stood.get("others") or {}).items()]
+    return repos + [(o, r, (seen.get("others") or {}).get(o)) for o, r in (stood.get("others") or {}).items()]
+
+
+def places(repos):
+    """Each place the candidate changed in `repos` (`repos_of`), as `options` finds it, with its repo, ranked."""
     found = []
     for at, its, its_seen in repos:
         if is_repo(at):
             repo = repo_of(at)
             found += [{**o, "home": at, "repo": repo} for o in options(at, its, its_seen) if o["n"]]
-    found.sort(key=rank)
+    return sorted(found, key=rank)
+
+
+def pick(home, stood, out, seen=None):
+    """Writes the candidate's patches, the first of the home repo's again as agent.patch, and where that one's work
+    is; returns the tree agent.patch is from ("" for none). `seen`: what `follow` kept. `stood["others"]`: each
+    other repo's record, whose places are patches too."""
+    repos = repos_of(home, stood, seen)
+    found = places(repos)
     os.makedirs(os.path.join(out, "patches"), exist_ok=True)
     kept = []
     for i, o in enumerate(found):
@@ -403,6 +417,15 @@ def bundle(home, bases, stood, path):
             git(home, "update-ref", "-d", ref)
 
 
+def _seen(path):
+    """What `follow` kept at `path`; None when it never ran (no run ended, or the candidate's harness made none)."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def main(argv):
     if len(argv) >= 3 and argv[1] == "record":
         got = record(argv[2])
@@ -416,14 +439,12 @@ def main(argv):
     if len(argv) in (5, 6) and argv[1] == "pick":
         with open(argv[3]) as f:
             stood = json.load(f)
-        seen = None
-        if len(argv) == 6:
-            try:
-                with open(argv[5]) as f:
-                    seen = json.load(f)
-            except (OSError, ValueError):
-                seen = None  # never followed: no run ended, or the candidate's harness made none
-        print(pick(argv[2], stood, argv[4], seen))
+        print(pick(argv[2], stood, argv[4], _seen(argv[5]) if len(argv) == 6 else None))
+        return 0
+    if len(argv) in (4, 5) and argv[1] == "changed":
+        with open(argv[3]) as f:
+            stood = json.load(f)
+        print(len(places(repos_of(argv[2], stood, _seen(argv[4]) if len(argv) == 5 else None))))
         return 0
     print(__doc__, file=sys.stderr)
     return 2

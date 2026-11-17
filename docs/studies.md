@@ -313,6 +313,11 @@ two loops the way task mining and replay split today:
     simulated user may still end sooner. This replaces the cell's `MAX_RUNS`
     of 8. A candidate that finished and only offers more (a PR, a deploy,
     more changes) is not answered: the simulated user moves on or ends.
+  - once no message is left, the final decision reads both sessions
+    (AL-264). It may nudge a candidate that has changed nothing where the
+    session did, once, and send a message it skipped earlier once that
+    message applies. It ends only when neither applies and the candidate
+    isn't waiting on the user (`docs/task-replay.md` §5.4).
   - a candidate blocked on its environment (a branch, a credential, a tool
     the sandbox lacks, which nothing the user said supplies) is ended by the
     simulated user (`blocked`), or by the cell after its third answer in a

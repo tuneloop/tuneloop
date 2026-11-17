@@ -19,6 +19,8 @@ export interface SimDecision {
   message?: string
   why?: string
   script_index?: number | null
+  /** The final decision's (AL-264): the session's message it sent, or rewrote, after skipping it earlier. */
+  held?: number | null
 }
 
 /** One of the environment agent's answers (`cell.py`'s `detail.environment`). */
@@ -117,8 +119,16 @@ const SIM_WHAT: Record<string, string> = {
   rewrite: 'rewrites the next message',
   skip: 'skips a message',
   answer: 'answers the agent',
+  nudge: 'nudges the agent to go ahead',
   blocked: 'ends the session: the agent is blocked',
   end: 'ends the session',
+}
+
+/** What a decision did, after "Simulated user". */
+function simWhat(d: SimDecision): string {
+  if (d.held != null && (d.action === 'send' || d.action === 'rewrite'))
+    return `${d.action === 'send' ? 'sends' : 'rewrites'} the session's message ${d.held}, which it had skipped`
+  return SIM_WHAT[d.action] ?? d.action
 }
 
 /** A decision, as a divider between runs. */
@@ -127,7 +137,7 @@ export function decisionHtml(d: SimDecision): string {
     '<div class="rp-sim rp-sim-' +
     esc(d.action) +
     '"><span class="rp-sim-a">Simulated user ' +
-    esc(SIM_WHAT[d.action] ?? d.action) +
+    esc(simWhat(d)) +
     '</span>' +
     (d.why ? '<span class="rp-sim-w">' + esc(d.why) + '</span>' : '') +
     '</div>'

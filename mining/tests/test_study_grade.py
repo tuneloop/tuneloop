@@ -201,3 +201,18 @@ def test_a_run_that_changed_another_repo_has_that_place_graded_in_its_repo():
 def test_a_sessions_single_repo_places_are_not_named_by_repo():
     label = {"repo": "acme/app", "checkout": "/r", "branch": "main", "from": "start", "base": "b" * 40, "files": []}
     assert grade._place(label).startswith("`/r` on `main`")
+
+
+def test_simulator_text_says_which_messages_went_out_late_and_shows_a_nudge():
+    """AL-264: the final decision may send a message the simulated user skipped earlier, or nudge the candidate in
+    a message of its own: the grader reads which, beside the session's own order."""
+    script = [{"user": "rebase and check"}, {"user": "merged, clean up"}]
+    steps = [
+        {"action": "skip", "message": "", "why": "nothing to rebase", "script_index": 0},
+        {"action": "skip", "message": "", "why": "housekeeping", "script_index": 1},
+        {"action": "nudge", "message": "Go ahead and implement it.", "why": "a plan", "script_index": None},
+        {"action": "send", "message": "rebase and check", "why": "applies now", "script_index": 0, "held": 2},
+    ]
+    text = grade.simulator_text(steps, script)
+    assert "3. nudge, about no message of the session's (none was left)\n  sent: 'Go ahead and implement it.'" in text
+    assert "4. send, about the session's message 2, skipped earlier and sent once none was left: 'rebase" in text
