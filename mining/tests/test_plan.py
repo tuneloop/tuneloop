@@ -247,14 +247,15 @@ def test_a_shell_that_does_not_keep_its_folder_starts_where_the_agent_says():
     assert "cwd_after" not in step(call("Bash", "shell", {"command": "cd sub && ls"}))
 
 
-def test_claude_code_keeps_a_lines_folder_only_when_the_line_exits_0():
+def test_claude_code_keeps_a_lines_folder_only_when_its_main_thread_line_exits_0():
     """Claude Code runs each line as `… && eval '<line>' && pwd -P >| <file>` and starts the next where the file says,
-    so a line's `cd`s stay only when the whole line exits 0 (AL-273). A line ending in a grep exited 0 or 1, which
-    the wire doesn't say: the replay's own exit decides."""
+    so a line's `cd`s stay only when the whole line exits 0 (AL-273), and a subagent's never (AL-246). A line ending
+    in a grep exited 0 or 1, which the wire doesn't say: the replay's own exit decides."""
     failed = call("Bash", "shell", {"command": "cd sub && make gen"}, "make: *** [gen] Error 2", is_error=True)
     assert step(failed)["cd_kept"] == "never"
     assert step(call("Bash", "shell", {"command": "cd sub && grep -rn x . | grep -v y"}))["cd_kept"] == "exit 0"
     assert "cd_kept" not in step(call("Bash", "shell", {"command": "cd sub && make gen"}))
+    assert step(call("Bash", "shell", {"command": "cd sub && make gen"}, agent="a1"))["cd_kept"] == "never"
     opencode = plan.Context(source="opencode", cwd="/r")
     assert "cd_kept" not in step(call("bash", "shell", {"command": "cd sub && make gen"}, "x", is_error=True), opencode)
     codex = step(codex_call("exec_command", "shell", {"cmd": "cd sub && make gen"}, "x", exit_code=2), CODEX)
@@ -282,7 +283,7 @@ def test_a_check_line_still_moves_the_shell_as_its_cd_did():
     with it, and every later relative path ran from the wrong folder (AL-203: `cd mining && uv run pytest … | grep`,
     then `mv crates/core/examples/x.rs …` found no file). Its `cd`s run, with any exit taken: each that starts its
     chain, and one after a check only when the recording shows the check passed (its exit 0, in the last chain).
-    Claude Code keeps none when the line failed (AL-273)."""
+    Claude Code keeps none when the line failed (AL-273), nor a subagent's (AL-246)."""
     moved = step(call("Bash", "shell", {"command": "cd mining && uv run pytest tests/x.py -q 2>&1 | grep -E 'passed'"}))
     assert (moved["kind"], moved["command"], moved["exit_unknown"]) == ("shell", "cd mining", True)
     for cmd, cds in (
@@ -303,6 +304,7 @@ def test_a_check_line_still_moves_the_shell_as_its_cd_did():
     assert step(failed)["kind"] == "skip", "Claude Code read no folder back after a line that failed"
     pi = plan.Context(source="pi", cwd="/r")
     assert step(failed, pi)["command"] == "cd sub", "the build failed or passed: only the first cd is known to have run"
+    assert step(call("Bash", "shell", {"command": "cd sub && pytest"}, agent="a1"))["kind"] == "skip", "a subagent's"
     reset = step(call("Bash", "shell", {"command": "cd /tmp && pytest"}, "1 passed\nShell cwd was reset to /r"))
     assert (reset["command"], reset["cwd_after"]) == ("cd /tmp", "/r")
     opencode = plan.Context(source="opencode", cwd="/r")
@@ -345,9 +347,12 @@ def test_enter_worktree_as_claude_code_prints_it_quotes_the_path_and_branch():
 
 
 def test_enter_worktree_by_path_moves_into_one_that_exists():
-    """EnterWorktree's `path`: a worktree already made (by `git worktree add`), entered, not made."""
+    """EnterWorktree's `path`: a worktree already made (by `git worktree add`), entered, not made. Claude Code
+    resolves a relative one from where its shell stands, which only the driver knows (AL-246)."""
     entered = step(call("EnterWorktree", "other", {"path": ".claude/worktrees/fix"}, "Switched to the worktree."))
-    assert entered == {"kind": "worktree", "path": "/r/.claude/worktrees/fix", "created": False}
+    assert entered == {"kind": "worktree", "path": ".claude/worktrees/fix", "created": False}
+    absolute = step(call("EnterWorktree", "other", {"path": "/r/.claude/worktrees/fix"}, "Switched to the worktree."))
+    assert absolute["path"] == "/r/.claude/worktrees/fix"
 
 
 def test_tools_that_touch_no_files_are_skipped():

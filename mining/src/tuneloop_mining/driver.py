@@ -93,7 +93,7 @@ redacted. Per kind:
                  logged on a divergence); ok_codes (optional: the exits that count as success, default [0]);
                  exit_unknown (optional: the recording kept no exit status, so any exit is taken);
                  cd_kept (optional: when the folder the line leaves the shell in is the next line's, as the harness
-                 reads it back: "never" (a Claude Code line whose recording failed) or "exit 0"
+                 reads it back: "never" (a Claude Code subagent's line, or one whose recording failed) or "exit 0"
                  (only if it exits 0 here: a Claude Code line whose recording exited 0 or 1). Absent: always);
                  cwd_after (optional: where the harness put the shell back after it); expect_tree (optional: the tree
                  of the commit the command made, checked against HEAD's in the checkout whose HEAD it moved, else in
@@ -109,9 +109,9 @@ redacted. Per kind:
                  branches the command names that the session's output showed: each made first, in each checkout's
                  repo that lacks it and holds the commit, as GitHub may have deleted it since); shows (recorded:
                  {ref: commit}, what the command's own output showed)
-  worktree       path; branch (defaults to the path's last part); created (true: the harness made it, so it is made
-                 if missing, from base, else from HEAD); base (optional: the ref it was made from, e.g. origin/HEAD;
-                 HEAD when the checkout lacks it). The shell moves there
+  worktree       path (a relative one from the shell's folder); branch (defaults to the path's last part); created
+                 (true: the harness made it, so it is made if missing, from base, else from HEAD); base (optional:
+                 the ref it was made from, e.g. origin/HEAD; HEAD when the checkout lacks it). The shell moves there
   exit_worktree  remove (true: the worktree is removed). The shell goes back to home
   move           checkout; to: the checkout put on commit `to`, with its uncommitted work carried on top
   program        source: a Codex `exec` program the planner couldn't read call by call (an input it computes, a
@@ -824,7 +824,7 @@ def program_call(tool, arg, want, home, state, faketime, deadline):
 
 
 def worktree(step, state):
-    path = step["path"]
+    path = os.path.normpath(os.path.join(state["cwd"], step["path"]))  # Claude Code: `resolve(getCwd(), path)`
     if step.get("created") and not os.path.isdir(path):
         repo = git(state["cwd"], "rev-parse", "--show-toplevel").stdout.strip() or state["home"]
         base = step.get("base")

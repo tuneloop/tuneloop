@@ -162,12 +162,13 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
 
 def _cd_kept(call: Call, ctx: Context) -> str | None:
     """When the folder a shell line leaves Claude Code's shell in is where its next line starts (the driver's
-    `cd_kept`). Claude Code runs a line as `<setup> && eval '<line>' && pwd -P >| <file>` (2.1.326), so a line
-    whose recording failed keeps none of its `cd`s (AL-273). A line ending in a grep exited 0 or 1, which its result
-    doesn't say: kept only if it exits 0 in the replay. None: kept, and for every other harness as it was."""
+    `cd_kept`). Claude Code runs a line as `<setup> && eval '<line>' && pwd -P >| <file>` and reads the file back
+    only for its main thread (2.1.326): a subagent's line keeps none of its `cd`s (AL-246), nor one whose recording
+    failed (AL-273). A line ending in a grep exited 0 or 1, which its result doesn't say: kept only if it exits 0 in
+    the replay. None: kept, and for every other harness as it was."""
     if ctx.source != "claude-code" or call.action != "shell":
         return None
-    if call.is_error:
+    if call.agent is not None or call.is_error:
         return "never"
     return "exit 0" if _no_match_ok(command_of(call)) else None
 
@@ -236,7 +237,8 @@ def _step_of(call: Call, ctx: Context) -> dict:
             return {"kind": "skip", "why": "failed"}
         entered = call.input.get("path") if isinstance(call.input, dict) else None
         if isinstance(entered, str) and entered:  # one that exists (a `git worktree add` made it): moved into
-            return {"kind": "worktree", "path": _abs(entered, ctx, call), "created": False}
+            # a relative one from where the shell stands, which the driver knows (AL-246)
+            return {"kind": "worktree", "path": entered, "created": False}
         m = rules.WORKTREE_CREATED.search(call.result)
         return (
             {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True, "base": _WORKTREE_BASE}
