@@ -148,7 +148,7 @@ export async function draftBase(db: DB, orgId: string): Promise<DraftBase> {
   if (!key) {
     throw new RoutingDraftRefused(
       'no_mining_key',
-      'a draft is served on the Mining key, and this organization has no working one; save its sandbox setup on the Benchmarks tab to mint one',
+      'a draft is served on the Mining key, and this organization has no working one; save its sandbox setup on the Session Replay tab to mint one',
     )
   }
   const active = isObject(published.compiled.routing) ? published.compiled.routing : null

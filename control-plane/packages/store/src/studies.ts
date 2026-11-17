@@ -35,13 +35,13 @@
  * Every query is scoped by organization as well as by id.
  */
 import { createHash } from 'node:crypto'
-import type { ValidationError, Validator } from '@tuneloop/cp-config'
-import { publishedSignals, type PoolSignal } from './datasets'
+import type { SignalMethod, ValidationError, Validator } from '@tuneloop/cp-config'
+import { readSignals } from './config-signals'
 import type { DB } from './db'
 import { githubConnection } from './github'
 import { newStudyConfigId, newStudyId } from './ids'
 import { REBUILT, sessionTitle } from './sessions'
-import { FROM_SIDE, HARNESSES, MAX_PARALLEL, planningOf, ratingsOf, type CellCheck, type Ratings } from './replay'
+import { FROM_SIDE, HARNESSES, MAX_PARALLEL, ratingsOf, type CellCheck, type Ratings } from './replay'
 import {
   RoutingDraftRefused,
   draftBase,
@@ -559,9 +559,49 @@ async function unrunnable(db: DB, orgId: string, ids: string[]): Promise<string 
   return why.length ? `a study can't run ${why.join(', ')}` : null
 }
 
+/** The grader's and the replay's own agents' mean cost per replayed cell, of those that came out ok. */
 async function supportMeans(db: DB, orgId: string) {
-  const planning = await planningOf(db, orgId)
-  return { gradeUsd: planning.gradeCost, replayUsd: planning.replayCost }
+  const row = await db.get<{ grade: string | number | null; replay: string | number | null }>(
+    `SELECT AVG(grade_cost_usd) AS grade, AVG(replay_cost_usd) AS replay FROM replay_cells
+      WHERE org_id = $1 AND status = 'ok'`,
+    [orgId],
+  )
+  return { gradeUsd: num(row?.grade), replayUsd: num(row?.replay) }
+}
+
+/** A published signal a study's rule can match: an `llm` one with its declared values. */
+export interface PoolSignal {
+  name: string
+  method: SignalMethod
+  values: string[]
+}
+
+/**
+ * The signals the organization's published configuration labels with. The
+ * gateway's compiler leaves out a list equal to its seed (`drop_defaults`,
+ * crates/core/src/compile.rs), so a configuration without one published the
+ * organization's own rows as they were (signals.md §11).
+ */
+async function publishedSignals(db: DB, orgId: string): Promise<PoolSignal[]> {
+  const row = await db.get<{ signals: unknown }>(
+    `SELECT v.compiled -> 'signals' AS signals FROM organizations o
+       JOIN org_config_versions v ON v.org_id = o.id AND v.version = o.active_config_version
+      WHERE o.id = $1`,
+    [orgId],
+  )
+  if (Array.isArray(row?.signals)) {
+    const compiled = row.signals as Array<{ name: string; method: SignalMethod; values?: Array<{ name: string }> }>
+    return compiled.map((s) => ({
+      name: s.name,
+      method: s.method,
+      values: s.method === 'llm' ? (s.values ?? []).map((v) => v.name) : [],
+    }))
+  }
+  return (await readSignals(db, orgId)).map((s) => ({
+    name: s.name,
+    method: s.method,
+    values: s.method === 'llm' ? s.values.map((v) => v.value) : [],
+  }))
 }
 
 const lists = (routing: RoutingBlock | null): StudyBase | null =>
@@ -1082,7 +1122,7 @@ const READS = `FROM study_runs x
 const REUSED_FROM = `CASE WHEN x.reuses IS NOT NULL
   THEN jsonb_build_object('studyId', r.study_id, 'studyLabel', o.label) END AS "reusedFrom"`
 
-const num = (x: string | number | null) => (x == null ? null : Number(x))
+const num = (x: string | number | null | undefined) => (x == null ? null : Number(x))
 
 function runSummary(r: RunSummaryRow): StudyRunSummary {
   return {

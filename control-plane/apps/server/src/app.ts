@@ -22,14 +22,11 @@ import {
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
 import { registerConfigRoutes } from './routes/config'
-import { registerDatasetRoutes } from './routes/datasets'
-import { registerTaskRoutes } from './routes/tasks'
 import { registerGithubRoutes } from './routes/github'
 import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
-import { registerReplayRoutes } from './routes/replay'
 import { registerRoutingDraftRoutes } from './routes/routing-drafts'
 import { registerSandboxRoutes } from './routes/sandbox'
 import { registerSessionRoutes } from './routes/sessions'
@@ -53,12 +50,12 @@ export interface AppDeps {
    * a 503 -- see `routes/config.ts`.
    */
   configKey?: MasterKey | null
-  /** The gateway's blob store, for a frozen task's patch and recorded outputs. Null without a gateway. */
+  /** The gateway's blob store, for a study run's patches, transcript and recorded outputs. Null without a gateway. */
   blobs?: BlobReader | null
   /** GitHub's API, for connecting an organization's App. A fake in tests. */
   github?: GithubClient
   /**
-   * The sandbox providers this deployment offers for task replay, from
+   * The sandbox providers this deployment offers for session replay, from
    * `SANDBOX_PROVIDERS`; none when absent. Modal is offered on top.
    */
   sandboxProviders?: readonly DeploymentSandboxProvider[]
@@ -103,9 +100,6 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
-  registerDatasetRoutes(app, { db: deps.db })
-  registerReplayRoutes(app, { db: deps.db, blobs: deps.blobs ?? null })
-  registerTaskRoutes(app, { db: deps.db, blobs: deps.blobs ?? null })
   registerSandboxRoutes(app, {
     db: deps.db,
     configKey: deps.configKey ?? null,

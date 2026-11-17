@@ -204,8 +204,8 @@ export function unservedModels(blocks: RoutingBlock[], offered: string[]): strin
 
 /**
  * A rule as kept, or why it is refused: candidates for Everything else, since
- * a config has nothing behind it; each entry's match checked as a dataset's
- * filters are (`checkFilters`); no two entries with the same match; every
+ * a config has nothing behind it; each entry's match checked against the
+ * published signals (`checkFilters`); no two entries with the same match; every
  * candidate a model the organization serves, each named once. Entries may be
  * none: Everything else alone routes every turn to one model.
  *
