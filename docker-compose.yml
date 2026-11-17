@@ -29,7 +29,8 @@ x-config-key: &config-key
   TUNELOOP_CONFIG_KEY: ${TUNELOOP_CONFIG_KEY:?set TUNELOOP_CONFIG_KEY in .env, e.g. openssl rand -hex 32}
 
 # Each image is built by one service and only named by the others that run
-# it. Services that build the same tag race to save it at the end, and on
+# it, with `pull_policy: never` so Compose doesn't look for it in a registry.
+# Services that build the same tag race to save it at the end, and on
 # Docker's containerd image store the losers fail with `already exists`.
 services:
   postgres:
@@ -62,6 +63,7 @@ services:
   # restart leaves it exited: the schema is already in the volume.
   migrate:
     image: tuneloop-router:local
+    pull_policy: never
     entrypoint: ["router", "migrate"]
     environment:
       <<: *database
@@ -94,6 +96,7 @@ services:
   # session as rebuilt from what the gateway captured.
   sessions:
     image: tuneloop-router:local
+    pull_policy: never
     entrypoint: ["router", "sessions"]
     environment:
       <<: *database
@@ -107,6 +110,7 @@ services:
 
   control-plane-migrate:
     image: tuneloop-control-plane:local
+    pull_policy: never
     entrypoint: ["node", "apps/server/dist/migrate-cli.js"]
     environment:
       <<: *database
@@ -189,6 +193,7 @@ services:
   # to this container, which sends them to the gateway.
   replay:
     image: tuneloop-mining:local
+    pull_policy: never
     command: ["replay", "--parallel", "2"]
     environment:
       <<: [*database, *config-key]
