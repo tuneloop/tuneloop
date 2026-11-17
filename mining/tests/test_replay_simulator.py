@@ -266,7 +266,9 @@ def test_each_decision_resends_the_earlier_messages_as_they_went_and_adds_one_of
     before = simulator.before_block("BEFORE")
     simulator.next_step(m, "BEFORE", ["B1", "B2"], {"user": "one", "answers": []}, 3, asked)
     simulator.next_step(m, "BEFORE", ["B1", "B2", "B3", "D1"], {"user": "two", "answers": []}, 2, asked)
+    m.data = {"action": "end", "message": "", "why": "-"}  # the final decision: nothing held to send
     simulator.next_step(m, "BEFORE", ["B1", "B2", "B3", "D1"], None, 0, asked)  # nothing new: the ask alone
+    m.data = {"action": "send", "message": "", "why": "-"}
     squeezed = ["LEFT OUT 1", "B2", "B3", "D1", "B4"]
     simulator.next_step(m, "BEFORE", squeezed, {"user": "three", "answers": []}, 1, asked)
     simulator.next_step(m, "BEFORE", [*squeezed, "B5"], {"user": "four", "answers": []}, 0, asked)
@@ -327,12 +329,6 @@ def test_a_rebuild_holds_the_runs_once_the_last_ends_in_the_reply_the_harness_pr
     assert not simulator.holds_runs(behind, 2, "Done: the parser is in."), "the run's last call not yet in"
     assert not simulator.holds_runs({"events": behind["events"][:2]}, 2, "Two ways."), "nor its message"
     assert simulator.holds_runs(behind, 2, ""), "a run that printed no reply (cut off) is held by its message"
-
-
-def test_a_cheap_look_says_whether_the_candidate_is_waiting_on_its_user():
-    m = FakeModel({"waiting": True, "why": "it asked"})
-    assert simulator.waiting_on_user(m, "Which file should I change?") is True
-    assert m.seen[0]["effort"] == "low"
 
 
 def test_the_images_a_message_carried_are_named_though_the_simulated_user_cannot_see_them():

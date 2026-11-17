@@ -81,6 +81,18 @@ def pick(home, stood, tmp_path):
     return (out / "agent.patch").read_text(), (out / "work_dir").read_text().strip(), r.stdout.strip()
 
 
+def changed(home, stood, tmp_path):
+    """`changes.py changed`, as the cell runs it before a final decision: how many places the candidate changed."""
+    (tmp_path / "stood.json").write_text(json.dumps(stood))
+    r = subprocess.run(
+        [sys.executable, SCRIPT, "changed", str(home), str(tmp_path / "stood.json"), str(tmp_path / "seen.json")],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    return int(r.stdout)
+
+
 def files_of(patch):
     return sorted(line.split(" b/", 1)[1] for line in patch.splitlines() if line.startswith("diff --git "))
 
@@ -398,3 +410,19 @@ def test_another_repos_changes_are_patches_of_their_own_labelled_with_their_repo
     assert (
         subprocess.run(["git", "-C", str(web), "bundle", "verify", str(out / "bases.acme.web.bundle")]).returncode == 0
     )
+
+
+def test_changed_counts_the_places_pick_would_keep_in_every_repo(sandbox, tmp_path):
+    """AL-264: whether the candidate has changed anything yet, between its runs: the places `pick` keeps, its commits
+    included, in every repo; never the session's own work, nor a worktree it made and left as it was."""
+    web = sandbox.parent / "web"
+    make_repo(web, {"w.py": "w = 1\n"})
+    stood = record(sandbox, web)
+    assert changed(sandbox, stood, tmp_path) == 0, "the session's uncommitted work and branches are no change"
+    cand = sandbox / ".claude/worktrees/cand"
+    git(sandbox, "worktree", "add", "-q", str(cand), "-b", "worktree-cand", "feature")
+    assert changed(sandbox, stood, tmp_path) == 0, "a worktree made and left as it was"
+    commit(cand, {"c.py": "c = 1\n"}, "the candidate's commit")
+    assert changed(sandbox, stood, tmp_path) == 1, "a commit, with nothing left uncommitted"
+    (web / "w.py").write_text("w = 'edited'\n")
+    assert changed(sandbox, stood, tmp_path) == 2, "another repo's edit"

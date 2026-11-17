@@ -494,6 +494,7 @@ def _replay(
         _runs(
             ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part, limits, renew, sim_window,
             follow=lambda: verifier.follow(sb, home or cwd, dev_home, others=task.other_repos), progress=progress,
+            changed=lambda: verifier.changed(sb, home or cwd, dev_home, stood=stood),
         )  # fmt: skip
         if out.status == "ok":
             progress.phase("verifier")
@@ -643,9 +644,11 @@ def _runs(
     sim_window: int = DEFAULT_WINDOW,
     follow: Callable[[], None] | None = None,
     progress: Progress | None = None,
+    changed: Callable[[], bool | None] | None = None,
 ) -> None:
     """The candidate's runs, one per user message the simulated user sends; `follow` after each (the branches'
-    tips, `verifier.follow`)."""
+    tips, `verifier.follow`). `changed`: whether the candidate has changed anything yet (`verifier.changed`; None:
+    it can't tell), asked before a final decision while a nudge may be opened."""
     renew = renew or (lambda: db.renew(ctx.conn, cell))
     progress = progress or Progress()
     settings = cell.settings
@@ -685,6 +688,9 @@ def _runs(
     clock = (started, t0)  # the session's time at the message sent last, and ours then
     runs, decisions, sent, session_id = [], [], [], None
     message, k = first_message, 0
+    # The final decision's (AL-264): the messages skipped and not sent since, by script index; whether it nudged.
+    skipped, nudged = [], False
+    session_changed = _reference_changes(task)
     stopped = "max_runs"
     # a session run: each user turn and the simulated user's answers after it, which ANSWERS_BLOCKED already ends;
     # so an answer never takes a turn's run, nor goes unsent after the last (AL-243)
@@ -754,29 +760,45 @@ def _runs(
         if overspent := _support_overspent(ctx, cell, limits):
             stopped = overspent
             break
-        step = None
+        step, about = None, None
         try:
             for _ in range(len(script) + 1):  # a skip moves to the next message without running the agent
                 current = script[k] if k < len(script) else None
                 so_far = parts[: k + 1] if current else parts
-                waiting = True if current else simulator.waiting_on_user(sim, result.reply)
-                if not waiting:  # nothing left to send and nothing asked: done, without reading the whole session
-                    step = {"action": "end", "message": "", "why": "no messages remain; the candidate is not waiting"}
-                else:
-                    blocks = sim_blocks.blocks(
-                        so_far,
-                        rendered,
-                        brief_parts=brief_parts,
-                        brief_runs=rendered_brief,
-                        budget=sim_budget - sim_asked.ask_chars(),
-                    )
-                    remaining = len(script) - k - 1 if current else 0
-                    step = simulator.next_step(sim, before_task, blocks, current, remaining, sim_asked)
-                decisions.append({**step, "script_index": k if current else None})
-                sim_blocks.decided(step, k if current else None)
+                blocks = sim_blocks.blocks(
+                    so_far,
+                    rendered,
+                    brief_parts=brief_parts,
+                    brief_runs=rendered_brief,
+                    budget=sim_budget - sim_asked.ask_chars(),
+                )
+                remaining = len(script) - k - 1 if current else 0
+                # Once no message is left, the final decision reads both sessions as the others do (AL-264): a cheap
+                # look at the last reply took a candidate that agreed a plan and stopped for one that had finished.
+                # It may send a message it skipped, and nudge a candidate that changed nothing where the session did.
+                held = {} if current else {simulator.number(i): i for i in skipped}
+                nudge = bool(not current and not nudged and session_changed and changed and changed() is False)
+                step = simulator.next_step(
+                    sim,
+                    before_task,
+                    blocks,
+                    current,
+                    remaining,
+                    sim_asked,
+                    held={n: script[i] for n, i in held.items()},
+                    nudge=nudge,
+                )
+                about = held[step["held"]] if step.get("held") is not None else (k if current else None)
+                decisions.append({**step, "script_index": about})
+                sim_blocks.decided(step, about)
+                if current and step["action"] == "skip":
+                    skipped.append(k)
+                if step.get("held") is not None:
+                    skipped.remove(about)
+                nudged = nudged or step["action"] == "nudge"
                 if step["action"] in ("send", "rewrite") and current and times.get(current.get("request_id")):
                     clock = (times[current["request_id"]], ctx.clock())  # when the user sent it in the session
-                if step["action"] in ("send", "rewrite", "skip"):
+                if current and step["action"] in ("send", "rewrite", "skip"):
                     k += 1
                 if step["action"] != "skip":
                     break
@@ -787,6 +809,9 @@ def _runs(
             # the run ends here, graded on what the candidate did, as a blocked one is: run again, the same decision
             # may be declined again
             stopped = f"the simulated user gave no answer: {e}"[:500]
+            break
+        except simulator.Unoffered as e:  # so too a choice its decision doesn't offer, made twice
+            stopped = f"the simulated user {e}"[:500]
             break
         except ModelError as e:
             out.status, out.error = "error", f"the simulated user gave no answer: {e}"[:500]
@@ -805,9 +830,9 @@ def _runs(
             stopped = f"blocked: {(step.get('why') or '').strip()}"[:500]
             break
         message = step.get("message") or ""
-        if step["action"] in ("send", "rewrite") and current:
+        if step["action"] in ("send", "rewrite") and about is not None:
             # what the developer sent with it is in the sandbox from now on, and the message names where
-            carried = current.get("attachments") or []
+            carried = script[about].get("attachments") or []
             message = attachments.point(message, carried)
             attachments.put(sb, ctx.blobs.get, carried)
     out.stopped_reason = stopped
@@ -821,6 +846,15 @@ def _runs(
             "budget_chars": sim_budget,
         }
     out.detail["session_id"] = session_id
+
+
+def _reference_changes(task) -> bool:
+    """Whether the original session changed files: a study's session run has its prep's reference patches
+    (`study/run.py`), a task the patch of its reference."""
+    study = (task.host.get("study") or {}).get("reference")
+    if study is not None:
+        return bool(study.get("patches"))
+    return bool(((task.host.get("reference") or {}).get("data") or {}).get("patch_blob"))
 
 
 def _support_overspent(ctx: Context, cell, limits: RunLimits) -> str | None:

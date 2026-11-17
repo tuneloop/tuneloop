@@ -139,6 +139,12 @@ class Provider:
                 self.test,
                 answers=[
                     ("changes.py record", Exec(0, json.dumps(STOOD), "")),
+                    # how many places the candidate has changed, when the test says (else no count: unknown)
+                    *(
+                        [("changes.py changed", Exec(0, f"{self.test.changed}\n", ""))]
+                        if self.test.changed is not None
+                        else []
+                    ),
                     (
                         "ls -1A",
                         Exec(
@@ -166,7 +172,8 @@ class Relay:
 
 
 class SimModel:
-    """The simulated user: sends the developer's next message once, then ends; or takes the test's steps in turn."""
+    """The simulated user: sends the developer's next message, then ends once none is left; or takes the test's
+    steps in turn."""
 
     def __init__(self, test, headers):
         self.test, self.headers = test, headers
@@ -177,10 +184,9 @@ class SimModel:
         if part.endswith("/simulator") and self.test.sim_down:
             self.test.sim_down -= 1
             raise self.test.sim_failure
-        if tool["name"] == "waiting":
-            return Answer({"waiting": self.test.waiting, "why": "asked" if self.test.waiting else "done"}, Usage())
         if tool["name"] == "next_step":
             self.test.contexts.append(context)
+            self.test.prompts.append(prompt)
             self.test.starts.append(kw.get("starts"))
             if self.test.sim_cost:
                 self.test._capture(f"sim-{len(self.test.contexts)}", part, "sim-sess", self.test.sim_cost)
@@ -189,6 +195,8 @@ class SimModel:
                 if isinstance(step, Exception):  # the model declined, as `llm.Model` raises it
                     raise step
                 return Answer(step, Usage())
+            if "none remain" in prompt:
+                return Answer({"action": "end", "message": "", "why": "done"}, Usage())
             return Answer({"action": "send", "message": "use option 2", "why": "fits"}, Usage())
         return Answer({"decision": "no_access", "why": "-"}, Usage())
 
@@ -206,7 +214,7 @@ class Harness:
         listed=None,
         grade=None,
         steps=None,
-        waiting=False,
+        changed=None,
         sim_cost=0.0,
         sim_down=0,
         sim_failure=None,
@@ -218,8 +226,9 @@ class Harness:
         self.sim_failure = sim_failure or Unavailable("the gateway answered 503: Bedrock is unable to process it")
         self.grader_down = grader_down  # how many grader runs end on Claude Code's API error
         self.steps = list(steps or [])  # the simulated user's decisions, in turn
-        self.waiting = waiting  # whether the candidate's last reply waits on the user, once no message is left
+        self.changed = changed  # how many places `changes.py changed` counts (None: no count comes back)
         self.contexts = []  # the context blocks of each decision the simulated user was asked for
+        self.prompts = []  # and what each was asked, last
         self.starts = []  # and where each of its user messages after the first began
         self.sim_cost = sim_cost  # what the gateway prices each of those decisions at
         self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
@@ -317,6 +326,7 @@ def seed(
     session=None,
     script=None,
     instructions=None,
+    reference=True,
 ):
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
@@ -370,7 +380,11 @@ def seed(
         else [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
         "session": {"blob": blobs.put(json.dumps(session).encode())},
         "captured_calls": list(calls),
-        "reference": {"kind": "code", "status": "snapshot", "data": {"patch_blob": blobs.put(PATCH.encode())}},
+        "reference": {
+            "kind": "code",
+            "status": "snapshot",
+            "data": {"patch_blob": blobs.put(PATCH.encode())} if reference else {"document": "no change made"},
+        },
     }
     conn.execute(
         "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
@@ -519,7 +533,9 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
 
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
-    assert ("cell_1/simulator", "next_step") in h.asked and ("cell_1/simulator", "waiting") in h.asked
+    assert [t for p, t in h.asked if p == "cell_1/simulator"] == ["next_step", "next_step"], (
+        "the final decision reads both sessions too: no cheap look at the candidate's last reply (AL-264)"
+    )
     # the session the harness reported, never one looked up in capture by the cell's header (AL-263): capture's
     # rows here say `cand-sess`
     assert out.detail["session_id"] == "sess-1"
@@ -945,7 +961,7 @@ def test_answers_count_per_message_and_once_no_message_is_left(conn):
     claimed = seed(conn, blobs)
     answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
     send = {"action": "send", "message": "use option 2", "why": "fits"}
-    h = Harness(conn, blobs, steps=[answer, answer, send, answer, answer, answer], waiting=True)
+    h = Harness(conn, blobs, steps=[answer, answer, send, answer, answer, answer])
     out = cell_mod.run(h.context(), claimed)
     assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
     assert [d["script_index"] for d in out.detail["simulator"]] == [0, 0, 0, None, None, None]
@@ -960,7 +976,7 @@ def test_a_session_runs_answer_to_its_last_message_is_sent(conn):
     claimed = seed(conn, blobs, script=[])
     answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
     end = {"action": "end", "message": "", "why": "done"}
-    h = Harness(conn, blobs, steps=[answer, end], waiting=True)
+    h = Harness(conn, blobs, steps=[answer, end])
     out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment"]
@@ -979,14 +995,25 @@ def test_a_session_runs_answer_takes_no_run_of_a_later_message(conn):
 
 
 def test_a_session_run_stops_at_its_answers_bound_whatever_the_simulated_user_says(conn):
-    """The backstop: each user turn and the answers ANSWERS_BLOCKED lets through after it, should the simulated
-    user keep sending once nothing is left."""
+    """The backstop: each user turn and the answers ANSWERS_BLOCKED lets through after it, should the final
+    decisions keep finding something to send: answers, a held message between them, a nudge (AL-264)."""
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, waiting=True)  # sends "use option 2" every time, the script or not
+    answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
+    steps = [
+        {"action": "skip", "why": "nothing to use it on yet"},
+        answer,
+        answer,
+        {"action": "send", "held": 2, "why": "it applies now"},
+        answer,
+        answer,
+        {"action": "nudge", "why": "it stopped at a plan"},
+    ]
+    h = Harness(conn, blobs, steps=steps, changed=0)
     out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
     assert out.stopped_reason == "max_runs"
     assert len(out.detail["runs"]) == 2 * cell_mod.ANSWERS_BLOCKED, "two user turns, three runs each"
+    assert out.detail["simulator"][-1]["action"] == "nudge", "decided, never sent"
 
 
 MID_TURN = "The user sent a new message while you were working:\nuse option 2\n\nThis is how Claude Code surfaces …"
@@ -1036,11 +1063,12 @@ def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_
     h = Harness(conn, blobs)
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "ok", out.error
-    first, second = h.contexts
+    first, second = h.contexts[:2]  # then the final decision's
     assert second[: len(first)] == first, "all the decision before was sent, in place, so read from the cache"
     assert len(second) == len(first) + 4
     assert second[len(first)].endswith("Call next_step.") and "use option 2" in second[len(first)]
-    assert h.starts == [[], [len(first) + 1]], "the first decision's ask ends its message; the second's starts after"
+    assert h.starts[:2] == [[], [len(first) + 1]], "the first decision's ask ends its message; the second's after"
+    assert h.starts[2] == [len(first) + 1, len(second) + 1], "the final decision's appends too (AL-264)"
     assert second[-3].startswith("ORIGINAL SESSION") and "Option 2 it is." in second[-3]
     assert second[-2] == "YOUR DECISION on the user's message 2: send. Why: fits"
     assert second[-1].startswith("RE-RUN") and "reply 2" in second[-1]
@@ -1055,7 +1083,7 @@ def test_a_message_the_simulated_user_skipped_shows_as_skipped_in_its_next_decis
     h = Harness(conn, blobs, steps=[skip, {"action": "send", "why": "fits"}])
     out = cell_mod.run(h.context(), claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
-    first, second = h.contexts
+    first, second = h.contexts[:2]  # then the final decision's
     assert second[: len(first)] == first
     ask, part, decision = second[len(first) :]
     assert ask.endswith("Call next_step.")
@@ -1080,7 +1108,7 @@ def test_a_session_longer_than_the_simulated_users_window_is_squeezed_into_it(co
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "ok", out.error
     budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
-    assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True]
+    assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True, True], "and the final"
     assert out.detail["simulator_context"]["brief"] > 0
 
 
@@ -1099,8 +1127,125 @@ def test_the_asks_each_decision_resends_count_against_the_simulated_users_window
     out = cell_mod.run(h.context(), claimed)
     assert out.status == "ok", out.error
     budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
-    assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True]
+    assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True, True], "and the final"
     assert h.starts[1] == [], "the squeeze rewrote the blocks the first decision was sent: one message again"
+
+
+NUDGE = "Go ahead and implement it."
+SEND = {"action": "send", "why": "fits"}
+
+
+@pytest.mark.parametrize("chose", ["nudge", "end"])
+def test_a_candidate_that_changed_nothing_is_nudged_once_no_message_is_left(conn, chose):
+    """c69bd351 and b47d72f9 (AL-264): the candidate agreed a plan and stopped, asking nothing, where the original
+    agent went on to make the change. With no message left, a cheap look at its last reply found it not waiting,
+    and the run ended on an empty patch, scored 0. The final decision reads both sessions; while the candidate has
+    changed nothing and the session did, it nudges in place of an end, in a fixed message, once."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, steps=[SEND, {"action": chose, "message": "", "why": "it stopped at a plan"}], changed=0)
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2", NUDGE]
+    assert [(d["action"], d["script_index"]) for d in out.detail["simulator"]] == [
+        ("send", 0),
+        ("nudge", None),
+        ("end", None),
+    ]
+    assert "A nudge is open" in h.prompts[1] and "No nudge is open" in h.prompts[2], "once"
+    assert h.contexts[2][-2].startswith(
+        'YOUR DECISION, with none of the user\'s messages left: nudge ("Go ahead and implement it.")'
+    ), "shown before the run it started"
+    assert h.contexts[2][-1].startswith("RE-RUN, agent run 3")
+
+
+@pytest.mark.parametrize("changed, reference", [(1, True), (None, True), (0, False)])
+def test_no_nudge_is_open_once_the_candidate_has_changed_something_or_when_the_session_changed_nothing(
+    conn, changed, reference
+):
+    """A candidate with changes of its own, one whose changes can't be counted, or a session that changed no file:
+    the final decision may end."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, reference=reference)
+    h = Harness(conn, blobs, steps=[SEND, {"action": "end", "message": "", "why": "done"}], changed=changed)
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
+    assert len(out.detail["runs"]) == 2
+    assert "No nudge is open" in h.prompts[1]
+    sb = h.provider.started[-1][2]
+    counted = any("changes.py changed" in c for c in sb.commands)
+    assert counted == reference, "nothing to count against a session that changed no file"
+
+
+def test_a_study_runs_session_changed_files_when_its_prep_has_reference_patches():
+    """A study's session run reads its reference from the prep (`study/run.py`), as patches, where a task has a
+    patch of its reference's."""
+    of = lambda ref: task_mod.ReplayTask("t", {}, {"study": {"reference": ref}})  # noqa: E731
+    assert cell_mod._reference_changes(of({"patches": [{"file": "patch-0.patch"}], "flags": []}))
+    assert not cell_mod._reference_changes(of({"patches": [], "empty": "its prep has no reference", "flags": []}))
+
+
+@pytest.mark.parametrize(
+    "action, wrote, sent",
+    [("send", "", "use option 2"), ("rewrite", "use the second option", "use the second option")],
+)
+def test_a_message_the_simulated_user_skipped_is_held_for_the_final_decision_and_goes_once(conn, action, wrote, sent):
+    """b47d72f9 and c69bd351 (AL-264): a message skipped for want of what it refers to ("rebase … and make sure
+    everything's still kosher", with no change made yet) was gone for good, though the candidate might do that
+    work later. The final decision is shown the messages skipped, held, and may send or rewrite one, once."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    skip = {"action": "skip", "message": "", "why": "the candidate has no option 2 yet"}
+    again = {"action": action, "message": wrote, "held": 2, "why": "the candidate has option 2 now"}
+    h = Harness(conn, blobs, steps=[skip, SEND, again, {"action": "end", "message": "", "why": "done"}])
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "thanks", sent]
+    assert [(d["action"], d["script_index"], d.get("held")) for d in out.detail["simulator"]] == [
+        ("skip", 0, None),
+        ("send", 1, None),
+        (action, 0, 2),
+        ("end", None, None),
+    ]
+    assert "The user's message 2, which you skipped:\n<<<\nuse option 2\n>>>" in h.prompts[2]
+    assert "which you skipped" not in h.prompts[3], "gone once sent"
+    assert h.contexts[3][-2] == (
+        f"YOUR DECISION, with none of the user's messages left: {action} the user's message 2, which you had "
+        "skipped. Why: the candidate has option 2 now"
+    )
+    assert h.contexts[3][-1].startswith("RE-RUN, agent run 3")
+
+
+@pytest.mark.parametrize(
+    "steps, chose",
+    [
+        ([{"action": "nudge", "why": "a plan"}] * 2, "nudge"),  # a nudge is the final decision's only
+        ([SEND, *[{"action": "send", "held": 5, "why": "applies"}] * 2], "send of the user's message 5"),
+        ([SEND, *[{"action": "rewrite", "message": "go on", "why": "applies"}] * 2], "rewrite"),
+    ],
+)
+def test_a_move_its_decision_does_not_offer_is_asked_again_then_ends_the_run(conn, steps, chose):
+    """The tool is the same for every decision, so each reads the one before it from the cache: what a decision may
+    choose is in its ask. A choice it doesn't offer is asked once more; made again, the run ends there, graded on
+    what the candidate did, as a declined one does."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, steps=steps)
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.error) == ("ok", None)
+    assert out.stopped_reason == f"the simulated user chose {chose}, which its decision doesn't offer, twice"
+    assert h.grader_parts == ["cell_1/grader"], "graded"
+
+
+def test_a_move_its_decision_does_not_offer_once_is_asked_again_and_the_run_goes_on(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, steps=[{"action": "nudge", "why": "a plan"}, SEND])
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
+    assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
 
 
 def test_a_run_whose_support_spend_runs_away_stops_with_a_reason_of_its_own(conn):
@@ -1125,7 +1270,7 @@ def test_support_spend_many_times_the_candidates_own_does_not_stop_a_run(conn):
     h = Harness(conn, blobs, sim_cost=12.0)  # a decision at $12: 12× the agent's 2 runs at $0.50, under $100
     out = cell_mod.run(h.context(), claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
-    assert len(out.detail["runs"]) == 2 and len(h.contexts) == 1
+    assert len(out.detail["runs"]) == 2 and len(h.contexts) == 2, "the message's decision, then the final one"
 
 
 def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):

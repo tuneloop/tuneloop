@@ -192,6 +192,22 @@ def follow(sb: Sandbox, home: str, user_home: str | None = None, others: list[st
     )
 
 
+def changed(sb: Sandbox, home: str, user_home: str | None = None, *, stood: dict) -> bool | None:
+    """Between the candidate's runs: whether it has changed anything since `stood` (`changes.py changed`, the
+    places the phase would keep, in every repo, its commits included); None when the count fails."""
+    sb.put(CHANGES, _SCRIPT, mode=0o755)
+    sb.put(STOOD, json.dumps(stood).encode())
+    got = sb.exec(
+        f"python3 {CHANGES} changed {shlex.quote(home)} {STOOD} {SEEN}",
+        timeout=RECORD_S,
+        env={"HOME": user_home} if user_home else None,
+    )
+    try:
+        return int(got.stdout.strip()) > 0 if got.code == 0 else None
+    except ValueError:
+        return None
+
+
 def run(sb: Sandbox, home: str, tests: list[dict], user_home: str | None = None, *, stood: dict) -> dict:
     """{exit, log, tests, diffstat, patches, files: {name: bytes}}: what the phase left in /logs/verifier, `patches`
     the labels of each place the candidate changed (`changes.py pick`; each patch is in `files` as

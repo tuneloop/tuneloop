@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { TranscriptTool, TranscriptTurn } from '@/lib/api'
-import { envBadges, replayTimeline, type EnvEntry, type SimDecision } from './replay-timeline'
+import { decisionHtml, envBadges, replayTimeline, type EnvEntry, type SimDecision } from './replay-timeline'
 
 const prompt = (text: string, agentId?: string): TranscriptTurn => ({
   role: 'user',
@@ -100,6 +100,16 @@ describe('replayTimeline', () => {
   it('keeps a prompt it has no message for as the transcript has it', () => {
     const t = replayTimeline([prompt('first'), reply(), prompt('[Request interrupted by user]')], ['first'], [])
     expect(t.items.map((x) => x.t.text)).toEqual(['first', 'r', '[Request interrupted by user]'])
+  })
+})
+
+describe('decisionHtml', () => {
+  it('says what a nudge is, and which message went out late (AL-264)', () => {
+    expect(decisionHtml({ action: 'nudge', why: 'a plan' })).toContain('Simulated user nudges the agent to go ahead<')
+    const late = (action: string) => decisionHtml({ action, why: 'applies now', script_index: 0, held: 2 })
+    expect(late('send')).toContain("Simulated user sends the session's message 2, which it had skipped<")
+    expect(late('rewrite')).toContain("Simulated user rewrites the session's message 2, which it had skipped<")
+    expect(decisionHtml({ action: 'send', script_index: 0 })).toContain('Simulated user sends the next message<')
   })
 })
 

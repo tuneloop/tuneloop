@@ -309,14 +309,13 @@ def test_a_draft_the_gateway_has_not_loaded_yet_waits_and_one_that_never_loads_i
 
 
 class _SeenAsked:
-    """The simulated user's model, the run's progress read each time it is asked for a step, or whether the
-    candidate waits on it once no message is left."""
+    """The simulated user's model, the run's progress read each time it is asked for a step."""
 
     def __init__(self, model, test):
         self.model, self.test = model, test
 
     def structured(self, system, context, prompt, tool, **kw):
-        if tool["name"] in ("next_step", "waiting"):
+        if tool["name"] == "next_step":
             self.test.look("simulator")
         return self.model.structured(system, context, prompt, tool, **kw)
 
