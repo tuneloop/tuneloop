@@ -53,9 +53,15 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+    # Like every service that keeps running: when Docker itself restarts, it
+    # starts this again. Without it, the rest come back to no database. That
+    # restart starts them all at once, not in `depends_on` order; the gateway
+    # and workers that come up before Postgres answers exit and start again.
+    restart: unless-stopped
 
   # The gateway's migrations, which own `organizations` and everything the
-  # data plane reads; the control plane's come after.
+  # data plane reads; the control plane's come after. A one-shot, so a Docker
+  # restart leaves it exited: the schema is already in the volume.
   migrate:
     image: tuneloop-router:local
     build: *router-build
