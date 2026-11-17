@@ -335,8 +335,8 @@ export type UserTurn = { i: number; text: string }
 export type Item = { gi: number; t: TranscriptTurn }
 
 /**
- * What a view of a thread adds to its turns, by global turn index: the task
- * page's markers (where a mined task starts and ends, and its later prompts).
+ * What a view of a thread adds to its turns, by global turn index: a run
+ * page's markers (its prompts, and the simulated user's decisions).
  */
 export interface TurnMarks {
   /** HTML to put before the turn (a divider). */

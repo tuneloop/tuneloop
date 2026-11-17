@@ -1,18 +1,16 @@
 /**
- * Benchmarks V2: studies (docs/studies.md). A study is a routing rule with
+ * Session Replay: studies (docs/studies.md). A study is a routing rule with
  * candidate models per label, and optionally for the default, run over whole
  * sessions the rule touches: every combination of candidates is a routing
  * draft, and each picked session runs under each, and under the baseline.
  *
- * It shares what it can with Benchmarks (`pages/benchmarks/parts.tsx`, the
- * range and signal pickers, a result's replay sections), which stays as it is
- * until this works out. Owners and admins only, as the server decides. Every
- * page is a URL, and opening one pushes a history entry, so Back returns:
+ * Owners and admins only, as the server decides. Every page is a URL, and
+ * opening one pushes a history entry, so Back returns:
  *
- *   /benchmarks-v2                              the studies
- *   /benchmarks-v2?study=<id>                   one study
- *   /benchmarks-v2?study=<id>&session=<id>      one of its sessions, with its run under each config
- *   /benchmarks-v2?study=<id>&run=<srun id>     one run
+ *   /session-replay                              the studies
+ *   /session-replay?study=<id>                   one study
+ *   /session-replay?study=<id>&session=<id>      one of its sessions, with its run under each config
+ *   /session-replay?study=<id>&run=<srun id>     one run
  */
 import { useEffect, useState } from 'react'
 import { RunPage } from './studies/RunPage'
@@ -37,10 +35,10 @@ function urlOf(p: Place): string {
   if (p.session) q.set('session', p.session)
   if (p.run) q.set('run', p.run)
   const s = q.toString()
-  return s ? `/benchmarks-v2?${s}` : '/benchmarks-v2'
+  return s ? `/session-replay?${s}` : '/session-replay'
 }
 
-export function BenchmarksV2() {
+export function SessionReplay() {
   const [place, setPlace] = useState<Place>(placeOfUrl)
 
   useEffect(() => {
@@ -60,7 +58,7 @@ export function BenchmarksV2() {
     return (
       <RunPage
         id={place.run}
-        onBenchmarks={home}
+        onHome={home}
         onStudy={(study) => go({ study })}
         onSession={(study, session) => go({ study, session })}
         onRun={(study, run) => go({ study, run })}
@@ -73,7 +71,7 @@ export function BenchmarksV2() {
       <SessionPage
         study={study}
         session={place.session}
-        onBenchmarks={home}
+        onHome={home}
         onStudy={() => go({ study })}
         onRun={(run) => go({ study, run })}
       />

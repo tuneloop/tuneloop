@@ -1,6 +1,6 @@
 /**
- * A graded replay's Grade and Judge sections, shared by a task replay's cell
- * page (`ResultPage`) and a study's run page (`studies/RunPage`): the gates
+ * A graded replay's Grade and Judge sections, on a study's run page
+ * (`studies/RunPage`): the gates
  * (`score.py`), the rubric's criteria with their evidence, the counted items
  * (a study run's decisions among them), how the synthetic environment bore on
  * the run, the analysis; and each judged comparison from this side's view.

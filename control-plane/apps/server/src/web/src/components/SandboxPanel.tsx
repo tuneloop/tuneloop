@@ -1,10 +1,9 @@
 /**
- * Benchmarks → Sandbox: where the organization's mined tasks and studied
- * sessions are replayed (docs/session-analytics.md, E5 "Setup"). Shown on
- * both the Benchmarks and Benchmarks V2 tabs.
+ * Session Replay → Sandbox: where the organization's studied sessions are
+ * replayed (docs/session-analytics.md, E5 "Setup"), above the studies.
  *
- * Until a setup is chosen this is a panel asking for one, and dataset and
- * study creation wait on it. After, it is a compact line saying what was chosen and how the
+ * Until a setup is chosen this is a panel asking for one, and study creation
+ * waits on it. After, it is a compact line saying what was chosen and how the
  * mining service's last check of it went, with an Edit that opens the same
  * form. Modal's token secret is never sent back: the form's secret field
  * starts empty, and empty keeps the one stored.
@@ -13,8 +12,7 @@
  * names one of its own; only its own can be private, and only on Modal is it
  * pulled with a Secret the organization keeps there.
  *
- * The setup also names the mining model (E7): the model every mining step
- * asks, from those the published configuration serves on a credential of its
+ * The setup also names the mining model: the model a study's prep asks, from those the published configuration serves on a credential of its
  * own. Saving mints a "Mining" key for whoever saves, shown on the Keys page.
  */
 import { useState, type ReactNode } from 'react'
@@ -30,7 +28,8 @@ const NAMES: Record<SandboxProvider, string> = { kubernetes: 'Kubernetes', docke
 
 /** What each choice means, in a line. */
 const ABOUT: Record<SandboxProvider, string> = {
-  kubernetes: 'A pod per sandbox in this deployment’s cluster, isolated by gVisor, with no network while tasks replay.',
+  kubernetes:
+    'A pod per sandbox in this deployment’s cluster, isolated by gVisor, with no network while sessions replay.',
   docker: 'Containers on this deployment’s Docker host. For development and single-host installs.',
   modal: 'Sandboxes in your own Modal workspace, run on your token. Their snapshots are kept there.',
 }
@@ -48,8 +47,8 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
         <CardHeader>
           <CardTitle>Sandboxes</CardTitle>
           <CardDescription>
-            Mined tasks and studied sessions are replayed in sandboxes, each started from a snapshot of its session’s
-            repos. Choose where they run before creating a dataset or a study; you can change it later.
+            Sessions are replayed in sandboxes, each started from a snapshot of its repos. Choose where they run before
+            creating a study; you can change it later.
           </CardDescription>
         </CardHeader>
         <CardBody>
@@ -150,7 +149,7 @@ function SandboxSummary({
     ),
     ...(setup.judges.length
       ? [
-          <span title="Task replay's judge panel">
+          <span title="Judge panel">
             judged by <span className="font-mono text-[12px] text-fg">{setup.judges.join(', ')}</span>
           </span>,
         ]
@@ -375,7 +374,7 @@ function SandboxForm({
         error={fieldError('miningModel')}
         hint={
           miningModels.length
-            ? 'Asked through the gateway for every mining step: which calls reached outside, and the references of text tasks. A study’s prep asks it too (the simulated user’s script and the decision list), whatever the study’s own run settings. Its spend shows on Usage under a Mining key.'
+            ? 'Asked through the gateway to prepare each session for replay: which calls reached outside, the simulated user’s script and the decision list, whatever the study’s own run settings. Its spend shows on Usage under a Mining key.'
             : 'None to pick: publish a configuration with a provider that has a credential of its own.'
         }
       >
@@ -393,7 +392,7 @@ function SandboxForm({
       <Field
         label="Judges"
         error={fieldError('judges')}
-        hint="Task replay and studies compare two models' work with one judge, drawn per pair from these. A judge favours its own model's work, so a panel of different families is fairer. None picked: the mining model judges."
+        hint="Studies compare two models' work with one judge, drawn per pair from these. A judge favours its own model's work, so a panel of different families is fairer. None picked: the mining model judges."
       >
         <div className="flex flex-col gap-1">
           {[...new Set([...judges, ...miningModels])].map((m) => (

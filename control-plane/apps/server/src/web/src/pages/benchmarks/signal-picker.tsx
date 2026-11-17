@@ -1,6 +1,6 @@
 /**
- * Picking values of the organization's published signals: a dataset's
- * filters and a study's matches are both `{signal: [value]}`. An `llm` signal
+ * Picking values of the organization's published signals: a study's matches
+ * are `{signal: [value]}`. An `llm` signal
  * is a list of its declared values; a header signal can have any value, so
  * its values are typed in full.
  */
