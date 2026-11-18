@@ -478,3 +478,30 @@ def test_a_failed_install_step_says_its_log_on_one_line():
     """So a build's log, which splits a RUN step's output by line, keeps the whole of it with the step."""
     script = image.install_script("/r", ["false"], DAY(1), tag=False)
     assert "| tr '\\n' ' '" in script
+
+
+def test_rust_is_installed_without_its_docs(tmp_path):
+    """AL-283: rustup's `default` profile is rust-docs too, 1.4 GB of the toolchain on 11-17, which nothing in a
+    sandbox reads. So the minimal profile, with the repo's own components and, for `default` (rustup's when the repo
+    names none), rustfmt and clippy, each once."""
+    (tmp_path / "Cargo.toml").write_text("[package]\n")
+
+    def rustup(toolchain_file: str | None) -> str:
+        if toolchain_file is not None:
+            (tmp_path / "rust-toolchain.toml").write_text(toolchain_file)
+        return next(s for s in toolchain.installs(tmp_path) if s.startswith("rustup "))
+
+    assert (
+        rustup(None)
+        == "rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable"
+    )
+    pinned = '[toolchain]\nchannel = "1.98"\nprofile = "default"\ncomponents = ["clippy", "rust-src"]\n'
+    assert rustup(pinned) == (
+        "rustup toolchain install 1.98 --profile minimal -c clippy -c rust-src -c rustfmt && rustup default 1.98"
+    )
+    assert rustup('[toolchain]\nchannel = "1.98"\n') == (
+        "rustup toolchain install 1.98 --profile minimal -c rustfmt -c clippy && rustup default 1.98"
+    ), "no profile named: rustup's own, `default`"
+    assert rustup('[toolchain]\nchannel = "nightly"\nprofile = "minimal"\n') == (
+        "rustup toolchain install nightly --profile minimal && rustup default nightly"
+    )
