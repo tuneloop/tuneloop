@@ -2,7 +2,7 @@
 session to its runs").
 
 It is the cell (`replay/cell.py`), given the session's prep in place of a
-frozen task: the harness layer on the session snapshot, then the whole session
+frozen task: the session snapshot with the harness image mounted, then the whole session
 from its first message, in the session's own harness, driven by the simulated
 user, with every call naming the config's model (a draft's served id, so the
 gateway routes it by the draft) and tagged with the run's id, so its costs sum

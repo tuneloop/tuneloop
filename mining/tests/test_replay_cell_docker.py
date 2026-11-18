@@ -1,10 +1,10 @@
 """A cell end to end on a real Docker daemon (`-m docker`) and a real Postgres
-(TUNELOOP_TEST_DATABASE_URL): each real harness, installed by the task's
-harness layer, runs as root in a sandbox with no network and reaches a stub
+(TUNELOOP_TEST_DATABASE_URL): each real harness, from the harness image
+mounted into the cell's sandbox, runs as root with no network and reaches a stub
 gateway on the host through the relay (docs/task-replay.md §13), and Claude
 Code grades it. The stub answers as the Messages API or the Responses API
 streams, so nothing is spent; the simulated user and the environment agent are
-fakes. Slow: the layer installs every harness from npm, and the base image runs
+fakes. Slow: the harness image installs every harness from npm, and the base image runs
 under emulation on an arm64 host. So it runs only with `--slow`: nightly in CI
 (`.github/workflows/nightly.yml`), not on every pull request."""
 
@@ -227,8 +227,8 @@ def test_real_claude_code_replays_a_task_through_the_relay_with_no_network(conn,
     )
     try:
         _replay(conn, gateway, provider, blobs, claimed)
-    finally:  # the task image and its harness layer: snapshots are never deleted otherwise
-        sut.remove([r for (r,) in conn.execute("select ref from replay_images where ref is not null")] + [image])
+    finally:  # the task image and the harness image: images are never deleted otherwise
+        sut.remove([r for (r,) in conn.execute("select ref from harness_images where ref is not null")] + [image])
 
 
 def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
@@ -285,7 +285,7 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
 
 
 def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_network(conn, gateway):  # noqa: F811
-    """One task, one layer, a cell in each of the other harnesses in turn."""
+    """One task, one harness image, a cell in each of the other harnesses in turn."""
     provider = sut.provider()
     blobs = Blobs()
     image = task_image(provider)
@@ -301,7 +301,7 @@ def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_netw
         for claimed in cells:
             _replay_in(conn, gateway, provider, blobs, claimed)
     finally:
-        sut.remove([r for (r,) in conn.execute("select ref from replay_images where ref is not null")] + [image])
+        sut.remove([r for (r,) in conn.execute("select ref from harness_images where ref is not null")] + [image])
 
 
 def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811

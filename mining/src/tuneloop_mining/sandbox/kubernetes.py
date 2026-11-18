@@ -173,8 +173,18 @@ class KubernetesProvider:
         }
 
     def start(
-        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+        self,
+        image: str,
+        *,
+        network: bool = False,
+        limits: Limits = Limits(),
+        labels: dict[str, str] | None = None,
+        mounts: dict[str, str] | None = None,
     ) -> KubernetesSandbox:
+        if mounts:
+            # Image volumes, or an init container that copies one in: not built while Kubernetes runs no replays
+            # (`stream`), the only sandboxes that mount one.
+            raise SandboxError("image mounts are not built for Kubernetes sandboxes yet: use Modal or Docker")
         from kubernetes import client
 
         pinned = self.snapshots.ensure(image)
@@ -228,6 +238,9 @@ class KubernetesProvider:
         except Exception as e:  # unreachable, TLS, DNS
             raise SandboxError(f"kubernetes unreachable: {e}") from e
         self.snapshots.check()
+
+    def build(self, dockerfile: str, *, args: dict[str, str], labels: dict[str, str] | None = None) -> str:
+        raise SandboxError("image builds are not built for Kubernetes sandboxes yet: use Modal or Docker")
 
 
 class KubernetesSandbox:

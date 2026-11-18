@@ -965,7 +965,7 @@ def finish_comparison(
 
 
 def release_comparison(conn, cmp: Comparison, why: str) -> None:
-    """Hand a claim back without spending an attempt: its session's harness layer is being made."""
+    """Hand a claim back without spending an attempt: its organization's harness image is being built."""
     conn.execute(
         "update study_comparisons set status = 'queued', claimed_at = null, attempts = greatest(attempts - 1, 0), "
         "error = %s where org_id = %s and id = %s and attempts = %s",

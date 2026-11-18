@@ -1,4 +1,4 @@
-"""What the replay worker is in the middle of: study runs, their comparisons and harness layers whose leases hold.
+"""What the replay worker is in the middle of: study runs, their comparisons and harness images whose leases hold.
 deploy.sh asks (`python -m tuneloop_mining busy --replay`) before it restarts the `replay` Deployment, as it asks
 mining, since a restart strands each one until its lease lapses, and a run's spend so far with it."""
 
@@ -13,7 +13,7 @@ pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is n
 
 
 def holding(c, seconds_ago):
-    """A claimed study run (of `ready`'s, which queues them), comparison and harness layer, each claimed
+    """A claimed study run (of `ready`'s, which queues them), comparison and harness image, each claimed
     `seconds_ago(its lease)`."""
     ready(c)
     c.execute("update studies set status = 'running', claimed_at = null")  # its picking done: mining's claim
@@ -29,9 +29,9 @@ def holding(c, seconds_ago):
         (seconds_ago(db.JUDGE_LEASE_S),),
     )
     c.execute(
-        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
-        "values ('o1', 'sk', 'b', 'docker', 'running', now() - make_interval(secs => %s), 1)",
-        (seconds_ago(db.LAYER_LEASE_S),),
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) "
+        "values ('o1', 'docker', 'b', 'running', now() - make_interval(secs => %s), 1)",
+        (seconds_ago(db.IMAGE_LEASE_S),),
     )
 
 
@@ -40,12 +40,12 @@ def test_nothing_held_is_idle(conn):  # noqa: F811
     assert busy(conn, replay=True) == (0, "idle")
 
 
-def test_a_run_a_comparison_and_a_layer_whose_leases_hold_are_in_flight(conn):  # noqa: F811
+def test_a_run_a_comparison_and_an_image_whose_leases_hold_are_in_flight(conn):  # noqa: F811
     holding(conn, lambda lease: lease - 60)
-    assert db.in_flight(conn) == {"harness layers": 1, "study runs": 1, "study comparisons": 1}
+    assert db.in_flight(conn) == {"harness images": 1, "study runs": 1, "study comparisons": 1}
     code, line = busy(conn, replay=True)
     assert code == BUSY != 0
-    assert line.startswith("in flight: 1 harness layers, 1 study runs, 1 study comparisons")
+    assert line.startswith("in flight: 1 harness images, 1 study runs, 1 study comparisons")
     assert busy(conn) == (0, "idle"), "mining's own question is about mining's claims"
 
 

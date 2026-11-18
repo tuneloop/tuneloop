@@ -6,10 +6,14 @@ A sandbox is a container idling in `sleep`, with no network unless asked
 `Limits.timeout_s`: that is how long it sleeps, and it is started with
 `auto_remove`, so when the sleep ends the container is gone even if nobody
 closed it. A snapshot is `docker commit`, and its reference is the image id.
+An image mounted into it (`mounts`) is Docker's own image mount, read-only
+(Docker 28 and later). A build is the daemon's, from the Dockerfile alone,
+its reference the image id.
 
 A commit is tagged `tuneloop-<kind>:<its short id>`, the kind from its
 sandbox's `tuneloop.dev/kind` label (`tuneloop-snapshot` with none), and keeps
-the sandbox's labels (organization, kind). Untagged, it would be dangling, and
+the sandbox's labels (organization, kind). A build is tagged the same way,
+from its own labels. Untagged, it would be dangling, and
 `docker image prune` would delete it under the rows that name it. The tag is
 the image's own id, never a key two images could share, so a tag never moves
 to a later image and leaves an earlier one dangling.
@@ -18,7 +22,7 @@ A stream is a low-level exec with stdin attached, on a socket of its own.
 Without a TTY Docker multiplexes the command's output: each part is an 8-byte
 header (which stream, and how long) and its bytes. `demux` keeps stdout.
 
-Two things the SDK doesn't do for us:
+Three things the SDK doesn't do for us:
 
   - `exec_run` has no timeout, and reads its output under the client's
     socket timeout (60 seconds by default), so a command quiet for a minute
@@ -27,6 +31,10 @@ Two things the SDK doesn't do for us:
   - `commit` keeps the container's command, which is our `sleep`. It is
     given the base image's own entrypoint and command instead, so a snapshot
     run anywhere else starts the way its base image would.
+  - `build` sends every registry login the client's Docker config holds,
+    asking each credential helper for one first; a helper that wants a
+    person to sign in (gcloud's) fails the build. A build here pulls public
+    images only, so it sends none.
 
 Settings are the Docker SDK's own: `DOCKER_HOST`, `DOCKER_TLS_VERIFY`,
 `DOCKER_CERT_PATH`, read by `docker.from_env()`.
@@ -49,8 +57,10 @@ import docker.errors
 from . import deadline
 from .base import KIND, Exec, Limits, SandboxError
 
-CONTROL_TIMEOUT = 60  # everything but exec and commit
+CONTROL_TIMEOUT = 60  # everything but exec, commit and build
 COMMIT_TIMEOUT = 1800  # writing a large container's layer
+BUILD_TIMEOUT = 1800  # a quiet step of a build: an install from the network
+BUILD_LOG = 8  # the lines of a failed build's log its error keeps
 CHECK_TIMEOUT = 5
 GRACE = 60  # beyond a command's own deadline, for the reply to arrive
 
@@ -76,11 +86,22 @@ class DockerProvider:
         return self._client
 
     def start(
-        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+        self,
+        image: str,
+        *,
+        network: bool = False,
+        limits: Limits = Limits(),
+        labels: dict[str, str] | None = None,
+        mounts: dict[str, str] | None = None,
     ) -> DockerSandbox:
         kw = {}
         if not network:
             kw["network_mode"] = "none"
+        if mounts:
+            # Raw: the SDK's `Mount` type refuses `image`, which it predates.
+            kw["mounts"] = [
+                {"Type": "image", "Source": ref, "Target": path, "ReadOnly": True} for path, ref in mounts.items()
+            ]
         try:
             container = self.client().containers.run(
                 image,
@@ -98,6 +119,26 @@ class DockerProvider:
             raise SandboxError(f"docker could not start {image}: {e}") from e
         base_command = {"Entrypoint": config.get("Entrypoint"), "Cmd": config.get("Cmd")}
         return DockerSandbox(self, container, base_command, f"tuneloop-{(labels or {}).get(KIND) or 'snapshot'}")
+
+    def build(self, dockerfile: str, *, args: dict[str, str], labels: dict[str, str] | None = None) -> str:
+        try:
+            with closing(self._connect(BUILD_TIMEOUT)) as client:
+                client.api._set_auth_headers = lambda headers: None  # no registry logins (the module's docstring)
+                image, _ = client.images.build(
+                    fileobj=io.BytesIO(dockerfile.encode()),
+                    buildargs=args,
+                    labels=labels or {},
+                    rm=True,
+                    forcerm=True,
+                )
+                image.tag(f"tuneloop-{(labels or {}).get(KIND) or 'image'}", tag=image.id.removeprefix("sha256:")[:12])
+        except docker.errors.BuildError as e:
+            raise SandboxError(
+                f"docker could not build the image: {e.msg} | {' | '.join(_log_tail(e.build_log))}"
+            ) from e
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker could not build the image: {e}") from e
+        return image.id
 
     def check(self) -> None:
         try:
@@ -242,6 +283,15 @@ def demux(parts: Iterator[bytes]) -> Iterator[bytes]:
             del buf[: 8 + size]
             if kind == 1 and data:
                 yield data
+
+
+def _log_tail(log) -> list[str]:
+    """The last BUILD_LOG lines of a build's log (the daemon's JSON messages), its step and its error."""
+    lines = []
+    for part in log or []:
+        text = (part.get("stream") or part.get("error") or "") if isinstance(part, dict) else str(part)
+        lines += [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-BUILD_LOG:]
 
 
 def _text(data: bytes | None) -> str:

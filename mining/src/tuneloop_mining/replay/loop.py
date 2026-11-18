@@ -7,7 +7,7 @@ and runs it in the cell (`cell.run`), its costs summed from the gateway's
 requests; with none waiting, a study's comparison (`study/judging.py`). Then
 it moves studies along, from running to judging to done
 (`study.judging.close`). A run or comparison waiting on another worker's
-harness layer is handed back without spending an attempt, and the pass, which
+harness image build is handed back without spending an attempt, and the pass, which
 did nothing, pauses `WAIT_S` before the next: else it takes the same claim
 again at once, as fast as the database answers.
 """
@@ -27,7 +27,7 @@ from ..study import run as study_run
 from . import cell as cell_mod
 
 # A pass whose claim was handed back to wait (each of the two writes `<name>: waiting (<why>)`) looks again after
-# this, sooner than an idle pass's `interval`: what it waits on, a harness layer, is being made already.
+# this, sooner than an idle pass's `interval`: what it waits on, a harness image, is being built already.
 WAITING = ": waiting ("
 WAIT_S = 5.0
 

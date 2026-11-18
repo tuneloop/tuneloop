@@ -23,7 +23,7 @@ from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
     Harness,
     conn,
 )
-from tuneloop_mining.replay import attachments, grader, rubrics
+from tuneloop_mining.replay import attachments, grader, harness_image, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db as study_db
@@ -191,9 +191,9 @@ def test_a_session_runs_from_its_start_one_agent_run_per_user_turn(conn):  # noq
     line = study_run.run_one(h.context(), claimed)
     assert "ok" in line, line
 
-    (layer_image, layer_net, _), (cell_image, cell_net, sb) = h.provider.started
-    assert (layer_image, layer_net) == ("img-session", True), "the harness layer is made on the session snapshot"
-    assert (cell_image, cell_net) == ("recorded-1", False)
+    ((cell_image, cell_net, sb),) = h.provider.started
+    assert (cell_image, cell_net) == ("img-session", False), "the session's own snapshot, with no network"
+    assert h.provider.mounts == [{"/opt/tuneloop": "sha256:harness-1"}], "and the harness image mounted"
     runs = [c for c in sb.commands if "claude -p" in c and "--json-schema" not in c]
     assert len(runs) == 1 + len(LATER), "the first message, then every later one the simulated user sent"
     assert f"--model {MODEL} " in runs[0], "the config's served id: the draft routes its calls"
@@ -316,13 +316,13 @@ def test_a_cancelled_study_stops_its_run_after_the_agent_run_in_progress(conn): 
     assert h.runs == 2
 
 
-def test_a_run_waiting_on_its_harness_layer_is_handed_back(conn):  # noqa: F811
+def test_a_run_waiting_on_its_harness_image_is_handed_back(conn):  # noqa: F811
     blobs = Blobs()
     claimed = seed(conn, blobs)
     conn.execute(
-        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
-        "values ('o1', 'sk', %s, 'docker', 'running', now(), 1)",
-        (cell_mod.layer.bundle(),),
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) "
+        "values ('o1', 'docker', %s, 'running', now(), 1)",
+        (harness_image.bundle(),),
     )
     line = study_run.run_one(SessionHarness(conn, blobs).context(), claimed)
     assert "waiting" in line

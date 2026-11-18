@@ -3,7 +3,7 @@ side by side in one sandbox, and a judge that says which did the session better,
 tie. Task replay's (`replay/pairwise.py`), with configs as the sides and the session's reference, decision list and
 conversation in place of a task's.
 
-The judge works in /judge, in a sandbox started from the session's harness layer, with no network; its calls go
+The judge works in /judge, in a sandbox started from the session's snapshot with the harness image mounted, with no network; its calls go
 through the relay as the comparison's `judge` part:
 
   JUDGE.md                  the rules, the session pair rubric (CRITERIA) and the answer

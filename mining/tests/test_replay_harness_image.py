@@ -1,0 +1,159 @@
+"""The harness image (docs/sandbox-images.md, AL-284): the four harnesses at their pinned versions, built once per
+organization, provider and bundle of versions from `replay/harness.Dockerfile`, and mounted read-only into every
+sandbox that runs one. The claims against a real Postgres: TUNELOOP_TEST_DATABASE_URL, a throwaway schema per
+test with the gateway's migrations applied."""
+
+import re
+
+import pytest
+
+from test_db import URL, conn  # noqa: F401  (the schema fixture)
+from tuneloop_mining.replay import harness, harness_image
+from tuneloop_mining.sandbox.base import KIND, Exec, Recorded, SandboxError
+
+db_only = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
+
+
+class Provider:
+    """Builds and starts on record: each build its Dockerfile, args and labels; each start its image, network and
+    mounts, and the sandbox it handed out."""
+
+    name = "docker"
+
+    def __init__(self, fail_build: str | None = None, link: Exec | None = None):
+        self.fail_build, self.link = fail_build, link or Exec(0, "", "")
+        self.builds, self.started = [], []
+
+    def build(self, dockerfile, *, args, labels=None):
+        self.builds.append((dockerfile, args, labels))
+        if self.fail_build:
+            raise SandboxError(self.fail_build)
+        return f"sha256:harness-{len(self.builds)}"
+
+    def start(self, image, *, network=False, limits=None, labels=None, mounts=None):
+        sb = Recorded(answers=[("ln -sf", self.link)])
+        self.started.append((image, network, mounts, sb))
+        return sb
+
+
+def test_every_arg_the_dockerfile_declares_is_given_from_the_code():
+    declared = re.findall(r"^ARG (\w+)$", harness_image.DOCKERFILE.read_text(), re.M)
+    assert sorted(declared) == sorted(harness_image.args()), "an ARG left unset builds the image without it"
+    assert harness_image.args() == {
+        "NODE_VERSION": harness_image.NODE_VERSION,
+        "CLAUDE_CODE_VERSION": harness.CLAUDE_CODE_VERSION,
+        "CODEX_VERSION": harness.CODEX_VERSION,
+        "OPENCODE_VERSION": harness.OPENCODE_VERSION,
+        "RIPGREP_VERSION": harness.RIPGREP_VERSION,
+        "PI_VERSION": harness.PI_VERSION,
+    }
+
+
+def test_the_dockerfile_reads_nothing_from_a_build_context():
+    """A provider builds it from the file alone (`Provider.build`): there is no context to copy from."""
+    lines = harness_image.DOCKERFILE.read_text().splitlines()
+    copies = [line for line in lines if line.startswith(("COPY", "ADD"))]
+    assert copies and all("--from=" in line for line in copies), copies
+
+
+def test_the_bundle_names_every_version_and_the_dockerfile_itself():
+    """A new version, or a changed Dockerfile, is a new bundle, so a new image."""
+    b = harness_image.bundle()
+    for part in (
+        f"claude-code={harness.CLAUDE_CODE_VERSION}",
+        f"codex={harness.CODEX_VERSION}",
+        f"opencode={harness.OPENCODE_VERSION}",
+        f"pi={harness.PI_VERSION}",
+        f"ripgrep={harness.RIPGREP_VERSION}",
+        f"node={harness_image.NODE_VERSION}",
+    ):
+        assert part in b.split(","), (part, b)
+    assert re.search(r"(^|,)dockerfile=[0-9a-f]{12}(,|$)", b), b
+
+
+@db_only
+def test_the_image_is_built_once_and_waited_for_meanwhile(conn):  # noqa: F811
+    p = Provider()
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:harness-1")
+    (dockerfile, args, labels) = p.builds[0]
+    assert dockerfile == harness_image.DOCKERFILE.read_text() and args == harness_image.args()
+    assert labels == {"tuneloop.dev/org": "o1", KIND: "harness-image"}
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:harness-1"), "made once"
+    assert len(p.builds) == 1
+    assert harness_image.ensure(conn, p, "o2") == ("ok", "sha256:harness-2"), "each organization its own"
+
+    conn.execute("update harness_images set status = 'running', ref = null, claimed_at = now() where org_id = 'o1'")
+    assert harness_image.ensure(conn, p, "o1") == ("wait", None), "another worker is building it"
+    assert len(p.builds) == 2
+
+
+@db_only
+def test_a_build_that_fails_says_why_and_is_tried_again(conn):  # noqa: F811
+    p = Provider(fail_build="npm install failed")
+    assert harness_image.ensure(conn, p, "o1") == ("failed", "npm install failed")
+    p.fail_build = None
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:harness-2")
+
+
+@db_only
+def test_each_provider_has_its_own_image(conn):  # noqa: F811
+    docker, modal = Provider(), Provider()
+    modal.name = "modal"
+    assert harness_image.ensure(conn, docker, "o1") == ("ok", "sha256:harness-1")
+    assert harness_image.ensure(conn, modal, "o1") == ("ok", "sha256:harness-1")
+    assert len(modal.builds) == 1, "an organization that moves to Modal builds it there"
+
+
+def test_a_sandbox_starts_from_its_image_with_the_harnesses_mounted_and_on_its_path():
+    p = Provider()
+    sb = harness_image.start(p, "img-session", "sha256:harness-1", limits=None, labels={"a": "b"})
+    (image, network, mounts, started) = p.started[0]
+    assert (image, network) == ("img-session", False), "the session's own snapshot, with no network"
+    assert mounts == {"/opt/tuneloop": "sha256:harness-1"}
+    assert started is sb
+    assert sb.commands == [harness_image.LINK]
+    assert "/opt/tuneloop/bin/*" in harness_image.LINK and "/usr/local/bin" in harness_image.LINK
+
+
+def test_a_sandbox_whose_harnesses_wont_link_is_closed():
+    p = Provider(link=Exec(1, "", "read-only file system"))
+    with pytest.raises(SandboxError, match="read-only file system"):
+        harness_image.start(p, "img-session", "sha256:harness-1", limits=None, labels=None)
+    assert p.started[0][3].closed
+
+
+@pytest.mark.docker
+@pytest.mark.slow
+def test_the_image_builds_and_each_harness_runs_from_its_mount_on_a_real_daemon():
+    """The Dockerfile itself, on the provider under test (`sandbox_under_test`): every harness at its pinned
+    version, run by the name the adapters use, from a sandbox of the base image with the image mounted, while that
+    sandbox's own `node` stays the base image's. Slow: it installs every harness from npm."""
+    import sandbox_under_test as sut
+    from tuneloop_mining.sandbox.base import Limits
+
+    provider = sut.provider()
+    ref = provider.build(
+        harness_image.DOCKERFILE.read_text(), args=harness_image.args(), labels={KIND: "harness-image"}
+    )
+    try:
+        sb = harness_image.start(
+            provider, sut.IMAGE, ref, limits=Limits(cpu=1, memory_mb=2048, timeout_s=900), labels=None
+        )
+        try:
+            for command, version in (
+                ("claude", harness.CLAUDE_CODE_VERSION),
+                ("codex", harness.CODEX_VERSION),
+                ("opencode", harness.OPENCODE_VERSION),
+                ("pi", harness.PI_VERSION),
+                ("rg", None),
+            ):
+                got = sb.exec(f"{command} --version", timeout=120)
+                assert got.code == 0, (command, got.stdout, got.stderr)
+                assert version is None or version in got.stdout + got.stderr, (command, got.stdout, got.stderr)
+            node = sb.exec("command -v node", timeout=30)
+            assert node.code != 0 or not node.stdout.startswith(harness_image.MOUNT), "the sandbox's node is its own"
+            assert sb.exec(f"touch {harness_image.MOUNT}/x", timeout=30).code != 0, "mounted read-only"
+        finally:
+            sb.close()
+    finally:
+        sut.remove([ref])

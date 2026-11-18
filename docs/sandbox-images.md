@@ -1,8 +1,8 @@
 # Sandbox images
 
-Status (2026-11-18): design, nothing built. Covers AL-283 (an image per
-organization, written by an agent) and AL-284 (the harnesses as one image,
-mounted into each run). AL-285 measures how the Docker provider should save
+Status (2026-11-18): AL-284 (the harnesses as one image, mounted into each
+run) is built; AL-283 (an image per organization, written by an agent) is
+design. AL-285 measures how the Docker provider should save
 images. Order of work: AL-284, then AL-285, then AL-283
 ([Order of work](#order-of-work)).
 
@@ -50,12 +50,12 @@ harness image ──────────────────────
 |---|---|---|---|---|
 | **Base** (`ghcr.io/tuneloop/sandbox:<n>`, or the organization's own) | `node:22-bookworm` | the OS, git, python3, zsh, faketime, uv, corepack, rustup with no toolchain | at our release; compose builds it locally | its tag |
 | **Org image** (AL-283) | the base | the recipe's `Dockerfile`: every toolchain the repos ask for, side by side (Rust 1.98, Go 1.24, Node 20 and 22, bun, Python 3.12), system packages (`protoc`), caches warmed from each default branch's lockfile. No checkouts | when the organization's repos change, or its recipe does ([When](#when-the-org-image-is-built)) | the base's reference and the recipe version |
-| **Harness image** (AL-284) | its own Dockerfile | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | once per bundle of harness versions | the bundle (`layer.bundle()`) |
+| **Harness image** (AL-284) | `replay/harness.Dockerfile` | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | once per organization, provider and bundle of harness versions, by the first run that needs it | the bundle (`harness_image.bundle()`) |
 | **Session snapshot** (today's) | the org image | the session's checkouts at its start, history as it stood then, and each repo's install script run at that commit: `node_modules`, `.venv`, the cargo and Go downloads, a toolchain the org image lacks | in a study's prep, once per session | the org image's reference, the checkouts and commits, the install scripts |
 
 Not images: a **run's sandbox** starts from the session snapshot with the
 harness image mounted. The **harness layer** per session (`replay/layer.py`)
-goes away. The **agent's sandbox** and the **check's sandboxes** are never
+is gone. The **agent's sandbox** and the **check's sandboxes** are never
 saved.
 
 **Where versions that conflict are settled.** The org image holds every
@@ -265,31 +265,49 @@ skip the agent.
 
 ## The harness image (AL-284)
 
-One image per bundle of harness versions: a Node of its own under
-`/opt/tuneloop/node`, the four harnesses (Claude Code, Codex, opencode with
-ripgrep, pi) at their pinned versions (`replay/harness.py`), and a wrapper per
-harness in `/opt/tuneloop/bin` that runs it on that Node. Built from a
-Dockerfile, for linux/amd64 and linux/arm64; ideally published next to
-`ghcr.io/tuneloop/sandbox` (AL-280), built locally under compose.
+Built 2026-11-18. One image per organization, provider and bundle of harness
+versions (`replay/harness_image.py`):
+
+- **What it holds**, under `/opt/tuneloop`: a Node of its own (`node/`, 24.22.3
+  LTS), the four harnesses at their pinned versions (`pkg/`: Claude Code, Codex,
+  opencode with ripgrep, pi; the versions in `replay/harness.py`, the latest of
+  each on 2026-11-18), and a wrapper per command (`bin/`) that runs it on that
+  Node, plus `rg`.
+- **Built from `replay/harness.Dockerfile`** by the organization's provider
+  (`Provider.build`), the versions passed as build arguments, with no build
+  context. Not published by us: a Modal organization's image has to be in its
+  own workspace anyway, so every provider builds its own. Its last stage is the
+  folder alone, so mounting the whole image gives `/opt/tuneloop`.
+- **Claimed like a session snapshot** (`harness_images`, migration 063): the
+  first run that needs it builds it, and a run that finds another worker
+  building it is handed back to wait. Its bundle names every version and the
+  Dockerfile's digest, so a bump, or a change to how it installs them, is a new
+  image; nothing else is remade.
 
 Not in the base or the org image: either's reference is in every session
 snapshot's key, so each harness bump would make every snapshot again.
 
-**Mounted read-only into each sandbox that runs a harness** (a run's cell, its
-grader, a study's judge, the recipe agent), with `/opt/tuneloop/bin` put on the
-harness's PATH:
+**Mounted read-only into each sandbox that runs a harness** (a run's cell and
+its grader, a study's judge; the recipe agent's, when it is built), at
+`/opt/tuneloop`, and `/opt/tuneloop/bin/*` linked into `/usr/local/bin`, where
+`npm install -g` put the harnesses before, so every command that names one
+finds it on any PATH an image sets (`harness_image.start`):
 
-- Docker 28 and later: `--mount type=image` (this machine runs 29.2.1).
-- Modal: a Volume, filled once per bundle.
-- Kubernetes: image volumes, or an init container that copies it in. Waits,
-  as Kubernetes runs no replays yet.
+- Docker: an image mount (`--mount type=image`, Docker 28 and later).
+- Modal: `Sandbox.mount_image`, once the sandbox is up. Unchecked on Modal
+  itself: whether its Dockerfile builder takes a last stage `FROM scratch`.
+- Kubernetes: refused, for builds and mounts alike, as Kubernetes runs no
+  replays yet (image volumes, or an init container that copies it in, later).
 
 Only the wrappers go on PATH, never the harness's `node`, so a candidate's
 `npm test` runs on the Node the repo's script selected.
 
-**What goes away:** the layer per session and bundle (`replay/layer.py`,
-`db.claim_layer`) and its save; a harness bump making every session's layer
-again; harnesses running on whatever Node a repo selected.
+**What went away:** the layer per session and bundle (`replay/layer.py`,
+`db.claim_layer`) and its save, 1.88 GB for one session in the 2026-11-17
+run; a harness bump making every session's layer again; harnesses running on
+whatever Node a repo selected. `replay_images`, the layers' table, is left in
+place with the references of the layers already made, for whatever removes
+old images.
 
 ## What changes elsewhere
 
@@ -326,9 +344,9 @@ again; harnesses running on whatever Node a repo selected.
 
 ## Order of work
 
-1. **AL-284, the harness image.** It depends on neither of the others, it is
-   the largest single save (1.88 GB per session), and the agent needs a
-   Claude Code on its own Node.
+1. **AL-284, the harness image.** Built 2026-11-18. It depends on neither of
+   the others, it is the largest single save (1.88 GB per session), and the
+   agent needs a Claude Code on its own Node.
 2. **AL-285, the measurement.** Saving the same contents with `docker commit`
    on the classic and the containerd stores, and with a BuildKit export; alone
    and three at once. It decides how the Docker provider builds the org image

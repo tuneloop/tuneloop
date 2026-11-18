@@ -1,0 +1,78 @@
+"""The harness image (docs/sandbox-images.md, AL-284): every harness a run can use, at the versions `harness.py`
+pins, on a Node of its own, built from `harness.Dockerfile` once per organization, provider and bundle of
+versions, and mounted read-only into every sandbox that runs a harness (a study's runs, their grading and
+judging).
+
+Not in the base image, and not a layer on each session's snapshot: either way every harness version bump would
+make every session's snapshot or layer again, and a layer per session was 1.88 GB to save (AL-284). Built by the
+provider (`Provider.build`), not published by us, since a Modal organization's image has to be in its own
+workspace anyway. The row is its own claim, as a session snapshot's is: a run that finds another worker building
+it waits its turn.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from ..sandbox import Limits, Provider, Sandbox, SandboxError
+from ..sandbox.base import KIND
+from . import db, harness
+
+DOCKERFILE = Path(__file__).with_name("harness.Dockerfile")
+NODE_VERSION = "24.22.3"  # the harnesses' own; an LTS line every one of them supports
+MOUNT = "/opt/tuneloop"
+# Where npm put them before (`npm install -g`), so every command that names one, a harness's or the grader's,
+# finds it on any PATH a sandbox's image sets. `-f`: a base image that has one of its own (a dev image with Claude
+# Code) runs ours.
+LINK = f"mkdir -p /usr/local/bin && ln -sf {MOUNT}/bin/* /usr/local/bin/"
+
+
+def args() -> dict[str, str]:
+    """The Dockerfile's build arguments: every version it installs."""
+    return {
+        "NODE_VERSION": NODE_VERSION,
+        "CLAUDE_CODE_VERSION": harness.CLAUDE_CODE_VERSION,
+        "CODEX_VERSION": harness.CODEX_VERSION,
+        "OPENCODE_VERSION": harness.OPENCODE_VERSION,
+        "RIPGREP_VERSION": harness.RIPGREP_VERSION,
+        "PI_VERSION": harness.PI_VERSION,
+    }
+
+
+def bundle() -> str:
+    """What the image holds, as its row names it: each harness at its version, its Node and ripgrep, and the
+    Dockerfile's own digest, so a change to how it installs them is a new image too."""
+    parts = [f"{name}={a.version}" for name, a in harness.ADAPTERS.items()]
+    parts += [f"node={NODE_VERSION}", f"ripgrep={harness.RIPGREP_VERSION}"]
+    parts.append(f"dockerfile={hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:12]}")
+    return ",".join(sorted(parts))
+
+
+def ensure(conn, provider: Provider, org_id: str) -> tuple[str, str | None]:
+    """(`ok`, ref) when the organization's image is built, building it now if no worker is; (`wait`, None) while
+    another worker builds it; (`failed`, why) once it has failed as often as it may."""
+    b = bundle()
+    state, got = db.claim_image(conn, org_id, provider.name, b)
+    if state != "mine":
+        return state, got
+    try:
+        ref = provider.build(
+            DOCKERFILE.read_text(), args=args(), labels={"tuneloop.dev/org": org_id, KIND: "harness-image"}
+        )
+    except SandboxError as e:
+        db.finish_image(conn, org_id, provider.name, b, ref=None, error=str(e)[:500])
+        return "failed", str(e)
+    db.finish_image(conn, org_id, provider.name, b, ref=ref, error=None)
+    return "ok", ref
+
+
+def start(provider: Provider, image: str, ref: str, *, limits: Limits, labels: dict[str, str] | None) -> Sandbox:
+    """A sandbox from `image` (a session's snapshot), with no network, the harness image `ref` mounted at MOUNT and
+    its commands linked onto PATH. Closed again when they won't link."""
+    sb = provider.start(image, network=False, limits=limits, labels=labels, mounts={MOUNT: ref})
+    got = sb.exec(LINK, timeout=60)
+    if got.code != 0:
+        sb.close()
+        raise SandboxError(f"the harnesses would not link onto the sandbox's PATH: {(got.stderr or got.stdout)[-300:]}")
+    return sb

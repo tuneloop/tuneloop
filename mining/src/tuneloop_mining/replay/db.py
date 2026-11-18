@@ -1,11 +1,12 @@
 """Replay's Postgres (docs/studies.md): the gateway's `replay_ratings`,
-`replay_images`, `replay_task_prep` and `replay_env_cache` (migration 041),
-which a study's runs and judging share, and what the gateway captured of a
-run's or a comparison's calls (`requests`).
+`replay_task_prep` and `replay_env_cache` (migration 041) and `harness_images`
+(063), which a study's runs and judging share, and what the gateway captured
+of a run's or a comparison's calls (`requests`).
 
 A study's runs and comparisons are claimed in `study/db.py` with a lease, as
 every mining job is, while their organization runs fewer sandboxes than its
-cap (`_SANDBOXES`: preps, harness layers, runs and comparisons together). A
+cap (`_SANDBOXES`: preps, harness image builds, runs and comparisons
+together). A
 worker presents its claim's attempt number with every write, so one whose
 lease lapsed and was taken over writes nothing.
 """
@@ -15,13 +16,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-# Renewed after the harness layer is ready and after starting the judge sandbox. Cover its whole bounded life,
+# Renewed after the harness image is ready and after starting the judge sandbox. Cover its whole bounded life,
 # including bundle fetches and worktree preparation, with an hour for startup and writing the result.
 JUDGE_SANDBOX_S = 2 * 3600
 JUDGE_LEASE_S = JUDGE_SANDBOX_S + 3600
-LAYER_LEASE_S = 3600
+IMAGE_LEASE_S = 3600
 MAX_ATTEMPTS = 2  # a run whose worker died this often is an error
-LAYER_ATTEMPTS = 3
+IMAGE_ATTEMPTS = 3
 PREP_LEASE_S = 4 * 3600  # a session's prep, mining's (`tuneloop_mining.db.LEASE_PREP_S`)
 # A study's session run (docs/studies.md): renewed after every agent run, of at most `cell.SESSION_LIMITS`' two hours,
 # and long enough for the test stages around them.
@@ -43,8 +44,8 @@ class Cell:
 
 # What an organization has running: every kind of sandbox, while its lease holds.
 _SANDBOXES = """(
-    (select count(*) from replay_images i where i.org_id = c.org_id and i.status = 'running'
-       and i.claimed_at > now() - make_interval(secs => %(layer_lease)s))
+    (select count(*) from harness_images i where i.org_id = c.org_id and i.status = 'running'
+       and i.claimed_at > now() - make_interval(secs => %(image_lease)s))
   + (select count(*) from session_prep p where p.org_id = c.org_id and p.status = 'running'
        and p.claimed_at > now() - make_interval(secs => %(prep_lease)s))
   + (select count(*) from study_runs y where y.org_id = c.org_id and y.status = 'running'
@@ -53,7 +54,7 @@ _SANDBOXES = """(
        and k.claimed_at > now() - make_interval(secs => %(judge_lease)s)))"""
 
 _LEASES = {
-    "layer_lease": LAYER_LEASE_S,
+    "image_lease": IMAGE_LEASE_S,
     "prep_lease": PREP_LEASE_S,
     "judge_lease": JUDGE_LEASE_S,
     "study_lease": STUDY_RUN_LEASE_S,
@@ -79,37 +80,37 @@ def save_ratings(conn, org_id: str, pool: str, rows: list[dict]) -> None:
         )
 
 
-# -- a session's harness layer ----------------------------------------------------------
+# -- an organization's harness image ----------------------------------------------------
 
 
-def claim_layer(conn, org_id: str, snapshot_key: str, bundle: str, provider: str) -> tuple[str, str | None]:
-    """(`mine`, None): this worker makes it; (`wait`, None): another is; (`ok`, ref); (`failed`, why), once it has
+def claim_image(conn, org_id: str, provider: str, bundle: str) -> tuple[str, str | None]:
+    """(`mine`, None): this worker builds it; (`wait`, None): another is; (`ok`, ref); (`failed`, why), once it has
     failed as often as it may."""
     took = conn.execute(
-        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
-        "values (%(o)s, %(k)s, %(b)s, %(p)s, 'running', now(), 1) "
-        "on conflict (org_id, snapshot_key, bundle) do update set status = 'running', claimed_at = now(), "
-        "attempts = replay_images.attempts + 1, error = null "
-        "where replay_images.attempts < %(cap)s and (replay_images.status = 'failed' or (replay_images.status = "
-        "'running' and replay_images.claimed_at <= now() - make_interval(secs => %(lease)s))) returning 1",
-        {"o": org_id, "k": snapshot_key, "b": bundle, "p": provider, "cap": LAYER_ATTEMPTS, "lease": LAYER_LEASE_S},
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) "
+        "values (%(o)s, %(p)s, %(b)s, 'running', now(), 1) "
+        "on conflict (org_id, provider, bundle) do update set status = 'running', claimed_at = now(), "
+        "attempts = harness_images.attempts + 1, error = null "
+        "where harness_images.attempts < %(cap)s and (harness_images.status = 'failed' or (harness_images.status = "
+        "'running' and harness_images.claimed_at <= now() - make_interval(secs => %(lease)s))) returning 1",
+        {"o": org_id, "p": provider, "b": bundle, "cap": IMAGE_ATTEMPTS, "lease": IMAGE_LEASE_S},
     ).fetchone()
     if took:
         return "mine", None
     status, ref, error = conn.execute(
-        "select status, ref, error from replay_images where org_id = %s and snapshot_key = %s and bundle = %s",
-        (org_id, snapshot_key, bundle),
+        "select status, ref, error from harness_images where org_id = %s and provider = %s and bundle = %s",
+        (org_id, provider, bundle),
     ).fetchone()
     if status == "ok":
         return "ok", ref
     return ("failed", error) if status == "failed" else ("wait", None)
 
 
-def finish_layer(conn, org_id: str, snapshot_key: str, bundle: str, *, ref: str | None, error: str | None) -> None:
+def finish_image(conn, org_id: str, provider: str, bundle: str, *, ref: str | None, error: str | None) -> None:
     conn.execute(
-        "update replay_images set status = %s, ref = %s, error = %s, claimed_at = null "
-        "where org_id = %s and snapshot_key = %s and bundle = %s",
-        ("ok" if ref else "failed", ref, error, org_id, snapshot_key, bundle),
+        "update harness_images set status = %s, ref = %s, error = %s, claimed_at = null "
+        "where org_id = %s and provider = %s and bundle = %s",
+        ("ok" if ref else "failed", ref, error, org_id, provider, bundle),
     )
 
 
@@ -204,7 +205,7 @@ def _json(value) -> str | None:
 
 
 _IN_FLIGHT = [
-    ("harness layers", "replay_images", LAYER_LEASE_S),
+    ("harness images", "harness_images", IMAGE_LEASE_S),
     ("study runs", "study_runs", STUDY_RUN_LEASE_S),
     ("study comparisons", "study_comparisons", JUDGE_LEASE_S),
 ]

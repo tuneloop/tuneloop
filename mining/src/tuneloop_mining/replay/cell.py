@@ -1,9 +1,9 @@
 """One cell (docs/task-replay.md §5): a study's session run (`study/run.py`), its session's prep run by one
-model in one harness, in a sandbox started from the session's harness layer. Enterprise's
+model in one harness, in a sandbox started from the session's snapshot with the harness image mounted. Enterprise's
 `eval/taskreplay/replay/cell.py` `run`, ported:
 
-  setup      the organization's sandbox setup, the session's harness layer
-  sandbox    started from the layer with no network; the relay held open in it
+  setup      the organization's sandbox setup, its harness image (`harness_image`)
+  sandbox    started from the session's snapshot with no network, the harness image mounted; the relay held open in it
   prep       the session's test commands and their baseline, made by its first run
   files      the hook, the MCP stub and the harness's own config
   runs       agent runs, one per message: the first is the session's first message, with any conversation before
@@ -47,9 +47,9 @@ from . import (
     env_agent,
     grader,
     harness,
+    harness_image,
     history,
     instructions,
-    layer,
     prep,
     relay,
     simulator,
@@ -387,14 +387,15 @@ def run(
             return Outcome("error", error=f"the gateway does not serve the {role}'s model, {m}, to this organization")
     sim_window = window_of(cell.settings.get("simulator") or cell.model, listed) or DEFAULT_WINDOW
     provider: Provider = ctx.provider_of(setup)
-    state, ref = layer.ensure(conn, provider, cell.org_id, snapshot)
+    state, ref = harness_image.ensure(conn, provider, cell.org_id)
     if state == "wait":
-        return Outcome("waiting", error="its harness layer is being made")
+        return Outcome("waiting", error="its harness image is being built")
     if state != "ok":
-        return Outcome("error", error=f"its harness layer could not be made: {ref}")
-    sb = provider.start(
+        return Outcome("error", error=f"its harness image could not be built: {ref}")
+    sb = harness_image.start(
+        provider,
+        snapshot["ref"],
         ref,
-        network=False,
         limits=Limits(cpu=2, memory_mb=8192, timeout_s=limits.sandbox_s),
         labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"},
     )

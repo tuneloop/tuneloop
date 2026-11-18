@@ -4,8 +4,7 @@ adapter per harness. Claude Code's is enterprise's `cell.agent_flags` and
 of the real harness against a stub gateway.
 
 An adapter says:
-  install  how its harness layer installs it, at its pinned version
-  check    a command that fails when it isn't installed
+  version  the version the harness image installs (`harness.Dockerfile`, `harness_image.args`)
   model_id the id it is given for the candidate, from the gateway's listing
            of the organization's models
   files    the files it needs in the sandbox, besides the hook and the MCP stub:
@@ -39,11 +38,12 @@ from . import relay
 
 TR = "/tr"
 MESSAGE = "/tmp/tr_message.txt"
-CLAUDE_CODE_VERSION = "2.1.318"
-PI_VERSION = "1.5.0"
-OPENCODE_VERSION = "1.19.5"
+# The latest of each on 2026-11-18 (AL-284). The adapters below were each worked out against an earlier one.
+CLAUDE_CODE_VERSION = "2.1.327"
+PI_VERSION = "1.5.2"
+OPENCODE_VERSION = "1.19.6"
 RIPGREP_VERSION = "1.18.0"  # @vscode/ripgrep, for opencode
-CODEX_VERSION = "0.166.0"
+CODEX_VERSION = "0.170.0"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # the rungs a harness that asks is told every model has
 CLAUDE_CONFIG = "/root/.claude"
 # Questions come as text and end the run; the web is the MCP stub's; plan mode would wait on a user.
@@ -102,8 +102,6 @@ def _servers(mcp_tools: dict[str, list[str]]) -> list[str]:
 class ClaudeCode:
     name = "claude-code"
     version = CLAUDE_CODE_VERSION
-    install = f"npm install -g --no-audit --no-fund @anthropic-ai/claude-code@{CLAUDE_CODE_VERSION}"
-    check = "claude --version"
 
     def model_id(self, model: str, listed: dict) -> str:
         """`<id>[1m]` when the gateway lists the model so, as a developer's Claude Code would pick it from /model:
@@ -205,8 +203,6 @@ class Pi:
 
     name = "pi"
     version = PI_VERSION
-    install = f"npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@{PI_VERSION}"
-    check = "pi --version"
 
     @staticmethod
     def _dir() -> str:
@@ -327,18 +323,10 @@ class OpenCode:
     failure is read from its stream. Effort is a variant; opencode makes them only for the ids it knows, so the
     candidate declares every rung, and the gateway rounds one it lacks (the same as Claude Code's `--effort`).
 
-    It needs `rg` for glob and grep, and downloads it otherwise, so the layer installs it."""
+    It needs `rg` for glob and grep, and downloads it otherwise, so the harness image has it."""
 
     name = "opencode"
     version = OPENCODE_VERSION
-    # @vscode/ripgrep ships rg in a package per platform, and says where it is as `rgPath`
-    install = (
-        f"npm install -g --no-audit --no-fund opencode-ai@{OPENCODE_VERSION} @vscode/ripgrep@{RIPGREP_VERSION}"
-        ' && { command -v rg >/dev/null || ln -s "$(node --input-type=module -e '
-        """"import { rgPath } from '$(npm root -g)/@vscode/ripgrep/lib/index.js'; console.log(rgPath)")" """
-        "/usr/local/bin/rg; }"
-    )
-    check = "opencode --version && rg --version"
     # every model opencode picks for itself, besides the session's
     AGENTS = ("build", "plan", "general", "explore", "title", "summary", "compaction")
 
@@ -467,8 +455,6 @@ class Codex:
 
     name = "codex"
     version = CODEX_VERSION
-    install = f"npm install -g --no-audit --no-fund @openai/codex@{CODEX_VERSION}"
-    check = "codex --version"
     FLAGS = "--json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
 
     @staticmethod

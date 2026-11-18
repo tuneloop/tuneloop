@@ -61,6 +61,24 @@ class FakeDocker:
         self.exit_code, self.output = 0, (b"hi\n", None)
         self.archive, self.auto_removed, self.down = b"", False, False
         self.containers = SimpleNamespace(run=self._run, get=lambda cid: self.container)
+        self.builds, self.build_error = [], None
+        self.images = SimpleNamespace(build=self._build)
+        # The SDK's own: every registry login the client's Docker config holds, asked of its credential helpers.
+        self.api = SimpleNamespace(_set_auth_headers=lambda headers: headers.update({"X-Registry-Config": "logins"}))
+
+    def _build(self, **kw):
+        headers = {}
+        self.api._set_auth_headers(headers)  # as `APIClient.build` does, before it posts
+        self.builds.append({**kw, "fileobj": kw["fileobj"].read(), "auth": headers})
+        if self.build_error:
+            raise self.build_error
+        image_id = "sha256:b17d0ffee0123456789"
+
+        def tag(repository, tag=None):
+            self.tags.append((image_id, repository, tag))
+            return True
+
+        return SimpleNamespace(id=image_id, tag=tag), iter([])
 
     def connect(self, timeout):
         if self.down:
@@ -109,6 +127,42 @@ def test_start_runs_an_idle_container(provider, fake):
         "labels": {"tuneloop.dev/org": "o"},
     }
     assert "network_mode" not in kw_net  # the default bridge
+
+
+def test_an_image_mounts_read_only_at_its_path(provider, fake):
+    """AL-284: the harness image, its own filesystem at /opt/tuneloop (Docker 28 and later)."""
+    provider.start("debian:12", mounts={"/opt/tuneloop": "sha256:harness"})
+    ((_, kw),) = fake.runs
+    assert kw["mounts"] == [{"Type": "image", "Source": "sha256:harness", "Target": "/opt/tuneloop", "ReadOnly": True}]
+    provider.start("debian:12")
+    assert "mounts" not in fake.runs[-1][1]
+
+
+def test_build_builds_the_dockerfile_alone_and_names_it(provider, fake):
+    """A build reads nothing but its Dockerfile, and is tagged as a commit is (AL-275), so a prune leaves it."""
+    labels = {"tuneloop.dev/org": "o", "tuneloop.dev/kind": "harness-image"}
+    ref = provider.build("FROM scratch\n", args={"V": "1"}, labels=labels)
+    assert ref == "sha256:b17d0ffee0123456789"
+    (kw,) = fake.builds
+    assert kw["fileobj"] == b"FROM scratch\n" and kw["buildargs"] == {"V": "1"} and kw["labels"] == labels
+    assert kw["rm"] and kw["forcerm"], "no build container is left behind, whether it succeeds or not"
+    assert fake.tags == [(ref, "tuneloop-harness-image", "b17d0ffee012")]
+    assert fake.timeouts[-1] == 1800, "a build installs from the network: minutes, not the control calls' 60 s"
+
+
+def test_a_build_sends_none_of_the_clients_registry_logins(provider, fake):
+    """It pulls public images only. A host's own Docker config may hold credential helpers that ask a person to
+    sign in (gcloud's), and the SDK asks every one of them before each build, failing it."""
+    provider.build("FROM scratch\n", args={})
+    assert fake.builds[0]["auth"] == {}
+
+
+def test_a_failed_build_says_why(provider, fake):
+    fake.build_error = docker.errors.BuildError(
+        "npm error 404 Not Found", iter([{"stream": "Step 5/9 : RUN npm install -g pi\n"}, {"error": "npm 404"}])
+    )
+    with pytest.raises(SandboxError, match="npm error 404 Not Found.*RUN npm install -g pi"):
+        provider.build("FROM scratch\n", args={})
 
 
 def test_exec_runs_bash_under_a_deadline(provider, fake):

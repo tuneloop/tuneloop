@@ -33,13 +33,13 @@ LEASE_PREP_S = LEASE_S
 LEASE_TITLE_S = 10 * 60
 
 # The sandboxes an organization has running: sessions being prepped for a
-# study, and replay's harness layers, study runs and their comparisons, while
+# study, and replay's harness image builds, study runs and their comparisons, while
 # their leases hold (replay's leases are `replay.db`'s, written here to keep
 # one cap).
 _SANDBOXES = """(
     (select count(*) from session_prep p where p.org_id = d.org_id and p.status = 'running'
        and p.claimed_at > now() - make_interval(secs => %(lease)s))
-  + (select count(*) from replay_images i where i.org_id = d.org_id and i.status = 'running'
+  + (select count(*) from harness_images i where i.org_id = d.org_id and i.status = 'running'
        and i.claimed_at > now() - interval '1 hour')
   + (select count(*) from study_runs y where y.org_id = d.org_id and y.status = 'running'
        and y.claimed_at > now() - interval '4 hours')
