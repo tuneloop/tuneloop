@@ -306,7 +306,7 @@ class SessionJudge:
         class Provider:
             name = "docker"
 
-            def build(self, dockerfile, *, args, labels=None, context=None, cache=True, timeout=3600):
+            def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
                 return Built("sha256:harness-1", "")
 
             def start(self, image, *, network=False, limits=None, labels=None, mounts=None):

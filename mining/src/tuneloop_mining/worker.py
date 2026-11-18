@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import db, github, image, labels, outside, sandbox, snapshot, titles
+from . import db, github, image, labels, outside, recipe, sandbox, snapshot, titles
 from .blobs import Blobs
 from .draft import draft
 from .llm import Model, ModelError
@@ -244,6 +244,23 @@ def _session_snapshot(
         raise
     db.finish_session_snapshot(conn, org_id, key, status="ok", ref=ref, reasons=made["failed"], seconds=made["seconds"])
     return "ok", ref
+
+
+def build_recipe(
+    conn, r: recipe.Recipe, settings: Settings, github, key: ConfigKey | None, provider_of=provider_for_setup
+) -> str:
+    """A claimed version of an organization's sandbox recipe built and checked (`recipe.run_one`), on its
+    provider, with its repos from its mirrors, synced first. One written for another provider than the
+    organization's fails unbuilt: its image could not be started."""
+    setup = db.setup(conn, r.org_id)
+    if setup is None or setup.provider != r.provider:
+        now = setup.provider if setup else "no sandboxes"
+        why = f"it was written for {r.provider} sandboxes, and the organization now runs {now}"
+        recipe.finish(conn, r, recipe.Outcome(None, {}, why))
+        return f"sandbox recipe {r.org_id} v{r.version}: failed: {why}"
+    github.sync(r.org_id)
+    mirrors = Mirrors(settings.mirror_dir, r.org_id, github.token(r.org_id))
+    return recipe.run_one(conn, r, provider_of(setup, key), mirrors.at)
 
 
 def start_resolver(conn, github, settings: Settings) -> study_pick.Resolve:
@@ -538,7 +555,11 @@ def run(
             titling = study_db.claim_title(conn) if settings.gateway_url else None
             if titling is not None:
                 print(title_one(conn, titling, settings, key), flush=True)
-            if st is None and prepping is None and titling is None:
+            # An organization's sandbox recipe (docs/sandbox-images.md, AL-283): built and checked once saved.
+            building = recipe.claim(conn)
+            if building is not None:
+                print(build_recipe(conn, building, settings, github, key), flush=True)
+            if st is None and prepping is None and titling is None and building is None:
                 if once:
                     return
                 time.sleep(interval)

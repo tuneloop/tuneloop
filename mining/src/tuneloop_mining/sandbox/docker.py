@@ -177,6 +177,7 @@ class DockerProvider:
         args: dict[str, str],
         labels: dict[str, str] | None = None,
         context: Path | None = None,
+        contexts: dict[str, Path] | None = None,
         cache: bool = True,
         timeout: int = 3600,
     ) -> Built:
@@ -193,6 +194,8 @@ class DockerProvider:
                 cmd += ["--build-arg", f"{k}={v}"]
             for k, v in (labels or {}).items():
                 cmd += ["--label", f"{k}={v}"]
+            for name, path in (contexts or {}).items():
+                cmd += ["--build-context", f"{name}={path}"]
             cmd.append(str(context or empty))
             with self.saving():
                 try:

@@ -300,6 +300,13 @@ def test_build_builds_the_dockerfile_in_the_organizations_workspace(provider, sd
     assert sdk.named("Image.build") == [((None, sdk.app), {})]
 
 
+def test_a_build_with_named_contexts_is_refused(provider, sdk, tmp_path):
+    """Modal's Dockerfile builder takes one context folder, no named ones."""
+    with pytest.raises(SandboxError, match="named build contexts"):
+        provider.build("FROM scratch\n", args={}, contexts={"acme-r": tmp_path})
+    assert sdk.named("Image.from_dockerfile") == []
+
+
 def test_snapshot_keeps_the_image_with_no_expiry(provider, sdk):
     sb = provider.start("debian:12")
     assert sb.snapshot() == "im-snap1"

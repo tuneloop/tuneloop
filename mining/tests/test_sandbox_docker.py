@@ -451,3 +451,11 @@ def test_the_engines_lock_lets_one_saver_through_at_a_time_across_connections():
     assert order == ["first, done", "second"]
     with lock(f"{key}-other"), lock(key):
         pass  # another engine's lock is another lock
+
+
+def test_a_build_reads_each_named_context(builder, buildx, tmp_path):
+    """A recipe's repos (AL-283): `RUN --mount=type=bind,from=<name>` reads one without copying it into a layer."""
+    (tmp_path / "r").mkdir()
+    builder.build("FROM scratch\n", args={}, contexts={"acme-r": tmp_path / "r"})
+    cmd = buildx.calls[0]["cmd"]
+    assert cmd[cmd.index("--build-context") + 1] == f"acme-r={tmp_path / 'r'}"

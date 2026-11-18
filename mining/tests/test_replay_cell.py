@@ -134,7 +134,7 @@ class Provider:
     def __init__(self, test):
         self.test, self.started, self.mounts, self.builds = test, [], [], []
 
-    def build(self, dockerfile, *, args, labels=None, context=None, cache=True, timeout=3600):
+    def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
         self.builds.append((dockerfile, args, labels))
         return Built(f"sha256:harness-{len(self.builds)}", "")
 

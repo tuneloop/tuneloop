@@ -135,9 +135,12 @@ class ModalProvider:
         args: dict[str, str],
         labels: dict[str, str] | None = None,
         context: Path | None = None,
+        contexts: dict[str, Path] | None = None,
         cache: bool = True,
         timeout: int = 3600,
     ) -> Built:
+        if contexts:
+            raise SandboxError("Modal's Dockerfile builder takes no named build contexts (a recipe's repos)")
         sdk = self.sdk
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Dockerfile"

@@ -375,7 +375,7 @@ class Builder:
     def __init__(self, log: str = ""):
         self.log, self.builds = log, []
 
-    def build(self, dockerfile, *, args, labels=None, context=None, cache=True, timeout=None):
+    def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=None):
         files = {p.name: p.read_bytes() for p in Path(context).iterdir()} if context else {}
         self.builds.append({"dockerfile": dockerfile, "files": files, "labels": labels, "cache": cache, "args": args})
         return Built("sha256:snap", self.log)

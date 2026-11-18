@@ -24,7 +24,7 @@ class Provider:
         self.fail_build, self.link = fail_build, link or Exec(0, "", "")
         self.builds, self.started = [], []
 
-    def build(self, dockerfile, *, args, labels=None, context=None, cache=True, timeout=3600):
+    def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
         self.builds.append((dockerfile, args, labels))
         if self.fail_build:
             raise SandboxError(self.fail_build)

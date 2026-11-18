@@ -128,11 +128,13 @@ class Provider(Protocol):
         args: dict[str, str],
         labels: dict[str, str] | None = None,
         context: Path | None = None,
+        contexts: dict[str, Path] | None = None,
         cache: bool = True,
         timeout: int = 3600,
     ) -> Built:
         """A new image built from `dockerfile` and its build arguments, from
-        `context` (none: nothing to read), using the build cache unless told
+        `context` (none: nothing to read) and the named build contexts
+        `contexts` (`--build-context`), using the build cache unless told
         not to, within `timeout` seconds. A failed build is a `SandboxError`
         with the end of its log."""
         ...
