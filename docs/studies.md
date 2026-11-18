@@ -12,7 +12,8 @@ built under AL-212.
   sessions and runs them under every config, with no second step.
 - **Built on drafts.** Every config is a routing draft
   ([draft-routing-configs.md](draft-routing-configs.md)).
-- **A shorter pipeline.** Runs go session snapshot → harness layer → run.
+- **A shorter pipeline.** Runs go session snapshot (with the harness image
+  mounted) → run.
   Task mining's later stages are not used.
 - **Two paths** (built 2026-11-16: docs/local-session-import.md, piece 9 and
   Status, step 5). A whole-session study, models to try against a baseline
@@ -265,7 +266,8 @@ chosen from a search list in the dialog.
 
 ## From a kept session to its runs
 
-Every run goes **session snapshot → harness layer → run**, split between the
+Every run goes **session snapshot (with the harness image mounted) → run**,
+split between the
 two loops the way task mining and replay split today:
 
 - **The mining worker** claims a kept session's prep, as it claims a task's
@@ -275,17 +277,20 @@ two loops the way task mining and replay split today:
   from.
 - **The replay loop** (`python -m tuneloop_mining replay`) claims a queued
   run once its session's prep is ready, as it claims a cell. It is held to
-  the organization's `max_sandboxes` and the study's parallel setting, makes
-  or waits for the layer, and runs.
+  the organization's `max_sandboxes` and the study's parallel setting, builds
+  or waits for the organization's harness image, and runs.
 
 - **The session snapshot, as today:** `image.session_snapshot`, claimed
   through `tr_session_snapshots` by its key (`worker._session_snapshot`). Two
   sessions that start the same way share one.
-- **The harness layer, built directly on the session snapshot.**
-  - `layer.ensure` takes a snapshot's `{key, ref}`, so it works unchanged.
-  - There is one layer per session start and harness bundle. Every config and
-    every repeat of a session that starts there shares it, so the image is
-    byte-identical across arms, which is what a comparison needs.
+- **The harness image, mounted into the session snapshot's sandbox**
+  (AL-284, [sandbox-images.md](sandbox-images.md)).
+  - Built once per organization, provider and harness bundle, from
+    `replay/harness.Dockerfile`, when a study starts (`harness_image.prebuild`,
+    while its sessions are prepped); a run that finds none builds it then.
+  - Every config and every repeat of a session starts from the same snapshot
+    with the same harness image, so the sandbox is byte-identical across arms,
+    which is what a comparison needs.
 - **The session's prep, made once and kept per session:**
   - `draft.draft` over the whole main thread, from its first user turn to its
     last, against the session snapshot. A user turn is one the developer sent
@@ -1156,8 +1161,8 @@ Test first throughout.
 
 - **One action:** creating a study starts its runs. The estimate comes from
   the mean session cost.
-- **No verification step,** and runs go session snapshot → harness layer →
-  run.
+- **No verification step,** and runs go session snapshot (with the harness
+  image mounted) → run.
 - **No signal filters.** The range is on session start.
 - **Random among touched sessions.** Exposure is recorded, not picked on.
 - **Agent runs: one per user turn,** with generous time limits. No session

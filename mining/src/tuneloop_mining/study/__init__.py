@@ -12,7 +12,7 @@ The control plane makes a study, its configs and their routing drafts. Then:
          frozen into the two halves a run reads (`prep.py`)
   run    the replay loop claims a run once its session is prepped and runs
          the session from its start, in its own harness, as a cell runs a
-         task: harness layer on the session snapshot, then the agent runs the
+         task: the session snapshot with the harness image mounted, then the agent runs the
          simulated user drives (`run.py`)
 
 Task snapshots, the driver, the start gate, per-task packs and mining's

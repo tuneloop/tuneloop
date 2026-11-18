@@ -172,8 +172,8 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
 - **Queued** when a study's runs have all ended: every pair of configs' runs
   on each session, the baseline's included. A and B and the judge are drawn
   per pair, as today.
-- **Run** in a fresh sandbox from the session's harness layer, the one its
-  runs used, with no network. The session snapshot is tagged `start`, so a
+- **Run** in a fresh sandbox from the session's snapshot with the harness
+  image mounted, as its runs had, with no network. The session snapshot is tagged `start`, so a
   worktree at `start` with a side's patches applied works as it does for a
   task. The judge is Claude Code on the judge's model, through the relay as
   the comparison's `judge` part.
@@ -185,7 +185,7 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
   stop without structured output remains an error: it is not retried from
   scratch or turned into a verdict on only part of the evidence.
 - **Ownership:** the comparison's three-hour lease is renewed after preparing
-  the harness layer and after starting the judge sandbox. It covers the
+  the harness image and after starting the judge sandbox. It covers the
   sandbox's entire two-hour lifetime, including bundle fetches, worktrees and
   patch application. A worker that has lost its claim stops before judging.
 - **Inputs:** per side, the run's files (above), and its worktrees with its

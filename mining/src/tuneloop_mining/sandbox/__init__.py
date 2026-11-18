@@ -28,6 +28,9 @@ Settings, from the environment:
 
   docker
     The Docker SDK's own: DOCKER_HOST, DOCKER_TLS_VERIFY, DOCKER_CERT_PATH.
+    The Docker CLI with buildx on PATH, for its builds, which reads the same.
+    DATABASE_URL       The workers' database, where the engine's save lock is
+                       (`docker.engine_lock`). Unset: no lock.
 
   modal
     None. The organization's token id and secret are arguments, since every
@@ -40,9 +43,9 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 
-from .base import Exec, Limits, Provider, Sandbox, SandboxError, Stream
+from .base import Built, Exec, Limits, Provider, Sandbox, SandboxError, Stream
 
-__all__ = ["Exec", "Limits", "Provider", "Sandbox", "SandboxError", "Stream", "provider_for"]
+__all__ = ["Built", "Exec", "Limits", "Provider", "Sandbox", "SandboxError", "Stream", "provider_for"]
 
 NAMES = ("docker", "kubernetes", "modal")
 
@@ -57,9 +60,9 @@ def provider_for(
 ) -> Provider:
     env = os.environ if environ is None else environ
     if name == "docker":
-        from .docker import DockerProvider
+        from .docker import DockerProvider, engine_lock
 
-        return DockerProvider()
+        return DockerProvider(lock=engine_lock(env["DATABASE_URL"]) if env.get("DATABASE_URL") else None)
     if name == "kubernetes":
         return _kubernetes(env)
     if name == "modal":

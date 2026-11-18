@@ -2,14 +2,18 @@
 answers, a round trip against the real one (`-m docker`)."""
 
 import io
+import os
+import subprocess
 import tarfile
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import docker
 import pytest
 
 from test_sandbox_fakes import docker_answers, tar_of
-from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError
+from tuneloop_mining.sandbox.base import Built, Exec, Limits, SandboxError
 from tuneloop_mining.sandbox.docker import DockerProvider, demux
 
 
@@ -33,7 +37,11 @@ class FakeContainer:
     def get_archive(self, path):
         return iter([self.fake.archive[:100], self.fake.archive[100:]]), {"name": path.rsplit("/", 1)[-1]}
 
+    on_commit = None
+
     def commit(self, **kw):
+        if self.on_commit:
+            self.on_commit()
         self.commits.append(kw)
         image_id = "sha256:5a9c0ffee0123456789"
 
@@ -61,6 +69,18 @@ class FakeDocker:
         self.exit_code, self.output = 0, (b"hi\n", None)
         self.archive, self.auto_removed, self.down = b"", False, False
         self.containers = SimpleNamespace(run=self._run, get=lambda cid: self.container)
+        self.removed, self.locked_at_commit = [], []
+        self.images = SimpleNamespace(get=self._image, remove=lambda ref, **kw: self.removed.append(ref))
+
+    def _image(self, image_id):
+        def tag(repository, tag=None):
+            self.tags.append((image_id, repository, tag))
+            return True
+
+        return SimpleNamespace(id=image_id, tag=tag)
+
+    def info(self):
+        return {"ID": "engine-1"}
 
     def connect(self, timeout):
         if self.down:
@@ -109,6 +129,127 @@ def test_start_runs_an_idle_container(provider, fake):
         "labels": {"tuneloop.dev/org": "o"},
     }
     assert "network_mode" not in kw_net  # the default bridge
+
+
+def test_an_image_mounts_read_only_at_its_path(provider, fake):
+    """AL-284: the harness image, its own filesystem at /opt/tuneloop (Docker 28 and later)."""
+    provider.start("debian:12", mounts={"/opt/tuneloop": "sha256:harness"})
+    ((_, kw),) = fake.runs
+    assert kw["mounts"] == [{"Type": "image", "Source": "sha256:harness", "Target": "/opt/tuneloop", "ReadOnly": True}]
+    provider.start("debian:12")
+    assert "mounts" not in fake.runs[-1][1]
+
+
+class Buildx:
+    """`docker buildx build` on record (the provider's `run`): each command line, the Dockerfile it was given, and
+    whether the engine's lock was held while it ran. Writes the image id where `--iidfile` asks, or fails."""
+
+    def __init__(self, fake, held):
+        self.fake, self.held = fake, held
+        self.calls, self.code, self.log, self.slow = [], 0, "#1 [1/1] FROM base\n#1 DONE 0.1s\n", False
+
+    def __call__(self, cmd, *, capture_output, text, timeout):
+        dockerfile = Path(cmd[cmd.index("-f") + 1]).read_text()
+        context = sorted(p.name for p in Path(cmd[-1]).iterdir())
+        self.calls.append(
+            {"cmd": cmd, "dockerfile": dockerfile, "context": context, "locked": list(self.held), "timeout": timeout}
+        )
+        if self.slow:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if self.code == 0:
+            Path(cmd[cmd.index("--iidfile") + 1]).write_text("sha256:b17d0ffee0123456789")
+        return SimpleNamespace(returncode=self.code, stdout="", stderr=self.log)
+
+
+@pytest.fixture
+def held():
+    return []
+
+
+@pytest.fixture
+def buildx(fake, held):
+    return Buildx(fake, held)
+
+
+@pytest.fixture
+def builder(fake, buildx, held):
+    @contextmanager
+    def lock(key):
+        held.append(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
+
+    return DockerProvider(connect=fake.connect, clock=lambda: fake.now, run=buildx, lock=lock)
+
+
+def test_build_runs_buildx_with_its_args_labels_and_context_and_names_the_image(builder, fake, buildx, tmp_path):
+    """BuildKit, not the daemon's classic builder (which docker-py drives): on the containerd image store a
+    build's step is already the image's snapshot, where a commit compresses it and unpacks it again (AL-285)."""
+    labels = {"tuneloop.dev/org": "o", "tuneloop.dev/kind": "session-snapshot"}
+    got = builder.build("FROM base\n", args={"V": "1"}, labels=labels, context=tmp_path, cache=False, timeout=600)
+    assert got == Built("sha256:b17d0ffee0123456789", buildx.log)
+    ((call),) = buildx.calls
+    cmd = call["cmd"]
+    assert cmd[:3] == ["docker", "buildx", "build"] and "--load" in cmd and "--no-cache" in cmd
+    assert "--progress=plain" in cmd, "the log the snapshot reads its failed install steps from"
+    assert cmd[cmd.index("--build-arg") + 1] == "V=1"
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--label"] == [
+        "tuneloop.dev/org=o",
+        "tuneloop.dev/kind=session-snapshot",
+    ]
+    assert cmd[-1] == str(tmp_path) and call["dockerfile"] == "FROM base\n" and call["timeout"] == 600
+    pending = cmd[cmd.index("-t") + 1]
+    assert pending.startswith("tuneloop-session-snapshot:pending-")
+    assert fake.tags == [("sha256:b17d0ffee0123456789", "tuneloop-session-snapshot", "b17d0ffee012")], (
+        "named by its own id, as a commit is (AL-275)"
+    )
+    assert fake.removed == [pending], "the build's own name goes once it has its id's"
+
+
+def test_a_build_with_nothing_to_read_sends_an_empty_context(builder, buildx):
+    builder.build("FROM scratch\n", args={})
+    cmd = buildx.calls[0]["cmd"]
+    assert "--no-cache" not in cmd, "the build cache, kept: a new harness version installs that one again"
+    assert buildx.calls[0]["context"] == []
+
+
+def test_builds_and_commits_hold_the_engines_lock_while_they_save(builder, fake, buildx, held):
+    """One image saved at a time on an engine, by every worker that saves there: several at once took longer than
+    the same saves one after another (AL-285)."""
+    builder.build("FROM scratch\n", args={})
+    assert buildx.calls[0]["locked"] == ["tuneloop-docker-save:engine-1"]
+    sb = builder.start("debian:12")
+    fake.container.on_commit = lambda: fake.locked_at_commit.append(list(held))
+    sb.snapshot()
+    assert fake.locked_at_commit == [["tuneloop-docker-save:engine-1"]]
+    assert held == [], "let go after"
+
+
+def test_a_failed_build_says_why_with_the_end_of_its_log(builder, buildx):
+    buildx.code, buildx.log = (
+        1,
+        "#5 [2/2] RUN npm install -g pi\n#5 0.3 npm error 404 Not Found\nERROR: failed to build",
+    )
+    with pytest.raises(SandboxError, match="npm error 404 Not Found.*ERROR: failed to build"):
+        builder.build("FROM scratch\n", args={})
+
+
+def test_a_build_past_its_time_is_a_sandbox_error(builder, buildx):
+    buildx.slow = True
+    with pytest.raises(SandboxError, match="ran past 60 s"):
+        builder.build("FROM scratch\n", args={}, timeout=60)
+
+
+def test_a_provider_whose_engine_is_on_no_database_saves_unlocked(fake, buildx):
+    """A test's, or a single worker's: there is no other worker to wait for."""
+    DockerProvider(connect=fake.connect, run=buildx).build("FROM scratch\n", args={})
+    assert buildx.calls[0]["locked"] == []
+
+
+def test_docker_makes_its_session_snapshots_by_building_them(provider):
+    assert provider.snapshots_by_build
 
 
 def test_exec_runs_bash_under_a_deadline(provider, fake):
@@ -283,3 +424,38 @@ def test_a_stream_round_trips_in_a_sandbox_with_no_network(real):
         assert b"".join(chunks) == b"", "closing its stdin ends it"
     finally:
         sb.close()
+
+
+@pytest.mark.skipif(not os.environ.get("TUNELOOP_TEST_DATABASE_URL"), reason="TUNELOOP_TEST_DATABASE_URL is not set")
+def test_the_engines_lock_lets_one_saver_through_at_a_time_across_connections():
+    """A Postgres advisory lock, on a connection of its own: the mining and replay workers are other processes, and
+    a worker that dies lets go with its connection."""
+    import threading
+    import time
+    import uuid
+
+    from tuneloop_mining.sandbox.docker import engine_lock
+
+    lock, key, order = engine_lock(os.environ["TUNELOOP_TEST_DATABASE_URL"]), f"test-{uuid.uuid4().hex}", []
+
+    def second():
+        with lock(key):
+            order.append("second")
+
+    with lock(key):
+        t = threading.Thread(target=second)
+        t.start()
+        time.sleep(0.5)
+        order.append("first, done")
+    t.join(10)
+    assert order == ["first, done", "second"]
+    with lock(f"{key}-other"), lock(key):
+        pass  # another engine's lock is another lock
+
+
+def test_a_build_reads_each_named_context(builder, buildx, tmp_path):
+    """A recipe's repos (AL-283): `RUN --mount=type=bind,from=<name>` reads one without copying it into a layer."""
+    (tmp_path / "r").mkdir()
+    builder.build("FROM scratch\n", args={}, contexts={"acme-r": tmp_path / "r"})
+    cmd = buildx.calls[0]["cmd"]
+    assert cmd[cmd.index("--build-context") + 1] == f"acme-r={tmp_path / 'r'}"

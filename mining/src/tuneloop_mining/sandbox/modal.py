@@ -11,7 +11,11 @@ asked for, and the limits' CPU, memory (MiB) and lifetime. It starts from a
 registry image, or from one of our snapshots by its Modal image id (`im-…`).
 A snapshot is `snapshot_filesystem` with `ttl=None`, kept with no expiry, and
 its reference is that image's id. Modal can't list them, so the caller keeps
-the ids (Postgres).
+the ids (Postgres). An image mounted into a sandbox (`mounts`) goes in once it
+is up (`Sandbox.mount_image`), by its id. A build is `Image.from_dockerfile`,
+built in the app, from its context folder (none: a folder holding the
+Dockerfile alone); its reference is the built image's id, and Modal gives no
+log of it.
 
 A registry image is pulled anonymously, or with `registry_secret` when the
 organization names one: a Secret in its own Modal workspace, whose keys say
@@ -36,9 +40,11 @@ from __future__ import annotations
 
 import importlib
 import secrets
+import tempfile
+from pathlib import Path
 from typing import Any
 
-from .base import Exec, Limits, SandboxError
+from .base import Built, Exec, Limits, SandboxError
 
 APP = "tuneloop-snapshots"
 SNAPSHOT_TIMEOUT = 1800
@@ -76,14 +82,24 @@ class ModalProvider:
             self._client = self.sdk.Client.from_credentials(*self._token)
         return self._client
 
+    def app(self):
+        if self._app is None:
+            self._app = self.sdk.App.lookup(APP, create_if_missing=True, client=self.client())
+        return self._app
+
     def start(
-        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+        self,
+        image: str,
+        *,
+        network: bool = False,
+        limits: Limits = Limits(),
+        labels: dict[str, str] | None = None,
+        mounts: dict[str, str] | None = None,
     ) -> ModalSandbox:
         sdk = self.sdk
         try:
             client = self.client()
-            if self._app is None:
-                self._app = sdk.App.lookup(APP, create_if_missing=True, client=client)
+            app = self.app()
             if image.startswith("im-"):
                 source = sdk.Image.from_id(image, client=client)
             else:
@@ -92,7 +108,7 @@ class ModalProvider:
             sandbox = sdk.Sandbox.create(
                 "sleep",
                 "infinity",
-                app=self._app,
+                app=app,
                 image=source,
                 block_network=not network,
                 cpu=limits.cpu,
@@ -103,7 +119,40 @@ class ModalProvider:
             )
         except sdk.exception.Error as e:
             raise SandboxError(f"Modal could not start a sandbox from {image}: {e}") from e
-        return ModalSandbox(self, sandbox)
+        started = ModalSandbox(self, sandbox)
+        for path, ref in (mounts or {}).items():
+            try:
+                sandbox.mount_image(path, sdk.Image.from_id(ref, client=client))
+            except sdk.exception.Error as e:
+                started.close()
+                raise SandboxError(f"Modal could not mount {ref} at {path}: {e}") from e
+        return started
+
+    def build(
+        self,
+        dockerfile: str,
+        *,
+        args: dict[str, str],
+        labels: dict[str, str] | None = None,
+        context: Path | None = None,
+        contexts: dict[str, Path] | None = None,
+        cache: bool = True,
+        timeout: int = 3600,
+    ) -> Built:
+        if contexts:
+            raise SandboxError("Modal's Dockerfile builder takes no named build contexts (a recipe's repos)")
+        sdk = self.sdk
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Dockerfile"
+            path.write_text(dockerfile)
+            try:
+                image = sdk.Image.from_dockerfile(
+                    str(path), context_dir=str(context or tmp), build_args=args, force_build=not cache
+                )
+                built = image.build(self.app())
+            except sdk.exception.Error as e:
+                raise SandboxError(f"Modal could not build the image: {e}") from e
+        return Built(built.object_id, "")
 
     def check(self) -> None:
         try:

@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import db, github, image, labels, outside, sandbox, snapshot, titles
+from . import db, github, image, labels, outside, recipe, recipe_job, sandbox, snapshot, titles
 from .blobs import Blobs
 from .draft import draft
 from .llm import Model, ModelError
@@ -192,12 +192,16 @@ def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
     )
 
 
-def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str], others=(), started=None) -> str:
+def _session_key(
+    setup: db.Setup | None, base: str, start, tips: dict[str, str], others=(), started=None, scripts=None
+) -> str:
     """A session snapshot is the provider's own: another provider, or another
     Modal workspace, can't start it. The session's other repos (AL-223) are
     part of it too, each where its branches stood, and the worktrees of the
     start's (AL-230), each on its branch at its commit; with none, the key is
-    the one a snapshot of the start alone always had."""
+    the one a snapshot of the start alone always had. So are the install
+    scripts the organization's sandbox recipe has for its repos (AL-283), whose
+    image is then `base`; with none, the key is as it was before recipes."""
     made_by = [setup.provider, setup.modal_token_id or ""] if setup else []
     parts = [made_by, base, start.repo, start.path, start.commit, sorted(tips.items()), image.RECIPE_VERSION]
     for o in others:
@@ -205,11 +209,13 @@ def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str],
             parts.append(["worktree", o.path, o.branch, o.commit])
         else:
             parts.append([o.repo, o.path, o.commit, sorted(image.tips_at(o.mirror, started).items())])
+    if scripts:
+        parts.append(["scripts", sorted(scripts.items())])
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
 
 
 def _session_snapshot(
-    conn, org_id, session_id, provider_name, provider, base, start, started, key, others=()
+    conn, org_id, session_id, provider_name, provider, base, start, started, key, others=(), scripts=None
 ) -> tuple[str, str | list[str] | None]:
     """The session's snapshot, made now if no one has: `("ok", ref)`;
     `("waiting", None)` while another worker makes it; `("failed", reasons)`
@@ -229,7 +235,7 @@ def _session_snapshot(
     t0 = time.time()
     try:
         ref, made = image.session_snapshot(
-            provider, base, start, started, labels={"tuneloop.dev/org": org_id}, others=list(others)
+            provider, base, start, started, labels={"tuneloop.dev/org": org_id}, others=list(others), scripts=scripts
         )
     except Exception as e:
         db.finish_session_snapshot(
@@ -244,6 +250,26 @@ def _session_snapshot(
         raise
     db.finish_session_snapshot(conn, org_id, key, status="ok", ref=ref, reasons=made["failed"], seconds=made["seconds"])
     return "ok", ref
+
+
+def build_recipe(
+    conn, r: recipe.Recipe, settings: Settings, github, key: ConfigKey | None, provider_of=provider_for_setup
+) -> str:
+    """A claimed version of an organization's sandbox recipe built and checked (`recipe.run_one`), on its
+    provider, with its repos from its mirrors, synced first. One written for another provider than the
+    organization's fails unbuilt: its image could not be started."""
+    setup = db.setup(conn, r.org_id)
+    if setup is None or setup.provider != r.provider:
+        now = setup.provider if setup else "no sandboxes"
+        why = f"it was written for {r.provider} sandboxes, and the organization now runs {now}"
+        recipe.finish(conn, r, recipe.Outcome(None, {}, why))
+        return f"sandbox recipe {r.org_id} v{r.version}: failed: {why}"
+    github.sync(r.org_id)
+    mirrors = Mirrors(settings.mirror_dir, r.org_id, github.token(r.org_id))
+    line = recipe.run_one(conn, r, provider_of(setup, key), mirrors.at)
+    if recipe_job.after_build(conn, r):  # an agent's version that failed: back to the agent, with what failed
+        line += "; the recipe agent is asked again"
+    return line
 
 
 def start_resolver(conn, github, settings: Settings) -> study_pick.Resolve:
@@ -337,8 +363,14 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         setup = db.setup(conn, job.org_id)
         provider = provider_of(setup, key)
         base = (setup.base_image if setup else None) or settings.base_image
+        # The organization's own image and install scripts, from its sandbox recipe (AL-283), when one is ready. Never
+        # waited for (the user's call, 2026-11-18): a newer version being built is used by the preps after it.
+        made_from = recipe.current(conn, job.org_id, setup.provider, base)
+        repos = {start.repo, *(o.repo for o in elsewhere.checkouts)}
+        scripts = {r: s for r, s in (made_from.installs if made_from else {}).items() if r in repos}
+        base = made_from.image_ref if made_from else base
         tips = image.tips_at(start.mirror, started)
-        session_key = _session_key(setup, base, start, tips, elsewhere.checkouts, started)
+        session_key = _session_key(setup, base, start, tips, elsewhere.checkouts, started, scripts)
         try:
             made, ref = _session_snapshot(
                 conn,
@@ -351,6 +383,7 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
                 started,
                 session_key,
                 elsewhere.checkouts,
+                scripts,
             )
         except Exception as e:
             return fail(f"its session's snapshot could not be made: {type(e).__name__}: {e}")
@@ -538,7 +571,11 @@ def run(
             titling = study_db.claim_title(conn) if settings.gateway_url else None
             if titling is not None:
                 print(title_one(conn, titling, settings, key), flush=True)
-            if st is None and prepping is None and titling is None:
+            # An organization's sandbox recipe (docs/sandbox-images.md, AL-283): built and checked once saved.
+            building = recipe.claim(conn)
+            if building is not None:
+                print(build_recipe(conn, building, settings, github, key), flush=True)
+            if st is None and prepping is None and titling is None and building is None:
                 if once:
                     return
                 time.sleep(interval)
@@ -548,5 +585,7 @@ def run(
         t.start()
     if not once:  # beside the claims, not one of them: a claim can hold its thread for hours
         threading.Thread(target=github.keep_synced, daemon=True, name="mirrors").start()
+        if settings.gateway_url:  # the recipe agent's model calls go through the gateway
+            recipe_job.thread(settings, github, key).start()
     for t in threads:
         t.join()

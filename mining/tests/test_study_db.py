@@ -545,7 +545,7 @@ def test_a_study_runs_no_more_at_once_than_its_parallel_setting_or_the_sandbox_c
     assert db.claim_run(conn, VERSION, GRADE) is not None
 
 
-def test_a_prep_and_a_harness_layer_being_made_count_against_the_sandbox_cap_too(conn):  # noqa: F811
+def test_a_prep_and_a_harness_image_being_made_count_against_the_sandbox_cap_too(conn):  # noqa: F811
     ready(conn, cap=2)
     prep_done(conn, "o1", "s-1")
     conn.execute(
@@ -554,11 +554,11 @@ def test_a_prep_and_a_harness_layer_being_made_count_against_the_sandbox_cap_too
         (VERSION,),
     )
     conn.execute(
-        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
-        "values ('o1', 'sk', 'b', 'docker', 'running', now(), 1)"
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) "
+        "values ('o1', 'docker', 'b', 'running', now(), 1)"
     )
-    assert db.claim_run(conn, VERSION, GRADE) is None, "a prep and a layer fill a cap of two"
-    conn.execute("update replay_images set status = 'ok'")
+    assert db.claim_run(conn, VERSION, GRADE) is None, "a prep and an image being built fill a cap of two"
+    conn.execute("update harness_images set status = 'ok'")
     assert db.claim_run(conn, VERSION, GRADE) is not None
 
 

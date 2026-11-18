@@ -156,12 +156,13 @@ beyond sections 1, 2 and 5:
   key and show on Usage under it, marked `x-tuneloop-synthetic: replay` so
   they are never mined.
 - **The sandbox cap** on the Session Replay tab counts mining's sandboxes and
-  replay's together: session preps, harness layers, runs and judgments.
+  replay's together: session preps, harness image builds, runs and judgments.
 
-The first run of a session makes its harness layer: a sandbox from the
-session's snapshot, with network, that installs every harness at its pinned
-version and is snapshotted, once per session and harness bundle. Every later
-run of that session starts from it.
+The harnesses are one image per organization and harness bundle
+(`replay/harness.Dockerfile`, docs/sandbox-images.md), built by the
+organization's provider when one of its studies starts, on a thread of the
+replay worker's own, and mounted read-only into every run's sandbox. Kubernetes sandboxes can't mount or build it yet, as
+they run no replays.
 
 `deploy.sh` rolls the worker after the gateway, whose migrations make its
 tables and whose model listing carries each model's window, and only while it

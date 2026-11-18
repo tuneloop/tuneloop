@@ -15,6 +15,7 @@ import {
   type StudyListItem,
 } from '@/lib/api'
 import { SandboxPanel } from '@/components/SandboxPanel'
+import { SandboxImage } from '@/components/SandboxImage'
 import { Button } from '@/components/ui/button'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
@@ -106,6 +107,7 @@ export function StudyList({
       </p>
       {setupError ? <Alert>{setupError.message}</Alert> : null}
       {sandbox ? <SandboxPanel shown={sandbox} onChange={setSandbox} /> : null}
+      {sandbox?.setup ? <SandboxImage /> : null}
       {creating ? (
         <NewStudy
           initialChosen={initialChosen}

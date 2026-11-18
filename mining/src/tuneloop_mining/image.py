@@ -13,12 +13,18 @@ commit its reads show it moved to) go in for each task as a pack
 Then the repo's own install commands run (`toolchain.py`), the one step with
 network, and the tree they leave is tagged `start` over `base` (the commit),
 as enterprise's recipe tags it.
+
+On a provider that builds its snapshots (`snapshots_by_build`: Docker's
+BuildKit, AL-285) the same steps are one Dockerfile, from the base image, whose
+context holds each checkout's tar and each install script; elsewhere they run
+in a sandbox, which is then snapshotted.
 """
 
 from __future__ import annotations
 
 import io
 import os
+import re
 import shlex
 import subprocess
 import tarfile
@@ -35,6 +41,11 @@ from .start import Checkout
 # those GitHub deleted since, where the mirror last saw them
 RECIPE_VERSION = 3
 INSTALL_TIMEOUT = 3600
+BUILD_EXTRA_S = 1800  # a build's, beyond its installs' own limits: laying the checkouts in, the worktrees, the save
+SNAPSHOT_MOUNT = "/tmp/tuneloop-snapshot"  # where a build's RUN steps find its context's files
+# In BuildKit's plain progress: a RUN step that runs an install script, and a line of a step's output.
+_INSTALL_STEP = re.compile(r"^#(\d+) \[[^\]]*\] RUN .*?source=(install-\d+\.sh)")
+_FAILED_STEP = re.compile(r"^#(\d+) \d+(?:\.\d+)? (\[install\] step \d+ failed: .*)$")
 
 # Written first, into the session's snapshot, so every sandbox made from it has
 # it whatever the base image: an identity for the commits a replay makes (the
@@ -158,7 +169,8 @@ def install_script(path: str, steps: list[str], started: float, tag: bool = True
     lines = [f"{GIT_SYSTEM} || exit 96", f"cd {q(path)} || exit 97"]
     for i, step in enumerate(steps):
         lines.append(
-            f'( {step} ) > /tmp/install-{i}.log 2>&1 || echo "[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log)"'
+            f"( {step} ) > /tmp/install-{i}.log 2>&1 "
+            f"|| echo \"[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log | tr '\\n' ' ')\""
         )
     when = int(started)
     add = "git add -A"
@@ -202,26 +214,109 @@ def session_snapshot(
     started: float,
     labels: dict[str, str] | None = None,
     others: list[Checkout] = (),
+    scripts: dict[str, str] | None = None,
 ) -> tuple[str, dict]:
     """Make the session's snapshot; (its reference, what was installed). `others` are the other repos the session
     used (`start.others`), each a checkout at its own path, made as the start's is, and the worktrees of the start's
     repo it used (`Checkout.worktree`), each made from the start's checkout once that is in. Their installs run
-    first, so the start's toolchain (a node or rust version set for the whole image) is the one left."""
+    first, so the start's toolchain (a node or rust version set for the whole image) is the one left. A repo with a
+    script in the organization's sandbox recipe (`scripts`, AL-283) runs it, as one step; the others install by
+    `toolchain.installs`. Built, on a provider that builds its snapshots (`snapshots_by_build`); else in a sandbox,
+    snapshotted."""
+
+    def installs(c: Checkout, files: Path) -> list[str]:
+        return [scripts[c.repo]] if scripts and c.repo in scripts else toolchain.installs(files)
+
     t0 = time.time()
     clones, worktrees = [c for c in others if not c.worktree], [c for c in others if c.worktree]
+    labels = {**(labels or {}), KIND: "session-snapshot"}
     built = []  # (checkout, its installs, its tar; None for a worktree)
     with tempfile.TemporaryDirectory() as tmp:
         for i, c in enumerate(clones):
             repo = Path(tmp) / f"repo-{i}"
             build_checkout(c, started, repo)
-            built.append((c, toolchain.installs(repo), _tar(repo)))
+            built.append((c, installs(c, repo), _tar(repo)))
         repo = Path(tmp) / "start"
         build_checkout(start, started, repo, extra=[w.commit for w in worktrees])
-        own = (start, toolchain.installs(repo), _tar(repo))
+        own = (start, installs(start, repo), _tar(repo))
         for i, w in enumerate(worktrees):
-            built.append((w, toolchain.installs(_files_at(repo, w.commit, Path(tmp) / f"worktree-{i}")), None))
+            built.append((w, installs(w, _files_at(repo, w.commit, Path(tmp) / f"worktree-{i}")), None))
         built.append(own)
-    box = provider.start(base_image, network=True, limits=Limits(), labels={**(labels or {}), KIND: "session-snapshot"})
+        if getattr(provider, "snapshots_by_build", False):
+            ref, failed = _built(provider, base_image, start, started, built, worktrees, labels, Path(tmp) / "context")
+    if not getattr(provider, "snapshots_by_build", False):
+        ref, failed = _in_a_sandbox(provider, base_image, start, started, built, worktrees, labels)
+    return ref, {
+        "installs": built[-1][1],
+        "failed": failed,
+        "seconds": round(time.time() - t0, 1),
+        "recipe": RECIPE_VERSION,
+        "checkouts": [{"path": c.path, "repo": c.repo, "commit": c.commit} for c in [start, *others]],
+    }
+
+
+def _inside(c: Checkout, built: list) -> list[str]:
+    """The other checkouts inside `c`'s folder, which its `start` tag leaves out (`install_script`)."""
+    return [o.path for o, _, _ in built if o.path != c.path and o.path.startswith(c.path.rstrip("/") + "/")]
+
+
+def _built(provider, base_image, start, started, built, worktrees, labels, context: Path) -> tuple[str, list[str]]:
+    """The snapshot as one build from the base image: the checkouts' tars and the install scripts in its context,
+    each read through a bind mount, so none of them is in the image. The installs run every time (no build cache):
+    their network answers now. A failed install step, which the script lets fail, is read from the build's log."""
+    q = shlex.quote
+    context.mkdir()
+    lines = [f"FROM {base_image}"]
+    if start.home:
+        lines.append(f"RUN mkdir -p {q(start.home)}")
+    laid = sorted((b for b in built if b[2] is not None), key=lambda b: len(b[0].path))  # a repo inside another's after
+    for i, (c, _, data) in enumerate(laid):
+        name = f"checkout-{i}.tar"
+        (context / name).write_bytes(data)
+        lines.append(
+            f"RUN --mount=type=bind,source={name},target={SNAPSHOT_MOUNT}/{name} "
+            f"mkdir -p {q(c.path)} && tar -xf {SNAPSHOT_MOUNT}/{name} -C {q(c.path)}"
+        )
+    if worktrees:
+        lines.append(f"RUN {GIT_SYSTEM}")  # the start's checkout trusted, as the tar keeps its files' owners
+        lines += [f"RUN {worktree_add(start, w)}" for w in worktrees]
+    home = f"HOME={q(start.home)} " if start.home else ""
+    whose = {}  # each install script's checkout, as its failed steps are said
+    for i, (c, steps, data) in enumerate(built):
+        name = f"install-{i}.sh"
+        (context / name).write_text(
+            install_script(c.path, steps, started, tag=data is not None, inside=_inside(c, built))
+        )
+        whose[name] = "" if c is start else f"{c.path}: "
+        lines.append(
+            f"RUN --mount=type=bind,source={name},target={SNAPSHOT_MOUNT}/{name} "
+            f"{home}timeout -s KILL {INSTALL_TIMEOUT} bash {SNAPSHOT_MOUNT}/{name}"
+        )
+    got = provider.build(
+        "\n".join(lines) + "\n",
+        args={},
+        labels=labels,
+        context=context,
+        cache=False,
+        timeout=INSTALL_TIMEOUT * len(built) + BUILD_EXTRA_S,
+    )
+    return got.ref, failed_steps(got.log, whose)
+
+
+def failed_steps(log: str, whose: dict[str, str]) -> list[str]:
+    """The install steps that failed, from a build's plain progress: each RUN step by the install script it runs,
+    each `[install] step N failed` line of its output said with that script's checkout (`whose`)."""
+    steps, out = {}, []
+    for line in log.splitlines():
+        if m := _INSTALL_STEP.match(line):
+            steps[m.group(1)] = m.group(2)
+        elif (m := _FAILED_STEP.match(line)) and m.group(1) in steps:
+            out.append(whose.get(steps[m.group(1)], "") + m.group(2))
+    return out
+
+
+def _in_a_sandbox(provider, base_image, start, started, built, worktrees, labels) -> tuple[str, list[str]]:
+    box = provider.start(base_image, network=True, limits=Limits(), labels=labels)
     failed = []
     try:
         if start.home:
@@ -237,8 +332,7 @@ def session_snapshot(
                 raise RuntimeError(f"the session snapshot's worktree {w.path} could not be made: {ran.stderr[-400:]}")
         env = {"HOME": start.home} if start.home else None
         for c, steps, data in built:
-            inside = [o.path for o, _, _ in built if o.path != c.path and o.path.startswith(c.path.rstrip("/") + "/")]
-            script = install_script(c.path, steps, started, tag=data is not None, inside=inside)
+            script = install_script(c.path, steps, started, tag=data is not None, inside=_inside(c, built))
             ran = box.exec(script, timeout=INSTALL_TIMEOUT, env=env)
             if ran.code != 0:
                 raise RuntimeError(
@@ -249,10 +343,4 @@ def session_snapshot(
         ref = box.snapshot()
     finally:
         box.close()
-    return ref, {
-        "installs": built[-1][1],
-        "failed": failed,
-        "seconds": round(time.time() - t0, 1),
-        "recipe": RECIPE_VERSION,
-        "checkouts": [{"path": c.path, "repo": c.repo, "commit": c.commit} for c in [start, *others]],
-    }
+    return ref, failed

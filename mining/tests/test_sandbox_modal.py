@@ -12,6 +12,7 @@ import io
 import os
 import subprocess
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -117,6 +118,11 @@ class FakeSandbox:
         self.sdk.record("Sandbox.snapshot_filesystem", (self, *args), kw)
         return SimpleNamespace(object_id="im-snap1")
 
+    def mount_image(self, *args, **kw):
+        self.sdk.record("Sandbox.mount_image", (self, *args), kw)
+        if self.sdk.refuse_mount:
+            raise FakeError("image mounts are not enabled for this workspace")
+
     def terminate(self, *args, **kw):
         self.sdk.record("Sandbox.terminate", (self, *args), kw)
         self.terminated += 1
@@ -131,6 +137,8 @@ class FakeSDK:
         self.sandboxes = []
         self.timeout_next = False
         self.refuse = False
+        self.refuse_mount = False
+        self.built = []  # each build's Dockerfile, as Modal read it from its path
         self.missing = set()  # Secret names the workspace has none of
         self.exception = SimpleNamespace(Error=FakeError, AuthError=FakeAuthError, NotFoundError=FakeNotFoundError)
         sdk = self
@@ -146,6 +154,7 @@ class FakeSDK:
         self.Image = SimpleNamespace(
             from_id=lambda *a, **kw: self.record("Image.from_id", (None, *a), kw) or SimpleNamespace(id=a[0]),
             from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or SimpleNamespace(tag=a[0]),
+            from_dockerfile=self._from_dockerfile,
         )
         self.Sandbox = SimpleNamespace(create=self._create)
         self.stream_type = SimpleNamespace(StreamType=SimpleNamespace(DEVNULL="devnull", PIPE="pipe"))
@@ -162,6 +171,18 @@ class FakeSDK:
     def _from_credentials(self, *args, **kw):
         self.record("Client.from_credentials", (None, *args), kw)
         return self.client
+
+    def _from_dockerfile(self, *args, **kw):
+        self.record("Image.from_dockerfile", args, kw)
+        with open(args[0]) as f:
+            self.built.append(f.read())
+        sdk = self
+
+        def build(*a, **k):
+            sdk.record("Image.build", (None, *a), k)
+            return SimpleNamespace(object_id="im-built1")
+
+        return SimpleNamespace(build=build)
 
     def _create(self, *args, **kw):
         self.record("Sandbox.create", args, kw)
@@ -254,6 +275,38 @@ def test_files_round_trip(provider, sdk, tmp_path):
     assert os.listdir(tmp_path / "scratch") == []
 
 
+def test_an_image_mounts_at_its_path_once_the_sandbox_is_up(provider, sdk):
+    """AL-284: Modal mounts an image into a running sandbox (`Sandbox.mount_image`), by its id."""
+    provider.start("im-session", mounts={"/opt/tuneloop": "im-harness"})
+    assert sdk.named("Image.from_id")[-1] == ((None, "im-harness"), {"client": sdk.client})
+    ((args, kw),) = sdk.named("Sandbox.mount_image")
+    assert args == (sdk.sandboxes[0], "/opt/tuneloop", SimpleNamespace(id="im-harness")) and kw == {}
+
+
+def test_a_sandbox_whose_image_wont_mount_is_ended(provider, sdk):
+    sdk.refuse_mount = True
+    with pytest.raises(SandboxError, match="not enabled"):
+        provider.start("im-session", mounts={"/opt/tuneloop": "im-harness"})
+    assert sdk.sandboxes[0].terminated == 1, "not left running until its timeout"
+
+
+def test_build_builds_the_dockerfile_in_the_organizations_workspace(provider, sdk):
+    got = provider.build("FROM scratch\n", args={"V": "1"}, labels={"tuneloop.dev/kind": "harness-image"})
+    assert got.ref == "im-built1" and got.log == ""
+    assert sdk.built == ["FROM scratch\n"]
+    ((args, kw),) = sdk.named("Image.from_dockerfile")
+    assert kw["build_args"] == {"V": "1"} and kw["force_build"] is False
+    assert kw["context_dir"] == str(Path(args[0]).parent), "a folder holding the Dockerfile alone: nothing to send"
+    assert sdk.named("Image.build") == [((None, sdk.app), {})]
+
+
+def test_a_build_with_named_contexts_is_refused(provider, sdk, tmp_path):
+    """Modal's Dockerfile builder takes one context folder, no named ones."""
+    with pytest.raises(SandboxError, match="named build contexts"):
+        provider.build("FROM scratch\n", args={}, contexts={"acme-r": tmp_path})
+    assert sdk.named("Image.from_dockerfile") == []
+
+
 def test_snapshot_keeps_the_image_with_no_expiry(provider, sdk):
     sb = provider.start("debian:12")
     assert sb.snapshot() == "im-snap1"
@@ -297,6 +350,8 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     sb.snapshot()
     sb.close()
     provider.check()
+    provider.start("im-session", mounts={"/opt/tuneloop": "im-harness"})
+    provider.build("FROM scratch\n", args={"V": "1"})
 
     from modal.io_streams import StreamWriter
 
@@ -306,9 +361,12 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
         "App.lookup": modal.App.lookup,
         "Image.from_id": modal.Image.from_id,
         "Image.from_registry": modal.Image.from_registry,
+        "Image.from_dockerfile": modal.Image.from_dockerfile,
+        "Image.build": modal.Image.build,
         "Sandbox.create": modal.Sandbox.create,
         "Sandbox.exec": modal.Sandbox.exec,
         "Sandbox.snapshot_filesystem": modal.Sandbox.snapshot_filesystem,
+        "Sandbox.mount_image": modal.Sandbox.mount_image,
         "Sandbox.terminate": modal.Sandbox.terminate,
         "SandboxFilesystem.write_bytes": SandboxFilesystem.write_bytes,
         "SandboxFilesystem.read_bytes": SandboxFilesystem.read_bytes,

@@ -16,6 +16,9 @@ import tomllib
 from pathlib import Path
 
 NODE_MAJORS = (18, 20, 22, 24)
+# What rustup's `default` profile (its own when a repo names none) adds to `minimal` that a sandbox uses: not
+# rust-docs, 1.4 GB of the toolchain in the 2026-11-17 run, which nothing in one reads (AL-283).
+RUST_DEFAULT_EXTRAS = ("rustfmt", "clippy")
 DEFAULT_NODE = 22  # the base image's
 LOCKFILES = ("pnpm-lock.yaml", "yarn.lock", "bun.lockb", "package-lock.json", "uv.lock", "poetry.lock")
 _SKIP = {"node_modules", ".venv", "venv", "target", "dist", "build", "vendor", ".git", ".next"}
@@ -93,10 +96,11 @@ def node_major(root: Path) -> int:
 
 def rust(root: Path) -> tuple[str, str, list[str]] | None:
     """(channel, profile, components) from `rust-toolchain.toml` or
-    `rust-toolchain`; stable and minimal by default. None: not a Rust repo."""
+    `rust-toolchain`; stable and rustup's `default` profile when it names
+    none. None: not a Rust repo."""
     if not (root / "Cargo.toml").exists():
         return None
-    channel, profile, components = "stable", "minimal", []
+    channel, profile, components = "stable", "default", []
     if (root / "rust-toolchain.toml").exists():
         try:
             tc = tomllib.loads((root / "rust-toolchain.toml").read_text()).get("toolchain") or {}
@@ -118,9 +122,10 @@ def installs(root: Path) -> list[str]:
         steps.append(f"npm install -g n && n {major}")
     if r := rust(root):
         channel, profile, components = r
+        extras = RUST_DEFAULT_EXTRAS if profile in ("default", "complete") else ()
         steps.append(
-            f"rustup toolchain install {q(channel)} --profile {q(profile)}"
-            + "".join(f" -c {q(c)}" for c in components)
+            f"rustup toolchain install {q(channel)} --profile minimal"
+            + "".join(f" -c {q(c)}" for c in dict.fromkeys([*components, *extras]))
             + f" && rustup default {q(channel)}"
         )
         steps.append("cargo fetch --locked || cargo fetch")

@@ -12,7 +12,7 @@ import pytest
 from test_replay_cell import URL, Blobs, Relay, conn  # noqa: F401  (conn: the schema fixture)
 from tuneloop_mining.replay import attachments, pairwise
 from tuneloop_mining.replay import cell as cell_mod
-from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.sandbox.base import Built, Exec, Recorded
 from tuneloop_mining.study import db, judge, judging, prep
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -298,7 +298,7 @@ class SessionJudge:
     through the relay."""
 
     def __init__(self):
-        self.parts, self.relay, self.started = [], None, []
+        self.parts, self.relay, self.started, self.mounts = [], None, [], []
 
     def context(self, conn, blobs):
         test = self
@@ -306,12 +306,12 @@ class SessionJudge:
         class Provider:
             name = "docker"
 
-            def start(self, image, *, network=False, limits=None, labels=None):
-                sb = (
-                    Recorded(answers=[("claude --version", Exec(0, "2.1.318", ""))])
-                    if network
-                    else SessionSandbox(test)
-                )
+            def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
+                return Built("sha256:harness-1", "")
+
+            def start(self, image, *, network=False, limits=None, labels=None, mounts=None):
+                sb = Recorded() if network else SessionSandbox(test)
+                test.mounts.append(mounts)
                 test.started.append((image, network, labels, sb))
                 return sb
 
@@ -355,7 +355,7 @@ class SessionSandbox(Recorded):
         return super().exec(command, timeout=timeout, env=env)
 
 
-def test_a_comparison_is_judged_in_the_sessions_harness_layer_with_a_worktree_per_place_per_side(conn):  # noqa: F811
+def test_a_comparison_is_judged_in_the_sessions_snapshot_with_a_worktree_per_place_per_side(conn):  # noqa: F811
     blobs = Blobs()
     seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",))
     judging.close(conn)
@@ -372,9 +372,10 @@ def test_a_comparison_is_judged_in_the_sessions_harness_layer_with_a_worktree_pe
     line = judging.judge_one(j.context(conn, blobs), cmp)
     assert "ok" in line, line
     image, network, labels, sb = j.started[-1]
-    assert (image, network, labels["tuneloop.dev/kind"]) == ("recorded-1", False, "study-judge"), (
-        "the session's harness layer, the one its runs used, with no network"
+    assert (image, network, labels["tuneloop.dev/kind"]) == (f"img-{cmp.session_id}", False, "study-judge"), (
+        "the session's own snapshot, the one its runs started from, with no network"
     )
+    assert j.mounts[-1] == {"/opt/tuneloop": "sha256:harness-1"}, "and the harness image its runs had"
     assert j.parts == [f"{cmp.id}/judge"]
     worktrees = [c for c in sb.commands if "worktree add" in c]
     assert worktrees == [

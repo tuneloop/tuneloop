@@ -5,7 +5,7 @@ as the sides and its sessions as the tasks.
           included, not yet compared under this judge version, each with its A and B and its judge drawn per pair
           (`pairwise.assign`, `pairwise.judge_of`); the study is judging
   judge   a comparison, claimed with a lease: Claude Code on the judge's model in a sandbox started from the
-          session's harness layer, the one its runs used, with no network, its calls through the relay as
+          session's snapshot with the harness image mounted, as its runs were, with no network, its calls through the relay as
           `<comparison>/judge` (`judge.run`)
   rate    when a judging study has no comparison left: one pool, `study:<id>`, overall only (a session has no
           single task type to slice by), its baseline rated 1000 (`pairwise.rated`); the study is done
@@ -19,7 +19,7 @@ from collections import defaultdict
 from .. import db as mining_db
 from ..replay import cell as cell_mod
 from ..replay import db as replay_db
-from ..replay import harness, layer, pairwise, relay
+from ..replay import harness, harness_image, pairwise, relay
 from ..replay.task import ReplayTask
 from ..sandbox import Limits, Provider, SandboxError
 from . import db, grade, judge, prep
@@ -183,16 +183,17 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
     if len(runs) < 2:
         return {"status": "error", "error": "a run it compares is gone"}
     provider: Provider = ctx.provider_of(setup)
-    state, ref = layer.ensure(conn, provider, cmp.org_id, snapshot)
+    state, ref = harness_image.ensure(conn, provider, cmp.org_id)
     if state == "wait":
-        return {"status": "waiting", "error": "its harness layer is being made"}
+        return {"status": "waiting", "error": "its harness image is being built"}
     if state != "ok":
-        return {"status": "error", "error": f"its harness layer could not be made: {ref}"}
+        return {"status": "error", "error": f"its harness image could not be built: {ref}"}
     if not db.renew_comparison(conn, cmp):
         return {"status": "lost"}
-    sb = provider.start(
+    sb = harness_image.start(
+        provider,
+        snapshot["ref"],
         ref,
-        network=False,
         limits=Limits(cpu=2, memory_mb=8192, timeout_s=SANDBOX_S),
         labels={"tuneloop.dev/org": cmp.org_id, "tuneloop.dev/kind": "study-judge"},
     )
