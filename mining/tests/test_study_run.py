@@ -23,14 +23,14 @@ from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
     Harness,
     conn,
 )
-from tuneloop_mining.replay import attachments, rubrics
+from tuneloop_mining.replay import attachments, grader, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.sandbox.base import Exec
 from tuneloop_mining.study import db as study_db
 from tuneloop_mining.study import grade, prep
 from tuneloop_mining.study import run as study_run
 
-LATER = [f"and now step {n}" for n in range(1, 11)]  # ten later messages: more than a task cell's MAX_RUNS
+LATER = [f"and now step {n}" for n in range(1, 11)]  # ten later messages: more than a task cell's eight agent runs
 REFERENCE_PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 3\n"
 DECISIONS = [{"id": "D1", "turn": 2, "decided": "x is set in a.py", "made": "reply"}]
 
@@ -260,6 +260,26 @@ def test_a_grader_with_no_answer_leaves_the_run_ungraded_not_zero(conn):  # noqa
     assert (status, got, verdict) == ("ok", None, "ungraded")
 
 
+@pytest.mark.parametrize("down, asks, verdict", [(1, 2, "resolved"), (2, 2, "ungraded")])
+def test_a_grader_whose_model_failed_is_asked_again_before_the_run_is_left_ungraded(  # noqa: F811
+    conn, monkeypatch, down, asks, verdict
+):
+    """ff5f3a3c's candidate (the DeepSeek study, AL-247): the grader's Claude Code gave up on Bedrock's 503s, and
+    the run was left ungraded. Claude Code retries as often as it allows; past that, the grader is asked once more."""
+    monkeypatch.setattr(grader, "PAUSE_S", 0)
+    blobs = Blobs()
+    h = SessionHarness(conn, blobs, grade=session_marks(), grader_down=down)
+    study_run.run_one(h.context(), seed(conn, blobs))
+    status, got, detail = conn.execute("select status, verdict, detail from study_runs").fetchone()
+    assert (status, got) == ("ok", verdict)
+    assert len(h.grader_parts) == asks
+    if verdict == "ungraded":
+        assert detail["grade"]["error"] == "no grade: API Error: 503 Bedrock is unable to process your request"
+    sb = h.provider.started[-1][2]
+    env = next(e for c, e in zip(sb.commands, sb.envs) if "--json-schema" in c)
+    assert env["CLAUDE_CODE_MAX_RETRIES"] == "15"
+
+
 def test_a_run_keeps_every_place_its_candidate_changed_each_labelled(conn):  # noqa: F811
     blobs = Blobs()
     study_run.run_one(SessionHarness(conn, blobs).context(), seed(conn, blobs))
@@ -424,10 +444,8 @@ def test_a_progress_write_that_fails_never_stops_the_run():
         time.sleep(0.03)
 
 
-def test_session_runs_are_given_longer_than_a_task_cell():
+def test_session_runs_are_given_every_user_turn_and_a_lease_longer_than_an_agent_run():
     assert cell_mod.SESSION_LIMITS.max_runs is None, "as many agent runs as the session has user turns"
-    assert cell_mod.SESSION_LIMITS.run_timeout_s > cell_mod.TASK_LIMITS.run_timeout_s
-    assert cell_mod.SESSION_LIMITS.sandbox_s > cell_mod.TASK_LIMITS.sandbox_s
     assert cell_mod.SESSION_LIMITS.grade, "by the session grader its run passes"
     assert study_db.replay_db.STUDY_RUN_LEASE_S > cell_mod.SESSION_LIMITS.run_timeout_s
 

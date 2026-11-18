@@ -15,10 +15,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-# Renewed after every agent run and grader turn. As long as a cell's sandbox lives (`cell.SANDBOX_S`): its test stages
-# run without a renewal (the baseline, every test command twice, before its first agent run; the verifier phase after
-# its last), and a lease that long can't lapse under a live cell however many commands it has.
-LEASE_S = 3 * 3600
 # Renewed after the harness layer is ready and after starting the judge sandbox. Cover its whole bounded life,
 # including bundle fetches and worktree preparation, with an hour for startup and writing the result.
 JUDGE_SANDBOX_S = 2 * 3600
@@ -62,22 +58,6 @@ _LEASES = {
     "judge_lease": JUDGE_LEASE_S,
     "study_lease": STUDY_RUN_LEASE_S,
 }
-
-
-def renew(conn, cell: Cell) -> str:
-    """Hold the claim a while longer: `mine`; `cancelled` when its run was cancelled meanwhile; `lost` when its
-    lease lapsed and another worker has it."""
-    row = conn.execute(
-        "update replay_cells c set claimed_at = now() where c.org_id = %s and c.id = %s and c.status = 'running' "
-        "and c.attempts = %s returning (select status from replay_runs r where r.org_id = c.org_id and r.id = c.run_id)",
-        (cell.org_id, cell.id, cell.attempts),
-    ).fetchone()
-    if not row:
-        return "lost"
-    return "cancelled" if row[0] == "cancelled" else "mine"
-
-
-# -- ratings -------------------------------------------------------------------------
 
 
 def save_ratings(conn, org_id: str, pool: str, rows: list[dict]) -> None:

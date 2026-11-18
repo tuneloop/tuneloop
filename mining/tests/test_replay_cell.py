@@ -1,7 +1,10 @@
-"""One cell end to end (docs/task-replay.md §5), against a real Postgres
-(TUNELOOP_TEST_DATABASE_URL) with fake sandboxes, a fake relay that also
-writes the gateway's capture, and fake models for the simulated user."""
+"""One cell end to end (docs/task-replay.md §5), on a session's prep as a study
+run hands it one, against a real Postgres (TUNELOOP_TEST_DATABASE_URL) with fake
+sandboxes, a fake relay that also writes the gateway's capture, and fake models
+for the simulated user. The grader phase is the caller's (`study/grade.py`, in
+test_study_run.py): here it is one that marks the run graded."""
 
+import copy
 import dataclasses
 import gzip
 import hashlib
@@ -18,7 +21,7 @@ import pytest
 
 from tuneloop_mining.llm import Answer, Unavailable, Usage
 from tuneloop_mining.messages import Declined, Reply
-from tuneloop_mining.replay import attachments, db, grader, harness, history, rubrics
+from tuneloop_mining.replay import attachments, db, harness, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import task as task_mod
 from tuneloop_mining.sandbox.base import Exec, Recorded
@@ -102,7 +105,7 @@ def full_marks() -> dict:
     return {
         "criteria": {
             c["name"]: {"evidence": "checked", "label": c["labels"][0]["label"]}
-            for c in rubrics.RUBRICS["implement"]["criteria"]
+            for c in rubrics.RUBRICS["session"]["criteria"]
         },
         "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False},
         "analysis": "Good.",
@@ -237,6 +240,11 @@ class Harness:
         self.listing_asked = []
         self.grade = full_marks() if grade is None else grade
         self.grader_parts = []
+        self.cancelled = False  # what its run's lease says once renewed: cancelled, or still its own
+
+    def renew(self) -> str:
+        """The run's lease renewed, as a study run's is (`study.db.renew_run`)."""
+        return "cancelled" if self.cancelled else "mine"
 
     def _capture(self, rid: str, part: str, session: str, cost: float) -> None:
         self.conn.execute(
@@ -255,7 +263,7 @@ class Harness:
         self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": 200, "at": at})
         self._capture(f"req-{self.runs}", part, "cand-sess", 0.5)
         if self.cancel_after and self.runs >= self.cancel_after:
-            self.conn.execute("update replay_runs set status = 'cancelled'")
+            self.cancelled = True
         return Exec(0, result_stream("sess-1", f"reply {self.runs}"), "")
 
     def grader_run(self, command):
@@ -332,9 +340,6 @@ def seed(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
         "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')"
     )
-    conn.execute(
-        "insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')"
-    )
     history = {
         "events": [
             {"kind": "user", "text": "set up the project", "blocks": [], "isSidechain": False},
@@ -386,12 +391,6 @@ def seed(
             "data": {"patch_blob": blobs.put(PATCH.encode())} if reference else {"document": "no change made"},
         },
     }
-    conn.execute(
-        "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
-        "repo, spec_version, sandbox, host, frozen_by) values ('o1', 'tr-1', 'k', 1, 'h', 's', "
-        "'coding:implement', '{}', 'acme/app', 1, %s, %s, 'freeze v1')",
-        (json.dumps(sandbox), json.dumps(host)),
-    )
     settings = {
         "effort": "high",
         "parallel": 2,
@@ -399,17 +398,30 @@ def seed(
         "simulator": "bedrock/sim",
         "environment": "bedrock/env",
     }
-    conn.execute(
-        "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, status, "
-        "created_by) values ('o1', 'run_1', 'd1', 'l', %s, '{bedrock/claude-sonnet-5-5}', %s, 1, 'running', 'u')",
-        (harness_name, json.dumps(settings)),
-    )
-    conn.execute(
-        "insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, attempts, claimed_at) "
-        "values ('o1', 'cell_1', 'run_1', 'tr-1', 'bedrock/claude-sonnet-5-5', %s, 'running', 1, now())",
-        (harness_name,),
-    )
-    return db.Cell("o1", "cell_1", "run_1", "tr-1", "bedrock/claude-sonnet-5-5", harness_name, 1, settings)
+    task = task_mod.ReplayTask("tr-1", sandbox, host)
+    return Seeded("o1", "cell_1", "run_1", "tr-1", "bedrock/claude-sonnet-5-5", harness_name, 1, settings, task)
+
+
+@dataclasses.dataclass
+class Seeded(db.Cell):
+    """A seeded cell, with the session prep it runs: a study run hands the cell its own (`study/run.py`)."""
+
+    task: task_mod.ReplayTask | None = None
+
+
+def graded(g: cell_mod.ToGrade, out: cell_mod.Outcome, put) -> None:
+    """A grader phase that grades whatever the cell hands it, saying what that was."""
+    out.detail["grade"] = {"ok": True, "doc": g.doc is not None, "runs": len(g.runs)}
+    out.score, out.verdict = 1.0, "resolved"
+
+
+def run(h: "Harness", claimed: Seeded, ctx: cell_mod.Context | None = None, **kw) -> cell_mod.Outcome:
+    """The cell on its seeded prep, as a study run calls it: the session's limits, the harness's lease, a grader."""
+    kw.setdefault("task", claimed.task)
+    kw.setdefault("limits", cell_mod.SESSION_LIMITS)
+    kw.setdefault("renew", h.renew)
+    kw.setdefault("grade", graded)
+    return cell_mod.run(ctx or h.context(), claimed, **kw)
 
 
 def test_a_file_the_recordings_read_that_the_sandbox_lacks_is_there_as_a_stand_in(conn):
@@ -431,7 +443,7 @@ def test_a_file_the_recordings_read_that_the_sandbox_lacks_is_there_as_a_stand_i
         return sb
 
     h.provider.start = start
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     sb = h.provider.started[-1][2]
     assert json.loads(sb.files["/tr/placeholders.json"]) == [
@@ -461,7 +473,7 @@ def test_the_users_instructions_and_memory_index_are_where_the_candidates_claude
         return sb
 
     h.provider.start = start
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     sb = h.provider.started[-1][2]
     assert sb.files[f"{harness.CLAUDE_CONFIG}/CLAUDE.md"] == b"Be terse.\n"
@@ -484,7 +496,7 @@ def test_each_outside_program_the_session_ran_is_first_on_the_candidate_s_path(c
     ]
     claimed = seed(conn, blobs, calls=calls)
     h = Harness(conn, blobs)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     sb = h.provider.started[-1][2]
     assert sorted(p for p in sb.files if p.startswith("/tr/bin/")) == ["/tr/bin/kubectl", "/tr/bin/psql"]
@@ -497,7 +509,7 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
 
     (layer_image, layer_net, layer_sb), (cell_image, cell_net, sb) = h.provider.started
@@ -555,7 +567,7 @@ def test_a_cell_runs_the_tests_the_verifier_froze_into_its_task(conn):
     ]
     claimed = seed(conn, blobs, tests=frozen)
     h = Harness(conn, blobs)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     sb = h.provider.started[-1][2]
     assert not any("ls -1A" in c for c in sb.commands), "nothing is guessed from the checkout"
@@ -583,7 +595,7 @@ def test_the_first_message_carries_the_history_above_the_tasks_own(conn):
 
     CellSandbox.put = put
     try:
-        cell_mod.run(h.context(), claimed)
+        run(h, claimed)
     finally:
         CellSandbox.put = real
     assert "<transcript>" in sent[0] and "set up the project" in sent[0] and sent[0].endswith("add a parser")
@@ -597,7 +609,7 @@ def test_each_image_the_developer_sent_is_a_file_its_message_points_at_once_it_i
     claimed = seed(conn, blobs)
     first = [{"type": "image", "media_type": "image/png", "blob": blobs.put(b"the error")}]
     later = [{"type": "image", "media_type": "image/jpeg", "blob": blobs.put(b"the fix")}]
-    task = task_mod.load(conn, "o1", "tr-1")  # as a study run hands the cell its session's prep
+    task = copy.deepcopy(claimed.task)
     task.sandbox |= {"input": "add a parser for [Image #1]", "input_attachments": first}
     task.host["replay"][0]["attachments"] = later
     h = Harness(conn, blobs)
@@ -612,7 +624,7 @@ def test_each_image_the_developer_sent_is_a_file_its_message_points_at_once_it_i
 
     CellSandbox.put = put
     try:
-        out = cell_mod.run(h.context(), claimed, task=task)
+        out = run(h, claimed, task=task)
     finally:
         CellSandbox.put = real
     assert out.status == "ok", out.error
@@ -638,7 +650,7 @@ def test_a_model_the_gateway_lists_with_a_million_tokens_is_given_to_claude_code
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, listed={f"{MODEL}[1m]": {"id": f"{MODEL}[1m]"}, **{m: {"id": m} for m in SUPPORT}})
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     assert h.listing_asked == [("http://gateway", "tl_sk_mining")], "on the Mining key"
     command, env = _claude(h.provider.started[-1][2])
@@ -656,7 +668,7 @@ def test_a_declared_window_sizes_the_history(conn):
     h = Harness(
         conn, blobs, listed={MODEL: {"id": MODEL, "max_input_tokens": 131072}, **{m: {"id": m} for m in SUPPORT}}
     )
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert f"--model {MODEL} " in _claude(h.provider.started[-1][2])[0]
     assert out.detail["settings"]["window"] == 131072
     assert out.detail["history"]["budget"] == int(131072 * cell_mod.COMPACT_AT * 3)
@@ -666,64 +678,9 @@ def test_a_model_the_gateway_does_not_serve_is_an_error_before_any_sandbox(conn)
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, listed={"bedrock/other": {"id": "bedrock/other"}})
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "error" and MODEL in out.error and "serve" in out.error
     assert h.provider.started == []
-
-
-def test_a_cell_is_graded_in_its_own_sandbox_by_claude_code_after_the_verifier(conn):
-    blobs = Blobs()
-    claimed = seed(conn, blobs)
-    h = Harness(conn, blobs)
-    out = cell_mod.run(h.context(), claimed)
-    assert out.status == "ok", out.error
-    sb = h.provider.started[-1][2]
-    graded = [(c, e) for c, e in zip(sb.commands, sb.envs) if "--json-schema" in c]
-    assert len(graded) == 1
-    command, env = graded[0]
-    assert "--model bedrock/grader " in command and "cd /grader" in command
-    assert env["CLAUDE_CONFIG_DIR"] == "/grader/.claude", "none of the candidate's hook or settings"
-    assert "TR_ENV_URL" not in env and env["ANTHROPIC_MODEL"] == "bedrock/grader"
-    assert h.grader_parts == ["cell_1/grader"], "its calls are the cell's grader part"
-    assert b"Grading a replay" in sb.files["/grader/GRADE.md"] and "/grader/schema.json" in sb.files
-    assert b"[candidate]\nreply 1" in sb.files["/grader/conversation.txt"]
-    verify_at = next(i for i, c in enumerate(sb.commands) if c.startswith("bash /tr/verify.sh"))
-    assert verify_at < sb.commands.index(command), "after the verifier phase, on what it left"
-    assert (out.score, out.verdict) == (1.0, "resolved")
-    assert any(c["name"] == "grader:implement" for c in out.checks)
-    assert out.detail["grade"]["ok"] and out.detail["grade"]["analysis"] == "Good."
-    assert "grader/session" in out.blobs
-
-
-def test_a_grader_with_no_answer_leaves_the_cell_ok_and_ungraded(conn):
-    blobs = Blobs()
-    claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, grade=False)
-    out = cell_mod.run(h.context(), claimed)
-    assert out.status == "ok"
-    assert (out.score, out.verdict) == (None, "ungraded")
-    assert "budget" in out.detail["grade"]["error"]
-    assert len(h.grader_parts) == 1, "its model answered: asking again would only spend more"
-
-
-@pytest.mark.parametrize("down, asks, verdict", [(1, 2, "resolved"), (2, 2, "ungraded")])
-def test_a_grader_whose_model_failed_is_asked_again_before_the_cell_is_left_ungraded(
-    conn, monkeypatch, down, asks, verdict
-):
-    """ff5f3a3c's candidate (the DeepSeek study, AL-247): the grader's Claude Code gave up on Bedrock's 503s, and
-    the run was left ungraded. Claude Code retries as often as it allows; past that, the grader is asked once more."""
-    monkeypatch.setattr(grader, "PAUSE_S", 0)
-    blobs = Blobs()
-    claimed = seed(conn, blobs)
-    h = Harness(conn, blobs, grader_down=down)
-    out = cell_mod.run(h.context(), claimed)
-    assert (out.status, out.verdict) == ("ok", verdict)
-    assert len(h.grader_parts) == asks
-    if verdict == "ungraded":
-        assert out.detail["grade"]["error"] == "no grade: API Error: 503 Bedrock is unable to process your request"
-    sb = h.provider.started[-1][2]
-    env = next(e for c, e in zip(sb.commands, sb.envs) if "--json-schema" in c)
-    assert env["CLAUDE_CODE_MAX_RETRIES"] == "15"
 
 
 def clocked(ctx: cell_mod.Context) -> tuple[cell_mod.Context, list[float]]:
@@ -744,7 +701,7 @@ def test_a_simulated_user_whose_model_is_out_waits_and_is_asked_again_without_en
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, sim_down=2)
     ctx, waits = clocked(h.context())
-    out = cell_mod.run(ctx, claimed)
+    out = run(h, claimed, ctx)
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
@@ -756,7 +713,7 @@ def test_a_simulated_user_whose_model_stays_out_ends_the_run_in_an_error_once_it
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, sim_down=10**6)
     ctx, waits = clocked(h.context())
-    out = cell_mod.run(ctx, claimed)
+    out = run(h, claimed, ctx)
     assert out.status == "error"
     assert out.error.startswith("the simulated user gave no answer: the gateway answered 503")
     assert cell_mod.SIM_WAIT_S <= sum(waits) <= cell_mod.SIM_WAIT_S + cell_mod.SIM_PAUSE_S
@@ -767,8 +724,8 @@ def test_a_run_cancelled_while_its_simulated_user_waits_stops_as_cancelled(conn)
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, sim_down=10**6)
-    ctx = dataclasses.replace(h.context(), sleep=lambda s: conn.execute("update replay_runs set status = 'cancelled'"))
-    out = cell_mod.run(ctx, claimed)
+    ctx = dataclasses.replace(h.context(), sleep=lambda s: setattr(h, "cancelled", True))
+    out = run(h, claimed, ctx)
     assert (out.status, out.stopped_reason) == ("cancelled", "the run was cancelled")
     assert "grade" not in out.detail
 
@@ -799,7 +756,7 @@ def test_a_rebuild_without_the_runs_last_call_is_made_again_a_moment_later(conn)
     h = Harness(conn, blobs)
     ctx, waits = clocked(h.context())
     ctx, asked = lagging(ctx, behind=1)
-    out = cell_mod.run(ctx, claimed)
+    out = run(h, claimed, ctx)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     assert asked == ["sess-1"] * 4, "after run 1 twice, after run 2, and for the grader"
     assert waits == list(cell_mod.RERUN_TRIES[:2]) + list(cell_mod.RERUN_TRIES[:1]) + [
@@ -817,7 +774,7 @@ def test_a_cell_whose_capture_never_catches_up_is_graded_on_what_it_holds(conn):
     h = Harness(conn, blobs)
     ctx, waits = clocked(h.context())
     ctx, asked = lagging(ctx, behind=10**6)
-    out = cell_mod.run(ctx, claimed)
+    out = run(h, claimed, ctx)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     assert waits == list(cell_mod.RERUN_TRIES) * 2 + [d for d in cell_mod.TRANSCRIPT_TRIES if d]
     assert "from capture" not in h.contexts[0][-1] and "CANDIDATE: reply 1" in h.contexts[0][-1]
@@ -831,7 +788,7 @@ def test_a_support_model_the_gateway_does_not_serve_is_an_error_before_any_sandb
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, listed={m: {"id": m} for m in (MODEL, "bedrock/sim", "bedrock/env")})
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "error" and "bedrock/grader" in out.error
     assert h.provider.started == []
 
@@ -844,15 +801,15 @@ def test_a_candidate_blocked_on_its_environment_is_ended_by_the_simulated_user(c
     claimed = seed(conn, blobs)
     why = "the candidate can't find the branch `x`, and nothing the user said supplies it"
     h = Harness(conn, blobs, steps=[{"action": "blocked", "message": "", "why": why}])
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason) == ("ok", f"blocked: {why}")
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser"]
     assert [(d["action"], d["script_index"]) for d in out.detail["simulator"]] == [("blocked", 0)]
 
 
-def _image_on_the_message(conn, blobs):
+def _image_on_the_message(claimed, blobs):
     """The seeded task, its one later message carrying an image; and the line its message ends with once sent."""
-    task = task_mod.load(conn, "o1", "tr-1")
+    task = copy.deepcopy(claimed.task)
     sent = [{"type": "image", "media_type": "image/png", "blob": blobs.put(b"the fix")}]
     task.host["replay"][0]["attachments"] = sent
     return task, f"\n\n[Image: {attachments.path(sent[0])}]"
@@ -877,10 +834,10 @@ def test_a_send_is_the_developers_message_as_it_is_and_a_rewrite_the_simulated_u
     sent. A rewrite is the simulated user's own text. Either way, what the message carried goes with it."""
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    task, image = _image_on_the_message(conn, blobs)
+    task, image = _image_on_the_message(claimed, blobs)
     step = {"action": action, "why": "fits", **({} if wrote is NO_MESSAGE else {"message": wrote})}
     h = Harness(conn, blobs, steps=[step])
-    out = cell_mod.run(h.context(), claimed, task=task)
+    out = run(h, claimed, task=task)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", sent + image]
     assert [d["action"] for d in out.detail["simulator"]] == [action, "end"]
@@ -900,7 +857,7 @@ def test_a_decision_the_simulated_user_declines_is_asked_again_and_the_run_goes_
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, steps=[_declined("send"), {"action": "send", "message": "", "why": "fits"}])
     ctx, waits = clocked(h.context())
-    out = cell_mod.run(ctx, claimed)
+    out = run(h, claimed, ctx)
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
@@ -912,9 +869,9 @@ def test_a_send_declined_twice_goes_out_as_it_is(conn):
     developer wrote it, with what it carried."""
     blobs = Blobs()
     claimed = seed(conn, blobs)
-    task, image = _image_on_the_message(conn, blobs)
+    task, image = _image_on_the_message(claimed, blobs)
     h = Harness(conn, blobs, steps=[_declined("send"), _declined("send")])
-    out = cell_mod.run(h.context(), claimed, task=task)
+    out = run(h, claimed, task=task)
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2" + image]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
@@ -927,18 +884,14 @@ def test_any_other_decision_declined_twice_ends_the_run_graded_on_what_the_candi
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, steps=[_declined(), _declined(writing)])
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.error) == ("ok", None)
     assert out.stopped_reason == "the simulated user gave no answer: bedrock/sim declined the request, twice"
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser"]
-    assert h.grader_parts == ["cell_1/grader"], "graded"
+    assert out.detail["grade"]["ok"], "graded"
 
 
-LIMITS = {"task": cell_mod.TASK_LIMITS, "session": cell_mod.SESSION_LIMITS}
-
-
-@pytest.mark.parametrize("limits", ["task", "session"])
-def test_the_third_answer_to_one_message_ends_the_run_as_blocked(conn, limits):
+def test_the_third_answer_to_one_message_ends_the_run_as_blocked(conn):
     """The backstop, should the simulated user keep answering: each answer is a whole agent run spent on one
     blocker, so the third to one message ends the run, unsent. A session run's budget lets the first two through
     (AL-243)."""
@@ -946,7 +899,7 @@ def test_the_third_answer_to_one_message_ends_the_run_as_blocked(conn, limits):
     claimed = seed(conn, blobs)
     answer = lambda n: {"action": "answer", "message": f"use your judgment {n}", "why": "not settled"}  # noqa: E731
     h = Harness(conn, blobs, steps=[answer(1), answer(2), answer(3)])
-    out = cell_mod.run(h.context(), claimed, limits=LIMITS[limits])
+    out = run(h, claimed)
     assert out.status == "ok"
     assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment 1", "use your judgment 2"]
@@ -962,7 +915,7 @@ def test_answers_count_per_message_and_once_no_message_is_left(conn):
     answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
     send = {"action": "send", "message": "use option 2", "why": "fits"}
     h = Harness(conn, blobs, steps=[answer, answer, send, answer, answer, answer])
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.stopped_reason == "blocked: the simulated user answered the candidate 3 times in a row"
     assert [d["script_index"] for d in out.detail["simulator"]] == [0, 0, 0, None, None, None]
     assert len(out.detail["runs"]) == 6, "two answers to the session's message, then it, then two answers more"
@@ -977,7 +930,7 @@ def test_a_session_runs_answer_to_its_last_message_is_sent(conn):
     answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
     end = {"action": "end", "message": "", "why": "done"}
     h = Harness(conn, blobs, steps=[answer, end])
-    out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
+    out = run(h, claimed, limits=cell_mod.SESSION_LIMITS)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment"]
 
@@ -989,7 +942,7 @@ def test_a_session_runs_answer_takes_no_run_of_a_later_message(conn):
     answer = {"action": "answer", "message": "use your judgment", "why": "not settled"}
     send = lambda m: {"action": "send", "message": m, "why": "fits"}  # noqa: E731
     h = Harness(conn, blobs, steps=[answer, send("use option 2"), send("thanks")])
-    out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
+    out = run(h, claimed, limits=cell_mod.SESSION_LIMITS)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use your judgment", "use option 2", "thanks"]
 
@@ -1010,7 +963,7 @@ def test_a_session_run_stops_at_its_answers_bound_whatever_the_simulated_user_sa
         {"action": "nudge", "why": "it stopped at a plan"},
     ]
     h = Harness(conn, blobs, steps=steps, changed=0)
-    out = cell_mod.run(h.context(), claimed, limits=cell_mod.SESSION_LIMITS)
+    out = run(h, claimed, limits=cell_mod.SESSION_LIMITS)
     assert out.stopped_reason == "max_runs"
     assert len(out.detail["runs"]) == 2 * cell_mod.ANSWERS_BLOCKED, "two user turns, three runs each"
     assert out.detail["simulator"][-1]["action"] == "nudge", "decided, never sent"
@@ -1061,7 +1014,7 @@ def test_each_decision_of_the_simulated_user_sends_what_the_one_before_sent_and_
     blobs = Blobs()
     claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
     h = Harness(conn, blobs)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     first, second = h.contexts[:2]  # then the final decision's
     assert second[: len(first)] == first, "all the decision before was sent, in place, so read from the cache"
@@ -1081,7 +1034,7 @@ def test_a_message_the_simulated_user_skipped_shows_as_skipped_in_its_next_decis
     claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
     skip = {"action": "skip", "message": "", "why": "the candidate already took option 2"}
     h = Harness(conn, blobs, steps=[skip, {"action": "send", "why": "fits"}])
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     first, second = h.contexts[:2]  # then the final decision's
     assert second[: len(first)] == first
@@ -1105,7 +1058,7 @@ def test_a_session_longer_than_the_simulated_users_window_is_squeezed_into_it(co
         "bedrock/sim": {"id": "bedrock/sim", "max_input_tokens": window}
     }
     h = Harness(conn, blobs, listed=listed)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
     assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True, True], "and the final"
@@ -1124,7 +1077,7 @@ def test_the_asks_each_decision_resends_count_against_the_simulated_users_window
         "bedrock/sim": {"id": "bedrock/sim", "max_input_tokens": window}
     }
     h = Harness(conn, blobs, listed=listed)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "ok", out.error
     budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
     assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True, True], "and the final"
@@ -1144,7 +1097,7 @@ def test_a_candidate_that_changed_nothing_is_nudged_once_no_message_is_left(conn
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, steps=[SEND, {"action": chose, "message": "", "why": "it stopped at a plan"}], changed=0)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2", NUDGE]
     assert [(d["action"], d["script_index"]) for d in out.detail["simulator"]] == [
@@ -1168,7 +1121,7 @@ def test_no_nudge_is_open_once_the_candidate_has_changed_something_or_when_the_s
     blobs = Blobs()
     claimed = seed(conn, blobs, reference=reference)
     h = Harness(conn, blobs, steps=[SEND, {"action": "end", "message": "", "why": "done"}], changed=changed)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
     assert len(out.detail["runs"]) == 2
@@ -1199,7 +1152,7 @@ def test_a_message_the_simulated_user_skipped_is_held_for_the_final_decision_and
     skip = {"action": "skip", "message": "", "why": "the candidate has no option 2 yet"}
     again = {"action": action, "message": wrote, "held": 2, "why": "the candidate has option 2 now"}
     h = Harness(conn, blobs, steps=[skip, SEND, again, {"action": "end", "message": "", "why": "done"}])
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "thanks", sent]
     assert [(d["action"], d["script_index"], d.get("held")) for d in out.detail["simulator"]] == [
@@ -1232,17 +1185,17 @@ def test_a_move_its_decision_does_not_offer_is_asked_again_then_ends_the_run(con
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, steps=steps)
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.error) == ("ok", None)
     assert out.stopped_reason == f"the simulated user chose {chose}, which its decision doesn't offer, twice"
-    assert h.grader_parts == ["cell_1/grader"], "graded"
+    assert out.detail["grade"]["ok"], "graded"
 
 
 def test_a_move_its_decision_does_not_offer_once_is_asked_again_and_the_run_goes_on(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, steps=[{"action": "nudge", "why": "a plan"}, SEND])
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended"), out.error
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
@@ -1254,7 +1207,7 @@ def test_a_run_whose_support_spend_runs_away_stops_with_a_reason_of_its_own(conn
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, sim_cost=3.0)
-    out = cell_mod.run(h.context(), claimed, limits=dataclasses.replace(cell_mod.TASK_LIMITS, support_ceiling_usd=2.5))
+    out = run(h, claimed, limits=dataclasses.replace(cell_mod.SESSION_LIMITS, support_ceiling_usd=2.5))
     assert (out.status, out.stopped_reason) == ("ok", "support spend: $3.00, past the $2.50 ceiling")
     assert len(out.detail["runs"]) == 2 and len(h.contexts) == 1, "the agent's 2 runs at $0.50, a decision at $3"
     assert out.detail.get("grade") is not None, "graded on what it did, as a timed-out run is"
@@ -1268,7 +1221,7 @@ def test_support_spend_many_times_the_candidates_own_does_not_stop_a_run(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs, sim_cost=12.0)  # a decision at $12: 12× the agent's 2 runs at $0.50, under $100
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert (out.status, out.stopped_reason) == ("ok", "the simulated user ended")
     assert len(out.detail["runs"]) == 2 and len(h.contexts) == 2, "the message's decision, then the final one"
 
@@ -1279,7 +1232,7 @@ def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):
     h = Harness(conn, blobs, cancel_after=1)
     ctx, waits = clocked(h.context())
     ctx, asked = lagging(ctx, behind=10**6)
-    out = cell_mod.run(ctx, claimed)
+    out = run(h, claimed, ctx)
     assert (out.status, out.stopped_reason) == ("cancelled", "the run was cancelled")
     assert len(out.detail["runs"]) == 1
     # ungraded, its transcript is only the result page's: one rebuild, a moment later, kept as capture holds it
@@ -1300,7 +1253,7 @@ def test_a_cell_whose_start_cannot_be_recorded_is_an_error_and_the_candidate_nev
         return sb
 
     h.provider.start = unrecordable
-    out = cell_mod.run(h.context(), claimed)
+    out = run(h, claimed)
     assert out.status == "error" and "python3: not found" in out.error
     assert not [c for c in h.provider.started[-1][2].commands if "claude -p" in c]
 
@@ -1312,11 +1265,11 @@ def test_every_harness_a_run_may_name_has_an_adapter():
     assert {h.strip(" '") for h in allowed.split(",")} == set(harness.ADAPTERS)
 
 
-def test_a_task_frozen_on_another_provider_is_an_error(conn):
+def test_a_session_prepped_on_another_provider_is_an_error(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs, provider="modal")
-    out = cell_mod.run(Harness(conn, blobs).context(), claimed)
-    assert out.status == "error" and "frozen on modal" in out.error
+    out = run(Harness(conn, blobs), claimed)
+    assert out.status == "error" and "prepped on modal" in out.error
 
 
 def test_a_cell_waits_while_another_worker_makes_its_harness_layer(conn):
@@ -1327,12 +1280,5 @@ def test_a_cell_waits_while_another_worker_makes_its_harness_layer(conn):
         "values ('o1', 'sk', %s, 'docker', 'running', now(), 1)",
         (cell_mod.layer.bundle(),),
     )
-    out = cell_mod.run(Harness(conn, blobs).context(), claimed)
+    out = run(Harness(conn, blobs), claimed)
     assert out.status == "waiting"
-
-
-def test_a_cells_lease_outlives_its_sandbox():
-    """A cell's test stages run without a renewal: the baseline (every test command twice) before its first agent
-    run, the verifier phase after its last. A lease as long as the sandbox lives can't lapse under a live cell, however
-    many commands it has."""
-    assert db.LEASE_S >= cell_mod.SANDBOX_S

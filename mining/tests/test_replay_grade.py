@@ -1,6 +1,6 @@
-"""The grader's rubrics, the host's scoring and the test gates (docs/task-replay.md §5.7), ported with
+"""The session grader's rubrics, the host's scoring and the test gates (docs/session-grading.md), ported with
 enterprise's tests for them (`eval/taskreplay/replay/test_replay.py`: Rubrics, Baseline, HostGrading,
-EnvironmentJudgment)."""
+EnvironmentJudgment), on the session's rubrics."""
 
 from __future__ import annotations
 
@@ -23,115 +23,40 @@ def _junit(path: Path, cases: dict[str, bool]) -> None:
 class Rubrics(unittest.TestCase):
     def test_labels_are_worth_their_position_and_n_a_drops_out(self):
         answer = {
+            "decisions": [],
             "criteria": {
-                "correctness": {"evidence": "e", "label": "minor_issues"},
-                "completeness": {"evidence": "e", "label": "complete"},
+                "outcome": {"evidence": "e", "label": "minor_gaps"},
+                "correctness": {"evidence": "e", "label": "correct"},
                 "tests": {"evidence": "no tests asked for", "label": "n_a"},
-                "design": {"evidence": "e", "label": "acceptable"},
-                "scope": {"evidence": "e", "label": "focused"},
+                "scope": {"evidence": "e", "label": "minor_extras"},
             },
             "analysis": "ok",
         }
-        c = rubrics.compose("implement", answer)
-        self.assertEqual(c["score"], round((4 * 0.67 + 3 * 1 + 1 * 0.5 + 1 * 1) / 9, 3))
+        c = rubrics.compose("session", answer)
+        self.assertEqual(c["score"], round((4 * 0.67 + 4 * 1 + 1 * 0.67) / 9, 3))
         self.assertIsNone(next(r for r in c["criteria"] if r["name"] == "tests")["score"])
+        self.assertIsNone(next(r for r in c["criteria"] if r["name"] == "decisions")["score"], "none to honour")
         self.assertIsNone(c["cap"])
         answer["criteria"]["correctness"]["label"] = "wrong_or_broken"
-        self.assertEqual(rubrics.compose("implement", answer)["cap"]["value"], 0.3)
+        self.assertEqual(rubrics.compose("session", answer)["cap"]["value"], 0.3)
 
-    def test_a_review_is_counted(self):
+    def test_decisions_are_counted_over_those_that_apply(self):
         answer = {
-            "reference_findings": [
-                {"id": "R1", "evidence": "", "found": True, "valid": True},
-                {"id": "R2", "evidence": "", "found": False, "valid": True},
-                {"id": "R3", "evidence": "the code shows it is fine", "found": False, "valid": False},
-            ],
-            "candidate_issues": [
-                {"issue": "a", "evidence": "", "verdict": "matched", "matches": "R1"},
-                {"issue": "b", "evidence": "", "verdict": "valid", "matches": None},
-                {"issue": "c", "evidence": "", "verdict": "trivial", "matches": None},
-                {"issue": "d", "evidence": "", "verdict": "invalid", "matches": None},
+            "decisions": [
+                {"id": "D1", "evidence": "", "verdict": "honoured"},
+                {"id": "D2", "evidence": "", "verdict": "violated"},
+                {"id": "D3", "evidence": "", "verdict": "n_a"},
             ],
             "criteria": {
-                "verdict_match": {"evidence": "", "label": "same"},
-                "specificity": {"evidence": "", "label": "general"},
+                "answers": {"evidence": "", "label": "same_conclusions"},
+                "support": {"evidence": "", "label": "well_supported"},
+                "scope": {"evidence": "", "label": "focused"},
             },
-            "analysis": "",
         }
-        rows = {r["name"]: r for r in rubrics.compose("review", answer)["criteria"]}
-        self.assertEqual((rows["recall"]["score"], rows["recall"]["label"]), (0.5, "1 of 2"))  # R3 left the count
-        self.assertEqual(
-            (rows["precision"]["score"], rows["precision"]["label"]), (0.667, "2 of 3")
-        )  # trivial counts neither way
-        self.assertEqual(
-            rubrics.compose("review", answer)["score"], round((4 * 0.5 + 2 * 0.667 + 2 * 1 + 1 * 0.5) / 9, 3)
-        )
-
-    def test_a_review_with_no_major_finding_to_find_is_graded_on_the_rest(self):
-        ref = {"kind": "review", "data": {"findings": [{"finding": "nit", "severity": "nit", "location": None}]}}
-        self.assertEqual(rubrics.reference_items("review", ref), [])
-        sch = rubrics.schema("review", [])
-        self.assertEqual(sch["properties"]["reference_findings"]["maxItems"], 0)
-        answer = {
-            "reference_findings": [],
-            "candidate_issues": [],
-            "criteria": {
-                "verdict_match": {"evidence": "", "label": "same"},
-                "specificity": {"evidence": "", "label": "precise"},
-            },
-            "analysis": "",
-        }
-        c = rubrics.compose("review", answer)
-        self.assertEqual(c["score"], 1.0)
-        self.assertEqual({r["name"] for r in c["criteria"] if r["score"] is None}, {"recall", "precision"})
-
-    def test_the_rubric_follows_the_type_and_the_reference(self):
-        code = {"kind": "code", "data": {"patch_blob": "abc"}}
-        text = {"kind": "text", "data": {"document": "d"}}
-        self.assertEqual(
-            [
-                rubrics.rubric_for(t, r)
-                for t, r in [
-                    ("coding:debug", code),
-                    ("coding:debug", text),
-                    ("coding:testing", text),
-                    ("coding:explore", text),
-                    ("coding:explore", {"kind": "claims", "data": {"claims": [{"claim": "x", "central": True}]}}),
-                    ("writing:email", text),
-                    ("strategy", text),
-                ]
-            ],
-            ["debug_fix", "debug_analysis", "debug_analysis", "answer", "explore", "writing", "answer"],
-        )
-
-    def test_grade_md_lists_what_is_counted_and_every_label(self):
-        items = rubrics.reference_items(
-            "review",
-            {
-                "data": {
-                    "findings": [
-                        {"finding": "races on save", "severity": "major", "location": "a.ts:3"},
-                        {"finding": "typo", "severity": "nit", "location": None},
-                    ]
-                }
-            },
-        )
-        md = rubrics.grade_md(
-            "review",
-            task_type="coding:review",
-            start_dir="/r",
-            checkouts=[{"path": "/r", "repo": "o/r"}],
-            work_dir="/r",
-            reference_files=["reference.md", "findings.json"],
-            ref_items=items,
-            has_tests=False,
-            has_baseline=False,
-        )
-        self.assertIn("- R1 [major]: races on save (a.ts:3)", md)
-        self.assertNotIn("typo", md)
-        self.assertIn("`git -C /r diff start`", md)
-        self.assertIn("- `n_a`: only if the reference makes no overall call", md)
-        self.assertIn("work the user did not ask for is", md)
+        c = rubrics.compose("session_answer", answer)
+        decided = next(r for r in c["criteria"] if r["name"] == "decisions")
+        self.assertEqual((decided["score"], decided["label"]), (0.5, "1 of 2"))
+        self.assertEqual(c["score"], round((2 * 0.5 + 4 + 2 + 1) / 9, 3))
 
 
 class Baseline(unittest.TestCase):
@@ -309,52 +234,52 @@ class SeveralCommands(unittest.TestCase):
 
 
 class HostGrading(unittest.TestCase):
-    TASK = {"type": "coding:review", "gt_git": False}
+    TASK = {"type": "session", "gt_git": False}
 
     def grade(self, doc: dict | None) -> dict:
         with tempfile.TemporaryDirectory() as d:
             if doc is not None:
                 (Path(d) / "grader").mkdir()
                 (Path(d) / "grader" / "grade.json").write_text(json.dumps(doc))
-            return score.evaluate(self.TASK, "a review", "", "the reference", trial_dir=d)
+            return score.evaluate(self.TASK, "an answer", "", "the reference", trial_dir=d)
 
     def test_the_score_comes_from_the_graders_answer(self):
         answer = {
-            "reference_findings": [],
-            "candidate_issues": [{"issue": "a", "evidence": "", "verdict": "invalid", "matches": None}],
+            "decisions": [{"id": "D1", "evidence": "", "verdict": "violated"}],
             "criteria": {
-                "verdict_match": {"evidence": "", "label": "opposite"},
-                "specificity": {"evidence": "", "label": "precise"},
+                "answers": {"evidence": "", "label": "different_or_missing"},
+                "support": {"evidence": "", "label": "unsupported"},
+                "scope": {"evidence": "", "label": "focused"},
             },
-            "analysis": "It blocked a fine PR.",
+            "analysis": "It told the user the opposite.",
         }
-        g = self.grade({"rubric": "review", "ok": True, "cost_usd": 0.8, "turns": 12, "answer": answer})
-        self.assertEqual(g["score"], round((2 * 0 + 2 * 0 + 1 * 1) / 5, 4))
-        self.assertEqual(g["analysis"], "It blocked a fine PR.")
+        g = self.grade({"rubric": "session_answer", "ok": True, "cost_usd": 0.8, "turns": 12, "answer": answer})
+        self.assertEqual(g["score"], round((2 * 0 + 4 * 0 + 2 * 0 + 1 * 1) / 9, 3))  # as `rubrics.compose` rounds
+        self.assertEqual(g["analysis"], "It told the user the opposite.")
         self.assertEqual(g["verdict"], "unresolved")
         self.assertEqual(
             [c["name"] for c in g["checks"] if c["kind"] == "criterion"],
-            ["recall", "precision", "verdict_match", "specificity"],
+            ["decisions", "answers", "support", "scope"],
         )
 
     def test_no_answer_leaves_the_cell_ungraded_not_zero(self):
-        g = self.grade({"rubric": "review", "ok": False, "error": "no grade: budget exceeded", "answer": None})
+        g = self.grade({"rubric": "session_answer", "ok": False, "error": "no grade: budget exceeded", "answer": None})
         self.assertEqual((g["score"], g["verdict"]), (None, "ungraded"))
         self.assertIsNone(self.grade(None)["score"])
 
-    def test_an_implement_task_is_gated_on_its_patch_and_the_suite(self):
+    def test_a_session_whose_reference_has_patches_is_gated_on_its_patch_and_the_suite(self):
         answer = {
             "criteria": {
                 c["name"]: {"evidence": "", "label": c["labels"][0]["label"]}
-                for c in rubrics.RUBRICS["implement"]["criteria"]
+                for c in rubrics.RUBRICS["session"]["criteria"]
             },
             "analysis": "fine",
         }
-        task = {"type": "coding:implement", "gt_git": True}
+        task = {"type": "session", "gt_git": True}
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "grader").mkdir()
             (Path(d) / "grader" / "grade.json").write_text(
-                json.dumps({"rubric": "implement", "ok": True, "answer": answer})
+                json.dumps({"rubric": "session", "ok": True, "answer": answer})
             )
             empty = score.evaluate(task, "done", "", "diff --git a/x b/x", trial_dir=d)
             patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@\n-a\n+b\n"
@@ -376,21 +301,19 @@ class InlineTests(unittest.TestCase):
         answer = {
             "criteria": {
                 c["name"]: {"evidence": "", "label": c["labels"][0]["label"]}
-                for c in rubrics.RUBRICS["implement"]["criteria"]
+                for c in rubrics.RUBRICS["session"]["criteria"]
             },
             "analysis": "fine",
         }
         with tempfile.TemporaryDirectory() as d:
             cell = Path(d)
             (cell / "grader").mkdir()
-            (cell / "grader" / "grade.json").write_text(
-                json.dumps({"rubric": "implement", "ok": True, "answer": answer})
-            )
+            (cell / "grader" / "grade.json").write_text(json.dumps({"rubric": "session", "ok": True, "answer": answer}))
             # what the verifier leaves when a command ran and the patch named no test file
             (cell / "verifier").mkdir()
             (cell / "verifier" / "new_tests.txt").write_text("")
             _suites(cell, [{"workdir": "", "baseline": {"passing": ["t.py::a"]}, "now": {"a": True}}])
-            g = score.evaluate({"type": "coding:implement", "gt_git": True}, "done", diff, reference, trial_dir=d)
+            g = score.evaluate({"type": "session", "gt_git": True}, "done", diff, reference, trial_dir=d)
         return next(c for c in g["checks"] if c["name"].startswith("tests_fail_on_base"))
 
     def test_a_candidates_inline_tests_are_not_applied_not_absent(self):
@@ -407,8 +330,12 @@ class InlineTests(unittest.TestCase):
 class EnvironmentJudgment(unittest.TestCase):
     def test_the_environment_answer_is_kept_and_never_scored(self):
         answer = {
-            "reference_claims": [],
-            "candidate_claims": [{"claim": "x", "evidence": "", "verdict": "valid", "matches": None}],
+            "decisions": [],
+            "criteria": {
+                "answers": {"evidence": "", "label": "mostly"},
+                "support": {"evidence": "", "label": "well_supported"},
+                "scope": {"evidence": "", "label": "focused"},
+            },
             "environment": {
                 "evidence": "every query refused",
                 "gaps": ["queries on insights refused"],
@@ -418,20 +345,20 @@ class EnvironmentJudgment(unittest.TestCase):
             "analysis": "",
         }
         self.assertEqual(
-            rubrics.schema("explore", [])["properties"]["environment"]["properties"]["verdict"]["enum"],
+            rubrics.schema("session_answer", [])["properties"]["environment"]["properties"]["verdict"]["enum"],
             ["no", "worked_around", "blocked"],
         )
-        self.assertEqual(rubrics.compose("explore", answer)["environment"]["verdict"], "blocked")
+        self.assertEqual(rubrics.compose("session_answer", answer)["environment"]["verdict"], "blocked")
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "grader").mkdir()
             (Path(d) / "grader" / "grade.json").write_text(
-                json.dumps({"rubric": "explore", "ok": True, "answer": answer})
+                json.dumps({"rubric": "session_answer", "ok": True, "answer": answer})
             )
-            g = score.evaluate({"type": "coding:explore", "gt_git": False}, "an answer", "", "ref", trial_dir=d)
+            g = score.evaluate({"type": "session", "gt_git": False}, "an answer", "", "ref", trial_dir=d)
         env = next(c for c in g["checks"] if c["name"] == "environment")
         self.assertEqual((env["informational"], env["weight"], env["passed"]), (True, 0.0, False))
         self.assertIn("blocked: queries on insights refused | every query refused | no other path", env["detail"])
         without = {k: v for k, v in answer.items() if k != "environment"}
         self.assertEqual(
-            g["score"], rubrics.compose("explore", without)["score"]
+            g["score"], rubrics.compose("session_answer", without)["score"]
         )  # the environment never moves the score

@@ -56,13 +56,6 @@ def checkout_holding(cwd: str | None, checkouts: list[str]) -> str | None:
     return max(holding, key=len) if holding else (checkouts[0] if checkouts else None)
 
 
-def load(conn, org_id: str, task_id: str) -> ReplayTask:
-    row = conn.execute("select sandbox, host from tr_tasks where org_id = %s and id = %s", (org_id, task_id)).fetchone()
-    if not row:
-        raise LookupError(f"no frozen task {task_id}")
-    return ReplayTask(task_id, row[0], row[1])
-
-
 def text(read: Read, sha: str | None) -> str:
     data = read(sha) if sha else None
     return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""

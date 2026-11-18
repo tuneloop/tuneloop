@@ -17,18 +17,22 @@ import pytest
 
 import sandbox_under_test as sut
 from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
+    HOME,
     MEMORY_DIR,
+    PATCH,
     Blobs,
     Harness,
     SimModel,
     conn,
     full_marks,
+    run,
     seed,
 )
 from test_replay_harness_live import _responses_sse
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import db
 from tuneloop_mining.sandbox.base import Limits
+from tuneloop_mining.study import grade
 
 pytestmark = [pytest.mark.docker, pytest.mark.slow]
 
@@ -204,6 +208,19 @@ def test_real_claude_code_replays_a_task_through_the_relay_with_no_network(conn,
         (f"{MEMORY_DIR}/MEMORY.md", "memory", "# Memory Index\n\n- [Probe](probe.md) — al269 memory marker\n"),
     ]
     claimed = seed(conn, blobs, ref=image, provider=provider.name, instructions=kept)
+    # what a study run puts on its session's prep for the grader (`study/run.py`): the session's reference, one patch
+    claimed.task.host["study"] = {
+        "reference": {
+            "patches": [
+                {"checkout": HOME, "branch": "main", "from": "start", "base": "abc", "files": ["a.py"],
+                 "patch_blob": blobs.put(PATCH.encode()), "evidence": None, "files_without_evidence": []}
+            ],
+            "empty": None,
+            "flags": [],
+            "summary": {},
+        },
+        "decisions": [],
+    }  # fmt: skip
     conn.execute(  # the organization runs it too; the CLI's login stands in for its token
         "update org_sandbox set provider = %s, modal_token_id = %s, modal_token_secret = %s",
         (provider.name, *(("cli", '{"sealed": true}') if provider.name == "modal" else (None, None))),
@@ -227,7 +244,7 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
         model_of=lambda u, k, m, headers: SimModel(t, headers),
         sleep=lambda s: None,  # no capture to wait on: each rebuild comes back empty at once
     )
-    out = cell_mod.run(ctx, claimed)
+    out = run(t, claimed, ctx, grade=grade.phase)
     assert out.status == "ok", (out.error, out.detail.get("runs"))
     assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in.", "Done: the parser is in."]
     assert out.stopped_reason == "the simulated user ended"
@@ -279,17 +296,6 @@ def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_netw
     )
     cells = [first]
     for h in ("opencode", "pi"):
-        conn.execute(
-            "insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, status, "
-            "created_by) select org_id, %s, dataset_id, label, %s, models, settings, cells, status, created_by "
-            "from replay_runs where id = 'run_1'",
-            (f"run_{h}", h),
-        )
-        conn.execute(
-            "insert into replay_cells (org_id, id, run_id, task_id, model, harness, status, attempts, claimed_at) "
-            "values ('o1', %s, %s, 'tr-1', 'bedrock/claude-sonnet-5-5', %s, 'running', 1, now())",
-            (f"cell_{h}", f"run_{h}", h),
-        )
         cells.append(dataclasses.replace(first, id=f"cell_{h}", run_id=f"run_{h}", harness=h))
     try:
         for claimed in cells:
@@ -312,7 +318,7 @@ def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811
         model_of=lambda u, k, m, headers: SimModel(t, headers),
         sleep=lambda s: None,  # no capture to wait on: each rebuild comes back empty at once
     )
-    out = cell_mod.run(ctx, claimed)
+    out = run(t, claimed, ctx, grade=grade.phase)
     h = claimed.harness
     assert out.status == "ok", (h, out.error, out.detail.get("runs"))
     failed = [  # what a failed run said, and the end of its output
