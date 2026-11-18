@@ -8,7 +8,7 @@ import re
 import pytest
 
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
-from tuneloop_mining.replay import harness, harness_image
+from tuneloop_mining.replay import db, harness, harness_image
 from tuneloop_mining.sandbox.base import KIND, Exec, Recorded, SandboxError
 
 db_only = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -102,6 +102,74 @@ def test_each_provider_has_its_own_image(conn):  # noqa: F811
     assert harness_image.ensure(conn, docker, "o1") == ("ok", "sha256:harness-1")
     assert harness_image.ensure(conn, modal, "o1") == ("ok", "sha256:harness-1")
     assert len(modal.builds) == 1, "an organization that moves to Modal builds it there"
+
+
+@db_only
+def test_a_study_that_starts_has_its_harness_image_built_before_any_run_needs_it(conn):  # noqa: F811
+    """Built while its sessions are picked and prepped, so its first run doesn't wait on it."""
+    from test_study_db import org, study
+
+    org(conn, "o1")
+    study(conn, "o1")  # selecting
+    org(conn, "o2")  # no study
+    org(conn, "o3")
+    study(conn, "o3")
+    conn.execute("update studies set status = 'done' where org_id = 'o3'")
+    org(conn, "o4")
+    study(conn, "o4")
+    conn.execute("update studies set status = 'running' where org_id = 'o4'")
+    org(conn, "o5")
+    study(conn, "o5")
+    conn.execute("update org_sandbox set provider = 'kubernetes' where org_id = 'o5'")  # can't build one
+    p = Provider()
+    seen = []
+
+    def provider_of(setup):
+        seen.append(setup.org_id)
+        return p
+
+    assert harness_image.prebuild(conn, provider_of) == ["harness image o1 docker: ok", "harness image o4 docker: ok"]
+    assert seen == ["o1", "o4"] and [labels["tuneloop.dev/org"] for _, _, labels in p.builds] == ["o1", "o4"]
+    assert harness_image.prebuild(conn, provider_of) == [], "built once"
+
+
+@db_only
+def test_an_image_being_built_or_out_of_attempts_is_not_built_again_beside_runs(conn):  # noqa: F811
+    from test_study_db import org, study
+
+    for o in ("o1", "o2"):
+        org(conn, o)
+        study(conn, o)
+    b = harness_image.bundle()
+    conn.execute(
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) values "
+        "('o1', 'docker', %(b)s, 'running', now(), 1), ('o2', 'docker', %(b)s, 'failed', null, %(cap)s)",
+        {"b": b, "cap": db.IMAGE_ATTEMPTS},
+    )
+    p = Provider()
+    assert harness_image.prebuild(conn, lambda setup: p) == []
+    assert p.builds == []
+    conn.execute("update harness_images set claimed_at = now() - interval '2 hours' where org_id = 'o1'")
+    assert harness_image.prebuild(conn, lambda setup: p) == ["harness image o1 docker: ok"], "its worker is gone"
+
+
+@db_only
+def test_an_organization_whose_provider_wont_open_is_said_and_the_rest_built(conn):  # noqa: F811
+    from test_study_db import org, study
+
+    for o in ("o1", "o2"):
+        org(conn, o)
+        study(conn, o)
+    p = Provider()
+
+    def provider_of(setup):
+        if setup.org_id == "o1":
+            raise SandboxError("Modal refused the organization's credentials")
+        return p
+
+    lines = harness_image.prebuild(conn, provider_of)
+    assert lines == ["harness image o1: no provider: Modal refused the organization's credentials",
+                     "harness image o2 docker: ok"]  # fmt: skip
 
 
 def test_a_sandbox_starts_from_its_image_with_the_harnesses_mounted_and_on_its_path():

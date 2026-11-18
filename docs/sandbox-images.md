@@ -50,7 +50,7 @@ harness image ──────────────────────
 |---|---|---|---|---|
 | **Base** (`ghcr.io/tuneloop/sandbox:<n>`, or the organization's own) | `node:22-bookworm` | the OS, git, python3, zsh, faketime, uv, corepack, rustup with no toolchain | at our release; compose builds it locally | its tag |
 | **Org image** (AL-283) | the base | the recipe's `Dockerfile`: every toolchain the repos ask for, side by side (Rust 1.98, Go 1.24, Node 20 and 22, bun, Python 3.12), system packages (`protoc`), caches warmed from each default branch's lockfile. No checkouts | when the organization's repos change, or its recipe does ([When](#when-the-org-image-is-built)) | the base's reference and the recipe version |
-| **Harness image** (AL-284) | `replay/harness.Dockerfile` | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | once per organization, provider and bundle of harness versions, by the first run that needs it | the bundle (`harness_image.bundle()`) |
+| **Harness image** (AL-284) | `replay/harness.Dockerfile` | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | once per organization, provider and bundle of harness versions, when a study starts | the bundle (`harness_image.bundle()`) |
 | **Session snapshot** (today's) | the org image | the session's checkouts at its start, history as it stood then, and each repo's install script run at that commit: `node_modules`, `.venv`, the cargo and Go downloads, a toolchain the org image lacks | in a study's prep, once per session | the org image's reference, the checkouts and commits, the install scripts |
 
 Not images: a **run's sandbox** starts from the session snapshot with the
@@ -278,9 +278,15 @@ versions (`replay/harness_image.py`):
   context. Not published by us: a Modal organization's image has to be in its
   own workspace anyway, so every provider builds its own. Its last stage is the
   folder alone, so mounting the whole image gives `/opt/tuneloop`.
-- **Claimed like a session snapshot** (`harness_images`, migration 063): the
-  first run that needs it builds it, and a run that finds another worker
-  building it is handed back to wait. Its bundle names every version and the
+- **Built when a study starts** (`harness_image.prebuild`): a thread of the
+  replay worker's own looks every 30 s for organizations with a study that is
+  picking or prepping its sessions and no image of the current bundle, and
+  builds theirs, so it is ready by the time the sessions are prepped (their
+  snapshots took 20+ minutes in the 2026-11-17 run, the image's build 25).
+- **Claimed like a session snapshot** (`harness_images`, migration 063): one
+  worker builds it, whether that thread or a run that found none, and a run
+  that finds another worker building it is handed back to wait. A build
+  counts against the organization's sandbox cap while it runs. Its bundle names every version and the
   Dockerfile's digest, so a bump, or a change to how it installs them, is a new
   image; nothing else is remade.
 

@@ -160,8 +160,8 @@ beyond sections 1, 2 and 5:
 
 The harnesses are one image per organization and harness bundle
 (`replay/harness.Dockerfile`, docs/sandbox-images.md), built by the
-organization's provider the first time a run needs it and mounted read-only
-into every run's sandbox. Kubernetes sandboxes can't mount or build it yet, as
+organization's provider when one of its studies starts, on a thread of the
+replay worker's own, and mounted read-only into every run's sandbox. Kubernetes sandboxes can't mount or build it yet, as
 they run no replays.
 
 `deploy.sh` rolls the worker after the gateway, whose migrations make its

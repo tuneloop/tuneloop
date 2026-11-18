@@ -106,6 +106,21 @@ def claim_image(conn, org_id: str, provider: str, bundle: str) -> tuple[str, str
     return ("failed", error) if status == "failed" else ("wait", None)
 
 
+def images_wanted(conn, bundle: str, providers: tuple[str, ...]) -> list[str]:
+    """The organizations with a study under way (picking its sessions, or prepping and running them) on one of
+    `providers` whose harness image of `bundle` `claim_image` would let a worker build: none yet, or one that
+    failed with attempts left, or one whose worker's lease lapsed."""
+    rows = conn.execute(
+        "select distinct s.org_id from studies s join org_sandbox o on o.org_id = s.org_id "
+        "where s.status in ('selecting', 'running') and o.provider = any(%(providers)s) "
+        "and not exists (select 1 from harness_images i where i.org_id = s.org_id and i.provider = o.provider "
+        "and i.bundle = %(b)s and (i.status = 'ok' or i.attempts >= %(cap)s or (i.status = 'running' "
+        "and i.claimed_at > now() - make_interval(secs => %(lease)s)))) order by 1",
+        {"providers": list(providers), "b": bundle, "cap": IMAGE_ATTEMPTS, "lease": IMAGE_LEASE_S},
+    ).fetchall()
+    return [org_id for (org_id,) in rows]
+
+
 def finish_image(conn, org_id: str, provider: str, bundle: str, *, ref: str | None, error: str | None) -> None:
     conn.execute(
         "update harness_images set status = %s, ref = %s, error = %s, claimed_at = null "

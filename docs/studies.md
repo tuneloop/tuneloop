@@ -285,8 +285,9 @@ two loops the way task mining and replay split today:
   sessions that start the same way share one.
 - **The harness image, mounted into the session snapshot's sandbox**
   (AL-284, [sandbox-images.md](sandbox-images.md)).
-  - `harness_image.ensure` builds it once per organization, provider and
-    harness bundle, from `replay/harness.Dockerfile`.
+  - Built once per organization, provider and harness bundle, from
+    `replay/harness.Dockerfile`, when a study starts (`harness_image.prebuild`,
+    while its sessions are prepped); a run that finds none builds it then.
   - Every config and every repeat of a session starts from the same snapshot
     with the same harness image, so the sandbox is byte-identical across arms,
     which is what a comparison needs.

@@ -1,7 +1,8 @@
 """The harness image (docs/sandbox-images.md, AL-284): every harness a run can use, at the versions `harness.py`
 pins, on a Node of its own, built from `harness.Dockerfile` once per organization, provider and bundle of
 versions, and mounted read-only into every sandbox that runs a harness (a study's runs, their grading and
-judging).
+judging). Built when one of the organization's studies starts (`prebuild`, on the replay worker's thread of its
+own), so it is ready by the time the study's sessions are prepped; a run that finds none builds it then.
 
 Not in the base image, and not a layer on each session's snapshot: either way every harness version bump would
 make every session's snapshot or layer again, and a layer per session was 1.88 GB to save (AL-284). Built by the
@@ -15,6 +16,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from .. import db as mining_db
 from ..sandbox import Limits, Provider, Sandbox, SandboxError
 from ..sandbox.base import KIND
 from . import db, harness
@@ -22,6 +24,7 @@ from . import db, harness
 DOCKERFILE = Path(__file__).with_name("harness.Dockerfile")
 NODE_VERSION = "24.22.3"  # the harnesses' own; an LTS line every one of them supports
 MOUNT = "/opt/tuneloop"
+BUILDS = ("docker", "modal")  # the providers that build and mount one; Kubernetes runs no replays yet
 # Where npm put them before (`npm install -g`), so every command that names one, a harness's or the grader's,
 # finds it on any PATH a sandbox's image sets. `-f`: a base image that has one of its own (a dev image with Claude
 # Code) runs ours.
@@ -65,6 +68,24 @@ def ensure(conn, provider: Provider, org_id: str) -> tuple[str, str | None]:
         return "failed", str(e)
     db.finish_image(conn, org_id, provider.name, b, ref=ref, error=None)
     return "ok", ref
+
+
+def prebuild(conn, provider_of) -> list[str]:
+    """Each organization's image, built now when one of its studies has started and it has none
+    (`db.images_wanted`), one organization after another: a line for each. One whose provider won't open is said,
+    and the next built."""
+    b, out = bundle(), []
+    for org_id in db.images_wanted(conn, b, BUILDS):
+        try:
+            provider = provider_of(mining_db.setup(conn, org_id))
+        except SandboxError as e:
+            out.append(f"harness image {org_id}: no provider: {e}"[:500])
+            continue
+        state, got = ensure(conn, provider, org_id)
+        out.append(
+            f"harness image {org_id} {provider.name}: {state}" + (f" ({got})"[:500] if state == "failed" else "")
+        )
+    return out
 
 
 def start(provider: Provider, image: str, ref: str, *, limits: Limits, labels: dict[str, str] | None) -> Sandbox:

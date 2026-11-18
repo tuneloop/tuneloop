@@ -10,6 +10,11 @@ it moves studies along, from running to judging to done
 harness image build is handed back without spending an attempt, and the pass, which
 did nothing, pauses `WAIT_S` before the next: else it takes the same claim
 again at once, as fast as the database answers.
+
+A thread of its own builds the harness image of each organization whose study
+has started (`harness_image.prebuild`), every `interval`, so a build that
+takes half an hour holds no run's thread, and is done by the time the study's
+sessions are prepped.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from ..study import judging as study_judging
 from ..study import prep as study_prep
 from ..study import run as study_run
 from . import cell as cell_mod
+from . import harness_image
 
 # A pass whose claim was handed back to wait (each of the two writes `<name>: waiting (<why>)`) looks again after
 # this, sooner than an idle pass's `interval`: what it waits on, a harness image, is being built already.
@@ -79,8 +85,25 @@ def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: in
                     return
                 time.sleep(min(interval, WAIT_S) if waited else interval)
 
+    def builder() -> None:
+        conn = mining_db.connect(settings.database_url)
+        ctx = context(conn, settings, blobs, key)
+        while True:
+            try:
+                for line in harness_image.prebuild(conn, ctx.provider_of):
+                    print(line, flush=True)
+            except Exception as e:  # the database down, or one build's failure: the next pass tries again
+                print(f"harness images not built: {type(e).__name__}: {e}"[:500], flush=True)
+            if once:
+                return
+            threading.Event().wait(interval)
+
+    images = threading.Thread(target=builder, name="harness-images", daemon=True)
+    images.start()
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(parallel)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    if once:
+        images.join()
