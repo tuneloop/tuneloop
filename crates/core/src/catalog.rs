@@ -1444,6 +1444,73 @@ mod tests {
         assert_eq!(row, [Some(0.0); 5]);
     }
 
+    /// GPT-6.2 Astra and Sol on both OpenAI types. Each `reasoning.effort` rung
+    /// was sent to the Responses API on 2026-11-17: `low` through `max` were
+    /// taken, and `none` and `minimal` 400'd on both ("Supported values are:
+    /// 'low', 'medium', 'high', 'xhigh', and 'max'"). The refusal names the
+    /// model, so the ladder is declared on the model rather than on the
+    /// platform, and the subscription inherits it unmeasured. The 1M window
+    /// is developers.openai.com/api/docs/models/gpt-6.2-{astra,sol}, read the
+    /// same day: 1,050,000 tokens, as on gpt-6.1-sol.
+    #[test]
+    fn gpt_6_2_astra_and_sol_are_served_on_both_openai_types_from_low_to_max() {
+        for ty in [
+            ProviderType::OpenaiSubscription,
+            ProviderType::OpenaiPlatform,
+        ] {
+            let spec = ty.spec();
+            for id in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+                let model = spec.model(id).unwrap_or_else(|| panic!("{ty} serves {id}"));
+                assert_eq!(model.upstream_id, id, "{ty}");
+                assert!(model.context_1m, "{ty} {id}");
+                assert_eq!(
+                    model.capabilities,
+                    Capabilities {
+                        reasoning_effort_levels: Some(vec![
+                            Effort::Low,
+                            Effort::Medium,
+                            Effort::High,
+                            Effort::XHigh,
+                            Effort::Max,
+                        ]),
+                        ..Capabilities::default()
+                    },
+                    "{ty} {id}"
+                );
+                assert_eq!(model.price, None, "{ty} {id} is priced under its own id");
+            }
+        }
+    }
+
+    /// Standard short-context rates from developers.openai.com/api/docs/pricing,
+    /// read 2026-11-17, from the raw file. The 30-minute cache-write rate goes
+    /// in both buckets, as on gpt-6.1-sol: an OpenAI write is always counted in
+    /// the 5m bucket.
+    #[test]
+    fn openai_prices_gpt_6_2_astra_and_sol_from_rows_of_their_own() {
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = |id: &str| -> Vec<Option<f64>> {
+            [
+                "input",
+                "output",
+                "cache_read",
+                "cache_write_5m",
+                "cache_write_1h",
+            ]
+            .iter()
+            .map(|field| prices["openai"][id][*field].as_f64())
+            .collect()
+        };
+        assert_eq!(
+            row("gpt-6.2-astra"),
+            [Some(8.0), Some(40.0), Some(0.4), Some(10.0), Some(10.0)]
+        );
+        assert_eq!(
+            row("gpt-6.2-sol"),
+            [Some(2.0), Some(10.0), Some(0.1), Some(2.5), Some(2.5)]
+        );
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys
