@@ -34,6 +34,54 @@ def test_anything_that_writes_or_runs_other_code_is_not():
         assert not rules.only_checks(cmd), cmd
 
 
+def test_a_check_behind_an_assignment_a_runners_flags_or_a_package_managers_is_a_check():
+    """AL-282: what only sets up the run (env assignments, a runner's flags, the package manager's own flags before
+    the script, a toolchain override) is passed over to the program it runs."""
+    for cmd in (
+        "uv run -q pytest tests/test_rules.py",
+        "uv run --frozen pytest -q -rs",
+        "uv run --with pytest-xdist pytest -n 4",
+        "TUNELOOP_TEST_DATABASE_URL=postgres://localhost/t uv run pytest -q",
+        "env FOO=1 pytest",
+        "pnpm build",
+        "pnpm lint",
+        "pnpm typecheck",
+        "yarn build",
+        "bun test:unit",
+        "pnpm -C control-plane test",
+        "pnpm --filter server test",
+        "pnpm --dir=web build",
+        "pnpm -C control-plane exec vitest run",
+        "npm --prefix web run build",
+        "cargo +nightly test",
+        "npx --yes vitest run",
+        "npx vite build",
+        "next build",
+        "cd control-plane && pnpm build 2>&1 | tail -20",
+    ):
+        assert rules.only_checks(cmd), cmd
+
+
+def test_what_a_wrapper_hid_is_judged_as_itself():
+    """AL-282: passing over a wrapper never makes a command a check or a read that isn't one. A flag the rules don't
+    know leaves the rest a command, and a script that fixes or updates is no check."""
+    for cmd in (
+        "env FOO=1 rm -rf dist",  # was a read: `env` is
+        "FOO=$(python3 gen.py) pytest",  # the assignment runs code
+        "uv run --with pytest python3 gen.py",  # --with takes the next word
+        "uv run --index-url https://example.com/simple pytest",  # a flag the rules don't know
+        "pnpm lint:fix",
+        "pnpm run lint:fix",
+        "yarn test:update",
+        "pnpm install",
+        "pnpm dev",
+        "npm lint",  # npm runs a bare script only for its own commands
+    ):
+        assert not rules.only_checks(cmd), cmd
+    assert rules.may_write("env FOO=1 rm -rf dist")
+    assert not rules.may_write("GIT_PAGER=cat git log -5"), "a read behind an assignment is a read"
+
+
 def test_a_formatter_with_check_is_a_check_and_without_it_writes():
     assert rules.only_checks('cargo fmt --all -- --check 2>&1 | head -5; echo "fmt: $?"')
     assert not rules.only_checks("cargo fmt --all && cargo clippy --all-targets")

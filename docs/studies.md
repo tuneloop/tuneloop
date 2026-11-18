@@ -401,7 +401,13 @@ keeps `{patches: [{checkout, branch, from, base, files, patch_blob,
 evidence, files_without_evidence}], empty, flags, summary}`, the summary as
 `tr_snapshots` keeps it (steps by kind and status, first divergences,
 seconds). The run's own patches (`changes.py pick`) are kept the same way,
-a patch per place, since AL-212.
+a patch per place, since AL-212. `steps_blob` (AL-282) is every step's
+record as the driver logged it, a JSON line each, a shell step's with its
+whole command (`snapshot.step_log`): its seconds, the files it changed
+(`changed`), the branches it made, moved or deleted and where it left HEAD
+(`refs_moved`), and the shell's folder after it (`cwd`). It is kept so that
+where a reference's time goes, and which commands change nothing, can be
+measured later; nothing reads it yet.
 
 **Gates are flags, never drops.** Every kept session is run. Each condition
 that drops a task is recorded as a flag `{kind, why, …}`, with what it found:

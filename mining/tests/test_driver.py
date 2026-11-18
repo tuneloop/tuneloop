@@ -102,6 +102,7 @@ def run(drv, steps, cwd, checkouts=(), shell="/bin/bash", phase="before", zsh_op
     state = {**drv.start_state(p), "shell": shell}
     trees = drv.Trees([c["path"] for c in p["checkouts"] if not c.get("remove")])
     trees.changed()
+    trees.follow()
     log = io.StringIO()
     drv.run_steps(p, p["steps"], state, trees, log, phase, p["faketime"])
     return [json.loads(line) for line in log.getvalue().splitlines()], state
@@ -1505,3 +1506,38 @@ def test_a_script_reading_another_repo_runs_and_each_repos_patch_is_labelled_wit
         {"repo": "acme/app", "checkout": str(app), "files": ["port.py"]},
         {"repo": "acme/web", "checkout": str(web), "files": ["src/agent.py"]},
     ]
+
+
+def test_each_step_logs_what_it_moved_in_git_beside_what_it_changed_and_how_long_it_took(drv, tmp_path):
+    """AL-282: a step's log line says which branches it made, moved or deleted and where it left HEAD (`refs_moved`),
+    beside the files it changed (`changed`) and its seconds, so a reference's log shows which commands changed
+    nothing. HEAD on a branch whose tip moved is the branch's line alone."""
+    app = tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    recs, _ = run(
+        drv,
+        [
+            sh("git switch -q -c feat"),
+            sh("echo 'x = 2' > a.py && git commit -qam two"),
+            sh("git status --short && sleep 0.2"),
+            sh("git switch -q main && git branch -q -D feat"),
+            sh("git switch -q --detach && git commit -q --allow-empty -m three"),
+        ],
+        app,
+        checkouts=[checkout(app)],
+    )
+    assert [r["status"] for r in recs] == ["ok"] * 5, recs
+    switched, committed, read, deleted, detached = recs
+    # feat is gone by the end: the commit it moved to, from HEAD's reflog
+    two = next(
+        line.split()[0] for line in git(app, "log", "-g", "--format=%H %gs").splitlines() if "commit: two" in line
+    )[:9]
+    three = git(app, "rev-parse", "HEAD")
+    assert switched["refs_moved"] == {str(app): [f"feat made at {first[:9]}", "HEAD main -> feat"]}
+    assert "changed" not in switched
+    assert committed["refs_moved"] == {str(app): [f"feat {first[:9]} -> {two}"]}
+    assert committed["changed"]
+    assert "refs_moved" not in read and "changed" not in read
+    assert read["secs"] >= 0.2
+    assert deleted["refs_moved"] == {str(app): [f"feat deleted at {two}", "HEAD feat -> main"]}
+    assert detached["refs_moved"] == {str(app): [f"HEAD main -> {three[:9]}"]}
