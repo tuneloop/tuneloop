@@ -153,6 +153,23 @@ def _records(ran: dict) -> tuple[list[dict], dict]:
     return recs, head
 
 
+def step_log(plan: dict, ran: dict) -> list[dict]:
+    """Every step's record, both phases in order, each shell step's with the whole command it ran (the driver logs
+    a failed one's only, clipped): what a session's reference keeps of its run (AL-282), so where its time went
+    (`secs`) and which commands changed nothing (no `changed`, no `refs_moved`, the same `cwd`) can be read later."""
+    commands = {
+        (phase == "task", st["n"]): st["command"]
+        for phase in ("before", "task")
+        for st in plan[phase]
+        if st.get("kind") == "shell"
+    }
+    out = []
+    for r in _records(ran)[0]:
+        command = commands.get((bool(r.get("in_task")), r["n"]))
+        out.append({**r, "command": command} if command is not None else r)
+    return out
+
+
 def normalize(line: str) -> str:
     """Whitespace collapsed; '' when not meaningful (a brace alone)."""
     n = re.sub(r"\s+", " ", line).strip()

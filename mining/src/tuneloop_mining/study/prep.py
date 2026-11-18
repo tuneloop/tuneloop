@@ -33,6 +33,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -235,7 +236,8 @@ def reference(
     patch per branch its calls moved, each into the blob store and kept
     with its label (checkout, branch, what it was diffed from), files and
     landing evidence, and how much of what its branches on GitHub changed
-    it holds (`snapshot.coverage`, flagged `uncovered` when too little).
+    it holds (`snapshot.coverage`, flagged `uncovered` when too little),
+    and every step's record (`steps_blob`, `snapshot.step_log`, AL-282).
     `have` are the commits the snapshot holds of the start's repo. `others`
     (AL-223) are the session's other repos, each a checkout the replay has
     at its commit (`plan.anchored`, as the snapshot was made), whose
@@ -290,6 +292,8 @@ def reference(
         "empty": r["empty"],
         "flags": flags,
         "summary": {**v["summary"], "seconds": ran["seconds"]},
+        # Every step's record, a JSON line each (`snapshot.step_log`, AL-282)
+        "steps_blob": blobs.put("".join(json.dumps(s) + "\n" for s in snapshot.step_log(plan, ran)).encode()),
     }
 
 

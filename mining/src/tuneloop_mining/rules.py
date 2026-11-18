@@ -18,19 +18,51 @@ import re
 from . import reach
 from .reach import External, segments
 
-# Checks: commands that test, type-check, lint or build. A flag that writes makes
-# one a command again; a formatter is a check only with --check.
+# Checks: commands that test, type-check, lint or build, as `_program` leaves them. A flag that writes makes one a
+# command again; a formatter is a check only with --check. A script is one by its name (`build:web`), but not one
+# named to fix or update (`lint:fix`, `test:update`). pnpm, yarn and bun run a script by its bare name too; npm only
+# `test`.
+_SCRIPT = r"(test|typecheck|type-check|lint|build|check|tsc)(?![\w:-]*(?:fix|write|update))[\w:-]*"
 _CHECK = re.compile(
     r"^(cargo\s+(test|nextest|check|clippy|build|doc|bench|tree|metadata)"
-    r"|(npm|pnpm|yarn|bun)\s+(test|run\s+(test|typecheck|type-check|lint|build|check|tsc)[\w:-]*|exec\s+(tsc|vitest|jest|eslint))"
+    rf"|npm\s+(test|run\s+{_SCRIPT})|(pnpm|yarn|bun)\s+(run\s+)?{_SCRIPT}"
+    r"|(npm|pnpm|yarn|bun)\s+exec\s+(tsc|vitest|jest|eslint)"
     r"|tsc|vitest|jest|mocha|eslint|mypy|pyright|pytest|ruff\s+check|go\s+(test|vet|build)|make\s+(test|check|lint)"
+    r"|(vite|next|nuxt|astro)\s+build"
     r"|python3?\s+-m\s+(pytest|unittest|mypy|pyright))\b"
 )
 _WRITES = re.compile(r"(--fix\b|--write\b|\s-u\b|--update|--accept|\bbless\b|INSTA_UPDATE|INSTA_FORCE_PASS)")
 _FORMAT = re.compile(r"^(cargo\s+fmt|prettier|black|ruff\s+format|gofmt|go\s+fmt|rustfmt)\b")
-_RUNNERS = re.compile(
-    r"^(npx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn\s+dlx|uv\s+run|poetry\s+run|timeout\s+\d+[smh]?|time|nice)\s+"
-)
+# Runners `_program` passes over: their words, then (their flags that stand alone, their flags that take the next
+# word, or `--flag=value`). Any other flag ends the passing over, so the rest stays a command.
+_RUNNERS = {
+    ("uv", "run"): (
+        {"-q", "--quiet", "-v", "--verbose", "--frozen", "--locked", "--no-sync", "--offline", "--isolated"}
+        | {"--no-project", "--all-extras", "--no-dev", "--active", "--exact"},
+        {"--with", "--project", "--directory", "-p", "--python", "--extra", "--group", "--package", "--env-file"},
+    ),
+    ("poetry", "run"): ({"-q", "--quiet", "-n", "--no-interaction"}, {"-C", "--directory", "-P", "--project"}),
+    ("npx",): ({"-y", "--yes", "--no", "-q", "--quiet", "--no-install", "--prefer-offline"}, {"-p", "--package"}),
+    ("bunx",): ({"--bun"}, {"-p", "--package"}),
+    ("pnpm", "exec"): ({"-r", "--recursive", "--parallel", "-s", "--silent"}, {"--filter", "-F"}),
+    ("pnpm", "dlx"): ({"-s", "--silent"}, {"--package"}),
+    ("yarn", "dlx"): ({"-q", "--quiet"}, {"-p", "--package"}),
+    ("time",): (set(), set()),
+    ("nice",): (set(), {"-n"}),
+}
+# A package manager's own flags before its script (`pnpm -C web test`), as `_RUNNERS`: the flags go, it stays.
+_MANAGER_FLAGS = {
+    "pnpm": (
+        {"-r", "--recursive", "-s", "--silent", "-w", "--workspace-root", "--parallel", "--stream"},
+        {"-C", "--dir", "--filter", "-F"},
+    ),
+    "yarn": ({"-s", "--silent"}, {"--cwd"}),
+    "npm": ({"-s", "--silent", "-ws", "--workspaces"}, {"--prefix", "-w", "--workspace"}),
+    "bun": (set(), {"--cwd", "--filter"}),
+}
+# `NAME=value` before a command, but not one whose value runs a command (`$(…)`, a backtick).
+_ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=(?!.*(\$\(|`))")
+_TIMEOUT = re.compile(r"^\d+(\.\d+)?[smhd]?$")
 _QUIET = {
     "ls",
     "cat",
@@ -227,22 +259,55 @@ def words(segment: str) -> list[str]:
     return out
 
 
+def _past_flags(ws: list[str], alone: set[str], valued: set[str]) -> list[str]:
+    """`ws` from its first word that isn't one of these flags (`valued` ones with their values)."""
+    while ws and ws[0].startswith("-"):
+        if ws[0] in alone or (ws[0].partition("=")[0] in valued and "=" in ws[0]):
+            ws = ws[1:]
+        elif ws[0] in valued:
+            ws = ws[2:]
+        else:
+            break
+    return ws
+
+
+def _program(ws: list[str]) -> list[str]:
+    """A simple command's words from the program it runs, past what only sets up the run (AL-282): `NAME=value`s,
+    `env` with arguments, `timeout <n>`, a runner and its flags (`uv run -q`, `npx --yes`), a package manager's
+    flags before its script (`pnpm -C web`), `cargo +<toolchain>`. A flag none of them is known to take stops it
+    there, so what it can't read is no program it knows."""
+    while True:
+        was = ws
+        while ws and _ASSIGNMENT.match(ws[0]):
+            ws = ws[1:]
+        if ws[:1] == ["env"] and len(ws) > 1:  # `env` alone prints the environment: a read
+            ws = ws[1:]
+        elif ws[:1] == ["timeout"] and len(ws) > 2 and _TIMEOUT.match(ws[1]):
+            ws = ws[2:]
+        elif lead := next((k for k in _RUNNERS if tuple(ws[: len(k)]) == k and len(ws) > len(k)), None):
+            ws = _past_flags(ws[len(lead) :], *_RUNNERS[lead])
+        elif ws[:1] and ws[0] in _MANAGER_FLAGS:
+            ws = ws[:1] + _past_flags(ws[1:], *_MANAGER_FLAGS[ws[0]])
+        elif ws[:1] == ["cargo"] and len(ws) > 1 and ws[1].startswith("+"):
+            ws = ws[:1] + ws[2:]
+        if ws == was:
+            return ws
+
+
 def _part(seg: str) -> str:
     """One part of a shell line: `check`, `quiet` (reads only) or `other`
     (anything that may write: a redirect other than to /dev or /tmp, `sed -i`,
-    a fixing or updating flag)."""
+    a fixing or updating flag), by the program it runs (`_program`)."""
     if (
         _WRITES.search(seg)
         or re.search(r"(?<![0-9&])>>?\s*(?!/dev/|/tmp/|&)\S", seg)
         or re.search(r"\bsed\s+-i|\btee\b", seg)
     ):
         return "other"
-    ws = words(seg)
+    ws = _program(words(seg))
     if not ws:
         return "quiet"
     text = " ".join(ws)
-    while _RUNNERS.match(text):
-        text = _RUNNERS.sub("", text, count=1)
     if _CHECK.match(text) or (_FORMAT.match(text) and "--check" in ws):
         return "check"
     if (

@@ -600,3 +600,35 @@ def test_coverage_over_several_repos_weighs_each_repos_by_its_lines():
     assert got["repos"] == by_repo
     assert snapshot.combined_coverage({"acme/router": by_repo["acme/router"]}) == by_repo["acme/router"]
     assert snapshot.combined_coverage({"acme/docs": by_repo["acme/docs"]})["kept"] is None
+
+
+def test_a_sessions_step_log_is_every_record_with_each_shell_steps_command():
+    """AL-282: what a reference keeps of its run, so where its time went and which commands changed nothing can be
+    read later: the driver's record of every step, both phases in order, each shell step's with the whole command it
+    ran (the driver's own keeps only a failed one's, clipped)."""
+    plan = {
+        "before": [{"n": 0, "kind": "shell", "command": "git switch -c fix"}],
+        "task": [
+            {"n": 1, "kind": "shell", "command": "uv run --with httpx python3 gen.py"},
+            {"n": 2, "kind": "skip", "why": "a check: tests, types, lint or build"},
+            {"n": 3, "kind": "edit", "path": "/r/a.py", "old": "x = 1", "new": "x = 2"},
+        ],
+    }
+    ran = ran_of(
+        [
+            {"n": 1, "kind": "shell", "status": "diverged", "secs": 41.2, "command": "uv run --with htt", "rc": 1},
+            {"n": 2, "kind": "skip", "status": "skipped", "why": "a check: tests, types, lint or build", "secs": 0},
+            {"n": 3, "kind": "edit", "status": "ok", "path": "/r/a.py", "secs": 0.01, "changed": {"/r": ["M a.py"]}},
+        ]
+    )
+    before = {"n": 0, "kind": "shell", "status": "ok", "secs": 0.1, "refs_moved": {"/r": ["fix made at abc"]}}
+    ran["before"]["log-before.jsonl"] += ("\n" + json.dumps(before) + "\n").encode()
+    assert snapshot.step_log(plan, ran) == [
+        {**before, "command": "git switch -c fix"},
+        {"in_task": True, "n": 1, "kind": "shell", "status": "diverged", "secs": 41.2, "rc": 1}
+        | {"command": "uv run --with httpx python3 gen.py"},
+        {"in_task": True, "n": 2, "kind": "skip", "status": "skipped", "why": "a check: tests, types, lint or build"}
+        | {"secs": 0},
+        {"in_task": True, "n": 3, "kind": "edit", "status": "ok", "path": "/r/a.py", "secs": 0.01}
+        | {"changed": {"/r": ["M a.py"]}},
+    ]

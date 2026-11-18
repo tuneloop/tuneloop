@@ -571,7 +571,11 @@ sandboxes (decided 2026-10-30).
 - **What runs and what is skipped,** as enterprise does: checks (tests, types,
   lint, builds) unless asked for, outside systems, background commands and
   credential reads are skipped. Key-like strings are redacted before anything
-  reaches the sandbox.
+  reaches the sandbox. A check is known by the program it runs, read past env
+  assignments, `env`, a runner and its flags (`uv run -q`, `npx --yes`), a
+  package manager's own flags (`pnpm -C web`) and `cargo +<toolchain>`
+  (`rules._program`, AL-282). A flag the rules don't know leaves it a command,
+  which runs; so does a script named to fix or update (`lint:fix`).
 - **Reads from the wire.** A Read's start line and line count are parsed from
   the numbered text the model saw. Nothing on the wire says whether a read
   covered the whole file, so a read checks the tree but never restores a file.

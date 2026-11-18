@@ -126,7 +126,11 @@ def prep_one(conn, root, tmp_path, box, model=None, replay=None):  # noqa: F811
 def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main_thread(conn, mirrors, tmp_path):  # noqa: F811
     root, commit = mirrors
     kept_in_a_study(conn, commit, talked(commit))
-    box, replay = Recorded(), replayed()
+    steps = [
+        {"n": 0, "kind": "read", "status": "ok", "secs": 0.01},
+        {"n": 1, "kind": "edit", "status": "ok", "secs": 0.02, "changed": {HOME: ["M a.py"]}},
+    ]
+    box, replay = Recorded(), replayed(steps)
     decided = {"turn": 2, "decided": "x is 2", "made": "unprompted"}
     model = ScriptedModel({"decisions": [decided]})
     line = prep_one(conn, root, tmp_path, box, model=model, replay=replay)
@@ -154,6 +158,8 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
     }
     assert (reference["empty"], reference["flags"]) == (None, [])
     assert reference["summary"]["steps"] == {"before": 0, "task": 2}
+    kept_steps = LocalBlobs(tmp_path / "blobs").get(reference["steps_blob"]).decode().splitlines()
+    assert [json.loads(line) for line in kept_steps] == [{"in_task": True, **s} for s in steps], "every step's record"
     made = conn.execute("select key, ref from tr_session_snapshots").fetchone()
     assert snapshot_key == made[0]
     # What a run starts from: the session snapshot, at the session's start, with no history above it.
