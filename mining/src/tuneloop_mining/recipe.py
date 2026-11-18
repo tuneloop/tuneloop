@@ -199,6 +199,17 @@ def current(conn, org_id: str, provider: str, base_image: str) -> Current | None
     return Current(*row) if row else None
 
 
+def building(conn, org_id: str, provider: str, base_image: str, repo: str, after: int) -> bool:
+    """Whether a version later than `after` with a script for `repo` is queued or being built and checked for this
+    provider and base image: a session snapshot of that repo waits for it, rather than be made without it."""
+    row = conn.execute(
+        "select 1 from sandbox_recipes where org_id = %s and provider = %s and base_image = %s and version > %s "
+        "and status in ('queued', 'running') and attempts < %s and installs ? %s limit 1",
+        (org_id, provider, base_image, after, ATTEMPTS, repo),
+    ).fetchone()
+    return row is not None
+
+
 def run_one(conn, r: Recipe, provider: Provider, mirror_of: Callable[[str], Mirror]) -> str:
     """A claimed version built and checked, and what it came to written: a log line."""
     t0 = time.time()

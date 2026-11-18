@@ -923,3 +923,91 @@ def test_a_session_that_worked_in_a_sibling_worktree_of_its_repo_has_it_everywhe
         {"path": SIBLING, "repo": "acme/router", "base": x},
     ]
     assert not any(f["kind"] == "unmirrored_repo" for f in reference["flags"])
+
+
+def with_recipe(conn, status, image_ref=None, installs=None):
+    """A version of the organization's sandbox recipe for its provider and the base image (AL-283)."""
+    from tuneloop_mining import recipe
+
+    v = recipe.save(
+        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\n", installs=installs or {"acme/router": "make deps\n"},
+        read_at={"acme/router": "c" * 40}, written_by="agent", provider="docker", base_image="base:1",
+    )  # fmt: skip
+    conn.execute(
+        "update sandbox_recipes set status = %s, image_ref = %s where org_id = 'o1' and version = %s",
+        (status, image_ref, v),
+    )
+    return v
+
+
+class Starting(Provider):
+    """The prep's provider, saying what each sandbox started from."""
+
+    started: list
+
+    def start(self, image, *, network=False, limits=None, labels=None):
+        self.started.append(image)
+        return super().start(image, network=network)
+
+
+def test_a_session_snapshot_starts_from_the_organizations_image_and_runs_its_repos_script(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    with_recipe(conn, "ready", "sha256:org-image")
+    box, started = Recorded(), []
+    Starting.started = started
+    job = study_db.claim_prep(conn, prep.VERSION)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1", gateway_url="http://gw")
+    line = worker.prep_one(
+        conn, job, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), ConfigKey.from_hex(KEY_HEX),
+        provider_of=lambda setup, key: Starting(box), model_of=lambda s, k, st: ScriptedModel(NO_DECISIONS),
+    )  # fmt: skip
+    assert "ok" in line, line
+    assert started[0] == "sha256:org-image", "the session snapshot is made on the organization's image"
+    script = next(c for c in box.commands if "git tag -f start" in c)
+    assert "make deps" in script and "npm" not in script, "the recipe's script for its repo, not the rules"
+    keyed = conn.execute("select key from tr_session_snapshots").fetchone()[0]
+    assert keyed != worker._session_key(worker.db.setup(conn, "o1"), "base:1", *_start_of(conn, root, commit)), (
+        "a snapshot made on another image, with another script, is another snapshot"
+    )
+
+
+def _start_of(conn, root, commit):
+    from tuneloop_mining import image
+    from tuneloop_mining.mirror import Mirrors
+    from tuneloop_mining.session import Document, unix
+    from tuneloop_mining.start import resolve
+
+    raw = worker.db.document(conn, "o1", "s1")
+    doc = Document(raw)
+    started = unix(raw.get("startedAt")) or doc.calls[0].ts
+    start = resolve(doc, Mirrors(root, "o1", None), started)
+    return start, image.tips_at(start.mirror, started)
+
+
+def test_a_prep_waits_while_a_version_for_its_repo_is_being_built(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    with_recipe(conn, "running")
+    box = Recorded()
+    line = prep_one(conn, root, tmp_path, box)
+    assert "waiting" in line, line
+    assert box.commands == [] and box.snapshots == 0, "no snapshot made on the base image meanwhile"
+    assert conn.execute("select status, attempts from session_prep").fetchone() == ("queued", 0)
+
+
+def test_a_prep_goes_ahead_on_the_base_image_when_its_repos_version_failed(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    with_recipe(conn, "failed")
+    box, started = Recorded(), []
+    Starting.started = started
+    job = study_db.claim_prep(conn, prep.VERSION)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1", gateway_url="http://gw")
+    line = worker.prep_one(
+        conn, job, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), ConfigKey.from_hex(KEY_HEX),
+        provider_of=lambda setup, key: Starting(box), model_of=lambda s, k, st: ScriptedModel(NO_DECISIONS),
+    )  # fmt: skip
+    assert "ok" in line, line
+    assert started[0] == "base:1"
+    assert not any("make deps" in c for c in box.commands), "the rules' installs, as with no recipe"

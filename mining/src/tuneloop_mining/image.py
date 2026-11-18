@@ -214,12 +214,19 @@ def session_snapshot(
     started: float,
     labels: dict[str, str] | None = None,
     others: list[Checkout] = (),
+    scripts: dict[str, str] | None = None,
 ) -> tuple[str, dict]:
     """Make the session's snapshot; (its reference, what was installed). `others` are the other repos the session
     used (`start.others`), each a checkout at its own path, made as the start's is, and the worktrees of the start's
     repo it used (`Checkout.worktree`), each made from the start's checkout once that is in. Their installs run
-    first, so the start's toolchain (a node or rust version set for the whole image) is the one left. Built, on a
-    provider that builds its snapshots (`snapshots_by_build`); else in a sandbox, snapshotted."""
+    first, so the start's toolchain (a node or rust version set for the whole image) is the one left. A repo with a
+    script in the organization's sandbox recipe (`scripts`, AL-283) runs it, as one step; the others install by
+    `toolchain.installs`. Built, on a provider that builds its snapshots (`snapshots_by_build`); else in a sandbox,
+    snapshotted."""
+
+    def installs(c: Checkout, files: Path) -> list[str]:
+        return [scripts[c.repo]] if scripts and c.repo in scripts else toolchain.installs(files)
+
     t0 = time.time()
     clones, worktrees = [c for c in others if not c.worktree], [c for c in others if c.worktree]
     labels = {**(labels or {}), KIND: "session-snapshot"}
@@ -228,12 +235,12 @@ def session_snapshot(
         for i, c in enumerate(clones):
             repo = Path(tmp) / f"repo-{i}"
             build_checkout(c, started, repo)
-            built.append((c, toolchain.installs(repo), _tar(repo)))
+            built.append((c, installs(c, repo), _tar(repo)))
         repo = Path(tmp) / "start"
         build_checkout(start, started, repo, extra=[w.commit for w in worktrees])
-        own = (start, toolchain.installs(repo), _tar(repo))
+        own = (start, installs(start, repo), _tar(repo))
         for i, w in enumerate(worktrees):
-            built.append((w, toolchain.installs(_files_at(repo, w.commit, Path(tmp) / f"worktree-{i}")), None))
+            built.append((w, installs(w, _files_at(repo, w.commit, Path(tmp) / f"worktree-{i}")), None))
         built.append(own)
         if getattr(provider, "snapshots_by_build", False):
             ref, failed = _built(provider, base_image, start, started, built, worktrees, labels, Path(tmp) / "context")
