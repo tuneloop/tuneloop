@@ -443,6 +443,62 @@ mod tests {
         }
     }
 
+    /// Gemini 4 Neon, measured directly on the OpenAI-compatible endpoint,
+    /// 2026-11-18. `models.get` gives a 1,048,576-token window.
+    ///
+    /// - `reasoning_effort_levels`: `none`, `low`, `medium`, `high` and
+    ///   `xhigh`, Hydrogen's ladder. `minimal` 400s ("Thinking level MINIMAL is
+    ///   not supported for this model"), and `max` is outside the endpoint's
+    ///   enum. It still reports thought tokens at `none`, as the others do.
+    /// - `supports_mid_conversation_system: false`: `[A, B, u]` and
+    ///   `[A, u, B]` counted exactly the prompt tokens of `[B, u]`.
+    /// - Nothing to declare: a solid blue PNG was read as "Blue", and a strict
+    ///   `json_schema` came back schema-valid.
+    ///
+    /// Priced at the rate supplied that day, which aistudio.google.com/docs/pricing
+    /// gives flat across the whole window.
+    #[test]
+    fn gemini_serves_neon_on_hydrogens_ladder_at_its_own_rate() {
+        let model = ProviderType::Gemini
+            .spec()
+            .model("gemini-4-neon")
+            .expect("gemini serves gemini-4-neon");
+        assert_eq!(model.upstream_id, "gemini-4-neon");
+        assert!(model.context_1m);
+        assert_eq!(
+            model.capabilities,
+            Capabilities {
+                reasoning_effort_levels: Some(vec![
+                    Effort::None,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                    Effort::XHigh,
+                ]),
+                supports_mid_conversation_system: Some(false),
+                ..Capabilities::default()
+            }
+        );
+        assert_eq!(model.price, None, "priced under its own id");
+
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = &prices["gemini"]["gemini-4-neon"];
+        let rates: Vec<Option<f64>> = [
+            "input",
+            "output",
+            "cache_read",
+            "cache_write_5m",
+            "cache_write_1h",
+        ]
+        .iter()
+        .map(|field| row[*field].as_f64())
+        .collect();
+        assert_eq!(
+            rates,
+            [Some(3.0), Some(15.0), Some(0.15), Some(0.0), Some(0.0)]
+        );
+    }
+
     /// Claude Fable 5.2 on each type that serves Fable 5.1, under the same
     /// upstream id shape (`us.` on Bedrock), and declared as 5.1 is there. On
     /// Anthropic's own two that is nothing: the model page

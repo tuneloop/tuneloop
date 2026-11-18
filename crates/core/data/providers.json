@@ -872,6 +872,18 @@
           ]
         },
         {
+          "id": "gemini-4-neon",
+          "context_1m": true,
+          "supports_mid_conversation_system": false,
+          "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        {
           "id": "gemini-3.1-pro-preview",
           "context_1m": true,
           "supports_mid_conversation_system": false,
