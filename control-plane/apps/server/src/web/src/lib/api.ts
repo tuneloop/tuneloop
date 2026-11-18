@@ -895,6 +895,55 @@ export const sandbox = {
   remove: () => api.del<{ deleted: boolean }>('/api/sandbox'),
 }
 
+// ---- Sandbox recipe ---------------------------------------------------------
+// The server's `packages/store/src/recipe.ts` (docs/sandbox-images.md, AL-283).
+
+export type RecipeStatus = 'queued' | 'running' | 'ready' | 'failed'
+
+export interface RecipeVersion {
+  version: number
+  status: RecipeStatus
+  writtenBy: { agent: boolean; name: string | null }
+  dockerfile: string
+  installs: Record<string, string>
+  notes: Record<string, { status: 'done' | 'blocked'; note: string }> | null
+  checks: Record<string, { ok: boolean; log: string }> | null
+  error: string | null
+  provider: string
+  baseImage: string
+  imageRef: string | null
+  createdAt: string
+  finishedAt: string | null
+}
+
+export interface RecipeShown {
+  current: RecipeVersion | null
+  latest: RecipeVersion | null
+  versions: {
+    version: number
+    status: RecipeStatus
+    writtenBy: { agent: boolean; name: string | null }
+    error: string | null
+    createdAt: string
+    finishedAt: string | null
+  }[]
+  asking: {
+    reason: 'repos' | 'failed' | 'asked'
+    status: 'queued' | 'running'
+    repos: string[]
+    createdAt: string
+  } | null
+}
+
+export const sandboxRecipe = {
+  get: () => api.get<RecipeShown>('/api/sandbox/recipe'),
+  /** A new version, queued to build. */
+  save: (input: { dockerfile: string; installs: Record<string, string> }) =>
+    api.post<RecipeShown>('/api/sandbox/recipe', input),
+  /** Ask the recipe agent to write it again, from the start. */
+  again: () => api.post<RecipeShown>('/api/sandbox/recipe/again'),
+}
+
 // ---- Studies ----------------------------------------------------------------
 // The server's `packages/store/src/studies.ts` (docs/studies.md).
 

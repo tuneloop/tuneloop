@@ -8,8 +8,9 @@ path: a prep never waits for the agent or a version's build, and uses whichever 
                import sends its repos over a minute or so, and the first may be any of them, so the agent writes
                for the whole batch in one run (the user's call, 2026-11-18).
   request      a row of `recipe_requests`; one runs at a time per organization
-  run_one      the agent over the request's repos (`recipe_agent.write`), adding to the current recipe on its image;
-               what it wrote saved as the agent's version, queued for the worker to build and check
+  run_one      the agent over the request's repos (`recipe_agent.write`), adding to the current recipe on its image
+               (a person's "write it again", `asked`: from the base, with nothing written); what it wrote saved as
+               the agent's version, queued for the worker to build and check
   after_build  an agent's version that failed its build or check is asked for again, with that version and what
                failed, until its ROUNDS run out; then it waits for a person
 """
@@ -194,9 +195,12 @@ def run_one(ctx: Context, req: Request) -> str:
     model_id = harness.CLAUDE_CODE.model_id(setup.mining_model, ctx.listing_of(ctx.gateway_url, key))
     base = setup.base_image or ctx.base_image
     current = recipe.current(conn, req.org_id, provider.name, base)
+    start_image = current.image_ref if current else None
     if req.reason == "failed" and req.after_version is not None:
         so_far, failure = _version(conn, req.org_id, req.after_version), req.failure
         repos = sorted(so_far.read_at) if so_far else req.repos
+    elif req.reason == "asked":  # a person asked for it again: from the base, with nothing written
+        so_far, failure, repos, start_image = None, None, req.repos, None
     else:
         so_far, failure, repos = (_version(conn, req.org_id, current.version) if current else None), None, req.repos
     ctx.github.sync(req.org_id)
@@ -204,7 +208,7 @@ def run_one(ctx: Context, req: Request) -> str:
     written = recipe_agent.write(
         provider, base, harness_ref, [recipe_agent.Repo(r, mirrors.at(r)) for r in repos],
         model_id=model_id, gateway_url=ctx.gateway_url, key=key, tag=f"recipe:{req.org_id}/{req.id}",
-        labels={"tuneloop.dev/org": req.org_id}, current_image=current.image_ref if current else None,
+        labels={"tuneloop.dev/org": req.org_id}, current_image=start_image,
         so_far=so_far, failure=failure,
     )  # fmt: skip
     if written.error:

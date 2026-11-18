@@ -1,9 +1,8 @@
 # Sandbox images
 
 Status (2026-11-18): AL-284 (the harnesses as one image, mounted into each
-run) and AL-285 (Docker saves images with BuildKit, one at a time per
-engine) are built; of AL-283 (an image per organization, written by an
-agent), everything but the sandbox setup page is built
+run), AL-285 (Docker saves images with BuildKit, one at a time per engine)
+and AL-283 (an image per organization, written by an agent) are built
 ([Order of work](#order-of-work)).
 
 ## Why
@@ -392,7 +391,7 @@ the Mac (25 GB free at the start) and crashed the engine.
 2. **AL-285, the measurement.** Built 2026-11-18: Docker saves with BuildKit,
    one save at a time per engine
    ([Saving images on Docker](#saving-images-on-docker-al-285)).
-3. **AL-283, the org image**, in pieces (built 2026-11-18 but the page):
+3. **AL-283, the org image**, in pieces (built 2026-11-18):
    1. Rust without rust-docs, in `toolchain.rust`.
    2. Recipe versions (`sandbox_recipes`, migration 064).
    3. Building and checking a version, per provider (`recipe.py`).
@@ -401,4 +400,6 @@ the Mac (25 GB free at the start) and crashed the engine.
       (`recipe_job.py`); imports count by their repo bundles, so they needn't
       fill `sessions.repo`.
    6. Session snapshots from the org image and its scripts, and the key.
-   7. The sandbox setup page: view, edit, history, ask again. Not built.
+   7. The Session Replay tab's "Sandbox image" section: the version sessions
+      use, each repo's script with the agent's note and its check, the
+      Dockerfile, history; Edit (a new version), Write it again (`asked`).

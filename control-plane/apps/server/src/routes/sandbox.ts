@@ -17,6 +17,10 @@
  *   the store). Every save clears the mining service's last check, so it
  *   checks again.
  * - `DELETE /api/sandbox`: forget it, and revoke its Mining key.
+ * - `GET /api/sandbox/recipe`: the organization's sandbox recipe (docs/sandbox-images.md, AL-283): the version
+ *   sessions use, the latest, the history, and what the recipe agent is doing. `POST /api/sandbox/recipe`: save
+ *   an edit of the Dockerfile and scripts, a new version queued to build. `POST /api/sandbox/recipe/again`: ask
+ *   the agent to write it again (`recipe.ts` in the store).
  *
  * Owners and admins only (`canEditConfig`), as GitHub is: a member's request
  * is a 403, and another organization's setup is never in reach, since every
@@ -26,8 +30,12 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { MasterKey } from '@tuneloop/cp-config'
 import {
+  RecipeRefused,
   SANDBOX_PROVIDERS,
   SandboxRefused,
+  askSandboxRecipeAgain,
+  sandboxRecipe,
+  saveSandboxRecipe,
   canEditConfig,
   deleteSandboxSetup,
   miningModels,
@@ -150,5 +158,42 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
     return reply.send({ deleted: await deleteSandboxSetup(deps.db, v.orgId) })
+  })
+
+  const recipeSchema = z.object({
+    dockerfile: z.string({ required_error: 'the Dockerfile' }).min(1, 'the Dockerfile'),
+    installs: z.record(z.string()).default({}),
+  })
+
+  app.get('/api/sandbox/recipe', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    return reply.send(await sandboxRecipe(deps.db, v.orgId, deps.defaultBaseImage))
+  })
+
+  app.post('/api/sandbox/recipe', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    const body = parseOr400(recipeSchema, request.body, reply)
+    if (!body) return
+    try {
+      return reply.send(
+        await saveSandboxRecipe(deps.db, v.orgId, { ...body, savedBy: v.userId }, deps.defaultBaseImage),
+      )
+    } catch (error) {
+      if (!(error instanceof RecipeRefused)) throw error
+      return reply.code(error.status).send({ error: error.message })
+    }
+  })
+
+  app.post('/api/sandbox/recipe/again', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    try {
+      return reply.send(await askSandboxRecipeAgain(deps.db, v.orgId, deps.defaultBaseImage))
+    } catch (error) {
+      if (!(error instanceof RecipeRefused)) throw error
+      return reply.code(error.status).send({ error: error.message })
+    }
   })
 }

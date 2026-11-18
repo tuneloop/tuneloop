@@ -190,3 +190,19 @@ def test_an_agents_version_that_fails_its_build_goes_back_to_it_until_its_rounds
     assert r.version == person
     recipe.finish(conn, r, recipe.Outcome(None, {}, "it failed"))
     assert not recipe_job.after_build(conn, r), "a person's version that fails is the person's to fix"
+
+
+def test_a_person_asking_again_has_the_agent_write_it_from_the_start(conn, tmp_path, monkeypatch):  # noqa: F811
+    org(conn, "o1")
+    v = recipe.save(
+        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\nRUN true\n", installs={"acme/web": "npm ci\n"},
+        read_at={"acme/web": "a" * 40}, written_by="agent", provider="docker", base_image="base:1",
+    )  # fmt: skip
+    conn.execute("update sandbox_recipes set status = 'ready', image_ref = 'sha256:v1' where version = %s", (v,))
+    recipe_job.request(conn, "o1", "asked", ["acme/web"])
+    written = recipe_agent.Written("ARG BASE\nFROM ${BASE}\n", {"acme/web": "pnpm i\n"}, {"acme/web": "b" * 40}, {})
+    _, asked = agent_run(conn, tmp_path, monkeypatch, written)
+    assert asked["current_image"] is None and asked["so_far"] is None, "from the base, with nothing written"
+    assert asked["repos"] == ["acme/web"]
+    installs = conn.execute("select installs from sandbox_recipes where version = 2").fetchone()[0]
+    assert installs == {"acme/web": "pnpm i\n"}
