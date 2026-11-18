@@ -17,7 +17,8 @@ A claimed study works a few sessions at a time:
           queued at once
   stop    once every session given by hand is labelled and it has the random
           ones it wants, handing back the rest of the batch, or when its range
-          runs out
+          runs out; then queue every run a kept session lacks, which a config
+          added to the study since (AL-286) has none of
 
 A session's touched turns over its turns is its exposure, kept on its row.
 """
@@ -141,6 +142,8 @@ def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Coun
                 return f"{name}: lost its lease"
             kept += dropped is None and not p.chosen
     db.unpick(conn, st)
+    if not db.queue_missing(conn, st, prep.VERSION, grade.VERSION):
+        return f"{name}: lost its lease"
     if not db.finish_picking(conn, st):
         return f"{name}: lost its lease"
     given = db.kept_count(conn, st, chosen=True)

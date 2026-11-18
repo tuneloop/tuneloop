@@ -383,3 +383,23 @@ def test_a_candidate_of_one_model_is_compared_with_the_base_routing_turn_by_turn
     picked(conn, db.claim_study(conn), label, resolver())
     assert label.asked[0][2] == ["base1"]
     assert kept_rows(conn) == [("s-a", True, None, None, 2, 1), ("s-b", False, "untouched", None, 1, 0)]
+
+
+def test_picking_again_queues_the_runs_of_a_config_added_since_and_runs_on(conn):  # noqa: F811
+    """AL-286: a config added to a study whose sessions are kept sends it back to picking, which has no session to
+    pick and queues the new config's run of each kept one."""
+    org(conn)
+    study(conn, wanted=1)
+    session(conn, "o1", "s-a")
+    picked(conn, db.claim_study(conn), Labeller({"s-a": TOUCHED}), resolver())
+    conn.execute(
+        "insert into study_configs (org_id, study_id, id, role, model, identity, label, position) "
+        "values ('o1', 'std_1', 'std_1-h', 'candidate', 'haiku', 'model:haiku', 'haiku', 2)"
+    )
+    conn.execute("update studies set status = 'selecting', claimed_at = null, attempts = 0 where id = 'std_1'")
+    label = Labeller({})
+    picked(conn, db.claim_study(conn), label, resolver())
+    assert label.asked == []
+    runs = conn.execute("select config_id, status from study_runs order by config_id").fetchall()
+    assert runs == [("std_1-b", "queued"), ("std_1-c", "queued"), ("std_1-h", "queued")]
+    assert conn.execute("select status from studies").fetchone() == ("running",)
