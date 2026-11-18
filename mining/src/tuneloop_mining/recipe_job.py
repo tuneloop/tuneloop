@@ -1,6 +1,6 @@
 """When the recipe agent runs, and what comes of a run (docs/sandbox-images.md, AL-283). On the mining worker's
 thread of its own (`keep_writing`), so a run that takes most of an hour holds no prep's thread, and off a study's
-path: a prep waits only for a version already written and being built (`recipe.building`), never for the agent.
+path: a prep never waits for the agent or a version's build, and uses whichever version is ready when it runs.
 
   due          the repos an organization's sessions started in (captured: `sessions.repo`, once its mirror has it;
                imported: each repo an import sent, once taken into its mirror) that no request has asked for and no

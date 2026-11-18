@@ -186,12 +186,11 @@ commits.
 way finishes; if the set changed meanwhile, the next pass asks for the rest.
 
 **Off a study's path.** The agent runs on its own thread, never a prep's, and
-a prep never waits for it: until the agent has saved a version, preps go ahead
-on today's rules. A prep waits only for a saved version that is being built
-and checked and has a script for its start repo, since one build installs the
-toolchains once where every session's snapshot would otherwise install them
-itself. A prep whose repo's version failed goes ahead on the last good image,
-with today's rules for the repo the image lacks.
+nothing on a study's path waits for it or for a version's build (the user's
+call, 2026-11-18): a prep uses the latest version that is ready when it runs,
+and with none, the base image and today's rules. A first study then runs at
+today's speed; the org image speeds up the preps after it. A session already
+prepped keeps its prep, made on the rules, for every study that runs it.
 
 **A rebuild costs lazily.** The org image's reference is part of each session
 snapshot's key, but a study already prepped keeps its snapshots; a session

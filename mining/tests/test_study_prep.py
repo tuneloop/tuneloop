@@ -985,15 +985,23 @@ def _start_of(conn, root, commit):
     return start, image.tips_at(start.mirror, started)
 
 
-def test_a_prep_waits_while_a_version_for_its_repo_is_being_built(conn, mirrors, tmp_path):  # noqa: F811
+def test_a_prep_never_waits_for_a_version_being_built(conn, mirrors, tmp_path):  # noqa: F811
+    """The user's call (2026-11-18): nothing on a study's path waits for the sandbox recipe. A prep goes ahead on the
+    last ready version, or on the base image with the rules, while a newer one is built."""
     root, commit = mirrors
     kept_in_a_study(conn, commit, talked(commit))
     with_recipe(conn, "running")
-    box = Recorded()
-    line = prep_one(conn, root, tmp_path, box)
-    assert "waiting" in line, line
-    assert box.commands == [] and box.snapshots == 0, "no snapshot made on the base image meanwhile"
-    assert conn.execute("select status, attempts from session_prep").fetchone() == ("queued", 0)
+    box, started = Recorded(), []
+    Starting.started = started
+    job = study_db.claim_prep(conn, prep.VERSION)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1", gateway_url="http://gw")
+    line = worker.prep_one(
+        conn, job, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), ConfigKey.from_hex(KEY_HEX),
+        provider_of=lambda setup, key: Starting(box), model_of=lambda s, k, st: ScriptedModel(NO_DECISIONS),
+    )  # fmt: skip
+    assert "ok" in line, line
+    assert started[0] == "base:1" and box.snapshots == 1
+    assert not any("make deps" in c for c in box.commands), "the rules' installs: the version isn't ready"
 
 
 def test_a_prep_goes_ahead_on_the_base_image_when_its_repos_version_failed(conn, mirrors, tmp_path):  # noqa: F811

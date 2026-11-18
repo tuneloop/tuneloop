@@ -363,11 +363,9 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         setup = db.setup(conn, job.org_id)
         provider = provider_of(setup, key)
         base = (setup.base_image if setup else None) or settings.base_image
-        # The organization's own image and install scripts, from its sandbox recipe (AL-283), when one is ready.
+        # The organization's own image and install scripts, from its sandbox recipe (AL-283), when one is ready. Never
+        # waited for (the user's call, 2026-11-18): a newer version being built is used by the preps after it.
         made_from = recipe.current(conn, job.org_id, setup.provider, base)
-        if recipe.building(conn, job.org_id, setup.provider, base, start.repo, made_from.version if made_from else 0):
-            study_db.release_prep(conn, job, "waiting for the organization's sandbox image, which is being built")
-            return f"{name}: waiting for the organization's sandbox image"
         repos = {start.repo, *(o.repo for o in elsewhere.checkouts)}
         scripts = {r: s for r, s in (made_from.installs if made_from else {}).items() if r in repos}
         base = made_from.image_ref if made_from else base
