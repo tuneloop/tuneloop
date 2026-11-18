@@ -1,6 +1,6 @@
 /**
- * A side of task replay's comparisons is a model in a harness, keyed
- * `<harness>/<model>`: how one is named, its colour, and the chart's pure parts
+ * A side of a comparison, keyed `<harness>/<model>` or by a study's config:
+ * how one is named, its colour, and the chart's pure parts
  * (the Pareto frontier, label placement). Enterprise's `replay/pareto.ts` and
  * `fmt.ts`, for sides rather than models.
  */

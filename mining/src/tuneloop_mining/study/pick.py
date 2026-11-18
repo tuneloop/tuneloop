@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .. import mine
+from .. import labels
 from ..start import StartError
 from . import db, grade, prep
 
@@ -70,19 +70,19 @@ def touch(
     return Touch(len(routes), hit)
 
 
-def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve, count: Count) -> str:
+def pick_one(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Count) -> str:
     """Pick a claimed study's sessions until it has them or its range runs
     out. A log line.
 
     An organization that can't be labelled fails the study: no retry changes
     that. Any other failure (a labelling crash or timeout, GitHub down while a
     start is placed) is the study's, never the worker's: it is handed back for
-    another attempt, as a dataset is, and failed with the reason once its
+    another attempt, and failed with the reason once its
     attempts are spent. Sessions labelled before it stay as they were."""
     name = f"study {st.org_id} {st.id}"
     try:
         return _pick(conn, st, label, resolve, count, name)
-    except mine.Refused as e:
+    except labels.Refused as e:
         db.fail_study(conn, st, f"its sessions can't be labelled: {e}")
         return f"{name}: failed ({e})"
     except Exception as e:  # noqa: BLE001 - one study's failure, not the end of the worker's thread
@@ -94,7 +94,7 @@ def pick_one(conn, st: db.Study, label: mine.Label, resolve: Resolve, count: Cou
         return f"{name}: handed back for another attempt ({why})"
 
 
-def _pick(conn, st: db.Study, label: mine.Label, resolve: Resolve, count: Count, name: str) -> str:
+def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Count, name: str) -> str:
     baseline: Side
     if st.baseline_model:
         baseline, drafts = [st.baseline_model], st.candidates

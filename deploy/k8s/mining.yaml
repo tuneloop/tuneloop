@@ -1,9 +1,9 @@
-# The mining service (`mining/`, docs/session-analytics.md, E5 and E7): each
-# dataset the control plane queues labelled with the organization's own
-# classifier (`router labels`, which reads request bodies from the blob store
-# and asks the classifier on its sealed credential) and segmented into tasks;
-# then each task snapshotted in a sandbox, drafted, verified and frozen, asking
-# the organization's mining model through the gateway.
+# The mining service (`mining/`, docs/studies.md): each study's sessions
+# labelled with the organization's own classifier (`router labels`, which
+# reads request bodies from the blob store and asks the classifier on its
+# sealed credential) and routed by its drafts; then each kept session
+# snapshotted in a sandbox, drafted, its reference replayed and its decisions
+# listed, asking the organization's mining model through the gateway.
 #
 # Built and rolled by deploy.sh, after the gateway, and only while it holds
 # no claims. Its one-time setup (the image's repository, the `mining`
@@ -11,8 +11,8 @@
 # SANDBOXES.md and sandboxes.yaml on top. On Modal, neither.
 #
 # One replica, running `--parallel` claims at once, within each
-# organization's cap. Its claims would let more run (a dataset or a snapshot
-# row is its own claim, with a lease, and `router labels` takes turns per
+# organization's cap. Its claims would let more run (a study or a session
+# prep row is its own claim, with a lease, and `router labels` takes turns per
 # organization), but the repo mirrors are on one volume, which attaches to
 # one node, and two pods syncing into the same mirror aren't locked against
 # each other. Its threads share them: `GitHub.sync` holds a lock.

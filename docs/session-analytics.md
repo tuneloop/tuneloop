@@ -620,6 +620,8 @@ sandboxes (decided 2026-10-30).
 
 ### E7 — Task Replay
 
+**Removed (2026-11-17).** The Benchmarks tab, its datasets and task mining, and task replay runs were removed in favour of studies, now the Session Replay tab ([studies.md](studies.md)). No tables were dropped.
+
 Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 
 - **Mining stages become jobs.** Their `tr_*` tables, created ad hoc in

@@ -15,10 +15,9 @@ import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Keys } from '@/pages/Keys'
 import { Gateway } from '@/pages/Gateway'
 import { Import } from '@/pages/Import'
-import { Benchmarks } from '@/pages/Benchmarks'
-import { BenchmarksV2 } from '@/pages/BenchmarksV2'
 import { GithubInstalled } from '@/pages/GithubInstalled'
 import { GithubSetup } from '@/pages/GithubSetup'
+import { SessionReplay } from '@/pages/SessionReplay'
 import { Sessions } from '@/pages/Sessions'
 import { Settings } from '@/pages/Settings'
 import { Usage } from '@/pages/Usage'
@@ -35,11 +34,10 @@ const TABS = [
   { path: '/sessions', label: 'Sessions' },
   // Sessions from a developer's machine, for a deployment the gateway hasn't seen them through.
   { path: '/import', label: 'Import' },
-  // Owners and admins only, as the server decides: a dataset is mined from
-  // everyone's sessions.
-  { path: '/benchmarks', label: 'Benchmarks', admins: true },
   // Studies (docs/studies.md): a rule's candidates run over whole sessions.
-  { path: '/benchmarks-v2', label: 'Benchmarks V2', admins: true },
+  // Owners and admins only, as the server decides: a study replays everyone's
+  // sessions.
+  { path: '/session-replay', label: 'Session Replay', admins: true },
   { path: '/keys', label: 'Keys' },
   { path: '/settings', label: 'Settings' },
 ]
@@ -143,10 +141,8 @@ export function App() {
           <Sessions />
         ) : tab === '/import' ? (
           <Import canStudy={me.user.role !== 'member'} />
-        ) : tab === '/benchmarks' ? (
-          <Benchmarks />
-        ) : tab === '/benchmarks-v2' ? (
-          <BenchmarksV2 />
+        ) : tab === '/session-replay' ? (
+          <SessionReplay />
         ) : tab === '/keys' ? (
           <Keys />
         ) : (

@@ -1,18 +1,14 @@
 /**
- * What the Benchmarks pages share: a page's header (where it sits, its name,
- * chips and facts, its actions) and the row of links to its sections, a
- * section, a task type's chip, and how dates and money read. Enterprise's
- * `replay/head.ts`, `crumbs.ts` and `fmt.ts`, in the control plane's look.
+ * What the Session Replay pages share: a page's header (where it sits, its
+ * name, chips and facts, its actions) and the row of links to its sections, a
+ * section, and how dates and money read. Enterprise's `replay/head.ts`,
+ * `crumbs.ts` and `fmt.ts`, in the control plane's look.
  */
-import { ApiError, type DatasetStatus } from '@/lib/api'
-import { Badge } from '@/components/ui/misc'
+import { ApiError } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
-/** How often a page whose dataset is still being made is read again. */
+/** How often a page whose study is still running is read again. */
 export const POLL_MS = 4000
-
-/** Candidates mined per task asked for, in a dataset's first round (mining/src/tuneloop_mining/mine.py). */
-export const OVERSAMPLE = 2.5
 
 /**
  * A failure worth trying again: the server unreachable or failing, as across a
@@ -26,57 +22,22 @@ export function Reconnecting() {
   return <span className="text-[12px] italic text-muted-fg">reconnecting…</span>
 }
 
-export function StatusBadge({ status }: { status: DatasetStatus }) {
-  const tone = { queued: 'muted', running: 'warn', ready: 'warn', done: 'primary', failed: 'danger' } as const
-  return <Badge tone={tone[status]}>{status}</Badge>
-}
-
-/** Task types in display order, with a short name and a colour (enterprise's). */
-const TYPES: ReadonlyArray<[string, string, string]> = [
-  ['coding:explore', 'Explore', '#0f7a55'],
-  ['coding:plan', 'Plan', '#3b6ea5'],
-  ['coding:implement', 'Implement', '#bf6a2e'],
-  ['coding:debug', 'Debug', '#9a4a3a'],
-  ['coding:review', 'Review', '#8a5fb0'],
-  ['coding:testing', 'Testing', '#3f9a8c'],
-  ['writing:doc', 'Doc', '#a24f63'],
-  ['writing:email', 'Email', '#c99a3f'],
-  ['writing:summary', 'Summary', '#6f7b3d'],
-  ['strategy', 'Strategy', '#5a6b8a'],
-  ['model_training', 'Model training', '#7a6f5a'],
-  ['other', 'Other', '#8a857a'],
+/** Task types, with a short name (enterprise's). */
+const TYPES: ReadonlyArray<[string, string]> = [
+  ['coding:explore', 'Explore'],
+  ['coding:plan', 'Plan'],
+  ['coding:implement', 'Implement'],
+  ['coding:debug', 'Debug'],
+  ['coding:review', 'Review'],
+  ['coding:testing', 'Testing'],
+  ['writing:doc', 'Doc'],
+  ['writing:email', 'Email'],
+  ['writing:summary', 'Summary'],
+  ['strategy', 'Strategy'],
+  ['model_training', 'Model training'],
+  ['other', 'Other'],
 ]
-/** Complexity levels, least first. */
-export const COMPLEXITY = ['trivial', 'routine', 'substantial', 'open-ended']
-
 export const typeName = (type: string) => TYPES.find((t) => t[0] === type)?.[1] ?? type
-export const typeColor = (type: string) => TYPES.find((t) => t[0] === type)?.[2] ?? '#98a2b3'
-/** Types in display order: the known ones first, then the organization's own, by name. */
-export const typeOrder = (a: string, b: string) => {
-  const i = (t: string) => {
-    const at = TYPES.findIndex((x) => x[0] === t)
-    return at < 0 ? TYPES.length : at
-  }
-  return i(a) - i(b) || a.localeCompare(b)
-}
-export const complexityOrder = (a: string, b: string) => {
-  const i = (c: string) => (COMPLEXITY.includes(c) ? COMPLEXITY.indexOf(c) : COMPLEXITY.length)
-  return i(a) - i(b) || a.localeCompare(b)
-}
-
-export function TypeDot({ type }: { type: string }) {
-  return <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: typeColor(type) }} />
-}
-
-/** A task type's chip, in its colour. */
-export function TypeChip({ type }: { type: string }) {
-  return (
-    <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-surface px-2 py-px text-[12px]">
-      <TypeDot type={type} />
-      {typeName(type)}
-    </span>
-  )
-}
 
 /** A plain chip: a complexity, a kind. */
 export function Tag({ children, className }: { children: React.ReactNode; className?: string }) {
@@ -99,7 +60,7 @@ export function day(iso: string | null | undefined): string {
 }
 
 /**
- * When a dataset's sessions started, in words. `until` is exclusive, so the
+ * When a study's sessions started, in words. `until` is exclusive, so the
  * last day named is the one before it.
  */
 export function rangeText(since: string | null, until: string | null): string {
@@ -108,21 +69,6 @@ export function rangeText(since: string | null, until: string | null): string {
   if (since) return `sessions from ${day(since)}`
   if (until) return `sessions to ${last}`
   return 'sessions from any time'
-}
-
-/** A dataset's filters, a chip per signal: "type: Plan, Debug". */
-export function FilterChips({ filters }: { filters: Record<string, string[]> | null }) {
-  if (!filters) return null
-  return (
-    <>
-      {Object.entries(filters).map(([name, values]) => (
-        <Tag key={name} className="border-primary bg-tint-success text-primary">
-          {name === 'task_type' ? 'type' : name.replace(/_/g, ' ')}:{' '}
-          {(name === 'task_type' ? values.map(typeName) : values).join(', ')}
-        </Tag>
-      ))}
-    </>
-  )
 }
 
 export const money = (x: number) => (x > 0 && x < 0.01 ? '<$0.01' : `$${x.toFixed(2)}`)

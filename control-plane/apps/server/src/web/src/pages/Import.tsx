@@ -76,7 +76,7 @@ function StudyThem() {
       <CardBody>
         {error ? <Alert>{error.message}</Alert> : null}
         <div className="flex flex-wrap items-center gap-3">
-          <Button type="button" disabled={!count?.n} onClick={() => navigate('/benchmarks-v2?new=imported')}>
+          <Button type="button" disabled={!count?.n} onClick={() => navigate('/session-replay?new=imported')}>
             New study of my imported sessions
           </Button>
           <span className="text-[13px] text-muted-fg">

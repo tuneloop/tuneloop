@@ -1,20 +1,9 @@
-"""A task spec: the one shape drafting's stages read and write
-(docs/session-analytics.md, E7). Enterprise's `mine/spec.py`, ported.
+"""A task spec: the one shape `draft.draft` writes (docs/session-analytics.md,
+E7), which a study's prep builds its session's halves from (`freeze.halves`).
+Enterprise's `mine/spec.py`, ported.
 
-A draft is a spec version in `tr_task_drafts`. Each stage reads a task's
-latest version and writes the next: `draft` (rules: input, prefix, replay
-script, captured calls, the reference's material), `curated` (a text
-reference, written by the organization's mining model) and `fixed` (what the
-verifier asked to change, `fix.py`). Verify judges a version by its content
-hash, and freeze takes only one that passed.
-
-Enterprise's workspace is not here: a task starts from its snapshot
-(`tr_snapshots`, `source.snapshot`), which holds its checkout, its starting
-state and a code task's reference.
-
-`load_spec` rebuilds a spec from JSON and fails on a missing or unknown field,
-so a stage that drifts from the shape fails where it reads, not three stages
-later.
+Enterprise's workspace is not here: a session starts from its snapshot
+(`source.snapshot`), which holds its checkout and its starting state.
 """
 
 from __future__ import annotations
@@ -22,8 +11,6 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-import types
-import typing
 from dataclasses import dataclass
 
 SPEC_VERSION = 1
@@ -141,35 +128,3 @@ class TaskSpec:
         d = self.to_dict()
         d.pop("provenance")
         return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
-
-
-def load(cls, data):
-    """A dataclass tree from JSON, failing on a missing or unknown field."""
-    if dataclasses.is_dataclass(cls):
-        hints = typing.get_type_hints(cls)
-        names = {f.name for f in dataclasses.fields(cls)}
-        unknown = set(data) - names
-        if unknown:
-            raise ValueError(f"{cls.__name__}: unknown fields {sorted(unknown)}")
-        kwargs = {}
-        for f in dataclasses.fields(cls):
-            if f.name in data:
-                kwargs[f.name] = load(hints[f.name], data[f.name])
-            elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
-                raise ValueError(f"{cls.__name__}: missing field {f.name}")
-        return cls(**kwargs)
-    origin, args = typing.get_origin(cls), typing.get_args(cls)
-    if origin is list:
-        return [load(args[0], x) for x in data]
-    if origin in (typing.Union, types.UnionType):
-        if data is None:
-            return None
-        inner = [a for a in args if a is not type(None)]
-        return load(inner[0], data) if len(inner) == 1 else data
-    return data
-
-
-def load_spec(data: dict) -> TaskSpec:
-    if data.get("spec_version") != SPEC_VERSION:
-        raise ValueError(f"spec_version {data.get('spec_version')} is not {SPEC_VERSION}")
-    return load(TaskSpec, data)

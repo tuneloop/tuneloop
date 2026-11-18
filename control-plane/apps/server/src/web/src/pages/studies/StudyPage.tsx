@@ -2,8 +2,7 @@
  * One study: what it is (its rule, baseline and range), how far it has got
  * (sessions picked of wanted, runs done, comparisons judged, spend against
  * the estimate), its results once rated (each candidate against the
- * baseline, quality against cost, the leaderboard, as a dataset's page has
- * them), its configs, and the sessions it kept with their references' flags
+ * baseline, quality against cost, the leaderboard), its configs, and the sessions it kept with their references' flags
  * and each config's run and score, marked when it reuses an earlier study's
  * run of the session. A session opens its page, and a run's cell its run's.
  * Read again while it is picking, running or judging.
@@ -108,7 +107,7 @@ export function StudyPage({
   return (
     <div className="flex flex-col gap-6">
       <PageHead
-        trail={[{ label: 'Benchmarks V2', go: onBack }]}
+        trail={[{ label: 'Session Replay', go: onBack }]}
         title={study.label}
         chips={
           <>

@@ -6,7 +6,7 @@ import pytest
 
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_study_db import org, session, study
-from tuneloop_mining import mine
+from tuneloop_mining import labels
 from tuneloop_mining.start import StartError
 from tuneloop_mining.study import db, pick, prep
 
@@ -70,16 +70,10 @@ class Labeller:
     def __call__(self, org_id, sessions, drafts=()):
         self.asked.append((org_id, list(sessions), list(drafts)))
         if self.refused:
-            raise mine.Refused(self.refused)
+            raise labels.Refused(self.refused)
         if self.error:
             raise self.error
-        return mine.Answer(
-            "fp",
-            {},
-            self.spent,
-            {},
-            routes={s: self.routes[s] for s in sessions if s in self.routes},
-        )
+        return labels.Answer(self.spent, routes={s: self.routes[s] for s in sessions if s in self.routes})
 
 
 def no_count(org_id, session_id):

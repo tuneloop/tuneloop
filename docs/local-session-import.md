@@ -785,8 +785,6 @@ Open in step 4:
 - LFS objects and submodules aren't sent; partial clones are left out.
 - Two machines' branches of one name: the first machine by id wins.
 - A bundle the worker gives up on is said only in its log.
-- Datasets (Benchmarks) still need the App: mining one from imports needs
-  `router labels` to read them first.
 
 ### Toward studies on imports
 
@@ -855,7 +853,7 @@ the onboarding path (piece 9).
   and the base routing, and says what is missing when the organization
   can't route.
 - **From the Import tab**, "New study of my imported sessions" opens New
-  study (`/benchmarks-v2?new=imported`) on the viewer's latest ten (the
+  study (`/session-replay?new=imported`) on the viewer's latest ten (the
   sessions list's hidden `imported=1`), none at random.
 
 Checked in a browser against a local control plane with the fake validator:

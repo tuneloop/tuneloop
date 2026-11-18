@@ -13,9 +13,9 @@ class Stop(Exception):
 def test_a_claim_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch):
     claims, sleeps = [], []
 
-    def claim(conn):
+    def claim(conn, prep_version, grade_version):
         claims.append(1)
-        return "cell"
+        return "run"
 
     def sleep(s):
         sleeps.append(s)
@@ -24,9 +24,8 @@ def test_a_claim_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatc
 
     monkeypatch.setattr(loop.mining_db, "connect", lambda url: None)
     monkeypatch.setattr(loop, "context", lambda *a: None)
-    monkeypatch.setattr(loop.db, "claim_cell", claim)
-    monkeypatch.setattr(loop, "replay_one", lambda ctx, c: "cell o c1: waiting (its harness layer is being made)")
-    monkeypatch.setattr(loop, "close", lambda conn: {})
+    monkeypatch.setattr(loop.study_db, "claim_run", claim)
+    monkeypatch.setattr(loop.study_run, "run_one", lambda ctx, c: "study run o r1: waiting (its harness layer is being made)")
     monkeypatch.setattr(loop.study_judging, "close", lambda conn, version: {})
     monkeypatch.setattr(loop.time, "sleep", sleep)
     monkeypatch.setattr(threading, "excepthook", lambda args: None)  # Stop ends the worker's thread

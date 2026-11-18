@@ -21,17 +21,12 @@ they made, and nothing that sums up the whole session. It goes to an agent as
 plain text, rendered and cut to that agent's budget where it is read.
 Everything large is a blob in the gateway's blob store, redacted.
 
-A task's id hashes its task, spec, snapshot and verifier version, so freezing
-again changes nothing, and a task fixed, drafted, snapshotted or judged again
-since freezes as a new row. A frozen task joins each ready dataset that holds
-it until the dataset has the tasks it asked for (`db.add_to_datasets`). A
-freezing made under older snapshot or verifier versions than the worker runs
-is never reused (migration 046): its task is mined again.
+A study's prep (`study/prep.py`) builds its session's halves here, over the
+spec drafted for its whole main thread, with no verification.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import asdict
 
@@ -43,12 +38,6 @@ from .spec import SPEC_VERSION, CapturedCall, TaskSpec
 VERSION = 3  # 2: a recorded call keeps the sources of the scripts it ran; 3: the tests the verifier ran
 INLINE = 4000  # a call's input up to this many characters stays in the row; a longer one is a blob
 _KEPT = ("sessionId", "source", "project", "startedAt", "git")  # what the document says that isn't a sum of it
-
-
-def task_id(task_key: str, spec_hash: str, snapshot_ref: str, verify_version: int) -> str:
-    return (
-        "tr-" + hashlib.sha256(f"{task_key}\n{spec_hash}\n{snapshot_ref}\n{verify_version}".encode()).hexdigest()[:12]
-    )
 
 
 def _ids(events: list[dict], kind: str, key: str) -> set:
@@ -194,7 +183,7 @@ def halves(
         "started": summary.get("started"),  # the checkouts' history stops here
     }
     findings = verification.get("findings") or {}
-    if "tests" in findings:  # the ones the verifier picked and ran (`verify_agent.run_tests`); none is none
+    if "tests" in findings:  # the ones a verifier picked and ran; none is none
         sandbox["tests"] = [
             {"workdir": t.get("workdir") or "", "command": t["command"], "why": t.get("why") or ""}
             for t in findings["tests"]
@@ -228,9 +217,3 @@ def halves(
         "frozen_by": f"freeze v{VERSION}",
     }
     return sandbox, host
-
-
-def title_of(spec: TaskSpec) -> str:
-    """The first line of the first message: a title when the model gives none."""
-    text = spec.input.text.strip()
-    return text.splitlines()[0][:120] if text else spec.task_type

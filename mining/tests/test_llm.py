@@ -107,11 +107,11 @@ def gateway():
     server.shutdown()
 
 
-def model(url, dataset="d1"):
-    return Model(url, "tl_sk_mining", "bedrock/claude-opus-5-5", dataset=dataset, backoff=0)
+def model(url):
+    return Model(url, "tl_sk_mining", "bedrock/claude-opus-5-5", backoff=0)
 
 
-def test_an_answer_is_the_tool_calls_input_asked_on_the_mining_key_for_the_dataset(gateway):
+def test_an_answer_is_the_tool_calls_input_asked_on_the_mining_key(gateway):
     url, replies, sent = gateway
     replies.append(stream(("thinking", "hmm"), ("text", "here"), ("tool", "answer", {"x": 3})))
     got = model(url).structured("sys", ["session", "", "files"], "the task", TOOL, effort="low", max_tokens=8000)
@@ -120,7 +120,6 @@ def test_an_answer_is_the_tool_calls_input_asked_on_the_mining_key_for_the_datas
     req = sent[0]
     assert req["path"] == "/v1/messages"
     assert req["headers"]["x-api-key"] == "tl_sk_mining"
-    assert req["headers"]["x-tuneloop-dataset"] == "d1"
     assert req["headers"]["x-tuneloop-synthetic"] == "mining", "mining's own sessions are no developer's"
     assert req["headers"]["anthropic-version"] == "2023-06-01"
     body = req["body"]
@@ -271,15 +270,6 @@ def test_the_environment_agent_rides_out_an_overload_rather_than_refusing_the_ca
     assert (out["decision"], out["stdout"]) == ("respond", "rows")
 
 
-def test_the_setup_check_asks_once_with_no_dataset(gateway):
-    url, replies, sent = gateway
-    replies.append(stream(("text", "OK"), stop="end_turn"))
-    model(url, dataset=None).ping()
-    assert "x-tuneloop-dataset" not in sent[0]["headers"]
-    assert sent[0]["headers"]["x-tuneloop-synthetic"] == "mining"
-    assert sent[0]["body"]["max_tokens"] <= 16
-
-
 def test_text_beyond_ascii_comes_through_whole(gateway):
     url, replies, _ = gateway
     said = "café — 日本語 · naïve"
@@ -287,48 +277,12 @@ def test_text_beyond_ascii_comes_through_whole(gateway):
     assert model(url).structured("sys", [], "p", TOOL).data == {"x": said}
 
 
-BASH = {
-    "name": "bash",
-    "description": "d",
-    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
-}
-
-
-def test_a_conversation_turn_comes_back_whole_to_be_sent_back(gateway):
-    """An agent's loop passes each reply back as it came: thinking with its
-    signature, or the next request is refused."""
+def test_the_setup_check_asks_once_with_a_small_call(gateway):
     url, replies, sent = gateway
-    replies.append(
-        stream(("thinking", "look first", "sig-1"), ("text", "checking"), ("tool", "bash", {"command": "ls"}))
-    )
-    messages = [{"role": "user", "content": [{"type": "text", "text": "verify it"}]}]
-    reply = model(url).converse("sys", messages, [BASH], effort="high", max_tokens=4000)
-    assert reply.stop_reason == "tool_use"
-    assert reply.blocks == [
-        {"type": "thinking", "thinking": "look first", "signature": "sig-1"},
-        {"type": "text", "text": "checking"},
-        {"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "ls"}},
-    ]
-    body = sent[0]["body"]
-    assert (body["messages"], body["tools"], body["tool_choice"], body["output_config"]) == (
-        messages,
-        [BASH],
-        {"type": "auto"},
-        {"effort": "high"},
-    )
-    assert sent[0]["headers"]["x-tuneloop-dataset"] == "d1"
-
-
-def test_a_conversation_turn_refused_or_without_effort_is_handled_as_a_structured_one(gateway):
-    url, replies, sent = gateway
-    replies += [refused("output_config.effort: not supported by this model"), stream(("text", "ok"), stop="end_turn")]
-    assert model(url).converse("sys", [{"role": "user", "content": "x"}], [BASH]).blocks == [
-        {"type": "text", "text": "ok"}
-    ]
-    assert "output_config" not in sent[1]["body"]
-    replies.append(stream(("text", "no"), stop="refusal"))
-    with pytest.raises(ModelError, match="declined"):
-        model(url).converse("sys", [{"role": "user", "content": "x"}], [BASH])
+    replies.append(stream(("text", "OK"), stop="end_turn"))
+    model(url).ping()
+    assert sent[0]["headers"]["x-tuneloop-synthetic"] == "mining"
+    assert sent[0]["body"]["max_tokens"] <= 16
 
 
 def test_a_replay_call_carries_its_own_headers_and_they_never_replace_the_key(gateway):
@@ -346,7 +300,6 @@ def test_a_replay_call_carries_its_own_headers_and_they_never_replace_the_key(ga
     assert headers["x-tuneloop-synthetic"] == "replay"
     assert headers["x-tuneloop-replay-cell"] == "cell_1/grader"
     assert headers["x-api-key"] == "tl_sk_mining"
-    assert "x-tuneloop-dataset" not in headers
 
 
 def ttls(body):
@@ -364,12 +317,9 @@ def test_the_system_prompt_lives_an_hour_so_no_hour_long_entry_follows_a_shorter
     system prompt sits before every context block, so it lives an hour too."""
     url, replies, sent = gateway
     replies += [stream(("tool", "answer", {"x": 1})) for _ in range(2)]
-    replies.append(stream(("text", "ok"), stop="end_turn"))
     model(url).structured("sys", ["a", "b", "c", "d"], "p", TOOL, marks=[0, 2, 3], hour=frozenset({0, 2}))
     model(url).structured("sys", ["a", "b"], "p", TOOL)
-    turn = [{"role": "user", "content": [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]}]
-    model(url).converse("sys", turn, [BASH])
-    assert [ttls(r["body"]) for r in sent] == [["1h", "1h", "1h", "5m"], ["1h", "5m", "5m"], ["1h", "5m"]]
+    assert [ttls(r["body"]) for r in sent] == [["1h", "1h", "1h", "5m"], ["1h", "5m", "5m"]]
     assert all(r["body"]["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"} for r in sent)
 
 

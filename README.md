@@ -41,7 +41,7 @@ Then open <http://localhost:4400> and go through the UI in this order:
 2. **Gateway:** add a provider with an API key and pick its models, then
    **Publish**. Studies spend on it, so it has to be one billed per token,
    not a subscription.
-3. **Benchmarks V2 → Sandboxes:** choose Docker, and the mining model,
+3. **Session Replay → Sandboxes:** choose Docker, and the mining model,
    which preps sessions and grades and judges runs. Saving mints the key it
    is asked with.
 4. **Import:** run the command it gives you on this machine. It sends your

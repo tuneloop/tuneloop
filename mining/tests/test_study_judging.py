@@ -9,10 +9,10 @@ import json
 import psycopg
 import pytest
 
-from test_replay_cell import URL, Blobs, conn  # noqa: F401  (conn: the schema fixture)
-from test_replay_judging import Judge, JudgeSandbox, captured
+from test_replay_cell import URL, Blobs, Relay, conn  # noqa: F401  (conn: the schema fixture)
 from tuneloop_mining.replay import attachments, pairwise
-from tuneloop_mining.sandbox.base import Exec
+from tuneloop_mining.replay import cell as cell_mod
+from tuneloop_mining.sandbox.base import Exec, Recorded
 from tuneloop_mining.study import db, judge, judging, prep
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -21,6 +21,17 @@ HOME = "/Users/dev/app"
 PATCH = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
 OTHER = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n"
 DECISIONS = [{"id": "D1", "turn": 1, "decided": "x is 2", "made": "unprompted"}]
+
+
+def captured(conn, rid: str, part: str, cost: float) -> None:
+    """One call in the gateway's capture, tagged `part` and priced at `cost`."""
+    conn.execute(
+        "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+        "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+        "cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
+        "'gateway', 1, 1, %s, %s)",
+        (rid, cost, json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})),
+    )
 
 
 def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1", "s2")):
@@ -282,30 +293,50 @@ def test_a_run_a_study_reuses_is_judged_against_its_own_candidate_and_rated_in_i
     assert combined["std_2-b"]["score"] == pytest.approx(0.9), "the reused run's own grade"
 
 
-class SessionJudge(Judge):
-    """The judge's fakes, answering with the session pair rubric's criteria."""
+class SessionJudge:
+    """The judge's fakes: a sandbox whose Claude Code answers with the session pair rubric's criteria, its calls
+    through the relay."""
+
+    def __init__(self):
+        self.parts, self.relay, self.started = [], None, []
 
     def context(self, conn, blobs):
-        ctx = super().context(conn, blobs)
-        ctx.listing_of = lambda u, k: {m: {"id": m} for m in JUDGES}
-        provider = ctx.provider_of(None)
         test = self
 
         class Provider:
             name = "docker"
 
             def start(self, image, *, network=False, limits=None, labels=None):
-                if network:
-                    return provider.start(image, network=network, limits=limits, labels=labels)
-                sb = SessionSandbox(test)
+                sb = (
+                    Recorded(answers=[("claude --version", Exec(0, "2.1.318", ""))])
+                    if network
+                    else SessionSandbox(test)
+                )
                 test.started.append((image, network, labels, sb))
                 return sb
 
-        ctx.provider_of = lambda s: Provider()
-        return ctx
+        def open_relay(sb, url, key, tag, environment):
+            test.relay = Relay(test, tag, environment, key)
+            return test.relay
+
+        return cell_mod.Context(
+            conn=conn,
+            blobs=blobs,
+            gateway_url="http://gateway",
+            provider_of=lambda s: Provider(),
+            mining_key_of=lambda s: "tl_sk_mining",
+            document_of=lambda o, s: None,
+            open_relay=open_relay,
+            listing_of=lambda u, k: {m: {"id": m} for m in JUDGES},
+            sleep=lambda s: None,
+        )
 
 
-class SessionSandbox(JudgeSandbox):
+class SessionSandbox(Recorded):
+    def __init__(self, test, **kw):
+        super().__init__(**kw)
+        self.test = test
+
     def exec(self, command, *, timeout, env=None):
         if "claude -p" in command:
             self.commands.append(command)

@@ -54,7 +54,7 @@ export interface ServerConfig {
   sandboxProviders: DeploymentSandboxProvider[]
   /**
    * The image sandboxes start from when an organization names none, shown on
-   * the Benchmarks tab: `SANDBOX_BASE_IMAGE`, the same variable the mining
+   * the Session Replay tab: `SANDBOX_BASE_IMAGE`, the same variable the mining
    * service starts them from, else ours (`DEFAULT_BASE_IMAGE`). It must be
    * public: an organization keeps a registry secret only for an image of its own.
    */

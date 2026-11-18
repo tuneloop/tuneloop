@@ -34,13 +34,13 @@ import { Reference } from './Reference'
 export function SessionPage({
   study: studyId,
   session: sessionId,
-  onBenchmarks,
+  onHome,
   onStudy,
   onRun,
 }: {
   study: string
   session: string
-  onBenchmarks: () => void
+  onHome: () => void
   onStudy: () => void
   onRun: (run: string) => void
 }) {
@@ -71,7 +71,7 @@ export function SessionPage({
     }
   }, [studyId])
 
-  const trail = [{ label: 'Benchmarks V2', go: onBenchmarks }, ...(study ? [{ label: study.label, go: onStudy }] : [])]
+  const trail = [{ label: 'Session Replay', go: onHome }, ...(study ? [{ label: study.label, go: onStudy }] : [])]
   const s = study?.sessions.find((x) => x.sessionId === sessionId)
   if (!study || !s) {
     return (

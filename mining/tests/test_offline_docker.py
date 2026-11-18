@@ -1,7 +1,6 @@
 """A session's own tools in a sandbox with no network, on the sandbox image itself (`-m docker`). A session snapshot's
 install runs with network, in the developer's home, and leaves there what the tools cached: the pnpm a repo pins, in
-corepack's cache under `~`. Offline, that pnpm still runs, in the developer's home and not in root's; a command that
-would download fails at once, where npm and pnpm used to retry for over a minute and run to the step's timeout.
+corepack's cache under `~`. Offline, that pnpm still runs; a command that would download fails at once, where npm and pnpm used to retry for over a minute and run to the step's timeout.
 
 Slow: the image runs under emulation on an arm64 host, and corepack downloads pnpm once. It runs with `--slow`,
 nightly in CI (`.github/workflows/nightly.yml`)."""
@@ -11,7 +10,7 @@ import json
 import pytest
 
 import sandbox_under_test as sut
-from tuneloop_mining import snapshot, verify_agent
+from tuneloop_mining import snapshot
 from tuneloop_mining.sandbox.base import Limits
 
 pytestmark = [pytest.mark.docker, pytest.mark.slow]
@@ -36,19 +35,6 @@ def cached():
         box.close()
     yield provider, ref
     sut.remove([ref])
-
-
-def test_the_verifier_finds_the_pnpm_the_install_cached(cached):
-    provider, ref = cached
-    box = provider.start(ref, network=False, labels={"tuneloop.dev/kind": "test"})
-    try:
-        box.exec(f"mkdir -p {verify_agent.HOME}", timeout=60)
-        mine = verify_agent._run(box, f"cd {APP} && pnpm --version", home=HOME)
-        assert "9.15.4" in mine and "[exit code 0]" in mine, mine
-        roots = verify_agent._run(box, f"cd {APP} && pnpm --version")
-        assert "[exit code 0]" not in roots, f"root's home has no pnpm cached; corepack goes for the network: {roots}"
-    finally:
-        box.close()
 
 
 NETWORK = [

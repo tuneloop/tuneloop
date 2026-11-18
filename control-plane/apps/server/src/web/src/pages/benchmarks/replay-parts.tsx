@@ -1,20 +1,17 @@
 /**
- * What the replay pages share: a run's replay as one timeline (each message
- * the user sent, what the candidate did, where the environment answered a
- * call, the simulated user's decision after each run), its changes, and its
- * agent runs and settings. A task replay's cell (`ResultPage`) and a study's
- * session run (`studies/RunPage`) are both a cell (`replay/cell.py`), kept
- * the same way and read through their own routes.
+ * A study's session run (`studies/RunPage`, a cell of `replay/cell.py`): its
+ * replay as one timeline (each message the user sent, what the candidate did,
+ * where the environment answered a call, the simulated user's decision after
+ * each run), its changes, and its settings.
  */
 import { useEffect, useRef, useState } from 'react'
 import type { Harness, SubagentInfo, TaskBlob, TranscriptTurn } from '@/lib/api'
 import { transcriptBlocks, wireBlocks, type TurnMarks } from '@/sessions/drawer'
 import { decisionHtml, envBadges, replayTimeline, type EnvEntry, type SimDecision } from '@/sessions/replay-timeline'
 import '@/sessions/sessions.css'
-import { cn } from '@/lib/utils'
 import { DiffView } from './DiffView'
-import { HARNESS_NAMES } from './RunDialog'
-import { TableCard, duration, plural, td, th } from './parts'
+import { HARNESS_LABEL } from './sides'
+import { plural } from './parts'
 
 type Any = Record<string, unknown>
 const obj = (x: unknown): Any => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Any) : {})
@@ -36,14 +33,6 @@ export interface ReplayRun {
 }
 
 const count = (xs: Any[], key: string, v: string) => xs.filter((x) => x[key] === v).length
-
-export function replaySub(d: Any): string {
-  const sim = arr(d.simulator)
-  const sent = count(sim, 'action', 'send') + count(sim, 'action', 'rewrite') + count(sim, 'action', 'answer')
-  return [plural(arr(d.runs).length, 'agent run'), sent ? plural(sent, 'message') + ' sent' : '', ...replayTail(d)]
-    .filter(Boolean)
-    .join(' · ')
-}
 
 /** What the replay's simulated user skipped and its environment did with the calls it was asked: after its counts. */
 export function replayTail(d: Any): string[] {
@@ -242,45 +231,6 @@ function OnePatch({ run, name }: { run: ReplayRun; name: string }) {
   )
 }
 
-export function Settings({ run }: { run: ReplayRun }) {
-  const runs = arr(run.detail.runs)
-  return (
-    <div className="flex flex-col gap-3">
-      {runs.length ? (
-        <TableCard>
-          <table className="w-full border-collapse text-[13px]">
-            <thead>
-              <tr>
-                <th className={th}>Run</th>
-                <th className={cn(th, 'text-right')}>Time</th>
-                <th className={cn(th, 'text-right')}>API calls</th>
-                <th className={th}>Result</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((run, i) => (
-                <tr key={i} className="align-top [&:last-child>td]:border-b-0">
-                  <td className={cn(td, 'font-mono')}>{i + 1}</td>
-                  <td className={cn(td, 'text-right font-mono')}>{duration(Number(run.seconds))}</td>
-                  <td className={cn(td, 'text-right font-mono')}>
-                    {typeof run.api_calls === 'number' ? run.api_calls : '—'}
-                  </td>
-                  <td className={cn(td, 'max-w-[520px] text-[12.5px]', run.ok === false && 'text-danger')}>
-                    {run.ok === false ? str(run.error) || 'error' : str(run.reply).slice(0, 300)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </TableCard>
-      ) : (
-        <p className="text-[13px] italic text-muted-fg">No agent run.</p>
-      )}
-      <SettingsFacts run={run} />
-    </div>
-  )
-}
-
 /** A run's settings, as a line of facts: its harness, model id, window, effort, history, tests and support models. */
 export function SettingsFacts({ run }: { run: ReplayRun }) {
   const d = run.detail
@@ -288,7 +238,7 @@ export function SettingsFacts({ run }: { run: ReplayRun }) {
   const hist = obj(d.history)
   const cut = Number(hist.results_cut ?? 0) + Number(hist.items_left_out ?? 0) + Number(hist.inputs_cut ?? 0)
   const facts: Array<[string, string]> = [
-    ['Harness', HARNESS_NAMES[run.harness as Harness] ?? run.harness],
+    ['Harness', HARNESS_LABEL[run.harness] ?? run.harness],
     ['Model id', str(s.model_id) || run.model],
     ['Window', s.window ? `${Number(s.window).toLocaleString('en-US')} tokens` : '—'],
     ['Effort', str(s.effort) || 'default'],

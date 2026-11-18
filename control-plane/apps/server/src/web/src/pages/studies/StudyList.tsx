@@ -2,9 +2,9 @@
  * The organization's sandbox setup, the studies, newest first, and "+ New
  * study". The list is read again while any study is picking or running.
  *
- * The setup is the Benchmarks tab's panel (`SandboxPanel`), to show and edit
- * here too: a study's prep runs on its mining model, its judge is drawn from
- * its judges, and every prep and run starts a sandbox from it.
+ * The setup (`SandboxPanel`) is shown and edited here: a study's prep runs on
+ * its mining model, its judge is drawn from its judges, and every prep and run
+ * starts a sandbox from it.
  */
 import { useEffect, useState } from 'react'
 import {
@@ -88,7 +88,7 @@ export function StudyList({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-y-2">
-        <h2 className="font-heading text-[19px] font-semibold">Benchmarks V2</h2>
+        <h2 className="font-heading text-[19px] font-semibold">Session Replay</h2>
         {rows && error && transient(error) ? (
           <span className="ml-3">
             <Reconnecting />

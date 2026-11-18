@@ -545,6 +545,23 @@ def test_a_study_runs_no_more_at_once_than_its_parallel_setting_or_the_sandbox_c
     assert db.claim_run(conn, VERSION, GRADE) is not None
 
 
+def test_a_prep_and_a_harness_layer_being_made_count_against_the_sandbox_cap_too(conn):  # noqa: F811
+    ready(conn, cap=2)
+    prep_done(conn, "o1", "s-1")
+    conn.execute(
+        "insert into session_prep (org_id, session_id, version, status, claimed_at, attempts) "
+        "values ('o1', 's-2', %s, 'running', now(), 1)",
+        (VERSION,),
+    )
+    conn.execute(
+        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
+        "values ('o1', 'sk', 'b', 'docker', 'running', now(), 1)"
+    )
+    assert db.claim_run(conn, VERSION, GRADE) is None, "a prep and a layer fill a cap of two"
+    conn.execute("update replay_images set status = 'ok'")
+    assert db.claim_run(conn, VERSION, GRADE) is not None
+
+
 def test_a_running_run_sees_its_study_cancelled_and_a_lapsed_one_is_lost(conn):  # noqa: F811
     ready(conn)
     prep_done(conn, "o1", "s-1")
@@ -866,10 +883,6 @@ def test_two_claims_at_once_cannot_both_pass_a_studys_parallel_setting(conn):  #
 
 
 CLAIMS_UNDER_THE_CAP = {
-    "task snapshot": lambda c: mining_db.claim_task(c, version=1),
-    "verification": lambda c: mining_db.claim_verify(c, verify_version=1, draft_version=1, snapshot_version=1),
-    "replay cell": lambda c: replay_db.claim_cell(c),
-    "comparison": lambda c: replay_db.claim_comparison(c),
     "study comparison": lambda c: db.claim_comparison(c),
     "session prep": lambda c: db.claim_prep(c, VERSION),
     "session run": lambda c: db.claim_run(c, VERSION, GRADE),

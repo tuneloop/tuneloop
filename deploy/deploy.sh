@@ -19,7 +19,7 @@
 # dirty tree, so "this commit" is one thing -- but the data plane and the
 # control plane can each be skipped when only the other changed, which is most
 # days. Mining belongs to the data plane: it reads the tables the gateway's
-# migrations make, and it runs this commit's `router`. Task replay's worker
+# migrations make, and it runs this commit's `router`. The replay worker
 # (`replay`) runs the mining image, in a Deployment of its own.
 #
 # Usage:
@@ -234,7 +234,7 @@ if do_gateway; then
   run kubectl apply -f deploy/k8s/sessions.yaml
   run kubectl rollout restart deployment/sessions -n "$NAMESPACE"
   run kubectl rollout status deployment/sessions -n "$NAMESPACE" --timeout=5m
-  # `router mine` is retired: the mining service mines datasets now, and the
+  # `router mine` is retired: the mining service took its work over, and the
   # router image has no `mine` to run. Removed where it still runs; this line
   # can go once every cluster has been deployed past it.
   run kubectl delete deployment/mine -n "$NAMESPACE" --ignore-not-found
@@ -244,9 +244,9 @@ MINING_LEFT=""
 if do_mining; then
   # After the gateway, whose migrations make the tables mining works from.
   #
-  # **Not while it holds claims.** A restart strands each task it is in the
+  # **Not while it holds claims.** A restart strands each claim it is in the
   # middle of: the claim stays `running` until its lease lapses (up to four
-  # hours for a snapshot), holding one of its organization's sandbox slots,
+  # hours for a session's prep), holding one of its organization's sandbox slots,
   # and its sandbox runs on to its own timeout. So the running pod is asked
   # first (`busy` exits 3 while anything is held); a busy one keeps its image,
   # and this says how to roll it later. One that can't be asked -- absent,
@@ -274,12 +274,12 @@ fi
 REPLAY_LEFT=""
 if do_replay; then
   # After the gateway: its migrations make the replay tables, and its model
-  # listing carries each model's window, which a cell sizes its candidate by.
+  # listing carries each model's window, which a run sizes its candidate by.
   #
-  # Not while it holds anything, as mining: a restart strands each cell it is
-  # in until its lease lapses (45 minutes), and what the cell spent so far is
+  # Not while it holds anything, as mining: a restart strands each run it is
+  # in until its lease lapses (four hours), and what the run spent so far is
   # lost; its sandbox runs on to its own timeout. So it is asked first (`busy
-  # --replay` exits 3 while any cell, comparison or harness layer is held). A
+  # --replay` exits 3 while any run, comparison or harness layer is held). A
   # busy one keeps its image, and this says how to roll it later.
   BUSY_RC=0
   if ! $DRY_RUN && kubectl get deployment/replay -n "$NAMESPACE" >/dev/null 2>&1; then

@@ -1,7 +1,6 @@
 /**
- * Signal values as a person picks them: a dataset's filters
- * (docs/dataset-builder.md) and a study's matches (docs/studies.md) are both
- * `{signal: [value]}`, checked against the published signals. Dependency-free,
+ * Signal values as a person picks them: a study's matches (docs/studies.md)
+ * are `{signal: [value]}`, checked against the published signals. Dependency-free,
  * so the browser checks with the same function.
  */
 

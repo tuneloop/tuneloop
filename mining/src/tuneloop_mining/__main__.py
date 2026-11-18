@@ -1,14 +1,15 @@
-"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`; `replay
-[--once] [--parallel N]`: run the cells of task replay runs
-(docs/task-replay.md); `busy [--replay]`:
-whether any step's claim is held (with `--replay`, any cell, comparison or
-harness layer), which deploy.sh asks before it restarts the service; and `mirror --org ORG [--commit REV]`: one organization's repo
-mirrors brought up to date by hand, and what each holds.
+"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`: pick, prep and
+title the sessions of studies (docs/studies.md); `replay [--once] [--parallel N]`:
+run studies' session runs and judge them; `busy [--replay]`: whether any of the
+worker's claims is held (with `--replay`, any run, comparison or harness layer),
+which deploy.sh asks before it restarts the service; and `mirror --org ORG
+[--commit REV]`: one organization's repo mirrors brought up to date by hand, and
+what each holds.
 
 Reads its settings from the environment, as the router does: `DATABASE_URL`,
 `TUNELOOP_CONFIG_KEY` (to open an organization's Modal token, Mining key and
 GitHub App key), `TUNELOOP_GATEWAY_URL` (where the mining model is asked;
-unset, nothing is drafted, verified or fixed), `ROUTER_MIRROR_DIR`,
+unset, no session is prepped, titled or run), `ROUTER_MIRROR_DIR`,
 `ROUTER_BIN` (`router labels`), `SANDBOX_BASE_IMAGE` (unset: ours, public),
 the blob store's (`blobs.py`) and each provider's (`sandbox/__init__.py`).
 """
@@ -76,18 +77,16 @@ def mirror(
 def main() -> None:
     parser = argparse.ArgumentParser(prog="tuneloop_mining")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser(
-        "snapshot", help="snapshot, draft, verify, fix and freeze the tasks of ready datasets, and keep doing it"
-    )
-    p.add_argument("--once", action="store_true", help="snapshot what is waiting, then exit")
-    p.add_argument("--parallel", type=int, default=2, help="tasks at once in this process")
+    p = sub.add_parser("snapshot", help="pick, prep and title the sessions of studies, and keep doing it")
+    p.add_argument("--once", action="store_true", help="do what is waiting, then exit")
+    p.add_argument("--parallel", type=int, default=2, help="claims at once in this process")
     p.add_argument("--interval", type=float, default=30.0, help="seconds between looks when there is nothing to do")
-    r = sub.add_parser("replay", help="run the cells of task replay runs, and keep doing it")
+    r = sub.add_parser("replay", help="run the session runs of studies and judge them, and keep doing it")
     r.add_argument("--once", action="store_true", help="run what is waiting, then exit")
-    r.add_argument("--parallel", type=int, default=2, help="cells at once in this process")
+    r.add_argument("--parallel", type=int, default=2, help="runs at once in this process")
     r.add_argument("--interval", type=float, default=30.0, help="seconds between looks when there is nothing to do")
     b = sub.add_parser("busy", help=f"say what is in flight; exit {BUSY} while anything is, 0 when idle")
-    b.add_argument("--replay", action="store_true", help="the replay worker's cells, comparisons and layers")
+    b.add_argument("--replay", action="store_true", help="the replay worker's runs, comparisons and layers")
     m = sub.add_parser("mirror", help="bring one organization's repo mirrors up to date now, and say what each holds")
     m.add_argument("--org", required=True, help="the organization whose GitHub App to use")
     m.add_argument("--commit", help="also say which repo holds this commit: a full hash, a short one, or a ref")

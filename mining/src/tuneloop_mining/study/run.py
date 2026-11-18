@@ -39,7 +39,7 @@ def as_cell(run: db.Run) -> replay_db.Cell:
     settings are its study's with its config's effort (AL-270), which the cell starts every agent run with."""
     return replay_db.Cell(
         run.org_id, run.id, run.study_id, prep.task_id(run.session_id), run.model, run.harness, run.attempts,
-        {**run.settings, "effort": run.effort}, "",
+        {**run.settings, "effort": run.effort},
     )  # fmt: skip
 
 

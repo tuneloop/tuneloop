@@ -1,17 +1,16 @@
 """The organization's mining model, asked through the gateway
 (docs/session-analytics.md, E7). Enterprise's `mine/llm.py`, ported.
 
-The model is the one the organization's admin picked on the Benchmarks tab
+The model is the one the organization's admin picked on the Session Replay tab
 (`org_sandbox.mining_model`, a gateway id), one model for every step: a
 reference or verdict from another model beside its neighbours would be an
 inconsistency. It is asked on the gateway's Messages endpoint with the key the
 control plane minted for that admin ("Mining"), so the gateway resolves the
 model, holds the provider's credential, translates to whatever wire the model
-speaks, and prices and records each call like any other. Every call carries
-its dataset in `x-tuneloop-dataset`: a dataset's spend is summed from
-`requests` by it, not computed here. And every call says it isn't developer
-work, `x-tuneloop-synthetic: mining` (docs/synthetic-traffic.md), so the
-sessions the gateway rebuilds from mining's calls are never mined.
+speaks, and prices and records each call like any other. Every call says it
+isn't developer work, `x-tuneloop-synthetic: mining`
+(docs/synthetic-traffic.md), so the sessions the gateway rebuilds from mining's
+calls are never studied.
 
 One shape of call, `structured`: a system prompt, context blocks (what other
 calls repeat, such as a session's rendering, cached), the per-call prompt, and
@@ -20,10 +19,6 @@ message, or several when a call resends an earlier one's as they went. A tool
 rather than `output_config.format`, because a tool reaches every model the
 gateway translates to. The tool is offered with `tool_choice` auto, since Opus thinks
 and refuses a forced tool, and a reply without it is asked again once.
-
-And one turn of an agent's conversation, `converse`, for the verifier's loop
-(`verify_agent.py`): the reply comes back whole, thinking and its signature
-included, to be sent back with the next turn.
 
 Requests stream, so a long reference is not cut off by a non-streaming limit,
 and the stream is read here (`requests`, which the service already uses): the
@@ -71,7 +66,6 @@ class Model:
         gateway_url: str,
         key: str,
         model: str,
-        dataset: str | None = None,
         timeout: float = 900,
         retries: int = 7,
         backoff: float = 2.0,
@@ -95,7 +89,6 @@ class Model:
             "x-api-key": key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
-            **({"x-tuneloop-dataset": dataset} if dataset else {}),
         }
         self.session = requests.Session()
 
@@ -175,24 +168,6 @@ class Model:
             missed += 1
             if missed == 2:
                 raise ModelError(f"{self.model} answered without calling {tool['name']}, twice")
-
-    def converse(
-        self, system: str, messages: list[dict], tools: list[dict], *, effort: str = "medium", max_tokens: int = 32000
-    ) -> Reply:
-        """One turn of an agent's conversation: the reply as it came, so it
-        can be sent back with the next turn (thinking keeps its signature).
-        The caller keeps the messages, and marks where they cache."""
-        body = {
-            "model": self.model,
-            "max_tokens": max_tokens,
-            "system": _system(system),
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": {"type": "auto"},
-            "output_config": {"effort": effort},
-            "stream": True,
-        }
-        return self._turn(body)
 
     def _turn(self, body: dict) -> Reply:
         """A reply, asked again without effort for a model that takes none."""

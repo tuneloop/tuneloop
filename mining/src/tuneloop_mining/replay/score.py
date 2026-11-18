@@ -255,7 +255,6 @@ GRADER_SPECS: dict[str, dict] = {
             {"name": "files_touched", "weight": 0, "role": "diagnostic"},
         ],
     },
-    "code": _graded("patch_nonempty"),  # debug or testing whose reference is a fix or tests
     "text": _graded("output_present"),
     # A study's session run while SESSION_GATES is off (AL-277): the grader alone.
     "session": {"mode": "weighted", "checks": [{"name": "grader", "weight": 3}]},
@@ -288,16 +287,12 @@ _validate_specs()
 
 
 def spec_for(task: dict) -> dict:
-    """A task type's checks. A study's session run (`session`) is scored by its grader alone while SESSION_GATES is
-    off. On, it is gated as an implement cell is when its session's reference has patches (a run that changed
-    nothing, or broke a passing test, is not scored), and on its output otherwise."""
-    ttype = task.get("type")
-    if ttype == "session" and not SESSION_GATES:
+    """A study's session run's checks. While SESSION_GATES is off (AL-277), its grader alone. On, gated as an
+    implement cell is when its session's reference has patches (a run that changed nothing, or broke a passing
+    test, is not scored); else on its output."""
+    if task.get("type") == "session" and not SESSION_GATES:
         return GRADER_SPECS["session"]
-    if ttype == "coding:implement" or (ttype == "session" and task.get("gt_git")):
-        return GRADER_SPECS["implement"]
-    code = ttype in ("coding:debug", "coding:testing") and bool(task.get("gt_git"))
-    return GRADER_SPECS["code" if code else "text"]
+    return GRADER_SPECS["implement" if task.get("gt_git") else "text"]
 
 
 def evaluate(task: dict, produced: str, diff: str, reference: str, trial_dir: str | None = None) -> dict:

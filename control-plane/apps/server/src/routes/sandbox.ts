@@ -1,6 +1,6 @@
 /**
- * Benchmarks → Sandbox: how the organization's sandboxes run, for replaying
- * mined tasks (docs/session-analytics.md, E5 "Setup").
+ * Session Replay → Sandbox: how the organization's sandboxes run, for
+ * replaying studied sessions (docs/session-analytics.md, E5 "Setup").
  *
  * - `GET /api/sandbox`: what can be picked (the deployment's providers, then
  *   Modal, and the models mining may ask), the image sandboxes start from when

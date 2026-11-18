@@ -1,5 +1,7 @@
 # Task replay: running frozen tasks against models
 
+**Partly removed (2026-11-17).** Datasets, frozen tasks, task replay runs and their pages were removed with the Benchmarks tab. The replay machinery this describes (the cell, relay, environment agent, simulated user, grader, pairwise judge and ratings) is what studies run on ([studies.md](studies.md)), and stays.
+
 Status (2026-11-04): **step 1 of §12 built** on branch `replay-runs`
 (migration 043, starting, cancelling and resuming runs, the Run models dialog
 and the Runs section). **Step 2 built** there too, on Claude Code: the
