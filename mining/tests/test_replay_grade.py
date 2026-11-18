@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tuneloop_mining.replay import rubrics, score, tests_check
 
@@ -267,6 +268,9 @@ class HostGrading(unittest.TestCase):
         self.assertEqual((g["score"], g["verdict"]), (None, "ungraded"))
         self.assertIsNone(self.grade(None)["score"])
 
+    # AL-277 has a study's session run scored by its grader alone (`score.SESSION_GATES` off), with the gated mapping
+    # kept behind the switch: checked here with it on.
+    @mock.patch.object(score, "SESSION_GATES", True)
     def test_a_session_whose_reference_has_patches_is_gated_on_its_patch_and_the_suite(self):
         answer = {
             "criteria": {
@@ -310,6 +314,7 @@ class HostGrading(unittest.TestCase):
             self.assertFalse({c["name"] for c in g["checks"]} & off, rubric)
 
 
+@mock.patch.object(score, "SESSION_GATES", True)  # fail-on-base is a gated session run's (AL-277)
 class InlineTests(unittest.TestCase):
     """Rust tests in a source file: they count as tests, and fail-on-base says why it can't check them."""
 

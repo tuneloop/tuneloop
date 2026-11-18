@@ -104,7 +104,7 @@ def test_an_imported_session_opens_its_turns_where_its_document_says(conn):  # n
 def test_a_study_that_labels_nothing_counts_a_sessions_turns_from_its_document(conn):  # noqa: F811
     """Models alone against a one-model baseline: picking reads the main thread's turns as prep does, an import's
     from what its document declares."""
-    seed(conn, sessions=())
+    seed(conn)  # the organization's sandbox setup
     count = worker.turn_counter(conn)
     assert count("o1", "s1") == 0, "no document"
     doc = document("a" * 40)
