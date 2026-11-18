@@ -14,6 +14,12 @@
  * - `GET /api/studies` and `GET /api/studies/:id`: what the mining service has
  *   picked and run so far.
  * - `POST /api/studies/:id/cancel`: stop it, and retire its drafts.
+ * - `GET /api/studies/:id/options`, `POST /api/studies/:id/sessions` and
+ *   `POST /api/studies/:id/configs` (AL-286): what adding to it can take, and
+ *   adding sessions (chosen, or more at random from its range) or configs (a
+ *   rule's combinations) to it, which sends it back to picking. A cancelled or
+ *   failed study is a 409, and so are configs for a study whose runs were made
+ *   at older versions than the mining service runs now.
  * - `GET /api/study-runs/:id`: one session's run under one config, for its
  *   page: how it ended, what it kept, and the names of its blobs.
  * - `GET /api/study-runs/:id/blob?name=`: one of them as text, by name; and
@@ -38,6 +44,8 @@ import {
   MAX_STUDY_RUNS,
   STUDY_EFFORTS,
   StudyRefused,
+  addStudyConfigs,
+  addStudySessions,
   canEditConfig,
   canReadStudies,
   cancelStudy,
@@ -46,6 +54,7 @@ import {
   readStudy,
   readStudyRun,
   readStudySessionReference,
+  studyAddOptions,
   studyOptions,
   studyRunBlobDigest,
   studySessionPatchDigest,
@@ -71,12 +80,15 @@ const entrySchema = z.object({
   candidates: z.array(model).max(20),
 })
 
+const ruleSchema = z.object({
+  rules: z.array(entrySchema).max(8).default([]),
+  default: z.array(model).max(20).nullable().default(null),
+})
+const chosenSchema = z.array(z.string().trim().min(1).max(512)).max(MAX_STUDY_RUNS).default([])
+
 const createSchema = z.object({
   label: z.string().trim().min(1).max(200),
-  rule: z.object({
-    rules: z.array(entrySchema).max(8).default([]),
-    default: z.array(model).max(20).nullable().default(null),
-  }),
+  rule: ruleSchema,
   /** The lists a current-routing baseline runs, in place of the published routing's; validated as a draft. */
   base: z
     .object({
@@ -91,7 +103,7 @@ const createSchema = z.object({
   /** How many to pick at random from the range, besides those chosen: none, when they are all its sessions. */
   sessions: z.number().int().min(0).max(MAX_STUDY_RUNS),
   /** Sessions chosen by hand (AL-258), anywhere in time; refused when a study can't run one. */
-  chosen: z.array(z.string().trim().min(1).max(512)).max(MAX_STUDY_RUNS).default([]),
+  chosen: chosenSchema,
   /** Sessions started in [since, until); open at an end left out. */
   since: instant.nullable().optional(),
   until: instant.nullable().optional(),
@@ -112,6 +124,14 @@ const createSchema = z.object({
 })
 
 const optionsSchema = z.object({ since: instant.optional(), until: instant.optional() })
+
+/** Sessions to add (AL-286): chosen by hand, and how many more at random from the study's own range. */
+const addSessionsSchema = z.object({
+  chosen: chosenSchema,
+  sessions: z.number().int().min(0).max(MAX_STUDY_RUNS).default(0),
+})
+/** Configs to add (AL-286): a rule, whose combinations are made as a new study's are. */
+const addConfigsSchema = z.object({ rule: ruleSchema })
 
 const dateOf = (value: string | null | undefined) => (value ? new Date(value) : null)
 
@@ -152,11 +172,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
       })
       return reply.code(201).send({ study })
     } catch (error) {
-      if (error instanceof ValidatorUnavailable) return reply.code(503).send({ error: error.message })
-      if (!(error instanceof StudyRefused)) throw error
-      return reply
-        .code(error.status)
-        .send(error.errors.length ? { error: error.message, errors: error.errors } : { error: error.message })
+      return refused(reply, error)
     }
   })
 
@@ -181,6 +197,61 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
       return reply.code(404).send({ error: 'no such study, or it is already over' })
     }
     return reply.send({ cancelled: true })
+  })
+
+  /** A refusal's reply, or rethrows what isn't one. */
+  function refused(reply: FastifyReply, error: unknown) {
+    if (error instanceof ValidatorUnavailable) return reply.code(503).send({ error: error.message })
+    if (!(error instanceof StudyRefused)) throw error
+    return reply
+      .code(error.status)
+      .send(error.errors.length ? { error: error.message, errors: error.errors } : { error: error.message })
+  }
+
+  app.get<{ Params: { id: string } }>('/api/studies/:id/options', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    const options = await studyAddOptions(deps.db, v.orgId, request.params.id)
+    if (!options) return reply.code(404).send({ error: 'no such study' })
+    return reply.send(options)
+  })
+
+  app.post<{ Params: { id: string } }>('/api/studies/:id/sessions', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    const body = parseOr400(addSessionsSchema, request.body, reply)
+    if (!body) return
+    try {
+      const study = await addStudySessions(deps.db, {
+        orgId: v.orgId,
+        id: request.params.id,
+        chosen: body.chosen,
+        sessions: body.sessions,
+      })
+      if (!study) return reply.code(404).send({ error: 'no such study' })
+      return reply.send({ study })
+    } catch (error) {
+      return refused(reply, error)
+    }
+  })
+
+  app.post<{ Params: { id: string } }>('/api/studies/:id/configs', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    const body = parseOr400(addConfigsSchema, request.body, reply)
+    if (!body) return
+    try {
+      const study = await addStudyConfigs(deps.db, deps.validator, {
+        orgId: v.orgId,
+        id: request.params.id,
+        rule: body.rule,
+        createdBy: v.userId,
+      })
+      if (!study) return reply.code(404).send({ error: 'no such study' })
+      return reply.send({ study })
+    } catch (error) {
+      return refused(reply, error)
+    }
   })
 
   app.get<{ Params: { id: string } }>('/api/study-runs/:id', async (request, reply) => {

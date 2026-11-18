@@ -697,6 +697,96 @@ def test_closing_queues_a_new_versions_preps_for_live_studies_and_drops_those_no
     assert preps(conn) == [("s-1", VERSION, "queued", 0), ("s-1", VERSION + 1, "queued", 0)]
 
 
+# ---- adding to a study (AL-286) ----
+
+
+def reopened(c, study_id="std_1"):
+    """What adding sessions or configs does to a study (`studies.ts`): back to picking, claimed afresh."""
+    c.execute(
+        "update studies set status = 'selecting', claimed_at = null, attempts = 0, finished_at = null where id = %s",
+        (study_id,),
+    )
+
+
+def added(c, model="haiku", study_id="std_1", position=2):
+    """A config of one model added to a study since it kept its sessions."""
+    c.execute(
+        "insert into study_configs (org_id, study_id, id, role, model, identity, label, position) "
+        "values ('o1', %s, %s, 'candidate', %s, %s, %s, %s)",
+        (study_id, f"{study_id}-{model}", model, f"model:{model}", model, position),
+    )
+
+
+def test_a_config_added_since_its_sessions_were_kept_has_a_run_of_each_queued_once(conn):  # noqa: F811
+    org(conn)
+    for s in ("s-1", "s-2"):
+        session(conn, "o1", s)
+    st = keeping(conn, "std_1", ["s-1", "s-2"])
+    added(conn)
+    reopened(conn)
+    st = db.claim_study(conn, lease_s=300)
+    assert db.queue_missing(conn, st, VERSION, GRADE)
+    assert db.queue_missing(conn, st, VERSION, GRADE)
+    rows = conn.execute("select session_id, config_id, status from study_runs order by 1, 2").fetchall()
+    assert rows == [
+        (s, k, "queued") for s in ("s-1", "s-2") for k in ("std_1-b", "std_1-c", "std_1-haiku")
+    ]  # fmt: skip
+
+
+def test_queueing_missing_runs_writes_nothing_once_the_lease_lapsed(conn):  # noqa: F811
+    org(conn)
+    session(conn, "o1", "s-1")
+    keeping(conn, "std_1", ["s-1"])
+    added(conn)
+    reopened(conn)
+    st = db.claim_study(conn, lease_s=300)
+    conn.execute("update studies set claimed_at = now() - interval '1 hour' where id = 'std_1'")
+    assert not db.queue_missing(conn, st, VERSION, GRADE)
+    assert len(statuses(conn)) == 2
+
+
+def test_a_config_added_since_reuses_an_earlier_studys_run_made_the_same_way(conn):  # noqa: F811
+    made = first_study(conn)  # std_1's runs of s-1, its candidate routing as `sonnet` does
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="other")
+    added(conn, model="sonnet-routing", study_id="std_2")
+    conn.execute("update study_configs set identity = 'routing:sonnet' where id = 'std_2-sonnet-routing'")
+    reopened(conn, "std_2")
+    st = db.claim_study(conn, lease_s=300)
+    assert db.queue_missing(conn, st, VERSION, GRADE)
+    assert reads(conn, "std_2")[("s-1", "std_2-sonnet-routing")] == ("reused", made["std_1-c"])
+
+
+def test_closing_preps_a_reopened_studys_sessions_again_only_where_there_is_more_to_run_or_judge(conn):  # noqa: F811
+    """A newer prep version for a study's kept session is wanted for runs still to make, and for judging pairs
+    not judged yet; a session whose runs all ended and were judged needs none, so adding sessions to a study made
+    on an older version doesn't prep its old ones again."""
+    org(conn)
+    for s in ("s-1", "s-2", "s-3"):
+        session(conn, "o1", s)
+        prep_done(conn, "o1", s)
+    keeping(conn, "std_1", ["s-1", "s-2", "s-3"])
+    conn.execute(
+        "update study_runs set status = 'ok', score = 0.5, finished_at = now() where session_id in ('s-1', 's-3')"
+    )
+    a, b = (r[0] for r in conn.execute("select id from study_runs where session_id = 's-1' order by id"))
+    conn.execute(
+        "insert into study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model, "
+        "judge_version, status) values ('o1', 'scmp_1', 'std_1', 's-1', %s, %s, 'std_1-b', 'std_1-c', 'j', 'v', 'ok')",
+        (a, b),
+    )
+    db.close_studies(conn, VERSION + 1)
+    newer = [r for r in preps(conn) if r[1] == VERSION + 1]
+    # s-1: ended and judged; s-2: runs to make; s-3: ended, not judged yet.
+    assert [r[0] for r in newer] == ["s-2", "s-3"]
+
+
+def test_the_versions_runs_are_made_at_are_written_for_the_control_plane(conn):  # noqa: F811
+    db.note_versions(conn, 7, 3)
+    db.note_versions(conn, 8, 3)
+    rows = conn.execute("select name, version from mining_versions order by name").fetchall()
+    assert rows == [("study_grade", 3), ("study_prep", 8)]
+
+
 # ---- reusing runs (AL-245) ----
 
 

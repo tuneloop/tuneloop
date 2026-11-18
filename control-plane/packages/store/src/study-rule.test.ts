@@ -14,6 +14,7 @@ import {
   meanSessionCost,
   routesBySignals,
   ruleOf,
+  runsAlready,
   sameAsBaseline,
   studyEstimate,
   usualModel,
@@ -451,5 +452,35 @@ describe("a study's mean session cost before it keeps any (AL-258)", () => {
   it('leaves out a cost it does not know, and is null only when it knows none', () => {
     expect(meanSessionCost({ chosenUsd: [null, 4], atRandom: 1, rangeMeanUsd: null })).toBe(4)
     expect(meanSessionCost({ chosenUsd: [null], atRandom: 3, rangeMeanUsd: null })).toBeNull()
+  })
+})
+
+describe('a config a study runs already (AL-286)', () => {
+  const PLAN = { task_type: ['coding:plan'] }
+  const EXPLORE = { task_type: ['coding:explore'] }
+  const two = {
+    rules: [
+      { match: PLAN, candidates: [SONNET] },
+      { match: EXPLORE, candidates: [HAIKU] },
+    ],
+    default: [OPUS],
+  }
+  const [planned] = expandStudy(BASE, two, { baseline: null, candidates: 'high' }).configs
+  const lists = {
+    default: [OPUS],
+    rules: [
+      { match: { task_type: ['coding:explore'] }, models: [HAIKU] },
+      { match: PLAN, models: [SONNET] },
+    ],
+  }
+
+  it('routes the same way at the same effort: by its lists, in any rule order, or as the one model', () => {
+    expect(runsAlready(planned!, [{ model: null, lists, effort: 'high' }])).toBe(true)
+    expect(runsAlready(planned!, [{ model: null, lists, effort: 'max' }])).toBe(false)
+    expect(runsAlready(planned!, [{ model: null, lists: { ...lists, default: [SONNET] }, effort: 'high' }])).toBe(false)
+    const [model] = expandStudy(null, { rules: [], default: [SOL] }, { baseline: null, candidates: null }).configs
+    expect(runsAlready(model!, [{ model: SOL, lists: null, effort: null }])).toBe(true)
+    // A draft that sends every turn to Sol is not Sol run as itself: their identities differ.
+    expect(runsAlready(model!, [{ model: null, lists: { default: [SOL], rules: [] }, effort: null }])).toBe(false)
   })
 })

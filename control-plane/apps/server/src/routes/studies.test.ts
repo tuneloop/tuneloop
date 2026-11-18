@@ -776,6 +776,8 @@ describe('reading studies', () => {
     expect(row).toMatchObject({
       label: 'to read',
       configs: 3,
+      // What it tries, config by config, not its rule.
+      tries: [`coding:plan: ${SONNET} · default: ${OPUS}`, `coding:plan: ${HAIKU} · default: ${OPUS}`],
       sessionsKept: 1,
       sessionsWanted: 5,
       runs: 2,
@@ -1603,5 +1605,276 @@ describe('sessions chosen by hand (AL-258)', () => {
     expect(ids).toEqual(['s-2', 's-1', 's-0'])
     const all = (await as(h.app, owner, { method: 'GET', url: '/api/sessions' })).json().sessions
     expect(all.map((s: { id: string }) => s.id)).toContain('s-3')
+  })
+})
+
+describe('adding to a study (AL-286)', () => {
+  let adder: Session
+  const addSessions = (who: Session, id: string, payload: Record<string, unknown>) =>
+    as(h.app, who, { method: 'POST', url: `/api/studies/${id}/sessions`, payload })
+  const addConfigs = (who: Session, id: string, payload: Record<string, unknown>) =>
+    as(h.app, who, { method: 'POST', url: `/api/studies/${id}/configs`, payload })
+  const addOptions = (who: Session, id: string) => as(h.app, who, { method: 'GET', url: `/api/studies/${id}/options` })
+  const studyRow = (id: string) =>
+    h.db.get<{
+      status: string
+      attempts: number
+      claimed_at: Date | null
+      finished_at: Date | null
+      sessions_wanted: number
+    }>(`SELECT status, attempts, claimed_at, finished_at, sessions_wanted FROM studies WHERE org_id = $1 AND id = $2`, [
+      adder.orgId,
+      id,
+    ])
+  const sessionRows = (id: string) =>
+    h.db.all<{ session_id: string; chosen: boolean; kept: boolean | null; labelled_at: Date | null }>(
+      `SELECT session_id, chosen, kept, labelled_at FROM study_sessions WHERE org_id = $1 AND study_id = $2
+        ORDER BY session_id`,
+      [adder.orgId, id],
+    )
+  const VERSIONS = `INSERT INTO mining_versions (name, version) VALUES ('study_prep', 19), ('study_grade', 2)
+                    ON CONFLICT (name) DO UPDATE SET version = excluded.version`
+
+  beforeAll(async () => {
+    resetValidator()
+    adder = await signup(h.app, { email: 'owner@adding-studies.test', orgName: 'Adding Co' })
+    await setUp(adder)
+    await session(adder.orgId, 'a-1', '2026-11-01T10:00:00Z', 1)
+    await session(adder.orgId, 'a-2', '2026-11-02T10:00:00Z', 2)
+    await session(adder.orgId, 'a-3', '2026-11-03T10:00:00Z', 3)
+    // What the replay loop writes as it starts: the versions it makes runs at.
+    await h.db.run(VERSIONS)
+  })
+
+  type Made = { id: string; configs: Array<{ id: string; label: string }> }
+
+  /** A study as the mining service leaves one done: `kept` kept, each config's run of them ok at `versions`, rated. */
+  async function done(payload: Record<string, unknown>, kept: string[], versions = { prep: 19, grade: 2 }) {
+    const res = await create(adder, { since: '2026-10-15T00:00:00Z', ...payload })
+    expect(res.statusCode).toBe(201)
+    const study = res.json().study as Made
+    for (const s of kept) {
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at)
+         VALUES ($1, $2, $3, true, 4, 2, now())`,
+        [adder.orgId, study.id, s],
+      )
+      for (const c of study.configs) {
+        await h.db.run(
+          `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, score,
+                                  prep_version, grade_version, finished_at)
+           VALUES ($1, $2, $3, $4, $5, 'claude-code', 'ok', 0.5, $6, $7, now())`,
+          [adder.orgId, `srun_${s}_${c.id}`, study.id, s, c.id, versions.prep, versions.grade],
+        )
+      }
+    }
+    await h.db.run(
+      `UPDATE studies SET status = 'done', attempts = 2, finished_at = now(), rated_at = now()
+        WHERE org_id = $1 AND id = $2`,
+      [adder.orgId, study.id],
+    )
+    return study
+  }
+
+  describe('sessions', () => {
+    it('adds sessions chosen by hand and more at random, and picks again', async () => {
+      const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+      const res = await addSessions(adder, study.id, { chosen: ['a-2', 'a-2'], sessions: 2 })
+      expect(res.statusCode).toBe(200)
+      expect(res.json().study).toMatchObject({ status: 'selecting', sessionsWanted: 4, sessionsChosen: 1 })
+      expect(await studyRow(study.id)).toEqual({
+        status: 'selecting',
+        attempts: 0,
+        claimed_at: null,
+        finished_at: null,
+        sessions_wanted: 3,
+      })
+      expect(await sessionRows(study.id)).toEqual([
+        expect.objectContaining({ session_id: 'a-1', kept: true }),
+        { session_id: 'a-2', chosen: true, kept: null, labelled_at: null },
+      ])
+    })
+
+    it('takes a session it dropped back as chosen, and refuses one it holds', async () => {
+      const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at)
+         VALUES ($1, $2, 'a-3', false, 'untouched', 3, 0, now())`,
+        [adder.orgId, study.id],
+      )
+      const held = await addSessions(adder, study.id, { chosen: ['a-1'], sessions: 0 })
+      expect(held.statusCode).toBe(400)
+      expect(held.json().error).toMatch(/a-1/)
+      expect((await studyRow(study.id))!.status).toBe('done')
+
+      expect((await addSessions(adder, study.id, { chosen: ['a-3'], sessions: 0 })).statusCode).toBe(200)
+      expect((await sessionRows(study.id)).find((r) => r.session_id === 'a-3')).toEqual({
+        session_id: 'a-3',
+        chosen: true,
+        kept: null,
+        labelled_at: null,
+      })
+    })
+
+    it('refuses a session a study cannot run, and asking for none, and writes nothing', async () => {
+      const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+      const res = await addSessions(adder, study.id, { chosen: ['nope'], sessions: 1 })
+      expect(res.statusCode).toBe(400)
+      expect(res.json().error).toMatch(/nope \(no such session\)/)
+      expect((await addSessions(adder, study.id, { chosen: [], sessions: 0 })).statusCode).toBe(400)
+      expect(await studyRow(study.id)).toMatchObject({ status: 'done', sessions_wanted: 1 })
+    })
+
+    it('counts the sessions it adds toward the runs a study makes at most', async () => {
+      // Three configs: 5 sessions wanted and 328 more are 999 runs; 329 more is past the limit.
+      const study = await done({ ...PLANNING, sessions: 5 }, ['a-1'])
+      expect((await addSessions(adder, study.id, { sessions: 329 })).statusCode).toBe(400)
+      expect((await addSessions(adder, study.id, { sessions: 328 })).statusCode).toBe(200)
+    })
+  })
+
+  describe('configs', () => {
+    it("adds each new combination as a draft on the study's own routing settings, at its candidates' effort", async () => {
+      const study = await done({ ...PLANNING, effort: { baseline: 'high', candidates: 'max' } }, ['a-1'])
+      // Published since: settings the study's drafts were not made with.
+      await publishSnapshot(h.db, {
+        orgId: adder.orgId,
+        compiled: { ...COMPILED, routing: { ...COMPILED.routing, switch_threshold: 0.9 } },
+        publishedBy: adder.userId,
+        label: null,
+      })
+      try {
+        resetValidator()
+        const res = await addConfigs(adder, study.id, {
+          rule: { rules: [{ match: IMPLEMENT, candidates: [SONNET, HAIKU] }], default: [OPUS] },
+        })
+        expect(res.statusCode).toBe(200)
+        const read_ = res.json().study
+        expect(read_.status).toBe('selecting')
+        expect(read_.configs.map((c: any) => [c.role, c.label, c.effort])).toEqual([
+          ['baseline', 'Base routing · effort high', 'high'],
+          ['candidate', `coding:plan: ${SONNET} · default: ${OPUS} · effort max`, 'max'],
+          ['candidate', `coding:plan: ${HAIKU} · default: ${OPUS} · effort max`, 'max'],
+          ['candidate', `coding:implement: ${SONNET} · default: ${OPUS} · effort max`, 'max'],
+          ['candidate', `coding:implement: ${HAIKU} · default: ${OPUS} · effort max`, 'max'],
+        ])
+        expect(read_.configs[3].lists).toEqual({ default: [OPUS], rules: [{ match: IMPLEMENT, models: [SONNET] }] })
+        expect(read_.configs[0].lists).toEqual({ default: [OPUS], rules: COMPILED.routing.rules })
+        const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
+        expect(sent).toHaveLength(2)
+        for (const routing of sent) {
+          expect(routing.model_id).toMatch(/^tuneloop-auto-[0-9a-z]{8}$/)
+          expect(routing).not.toHaveProperty('switch_threshold')
+        }
+        expect(await studyRow(study.id)).toMatchObject({ status: 'selecting', attempts: 0, finished_at: null })
+      } finally {
+        await publishSnapshot(h.db, { orgId: adder.orgId, compiled: COMPILED, publishedBy: adder.userId, label: null })
+      }
+    })
+
+    it('leaves out a config the study runs already, and refuses when that leaves none', async () => {
+      const study = await done({ ...PLANNING, baseline: { model: OPUS } }, ['a-1'])
+      const same = await addConfigs(adder, study.id, {
+        rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: [OPUS] },
+      })
+      expect(same.statusCode).toBe(400)
+      expect(same.json().error).toMatch(/already/)
+      const res = await addConfigs(adder, study.id, {
+        rule: { rules: [{ match: PLAN, candidates: [SONNET, OPUS] }], default: [OPUS] },
+      })
+      expect(res.statusCode).toBe(200)
+      expect(res.json().study.configs.map((c: any) => c.label)).toEqual([
+        OPUS,
+        `coding:plan: ${SONNET} · default: ${OPUS}`,
+        `coding:plan: ${HAIKU} · default: ${OPUS}`,
+        `coding:plan: ${OPUS} · default: ${OPUS}`,
+      ])
+    })
+
+    it("adds models alone as themselves, with no draft, and leaves out the baseline's", async () => {
+      const study = await done(
+        { label: 'models', rule: { rules: [], default: [SONNET] }, baseline: { model: OPUS }, sessions: 1 },
+        ['a-1'],
+      )
+      resetValidator()
+      const res = await addConfigs(adder, study.id, { rule: { rules: [], default: [HAIKU, SONNET, OPUS] } })
+      expect(res.statusCode).toBe(200)
+      const added = res.json().study.configs.slice(2)
+      expect(added).toEqual([expect.objectContaining({ model: HAIKU, draftId: null, lists: null })])
+      expect(h.validator.seen).toHaveLength(0)
+    })
+
+    it('refuses configs for a study whose runs were made at older versions, but not sessions', async () => {
+      const rule = { rules: [], default: [HAIKU] }
+      const one = { ...PLANNING, baseline: { model: OPUS } }
+      for (const versions of [
+        { prep: 18, grade: 2 },
+        { prep: 19, grade: 1 },
+      ]) {
+        const study = await done(one, ['a-1'], versions)
+        const res = await addConfigs(adder, study.id, { rule })
+        expect(res.statusCode).toBe(409)
+        expect(res.json().error).toMatch(/before Session Replay was last updated/)
+        expect((await read(adder, study.id)).json().study.configs).toHaveLength(3)
+        expect((await addOptions(adder, study.id)).json().configsRefused).toMatch(
+          /before Session Replay was last updated/,
+        )
+        expect((await addSessions(adder, study.id, { sessions: 1 })).statusCode).toBe(200)
+      }
+      // Before the mining service has said which versions it runs, it can't be told.
+      const study = await done(one, ['a-1'])
+      await h.db.run(`DELETE FROM mining_versions`)
+      try {
+        expect((await addConfigs(adder, study.id, { rule })).statusCode).toBe(409)
+      } finally {
+        await h.db.run(VERSIONS)
+      }
+      expect((await addConfigs(adder, study.id, { rule })).statusCode).toBe(200)
+    })
+
+    it("counts the configs it adds toward a study's limits", async () => {
+      // Two candidates, and eight more past the eight a study runs besides its baseline.
+      const study = await done({ ...PLANNING, baseline: { model: OPUS } }, ['a-1'])
+      const res = await addConfigs(adder, study.id, {
+        rule: {
+          rules: [
+            { match: IMPLEMENT, candidates: [SONNET, HAIKU] },
+            { match: EXPLORE, candidates: [SONNET, HAIKU] },
+          ],
+          default: [OPUS, SONNET],
+        },
+      })
+      expect(res.statusCode).toBe(400)
+      expect(res.json().error).toMatch(/at most 8/)
+    })
+  })
+
+  it('offers what adding to it can take: the sessions in its range it has not looked at yet', async () => {
+    const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+    const res = await addOptions(adder, study.id)
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toMatchObject({
+      models: [HAIKU, OPUS, SONNET],
+      sessions: { pickable: 3, meanCostUsd: 2 },
+      sessionsLeft: 2,
+      configsRefused: null,
+    })
+  })
+
+  it('refuses a cancelled or failed study, and is for owners and admins of its organization', async () => {
+    const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+    const invited = await inviteAndAccept(h.app, adder, { email: 'member@adding-studies.test', role: 'member' })
+    const rule = { rules: [], default: [HAIKU] }
+    expect((await addSessions(invited, study.id, { sessions: 1 })).statusCode).toBe(403)
+    expect((await addConfigs(invited, study.id, { rule })).statusCode).toBe(403)
+    expect((await addOptions(invited, study.id)).statusCode).toBe(403)
+    expect((await addSessions(owner, study.id, { sessions: 1 })).statusCode).toBe(404)
+    expect((await addConfigs(owner, study.id, { rule })).statusCode).toBe(404)
+    expect((await addOptions(owner, study.id)).statusCode).toBe(404)
+    for (const status of ['cancelled', 'failed']) {
+      await h.db.run(`UPDATE studies SET status = $3 WHERE org_id = $1 AND id = $2`, [adder.orgId, study.id, status])
+      expect((await addSessions(adder, study.id, { sessions: 1 })).statusCode).toBe(409)
+      expect((await addConfigs(adder, study.id, { rule })).statusCode).toBe(409)
+    }
   })
 })

@@ -22,8 +22,9 @@ def test_a_claim_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatc
         if len(sleeps) == 3:
             raise Stop
 
-    monkeypatch.setattr(loop.mining_db, "connect", lambda url: None)
+    monkeypatch.setattr(loop.mining_db, "connect", lambda url: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(loop, "context", lambda *a: None)
+    monkeypatch.setattr(loop.study_db, "note_versions", lambda conn, prep, grade: None)
     monkeypatch.setattr(loop.study_db, "claim_run", claim)
     monkeypatch.setattr(
         loop.study_run, "run_one", lambda ctx, c: "study run o r1: waiting (its harness layer is being made)"
@@ -39,3 +40,24 @@ def test_a_claim_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatc
     assert not t.is_alive(), f"the loop took the waiting claim back {len(claims)} times without a pause"
     assert len(claims) == 3
     assert sleeps == [loop.WAIT_S] * 3
+
+
+def test_it_writes_the_versions_it_makes_runs_at_as_it_starts(monkeypatch):
+    """AL-286: the control plane refuses configs for a study whose runs were made at older ones."""
+    noted = []
+
+    def claim(conn, prep_version, grade_version):
+        raise Stop
+
+    conn = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(loop.mining_db, "connect", lambda url: conn)
+    monkeypatch.setattr(loop, "context", lambda *a: None)
+    monkeypatch.setattr(loop.study_db, "note_versions", lambda conn, prep, grade: noted.append((conn, prep, grade)))
+    monkeypatch.setattr(loop.study_db, "claim_run", claim)
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+
+    settings = SimpleNamespace(gateway_url="http://gateway", database_url="postgres://")
+    t = threading.Thread(target=loop.run, args=(settings, None, None), kwargs={"parallel": 1}, daemon=True)
+    t.start()
+    t.join(timeout=10)
+    assert noted == [(conn, loop.study_prep.VERSION, loop.study_grade.VERSION)]
