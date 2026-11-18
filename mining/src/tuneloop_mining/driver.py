@@ -227,6 +227,8 @@ class Trees:
         # (repo, branch) -> {"made": the commit it was made at (None: there when the phase started), "stood": its
         # tip then, "tip": its tip when last followed}: a branch deleted by the end keeps its last tip.
         self.seen = {}
+        self.branches = {}  # repo -> its branches when last followed
+        self.head_was = {}  # checkout -> its HEAD when last followed (`head_name`)
 
     def repo(self, root):
         if root not in self.repos:
@@ -239,23 +241,45 @@ class Trees:
         return next((r for r in self.roots if os.path.isdir(r) and self.repo(r) == repo), None)
 
     def follow(self):
-        """Each repo's branches where they are now. The first time a repo is followed its refs are what stood."""
-        done = set()
+        """Each repo's branches where they are now. The first time a repo is followed its refs are what stood.
+        Returns what moved since the last follow (AL-282), {checkout: [line, …]}: a branch made, moved or deleted
+        (under the checkout its repo was read through), and a checkout's HEAD gone to another branch or, detached, to
+        another commit. A HEAD on a branch whose tip moved has the branch's line alone."""
+        done, moved = set(), {}
         for root in self.roots:
-            if not os.path.isdir(root) or (repo := self.repo(root)) is None or repo in done:
+            if not os.path.isdir(root):
                 continue
-            done.add(repo)
-            first = repo not in self.stood
-            if first:
-                self.stood[repo] = set(git(root, "for-each-ref", "--format=%(objectname)").stdout.split())
-            out = git(root, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads").stdout
-            for line in out.splitlines():
-                tip, _, ref = line.partition(" ")
-                key = (repo, ref[len("refs/heads/") :])
-                if key not in self.seen:
-                    made = None if first else (made_at_ref(root, ref) or tip)
-                    self.seen[key] = {"made": made, "stood": tip if first else None}
-                self.seen[key]["tip"] = tip
+            lines = moved.setdefault(root, [])
+            if (repo := self.repo(root)) is not None and repo not in done:
+                done.add(repo)
+                lines += self._follow(root, repo)
+            head = head_name(root)
+            if root in self.head_was and head != self.head_was[root]:
+                lines.append(f"HEAD {self.head_was[root]} -> {head}")
+            self.head_was[root] = head
+        return {root: lines for root, lines in moved.items() if lines}
+
+    def _follow(self, root, repo):
+        first = repo not in self.stood
+        if first:
+            self.stood[repo] = set(git(root, "for-each-ref", "--format=%(objectname)").stdout.split())
+        out = git(root, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads").stdout
+        was, now, lines = self.branches.get(repo, set()), set(), []
+        for line in out.splitlines():
+            tip, _, ref = line.partition(" ")
+            key = (repo, ref[len("refs/heads/") :])
+            now.add(key[1])
+            if key not in self.seen:
+                made = None if first else (made_at_ref(root, ref) or tip)
+                self.seen[key] = {"made": made, "stood": tip if first else None}
+            if not first and key[1] not in was:
+                lines.append(f"{key[1]} made at {tip[:9]}")
+            elif not first and self.seen[key]["tip"] != tip:
+                lines.append(f"{key[1]} {self.seen[key]['tip'][:9]} -> {tip[:9]}")
+            self.seen[key]["tip"] = tip
+        lines += [f"{name} deleted at {self.seen[(repo, name)]['tip'][:9]}" for name in sorted(was - now)]
+        self.branches[repo] = now
+        return lines
 
     def discover(self):
         """Each checkout's worktrees that aren't checkouts here yet, however they were made: a command that runs
@@ -556,6 +580,12 @@ def make_refs(plan, refs):
 
 def head_of(root):
     return git(root, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+
+
+def head_name(root):
+    """Where `root`'s HEAD is: its branch, or, detached, its commit (9 characters)."""
+    on = git(root, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    return on or head_of(root)[:9]
 
 
 def check_commit(step, state, roots, heads):
@@ -1135,7 +1165,9 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
         except Exception as e:  # a step the driver could not take is a divergence, not the end of the run
             rec.update(status="diverged", why=f"driver error: {type(e).__name__}: {e}")
         if kind in ("shell", "program", "worktree", "exit_worktree", "move"):
-            trees.follow()  # a branch made, moved or deleted: a deleted one keeps the tip it had here
+            # a branch made, moved or deleted: a deleted one keeps the tip it had here
+            if moved := trees.follow():
+                rec["refs_moved"] = moved
         if rec.get("status") in ("diverged", "resynced") and rec.get("path") and not inside(plan, rec["path"], trees):
             rec["status"] = (
                 "noted"  # outside every checkout (the harness's own files, scratch space): not the tree's state
