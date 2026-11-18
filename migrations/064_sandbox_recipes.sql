@@ -19,6 +19,9 @@ create table if not exists sandbox_recipes (
     read_at     jsonb       not null default '{}',
     -- 'agent', or the id of the person who saved it.
     written_by  text        not null,
+    -- An agent's version: its try at the repos it was asked for (1, then
+    -- each new run after a failed build or check); null for a person's.
+    round       integer,
     -- The agent's word per repo ({repo: {status, note}}), for the page.
     notes       jsonb,
     provider    text        not null,
@@ -38,3 +41,30 @@ create table if not exists sandbox_recipes (
 );
 
 create index if not exists sandbox_recipes_queued on sandbox_recipes (created_at) where status in ('queued', 'running');
+
+-- What the recipe agent is asked to do (`recipe_job.py`): write for repos the
+-- organization's sessions started in that no version covers yet (`repos`, once
+-- an import's batch has settled), fix an agent's version whose build or check
+-- failed (`failed`, the version and what failed, until its rounds run out), or
+-- write again because a person asked (`asked`). One runs at a time per
+-- organization; the row is its own claim, as a version's is.
+create table if not exists recipe_requests (
+    org_id        text        not null,
+    id            bigint      generated always as identity,
+    reason        text        not null check (reason in ('repos', 'failed', 'asked')),
+    repos         jsonb       not null default '[]',
+    round         integer     not null default 1,
+    -- The version it fixes (`failed`), and what failed there.
+    after_version integer,
+    failure       text,
+    status        text        not null default 'queued'
+                  check (status in ('queued', 'running', 'done', 'failed')),
+    -- The version it wrote.
+    version       integer,
+    error         text,
+    attempts      integer     not null default 0,
+    claimed_at    timestamptz,
+    created_at    timestamptz not null default now(),
+    finished_at   timestamptz,
+    primary key (org_id, id)
+);

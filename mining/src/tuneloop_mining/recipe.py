@@ -161,15 +161,16 @@ def save(
     provider: str,
     base_image: str,
     notes: dict | None = None,
+    round: int | None = None,
 ) -> int:
-    """A new version, queued to be built: its number."""
+    """A new version, queued to be built: its number. `round`: an agent's try (`recipe_job.ROUNDS`)."""
     (version,) = conn.execute(
         "insert into sandbox_recipes (org_id, version, dockerfile, installs, read_at, written_by, notes, provider, "
-        "base_image) select %(o)s, coalesce(max(version), 0) + 1, %(df)s, %(i)s, %(r)s, %(w)s, %(n)s, %(p)s, %(b)s "
-        "from sandbox_recipes where org_id = %(o)s returning version",
+        "base_image, round) select %(o)s, coalesce(max(version), 0) + 1, %(df)s, %(i)s, %(r)s, %(w)s, %(n)s, %(p)s, "
+        "%(b)s, %(round)s from sandbox_recipes where org_id = %(o)s returning version",
         {
             "o": org_id, "df": dockerfile, "i": json.dumps(installs), "r": json.dumps(read_at), "w": written_by,
-            "n": json.dumps(notes) if notes is not None else None, "p": provider, "b": base_image,
+            "n": json.dumps(notes) if notes is not None else None, "p": provider, "b": base_image, "round": round,
         },
     ).fetchone()  # fmt: skip
     return version

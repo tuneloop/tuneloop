@@ -200,3 +200,25 @@ def test_a_version_that_changes_nothing_in_the_image_is_ready_on_the_base_unbuil
     assert p.builds == [] and p.started == []
     assert recipe.changes_the_image("ARG BASE\nFROM ${BASE}\nENV PATH=/opt/go/bin:$PATH\n")
     assert not recipe.changes_the_image("ARG BASE\nFROM ${BASE}\n")
+
+
+@db_only
+def test_an_agents_version_the_worker_builds_and_fails_goes_back_to_the_agent(conn, tmp_path, monkeypatch):  # noqa: F811
+    from test_study_db import org
+    from tuneloop_mining import worker
+
+    org(conn, "o1")
+    recipe.save(
+        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\nRUN false\n", installs={"acme/r": "x\n"}, read_at={"acme/r": "a" * 40},
+        written_by="agent", provider="docker", base_image="base:1", round=1,
+    )  # fmt: skip
+
+    def run_one(c, r, provider, mirror_of):
+        recipe.finish(c, r, recipe.Outcome(None, {}, "docker could not build the image: RUN false"))
+        return "failed"
+
+    monkeypatch.setattr(recipe, "run_one", run_one)
+    github = type("GitHub", (), {"sync": lambda self, o: None, "token": lambda self, o: None})()
+    settings = worker.Settings(database_url="", mirror_dir=str(tmp_path))
+    worker.build_recipe(conn, recipe.claim(conn), settings, github, None, provider_of=lambda s, k: None)
+    assert conn.execute("select reason, round, after_version from recipe_requests").fetchone() == ("failed", 2, 1)

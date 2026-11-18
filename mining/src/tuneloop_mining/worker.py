@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import db, github, image, labels, outside, recipe, sandbox, snapshot, titles
+from . import db, github, image, labels, outside, recipe, recipe_job, sandbox, snapshot, titles
 from .blobs import Blobs
 from .draft import draft
 from .llm import Model, ModelError
@@ -266,7 +266,10 @@ def build_recipe(
         return f"sandbox recipe {r.org_id} v{r.version}: failed: {why}"
     github.sync(r.org_id)
     mirrors = Mirrors(settings.mirror_dir, r.org_id, github.token(r.org_id))
-    return recipe.run_one(conn, r, provider_of(setup, key), mirrors.at)
+    line = recipe.run_one(conn, r, provider_of(setup, key), mirrors.at)
+    if recipe_job.after_build(conn, r):  # an agent's version that failed: back to the agent, with what failed
+        line += "; the recipe agent is asked again"
+    return line
 
 
 def start_resolver(conn, github, settings: Settings) -> study_pick.Resolve:
@@ -584,5 +587,7 @@ def run(
         t.start()
     if not once:  # beside the claims, not one of them: a claim can hold its thread for hours
         threading.Thread(target=github.keep_synced, daemon=True, name="mirrors").start()
+        if settings.gateway_url:  # the recipe agent's model calls go through the gateway
+            recipe_job.thread(settings, github, key).start()
     for t in threads:
         t.join()

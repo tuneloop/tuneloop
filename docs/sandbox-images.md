@@ -2,8 +2,9 @@
 
 Status (2026-11-18): AL-284 (the harnesses as one image, mounted into each
 run) and AL-285 (Docker saves images with BuildKit, one at a time per
-engine) are built; AL-283 (an image per organization, written by an agent) is
-design ([Order of work](#order-of-work)).
+engine) are built; of AL-283 (an image per organization, written by an
+agent), everything but the sandbox setup page is built
+([Order of work](#order-of-work)).
 
 ## Why
 
@@ -158,36 +159,39 @@ A prerequisite is the sandbox setup (provider, mining model, the base image if
 the organization has its own). Then the repos arrive by either path: an import
 that sent repo bundles, or a GitHub App whose repos the mirror syncs.
 
-**The repos it covers are the ones sessions started in**, not the mirror's.
+**The repos it covers are the ones sessions worked in**, not the mirror's.
 The App's mirror holds every repo the installation reaches (`GitHub.sync`
 lists them all), which can be hundreds nobody works in. So a repo joins the set
-when its first session does: `sessions.repo` for a captured session (the
-rebuild's `owner/name`), and the import's own start for an imported one.
-Imports don't fill `sessions.repo` today; they should, from the document's
-start, named as their bundles are (`repoOfRemote`). A repo a session only read
-stays out: its installs in a session snapshot fall back to today's rules.
+when a session brings it: `sessions.repo` for a captured session (the
+rebuild's `owner/name`), once its mirror has it; and every repo an import sent
+(`repo_bundles`), once taken into its mirror. An import's repos include the
+ones its sessions only read, whose installs a session snapshot also runs.
 
-**A periodic comparison, not events.** The mining worker already passes over
-every organization every `mirror_every_s` (600 s, `keep_synced`). Each pass
-compares the repos with sessions to the repos the current recipe covers, and
-starts the agent when the sandbox setup exists, a repo is missing, and the set
-has not changed for 10 minutes (so an import's or a first sync's burst settles
-first), or the oldest missing repo has waited an hour (so a steady trickle
-still gets built). Nothing has to be wired up from the control plane, the
-gateway or the sync, and a missed event can't leave a repo out.
+**A periodic comparison, not events** (`recipe_job.py`, built 2026-11-18). A
+thread of the mining worker's own looks every 30 s at each organization with a
+sandbox setup and a mining model, on a provider that can run the agent (Docker,
+Modal). It compares the repos above with those a request has asked for or a
+version has a script for, and asks the agent for the missing ones once none
+has come for 2 minutes, or the first has waited an hour. An import sends its
+repos over a minute or so, and its first may be any of them, so the agent
+writes for the whole batch in one run (the user's call). Nothing has to be
+wired up from the control plane, the gateway or the sync, and a missed event
+can't leave a repo out. A repo asked for once is not asked for again.
 
 Also built: when the sandbox setup is saved with another base image or
 provider; when a recipe is edited; from a button on the page. Not on new
 commits.
 
-**One build at a time per organization.** A build under way finishes; if the
-set changed meanwhile, the next pass sees it and queues another.
+**One agent run at a time per organization** (`recipe_requests`). A run under
+way finishes; if the set changed meanwhile, the next pass asks for the rest.
 
-**A study's prep and the image.** A session's repo is in the set before any
-study can pick the session. A prep whose repo's build is pending or under way
-waits, as it waits for another worker's session snapshot. One whose build
-failed goes ahead on the last good image, with today's rules for the repo the
-image lacks.
+**Off a study's path.** The agent runs on its own thread, never a prep's, and
+a prep never waits for it: until the agent has saved a version, preps go ahead
+on today's rules. A prep waits only for a saved version that is being built
+and checked and has a script for its start repo, since one build installs the
+toolchains once where every session's snapshot would otherwise install them
+itself. A prep whose repo's version failed goes ahead on the last good image,
+with today's rules for the repo the image lacks.
 
 **A rebuild costs lazily.** The org image's reference is part of each session
 snapshot's key, but a study already prepped keeps its snapshots; a session
@@ -202,15 +206,15 @@ Claude Code (`claude -p`) in a sandbox, as the grader runs
 
 - Starts from the base image, or from the current org image when it appends,
   so the steps already written are in place.
-- Network on (whether it should be is an [open question](#open-questions)).
+- **No network** (the user's call, 2026-11-18): no other step of the pipeline
+  runs a model's commands with the network and the repos beside it. It tries
+  no install; the host's build and checks are its test runs.
 - `/repos/<name>`: each repo it writes for, at its default branch's tip,
   built from the mirror as a session's checkout is (`image.build_checkout`), so
   no GitHub token enters. When it appends, only the new repos.
 - `/recipe/`: the current `Dockerfile` and `installs/*.sh` (empty the first
   time), which it edits in place.
-- Claude Code from the harness image (AL-284), on its own Node: the agent
-  switches the image's Node while it tries steps (`n 20`), and a Claude Code
-  installed into `/usr/local` would be running on it.
+- Claude Code from the harness image (AL-284), on its own Node.
 - Its model calls go through the relay (`replay/relay.py`) on the Mining key,
   on the organization's mining model. The key stays out of the sandbox, which
   matters more here: installs run the repos' own code (`postinstall`,
@@ -219,21 +223,20 @@ Claude Code (`claude -p`) in a sandbox, as the grader runs
 **What it does:** reads each repo's lockfiles and manifests, version files,
 `devcontainer.json`, CI workflows (the versions in `setup-*` actions),
 Dockerfiles and README, with `toolchain.installs()`'s output in its prompt as
-a starting point; writes the `Dockerfile`'s steps and each repo's script; runs
-each step as it writes it, so it sees its own failures. It answers in a schema
+a starting point, and runs what the image already has (`rustc --version`) to
+see what it lacks; writes the `Dockerfile`'s steps and each repo's script. It
+answers in a schema
 (`--json-schema`): per repo, done or blocked, and notes for the person ("needs
 a private npm registry token", "its tests need Postgres, not installed"). Its
 files come back by `get_tar /recipe`.
 
-**The check, on the host.** The agent's own runs aren't the check: what it
-installed or set while exploring and didn't write down still works in its
-sandbox. So the host builds the
-`Dockerfile` with the provider, then for each repo starts a fresh sandbox from
-the result and runs that repo's script at `read_at`. Every repo is run, the
-new and the old: a new step can break an old repo (another `rustup default`, a
-Node switch). A failure goes back to the agent with its log, in the same
-session (`claude --resume`, its sandbox kept meanwhile); after 3 rounds it goes
-to the person with the agent's notes.
+**The check, on the host** (`recipe.py`). The host builds the `Dockerfile`
+with the provider, then for each repo starts a fresh sandbox from the result,
+with the network, and runs that repo's script at `read_at`. Every repo is run,
+the new and the old: a new step can break an old repo (another `rustup
+default`, a Node switch). A failure goes back to the agent as a new run, with
+the version it wrote and what failed (no sandbox is kept while a build runs);
+after 3 rounds it waits for a person, with the agent's notes.
 
 **Limits:** the grader's (`--max-budget-usd`), and about 45 minutes.
 
@@ -247,17 +250,15 @@ the replay driver needs (`faketime`, `zsh`).
 **It short-circuits.** It first tests, in its sandbox from the base, what each
 repo needs (`rustc` against `rust-toolchain.toml`, `go version` against
 `go.mod`, `node` against `.nvmrc`) and the driver's tools. When nothing is
-missing it writes no steps: the `Dockerfile` is `FROM ${BASE}` alone.
+missing it writes no steps: the `Dockerfile` is `ARG BASE` and `FROM ${BASE}`
+alone.
 
-- **No build:** the org image is the base's own reference, so no session
-  snapshot's key changes.
-- **No check:** its sandbox already is the image the scripts will run on, and
-  it ran each one there. Its prompt says that in this case it installs nothing
-  outside `/repos`; if it had to, this isn't the case.
+- **No build and no check** (the user's call, 2026-11-18): a version that
+  changes nothing in the image is ready at once, its image the base itself
+  (`recipe.changes_the_image`), whoever saved it.
 - **The backstop is the first session snapshot of each repo,** which runs the
-  script at a real commit and already records failed steps. A failure there
-  sends that repo back to the agent and shows on the page; that session's
-  snapshot is made again once the script is fixed (the script is in its key).
+  script at a real commit and already records failed steps. (Sending that
+  repo back to the agent from there, and showing it on the page, is not built.)
 
 When the dev image covers some repos and not others, the agent writes only the
 missing steps, and the build and check run as usual. There is no setting to
@@ -371,7 +372,6 @@ the Mac (25 GB free at the start) and crashed the engine.
 
 ## Open questions
 
-- **Network on for the agent's sandbox.** Tabled 2026-11-18.
 - **Modal and named build contexts.** Unchecked; the fallback is copying
   lockfiles and manifests.
 - **A builder for Kubernetes.** A subset run as exec and snapshot, or a
@@ -393,10 +393,13 @@ the Mac (25 GB free at the start) and crashed the engine.
 2. **AL-285, the measurement.** Built 2026-11-18: Docker saves with BuildKit,
    one save at a time per engine
    ([Saving images on Docker](#saving-images-on-docker-al-285)).
-3. **AL-283, the org image**, in pieces:
+3. **AL-283, the org image**, in pieces (built 2026-11-18 but the page):
    1. Rust without rust-docs, in `toolchain.rust`.
-   2. Recipe versions: storage, the page (view, edit, history).
-   3. Building and checking a version, per provider.
-   4. The agent, and its short circuit.
-   5. The periodic comparison that starts it; imports filling `sessions.repo`.
+   2. Recipe versions (`sandbox_recipes`, migration 064).
+   3. Building and checking a version, per provider (`recipe.py`).
+   4. The agent, offline, and its short circuit (`recipe_agent.py`).
+   5. The periodic comparison that starts it, once a batch settles
+      (`recipe_job.py`); imports count by their repo bundles, so they needn't
+      fill `sessions.repo`.
    6. Session snapshots from the org image and its scripts, and the key.
+   7. The sandbox setup page: view, edit, history, ask again. Not built.
