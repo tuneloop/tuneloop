@@ -420,6 +420,11 @@ def graded(g: cell_mod.ToGrade, out: cell_mod.Outcome, put) -> None:
     out.score, out.verdict = 1.0, "resolved"
 
 
+# The repo's tests in a run: off for a study's session runs (AL-277, `SESSION_LIMITS.tests`), their code kept behind
+# the switch, and checked here with it on.
+TESTED = dataclasses.replace(cell_mod.SESSION_LIMITS, tests=True)
+
+
 def run(h: "Harness", claimed: Seeded, ctx: cell_mod.Context | None = None, **kw) -> cell_mod.Outcome:
     """The cell on its seeded prep, as a study run calls it: the session's limits, the harness's lease, a grader."""
     kw.setdefault("task", claimed.task)
@@ -514,7 +519,7 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs)
-    out = run(h, claimed)
+    out = run(h, claimed, limits=TESTED)
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
 
     ((cell_image, cell_net, sb),) = h.provider.started
@@ -573,7 +578,7 @@ def test_a_cell_runs_the_tests_the_verifier_froze_into_its_task(conn):
     ]
     claimed = seed(conn, blobs, tests=frozen)
     h = Harness(conn, blobs)
-    out = run(h, claimed)
+    out = run(h, claimed, limits=TESTED)
     assert out.status == "ok", out.error
     sb = h.provider.started[-1][2]
     assert not any("ls -1A" in c for c in sb.commands), "nothing is guessed from the checkout"
