@@ -1,8 +1,8 @@
 /**
- * How an organization's sandboxes run, for replaying mined tasks
+ * How an organization's sandboxes run, for replaying studied sessions
  * (docs/session-analytics.md, E5 "Setup"). One row per organization in the
  * gateway's `org_sandbox` (repo-root migrations/033_snapshots.sql): written
- * here from the Benchmarks tab, read by the mining service (`mining/`), which
+ * here from the Session Replay tab, read by the mining service (`mining/`), which
  * also records whether the provider answered (`checked_at`, `check_error`).
  *
  * Modal's token secret is sealed under the organization's id, as the GitHub
@@ -47,7 +47,7 @@ export function offeredSandboxProviders(deployment: readonly DeploymentSandboxPr
  */
 export const DEFAULT_BASE_IMAGE = 'ghcr.io/tuneloop/sandbox:1'
 
-/** What the Benchmarks tab shows of a setup. No secret is in it. */
+/** What the Session Replay tab shows of a setup. No secret is in it. */
 export interface SandboxSetup {
   provider: SandboxProvider
   modalTokenId: string | null

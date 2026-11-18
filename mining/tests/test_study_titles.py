@@ -22,7 +22,7 @@ def title_one(conn, model):  # noqa: F811
     assert job is not None
     settings = worker.Settings(database_url=URL, gateway_url="http://gw")
     return worker.title_one(
-        conn, job, settings, ConfigKey.from_hex(KEY_HEX), model_of=lambda setup, key, settings, dataset: model
+        conn, job, settings, ConfigKey.from_hex(KEY_HEX), model_of=lambda setup, key, settings: model
     )
 
 

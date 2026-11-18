@@ -1,6 +1,5 @@
 /**
- * A range on session start, as the New dataset and New study dialogs take
- * one: presets that count back from when the dialog opened, or a custom
+ * A range on session start, as the New study dialog takes one: presets that count back from when the dialog opened, or a custom
  * from–to of local days. Sent as `since`/`until` instants, an end left out
  * open.
  */

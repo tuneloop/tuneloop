@@ -1,9 +1,8 @@
-# Task replay's worker (`python -m tuneloop_mining replay`, docs/task-replay.md):
-# the cells of the runs the control plane starts from a dataset's "Run models",
-# each a frozen task replayed by a candidate model in a harness, in a sandbox
-# with no network; then their grading, the pairwise judging and the ratings.
-# The mining service's image, in a Deployment of its own, so a cell that holds
-# a thread for hours never stalls mining.
+# The replay worker (`python -m tuneloop_mining replay`, docs/studies.md): a
+# study's session runs, each a kept session replayed under one config in its
+# own harness, in a sandbox with no network; then their grading, the pairwise
+# judging and the ratings. The mining service's image, in a Deployment of its
+# own, so a run that holds a thread for hours never stalls mining.
 #
 # A cell's sandbox reaches nothing: the harness's model calls and its tool
 # calls come back through a relay over the provider's own exec stream to this
@@ -54,8 +53,8 @@ spec:
       containers:
         - name: replay
           image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
-          # Cells or comparisons at once in this pod: each holds a thread, and
-          # a relay into its sandbox, for as long as it runs (hours, for a cell).
+          # Runs or comparisons at once in this pod: each holds a thread, and
+          # a relay into its sandbox, for as long as it runs (hours, for a run).
           # The threads share one Python process, so more at once is more
           # replicas, not more threads: 11-13, 3 study runs took ~90m CPU and
           # ~35Mi each.

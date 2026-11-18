@@ -204,8 +204,8 @@ export function unservedModels(blocks: RoutingBlock[], offered: string[]): strin
 
 /**
  * A rule as kept, or why it is refused: candidates for Everything else, since
- * a config has nothing behind it; each entry's match checked as a dataset's
- * filters are (`checkFilters`); no two entries with the same match; every
+ * a config has nothing behind it; each entry's match checked against the
+ * published signals (`checkFilters`); no two entries with the same match; every
  * candidate a model the organization serves, each named once. Entries may be
  * none: Everything else alone routes every turn to one model.
  *
@@ -282,7 +282,7 @@ export interface StudyEstimate {
   runs: number
   /** The candidates' own calls: a mean session's cost for every run. */
   agentsUsd: number | null
-  /** The simulated user, the environment agent and grading: replay's means per cell, for every run. */
+  /** The simulated user, the environment agent and grading: their means per study run so far, for every run. */
   supportUsd: number | null
   totalUsd: number | null
 }
@@ -290,7 +290,7 @@ export interface StudyEstimate {
 /**
  * What a study will cost, before it runs: every run (sessions × configs, the
  * baseline included) costs a mean session's own, plus replay's support agents
- * and grading per cell. A part with no mean is left out of the total, which
+ * and grading per run. A part with no mean is left out of the total, which
  * is null only with neither: before any replay, the sessions' own cost is the
  * estimate.
  */

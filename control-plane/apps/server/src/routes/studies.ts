@@ -1,5 +1,5 @@
 /**
- * Studies (docs/studies.md): the Benchmarks V2 tab's API.
+ * Studies (docs/studies.md): the Session Replay tab's API.
  *
  * - `GET /api/studies/options?since&until`: what the New study dialog offers,
  *   and what must be done before one can be made.
@@ -27,7 +27,7 @@
  *
  * Making and cancelling need `canEditConfig`, as a routing draft does: a study
  * is routing that runs on the organization's providers and bills to it.
- * Reading needs `canMineDatasets`, as the Benchmarks tab does.
+ * Reading needs `canReadStudies`: a study replays everyone's sessions.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
@@ -38,7 +38,7 @@ import {
   STUDY_EFFORTS,
   StudyRefused,
   canEditConfig,
-  canMineDatasets,
+  canReadStudies,
   cancelStudy,
   createStudy,
   listStudies,
@@ -164,13 +164,13 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
 
   app.get('/api/studies', async (request, reply) => {
     const v = viewer(request)
-    if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+    if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
     return reply.send({ studies: await listStudies(deps.db, v.orgId) })
   })
 
   app.get<{ Params: { id: string } }>('/api/studies/:id', async (request, reply) => {
     const v = viewer(request)
-    if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+    if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
     const study = await readStudy(deps.db, v.orgId, request.params.id)
     if (!study) return reply.code(404).send({ error: 'no such study' })
     return reply.send({ study })
@@ -187,7 +187,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
 
   app.get<{ Params: { id: string } }>('/api/study-runs/:id', async (request, reply) => {
     const v = viewer(request)
-    if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+    if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
     const run = await readStudyRun(deps.db, v.orgId, request.params.id)
     if (!run) return reply.code(404).send({ error: 'no such run' })
     return reply.send({ run })
@@ -196,7 +196,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
   /** A blob the run's row names, read from the gateway; null once the reply is sent when it can't be. */
   async function runBlob(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, name: string) {
     const v = viewer(request)
-    if (!canMineDatasets(v)) {
+    if (!canReadStudies(v)) {
       await reply.code(403).send({ error: 'not permitted' })
       return null
     }
@@ -223,7 +223,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     '/api/studies/:id/sessions/:session/reference',
     async (request, reply) => {
       const v = viewer(request)
-      if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+      if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
       const { id, session } = request.params
       const reference = await readStudySessionReference(deps.db, v.orgId, id, session)
       if (reference === undefined) return reply.code(404).send({ error: 'no such session in this study' })
@@ -235,7 +235,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     '/api/studies/:id/sessions/:session/reference/patches/:n',
     async (request, reply) => {
       const v = viewer(request)
-      if (!canMineDatasets(v)) return reply.code(403).send({ error: 'not permitted' })
+      if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
       const { id, session, n } = request.params
       const at = /^\d{1,4}$/.test(n) ? Number(n) : null
       const digest = at === null ? null : await studySessionPatchDigest(deps.db, v.orgId, id, session, at)

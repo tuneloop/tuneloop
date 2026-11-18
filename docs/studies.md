@@ -443,8 +443,8 @@ and freeze stages.
 - The driver and the planner are used once per session, for the reference.
   Section 3 of [replay-git-gaps.md](replay-git-gaps.md), the candidate's run,
   still applies.
-- These stages stay in the code for the Benchmarks tab, which keeps working
-  as it does. Nothing is deleted here.
+- These stages stayed in the code for the Benchmarks tab, until it was
+  removed (2026-11-17).
 
 ### The session's title
 
@@ -829,7 +829,7 @@ rows and the mining service works them. The migration is
 
 Every query is scoped by organization. Making and cancelling a study need
 `canEditConfig`, since that makes and retires drafts. Reading needs
-`canMineDatasets`, as the Benchmarks tab does.
+`canReadStudies` (named `canMineDatasets` until 2026-11-17), the right to read every session.
 
 - **`GET /api/studies/options?since&until`** returns:
   - the published signals a rule may name, each `llm` signal with its
@@ -902,18 +902,19 @@ Every query is scoped by organization. Making and cancelling a study need
 ### Pages
 
 - **A tab of its own:**
-  `{path: '/benchmarks-v2', label: 'Benchmarks V2', admins: true}` in
-  `App.tsx`'s `TABS`.
-- **Sub-routes by query, as `Benchmarks.tsx` does them:** `/benchmarks-v2`
+  `{path: '/session-replay', label: 'Session Replay', admins: true}` in
+  `App.tsx`'s `TABS` (`/benchmarks-v2` and "Benchmarks V2" until
+  2026-11-17, when the Benchmarks tab was removed).
+- **Sub-routes by query** (`SessionReplay.tsx`): `/session-replay`
   is the list, `?study=<id>` is a study, `?study=<id>&session=<id>` one of
   its sessions, and `?study=<id>&run=<id>` one run.
 - **Built from the Benchmarks parts:**
   - `pages/benchmarks/parts.tsx`: `PageHead`, `Section`, `TableCard`,
-    `StatusBadge`, `rangeText`, `sessionHref` and `POLL_MS`;
+    `rangeText`, `sessionHref` and `POLL_MS`;
   - `components/ui`: `Dialog`, `MultiSelect`, `Seg`, `Tile` and
     `ConfirmButton`;
   - `ModelInput`.
-- **Polling:** pages poll while a study is live, as `DatasetList` does; a
+- **Polling:** pages poll while a study is live, as `DatasetList` did; a
   run's page, while the run is queued or running.
 - **What runs and preps say while they run** is in words a new user knows,
   not ours (AL-274). The agent run is never named: "agent run 3" reads as the
@@ -939,7 +940,7 @@ Every query is scoped by organization. Making and cancelling a study need
 deepseek`); Baseline (Base routing, or the model); Configs; Sessions,
 as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
 "+ New study" button. Above the list is the organization's sandbox setup,
-the Benchmarks tab's `SandboxPanel`, to show and edit (AL-259): a study's
+`SandboxPanel`, to show and edit (AL-259): a study's
 prep runs on its mining model, its judge is drawn from its judges, and every
 prep and run starts a sandbox from it.
 
@@ -1054,7 +1055,7 @@ Test first throughout.
 7. The session run: the replay loop claims a study run and goes session
    snapshot → layer → prep → cell. Results go to `study_runs`, and the study
    closes once its runs are final.
-8. The Benchmarks V2 tab: the list, the dialog and the study page.
+8. The Benchmarks V2 tab (now Session Replay): the list, the dialog and the study page.
 
 ## Decisions (the user's, 2026-11-09)
 
@@ -1067,6 +1068,7 @@ Test first throughout.
 - **Agent runs: one per user turn,** with generous time limits. No session
   is dropped for its length yet.
 - **The old code stays.** The Benchmarks tab and task mining are untouched.
+  (Both were removed on 2026-11-17, and this tab renamed Session Replay.)
 - **A rule's candidate is one model,** not a fallback list.
 - **A study can set the default** too.
 - **A candidate stands alone (the user's, 2026-11-11, AL-240):** its entries

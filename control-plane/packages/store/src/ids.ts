@@ -37,20 +37,6 @@ export function newInviteId(): string {
   return `inv_${token32(16)}`
 }
 
-export function newDatasetId(): string {
-  return `ds_${token32(16)}`
-}
-
-/** A task replay run (docs/task-replay.md §4). */
-export function newRunId(): string {
-  return `run_${token32(16)}`
-}
-
-/** One task run by one model in one harness. */
-export function newCellId(): string {
-  return `cell_${token32(16)}`
-}
-
 /** A study (docs/studies.md). */
 export function newStudyId(): string {
   return `std_${token32(16)}`

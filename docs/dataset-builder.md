@@ -1,5 +1,7 @@
 # The dataset builder: datasets filtered by signals
 
+**Removed (2026-11-17).** The Benchmarks tab, its datasets and task mining, and task replay runs were removed in favour of studies, now the Session Replay tab ([studies.md](studies.md)). No tables were dropped.
+
 Status: **built** (2026-11-04), all four steps, on branch `dataset-builder`,
 rebased onto main after `synthetic-traffic` (#115) merged. Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay). It is the

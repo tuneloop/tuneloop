@@ -9,9 +9,9 @@ then the task's own calls, whose changes are a code task's reference
   gates    the starting tree is wrong where the task looks (`start_gate`), or a
            code task's own steps diverged, or its change didn't land in a
            commit (`unlanded`): dropped, with the reasons
-  state    the starting state's files against the session's start commit,
-           into the blob store, for verify and grading to read without a
-           sandbox
+
+A study's reference (`study/prep.py`) is this run over the session's whole
+main thread, with no task image.
 """
 
 from __future__ import annotations
@@ -25,8 +25,6 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import rules
-from .blobs import Blobs
 from .sandbox.base import Exec, Limits, Provider
 from .shims import SHIMS
 
@@ -40,7 +38,7 @@ VERSION = 8
 HERE = Path(__file__).parent
 # The types whose reference is the patch the task's own calls made. Not debug:
 # it delivers why something is broken and how to fix it, and the fix is an
-# implement task of its own, so it is curated into claims (`curate.reference_kind`).
+# implement task of its own.
 CODE_TYPES = {"coding:implement", "coding:testing"}
 LANDING_DAYS = 14
 MIN_KEPT = 0.7  # the share of a reference's changed lines a commit must also hold
@@ -577,34 +575,3 @@ def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None, cove
         summary["coverage"] = cov
     status = "dropped" if reasons and task_type is not None else "ok"
     return {"status": status, "reasons": reasons, "flags": flags, "reference": reference, "summary": summary}
-
-
-def state_of(ran: dict, blobs: Blobs) -> dict:
-    """The starting state as blobs: per checkout the files that differ from
-    its start commit and the ones deleted; files outside every checkout."""
-    files = ran["before"]
-    st = json.loads(files.get("state.json", b"{}"))
-    after = json.loads(files.get("before.json", b"{}"))
-    out = {"checkouts": {}, "outside": {}, "cwd": after.get("cwd"), "skipped": st.get("skipped") or []}
-    for root, c in (st.get("checkouts") or {}).items():
-        kept = {}
-        for rel in c.get("files") or []:
-            if (data := files.get(f"state/checkouts/{root.lstrip('/')}/{rel}")) is not None:
-                kept[rel] = blobs.put(data)
-        out["checkouts"][root] = {"files": kept, "deleted": c.get("deleted") or [], "base": c.get("base")}
-    for path in st.get("outside") or []:
-        if (data := files.get(f"state/outside/{path.lstrip('/')}")) is not None:
-            out["outside"][path] = blobs.put(data)
-    return out
-
-
-def ended_of(ran: dict, blobs: Blobs) -> dict[str, str]:
-    """{rel: blob} of the files the task's own calls changed in its checkout,
-    as they ended: what a text task's reference is written from. A file named
-    like a credential is never kept, as the planner never replays a write of
-    one."""
-    return {
-        rel: blobs.put(text.encode())
-        for rel, text in json.loads(ran["task"].get("ended.json", b"{}")).items()
-        if not rules.SECRET_NAME.search(rel)
-    }

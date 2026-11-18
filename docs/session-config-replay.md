@@ -71,7 +71,8 @@ prod since 2026-11-10. Piece 9 is partly built.
 - **Cache warmth is per session** for draft traffic, so one run's cache
   can't shift another's routing.
 - **UI:** a separate Benchmarks V2 tab, sharing what it can with Benchmarks.
-  The old tab goes only if this works out.
+  The old tab goes only if this works out. (It went on 2026-11-17, and
+  Benchmarks V2 became Session Replay.)
 - **Session selection:** classify existing sessions and drop those the rule
   wouldn't touch. Repos and start state are handled as today.
 - **The environment agent is unchanged.** It answers from a recording or

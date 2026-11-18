@@ -6,7 +6,6 @@ import subprocess
 import tarfile
 
 from tuneloop_mining import snapshot
-from tuneloop_mining.blobs import LocalBlobs
 from tuneloop_mining.sandbox.base import Exec
 
 H = "/r"
@@ -229,7 +228,7 @@ class Scripted:
         self.closed = True
 
 
-def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
+def test_a_task_runs_before_the_snapshot_and_its_own_calls_after():
     before = {
         "log-before.jsonl": json.dumps({"phase": "before", "prepare": []})
         + "\n"
@@ -285,10 +284,6 @@ def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
 
     v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
     assert v["status"] == "ok" and v["reference"]["files"] == ["a.py"]
-    row = snapshot.state_of(ran, LocalBlobs(tmp_path))
-    assert row["checkouts"]["/r"]["deleted"] == ["old.py"] and row["cwd"] == "/r/sub"
-    assert LocalBlobs(tmp_path).get(row["checkouts"]["/r"]["files"]["a.py"]) == b"x = 2\n"
-    assert LocalBlobs(tmp_path).get(row["outside"]["/tmp/notes.md"]) == b"notes\n"
 
 
 def test_the_task_runs_in_the_checkout_the_replay_says_and_is_judged_there():
@@ -341,25 +336,6 @@ def test_the_task_runs_in_the_checkout_the_replay_says_and_is_judged_there():
     assert json.loads(box.files["/rerun/plan.json"])["task_checkout"] == "/r/.claude/worktrees/fix"
     v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
     assert any("do not fit the starting tree" in r for r in v["reasons"]), v["reasons"]
-
-
-def test_the_files_a_task_changed_are_kept_as_they_ended_whatever_its_type(tmp_path):
-    ran = {"before": {}, "task": {"ended.json": json.dumps({"docs/a.md": "# A\n"}).encode()}}
-    got = snapshot.ended_of(ran, LocalBlobs(tmp_path))
-    assert LocalBlobs(tmp_path).get(got["docs/a.md"]) == b"# A\n"
-    assert snapshot.ended_of({"before": {}, "task": {}}, LocalBlobs(tmp_path)) == {}
-
-
-def test_a_credentials_file_the_task_left_is_never_kept(tmp_path):
-    ran = {
-        "before": {},
-        "task": {
-            "ended.json": json.dumps(
-                {".env": "DB_PASSWORD=hunter2\n", "app/key.pem": "x", "docs/a.md": "# A\n"}
-            ).encode()
-        },
-    }
-    assert list(snapshot.ended_of(ran, LocalBlobs(tmp_path))) == ["docs/a.md"]
 
 
 # --- a whole session (a study's prep) ----------------------------------------------------------

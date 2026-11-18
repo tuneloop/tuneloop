@@ -1,6 +1,6 @@
-"""Task replay (docs/task-replay.md): a dataset's frozen tasks run against
-models in a harness, in a sandbox started from each task's snapshot, then
-graded, judged and rated.
+"""Replay (docs/task-replay.md, docs/studies.md): a session run against a
+model in a harness, in a sandbox started from its snapshot's harness layer,
+then graded, judged and rated.
 
 Enterprise's `eval/taskreplay/replay/`, ported. Each module says what it came
 from and what changed.

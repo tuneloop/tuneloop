@@ -12,9 +12,7 @@
  * this line rather than quietly at the server.
  */
 
-import type { Headline, Planning, RoutingEvidence } from './replay-rules'
 import type { Choice, StudyBase, StudyEffort, StudyEfforts, StudyEstimate, StudyRule } from './study-rule'
-export type { Headline, RoutingEvidence, Slice } from './replay-rules'
 export interface FieldProblem {
   path: string
   message: string
@@ -727,266 +725,18 @@ export const sessions = {
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
 }
 
-// ---- Datasets ---------------------------------------------------------------
+// ---- Replay -----------------------------------------------------------------
+// What a study's runs share with the server's `packages/store/src/replay.ts`
+// and the mining service's `replay/cell.py`.
 
-export type DatasetStatus = 'queued' | 'running' | 'ready' | 'done' | 'failed'
+export type Harness = 'claude-code' | 'codex' | 'opencode' | 'pi'
+export type Effort = 'low' | 'medium' | 'high'
 
-/** Each signal a dataset filters on, and the values a task's label for it must be one of. */
-export type DatasetFilters = Record<string, string[]>
-
-export interface DatasetListItem {
-  id: string
-  name: string
-  /** Tasks asked for: reused, and mined for the rest. */
-  size: number
-  status: DatasetStatus
-  /** What its tasks' labels must be; null for every task. */
-  filters: DatasetFilters | null
-  /** Its mining round: a dataset short once its tasks have all ended is mined again. */
-  round: number
-  /** Why it was done short of its size. */
-  shortReason: string | null
-  error: string | null
-  /** What labelling its sessions cost, on the organization's classifier. */
-  spentUsd: number
-  /** What its mining model's calls cost, as the gateway priced them. */
-  modelSpentUsd: number
-  createdAt: string
-  finishedAt: string | null
-  createdBy: { id: string; name: string | null; email: string } | null
-  /** The range its sessions started in; null at either end is open. */
-  since: string | null
-  until: string | null
-  /** Whose sessions, for a dataset made before the builder dropped it. */
-  owners: string[] | null
-  sessions: number
-  segmented: number
-  candidates: number
-  /** Tasks whose snapshot was made, and whose draft was. */
-  snapshotted: number
-  drafted: number
-  /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
-  tasks: number
-  /** Those it reused, frozen for another dataset or before it was made. */
-  reused: number
-  /** Those frozen tasks by type. */
-  byType: Record<string, number>
-  /** Its task replays: the sides with a graded cell on its tasks, what its runs spent, and its routing headline. */
-  replay: { sides: string[]; spentUsd: number; headline: Headline | null }
-}
-
-/** A frozen task a dataset holds. */
-export interface DatasetTask {
-  id: string
-  title: string
-  taskType: string
-  complexity: string | null
-  repo: string
-  sessionId: string
-  /** `main`, or the subagent whose run it is. */
-  agentId: string
-  turns: number | null
-  verdict: string | null
-  frozenAt: string
-  /** Models and harnesses with a cell for it done or on its way, from any run. */
-  taken: Taken[]
-}
-
-/** The first stage a task has not done (`tr_task_progress`, migration 039). */
-export type TaskStage = 'snapshot' | 'draft' | 'verify' | 'fix' | 'freeze' | 'frozen'
-/** What came of it there. */
-export type TaskStatus =
-  'waiting' | 'running' | 'retrying' | 'gave_up' | 'dropped' | 'out_of_rounds' | 'unchanged' | 'frozen'
-
-/** One of a dataset's tasks in mining: a candidate, or a span a fix made of one, and where it stands. */
-export interface TaskProgress {
-  taskKey: string
-  sessionId: string
-  agentId: string
-  firstRequestId: string
-  lastRequestId: string
-  turns: number
-  taskType: string
-  labels: Record<string, string>
-  origin: 'labels' | 'fix'
-  firstPrompt: string | null
-  stage: TaskStage
-  status: TaskStatus
-  ended: boolean
-  /** Why, from the stage it stands at. */
-  reasons: string[]
-  /** A verifier's drop: the failed drop checks and the criteria judged drop. */
-  droppedBy: string[] | null
-  verdictSummary: string | null
-  /** The frozen task, once this dataset holds it. */
-  taskId: string | null
-  /** Reused: frozen for another dataset or before this one was made. */
-  reused: boolean
-}
-
-export interface DatasetDetail {
-  dataset: DatasetListItem
-  tasks: DatasetTask[]
-  progress: TaskProgress[]
-  /** Task replay runs started on it, newest first. */
-  runs: ReplayRun[]
-  /** Its ratings, routing evidence, each side's stats and each task's latest scores. */
-  replay: DatasetReplay
-}
-
-export interface NewDataset {
-  name: string
-  size: number
-  /** Sessions started at or after this instant (ISO); open when absent. */
-  since?: string
-  /** Sessions started before this instant (ISO); open when absent. */
-  until?: string
-  filters?: DatasetFilters
-  /** Frozen tasks to hold from the start, from its pool. */
-  tasks?: string[]
-}
-
-/** A frozen task a dataset being made could reuse. */
-export interface PoolTask {
-  id: string
-  title: string
-  taskType: string
-  labels: Record<string, string>
-  repo: string
-  sessionId: string
-  startedAt: string
-}
-
-/** A published signal a dataset can filter on: an `llm` one with its declared values. */
+/** A published signal a study's rule can match: an `llm` one with its declared values. */
 export interface PoolSignal {
   name: string
   method: 'llm' | 'header'
   values: string[]
-}
-
-/** What a dataset being made is built from (`GET /api/datasets/pool`). */
-export interface DatasetPool {
-  tasks: PoolTask[]
-  signals: PoolSignal[]
-  /** Sessions in the range mining could pick that no dataset has picked yet. */
-  unmined: number
-}
-
-export const datasets = {
-  list: () => api.get<{ datasets: DatasetListItem[] }>('/api/datasets'),
-  get: (id: string) => api.get<DatasetDetail>(`/api/datasets/${encodeURIComponent(id)}`),
-  create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
-  pool: (range: { since?: string; until?: string } = {}) => {
-    const query = new URLSearchParams(Object.entries(range).filter((e): e is [string, string] => !!e[1]))
-    return api.get<DatasetPool>(`/api/datasets/pool${query.size ? `?${query}` : ''}`)
-  },
-}
-
-// ---- Task replay runs -----------------------------------------------------------
-// The server's `packages/store/src/replay.ts` (docs/task-replay.md §4).
-
-export type Harness = 'claude-code' | 'codex' | 'opencode' | 'pi'
-export type Effort = 'low' | 'medium' | 'high'
-export type RunStatus = 'queued' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
-
-export interface Taken {
-  model: string
-  harness: Harness
-}
-
-export interface RunSettings {
-  effort: Effort | null
-  parallel: number
-  grader: string
-  simulator: string
-  environment: string
-}
-
-export interface ReplayRun {
-  id: string
-  label: string
-  status: RunStatus
-  harness: Harness
-  models: string[]
-  settings: RunSettings
-  force: boolean
-  cells: number
-  done: number
-  failed: number
-  /** Its comparisons that failed or were cancelled: judged again if it is resumed. */
-  unjudged: number
-  spentUsd: number
-  error: string | null
-  createdAt: string
-  startedAt: string | null
-  finishedAt: string | null
-  createdBy: { id: string; name: string | null; email: string } | null
-  failures: Array<{ cellId: string; taskId: string; title: string; model: string; reason: string }>
-}
-
-export interface RunOptions {
-  harnesses: Harness[]
-  models: string[]
-  defaults: {
-    harness: Harness
-    parallel: number
-    support: Pick<RunSettings, 'grader' | 'simulator' | 'environment'> | null
-  }
-  unready: string | null
-  /** What a run's cost is estimated from: the averages of what the organization's cells cost so far. */
-  planning: Planning
-}
-
-export interface NewRuns {
-  harness: Harness
-  models: string[]
-  effort?: Effort | null
-  parallel?: number
-  support?: Partial<Pick<RunSettings, 'grader' | 'simulator' | 'environment'>>
-  force?: boolean
-  label?: string
-}
-
-export const runs = {
-  options: (dataset: string) => api.get<RunOptions>(`/api/datasets/${encodeURIComponent(dataset)}/run-options`),
-  start: (dataset: string, input: NewRuns) =>
-    api.post<{ runs: Array<{ id: string; tasks: number; models: string[] }> }>(
-      `/api/datasets/${encodeURIComponent(dataset)}/runs`,
-      input,
-    ),
-  cancel: (run: string) => api.post<{ run: ReplayRun }>(`/api/replay-runs/${encodeURIComponent(run)}/cancel`),
-  resume: (run: string) => api.post<{ run: ReplayRun }>(`/api/replay-runs/${encodeURIComponent(run)}/resume`),
-}
-
-// ---- Replay results -----------------------------------------------------------
-// The server's `packages/store/src/replay.ts`. What a cell kept (`detail`) is the
-// mining service's own, in its snake_case (`mining/src/tuneloop_mining/replay/cell.py`).
-
-export type CellStatus = 'queued' | 'running' | 'ok' | 'error' | 'cancelled'
-
-/** What a cell cost, as the gateway priced its calls. */
-export interface CellCosts {
-  agent: number
-  grade: number
-  replay: number
-}
-
-/** One cell on a task's page: a model's replay of it, in a harness, in a run. */
-export interface TaskResult {
-  cellId: string
-  runId: string
-  runLabel: string
-  model: string
-  harness: Harness
-  status: CellStatus
-  /** Null on a cell that is not `ok`, or one left ungraded. */
-  score: number | null
-  verdict: string | null
-  seconds: number | null
-  costs: CellCosts
-  reason: string | null
-  startedAt: string | null
-  finishedAt: string | null
 }
 
 /** A grade's gate, score or criterion row (`score.evaluate`). */
@@ -1000,40 +750,6 @@ export interface CellCheck {
   informational: boolean
 }
 
-/** One cell, for its result page; its blobs by name. */
-export interface CellResult extends TaskResult {
-  taskId: string
-  title: string
-  taskType: string
-  complexity: string | null
-  repo: string
-  datasetId: string
-  datasetName: string
-  settings: RunSettings
-  stoppedReason: string | null
-  error: string | null
-  checks: CellCheck[]
-  detail: Record<string, unknown>
-  blobs: string[]
-  /** The judge's verdicts on it against other sides. */
-  comparisons: CellComparison[]
-}
-
-/** One judge's verdict on a cell, from its side: this cell was A or B, and the judge preferred it clearly, slightly,
- *  not at all (`tie`), or the other (`slightly_other`, `clearly_other`). */
-export interface CellComparison {
-  id: string
-  other: string
-  otherCellId: string
-  side: 'A' | 'B'
-  preference: string | null
-  criteria: Record<string, { preference: string | null; evidence: string | null }> | null
-  analysis: string | null
-  judgeModel: string
-}
-
-// A side is a model in a harness, keyed `<harness>/<model>`.
-
 /** A side's rating in one metric and scope: Elo with its 90% interval, its judged record, and its cells' mean score. */
 export interface SideRating {
   elo: number
@@ -1045,189 +761,11 @@ export interface SideRating {
   score?: number | null
 }
 
-/** {metric: {scope: {side: rating}}}: metrics pairwise, per-cell, combined; scopes overall, a type, `complexity:<c>`. */
-export type Ratings = Record<string, Record<string, Record<string, SideRating>>>
-
-/** A side's own numbers over its latest graded cell per task. */
-export interface SideStat {
-  side: string
-  model: string
-  harness: Harness
-  tasks: number
-  meanScore: number | null
-  costPerTask: number | null
-  secondsPerTask: number | null
-}
-
-export interface DatasetReplay {
-  ratings: Ratings
-  routing: RoutingEvidence[]
-  stats: { overall: SideStat[]; byComplexity: Record<string, SideStat[]> }
-  /** Each task's latest graded cell per side. */
-  scores: Record<string, Record<string, { score: number; cellId: string }>>
-}
-
-export const cells = {
-  get: (id: string) => api.get<CellResult>(`/api/replay-cells/${encodeURIComponent(id)}`),
-  blob: (id: string, name: string) =>
-    api.get<TaskBlob>(`/api/replay-cells/${encodeURIComponent(id)}/blob?name=${encodeURIComponent(name)}`),
-  transcript: (id: string) =>
-    api.get<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>(
-      `/api/replay-cells/${encodeURIComponent(id)}/transcript`,
-    ),
-}
-
-// ---- Frozen tasks -------------------------------------------------------------
-// The server's `packages/store/src/tasks.ts`. The parts mining defines are its
-// own, in its snake_case (`mining/src/tuneloop_mining/spec.py`, `freeze.py`).
-
-/** A later user message the replay plays. */
-export interface ReplayMessage {
-  request_id: string
-  user: string
-  replying_to: string
-  answers: Array<{ question: string; answer: string }>
-}
-
-/** An outside call recorded for playback. */
-export interface CapturedCall {
-  tool_id: string
-  turn: number | null
-  in_task: boolean
-  kind: string
-  detail: string
-  write: boolean
-  state_dependent: boolean
-  error: boolean
-  call: string
-  result_chars: number
-  /** Why its output is never played back, or "". */
-  withheld: string
-  input: string | null
-  input_blob: string | null
-  output_blob: string | null
-  output_chars: number
-  found: boolean
-}
-
-export interface TaskReference {
-  kind: 'code' | 'text' | 'claims' | 'review'
-  status: string
-  data: Record<string, unknown>
-}
-
-export interface TaskVerification {
-  verdict: string | null
-  verify_version: number | null
-  model: string | null
-  summary: string | null
-  criteria: Record<string, string>
-  complexity: { level: string; why: string } | null
-  task_type: { type: string; why: string } | null
-}
-
-export interface FrozenTask {
-  id: string
-  title: string
-  taskType: string
-  complexity: string | null
-  labels: Record<string, string>
-  repo: string
-  harness: string | null
-  frozenAt: string
-  frozenBy: string
-  taskKey: string
-  source: { sessionId: string; agentId: string; firstRequestId: string; lastRequestId: string; turns: number }
-  input: string
-  inputIssues: Array<{ kind: string; detail: string }>
-  replay: ReplayMessage[]
-  cwd: string | null
-  checkouts: Array<{ path: string; repo: string; base: string | null }>
-  started: string | null
-  snapshot: { provider: string | null; ref: string | null }
-  capturedCalls: CapturedCall[]
-  reference: TaskReference
-  verification: TaskVerification | null
-}
-
-export interface StartingState {
-  checkouts: Array<{ path: string; files: number; deleted: number }>
-  outside: string[]
-  skipped: string[]
-  uncertainFiles: string[]
-}
-
-export interface Criterion {
-  verdict: string
-  evidence: string[]
-  fixes: Array<{ action: string; detail: string; turns: number[] }>
-}
-
-interface Step {
-  taskKey: string
-  at: string
-}
-
-export type ProvenanceStep =
-  | (Step & {
-      kind: 'draft'
-      status: string
-      stages: string[]
-      model: string | null
-      inputTokens: number
-      outputTokens: number
-      seconds: number | null
-      reasons: string[]
-    })
-  | (Step & {
-      kind: 'verify'
-      version: number
-      verifyVersion: number
-      status: string
-      verdict: string | null
-      model: string | null
-      inputTokens: number
-      outputTokens: number
-      seconds: number | null
-      reasons: string[]
-    })
-  | (Step & {
-      kind: 'fix'
-      version: number
-      round: number
-      status: string
-      model: string | null
-      inputTokens: number
-      outputTokens: number
-      seconds: number | null
-      reasons: string[]
-      actions: Array<{ action: string; detail: string; turns: number[] }>
-      result: Record<string, unknown>
-      span: { taskKey: string; firstRequestId: string; lastRequestId: string; turns: number } | null
-    })
-  | (Step & { kind: 'freeze'; by: string })
-
-export interface TaskDetail {
-  task: FrozenTask
-  datasets: Array<{ id: string; name: string }>
-  startingState: StartingState | null
-  findings: { summary?: string; criteria?: Record<string, Criterion> } | null
-  provenance: ProvenanceStep[]
-  /** Every cell that started on it, in any run, newest first. */
-  results: TaskResult[]
-}
-
-/** One of a task's blobs, as text: at most a million characters of it. */
+/** One of a run's blobs, as text: at most a million characters of it. */
 export interface TaskBlob {
   text: string
   bytes: number
   truncated: boolean
-}
-
-export const tasks = {
-  get: (id: string) => api.get<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),
-  blob: (id: string, digest: string) =>
-    api.get<TaskBlob>(`/api/tasks/${encodeURIComponent(id)}/blobs/${encodeURIComponent(digest)}`),
 }
 
 // ---- GitHub -----------------------------------------------------------------
@@ -1291,7 +829,7 @@ export const github = {
 /** Where an organization's sandboxes run (docs/session-analytics.md, E5 "Setup"). */
 export type SandboxProvider = 'kubernetes' | 'docker' | 'modal'
 
-/** The organization's sandbox setup, as the Benchmarks tab shows it. */
+/** The organization's sandbox setup, as the Session Replay tab shows it. */
 export interface SandboxSetup {
   provider: SandboxProvider
   modalTokenId: string | null
@@ -1306,7 +844,7 @@ export interface SandboxSetup {
   miningModel: string | null
   /** Whether a Mining key is stored. The key itself is never sent back. */
   hasMiningKey: boolean
-  /** Task replay's judge panel; empty: the mining model alone. */
+  /** The judge panel; empty: the mining model alone. */
   judges: string[]
   /** The mining service's last check that the provider and the model answer, and what failed. */
   checkedAt: string | null
@@ -1336,7 +874,7 @@ export interface SandboxInput {
   maxSandboxes?: number
   /** One of `miningModels`. */
   miningModel: string
-  /** Task replay's judge panel, each one of `miningModels`; empty for the mining model alone. */
+  /** The judge panel, each one of `miningModels`; empty for the mining model alone. */
   judges?: string[]
 }
 
@@ -1489,7 +1027,7 @@ export interface StudyDecision {
   made: 'unprompted' | 'reply'
 }
 
-/** One judge's verdict on a run, from its side (as a cell's `CellComparison`). */
+/** One judge's verdict on a run, from its side. */
 export interface StudyRunComparison {
   id: string
   /** The study that judged it: the run's own, or one that reuses the run. Sides are its configs. */

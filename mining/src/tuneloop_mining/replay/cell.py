@@ -1,19 +1,18 @@
-"""One cell (docs/task-replay.md §5): a frozen task run by one model in one
-harness, in a sandbox started from the task's harness layer. Enterprise's
+"""One cell (docs/task-replay.md §5): a study's session run (`study/run.py`), its session's prep run by one
+model in one harness, in a sandbox started from the session's harness layer. Enterprise's
 `eval/taskreplay/replay/cell.py` `run`, ported:
 
-  setup      the organization's sandbox setup, the frozen task, its harness layer
+  setup      the organization's sandbox setup, the session's harness layer
   sandbox    started from the layer with no network; the relay held open in it
-  prep       the task's test commands and their baseline, made by its first cell
+  prep       the session's test commands and their baseline, made by its first run
   files      the hook, the MCP stub and the harness's own config
-  runs       up to MAX_RUNS agent runs, one per message: the first is the task's first message with the
-             session before it as text above it; after each, the simulated user decides what comes next, unless
-             the support's spend has run past its ceiling (SUPPORT_CEILING_USD)
+  runs       agent runs, one per message: the first is the session's first message, with any conversation before
+             it as text above it; after each, the simulated user decides what comes next, unless the support's
+             spend has run past its ceiling (SUPPORT_CEILING_USD)
   verifier   the candidate's own patch (from what stood before its first run), the repo's tests, fail-on-base
-  grader     Claude Code on the run's grader model, in the same sandbox, then the score (`grader.py`, `score.py`);
-             a study's session run passes its own (`study/grade.py`)
+  grader     the grader phase its caller passes (`study/grade.py`), in the same sandbox
   outputs    blobs: the patch, the candidate's rebuilt session, the environment's log, each run's own output,
-             the grader's; the cell's row: what came of it, its score, its costs as the gateway priced them
+             the grader's; what came of it, its score, its costs as the gateway priced them, for its caller to write
 
 Every model call goes through the gateway on the organization's Mining key,
 marked as a replay and tagged with the cell's part, so its costs are sums of
@@ -26,7 +25,6 @@ from __future__ import annotations
 import gzip
 import json
 import re
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -54,7 +52,6 @@ from . import (
     layer,
     prep,
     relay,
-    score,
     simulator,
     stand_ins,
     verifier,
@@ -62,12 +59,9 @@ from . import (
 from . import task as task_mod
 
 PREP_VERSION = 3  # 2: the baseline runs with the stand-ins there; 3: a test command per project, as frozen
-MAX_RUNS = 8  # agent runs per cell, one per message the simulated user sends
 # The simulated user's answers in a row to one message that end the run as blocked, the third unsent: each is a
 # whole agent run, and a candidate that asks again after two is stuck on something answers don't supply.
 ANSWERS_BLOCKED = 3
-RUN_TIMEOUT_S = 30 * 60  # one agent run: one cut off ends its cell, graded on what it did
-SANDBOX_S = 3 * 3600
 COMPACT_AT = 0.8  # a text history's share of the candidate's window
 # The simulated user's context's share of its model's window; the rest is for its system prompt, the message it
 # decides on and its answer. Past it, the oldest blocks go brief (`simulator.Shown`).
@@ -103,8 +97,7 @@ SUPPORT_CEILING_USD = 100.0
 
 @dataclass(frozen=True)
 class RunLimits:
-    """How long a cell may go. A task cell's are the constants above. A study's session run
-    (docs/studies.md) sends every user turn of the session, so it is given far more."""
+    """How long a cell may go."""
 
     max_runs: int | None  # agent runs; None: one per user turn (the first message, then each in the script),
     # and the simulated user's answers to it beside
@@ -114,8 +107,7 @@ class RunLimits:
     support_ceiling_usd: float = SUPPORT_CEILING_USD  # what support may spend
 
 
-TASK_LIMITS = RunLimits(MAX_RUNS, RUN_TIMEOUT_S, SANDBOX_S, grade=True)
-# Generous on purpose: no session is dropped for its length (docs/studies.md, decisions). Graded by the session
+# A study's session run (docs/studies.md) sends every user turn of the session. Generous on purpose: no session is dropped for its length (docs/studies.md, decisions). Graded by the session
 # grader its run passes (`study/grade.py`).
 SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=True)
 
@@ -168,7 +160,7 @@ class Candidate:
 @dataclass
 class ToGrade:
     """What a grader phase reads once the candidate is done: its sandbox, its rebuilt session, and what its runs and
-    the verifier phase left. A task's is `grade_task`; a study's session run passes its own (`study/grade.py`)."""
+    the verifier phase left (`study/grade.py`)."""
 
     sb: object
     read: Callable[[str], bytes | None]
@@ -342,37 +334,31 @@ class _Patient:
 def run(
     ctx: Context,
     cell: db.Cell,
-    task: task_mod.ReplayTask | None = None,
-    limits: RunLimits = TASK_LIMITS,
-    renew: Callable[[], str] | None = None,
+    task: task_mod.ReplayTask,
+    limits: RunLimits,
+    renew: Callable[[], str],
+    grade: Callable,
     wait_unserved: bool = False,
-    grade: Callable | None = None,
     progress: Progress | None = None,
 ) -> Outcome:
     """The cell, end to end. Its row is the caller's to write.
 
-    A replay cell runs its frozen task, held by its `replay_cells` lease. A study's session run
-    (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, its own lease's renewal and its own
-    grader phase (`grade`: `(ToGrade, Outcome, put) -> None`, in place of `grade_task`); `wait_unserved`
-    while its draft is new, since the gateway serves a draft only from its next reconcile: an unserved model then
-    waits rather than ending the run; and the `Progress` its pages read, told of each phase here."""
+    A study's session run (`study/run.py`) passes its session's prep as the task, `SESSION_LIMITS`, its own
+    lease's renewal (`renew`: `mine`, `cancelled` or `lost`) and its own grader phase (`grade`: `(ToGrade, Outcome,
+    put) -> None`); `wait_unserved` while its draft is new, since the gateway serves a draft only from its next
+    reconcile: an unserved model then waits rather than ending the run; and the `Progress` its pages read, told of
+    each phase here."""
     conn = ctx.conn
     progress = progress or Progress()
     setup = mining_db.setup(conn, cell.org_id)
     if setup is None or not setup.mining_key:
         return Outcome("error", error="no sandbox setup, or no mining model chosen")
     adapter = harness.ADAPTERS[cell.harness]  # replay_runs' check holds the harness to one of them
-    if task is None:
-        try:
-            task = task_mod.load(conn, cell.org_id, cell.task_id)
-        except LookupError as e:
-            return Outcome("error", error=str(e))
-    renew = renew or (lambda: db.renew(conn, cell))
     snapshot = task.sandbox.get("snapshot") or {}
     if snapshot.get("provider") != setup.provider:
         return Outcome(
             "error",
-            error=f"the task was frozen on {snapshot.get('provider')} sandboxes, and the "
+            error=f"the session was prepped on {snapshot.get('provider')} sandboxes, and the "
             f"organization now runs {setup.provider}",
         )
     key = ctx.mining_key_of(setup)
@@ -412,7 +398,7 @@ def run(
     seen: dict = {}  # the candidate's rebuilt session, once the grader has read it
     try:
         _replay(
-            ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade or grade_task,
+            ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade,
             sim_window, progress,
         )  # fmt: skip
     except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
@@ -562,7 +548,7 @@ def _grade(
     grade: Callable,
 ) -> None:
     """The grader phase, in the same sandbox, then the score (§5.7), on the candidate's session as capture holds it
-    (`TRANSCRIPT_TRIES`): `grade`, a task's (`grade_task`) or a study's session run's."""
+    (`TRANSCRIPT_TRIES`): `grade`, a study's session run's (`study/grade.py`)."""
     held = renew()  # the grader can take most of a lease
     if held != "mine":
         out.status, out.stopped_reason = held, _HELD[held]
@@ -587,51 +573,6 @@ def _grade(
     grade(g, out, ctx.blobs.put)
 
 
-def grade_task(g: ToGrade, out: Outcome, put: Callable[[bytes], str]) -> None:
-    """A task's grader, in the cell's sandbox, then the score: the grader's answer composed with the verifier's
-    gates. A grader with no answer leaves the cell ungraded, never scored 0."""
-    task, files, runs = g.task, g.files, g.runs
-    got = grader.run(
-        g.sb,
-        g.read,
-        task,
-        g.model_id,
-        g.doc,
-        [r["message"] for r in runs],
-        [r.get("reply") or "" for r in runs],
-        g.entries,
-        work_dir=g.work_dir,
-        has_tests=any(re.fullmatch(r"tests/\d+/exit", name) for name in files),
-        baseline=g.baseline,
-        notes=g.notes,
-    )
-    out.blobs["grader/session"] = put(got["stream"].encode())
-    if got["written"]:
-        out.blobs["grader/written"] = put(json.dumps(got["written"]).encode())
-
-    ref = task.host.get("reference") or {}
-    data = ref.get("data") or {}
-    patch = task_mod.text(g.read, data.get("patch_blob")) if data.get("patch_blob") else ""
-    with tempfile.TemporaryDirectory() as d:  # the cell's files where the checks read them
-        trial = Path(d)
-        (trial / "grader").mkdir()
-        (trial / "grader" / "grade.json").write_text(json.dumps(got["grade"]))
-        if g.baseline is not None:
-            (trial / "baseline.json").write_text(json.dumps(g.baseline))
-        for name, blob in files.items():
-            (trial / "verifier" / name).parent.mkdir(parents=True, exist_ok=True)
-            (trial / "verifier" / name).write_bytes(blob)
-        scored = score.evaluate(
-            {"type": task.sandbox.get("task_type") or "", "gt_git": bool(patch)},
-            "\n\n".join(r.get("reply") or "" for r in runs),
-            (files.get("agent.patch") or b"").decode(errors="replace"),
-            patch or data.get("document") or "",
-            trial_dir=d,
-        )
-    out.score, out.verdict, out.checks = scored["score"], scored["verdict"], scored["checks"]
-    out.detail["grade"] = {**{k: v for k, v in got["grade"].items()}, "analysis": scored["analysis"]}
-
-
 def _runs(
     ctx: Context,
     cell,
@@ -645,8 +586,8 @@ def _runs(
     dev_home,
     out: Outcome,
     set_part,
-    limits: RunLimits = TASK_LIMITS,
-    renew: Callable[[], str] | None = None,
+    limits: RunLimits,
+    renew: Callable[[], str],
     sim_window: int = DEFAULT_WINDOW,
     follow: Callable[[], None] | None = None,
     progress: Progress | None = None,
@@ -655,7 +596,6 @@ def _runs(
     """The candidate's runs, one per user message the simulated user sends; `follow` after each (the branches'
     tips, `verifier.follow`). `changed`: whether the candidate has changed anything yet (`verifier.changed`; None:
     it can't tell), asked before a final decision while a nudge may be opened."""
-    renew = renew or (lambda: db.renew(ctx.conn, cell))
     progress = progress or Progress()
     settings = cell.settings
     key = link.key

@@ -1,5 +1,5 @@
 /**
- * The transcript's blocks as the drawer and the Benchmarks pages draw them:
+ * The transcript's blocks as the drawer and the Session Replay pages draw them:
  * how a reply's thinking sits among its tool calls and messages.
  */
 import { describe, expect, it } from 'vitest'

@@ -1,6 +1,6 @@
 /**
  * A study's results as its page reads them (docs/session-grading.md,
- * "Results"): the dataset page's leaderboard and quality-against-cost chart
+ * "Results"): the leaderboard and quality-against-cost chart
  * (`benchmarks/Judging`), with configs as the sides and a session as what a
  * side's numbers are per, and each candidate against the baseline. The
  * study's pool is rated with its baseline at 1000, and each resample of the

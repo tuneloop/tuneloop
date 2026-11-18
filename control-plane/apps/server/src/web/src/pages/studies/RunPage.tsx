@@ -1,6 +1,5 @@
 /**
- * One study run: a kept session re-run under one config, as a task replay's
- * result page shows a cell (`benchmarks/ResultPage`): how it ended, its score
+ * One study run: a kept session re-run under one config: how it ended, its score
  * and what it cost; its grade against the session's reference and decisions
  * (the gates, the rubric's criteria with their evidence, each decision
  * marked); the judge's comparisons with the other configs' runs of the
@@ -17,7 +16,7 @@ import { ApiError, studyRuns as runsApi, type StudyRunResult } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
 import { Comparisons, Grade, ScoreBadge } from '../benchmarks/grade-parts'
-import { HARNESS_NAMES } from '../benchmarks/RunDialog'
+import { HARNESS_LABEL } from '../benchmarks/sides'
 import {
   OnThisPage,
   PageHead,
@@ -32,7 +31,6 @@ import {
   transient,
 } from '../benchmarks/parts'
 import { Changes, Replay, SettingsFacts, replayTail, type ReplayRun } from '../benchmarks/replay-parts'
-import type { Harness } from '@/lib/api'
 import { Fact, RunProgress, runTone } from './parts'
 
 type Any = Record<string, unknown>
@@ -41,13 +39,13 @@ const str = (x: unknown) => (typeof x === 'string' ? x : '')
 
 export function RunPage({
   id,
-  onBenchmarks,
+  onHome,
   onStudy,
   onSession,
   onRun,
 }: {
   id: string
-  onBenchmarks: () => void
+  onHome: () => void
   onStudy: (study: string) => void
   onSession: (study: string, session: string) => void
   onRun: (study: string, run: string) => void
@@ -101,7 +99,7 @@ export function RunPage({
 
   const session = r?.title || r?.sessionId || ''
   const trail = [
-    { label: 'Benchmarks V2', go: onBenchmarks },
+    { label: 'Session Replay', go: onHome },
     ...(r
       ? [
           { label: r.studyLabel, go: () => onStudy(r.studyId) },
@@ -144,7 +142,7 @@ export function RunPage({
           }
           actions={r.score !== null ? <ScoreBadge score={r.score} verdict={r.verdict} /> : null}
           facts={[
-            HARNESS_NAMES[r.harness as Harness] ?? r.harness,
+            HARNESS_LABEL[r.harness] ?? r.harness,
             r.repo ?? 'no repo',
             <span key="served" className="font-mono text-[12px]">
               {r.config.servedAs}

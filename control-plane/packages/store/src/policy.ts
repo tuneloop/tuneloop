@@ -65,11 +65,11 @@ export function canReadAllSessions(viewer: Viewer): boolean {
 }
 
 /**
- * Create task-mining datasets and read them. A dataset is mined from every
- * session in its window, and its candidates show what each person asked, so
- * this is the right to read every session, no wider.
+ * Read studies. A study replays sessions from everyone in its range, and its
+ * pages show what each person asked, so this is the right to read every
+ * session, no wider.
  */
-export function canMineDatasets(viewer: Viewer): boolean {
+export function canReadStudies(viewer: Viewer): boolean {
   return canReadAllSessions(viewer)
 }
 

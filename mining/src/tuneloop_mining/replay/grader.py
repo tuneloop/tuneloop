@@ -3,12 +3,12 @@ phase has captured its patch and run the tests, one Claude Code run grades it in
 repo, the candidate's tree and the toolchain at hand, on the run's grader model. Enterprise's
 `eval/taskreplay/replay/grader.py`, ported.
 
-It gets /grader: GRADE.md (the rules and the task type's rubric, `rubrics.py`), the conversation before the
-task, the re-run as the user saw it (messages and replies, no tool calls), the candidate's calls to outside
-systems with what the environment answered, its whole tool trace for judging whether the synthetic environment
-affected the run (environment.txt), the files it wrote outside the checkouts, the reference, and the tests at
-the start. None of it is in the sandbox while the candidate works. Its answer comes back in the schema's shape
-(Claude Code's --json-schema); the host turns it into a score (`score.py`).
+What /grader holds is a study's session grader's (`study/grade.py`): its rules and rubric, the re-run as the
+user saw it, the candidate's calls to outside systems with what the environment answered, its whole tool trace,
+the files it wrote outside the checkouts, and the reference. Here are the parts it reads the candidate's
+session with (`conversation`, `trace`, `outside`, `written`) and the one Claude Code run (`ask`). None of it is
+in the sandbox while the candidate works. Its answer comes back in the schema's shape (Claude Code's
+--json-schema); the host turns it into a score (`score.py`).
 
 What changed from enterprise's:
   - the re-run, the trace and the files written are read from the candidate's session as the gateway rebuilt
@@ -32,21 +32,19 @@ import time
 
 from ..llm import RETRIED
 from ..session import Document, path_of
-from . import harness, history, rubrics
+from . import harness
 from .history import _SYNTHETIC, _calls_by_block, _content_text, _result_text, _texts, is_real_user_event
 from .simulator import _main
-from .task import Read, ReplayTask, text
 
 EFFORT = "high"
 BUDGET = (
     5.0  # dollars per cell, Claude Code's --max-budget-usd (it prices the ids it knows; the timeout bounds the rest)
 )
-TIMEOUT_S = 40 * 60  # inside the cell's lease, which is renewed just before (db.LEASE_S)
+TIMEOUT_S = 40 * 60  # inside the run's lease, which is renewed just before (db.STUDY_RUN_LEASE_S)
 # A grader whose model failed it (Claude Code's own retries gave up: "API Error: 503 …", AL-247) is asked once more,
 # this long after, before the cell is left ungraded: twice TIMEOUT_S still fits the lease.
 ASKS, PAUSE_S = 2, 120
 CLAUDE_RETRIES = 15  # Claude Code's own retries of a failed model call: the most it takes (it clamps there; 10 unset)
-HISTORY_CHARS = 250_000  # the conversation before the task; the grader reads it with its tools, not all at once
 OUTSIDE_CLIP = 6_000
 TRACE_RESULT_CLIP = 800  # characters of each tool result in environment.txt
 TRACE_MAX = 150_000
@@ -264,28 +262,7 @@ def written(doc: dict | None, checkouts: list[str]) -> list[str]:
     return out
 
 
-# --- the inputs --------------------------------------------------------------------------
-
-
-def reference_files(read: Read, task: ReplayTask, name: str) -> dict[str, str]:
-    """reference/ for the grader: the patch, the document, and a review's findings or an exploration's
-    claims with the ids GRADE.md counts by."""
-    ref = task.host.get("reference") or {}
-    data = ref.get("data") or {}
-    files: dict[str, str] = {}
-    if data.get("patch_blob"):
-        files["reference.patch"] = text(read, data["patch_blob"])
-    if data.get("document"):
-        files["reference.md"] = data["document"]
-    if name == "review" and data.get("findings"):
-        files["findings.json"] = json.dumps(
-            [{"id": f"R{i + 1}", **f} for i, f in enumerate(data["findings"]) if isinstance(f, dict)], indent=1
-        )
-    if name == "explore" and data.get("claims"):
-        files["claims.json"] = json.dumps(
-            [{"id": f"C{i + 1}", **c} for i, c in enumerate(data["claims"]) if isinstance(c, dict)], indent=1
-        )
-    return files or {"reference.md": "(the reference has no text)"}
+# --- what the grader is told ---------------------------------------------------------------
 
 
 def history_notes(stats: dict | None, window: int) -> list[str]:
@@ -298,57 +275,6 @@ def history_notes(stats: dict | None, window: int) -> list[str]:
             f"inputs shortened, and {stats.get('items_left_out', 0)} of the oldest items left out."
         )
     return notes
-
-
-def inputs(
-    read: Read,
-    task: ReplayTask,
-    doc: dict | None,
-    sent: list[str],
-    replies: list[str],
-    entries: list[dict],
-    *,
-    work_dir: str,
-    has_tests: bool,
-    baseline: dict | None,
-    notes: list[str] = (),
-) -> tuple[str, list[dict], dict[str, str], list[str]]:
-    """(rubric name, reference items, {path under /grader: content}, files written outside the checkouts)."""
-    ref = task.host.get("reference") or {}
-    name = rubrics.rubric_for(task.sandbox.get("task_type") or "", ref)
-    items = rubrics.reference_items(name, ref)
-    refs = reference_files(read, task, name)
-    blob = (task.sandbox.get("history") or {}).get("blob")
-    data = read(blob) if blob else None
-    if data:
-        hist, _ = history.text_history(json.loads(data), HISTORY_CHARS)
-    else:
-        hist = "(the task starts the session: there was no conversation before it)"
-    checkouts = task.sandbox.get("checkouts") or []
-    wrote = written(doc, [c["path"] for c in checkouts])
-    files = {
-        "GRADE.md": rubrics.grade_md(
-            name,
-            task_type=task.sandbox.get("task_type") or "",
-            start_dir=task.sandbox.get("cwd") or task.home or "/",
-            checkouts=checkouts,
-            work_dir=work_dir,
-            reference_files=list(refs),
-            ref_items=items,
-            has_tests=has_tests,
-            has_baseline=baseline is not None,
-        ),
-        "history.txt": hist,
-        "conversation.txt": conversation(doc, sent, replies),
-        "outside.json": json.dumps(outside(entries), indent=1),
-        "environment.txt": trace(doc, sent, entries, notes),
-        "written.txt": "\n".join(wrote) + "\n" if wrote else "(none)\n",
-        "schema.json": json.dumps(rubrics.schema(name, [it["id"] for it in items])),
-        **{f"reference/{k}": v for k, v in refs.items()},
-    }
-    if baseline is not None:
-        files["baseline.json"] = json.dumps(baseline)
-    return name, items, files, wrote
 
 
 # --- the run -----------------------------------------------------------------------------
@@ -376,7 +302,7 @@ def command(
     timeout: int = TIMEOUT_S,
 ) -> str:
     """One read-only Claude Code run over `folder`, answering in the shape of `folder`/schema.json: the grader's, and
-    the pairwise judge's (`pairwise.run`)."""
+    a study's pairwise judge's (`study/judge.py`)."""
     q = shlex.quote
     return (
         f"mkdir -p {folder}/.claude && cd {folder} && timeout -k 10 {timeout} claude -p {q(prompt)} "
@@ -426,34 +352,9 @@ def restore_written(sb, kept: dict[str, str | None]) -> None:
             sb.put(p, base64.b64decode(b64))
 
 
-def run(
-    sb,
-    read: Read,
-    task: ReplayTask,
-    model_id: str,
-    doc: dict | None,
-    sent: list[str],
-    replies: list[str],
-    entries: list[dict],
-    *,
-    work_dir: str,
-    has_tests: bool,
-    baseline: dict | None,
-    notes: list[str] = (),
-) -> dict:
-    """Grade the candidate in `sb`. {grade: grade.json's contents, stream: the grader's own output, written: the
-    files kept}."""
-    name, items, files, wrote = inputs(
-        read, task, doc, sent, replies, entries, work_dir=work_dir, has_tests=has_tests, baseline=baseline, notes=notes
-    )
-    got = ask(sb, files, model_id, wrote)
-    got["grade"] = {"rubric": name, **got["grade"], "reference_items": [it["id"] for it in items]}
-    return got
-
-
 def ask(sb, files: dict[str, str], model_id: str, wrote: list[str]) -> dict:
     """`files` under /grader, the files the candidate wrote outside the checkouts kept, then one Claude Code run over
-    them: a task's grader and a study's session grader (`study/grade.py`). {grade: {model, harness, effort, ok, error,
+    them: a study's session grader (`study/grade.py`). {grade: {model, harness, effort, ok, error,
     environment, turns, answer}, stream, written}."""
     for rel, content in files.items():
         sb.put(f"{DIR}/{rel}", content.encode())
