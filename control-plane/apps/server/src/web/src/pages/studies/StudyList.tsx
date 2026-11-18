@@ -21,7 +21,7 @@ import { cn } from '@/lib/utils'
 import { POLL_MS, Reconnecting, TableCard, day, money, td, th, transient } from '../benchmarks/parts'
 import { IMPORTED_CHOSEN, importedSessions } from '../Import'
 import { NewStudy } from './NewStudy'
-import { StudyStatusBadge, live, ruleText, shortModel } from './parts'
+import { StudyStatusBadge, live, shortLabel, shortModel } from './parts'
 
 export function StudyList({
   onOpen,
@@ -134,7 +134,7 @@ export function StudyList({
             <thead>
               <tr>
                 <th className={th}>Study</th>
-                <th className={th}>Rule</th>
+                <th className={th}>Tries</th>
                 <th className={th}>Baseline</th>
                 <th className={cn(th, 'text-right')}>Configs</th>
                 <th className={cn(th, 'text-right')}>Sessions</th>
@@ -152,8 +152,14 @@ export function StudyList({
                   onClick={() => onOpen(s.id)}
                 >
                   <td className={cn(td, 'font-medium text-primary')}>{s.label}</td>
-                  <td className={cn(td, 'max-w-[340px] truncate text-muted-fg')} title={ruleText(s.rule)}>
-                    {ruleText(s.rule)}
+                  {/* A line per config, up to three; every one on hover. */}
+                  <td className={cn(td, 'max-w-[340px] text-muted-fg')} title={s.tries.map(shortLabel).join('\n')}>
+                    {s.tries.slice(0, 3).map((t, i) => (
+                      <div key={i} className="truncate">
+                        {shortLabel(t)}
+                      </div>
+                    ))}
+                    {s.tries.length > 3 ? <div>+{s.tries.length - 3} more</div> : null}
                   </td>
                   <td className={td}>{s.baselineModel ? shortModel(s.baselineModel) : 'Base routing'}</td>
                   <td className={cn(td, 'text-right font-mono')}>{s.configs}</td>

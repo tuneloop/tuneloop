@@ -356,6 +356,8 @@ export interface StudyListItem {
   rule: StudyRule
   baselineModel: string | null
   configs: number
+  /** Its candidate configs' labels, in order: what it tries against the baseline. */
+  tries: string[]
   /** Those it was given by hand and those it picks at random, together. */
   sessionsWanted: number
   /** Those it was given by hand (AL-258). */
@@ -899,16 +901,17 @@ export async function createStudy(
 
 // ---- adding to a study (AL-286) ----
 
+// Shown in the Add dialogs as they are (wording confirmed with the user, 2026-11-18).
 const CLOSED: Partial<Record<StudyStatus, string>> = {
-  cancelled: 'a cancelled study can’t be added to',
-  failed: 'a failed study can’t be added to: start a new one',
+  cancelled: 'A cancelled study can’t be added to.',
+  failed: 'A failed study can’t be added to: start a new one.',
 }
 const OLDER_VERSIONS =
-  'its runs were made by an older version of Session Replay, so a new config’s runs couldn’t be compared with them ' +
-  'fairly: start a new study to try it'
+  'This study’s runs were made before Session Replay was last updated, so new configs can’t be compared with ' +
+  'them fairly. Start a new study to try them.'
 const NO_VERSIONS =
-  'Session Replay hasn’t said which version it runs since it last started, so whether this study’s runs are ' +
-  'current can’t be told: try again once it is running'
+  'Session Replay hasn’t started since it was last updated, so it can’t tell yet whether this study’s runs are ' +
+  'current. Try again in a minute.'
 
 interface Addable {
   label: string
@@ -980,7 +983,7 @@ async function reopen(tx: DB, orgId: string, id: string): Promise<boolean> {
   return Boolean(row)
 }
 
-const ENDED_MEANWHILE = 'the study was cancelled or failed meanwhile'
+const ENDED_MEANWHILE = 'The study was cancelled or failed meanwhile.'
 
 /** The options for adding to a study: the New study dialog's over its range, and what it has left to add. */
 export async function studyAddOptions(db: DB, orgId: string, id: string): Promise<StudyAddOptions | undefined> {
@@ -1026,13 +1029,16 @@ export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promi
   if (chosen.length + input.sessions === 0) {
     throw new StudyRefused(400, 'no sessions to add: choose some, or ask for some at random')
   }
-  const held = await db.all<{ id: string }>(
-    `SELECT session_id AS id FROM study_sessions
-      WHERE org_id = $1 AND study_id = $2 AND session_id = ANY($3) AND (kept OR labelled_at IS NULL)
-      ORDER BY session_id`,
+  const held = await db.all<{ title: string | null; id: string }>(
+    `SELECT ${sessionTitle('s')} AS title, x.session_id AS id FROM study_sessions x
+       LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+      WHERE x.org_id = $1 AND x.study_id = $2 AND x.session_id = ANY($3) AND (x.kept OR x.labelled_at IS NULL)
+      ORDER BY x.session_id`,
     [input.orgId, input.id, chosen],
   )
-  if (held.length) throw new StudyRefused(400, `already in this study: ${held.map((r) => r.id).join(', ')}`)
+  if (held.length) {
+    throw new StudyRefused(400, `Already in this study: ${held.map((r) => r.title ?? r.id).join(', ')}.`)
+  }
   const runs = (study.sessionsWanted + study.sessionsChosen + chosen.length + input.sessions) * study.configs
   if (runs > MAX_STUDY_RUNS) {
     throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
@@ -1138,7 +1144,7 @@ export async function addStudyConfigs(
   const planned = expandStudy(block, rule, efforts).configs.filter(
     (c) => !sameAsBaseline(c, baseline, efforts.baseline),
   )
-  if (planned.length === 0) throw new StudyRefused(400, 'every config it makes is the baseline: nothing to add')
+  if (planned.length === 0) throw new StudyRefused(400, 'Every config here is the baseline: nothing to add.')
   const unserved = unservedModels(
     planned.map((c) => c.routing),
     offered,
@@ -1156,7 +1162,7 @@ export async function addStudyConfigs(
     have.add(identity)
     adding.push({ config, runs })
   }
-  if (adding.length === 0) throw new StudyRefused(400, 'every config it makes is one the study runs already')
+  if (adding.length === 0) throw new StudyRefused(400, 'Every config here is one the study already runs.')
   const candidates = existing.filter((c) => c.role === 'candidate').length + adding.length
   if (candidates > MAX_STUDY_CONFIGS) {
     throw new StudyRefused(400, `${candidates} configs: a study runs at most ${MAX_STUDY_CONFIGS} besides its baseline`)
@@ -1205,6 +1211,7 @@ interface StudyRow {
   createdAt: Date
   finishedAt: Date | null
   configs: number
+  tries: string[]
   sessionsChosen: number
   sessionsKept: number
   runs: number
@@ -1224,6 +1231,8 @@ const STUDY_COLUMNS = `
   s.error, s.select_cost_usd AS "selectCostUsd", s.created_by AS "createdBy", s.created_at AS "createdAt",
   s.finished_at AS "finishedAt",
   (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs,
+  (SELECT coalesce(array_agg(c.label ORDER BY c.position), '{}') FROM study_configs c
+    WHERE c.org_id = s.org_id AND c.study_id = s.id AND c.role = 'candidate') AS tries,
   (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.chosen)
     AS "sessionsChosen",
   (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.kept)
@@ -1260,6 +1269,7 @@ function listItem(row: StudyRow): StudyListItem {
     rule: row.rule,
     baselineModel: row.baselineModel,
     configs: row.configs,
+    tries: row.tries,
     // `sessions_wanted` is those it picks at random (057).
     sessionsWanted: row.sessionsWanted + row.sessionsChosen,
     sessionsChosen: row.sessionsChosen,
