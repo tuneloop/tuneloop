@@ -282,7 +282,7 @@ versions (`replay/harness_image.py`):
   picking or prepping its sessions and no image of the current bundle, and
   builds theirs, so it is ready by the time the sessions are prepped (their
   snapshots took 20+ minutes in the 2026-11-17 run, the image's build 25).
-- **Claimed like a session snapshot** (`harness_images`, migration 063): one
+- **Claimed like a session snapshot** (`harness_images`, migration 064): one
   worker builds it, whether that thread or a run that found none, and a run
   that finds another worker building it is handed back to wait. A build
   counts against the organization's sandbox cap while it runs. Its bundle names every version and the
@@ -393,7 +393,7 @@ the Mac (25 GB free at the start) and crashed the engine.
    ([Saving images on Docker](#saving-images-on-docker-al-285)).
 3. **AL-283, the org image**, in pieces (built 2026-11-18):
    1. Rust without rust-docs, in `toolchain.rust`.
-   2. Recipe versions (`sandbox_recipes`, migration 064).
+   2. Recipe versions (`sandbox_recipes`, migration 065).
    3. Building and checking a version, per provider (`recipe.py`).
    4. The agent, offline, and its short circuit (`recipe_agent.py`).
    5. The periodic comparison that starts it, once a batch settles

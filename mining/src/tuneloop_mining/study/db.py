@@ -268,6 +268,42 @@ def record_session(
     return True
 
 
+_MISSING = """
+select x.session_id
+  from study_sessions x
+ where x.org_id = %(org)s and x.study_id = %(id)s and x.kept
+   and exists (select 1 from study_configs c
+                where c.org_id = x.org_id and c.study_id = x.study_id
+                  and not exists (select 1 from study_runs r
+                                   where r.org_id = c.org_id and r.study_id = c.study_id
+                                     and r.session_id = x.session_id and r.config_id = c.id))
+ order by x.session_id
+"""
+
+
+def queue_missing(conn, st: Study, version: int, grade_version: int) -> bool:
+    """Queue every run a kept session lacks: a config added to the study since
+    the session was kept (AL-286) has none. Each as a keep queues them
+    (`_QUEUE_RUNS`), so a run some study made the same way is reused, and with
+    the session's prep queued at this version. False when the lease had
+    lapsed: nothing is written."""
+    with conn.transaction():
+        held = conn.execute(
+            "select 1 from studies where org_id = %s and id = %s and claimed_at = %s and status = 'selecting' "
+            "for update",
+            (st.org_id, st.id, st.claimed_at),
+        ).fetchone()
+        if held is None:
+            return False
+        for (session_id,) in conn.execute(_MISSING, {"org": st.org_id, "id": st.id}).fetchall():
+            conn.execute(
+                _QUEUE_RUNS,
+                {"org": st.org_id, "id": st.id, "session": session_id, "prep": version, "grade": grade_version},
+            )
+            conn.execute(_QUEUE_PREP, (st.org_id, session_id, version))
+    return True
+
+
 def kept_count(conn, st: Study, chosen: bool | None = None) -> int:
     """Its kept sessions: all of them, or only those given by hand
     (`chosen=True`) or picked at random (`chosen=False`)."""
@@ -704,7 +740,9 @@ def close_studies(
 ) -> list[tuple[str, str, str]]:
     """Move studies along: a live study's kept session with no prep at this
     version has one queued, as a keep queues it (a newer version deployed
-    while the study runs); a queued prep no live study keeps is dropped, since
+    while the study runs), when it has runs still to make or no comparison
+    judged yet: one whose runs all ended and were judged needs none, as in a
+    study sessions were added to since (AL-286); a queued prep no live study keeps is dropped, since
     no claim takes it and it would stand in for the prep an ended study's runs
     read; a prep whose last attempt stopped without saying how it ended is
     failed, since no claim takes it again; a run whose session's prep failed
@@ -716,7 +754,12 @@ def close_studies(
         "insert into session_prep (org_id, session_id, version, status) "
         "select distinct x.org_id, x.session_id, %s, 'queued' from study_sessions x "
         "join studies s on s.org_id = x.org_id and s.id = x.study_id "
-        "where x.kept and s.status in ('selecting', 'running') on conflict do nothing",
+        "where x.kept and s.status in ('selecting', 'running') "
+        "and (exists (select 1 from study_runs r where r.org_id = x.org_id and r.study_id = x.study_id "
+        "             and r.session_id = x.session_id and r.status in ('queued', 'running')) "
+        "     or not exists (select 1 from study_comparisons j where j.org_id = x.org_id "
+        "                    and j.study_id = x.study_id and j.session_id = x.session_id and j.status = 'ok')) "
+        "on conflict do nothing",
         (version,),
     )
     conn.execute(
@@ -752,6 +795,18 @@ def close_studies(
         "returning s.org_id, s.id, s.status"
     ).fetchall()
     return sorted(tuple(r) for r in rows)
+
+
+def note_versions(conn, prep_version: int, grade_version: int) -> None:
+    """The versions this service makes study runs at, for the control plane
+    (`mining_versions`, migration 063), which refuses configs for a study whose
+    runs were made at others (AL-286)."""
+    for name, version in (("study_prep", prep_version), ("study_grade", grade_version)):
+        conn.execute(
+            "insert into mining_versions (name, version) values (%s, %s) "
+            "on conflict (name) do update set version = excluded.version, written_at = now()",
+            (name, version),
+        )
 
 
 # ---- judging ----

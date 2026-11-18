@@ -264,12 +264,16 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/062_session_prep_progress.sql"),
     ),
     (
-        "063_harness_images",
-        include_str!("../../../migrations/063_harness_images.sql"),
+        "063_mining_versions",
+        include_str!("../../../migrations/063_mining_versions.sql"),
     ),
     (
-        "064_sandbox_recipes",
-        include_str!("../../../migrations/064_sandbox_recipes.sql"),
+        "064_harness_images",
+        include_str!("../../../migrations/064_harness_images.sql"),
+    ),
+    (
+        "065_sandbox_recipes",
+        include_str!("../../../migrations/065_sandbox_recipes.sql"),
     ),
 ];
 

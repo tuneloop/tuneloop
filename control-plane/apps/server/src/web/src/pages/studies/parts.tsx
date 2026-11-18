@@ -1,6 +1,5 @@
-/** What the study pages share: a study's status, and how its rule reads. */
+/** What the study pages share: a study's status, and how its configs read. */
 import type { StudyPrepProgress, StudyRunProgress, StudyStatus } from '@/lib/api'
-import { entryName, type StudyRule } from '@/lib/study-rule'
 import { Badge } from '@/components/ui/misc'
 import { prepLine, prepShort, progressLine, progressShort, quietFor, quietNote } from './progress'
 
@@ -82,14 +81,14 @@ export const flagName = (kind: string, size: 'short' | 'long' = 'short') => FLAG
 /** A model id without its provider, as a label reads it: `claude-opus-5-5`. */
 export const shortModel = (model: string) => model.slice(model.indexOf('/') + 1)
 
-/** `coding:plan: opus | sol · everything else: sonnet`, or `tries: sonnet | sol` for a study of models alone. */
-export function ruleText(rule: StudyRule): string {
-  const models = (rule.default ?? []).map(shortModel).join(' | ')
-  if (!rule.rules.length) return models ? `tries: ${models}` : ''
-  const parts = rule.rules.map((e) => `${entryName(e.match)}: ${e.candidates.map(shortModel).join(' | ')}`)
-  if (models) parts.push(`everything else: ${models}`)
-  return parts.join(' · ')
-}
+/**
+ * A config's label with its models' providers left out, as a list reads it:
+ * `coding:plan: claude-sonnet-5-5 · default: claude-opus-5-5`.
+ */
+export const shortLabel = (label: string) => label.replace(/\b[a-z0-9][a-z0-9-]*\//g, '')
+
+/** Whether a study can be added to (AL-286): any that wasn't cancelled and didn't fail. */
+export const addable = (status: StudyStatus) => status !== 'cancelled' && status !== 'failed'
 
 /** A figure in a page's head: Sessions, Runs, Spent; Time, Agent runs, Cost. */
 export function Fact({ label, value, sub }: { label: string; value: string; sub: string }) {

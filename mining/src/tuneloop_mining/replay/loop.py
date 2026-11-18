@@ -6,7 +6,9 @@ claims a study's session run (`study/run.py`), once its session is prepped,
 and runs it in the cell (`cell.run`), its costs summed from the gateway's
 requests; with none waiting, a study's comparison (`study/judging.py`). Then
 it moves studies along, from running to judging to done
-(`study.judging.close`). A run or comparison waiting on another worker's
+(`study.judging.close`). As it starts, it writes the prep and grade versions
+it makes runs at (`study_db.note_versions`), for the control plane to refuse
+configs added to a study whose runs were made at others. A run or comparison waiting on another worker's
 harness image build is handed back without spending an attempt, and the pass, which
 did nothing, pauses `WAIT_S` before the next: else it takes the same claim
 again at once, as fast as the database answers.
@@ -60,6 +62,11 @@ def context(conn, settings, blobs, key: ConfigKey | None) -> cell_mod.Context:
 def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: int = 2, interval: float = 30.0) -> None:
     if not settings.gateway_url:
         raise SystemExit("TUNELOOP_GATEWAY_URL is not set: a replay's model calls go through the gateway")
+    conn = mining_db.connect(settings.database_url)
+    try:
+        study_db.note_versions(conn, study_prep.VERSION, study_grade.VERSION)
+    finally:
+        conn.close()
 
     def worker() -> None:
         conn = mining_db.connect(settings.database_url)

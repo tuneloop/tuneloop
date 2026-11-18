@@ -22,6 +22,7 @@ function study(): Pick<Study, 'configs' | 'results'> {
     servedAs: '',
     choice: null,
     effort: null,
+    lists: null,
   })
   return {
     configs: [

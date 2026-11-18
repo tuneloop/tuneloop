@@ -1,6 +1,6 @@
 """An organization's sandbox recipe (docs/sandbox-images.md, AL-283): a Dockerfile for its sandbox image, built from
 the organization's base image (`BASE`), and an install script per repo, which a session snapshot runs at the
-session's commit in place of `toolchain.installs`. Versioned in `sandbox_recipes` (migration 064): the recipe agent
+session's commit in place of `toolchain.installs`. Versioned in `sandbox_recipes` (migration 065): the recipe agent
 writes a version, or a person saves one, and the mining worker claims it, builds it and checks it.
 
   build   the Dockerfile with each repo it reads (`RUN --mount=type=bind,from=<context_name(repo)>`) as a named

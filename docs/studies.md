@@ -688,6 +688,57 @@ memories existed (AL-269).
   `MEMORY.md` yet) keeps Claude Code's own memory folder; Codex, opencode
   and pi have instruction files of their own, still missing.
 
+## Adding to a study
+
+AL-286: a study can be given more sessions, or more configs, after it was
+made, unless it was cancelled or failed. The user's calls (2026-11-18):
+
+- **Configs are a study's own, and a rule is shorthand for them.** Several
+  models on one entry are a way of making each combination, not what the
+  study is. So the pages show its configs, never its rule, and configs can be
+  added with entries no config has yet (a `coding:review` entry on a study of
+  `coding:plan` ones). `studies.rule` stays the rule it was made with, unread
+  by the pages.
+- **Add sessions** takes sessions chosen by hand (from any time, kept touched
+  or not, as a new study's are) and how many more to pick at random from the
+  study's own range. A session it dropped before is taken back as chosen; one
+  it holds is refused, named by its title.
+- **Add configs** takes a rule, as New study does, and adds the combinations
+  it makes, less those the study runs already (the same identity) and any that
+  is its baseline. The dialog previews which, by `runsAlready` and
+  `sameAsBaseline`. The limits are the study's as a whole: 8 configs besides
+  the baseline, 1,000 runs.
+- **Configs are refused for a study whose runs were made at older versions**
+  of the prep or the grading than the mining service makes runs at now: new
+  runs would be compared with them on another script, reference or rubric.
+  Sessions can still be added, since every config runs a new session at the
+  same version. The control plane can't read the mining service's versions
+  (its image holds none of that code), so the replay loop writes them to
+  `mining_versions` as it starts (migration 063), and the control plane
+  compares the study's runs' `prep_version` and `grade_version` with them. No
+  row yet is refused too, since it can't be told.
+
+How it runs:
+
+- **Either one sends the study back to picking** (`reopen` in `studies.ts`):
+  `selecting`, its claim cleared and its attempts at 0, so a claim a worker
+  held lapses and the next is a fresh one. Picking keeps the new sessions as
+  ever, then, before it moves the study to `running`, queues every run a kept
+  session lacks (`db.queue_missing`): an added config has none. Those reuse
+  another study's run made the same way, as a keep's do.
+- **Judging takes only what is new.** `judging.queue` already leaves out pairs
+  judged under this judge version, so the study judges the new pairs, and
+  `rate` refits its pool from every comparison. The earlier configs' ratings
+  move a little. Until then the page shows the ratings from before, saying so.
+- **Added drafts take the study's own routing settings,** its base draft's,
+  else a candidate draft's, not the routing published since: the configs then
+  differ by their lists alone. They run at the study's candidates' effort, and
+  with its simulated user, environment agent and grader.
+- **A reopened study preps a session again** at a newer version only when the
+  session has runs to make, or no comparison judged yet (`close_studies`). One
+  whose runs all ended and were judged needs no newer prep, so adding sessions
+  to a study made on an older version doesn't prep its old sessions again.
+
 ## Reusing runs
 
 A study runs only what no study has run yet (AL-245). When picking keeps a
@@ -843,6 +894,8 @@ rows and the mining service works them. The migration is
   0 ("Sessions chosen by hand").
 - **062** adds `session_prep.progress` and `progress_at` ("A prep's
   progress").
+- **063** adds `mining_versions`, the prep and grade versions the replay loop
+  makes runs at ("Adding to a study").
 
 ## Control plane
 
@@ -905,6 +958,17 @@ Every query is scoped by organization. Making and cancelling a study need
 - **`POST /api/studies/:id/cancel`** marks the study `cancelled`, cancels its
   queued runs (a running one stops at its next lease renewal, as a cell
   does), and retires its drafts.
+- **`GET /api/studies/:id/options`** is what adding to a study can take
+  (AL-286): the New study options over its range, how many sessions in it the
+  study hasn't picked (`sessionsLeft`), and why configs can't be added
+  (`configsRefused`), or null.
+- **`POST /api/studies/:id/sessions`** takes `{chosen, sessions}` and
+  **`POST /api/studies/:id/configs`** takes `{rule}` ("Adding to a study"),
+  each answering `{study}`. A 404 for no such study; a 409 for a cancelled or
+  failed one, for configs on runs made at older versions, and for an
+  organization that is `unready`; a 400 for what was asked (a session the
+  study holds or can't run, nothing new, a limit passed); a 422 or 503 from
+  the validator, as making a study is.
 - **`GET /api/study-runs/:id`** returns one run for its page: its study,
   session and config, how it ended, its costs, its `detail`, the names of
   its blobs, and its progress while it runs. **`GET /api/study-runs/:id/blob?name=`** reads one of them as
@@ -959,8 +1023,9 @@ Every query is scoped by organization. Making and cancelling a study need
   against: …. On this step for 2m 10s."). Its worker unheard from for three
   minutes adds "no update for 12m 00s".
 
-**Studies list.** Columns: Name; Rule (`planning: opus | sol · implement:
-deepseek`); Baseline (Base routing, or the model); Configs; Sessions,
+**Studies list.** Columns: Name; Tries (each candidate config, its models
+without their providers, up to three, then "+2 more", every one on hover);
+Baseline (Base routing, or the model); Configs; Sessions,
 as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
 "+ New study" button. Above the list is the organization's sandbox setup,
 `SandboxPanel`, to show and edit (AL-259): a study's
@@ -1018,8 +1083,10 @@ signals", a section closed beneath them; Everything else is Models to try.
 
 **Study page:**
 
-- **Header:** the name, status, rule, baseline, range ("chosen sessions
-  only" when it picks none at random) and created date. Facts:
+- **Header:** the name, status, how many configs it tries, baseline, range
+  ("chosen sessions only" when it picks none at random) and created date;
+  "+ Add sessions" and "+ Add configs" unless it was cancelled or failed.
+  Facts:
   - sessions kept of wanted, how many were chosen, and sessions labelled;
   - runs done of total;
   - spent against the re-estimate;
@@ -1033,6 +1100,12 @@ signals", a section closed beneath them; Everything else is Models to try.
   chosen session is marked "chosen" beside its title. Beneath: how many were
   dropped, by reason.
 - **Cancel.**
+- **Add sessions** (`AddSessions.tsx`): the session chooser, how many more
+  at random, how many in its range it hasn't looked at, and the estimate's
+  tiles. **Add configs** (`AddConfigs.tsx`): New study's Models to try and
+  Route by signals (`study-form.tsx` holds their shared parts), the study's
+  configs and the new ones, those it leaves out struck through, and the
+  tiles. Their wording was confirmed with the user (2026-11-18).
 
 **Session page,** opened from a session's title on the study page:
 

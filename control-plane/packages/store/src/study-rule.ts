@@ -203,6 +203,24 @@ export function sameAsBaseline(
 }
 
 /**
+ * Whether a study runs a config already (AL-286), as its Add configs dialog
+ * previews what it adds: one of its configs routes the same way at the same
+ * effort, a model run as itself, a draft by its lists, its rules in any order.
+ * The server leaves one out by its identity (`configIdentity`), which also
+ * takes in what compiling adds.
+ */
+export function runsAlready(
+  config: PlannedConfig,
+  existing: ReadonlyArray<{ model: string | null; lists: StudyBase | null; effort: StudyEffort | null }>,
+): boolean {
+  return existing.some(
+    (c) =>
+      c.effort === config.effort &&
+      (config.model ? c.model === config.model : c.lists !== null && sameRouting(config.routing, c.lists)),
+  )
+}
+
+/**
  * Whether a study is routing, made into drafts from the published block and
  * its sessions picked by labelling their turns with the classifier: an entry
  * that names a signal, or the current routing as its baseline. A study of

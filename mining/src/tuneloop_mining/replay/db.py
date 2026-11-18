@@ -1,6 +1,6 @@
 """Replay's Postgres (docs/studies.md): the gateway's `replay_ratings`,
 `replay_task_prep` and `replay_env_cache` (migration 041) and `harness_images`
-(063), which a study's runs and judging share, and what the gateway captured
+(064), which a study's runs and judging share, and what the gateway captured
 of a run's or a comparison's calls (`requests`).
 
 A study's runs and comparisons are claimed in `study/db.py` with a lease, as

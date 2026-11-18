@@ -52,12 +52,11 @@ import { Input, Select } from '@/components/ui/input'
 import { Alert, Field, Label } from '@/components/ui/misc'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { Seg } from '@/components/ui/seg'
-import { Tile, TileGrid } from '@/components/ui/tile'
 import { cn } from '@/lib/utils'
 import { money, plural } from '../benchmarks/parts'
 import { SessionRangeField, useSessionRange } from '../benchmarks/session-range'
-import { SignalPicker } from '../benchmarks/signal-picker'
 import { SessionChooser } from './SessionChooser'
+import { EMPTY_ENTRY, EntriesEditor, EstimateTiles, sentence } from './study-form'
 
 type Role = 'simulator' | 'environment' | 'grader'
 const ROLES: ReadonlyArray<[Role, string]> = [
@@ -71,8 +70,6 @@ const BASELINES: ReadonlyArray<{ value: Baseline; label: string }> = [
   { value: 'routing', label: 'Base routing' },
   { value: 'model', label: 'One model' },
 ]
-
-const EMPTY_ENTRY: StudyEntry = { match: {}, candidates: [] }
 
 /** Every rung, and the harness's own default (no effort passed: ''). */
 const EFFORT_CHOICES: ReadonlyArray<{ value: '' | StudyEffort; label: string }> = [
@@ -281,7 +278,6 @@ export function NewStudy({
     }
   }
 
-  const setEntry = (i: number, next: StudyEntry) => setEntries((es) => es.map((e, j) => (j === i ? next : e)))
   const models = (data?.models ?? []).map((m) => ({ value: m, label: m }))
   const choices = useMemo(() => (data?.models ?? []).map((ref) => ({ ref })), [data])
   const servable = useMemo(() => new Set(data?.models ?? []), [data])
@@ -481,42 +477,7 @@ export function NewStudy({
           </p>
           {bySignals ? (
             <>
-              {entries.map((entry, i) => (
-                <div key={i} className="flex flex-col gap-2.5 rounded-control border border-border bg-muted px-3 py-3">
-                  <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
-                    When
-                    <button
-                      type="button"
-                      className="ml-auto text-[12px] font-normal normal-case tracking-normal text-muted-fg hover:text-danger"
-                      onClick={() => setEntries((es) => es.filter((_, j) => j !== i))}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                  <SignalPicker
-                    signals={data?.signals ?? []}
-                    value={entry.match}
-                    onChange={(signal, values) =>
-                      setEntry(i, { ...entry, match: { ...entry.match, [signal]: values } })
-                    }
-                  />
-                  <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Try</div>
-                  <MultiSelect
-                    all="Pick models"
-                    noun="models"
-                    options={models}
-                    value={entry.candidates}
-                    onChange={(candidates) => setEntry(i, { ...entry, candidates })}
-                  />
-                </div>
-              ))}
-              <button
-                type="button"
-                className="self-start text-[13px] text-primary hover:underline"
-                onClick={() => setEntries((es) => [...es, EMPTY_ENTRY])}
-              >
-                + Add entry
-              </button>
+              <EntriesEditor entries={entries} onChange={setEntries} signals={data?.signals ?? []} models={models} />
               {baseline === 'routing' && baseText ? (
                 <div className="flex flex-col gap-2">
                   <Label>Base routing</Label>
@@ -582,37 +543,11 @@ export function NewStudy({
           </div>
         ) : null}
 
-        <TileGrid>
-          <Tile
-            label={force ? 'Runs' : 'Runs, at most'}
-            value={estimate?.runs ?? 0}
-            sub={`sessions × ${plural(configs, 'config')}${force ? '' : ', less those earlier studies made'}`}
-          />
-          <Tile
-            label="Agents"
-            value={estimate?.agentsUsd != null ? money(estimate.agentsUsd) : '—'}
-            sub="a mean session’s cost, per run"
-          />
-          <Tile
-            label="Support and grading"
-            value={estimate?.supportUsd != null ? money(estimate.supportUsd) : '—'}
-            sub={estimate?.supportUsd != null ? 'replay’s means per run' : 'no replays to go by yet'}
-          />
-          <Tile
-            label="Total"
-            tone="primary"
-            value={estimate?.totalUsd != null ? `~${money(estimate.totalUsd)}` : '—'}
-            sub={
-              estimate?.supportUsd == null && estimate?.agentsUsd != null ? 'the agents alone, for now' : 'estimated'
-            }
-          />
-        </TileGrid>
+        <EstimateTiles estimate={estimate} configs={configs} force={force} />
       </div>
     </Dialog>
   )
 }
-
-const sentence = (s: string) => `${s[0]!.toUpperCase()}${s.slice(1)}.`
 
 /** One of the base's lists: what it is for, its models in fallback order, and those the Mining key can't be served. */
 function BaseList({

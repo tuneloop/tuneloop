@@ -967,6 +967,8 @@ export interface StudyConfig {
   choice: Choice | null
   /** The effort its runs start their harness with; null is the harness's own. */
   effort: StudyEffort | null
+  /** Its draft's lists, which Add configs leaves out one the study runs already by; null for one model. */
+  lists: StudyBase | null
 }
 
 export interface StudySession {
@@ -1147,6 +1149,8 @@ export interface StudyListItem {
   rule: StudyRule
   baselineModel: string | null
   configs: number
+  /** Its candidate configs' labels, in order: what it tries against the baseline. */
+  tries: string[]
   /** Those it was given by hand and those it picks at random, together. */
   sessionsWanted: number
   /** Those it was given by hand. */
@@ -1205,6 +1209,14 @@ export interface StudyOptions {
   unreadySignals: string | null
 }
 
+/** What adding to a study can take (AL-286): the New study options over its range, and what is left. */
+export interface StudyAddOptions extends StudyOptions {
+  /** Sessions in its range it has not picked yet. */
+  sessionsLeft: number
+  /** Why configs can't be added to it, or null. */
+  configsRefused: string | null
+}
+
 export interface NewStudy {
   label: string
   rule: StudyRule
@@ -1233,6 +1245,11 @@ export const studies = {
   },
   create: (input: NewStudy) => api.post<{ study: Study }>('/api/studies', input),
   cancel: (id: string) => api.post<{ cancelled: true }>(`/api/studies/${encodeURIComponent(id)}/cancel`),
+  addOptions: (id: string) => api.get<StudyAddOptions>(`/api/studies/${encodeURIComponent(id)}/options`),
+  addSessions: (id: string, input: { chosen: string[]; sessions: number }) =>
+    api.post<{ study: Study }>(`/api/studies/${encodeURIComponent(id)}/sessions`, input),
+  addConfigs: (id: string, input: { rule: StudyRule }) =>
+    api.post<{ study: Study }>(`/api/studies/${encodeURIComponent(id)}/configs`, input),
   reference: (id: string, session: string) =>
     api.get<{ reference: StudySessionReference | null }>(
       `/api/studies/${encodeURIComponent(id)}/sessions/${encodeURIComponent(session)}/reference`,

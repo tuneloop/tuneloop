@@ -1,7 +1,7 @@
 /**
  * An organization's sandbox recipe (docs/sandbox-images.md, AL-283), as the Session Replay tab shows and edits it:
  * a Dockerfile for its sandbox image, built from its base image, and an install script per repo, which a session
- * snapshot runs at the session's commit. Kept in the gateway's `sandbox_recipes` (migration 064), one row per
+ * snapshot runs at the session's commit. Kept in the gateway's `sandbox_recipes` (migration 065), one row per
  * version; the recipe agent writes them (`recipe_requests`, the mining service's `recipe_job.py`), and the mining
  * service builds and checks each one.
  *
