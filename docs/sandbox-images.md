@@ -1,0 +1,342 @@
+# Sandbox images
+
+Status (2026-11-18): design, nothing built. Covers AL-283 (an image per
+organization, written by an agent) and AL-284 (the harnesses as one image,
+mounted into each run). AL-285 measures how the Docker provider should save
+images. Order of work: AL-284, then AL-285, then AL-283
+([Order of work](#order-of-work)).
+
+## Why
+
+Every session's snapshot installs its repo's toolchains and dependencies
+from nothing (`toolchain.installs`), and every session's first run installs
+all four harnesses on top of that snapshot (`replay/layer.py`). Study
+deepseek-luna-sol (local compose, 2026-11-17), one Rust, Node and Python repo:
+
+- Rust stable with `profile = "default"`: about 1.4 GB unpacked and about
+  5.5 minutes, in every session's snapshot.
+- Session snapshots took 1398 s and 1381 s, a large share of that the save
+  (AL-285).
+- Session d3e45c79's harness layer added 1.88 GB, and its run spent more than
+  20 minutes in setup.
+
+`toolchain.py`'s rules are a short hand-written list, and already miss common
+cases: `bun.lock` (only `bun.lockb` is read, and bun isn't in the image); Go
+(read, but the image has no Go); a second package manager at a repo's root
+(`package.json` plus `pyproject.toml` installs JS only); a nested project with
+no lockfile; `devcontainer.json`, `mise.toml`, `.tool-versions`,
+`packageManager`, CI setup actions, system packages. Those are the test cases
+for what replaces them.
+
+## The images
+
+An example organization, used through this doc:
+
+| Repo | Toolchain (default branch) | Dependencies | Catch |
+|---|---|---|---|
+| `engine` | Rust 1.98 (`rust-toolchain.toml`, profile default) | Cargo.lock, `protoc` | older commits pin 1.95 |
+| `api` | Go 1.24 | go.sum | |
+| `web` | Node 20 (`.nvmrc`), pnpm 9 | pnpm-lock.yaml | |
+| `tools` | Node 22 (`engines.node`), bun | bun.lock, plus `py/pyproject.toml` | two package managers |
+| `ml` | Python 3.12 (`.python-version`) | uv.lock | |
+
+```
+base ─► org image ─► session snapshot ─► run sandbox
+                                          ▲ mounted, read-only
+harness image ────────────────────────────┘
+```
+
+| Image | Built from | Holds | Built when | Keyed on |
+|---|---|---|---|---|
+| **Base** (`ghcr.io/tuneloop/sandbox:<n>`, or the organization's own) | `node:22-bookworm` | the OS, git, python3, zsh, faketime, uv, corepack, rustup with no toolchain | at our release; compose builds it locally | its tag |
+| **Org image** (AL-283) | the base | the recipe's `Dockerfile`: every toolchain the repos ask for, side by side (Rust 1.98, Go 1.24, Node 20 and 22, bun, Python 3.12), system packages (`protoc`), caches warmed from each default branch's lockfile. No checkouts | when the organization's repos change, or its recipe does ([When](#when-the-org-image-is-built)) | the base's reference and the recipe version |
+| **Harness image** (AL-284) | its own Dockerfile | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | once per bundle of harness versions | the bundle (`layer.bundle()`) |
+| **Session snapshot** (today's) | the org image | the session's checkouts at its start, history as it stood then, and each repo's install script run at that commit: `node_modules`, `.venv`, the cargo and Go downloads, a toolchain the org image lacks | in a study's prep, once per session | the org image's reference, the checkouts and commits, the install scripts |
+
+Not images: a **run's sandbox** starts from the session snapshot with the
+harness image mounted. The **harness layer** per session (`replay/layer.py`)
+goes away. The **agent's sandbox** and the **check's sandboxes** are never
+saved.
+
+**Where versions that conflict are settled.** The org image holds every
+version any repo asks for, side by side (both Node majors under `n`, several
+Rust toolchains under rustup, several Pythons under uv). A session snapshot
+picks one set, for one commit: each repo's script reads the version from that
+commit's own files (`rustup toolchain install`, `n auto`, `uv sync`), and the
+repo the session started in has its script run last, as `session_snapshot`
+already orders them, so its toolchain is the one left selected. A toolchain the
+org image lacks (Rust 1.95 for an old `engine` commit) is installed in that
+session's snapshot only: one session pays for it, and it says the recipe is
+going stale.
+
+## The recipe
+
+An organization's recipe is two kinds of file, and versioned.
+
+**A `Dockerfile` for the org image**, a step per need, each with a comment
+saying which repo asked and why:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+ARG BASE
+FROM ${BASE}
+
+# engine: rust-toolchain.toml asks for 1.98, profile default
+RUN rustup toolchain install 1.98 --profile minimal -c rustfmt -c clippy
+# engine: build.rs calls protoc
+RUN apt-get update && apt-get install -y protobuf-compiler && rm -rf /var/lib/apt/lists/*
+# api: go.mod asks for go 1.24
+RUN curl -fsSL https://go.dev/dl/go1.24.4.linux-$(dpkg --print-architecture).tar.gz | tar -C /usr/local -xz
+ENV PATH=/usr/local/go/bin:$PATH
+# web: .nvmrc 20; tools: engines.node >=22
+RUN npm i -g n && n 20 && n 22
+# tools: bun.lock
+RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash
+# ml: .python-version 3.12
+RUN uv python install 3.12
+# engine: warm the cargo registry from its default branch's lockfile
+RUN --mount=type=bind,from=engine,target=/w cd /w && cargo fetch --locked
+```
+
+- `FROM` is always the sandbox setup's base image (`BASE`, filled in by the
+  build), so the base image setting keeps one meaning.
+- Each repo is a named build context at the commit the recipe was written
+  from (`read_at`), so a step can read its files without copying them into a
+  layer.
+- A new repo appends its block. A build reuses every step above it.
+- `CMD` and `ENTRYPOINT` mean nothing (a sandbox runs `sleep`). `USER` other
+  than root is refused on save: sandboxes run as root. `COPY` has only the
+  repos' contexts to copy from.
+
+**An install script per repo** (`installs/<repo>.sh`), run from the
+checkout's root at the session's commit, in every session snapshot. These
+replace `toolchain.installs`:
+
+```sh
+# installs/web.sh
+n auto                       # this commit's .nvmrc
+corepack enable pnpm
+pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile
+```
+
+```sh
+# installs/tools.sh
+n auto && { bun install --frozen-lockfile || bun install; }
+( cd py && { uv sync --frozen || uv sync; } ) || echo "[install] py failed"
+```
+
+A script reads versions from the commit's own files wherever its tool can, so
+an old commit gets its own toolchain and lockfile. A script fails as a whole,
+so a nested project's failure is kept from stopping the rest with `|| echo`, as
+`toolchain.installs` does today.
+
+**A version's record**, beside the files and not edited: who wrote it (the
+agent or a person), `read_at` per repo, the base's reference it was built on,
+the built image's reference, each repo's check (passed or failed, with its
+log's end), the agent's notes, and its status (building, checking, ready,
+failed).
+
+**Edits.** The sandbox setup page shows the current version's files and its
+history. A save is a new version, built and checked as the agent's is, and
+becomes the one preps use only once its checks pass. The next new repo has the
+agent append to it.
+
+**Building it is the provider's:**
+
+- **Docker:** BuildKit, with the repos as named build contexts. This is
+  AL-285's third way of saving, so its measurement covers the org image too.
+- **Modal:** `Image.from_dockerfile`. Unchecked: whether it takes named build
+  contexts. If not, a cache-warming step copies only the lockfiles and
+  manifests it needs.
+- **Kubernetes:** no builder in the cluster. Either a subset (`ARG`, `ENV`,
+  `RUN`, `WORKDIR`) run as exec and snapshot, or a BuildKit service. Waits
+  with Kubernetes replays, which aren't built (`kubernetes.py`'s `stream`).
+
+## When the org image is built
+
+A prerequisite is the sandbox setup (provider, mining model, the base image if
+the organization has its own). Then the repos arrive by either path: an import
+that sent repo bundles, or a GitHub App whose repos the mirror syncs.
+
+**The repos it covers are the ones sessions started in**, not the mirror's.
+The App's mirror holds every repo the installation reaches (`GitHub.sync`
+lists them all), which can be hundreds nobody works in. So a repo joins the set
+when its first session does: `sessions.repo` for a captured session (the
+rebuild's `owner/name`), and the import's own start for an imported one.
+Imports don't fill `sessions.repo` today; they should, from the document's
+start, named as their bundles are (`repoOfRemote`). A repo a session only read
+stays out: its installs in a session snapshot fall back to today's rules.
+
+**A periodic comparison, not events.** The mining worker already passes over
+every organization every `mirror_every_s` (600 s, `keep_synced`). Each pass
+compares the repos with sessions to the repos the current recipe covers, and
+starts the agent when the sandbox setup exists, a repo is missing, and the set
+has not changed for 10 minutes (so an import's or a first sync's burst settles
+first), or the oldest missing repo has waited an hour (so a steady trickle
+still gets built). Nothing has to be wired up from the control plane, the
+gateway or the sync, and a missed event can't leave a repo out.
+
+Also built: when the sandbox setup is saved with another base image or
+provider; when a recipe is edited; from a button on the page. Not on new
+commits.
+
+**One build at a time per organization.** A build under way finishes; if the
+set changed meanwhile, the next pass sees it and queues another.
+
+**A study's prep and the image.** A session's repo is in the set before any
+study can pick the session. A prep whose repo's build is pending or under way
+waits, as it waits for another worker's session snapshot. One whose build
+failed goes ahead on the last good image, with today's rules for the repo the
+image lacks.
+
+**A rebuild costs lazily.** The org image's reference is part of each session
+snapshot's key, but a study already prepped keeps its snapshots; a session
+makes a new one only when it is next prepped.
+
+## The agent
+
+Claude Code (`claude -p`) in a sandbox, as the grader runs
+(`replay/grader.py`).
+
+**Its sandbox:**
+
+- Starts from the base image, or from the current org image when it appends,
+  so the steps already written are in place.
+- Network on (whether it should be is an [open question](#open-questions)).
+- `/repos/<name>`: each repo it writes for, at its default branch's tip,
+  built from the mirror as a session's checkout is (`image.build_checkout`), so
+  no GitHub token enters. When it appends, only the new repos.
+- `/recipe/`: the current `Dockerfile` and `installs/*.sh` (empty the first
+  time), which it edits in place.
+- Claude Code from the harness image (AL-284), on its own Node: the agent
+  switches the image's Node while it tries steps (`n 20`), and a Claude Code
+  installed into `/usr/local` would be running on it.
+- Its model calls go through the relay (`replay/relay.py`) on the Mining key,
+  on the organization's mining model. The key stays out of the sandbox, which
+  matters more here: installs run the repos' own code (`postinstall`,
+  `build.rs`).
+
+**What it does:** reads each repo's lockfiles and manifests, version files,
+`devcontainer.json`, CI workflows (the versions in `setup-*` actions),
+Dockerfiles and README, with `toolchain.installs()`'s output in its prompt as
+a starting point; writes the `Dockerfile`'s steps and each repo's script; runs
+each step as it writes it, so it sees its own failures. It answers in a schema
+(`--json-schema`): per repo, done or blocked, and notes for the person ("needs
+a private npm registry token", "its tests need Postgres, not installed"). Its
+files come back by `get_tar /recipe`.
+
+**The check, on the host.** The agent's own runs aren't the check: what it
+installed or set while exploring and didn't write down still works in its
+sandbox. So the host builds the
+`Dockerfile` with the provider, then for each repo starts a fresh sandbox from
+the result and runs that repo's script at `read_at`. Every repo is run, the
+new and the old: a new step can break an old repo (another `rustup default`, a
+Node switch). A failure goes back to the agent with its log, in the same
+session (`claude --resume`, its sandbox kept meanwhile); after 3 rounds it goes
+to the person with the agent's notes.
+
+**Limits:** the grader's (`--max-budget-usd`), and about 45 minutes.
+
+## A dev image that already has everything
+
+An organization may name a mature dev image of its own as the base. The agent
+still runs: the install scripts are needed whatever the image holds (it holds
+toolchains, not each commit's dependencies), and a dev image often lacks what
+the replay driver needs (`faketime`, `zsh`).
+
+**It short-circuits.** It first tests, in its sandbox from the base, what each
+repo needs (`rustc` against `rust-toolchain.toml`, `go version` against
+`go.mod`, `node` against `.nvmrc`) and the driver's tools. When nothing is
+missing it writes no steps: the `Dockerfile` is `FROM ${BASE}` alone.
+
+- **No build:** the org image is the base's own reference, so no session
+  snapshot's key changes.
+- **No check:** its sandbox already is the image the scripts will run on, and
+  it ran each one there. Its prompt says that in this case it installs nothing
+  outside `/repos`; if it had to, this isn't the case.
+- **The backstop is the first session snapshot of each repo,** which runs the
+  script at a real commit and already records failed steps. A failure there
+  sends that repo back to the agent and shows on the page; that session's
+  snapshot is made again once the script is fixed (the script is in its key).
+
+When the dev image covers some repos and not others, the agent writes only the
+missing steps, and the build and check run as usual. There is no setting to
+skip the agent.
+
+## The harness image (AL-284)
+
+One image per bundle of harness versions: a Node of its own under
+`/opt/tuneloop/node`, the four harnesses (Claude Code, Codex, opencode with
+ripgrep, pi) at their pinned versions (`replay/harness.py`), and a wrapper per
+harness in `/opt/tuneloop/bin` that runs it on that Node. Built from a
+Dockerfile, for linux/amd64 and linux/arm64; ideally published next to
+`ghcr.io/tuneloop/sandbox` (AL-280), built locally under compose.
+
+Not in the base or the org image: either's reference is in every session
+snapshot's key, so each harness bump would make every snapshot again.
+
+**Mounted read-only into each sandbox that runs a harness** (a run's cell, its
+grader, a study's judge, the recipe agent), with `/opt/tuneloop/bin` put on the
+harness's PATH:
+
+- Docker 28 and later: `--mount type=image` (this machine runs 29.2.1).
+- Modal: a Volume, filled once per bundle.
+- Kubernetes: image volumes, or an init container that copies it in. Waits,
+  as Kubernetes runs no replays yet.
+
+Only the wrappers go on PATH, never the harness's `node`, so a candidate's
+`npm test` runs on the Node the repo's script selected.
+
+**What goes away:** the layer per session and bundle (`replay/layer.py`,
+`db.claim_layer`) and its save; a harness bump making every session's layer
+again; harnesses running on whatever Node a repo selected.
+
+## What changes elsewhere
+
+- **The session snapshot's key** (`worker._session_key`): the org image's
+  reference in place of the base's, and the scripts of the repos in the
+  snapshot in place of `RECIPE_VERSION` and the installs it implied. A repo the
+  recipe doesn't cover keeps today's rules.
+- **`toolchain.py`** stays: as the agent's hints, and as the rules for a repo
+  no recipe covers yet.
+- **Rust without rust-docs:** `toolchain.rust` installs `--profile minimal`
+  plus the repo's components, and rustfmt and clippy when the repo asks for
+  `default`. Nothing in a sandbox reads the docs. The rules get it, and the
+  agent is told the same.
+- **Left out:** AL-283's fallback layer of toolchains keyed on their steps.
+  With today's rules as the fallback it would cover only the time before an
+  organization's image exists, and it would be a third kind of saved image,
+  with its own key, waits and removal.
+
+## Open questions
+
+- **Network on for the agent's sandbox.** Tabled 2026-11-18.
+- **Modal and named build contexts.** Unchecked; the fallback is copying
+  lockfiles and manifests.
+- **A builder for Kubernetes.** A subset run as exec and snapshot, or a
+  BuildKit service. Waits with Kubernetes replays.
+- **Floating channels.** A repo on `channel = "stable"`: does a session take
+  the image's stable, or download a newer one (`rustup toolchain install`
+  updates a channel)?
+- **A stale recipe.** How many sessions installing a toolchain the image lacks
+  before the agent is asked again.
+- **Images no recipe uses any more.** An old org image, once no snapshot
+  starts from it, joins the removal question (the e2e ticket log's P3).
+- **A base on musl** (Alpine) can't run the harness image's Node.
+
+## Order of work
+
+1. **AL-284, the harness image.** It depends on neither of the others, it is
+   the largest single save (1.88 GB per session), and the agent needs a
+   Claude Code on its own Node.
+2. **AL-285, the measurement.** Saving the same contents with `docker commit`
+   on the classic and the containerd stores, and with a BuildKit export; alone
+   and three at once. It decides how the Docker provider builds the org image
+   and saves a session snapshot.
+3. **AL-283, the org image**, in pieces:
+   1. Rust without rust-docs, in `toolchain.rust`.
+   2. Recipe versions: storage, the page (view, edit, history).
+   3. Building and checking a version, per provider.
+   4. The agent, and its short circuit.
+   5. The periodic comparison that starts it; imports filling `sessions.repo`.
+   6. Session snapshots from the org image and its scripts, and the key.
