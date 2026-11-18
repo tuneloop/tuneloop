@@ -1,10 +1,9 @@
 # Sandbox images
 
 Status (2026-11-18): AL-284 (the harnesses as one image, mounted into each
-run) is built; AL-283 (an image per organization, written by an agent) is
-design. AL-285 measures how the Docker provider should save
-images. Order of work: AL-284, then AL-285, then AL-283
-([Order of work](#order-of-work)).
+run) and AL-285 (Docker saves images with BuildKit, one at a time per
+engine) are built; AL-283 (an image per organization, written by an agent) is
+design ([Order of work](#order-of-work)).
 
 ## Why
 
@@ -143,8 +142,9 @@ agent append to it.
 
 **Building it is the provider's:**
 
-- **Docker:** BuildKit, with the repos as named build contexts. This is
-  AL-285's third way of saving, so its measurement covers the org image too.
+- **Docker:** BuildKit, as it builds session snapshots and the harness image
+  already ([Saving images on Docker](#saving-images-on-docker-al-285)), with
+  the repos as named build contexts.
 - **Modal:** `Image.from_dockerfile`. Unchecked: whether it takes named build
   contexts. If not, a cache-warming step copies only the lockfiles and
   manifests it needs.
@@ -315,6 +315,43 @@ whatever Node a repo selected. `replay_images`, the layers' table, is left in
 place with the references of the layers already made, for whatever removes
 old images.
 
+## Saving images on Docker (AL-285)
+
+Measured 2026-11-18 on Docker Desktop's containerd image store (arm64 Mac, 8
+CPUs, 7.75 GB), saving one session snapshot's contents (tuneloop-router,
+142,328 files, 2.22 GB unpacked) on a clean disk; one trial each, raw numbers
+in the main checkout's `.claude/experiments/al-285/`:
+
+| Saving | Alone | Three at once |
+|---|---|---|
+| `docker commit` | 139 s | over 1,390 s each on a nearly full disk, stopped |
+| BuildKit, gzip | 86 s | 549 s each from start to end (about 333 s one after another) |
+
+On that store a BuildKit step is already the image's snapshot, where a commit
+compresses the container's changes and unpacks them into a new snapshot.
+zstd (218 s) and uncompressed (312 s) were slower than gzip: the save is bound
+by writes to Docker's disk. Saves at once were slower than the same saves one
+after another, for both. Not measured: the classic store.
+
+So the Docker provider:
+
+- **builds session snapshots** (`snapshots_by_build`, `image.session_snapshot`):
+  one Dockerfile from the base image, whose context holds each checkout's tar
+  and each install script, read through bind mounts, with no build cache (the
+  installs answer as the network does now). Its failed install steps are read
+  from the build's log. Modal and Kubernetes still run the steps in a sandbox
+  and snapshot it;
+- **builds through `docker buildx build`** on the engine's own builder, so the
+  mining image carries the Docker CLI with buildx (docker-py drives only the
+  classic builder);
+- **saves one image at a time per engine**: a Postgres advisory lock in the
+  workers' database, keyed on the engine's id, around every build and commit,
+  shared by the mining and replay workers.
+
+Docker Desktop's disk is a sparse file on the Mac's disk: its own free space
+says nothing of the Mac's. In the measurement, three commits at once filled
+the Mac (25 GB free at the start) and crashed the engine.
+
 ## What changes elsewhere
 
 - **The session snapshot's key** (`worker._session_key`): the org image's
@@ -353,10 +390,9 @@ old images.
 1. **AL-284, the harness image.** Built 2026-11-18. It depends on neither of
    the others, it is the largest single save (1.88 GB per session), and the
    agent needs a Claude Code on its own Node.
-2. **AL-285, the measurement.** Saving the same contents with `docker commit`
-   on the classic and the containerd stores, and with a BuildKit export; alone
-   and three at once. It decides how the Docker provider builds the org image
-   and saves a session snapshot.
+2. **AL-285, the measurement.** Built 2026-11-18: Docker saves with BuildKit,
+   one save at a time per engine
+   ([Saving images on Docker](#saving-images-on-docker-al-285)).
 3. **AL-283, the org image**, in pieces:
    1. Rust without rust-docs, in `toolchain.rust`.
    2. Recipe versions: storage, the page (view, edit, history).

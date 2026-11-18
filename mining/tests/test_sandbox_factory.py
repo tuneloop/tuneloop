@@ -67,6 +67,12 @@ def test_kubernetes_needs_a_registry_and_a_readable_selector():
 def test_docker_contacts_nothing():
     p = provider_for("docker", environ={})
     assert isinstance(p, DockerProvider) and p.name == "docker"
+    assert p._lock is None, "no database: no other worker to share the engine with"
+
+
+def test_docker_saves_under_a_lock_in_the_workers_database():
+    p = provider_for("docker", environ={"DATABASE_URL": "postgres://db/tuneloop"})
+    assert p._lock is not None
     assert p._client is None
 
 

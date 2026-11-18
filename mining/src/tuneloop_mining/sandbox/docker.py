@@ -7,13 +7,26 @@ A sandbox is a container idling in `sleep`, with no network unless asked
 `auto_remove`, so when the sleep ends the container is gone even if nobody
 closed it. A snapshot is `docker commit`, and its reference is the image id.
 An image mounted into it (`mounts`) is Docker's own image mount, read-only
-(Docker 28 and later). A build is the daemon's, from the Dockerfile alone,
-its reference the image id.
+(Docker 28 and later).
+
+A build is BuildKit's (`docker buildx build`, so the Docker CLI with buildx
+must be installed), on the engine's own builder, its reference the image id.
+A session's snapshot is a build too (`snapshots_by_build`, `image.py`): on
+Docker Desktop's containerd image store a build's step is already the image's
+snapshot, where a commit compresses it and unpacks it again, so a build saved
+the same session snapshot in 86 s where a commit took 139 s (AL-285). The
+CLI asks a credential helper only for a registry the build pulls from.
+
+One image is saved at a time on an engine, by every worker that saves there:
+three builds at once took 549 s each, where one after another they take
+about 333 s (AL-285). The lock is a Postgres advisory lock (`engine_lock`) in
+the workers' database (`DATABASE_URL`), keyed on the engine's id, held while a
+build runs or a commit writes. With no database there is no lock.
 
 A commit is tagged `tuneloop-<kind>:<its short id>`, the kind from its
 sandbox's `tuneloop.dev/kind` label (`tuneloop-snapshot` with none), and keeps
 the sandbox's labels (organization, kind). A build is tagged the same way,
-from its own labels. Untagged, it would be dangling, and
+from its own labels, once it has its id (built under a name of its own first). Untagged, it would be dangling, and
 `docker image prune` would delete it under the rows that name it. The tag is
 the image's own id, never a key two images could share, so a tag never moves
 to a later image and leaves an earlier one dangling.
@@ -22,7 +35,7 @@ A stream is a low-level exec with stdin attached, on a socket of its own.
 Without a TTY Docker multiplexes the command's output: each part is an 8-byte
 header (which stream, and how long) and its bytes. `demux` keeps stdout.
 
-Three things the SDK doesn't do for us:
+Two things the SDK doesn't do for us:
 
   - `exec_run` has no timeout, and reads its output under the client's
     socket timeout (60 seconds by default), so a command quiet for a minute
@@ -31,10 +44,6 @@ Three things the SDK doesn't do for us:
   - `commit` keeps the container's command, which is our `sleep`. It is
     given the base image's own entrypoint and command instead, so a snapshot
     run anywhere else starts the way its base image would.
-  - `build` sends every registry login the client's Docker config holds,
-    asking each credential helper for one first; a helper that wants a
-    person to sign in (gcloud's) fails the build. A build here pulls public
-    images only, so it sends none.
 
 Settings are the Docker SDK's own: `DOCKER_HOST`, `DOCKER_TLS_VERIFY`,
 `DOCKER_CERT_PATH`, read by `docker.from_env()`.
@@ -42,43 +51,84 @@ Settings are the Docker SDK's own: `DOCKER_HOST`, `DOCKER_TLS_VERIFY`,
 
 from __future__ import annotations
 
+import contextlib
 import io
 import posixpath
+import secrets
 import shlex
 import socket
+import subprocess
 import tarfile
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
+from pathlib import Path
 
 import docker
 import docker.errors
 
 from . import deadline
-from .base import KIND, Exec, Limits, SandboxError
+from .base import KIND, Built, Exec, Limits, SandboxError
 
 CONTROL_TIMEOUT = 60  # everything but exec, commit and build
 COMMIT_TIMEOUT = 1800  # writing a large container's layer
-BUILD_TIMEOUT = 1800  # a quiet step of a build: an install from the network
 BUILD_LOG = 8  # the lines of a failed build's log its error keeps
 CHECK_TIMEOUT = 5
 GRACE = 60  # beyond a command's own deadline, for the reply to arrive
 
 
+def engine_lock(database_url: str) -> Callable[[str], contextlib.AbstractContextManager]:
+    """A lock per key across processes: a session-level Postgres advisory lock on a connection of its own, which
+    a worker that dies lets go of with its connection."""
+    import psycopg
+
+    @contextlib.contextmanager
+    def lock(key: str):
+        try:
+            conn = psycopg.connect(database_url, autocommit=True)
+            conn.execute("select pg_advisory_lock(hashtextextended(%s, 0))", (key,))
+        except psycopg.Error as e:
+            raise SandboxError(f"the engine's save lock could not be taken: {e}") from e
+        try:
+            yield
+        finally:
+            conn.close()
+
+    return lock
+
+
 class DockerProvider:
     name = "docker"
+    snapshots_by_build = True
 
     def __init__(
         self,
         *,
         connect: Callable[[float], docker.DockerClient] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+        lock: Callable[[str], contextlib.AbstractContextManager] | None = None,
     ):
         # Opening a client asks the daemon its API version, so nothing
         # connects until a sandbox is wanted.
         self._connect = connect or (lambda timeout: docker.from_env(timeout=timeout))
         self._clock = clock
+        self._run = run  # the Docker CLI, for buildx
+        self._lock = lock
         self._client: docker.DockerClient | None = None
+        self._engine: str | None = None
+
+    def saving(self) -> contextlib.AbstractContextManager:
+        """Held while an image is saved on this engine: none of the engine's other saves run meanwhile."""
+        if self._lock is None:
+            return contextlib.nullcontext()
+        if self._engine is None:
+            try:
+                self._engine = self.client().info()["ID"]
+            except docker.errors.DockerException as e:
+                raise SandboxError(f"docker could not say which engine it is: {e}") from e
+        return self._lock(f"tuneloop-docker-save:{self._engine}")
 
     def client(self) -> docker.DockerClient:
         if self._client is None:
@@ -120,25 +170,48 @@ class DockerProvider:
         base_command = {"Entrypoint": config.get("Entrypoint"), "Cmd": config.get("Cmd")}
         return DockerSandbox(self, container, base_command, f"tuneloop-{(labels or {}).get(KIND) or 'snapshot'}")
 
-    def build(self, dockerfile: str, *, args: dict[str, str], labels: dict[str, str] | None = None) -> str:
+    def build(
+        self,
+        dockerfile: str,
+        *,
+        args: dict[str, str],
+        labels: dict[str, str] | None = None,
+        context: Path | None = None,
+        cache: bool = True,
+        timeout: int = 3600,
+    ) -> Built:
+        repository = f"tuneloop-{(labels or {}).get(KIND) or 'image'}"
+        pending = f"{repository}:pending-{secrets.token_hex(6)}"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Dockerfile").write_text(dockerfile)
+            empty = Path(tmp) / "context"
+            empty.mkdir()
+            cmd = ["docker", "buildx", "build", "--progress=plain", "--load", "-t", pending]
+            cmd += ["--iidfile", str(Path(tmp) / "iid"), "-f", str(Path(tmp) / "Dockerfile")]
+            cmd += [] if cache else ["--no-cache"]
+            for k, v in args.items():
+                cmd += ["--build-arg", f"{k}={v}"]
+            for k, v in (labels or {}).items():
+                cmd += ["--label", f"{k}={v}"]
+            cmd.append(str(context or empty))
+            with self.saving():
+                try:
+                    got = self._run(cmd, capture_output=True, text=True, timeout=timeout)
+                except subprocess.TimeoutExpired as e:
+                    raise SandboxError(f"docker buildx build ran past {timeout} s") from e
+                except OSError as e:
+                    raise SandboxError(f"the Docker CLI with buildx would not run: {e}") from e
+            log = (got.stdout or "") + (got.stderr or "")
+            if got.returncode:
+                raise SandboxError(f"docker could not build the image: {' | '.join(_log_tail(log))}")
+            image_id = (Path(tmp) / "iid").read_text().strip()
         try:
-            with closing(self._connect(BUILD_TIMEOUT)) as client:
-                client.api._set_auth_headers = lambda headers: None  # no registry logins (the module's docstring)
-                image, _ = client.images.build(
-                    fileobj=io.BytesIO(dockerfile.encode()),
-                    buildargs=args,
-                    labels=labels or {},
-                    rm=True,
-                    forcerm=True,
-                )
-                image.tag(f"tuneloop-{(labels or {}).get(KIND) or 'image'}", tag=image.id.removeprefix("sha256:")[:12])
-        except docker.errors.BuildError as e:
-            raise SandboxError(
-                f"docker could not build the image: {e.msg} | {' | '.join(_log_tail(e.build_log))}"
-            ) from e
+            client = self.client()
+            client.images.get(image_id).tag(repository, tag=image_id.removeprefix("sha256:")[:12])
+            client.images.remove(pending)  # an untag: the image keeps its own name
         except docker.errors.DockerException as e:
-            raise SandboxError(f"docker could not build the image: {e}") from e
-        return image.id
+            raise SandboxError(f"docker could not name the image it built: {e}") from e
+        return Built(image_id, log)
 
     def check(self) -> None:
         try:
@@ -212,7 +285,7 @@ class DockerSandbox:
 
     def snapshot(self) -> str:
         try:
-            with closing(self._provider._connect(COMMIT_TIMEOUT)) as client:
+            with self._provider.saving(), closing(self._provider._connect(COMMIT_TIMEOUT)) as client:
                 image = client.containers.get(self._container.id).commit(conf=self._base_command)
                 image.tag(self._repository, tag=image.id.removeprefix("sha256:")[:12])
         except docker.errors.DockerException as e:
@@ -285,13 +358,9 @@ def demux(parts: Iterator[bytes]) -> Iterator[bytes]:
                 yield data
 
 
-def _log_tail(log) -> list[str]:
-    """The last BUILD_LOG lines of a build's log (the daemon's JSON messages), its step and its error."""
-    lines = []
-    for part in log or []:
-        text = (part.get("stream") or part.get("error") or "") if isinstance(part, dict) else str(part)
-        lines += [line.strip() for line in text.splitlines() if line.strip()]
-    return lines[-BUILD_LOG:]
+def _log_tail(log: str) -> list[str]:
+    """The last BUILD_LOG lines of a build's log, its step and its error."""
+    return [line.strip() for line in log.splitlines() if line.strip()][-BUILD_LOG:]
 
 
 def _text(data: bytes | None) -> str:

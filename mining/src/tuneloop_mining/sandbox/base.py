@@ -13,8 +13,10 @@ new reference. References are the provider's own and opaque to everyone else:
 A sandbox runs as root, from the image's filesystem, with no network unless
 `network` is asked for, and with other images mounted read-only at paths of
 their own when `mounts` asks (the harness image, AL-284: Docker and Modal; not
-Kubernetes yet). A provider also builds an image from a Dockerfile alone, with
-no build context (`build`). Commands run through `bash -c`. `stream` holds a
+Kubernetes yet). A provider also builds an image from a Dockerfile (`build`),
+with a context folder when one is given. One whose `snapshots_by_build` is
+true makes a session's snapshot as a build rather than in a sandbox it then
+snapshots (`image.session_snapshot`; Docker's BuildKit, AL-285). Commands run through `bash -c`. `stream` holds a
 command open, its stdin and stdout piped to the caller, over the provider's
 own exec channel, so it works in a sandbox with no network: that is how a
 replay cell's model calls reach the worker (docs/task-replay.md §5.1).
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 
 # The label a sandbox that makes an image carries, or a build, saying what the
@@ -38,6 +41,12 @@ class Limits:
     memory_mb: int = 8192
     # The sandbox's whole life; it is gone after this even if never closed.
     timeout_s: int = 3 * 3600
+
+
+@dataclass(frozen=True)
+class Built:
+    ref: str  # the provider's reference to the image
+    log: str  # what the build printed, its steps' output among it ('' when the provider gives none)
 
 
 @dataclass(frozen=True)
@@ -112,9 +121,19 @@ class Provider(Protocol):
         provider's own}, each image's filesystem at its path, read-only."""
         ...
 
-    def build(self, dockerfile: str, *, args: dict[str, str], labels: dict[str, str] | None = None) -> str:
-        """A reference to a new image built from `dockerfile` and its build
-        arguments, with no build context. A failed build is a `SandboxError`
+    def build(
+        self,
+        dockerfile: str,
+        *,
+        args: dict[str, str],
+        labels: dict[str, str] | None = None,
+        context: Path | None = None,
+        cache: bool = True,
+        timeout: int = 3600,
+    ) -> Built:
+        """A new image built from `dockerfile` and its build arguments, from
+        `context` (none: nothing to read), using the build cache unless told
+        not to, within `timeout` seconds. A failed build is a `SandboxError`
         with the end of its log."""
         ...
 

@@ -62,7 +62,7 @@ def ensure(conn, provider: Provider, org_id: str) -> tuple[str, str | None]:
     try:
         ref = provider.build(
             DOCKERFILE.read_text(), args=args(), labels={"tuneloop.dev/org": org_id, KIND: "harness-image"}
-        )
+        ).ref
     except SandboxError as e:
         db.finish_image(conn, org_id, provider.name, b, ref=None, error=str(e)[:500])
         return "failed", str(e)

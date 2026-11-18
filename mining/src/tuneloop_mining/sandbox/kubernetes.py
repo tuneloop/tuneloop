@@ -239,7 +239,7 @@ class KubernetesProvider:
             raise SandboxError(f"kubernetes unreachable: {e}") from e
         self.snapshots.check()
 
-    def build(self, dockerfile: str, *, args: dict[str, str], labels: dict[str, str] | None = None) -> str:
+    def build(self, dockerfile: str, *, args: dict[str, str], labels=None, context=None, cache=True, timeout=3600):
         raise SandboxError("image builds are not built for Kubernetes sandboxes yet: use Modal or Docker")
 
 

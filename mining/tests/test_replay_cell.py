@@ -24,7 +24,7 @@ from tuneloop_mining.messages import Declined, Reply
 from tuneloop_mining.replay import attachments, db, harness, harness_image, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import task as task_mod
-from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.sandbox.base import Built, Exec, Recorded
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -134,9 +134,9 @@ class Provider:
     def __init__(self, test):
         self.test, self.started, self.mounts, self.builds = test, [], [], []
 
-    def build(self, dockerfile, *, args, labels=None):
+    def build(self, dockerfile, *, args, labels=None, context=None, cache=True, timeout=3600):
         self.builds.append((dockerfile, args, labels))
-        return f"sha256:harness-{len(self.builds)}"
+        return Built(f"sha256:harness-{len(self.builds)}", "")
 
     def start(self, image, *, network=False, limits=None, labels=None, mounts=None):
         self.mounts.append(mounts)

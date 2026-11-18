@@ -9,7 +9,7 @@ import pytest
 
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from tuneloop_mining.replay import db, harness, harness_image
-from tuneloop_mining.sandbox.base import KIND, Exec, Recorded, SandboxError
+from tuneloop_mining.sandbox.base import KIND, Built, Exec, Recorded, SandboxError
 
 db_only = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
@@ -24,11 +24,11 @@ class Provider:
         self.fail_build, self.link = fail_build, link or Exec(0, "", "")
         self.builds, self.started = [], []
 
-    def build(self, dockerfile, *, args, labels=None):
+    def build(self, dockerfile, *, args, labels=None, context=None, cache=True, timeout=3600):
         self.builds.append((dockerfile, args, labels))
         if self.fail_build:
             raise SandboxError(self.fail_build)
-        return f"sha256:harness-{len(self.builds)}"
+        return Built(f"sha256:harness-{len(self.builds)}", "")
 
     def start(self, image, *, network=False, limits=None, labels=None, mounts=None):
         sb = Recorded(answers=[("ln -sf", self.link)])
@@ -149,7 +149,7 @@ def test_an_image_being_built_or_out_of_attempts_is_not_built_again_beside_runs(
     p = Provider()
     assert harness_image.prebuild(conn, lambda setup: p) == []
     assert p.builds == []
-    conn.execute("update harness_images set claimed_at = now() - interval '2 hours' where org_id = 'o1'")
+    conn.execute("update harness_images set claimed_at = now() - interval '4 hours' where org_id = 'o1'")
     assert harness_image.prebuild(conn, lambda setup: p) == ["harness image o1 docker: ok"], "its worker is gone"
 
 
@@ -202,7 +202,7 @@ def test_the_image_builds_and_each_harness_runs_from_its_mount_on_a_real_daemon(
     provider = sut.provider()
     ref = provider.build(
         harness_image.DOCKERFILE.read_text(), args=harness_image.args(), labels={KIND: "harness-image"}
-    )
+    ).ref
     try:
         sb = harness_image.start(
             provider, sut.IMAGE, ref, limits=Limits(cpu=1, memory_mb=2048, timeout_s=900), labels=None

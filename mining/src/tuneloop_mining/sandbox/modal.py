@@ -13,8 +13,9 @@ A snapshot is `snapshot_filesystem` with `ttl=None`, kept with no expiry, and
 its reference is that image's id. Modal can't list them, so the caller keeps
 the ids (Postgres). An image mounted into a sandbox (`mounts`) goes in once it
 is up (`Sandbox.mount_image`), by its id. A build is `Image.from_dockerfile`,
-built in the app, from a folder holding the Dockerfile alone; its reference is
-the built image's id.
+built in the app, from its context folder (none: a folder holding the
+Dockerfile alone); its reference is the built image's id, and Modal gives no
+log of it.
 
 A registry image is pulled anonymously, or with `registry_secret` when the
 organization names one: a Secret in its own Modal workspace, whose keys say
@@ -43,7 +44,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .base import Exec, Limits, SandboxError
+from .base import Built, Exec, Limits, SandboxError
 
 APP = "tuneloop-snapshots"
 SNAPSHOT_TIMEOUT = 1800
@@ -127,16 +128,28 @@ class ModalProvider:
                 raise SandboxError(f"Modal could not mount {ref} at {path}: {e}") from e
         return started
 
-    def build(self, dockerfile: str, *, args: dict[str, str], labels: dict[str, str] | None = None) -> str:
+    def build(
+        self,
+        dockerfile: str,
+        *,
+        args: dict[str, str],
+        labels: dict[str, str] | None = None,
+        context: Path | None = None,
+        cache: bool = True,
+        timeout: int = 3600,
+    ) -> Built:
         sdk = self.sdk
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Dockerfile"
             path.write_text(dockerfile)
             try:
-                built = sdk.Image.from_dockerfile(str(path), context_dir=tmp, build_args=args).build(self.app())
+                image = sdk.Image.from_dockerfile(
+                    str(path), context_dir=str(context or tmp), build_args=args, force_build=not cache
+                )
+                built = image.build(self.app())
             except sdk.exception.Error as e:
                 raise SandboxError(f"Modal could not build the image: {e}") from e
-        return built.object_id
+        return Built(built.object_id, "")
 
     def check(self) -> None:
         try:

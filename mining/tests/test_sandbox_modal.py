@@ -291,11 +291,11 @@ def test_a_sandbox_whose_image_wont_mount_is_ended(provider, sdk):
 
 
 def test_build_builds_the_dockerfile_in_the_organizations_workspace(provider, sdk):
-    ref = provider.build("FROM scratch\n", args={"V": "1"}, labels={"tuneloop.dev/kind": "harness-image"})
-    assert ref == "im-built1"
+    got = provider.build("FROM scratch\n", args={"V": "1"}, labels={"tuneloop.dev/kind": "harness-image"})
+    assert got.ref == "im-built1" and got.log == ""
     assert sdk.built == ["FROM scratch\n"]
     ((args, kw),) = sdk.named("Image.from_dockerfile")
-    assert kw["build_args"] == {"V": "1"}
+    assert kw["build_args"] == {"V": "1"} and kw["force_build"] is False
     assert kw["context_dir"] == str(Path(args[0]).parent), "a folder holding the Dockerfile alone: nothing to send"
     assert sdk.named("Image.build") == [((None, sdk.app), {})]
 
