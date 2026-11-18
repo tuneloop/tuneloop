@@ -46,10 +46,10 @@ class Provider:
 
 
 def version(c, **kw) -> recipe.Recipe:
-    return recipe.Recipe(
-        org_id="o1", version=1, dockerfile=DOCKERFILE, installs={"acme/r": "npm ci\n"}, read_at={"acme/r": c["m5"]},
-        provider="docker", base_image="base:1", attempts=1, **kw,
-    )  # fmt: skip
+    return recipe.Recipe(**{
+        "org_id": "o1", "version": 1, "dockerfile": DOCKERFILE, "installs": {"acme/r": "npm ci\n"},
+        "read_at": {"acme/r": c["m5"]}, "provider": "docker", "base_image": "base:1", "attempts": 1, **kw,
+    })  # fmt: skip
 
 
 def test_a_version_is_built_with_the_repos_it_names_and_each_repos_script_checked(tmp_path):
@@ -187,3 +187,16 @@ def test_a_version_for_a_provider_the_organization_no_longer_runs_fails_unbuilt(
     assert conn.execute("select status, error from sandbox_recipes").fetchone() == (
         "failed", "it was written for modal sandboxes, and the organization now runs docker",
     )  # fmt: skip
+
+
+def test_a_version_that_changes_nothing_in_the_image_is_ready_on_the_base_unbuilt_and_unchecked(tmp_path):
+    """The organization's own image already has what its repos need: no build, no checks; a session snapshot's
+    installs are the backstop, as they record a failed step."""
+    m, c = mirror(tmp_path)
+    p = Provider()
+    unchanged = "# syntax=docker/dockerfile:1\n# every repo's toolchain is in the base\nARG BASE\nFROM ${BASE}\n\n"
+    got = recipe.build_and_check(p, version(c, dockerfile=unchanged), mirror_of=lambda r: m)
+    assert (got.image_ref, got.checks, got.error) == ("base:1", {}, None)
+    assert p.builds == [] and p.started == []
+    assert recipe.changes_the_image("ARG BASE\nFROM ${BASE}\nENV PATH=/opt/go/bin:$PATH\n")
+    assert not recipe.changes_the_image("ARG BASE\nFROM ${BASE}\n")

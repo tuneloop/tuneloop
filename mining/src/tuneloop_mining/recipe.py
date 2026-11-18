@@ -9,7 +9,9 @@ writes a version, or a person saves one, and the mining worker claims it, builds
           repo at `read_at` (built as a session's is, `image.build_checkout`): it passes when the script exits 0
 
 The checks are the host's, not the agent's: what the agent installed while it explored and didn't write down still
-works in its own sandbox. The latest version that built and passed for an organization's provider and base image is
+works in its own sandbox. A version whose Dockerfile changes nothing in the base image (`ARG BASE`, `FROM ${BASE}`
+and nothing else: the organization's own image already has what its repos need) is neither built nor checked; its
+image is the base itself, and a session snapshot's installs, which record a failed step, are its backstop. The latest version that built and passed for an organization's provider and base image is
 its current one (`current`).
 """
 
@@ -68,10 +70,26 @@ def context_name(repo: str) -> str:
     return re.sub(r"[^a-z0-9._-]+", "-", repo.lower()).strip("-")
 
 
+_INSTRUCTION = re.compile(r"^\s*([A-Za-z]+)\b")
+
+
+def changes_the_image(dockerfile: str) -> bool:
+    """Whether a Dockerfile does more than name its base: any instruction but `ARG` and `FROM`."""
+    for line in dockerfile.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        if (m := _INSTRUCTION.match(line)) and m.group(1).upper() not in ("ARG", "FROM"):
+            return True
+    return False
+
+
 def build_and_check(
     provider: Provider, r: Recipe, mirror_of: Callable[[str], Mirror], started: float | None = None
 ) -> Outcome:
-    """Build `r`, then check each repo's script on the image; the outcome, the reason it failed among it."""
+    """Build `r`, then check each repo's script on the image; the outcome, the reason it failed among it. One that
+    changes nothing in the image is the base, unbuilt and unchecked."""
+    if not changes_the_image(r.dockerfile):
+        return Outcome(r.base_image, {}, None)
     labels = {"tuneloop.dev/org": r.org_id}
     with tempfile.TemporaryDirectory() as tmp:
         contexts = {}
