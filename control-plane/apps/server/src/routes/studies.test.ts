@@ -1289,7 +1289,12 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
   const T = new Date().toISOString()
 
   it('walks a first study on a new machine through each step, each timed once it has begun', async () => {
-    expect(await brief(), 'nothing asked for its repo yet').toEqual(['harness:waiting', 'prep:waiting', 'runs:waiting'])
+    expect(await brief(), 'nothing asked for its repo yet').toEqual([
+      'harness:waiting',
+      'prep:waiting',
+      'runs:waiting',
+      'judging:waiting',
+    ])
     expect(await step('harness')).toMatchObject({ how: 'pull', since: null })
 
     await harnessImage('running', later(1))
@@ -1301,7 +1306,16 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
     expect(Date.parse(harness.until) - Date.parse(harness.since)).toBeGreaterThanOrEqual(118_000)
 
     await request({ status: 'queued', at: later(2) })
-    expect(await brief()).toEqual(['harness:done', 'base:waiting', 'tools:waiting', 'prep:waiting', 'runs:waiting'])
+    expect(await brief(), 'the build the recipe will be for, to come').toEqual([
+      'harness:done',
+      'base:waiting',
+      'tools:waiting',
+      'build:waiting',
+      'prep:waiting',
+      'runs:waiting',
+      'judging:waiting',
+    ])
+    expect(await step('build')).toMatchObject({ repos: ['acme/app'], round: 1, since: null, until: null })
     const t = await now()
     await h.db.run(`UPDATE recipe_requests SET status = 'running', steps = $2 WHERE org_id = $1`, [
       owner.orgId,
@@ -1312,12 +1326,14 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
       owner.orgId,
       JSON.stringify({ base: { since: t, until: t, pulled: true }, agent: { since: t } }),
     ])
-    expect((await brief()).slice(1, 3)).toEqual(['base:done', 'tools:running'])
+    expect((await brief()).slice(1, 4)).toEqual(['base:done', 'tools:running', 'build:waiting'])
     expect(await step('tools')).toMatchObject({ repos: ['acme/app'], round: 1, since: t, until: null })
 
-    await h.db.run(`UPDATE recipe_requests SET status = 'done', finished_at = now() WHERE org_id = $1`, [owner.orgId])
+    // Its version, read before the request it ends with: the build it stood for, not a second one.
     await version(1, 'running', later(3))
-    expect((await brief()).slice(2, 4)).toEqual(['tools:done', 'build:running'])
+    expect((await brief()).slice(2, 5)).toEqual(['tools:running', 'build:running', 'prep:waiting'])
+    await h.db.run(`UPDATE recipe_requests SET status = 'done', finished_at = now() WHERE org_id = $1`, [owner.orgId])
+    expect((await brief()).slice(2, 5)).toEqual(['tools:done', 'build:running', 'prep:waiting'])
     await h.db.run(`UPDATE sandbox_recipes SET status = 'ready', finished_at = ${later(60)} WHERE org_id = $1`, [
       owner.orgId,
     ])
@@ -1337,7 +1353,15 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
     )
     expect(await step('runs')).toMatchObject({ state: 'running', runs: 2, done: 0, configs: configs.length })
     await h.db.run(`UPDATE study_runs SET status = 'ok', finished_at = ${later(90)} WHERE study_id = $1`, [id])
-    expect(await brief()).toEqual(['harness:done', 'base:done', 'tools:done', 'build:done', 'prep:done', 'runs:done'])
+    expect(await brief()).toEqual([
+      'harness:done',
+      'base:done',
+      'tools:done',
+      'build:done',
+      'prep:done',
+      'runs:done',
+      'judging:waiting',
+    ])
     expect((await stepsOf()).defaultImage).toEqual([])
   })
 
@@ -1352,6 +1376,7 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
       'build:skipped',
       'prep:waiting',
       'runs:waiting',
+      'judging:waiting',
     ])
     await prep('s-step-1', 'ok', ago(3600))
     await prep('s-step-2', 'ok', ago(3600))
@@ -1369,9 +1394,12 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
       'tools:done',
       'build:failed',
       'tools:running',
+      'build:waiting',
       'prep:waiting',
       'runs:waiting',
+      'judging:waiting',
     ])
+    expect(await step('build', 1)).toMatchObject({ round: 2, since: null })
     expect(await step('tools', 1)).toMatchObject({ round: 2 })
     expect((await stepsOf()).defaultImage, 'still being written').toEqual([])
     await h.db.run(`UPDATE recipe_requests SET status = 'done', finished_at = now() WHERE round = 2 AND org_id = $1`, [
@@ -1400,6 +1428,7 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
       'build:done',
       'prep:running',
       'runs:waiting',
+      'judging:waiting',
     ])
   })
 
@@ -1410,13 +1439,123 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
     )
     try {
       await request({ status: 'running', at: later(1), steps: { agent: { since: await now() } } })
-      expect(await brief()).toEqual(['harness:waiting', 'tools:running', 'prep:waiting', 'runs:waiting'])
+      expect(await brief()).toEqual([
+        'harness:waiting',
+        'tools:running',
+        'build:waiting',
+        'prep:waiting',
+        'runs:waiting',
+        'judging:waiting',
+      ])
       expect(await step('harness')).toMatchObject({ how: 'build' })
     } finally {
       await h.db.run(
         `UPDATE org_sandbox SET provider = 'docker', modal_token_id = null, modal_token_secret = null WHERE org_id = $1`,
         [owner.orgId],
       )
+    }
+  })
+
+  /** A graded run of a study's session, `ok` as the judge reads them; `reuses` makes it the study's keep of another. */
+  const graded = (run: string, study: string, session: string, config: string, reuses?: string) =>
+    h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, score, reuses,
+                              started_at, finished_at)
+       VALUES ($1, $2, $3, $4, $5, 'claude-code', $6, $7, $8, now(), now())`,
+      [owner.orgId, run, study, session, config, reuses ? 'reused' : 'ok', reuses ? null : 0.5, reuses ?? null],
+    )
+  /** A comparison of two runs, queued by `study`; `at` (an SQL time) is its claim, and its end once it has ended. */
+  const comparison = (cmp: string, study: string, runs: [string, string], status: string, at: string | null) =>
+    h.db.run(
+      `INSERT INTO study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model,
+                                     judge_version, status, started_at, finished_at)
+       VALUES ($1, $2, $3, 's-step-1', $4, $5, 'a', 'b', 'j', 'v', $6, ${at ?? 'null::timestamptz'},
+               CASE WHEN $6 IN ('ok', 'error') THEN ${at ?? 'null::timestamptz'} END)`,
+      [owner.orgId, cmp, study, runs[0], runs[1], status],
+    )
+  const status = (study: string, to: string) =>
+    h.db.run(`UPDATE studies SET status = $2 WHERE org_id = $1 AND id = $3`, [owner.orgId, to, study])
+
+  it('judges the runs in pairs once they have all ended, timed from its first claim (AL-296)', async () => {
+    const [a, b] = configs
+    for (const s of ['s-step-1', 's-step-2']) {
+      await graded(`srun_${s}_a`, id, s, a!.id)
+      await graded(`srun_${s}_b`, id, s, b!.id)
+    }
+    await status(id, 'running')
+    expect(await step('judging'), 'its runs ended, not yet moved on').toMatchObject({ state: 'waiting', since: null })
+
+    await status(id, 'judging')
+    await comparison('scmp_step_1', id, ['srun_s-step-1_a', 'srun_s-step-1_b'], 'queued', null)
+    await comparison('scmp_step_2', id, ['srun_s-step-2_a', 'srun_s-step-2_b'], 'queued', null)
+    expect(await step('judging')).toMatchObject({ state: 'waiting', comparisons: 2, done: 0, since: null })
+
+    await h.db.run(`UPDATE study_comparisons SET status = 'running', started_at = ${later(1)} WHERE id = $1`, [
+      'scmp_step_1',
+    ])
+    expect(await step('judging')).toMatchObject({ state: 'running', comparisons: 2, done: 0, until: null })
+    await h.db.run(`UPDATE study_comparisons SET status = 'ok', finished_at = ${later(75)} WHERE id = $1`, [
+      'scmp_step_1',
+    ])
+    await h.db.run(
+      `UPDATE study_comparisons SET status = 'error', started_at = ${later(76)}, finished_at = ${later(150)}
+        WHERE id = $1`,
+      ['scmp_step_2'],
+    )
+    const judged = await step('judging')
+    expect(judged).toMatchObject({ state: 'done', comparisons: 2, done: 1, failed: 1, reused: 0 })
+    const took = Date.parse(judged.until) - Date.parse(judged.since)
+    expect(took, 'from the first claim to the last end').toBeGreaterThanOrEqual(149_000)
+    expect(took).toBeLessThan(150_000)
+
+    await h.db.run(`UPDATE study_comparisons SET status = 'cancelled' WHERE id = $1`, ['scmp_step_1'])
+    await h.db.run(`UPDATE study_comparisons SET status = 'error' WHERE id = $1`, ['scmp_step_2'])
+    expect(await step('judging'), 'a cancelled one is no comparison of its').toMatchObject({
+      state: 'failed',
+      comparisons: 1,
+      failed: 1,
+    })
+  })
+
+  it('skips judging a pair an earlier study judged, when this one reuses both runs; or with nothing to compare', async () => {
+    await status(id, 'done')
+    expect(await step('judging'), 'no session with two graded runs').toMatchObject({
+      state: 'skipped',
+      comparisons: 0,
+      reused: 0,
+    })
+
+    const earlier = (await create(owner, { ...PLANNING, label: 'judged before' })).json().study
+    try {
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at, repo)
+         VALUES ($1, $2, 's-step-1', true, 5, 2, now(), 'acme/app'), ($1, $2, 's-step-2', true, 5, 2, now(), 'acme/app')`,
+        [owner.orgId, earlier.id],
+      )
+      const [a, b] = earlier.configs
+      for (const s of ['s-step-1', 's-step-2']) {
+        await graded(`srun_${s}_made_a`, earlier.id, s, a!.id)
+        await graded(`srun_${s}_made_b`, earlier.id, s, b!.id)
+        await graded(`srun_${s}_a`, id, s, configs[0]!.id, `srun_${s}_made_a`)
+      }
+      await graded('srun_s-step-1_b', id, 's-step-1', configs[1]!.id, 'srun_s-step-1_made_b')
+      await comparison('scmp_made_1', earlier.id, ['srun_s-step-1_made_a', 'srun_s-step-1_made_b'], 'ok', ago(3600))
+      expect(await step('judging')).toMatchObject({
+        state: 'skipped',
+        comparisons: 1,
+        done: 1,
+        reused: 1,
+        since: null,
+        until: null,
+      })
+
+      // One run of its own on the second session: a pair to judge, beside the one it reused.
+      await graded('srun_s-step-2_b', id, 's-step-2', configs[1]!.id)
+      await comparison('scmp_own_2', id, ['srun_s-step-2_made_a', 'srun_s-step-2_b'], 'ok', later(1))
+      expect(await step('judging')).toMatchObject({ state: 'done', comparisons: 2, done: 2, reused: 1 })
+    } finally {
+      await h.db.run(`DELETE FROM study_runs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, id])
+      await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND id = $2`, [owner.orgId, earlier.id])
     }
   })
 })

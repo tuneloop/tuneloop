@@ -2,7 +2,7 @@
  * A study's steps (AL-295) as its page lists them, in words a new user knows: each step's name, what it costs (once,
  * once per repo or session, or every study), a mark for where it stands, its time once it has ended or since when
  * while it runs, and on hover what it does and why. A step a later study finds made reads as skipped, in words of
- * what was already there. The wording is the user's, confirmed 2026-11-19.
+ * what was already there. The wording is the user's, confirmed 2026-11-19 (pairwise judging's, AL-296).
  */
 import type { StudyStep } from '@/lib/api'
 import { duration, plural } from '../benchmarks/fmt'
@@ -27,6 +27,8 @@ export function stepLabel(step: StudyStep): string {
       return step.sessions
         ? `Run ${plural(step.configs, 'config')} on ${plural(step.sessions, 'session')}`
         : `Run ${plural(step.configs, 'config')}`
+    case 'judging':
+      return 'Pairwise judging'
   }
 }
 
@@ -45,6 +47,7 @@ export function stepTag(step: StudyStep): string {
     case 'prep':
       return 'once per session'
     case 'runs':
+    case 'judging':
       return 'every study'
   }
 }
@@ -69,24 +72,34 @@ const SKIPPED: Record<StudyStep['kind'], string> = {
   build: 'already built',
   prep: 'already prepared',
   runs: 'reused from earlier studies',
+  judging: 'already judged',
 }
 
 /** Where it stands, in a few words: its time once ended, since when while it runs, or why it was skipped. */
 export function stepStatus(step: StudyStep, now: number): string {
-  if (step.state === 'skipped') return SKIPPED[step.kind]
+  if (step.state === 'skipped') {
+    return step.kind === 'judging' && !step.comparisons ? 'nothing to compare' : SKIPPED[step.kind]
+  }
   const parts: string[] = []
   if (step.kind === 'prep' && step.state === 'running') parts.push(`${step.done} of ${step.sessions} done`)
   if (step.kind === 'runs' && step.state === 'running') parts.push(`${step.done} of ${step.runs} done`)
+  if (step.kind === 'judging' && step.state === 'running') parts.push(`${step.done} of ${step.comparisons} done`)
   if (step.state === 'running' && step.since) parts.push(`since ${clock(step.since, now)}`)
   if (step.state === 'done' || step.state === 'failed') {
     const took = step.since && step.until ? (Date.parse(step.until) - Date.parse(step.since)) / 1000 : null
     parts.push(took !== null ? duration(took) : step.state)
   }
-  if ((step.kind === 'prep' || step.kind === 'runs') && step.state !== 'waiting' && step.failed) {
+  if (
+    (step.kind === 'prep' || step.kind === 'runs' || step.kind === 'judging') &&
+    step.state !== 'waiting' &&
+    step.failed
+  ) {
     parts.push(`${step.failed} failed`)
   }
   if (step.kind === 'prep' && step.before) parts.push(`${step.before} already prepared`)
   if (step.kind === 'runs' && step.reused) parts.push(`${step.reused} reused from earlier studies`)
+  // Counted once judging begins: until the runs end, the pairs it reads aren't settled.
+  if (step.kind === 'judging' && step.state !== 'waiting' && step.reused) parts.push(`${step.reused} already judged`)
   return parts.join(' · ')
 }
 
@@ -115,6 +128,11 @@ export function stepHover(step: StudyStep): string {
       )
     case 'runs':
       return 'Each config run on each session.'
+    case 'judging':
+      return (
+        "A judge model reads two configs' runs of the same session side by side and says which did better, for each " +
+        "pair of configs on each session. A pair judged in an earlier study that reused both runs isn't judged again."
+      )
   }
 }
 
