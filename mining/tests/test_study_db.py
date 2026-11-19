@@ -1160,6 +1160,22 @@ def test_comparisons_are_claimed_while_the_study_judges_and_kept_once_judged(con
     assert db.judged(conn, "o1", "std_1") == {(frozenset((cmp.run_a, cmp.run_b)), "v1")}
 
 
+def test_a_claimed_comparison_says_when_it_started_and_keeps_its_first_claims_time(conn):  # noqa: F811
+    """Its study's page times the pairwise judging step from it (AL-296): `claimed_at` is renewed while the judge
+    runs and cleared at its end, so it says nothing of when judging began."""
+    st = judged_ready(conn)
+    queue_all(conn, st)
+    started = lambda: conn.execute("select started_at from study_comparisons").fetchone()[0]  # noqa: E731
+    assert started() is None, "queued, not begun"
+    cmp = db.claim_comparison(conn)
+    first = started()
+    assert first is not None, "when its claim was taken"
+    db.release_comparison(conn, cmp, "its harness layer is being made")
+    cmp = db.claim_comparison(conn)
+    db.finish_comparison(conn, cmp, status="ok", preference="tie")
+    assert started() == first, "its first claim's, kept once it has ended"
+
+
 def test_a_failed_comparison_is_queued_again_and_a_released_one_spends_no_attempt(conn):  # noqa: F811
     st = judged_ready(conn)
     queue_all(conn, st)
