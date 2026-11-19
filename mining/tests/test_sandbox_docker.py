@@ -226,7 +226,9 @@ def test_build_runs_buildx_with_its_args_labels_and_context_and_names_the_image(
     build's step is already the image's snapshot, where a commit compresses it and unpacks it again (AL-285)."""
     labels = {"tuneloop.dev/org": "o", "tuneloop.dev/kind": "session-snapshot"}
     got = builder.build("FROM base\n", args={"V": "1"}, labels=labels, context=tmp_path, cache=False, timeout=600)
-    assert got == Built("sha256:b17d0ffee0123456789", buildx.log)
+    assert got == Built("tuneloop-session-snapshot:b17d0ffee012", buildx.log), (
+        "its reference, its name: a build reads `FROM sha256:<id>` as an image on Docker Hub (AL-294)"
+    )
     ((call),) = buildx.calls
     cmd = call["cmd"]
     assert cmd[:3] == ["docker", "buildx", "build"] and "--load" in cmd and "--no-cache" in cmd
@@ -269,8 +271,51 @@ def test_a_failed_build_says_why_with_the_end_of_its_log(builder, buildx):
         1,
         "#5 [2/2] RUN npm install -g pi\n#5 0.3 npm error 404 Not Found\nERROR: failed to build",
     )
-    with pytest.raises(SandboxError, match="npm error 404 Not Found.*ERROR: failed to build"):
+    with pytest.raises(SandboxError, match="ERROR: failed to build.*npm error 404 Not Found"):
         builder.build("FROM scratch\n", args={})
+
+
+# BuildKit's plain progress for a session snapshot's build whose FROM it could not resolve (Docker Desktop 29).
+UNRESOLVED = """\
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 525B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
+#2 ...
+
+#3 [auth] library/sha256:pull token for registry-1.docker.io
+#3 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
+#2 ERROR: pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed
+------
+ > [internal] load metadata for docker.io/library/sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f:
+------
+Dockerfile:1
+--------------------
+   1 | >>> FROM sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
+   2 |     RUN mkdir -p /Users/dev
+   3 |     RUN --mount=type=bind,source=checkout-0.tar,target=/tmp/tuneloop-snapshot/checkout-0.tar mkdir -p /Users/dev/projects/tuneloop-router && tar -xf /tmp/tuneloop-snapshot/checkout-0.tar -C /Users/dev/projects/tuneloop-router
+--------------------
+ERROR: failed to build: failed to solve: sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f: failed to resolve source metadata for docker.io/library/sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f: pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/nnlbb75ickx1wun7owfso6dls
+"""
+
+
+def test_a_failed_build_says_its_error_first(builder, buildx):
+    """BuildKit says its error after an excerpt of the Dockerfile, whose RUN lines filled the 500 characters a prep
+    keeps of the error before the cause (AL-294)."""
+    buildx.code, buildx.log = 1, UNRESOLVED
+    with pytest.raises(SandboxError) as e:
+        builder.build("FROM scratch\n", args={})
+    assert str(e.value).startswith("docker could not build the image: ERROR: failed to build: failed to solve: ")
+    assert "pull access denied" in str(e.value)[:500]
+    assert ">>> FROM sha256:3950ad7c3148" in str(e.value), "and the end of the log after it"
+    assert str(e.value).count("ERROR: failed to build") == 1
 
 
 def test_a_build_past_its_time_is_a_sandbox_error(builder, buildx):
@@ -514,6 +559,26 @@ def test_a_snapshot_on_a_real_daemon_is_named_and_labelled_so_a_prune_leaves_it(
         assert image not in {i.id for i in client.images.list(filters={"dangling": True})}
     finally:
         client.images.remove(image, force=True)
+
+
+@pytest.mark.docker
+def test_a_build_on_a_real_daemon_can_be_built_on(real, tmp_path):
+    """As a session's snapshot is, on its repo's sandbox image (AL-289): BuildKit resolves `FROM` by name, and reads
+    `FROM sha256:<id>` as `docker.io/library/sha256` (AL-294). From scratch, so nothing is pulled."""
+    (tmp_path / "a").write_text("a\n")
+    (tmp_path / "b").write_text("b\n")
+    labels = {"tuneloop.dev/org": "o-test", "tuneloop.dev/kind": "repo-image"}
+    client, made = docker.from_env(), []
+    try:
+        first = real.build("FROM scratch\nCOPY a /a\n", args={}, labels=labels, context=tmp_path)
+        made.append(client.images.get(first.ref).id)
+        second = real.build(f"FROM {first.ref}\nCOPY b /b\n", args={}, labels=labels, context=tmp_path)
+        made.append(client.images.get(second.ref).id)
+        layers = lambda ref: client.images.get(ref).attrs["RootFS"]["Layers"]  # noqa: E731
+        assert layers(second.ref)[: len(layers(first.ref))] == layers(first.ref), "built on the first"
+    finally:
+        for image_id in reversed(made):
+            client.images.remove(image_id, force=True)
 
 
 def test_dockers_multiplexed_output_comes_back_as_stdout_alone():

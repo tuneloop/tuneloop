@@ -6,7 +6,8 @@ new reference. References are the provider's own and opaque to everyone else:
   kubernetes   an image in the deployment's registry, by digest
                (`<registry>/<repo>@sha256:…`); a snapshot is a layer appended
                to the image the sandbox started from, pushed there
-  docker       a local image id (`sha256:…`); a snapshot is `docker commit`
+  docker       a local image id (`sha256:…`), or a built image's name
+               (`tuneloop-<kind>:<short id>`); a snapshot is `docker commit`
   modal        a registry image to start from, or a Modal image id (`im-…`);
                a snapshot is `snapshot_filesystem`, kept with no expiry
 
