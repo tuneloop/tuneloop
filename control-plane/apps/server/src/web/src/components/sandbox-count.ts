@@ -14,3 +14,10 @@ export function countOnPick(
 ): string {
   return count === String(defaults[from]) ? String(defaults[to]) : count
 }
+
+/** The hint under "Sandboxes at once", in words the user approved (AL-292): on Docker, where to read before raising it. */
+export function countHint(provider: SandboxProvider): string {
+  return provider === 'docker'
+    ? '1 to 100. Sandboxes share this machine’s memory; before raising it, see Memory and disk in the README.'
+    : '1 to 100.'
+}

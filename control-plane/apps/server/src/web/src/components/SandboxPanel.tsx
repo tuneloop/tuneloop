@@ -23,7 +23,7 @@ import { ConfirmButton } from '@/components/ui/confirm-button'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
-import { countOnPick } from '@/components/sandbox-count'
+import { countHint, countOnPick } from '@/components/sandbox-count'
 
 const NAMES: Record<SandboxProvider, string> = { kubernetes: 'Kubernetes', docker: 'Docker', modal: 'Modal' }
 
@@ -351,7 +351,7 @@ function SandboxForm({
             )}
           </div>
         </Field>
-        <Field label="Sandboxes at once" error={fieldError('maxSandboxes')} hint="1 to 100.">
+        <Field label="Sandboxes at once" error={fieldError('maxSandboxes')} hint={countHint(provider)}>
           <Input
             type="number"
             min={1}
