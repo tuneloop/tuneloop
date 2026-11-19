@@ -84,17 +84,17 @@ def save_ratings(conn, org_id: str, pool: str, rows: list[dict]) -> None:
 # -- an organization's harness image ----------------------------------------------------
 
 
-def claim_image(conn, org_id: str, provider: str, bundle: str) -> tuple[str, str | None]:
-    """(`mine`, None): this worker builds it; (`wait`, None): another is; (`ok`, ref); (`failed`, why), once it has
-    failed as often as it may."""
+def claim_image(conn, org_id: str, provider: str, bundle: str, how: str = "build") -> tuple[str, str | None]:
+    """(`mine`, None): this worker makes it, `how` (`pull` or `build`), from now; (`wait`, None): another is;
+    (`ok`, ref); (`failed`, why), once it has failed as often as it may."""
     took = conn.execute(
-        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) "
-        "values (%(o)s, %(p)s, %(b)s, 'running', now(), 1) "
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, started_at, how, attempts) "
+        "values (%(o)s, %(p)s, %(b)s, 'running', now(), now(), %(how)s, 1) "
         "on conflict (org_id, provider, bundle) do update set status = 'running', claimed_at = now(), "
-        "attempts = harness_images.attempts + 1, error = null "
+        "started_at = now(), finished_at = null, how = %(how)s, attempts = harness_images.attempts + 1, error = null "
         "where harness_images.attempts < %(cap)s and (harness_images.status = 'failed' or (harness_images.status = "
         "'running' and harness_images.claimed_at <= now() - make_interval(secs => %(lease)s))) returning 1",
-        {"o": org_id, "p": provider, "b": bundle, "cap": IMAGE_ATTEMPTS, "lease": IMAGE_LEASE_S},
+        {"o": org_id, "p": provider, "b": bundle, "how": how, "cap": IMAGE_ATTEMPTS, "lease": IMAGE_LEASE_S},
     ).fetchone()
     if took:
         return "mine", None
@@ -122,9 +122,17 @@ def images_wanted(conn, bundle: str, providers: tuple[str, ...]) -> list[str]:
     return [org_id for (org_id,) in rows]
 
 
+def image_built(conn, org_id: str, provider: str, bundle: str) -> None:
+    """The image this worker claimed to pull is built instead: the pull failed."""
+    conn.execute(
+        "update harness_images set how = 'build' where org_id = %s and provider = %s and bundle = %s",
+        (org_id, provider, bundle),
+    )
+
+
 def finish_image(conn, org_id: str, provider: str, bundle: str, *, ref: str | None, error: str | None) -> None:
     conn.execute(
-        "update harness_images set status = %s, ref = %s, error = %s, claimed_at = null "
+        "update harness_images set status = %s, ref = %s, error = %s, claimed_at = null, finished_at = now() "
         "where org_id = %s and provider = %s and bundle = %s",
         ("ok" if ref else "failed", ref, error, org_id, provider, bundle),
     )

@@ -1,7 +1,10 @@
 /** What the study pages share: a study's status, and how its configs read. */
-import type { Study, StudyPrepProgress, StudyRunProgress, StudyStatus } from '@/lib/api'
+import type { StudyPrepProgress, StudyRunProgress, StudyStatus, StudySteps } from '@/lib/api'
 import { Badge } from '@/components/ui/misc'
-import { imageStep, prepLine, prepShort, progressLine, progressShort, quietFor, quietNote } from './progress'
+import { cn } from '@/lib/utils'
+import { TableCard, td } from '../benchmarks/parts'
+import { prepLine, prepShort, progressLine, progressShort, quietFor, quietNote } from './progress'
+import { defaultImageNote, stepHover, stepLabel, stepMark, stepRepos, stepStatus, stepTag } from './steps'
 
 /** Whether a study is still picking, running or judging: its pages read it again. */
 export const live = (status: StudyStatus) => status === 'selecting' || status === 'running' || status === 'judging'
@@ -101,12 +104,42 @@ export function Fact({ label, value, sub }: { label: string; value: string; sub:
   )
 }
 
-export function ImageStep({ image }: { image: NonNullable<Study['image']> }) {
-  const { label, line } = imageStep(image)
+const MARK_TONE = {
+  done: 'text-primary',
+  running: 'text-warn',
+  waiting: 'text-subtle',
+  skipped: 'text-subtle',
+  failed: 'text-danger',
+} as const
+
+/**
+ * A study's steps (AL-295), in order: each with its mark, its name (and repo, for the image's), what it costs, and
+ * its time or why it was skipped; what it does on hover. Read at each render, which the page's polling brings.
+ */
+export function StudyStepsList({ steps }: { steps: StudySteps }) {
+  const now = Date.now()
   return (
-    <div className="flex flex-col gap-0.5 rounded-control border border-border bg-surface px-4 py-3">
-      <span className="text-[13px] font-medium">{label}</span>
-      <span className="text-[13px] text-muted-fg">{line}</span>
+    <div className="flex flex-col gap-2">
+      <TableCard>
+        <table className="w-full border-collapse text-[13.5px]">
+          <tbody>
+            {steps.steps.map((step, i) => (
+              <tr key={i} title={stepHover(step)} className="[&:last-child>td]:border-b-0">
+                <td className={cn(td, 'w-8 text-center', MARK_TONE[step.state])}>{stepMark(step)}</td>
+                <td className={cn(td, step.state === 'skipped' && 'text-muted-fg')}>
+                  {stepLabel(step)}
+                  {stepRepos(step) ? <span className="text-muted-fg"> · {stepRepos(step)}</span> : null}
+                </td>
+                <td className={cn(td, 'whitespace-nowrap text-[12px] text-muted-fg')}>{stepTag(step)}</td>
+                <td className={cn(td, 'text-muted-fg')}>{stepStatus(step, now)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableCard>
+      {steps.defaultImage.length ? (
+        <p className="text-[13px] text-muted-fg">{defaultImageNote(steps.defaultImage)}</p>
+      ) : null}
     </div>
   )
 }

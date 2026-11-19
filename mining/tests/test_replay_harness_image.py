@@ -106,6 +106,50 @@ def test_an_image_that_wont_pull_is_built(conn, capsys):  # noqa: F811
     assert "manifest unknown" in capsys.readouterr().out, "says why it builds"
 
 
+def made(c, org_id="o1", provider="docker"):
+    """What its study's page reads of the image's row (AL-295): how it is made, and whether it says when."""
+    return c.execute(
+        "select status, how, started_at is not null, finished_at is not null from harness_images "
+        "where org_id = %s and provider = %s",
+        (org_id, provider),
+    ).fetchone()
+
+
+@db_only
+def test_the_image_says_how_it_is_made_and_when(conn):  # noqa: F811
+    """A Docker organization downloads it; one whose download fails, or a Modal one, builds it. While it is made,
+    its row says how, so a study's page names the step right before it ends."""
+    p = Provider(fail_pull=None)
+    seen = []
+    real_pull = p.pull
+
+    def pull(ref, **kw):
+        seen.append(made(conn))
+        return real_pull(ref, **kw)
+
+    p.pull = pull
+    harness_image.ensure(conn, p, "o1")
+    assert seen == [("running", "pull", True, False)], "downloading, since its claim"
+    assert made(conn) == ("ok", "pull", True, True)
+
+    p = Provider(fail_pull="manifest unknown")
+    real_build = p.build
+
+    def build(dockerfile, **kw):
+        seen.append(made(conn, "o2"))
+        return real_build(dockerfile, **kw)
+
+    p.build = build
+    harness_image.ensure(conn, p, "o2")
+    assert seen[-1] == ("running", "build", True, False), "building, once the download failed"
+    assert made(conn, "o2") == ("ok", "build", True, True)
+
+    p = Provider(fail_pull=None, fail_build="npm install failed")
+    p.name = "modal"
+    harness_image.ensure(conn, p, "o3")
+    assert made(conn, "o3", "modal") == ("failed", "build", True, True), "a failure ends it too"
+
+
 @db_only
 def test_a_modal_organization_builds_without_a_pull(conn):  # noqa: F811
     """Whether Modal mounts an image from a registry is unchecked (AL-288)."""

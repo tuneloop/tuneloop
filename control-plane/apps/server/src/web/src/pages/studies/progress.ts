@@ -7,7 +7,7 @@
  * All of it in words a new user knows, not the mining service's: never the agent run, which reads as the whole
  * session run that many times over, but the session's message the agent is on.
  */
-import type { Study, StudyPrepProgress, StudyRunProgress } from '@/lib/api'
+import type { StudyPrepProgress, StudyRunProgress } from '@/lib/api'
 import { duration, plural } from '../benchmarks/fmt'
 
 /** How long without a write before a run is called quiet: six of its worker's beats. */
@@ -122,28 +122,4 @@ export const quietNote = (s: number, of: 'run' | 'prep', short: boolean) =>
 export function quietFor(p: { at: string }, now: number): number | null {
   const s = secondsSince(p.at, now)
   return s !== null && s >= QUIET_S ? Math.round(s) : null
-}
-
-/** Repos named in a line: `a`, `a and b`, `a, b and c`. */
-const named = (repos: string[]) =>
-  repos.length < 2 ? (repos[0] ?? '') : `${repos.slice(0, -1).join(', ')} and ${repos[repos.length - 1]}`
-
-/** The study's first step, its repos' sandbox images (AL-289), in words: a label and its line. */
-export function imageStep(image: NonNullable<Study['image']>): { label: string; line: string } {
-  if (image.state === 'writing') {
-    const need = image.repos.length === 1 ? 'needs' : 'need'
-    return {
-      label: 'Preparing the sandbox image',
-      line: `Working out which tools and versions ${named(image.repos)} ${need}. Sessions are prepared once the image is built.`,
-    }
-  }
-  if (image.state === 'building') {
-    return { label: 'Preparing the sandbox image', line: 'Building the image with those tools.' }
-  }
-  return {
-    label: 'Sandbox image not built',
-    line:
-      'It couldn’t be built, so these sessions use the default image and install their own tools. Details are ' +
-      'under Sandbox image on the Session Replay page.',
-  }
 }

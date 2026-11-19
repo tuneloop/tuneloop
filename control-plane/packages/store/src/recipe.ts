@@ -76,16 +76,6 @@ export interface RecipeShown {
   repos: RepoRecipe[]
 }
 
-/** A study's first step (AL-289), while its sessions wait on it, or when it came to nothing. */
-export interface StudyImage {
-  /**
-   * `writing`: the recipe agent is writing for the repos; `building`: their images are being built; `failed`: none
-   * was built, so the sessions use the default image.
-   */
-  state: 'writing' | 'building' | 'failed'
-  repos: string[]
-}
-
 export class RecipeRefused extends Error {
   constructor(
     message: string,
@@ -301,38 +291,4 @@ export async function askSandboxRecipeAgain(
     JSON.stringify([repo]),
   ])
   return sandboxRecipe(db, orgId, defaultBaseImage)
-}
-
-/**
- * A live study's first step (AL-289): the repos its sessions still to be prepped start in, while the recipe agent
- * writes for them or their images are built; else the repos of its sessions that were asked for and never built, whose
- * sessions use the default image. Null when there is nothing to say.
- */
-export async function studyImage(db: DB, orgId: string, studyId: string): Promise<StudyImage | null> {
-  const rows = await db.all<{ repo: string; waiting: boolean; writing: boolean; building: boolean; failed: boolean }>(
-    `SELECT w.repo, bool_or(w.waiting) AS waiting,
-            EXISTS (SELECT 1 FROM recipe_requests q WHERE q.org_id = $1 AND q.repos ? w.repo
-                       AND q.status IN ('queued', 'running')) AS writing,
-            EXISTS (SELECT 1 FROM sandbox_recipes v WHERE v.org_id = $1 AND v.repo = w.repo
-                       AND v.status IN ('queued', 'running')) AS building,
-            EXISTS (SELECT 1 FROM recipe_requests q WHERE q.org_id = $1 AND q.repos ? w.repo)
-              AND NOT EXISTS (SELECT 1 FROM sandbox_recipes v
-                               WHERE v.org_id = $1 AND v.repo = w.repo AND v.status = 'ready') AS failed
-       FROM (SELECT x.repo, coalesce(p.status, 'queued') <> 'ok' AS waiting
-               FROM study_sessions x
-               JOIN studies s ON s.org_id = x.org_id AND s.id = x.study_id AND s.status IN ('selecting', 'running')
-               LEFT JOIN LATERAL (SELECT status FROM session_prep sp
-                                   WHERE sp.org_id = x.org_id AND sp.session_id = x.session_id
-                                   ORDER BY sp.version DESC LIMIT 1) p ON true
-              WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept AND x.repo IS NOT NULL) w
-      GROUP BY w.repo ORDER BY w.repo`,
-    [orgId, studyId],
-  )
-  const waiting = rows.filter((r) => r.waiting)
-  const writing = waiting.filter((r) => r.writing)
-  if (writing.length) return { state: 'writing', repos: writing.map((r) => r.repo) }
-  const building = waiting.filter((r) => r.building)
-  if (building.length) return { state: 'building', repos: building.map((r) => r.repo) }
-  const failed = rows.filter((r) => r.failed && !r.writing && !r.building)
-  return failed.length ? { state: 'failed', repos: failed.map((r) => r.repo) } : null
 }

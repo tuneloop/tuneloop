@@ -87,7 +87,7 @@ class FakeDocker:
         self.images = SimpleNamespace(
             get=self._image, remove=lambda ref, **kw: self.removed.append(ref), pull=self._pull
         )
-        self.pulled, self.pull_error = [], None
+        self.pulled, self.pull_error, self.missing = [], None, set()
         self.slow = set()  # the calls the daemon doesn't answer in time
         self.api = SimpleNamespace(exec_create=lambda *a, **kw: self.answer("exec_create") or {"Id": "e1"})
 
@@ -102,6 +102,10 @@ class FakeDocker:
         return SimpleNamespace(id="sha256:9a11ed0123456789")
 
     def _image(self, image_id):
+        self.answer("image")
+        if image_id in self.missing:
+            raise docker.errors.ImageNotFound(f"No such image: {image_id}")
+
         def tag(repository, tag=None):
             self.answer("tag")
             self.tags.append((image_id, repository, tag))
@@ -429,6 +433,17 @@ def test_pull_fetches_a_registry_image_and_answers_its_id(provider, fake):
     assert provider.pull("ghcr.io/tuneloop/harness:abc", timeout=900) == "sha256:9a11ed0123456789"
     assert fake.pulled == ["ghcr.io/tuneloop/harness:abc"]
     assert fake.timeouts[-1] >= 900, "a pull reads for as long as it downloads, not a control call's minute"
+
+
+def test_the_engine_says_whether_it_has_an_image_already(provider, fake):
+    """So the recipe agent's base image is downloaded as a step of its own, only when it is missing (AL-295)."""
+    fake.missing = {"ghcr.io/tuneloop/sandbox:2"}
+    assert provider.has("ghcr.io/tuneloop/sandbox:2") is False
+    assert provider.has("ghcr.io/acme/dev:3") is True
+    assert fake.pulled == [], "asking downloads nothing"
+    fake.slow.add("image")
+    with pytest.raises(SandboxUnavailable, match="whether it has"):
+        provider.has("ghcr.io/acme/dev:3")
 
 
 def test_a_pull_that_fails_says_why(provider, fake):

@@ -861,6 +861,53 @@ quiet. A write is dropped once the claim is no longer the worker's
 never becomes the prep's error. The control plane reads `progress` only while
 the prep is `running`. What an ended prep last wrote stays in the row, unread.
 
+## A study's steps
+
+Before its first run, a first study on a new machine waits on several things
+the page used to cover with one line: the harness image, the base image, the
+recipe agent and its repo's image build (docs/sandbox-images.md), then the
+session preps. Most are made once and kept, so a second study of the same
+repos skips straight to its preps and runs. The study page lists them as
+steps, in order (AL-295), each with:
+
+- **where it stands**: to come, running, done, failed, or skipped (made before
+  the study began: "already on this machine", "already built", …);
+- **its time** once it has ended, or since when while it runs. No estimate of
+  the wait (the user's call, 2026-11-19);
+- **what it costs**: one-time (the harness and base images), once per repo
+  (the agent, the build), once per session (preps), or every study (runs).
+
+The steps stay on the page once the study ends, as the record of where its
+time went.
+
+**What each reads** (`cp-store` `study-steps.ts`; migration 067 adds the times
+the mining service didn't keep):
+
+- **Harness image**: the organization's latest `harness_images` row for its
+  provider, with `started_at`, `finished_at` and `how` (`pull`, or `build` on
+  Modal or after a pull failed, set as the build starts).
+- **Base image** (Docker only): the `base` step of the first recipe request
+  below (`recipe_requests.steps`, `{since, until, pulled}`). `pulled: false`
+  is a base already on the engine: skipped.
+- **Work out the tools**: each recipe request naming one of the study's repos,
+  made since the study began or still queued or running, and before the
+  study's first prep of that repo started (a request made later held none of
+  its preps: a person's "Write it again" while the runs go). Its time runs from
+  its `agent` step to `finished_at`. A second round (after a failed build)
+  reads "Work out the tools again".
+- **Build the image**: each version of those repos, by the same rule, from
+  `started_at` (its claim) to `finished_at`.
+- **Prepare N sessions**: each kept session's latest prep, from `started_at`
+  (its claim; the row is written, queued, when the session is kept). A prep
+  that ended before the study began was made for another study: counted as
+  already prepared.
+- **Run N configs on M sessions**: the study's `study_runs`, those it reuses
+  included.
+
+A request claimed again (a lapsed lease) starts its `steps` over. None of the
+image steps show for an organization that can't run the agent, or a study
+whose sessions start in no repo.
+
 ## Storage: migration 049
 
 Gateway ledger, as datasets and replay runs are: the control plane creates the

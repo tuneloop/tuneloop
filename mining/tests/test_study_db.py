@@ -424,6 +424,23 @@ def test_a_kept_session_has_its_prep_queued_at_once_and_a_made_one_is_left_alone
     assert db.claim_prep(conn, VERSION) is None, "s-2's is made"
 
 
+def test_a_claimed_prep_says_when_it_started_and_keeps_it_once_ended(conn):  # noqa: F811
+    """Its study's page times the prep step from it (AL-295): `finished_at` alone would leave a prep's time unknown,
+    since its row is written when the session is kept, long before a worker takes it up."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    conn.execute("update session_prep set created_at = now() - interval '1 hour'")
+    job = db.claim_prep(conn, VERSION)
+    started = lambda: conn.execute("select started_at > now() - interval '1 minute' from session_prep").fetchone()[0]  # noqa: E731
+    assert started() is True, "when its claim was taken, not when it was queued"
+    db.finish_prep(conn, job, status="ok", snapshot_key="sk", sandbox={}, host={}, error=None)
+    assert started() is True, "kept once it has ended"
+
+
 def test_a_released_prep_is_claimed_again_without_spending_an_attempt(conn):  # noqa: F811
     org(conn)
     study(conn)

@@ -434,10 +434,10 @@ with next as (
      order by min(s.created_at), x.session_id
      limit 1
 )
-insert into session_prep (org_id, session_id, version, status, claimed_at, attempts)
-select org_id, session_id, %(version)s, 'running', now(), 1 from next
+insert into session_prep (org_id, session_id, version, status, claimed_at, started_at, attempts)
+select org_id, session_id, %(version)s, 'running', now(), now(), 1 from next
 on conflict (org_id, session_id, version) do update
-    set status = 'running', claimed_at = now(), attempts = session_prep.attempts + 1, error = null
+    set status = 'running', claimed_at = now(), started_at = now(), attempts = session_prep.attempts + 1, error = null
     where session_prep.attempts < %(cap)s
       and (session_prep.status in ('queued', 'failed')
            or (session_prep.status = 'running' and session_prep.claimed_at <= now() - make_interval(secs => %(lease)s)))

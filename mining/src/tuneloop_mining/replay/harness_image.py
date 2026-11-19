@@ -68,7 +68,7 @@ def ensure(conn, provider: Provider, org_id: str) -> tuple[str, str | None]:
     """(`ok`, ref) when the organization has the image, pulling or building it now if no worker is; (`wait`, None)
     while another worker makes it; (`failed`, why) once it has failed as often as it may."""
     b = bundle()
-    state, got = db.claim_image(conn, org_id, provider.name, b)
+    state, got = db.claim_image(conn, org_id, provider.name, b, "pull" if provider.name in PULLS else "build")
     if state != "mine":
         return state, got
     if provider.name in PULLS:
@@ -76,6 +76,7 @@ def ensure(conn, provider: Provider, org_id: str) -> tuple[str, str | None]:
             ref = provider.pull(published())
         except SandboxError as e:
             print(f"harness image {org_id} {provider.name}: building it, since {e}"[:500], flush=True)
+            db.image_built(conn, org_id, provider.name, b)
         else:
             db.finish_image(conn, org_id, provider.name, b, ref=ref, error=None)
             return "ok", ref

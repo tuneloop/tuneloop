@@ -33,11 +33,11 @@ import {
   transient,
 } from '../benchmarks/parts'
 import {
-  ImageStep,
   Fact,
   PrepProgress,
   RunProgress,
   StudyStatusBadge,
+  StudyStepsList,
   addable,
   flagName,
   live,
@@ -257,7 +257,9 @@ export function StudyPage({
         </TableCard>
       </Section>
 
-      {study.image ? <ImageStep image={study.image} /> : null}
+      <Section title="Steps" sub="in order · a one-time step is skipped once it’s done on this machine">
+        <StudyStepsList steps={study.steps} />
+      </Section>
 
       <Section
         title="Sessions"
