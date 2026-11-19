@@ -26,6 +26,7 @@ from . import db as mining_db
 from . import recipe, recipe_agent
 from .mirror import Mirrors
 from .replay import harness, harness_image
+from .replay.loop import WAIT_S, WAITING
 
 QUIET_S = 120
 CAP_S = 3600
@@ -188,7 +189,7 @@ def run_one(ctx: Context, req: Request) -> str:
     state, harness_ref = harness_image.ensure(conn, provider, req.org_id)
     if state == "wait":
         release(conn, req)
-        return f"{name}: waiting for its harness image, which another worker is building"
+        return f"{name}: waiting (another worker is building its harness image)"
     if state != "ok":
         return fail(f"its harness image could not be built: {harness_ref}")
     key = ctx.mining_key_of(setup)
@@ -247,8 +248,10 @@ def after_build(conn, r: recipe.Recipe) -> bool:
 
 
 def keep_writing(settings, github, key, sleep=time.sleep) -> None:
-    """Every EVERY_S: ask the agent for each organization's due repos, then run one request. On a thread of its own;
-    one organization's failure, or the database's, is said, and the next pass tries again."""
+    """Every EVERY_S: ask the agent for each organization's due repos, then run one request, and the next at once. A
+    request handed back to wait for its harness image is looked at again after WAIT_S: at once, the pass would take
+    it again as fast as the database answers until the build ends. On a thread of its own; one organization's
+    failure, or the database's, is said, and the next pass tries again."""
     from .replay.cell import gateway_listing
     from .worker import provider_for_setup
 
@@ -265,6 +268,7 @@ def keep_writing(settings, github, key, sleep=time.sleep) -> None:
         listing_of=gateway_listing, base_image=settings.base_image,
     )  # fmt: skip
     while True:
+        pause = EVERY_S
         try:
             orgs = conn.execute(
                 "select org_id from org_sandbox where mining_model is not null and provider = any(%s)",
@@ -275,11 +279,14 @@ def keep_writing(settings, github, key, sleep=time.sleep) -> None:
                     print(f"recipe agent {org_id}: asked for {', '.join(asked)}", flush=True)
             req = claim(conn)
             if req is not None:
-                print(run_one(ctx, req), flush=True)
-                continue
+                line = run_one(ctx, req)
+                print(line, flush=True)
+                if WAITING not in line:
+                    continue
+                pause = WAIT_S
         except Exception as e:  # the database down, a provider's failure: the next pass tries again
             print(f"recipe agent: {type(e).__name__}: {e}"[:500], flush=True)
-        sleep(EVERY_S)
+        sleep(pause)
 
 
 def thread(settings, github, key) -> threading.Thread:
