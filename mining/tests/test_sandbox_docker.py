@@ -11,10 +11,19 @@ from types import SimpleNamespace
 
 import docker
 import pytest
+import requests
 
 from test_sandbox_fakes import docker_answers, tar_of
-from tuneloop_mining.sandbox.base import Built, Exec, Limits, SandboxError
+from tuneloop_mining.sandbox import docker as docker_mod
+from tuneloop_mining.sandbox.base import Built, Exec, Limits, SandboxError, SandboxUnavailable
 from tuneloop_mining.sandbox.docker import DockerProvider, demux
+
+
+def busy(call):
+    """What the Docker SDK raises when the daemon doesn't answer a call in the client's read timeout (AL-291)."""
+    return requests.exceptions.ReadTimeout(
+        f"UnixHTTPConnectionPool(host='localhost', port=None): Read timed out. (read timeout=60) [{call}]"
+    )
 
 
 class FakeContainer:
@@ -26,20 +35,24 @@ class FakeContainer:
         self.execs, self.archives, self.commits, self.removes = [], [], [], 0
 
     def exec_run(self, cmd, **kw):
+        self.fake.answer("exec_run")
         self.execs.append((cmd, kw))
         self.fake.now += self.fake.exec_takes
         return SimpleNamespace(exit_code=self.fake.exit_code, output=self.fake.output)
 
     def put_archive(self, path, data):
+        self.fake.answer("put_archive")
         self.archives.append((path, data))
         return True
 
     def get_archive(self, path):
+        self.fake.answer("get_archive")
         return iter([self.fake.archive[:100], self.fake.archive[100:]]), {"name": path.rsplit("/", 1)[-1]}
 
     on_commit = None
 
     def commit(self, **kw):
+        self.fake.answer("commit")
         if self.on_commit:
             self.on_commit()
         self.commits.append(kw)
@@ -53,6 +66,7 @@ class FakeContainer:
 
     def remove(self, force=False):
         assert force
+        self.fake.answer("remove")
         self.removes += 1
         if self.removes > 1 or self.fake.auto_removed:
             raise docker.errors.NotFound("no such container")
@@ -74,6 +88,12 @@ class FakeDocker:
             get=self._image, remove=lambda ref, **kw: self.removed.append(ref), pull=self._pull
         )
         self.pulled, self.pull_error = [], None
+        self.slow = set()  # the calls the daemon doesn't answer in time
+        self.api = SimpleNamespace(exec_create=lambda *a, **kw: self.answer("exec_create") or {"Id": "e1"})
+
+    def answer(self, call):
+        if call in self.slow:
+            raise busy(call)
 
     def _pull(self, ref):
         self.pulled.append(ref)
@@ -83,21 +103,29 @@ class FakeDocker:
 
     def _image(self, image_id):
         def tag(repository, tag=None):
+            self.answer("tag")
             self.tags.append((image_id, repository, tag))
             return True
 
         return SimpleNamespace(id=image_id, tag=tag)
 
     def info(self):
+        self.answer("info")
         return {"ID": "engine-1"}
 
     def connect(self, timeout):
         if self.down:
             raise docker.errors.DockerException("Error while fetching server API version")
+        if "version" in self.slow:  # how the SDK says a client it opens got no answer to its version check
+            try:
+                raise busy("version")
+            except requests.exceptions.ReadTimeout as e:
+                raise docker.errors.DockerException(f"Error while fetching server API version: {e}") from e
         self.timeouts.append(timeout)
         return self
 
     def _run(self, image, **kw):
+        self.answer("run")
         self.runs.append((image, kw))
         if image == "nope":
             raise docker.errors.ImageNotFound("pull access denied")
@@ -370,6 +398,57 @@ def test_a_pull_that_fails_says_why(provider, fake):
 def test_check_does_not_wait_long(provider, fake):
     provider.check()
     assert fake.timeouts == [5]
+
+
+def test_a_control_call_waits_out_a_busy_daemon(provider, fake):
+    """A daemon busy saving an image answered a minute late, and a run, a prep or a recipe build failed on it
+    (AL-291). A slow call is still running in the daemon, and resending one could start a second container."""
+    provider.start("debian:12")
+    assert fake.timeouts == [docker_mod.CONTROL_TIMEOUT]
+    assert docker_mod.CONTROL_TIMEOUT >= 600
+
+
+@pytest.mark.parametrize(
+    "call, do",
+    [
+        ("version", lambda p: p.start("debian:12")),
+        ("run", lambda p: p.start("debian:12")),
+        ("info", lambda p: p.saving()),
+        ("put_archive", lambda p: p.start("debian:12").put("/w/a.txt", b"a")),
+        ("get_archive", lambda p: p.start("debian:12").get_tar("/w")),
+        ("exec_create", lambda p: p.start("debian:12").stream(["cat"])),
+        ("tag", lambda p: p.build("FROM scratch\nRUN true\n", args={})),
+    ],
+)
+def test_a_control_call_the_daemon_does_not_answer_is_the_providers_failure(builder, fake, call, do):
+    """Not the work's: the work is handed back to be tried again, its attempt not spent."""
+    fake.slow.add(call)
+    with pytest.raises(SandboxUnavailable, match="did not answer"):
+        do(builder)
+
+
+@pytest.mark.parametrize(
+    "call, do",
+    [
+        ("exec_run", lambda p: p.start("debian:12").exec("make", timeout=30)),
+        ("commit", lambda p: p.start("debian:12").snapshot()),
+    ],
+)
+def test_an_exec_or_a_commit_past_its_time_stays_the_works_failure(provider, fake, call, do):
+    """Their time is the work's: a command's child holding its output open, a container too large to save. Handed
+    back, the work would run into the same wall every time."""
+    fake.slow.add(call)
+    with pytest.raises(Exception) as e:
+        do(provider)
+    assert not isinstance(e.value, SandboxUnavailable)
+
+
+def test_a_sandbox_the_daemon_does_not_remove_in_time_is_left_to_its_own_sleep(provider, fake):
+    """`close` runs once the work is done or failed: a remove that times out changes neither, and the container
+    ends with its sleep (`auto_remove`)."""
+    sb = provider.start("debian:12")
+    fake.slow.add("remove")
+    sb.close()
 
 
 # Against a real daemon.

@@ -24,7 +24,7 @@ from tuneloop_mining.messages import Declined, Reply
 from tuneloop_mining.replay import attachments, db, harness, harness_image, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import task as task_mod
-from tuneloop_mining.sandbox.base import Built, Exec, Recorded, SandboxError
+from tuneloop_mining.sandbox.base import Built, Exec, Recorded, SandboxError, SandboxUnavailable
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -1270,6 +1270,44 @@ def test_a_cell_whose_start_cannot_be_recorded_is_an_error_and_the_candidate_nev
     out = run(h, claimed)
     assert out.status == "error" and "python3: not found" in out.error
     assert not [c for c in h.provider.started[-1][2].commands if "claude -p" in c]
+
+
+BUSY = SandboxUnavailable("docker did not answer get_archive /logs/verifier within 600 s: Read timed out.")
+
+
+def test_a_run_the_daemon_stops_answering_is_handed_back_to_wait(conn):
+    """The provider's failure, not the run's (AL-291): made again from the start, its attempt not spent
+    (`study.run.run_one`), so no transcript is kept of this one."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    start = h.provider.start
+
+    def busy(image, **kw):
+        sb = start(image, **kw)
+        if not kw.get("network"):
+            sb.get_tar = lambda directory: (_ for _ in ()).throw(BUSY)  # the verifier's, once the candidate ran
+        return sb
+
+    h.provider.start = busy
+    out = run(h, claimed)
+    assert (out.status, out.error) == ("waiting", f"SandboxUnavailable: {BUSY}")
+    assert h.runs, "it failed after the candidate ran"
+    assert "transcript" not in out.blobs
+    assert h.provider.started[-1][2].closed
+
+
+def test_a_run_whose_sandbox_the_daemon_will_not_start_is_handed_back_to_wait(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+
+    def busy(image, **kw):
+        raise SandboxUnavailable("docker did not answer the start of sha256:snap within 600 s: Read timed out.")
+
+    h.provider.start = busy
+    out = run(h, claimed)
+    assert out.status == "waiting" and "did not answer the start" in out.error
 
 
 def test_every_harness_a_run_may_name_has_an_adapter():

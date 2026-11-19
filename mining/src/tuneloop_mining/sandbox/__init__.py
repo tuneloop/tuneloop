@@ -43,9 +43,11 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 
-from .base import Built, Exec, Limits, Provider, Sandbox, SandboxError, Stream
+from .base import Built, Exec, Limits, Provider, Sandbox, SandboxError, SandboxUnavailable, Stream
 
-__all__ = ["Built", "Exec", "Limits", "Provider", "Sandbox", "SandboxError", "Stream", "provider_for"]
+__all__ = [
+    "Built", "Exec", "Limits", "Provider", "Sandbox", "SandboxError", "SandboxUnavailable", "Stream", "provider_for",
+]  # fmt: skip
 
 NAMES = ("docker", "kubernetes", "modal")
 

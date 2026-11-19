@@ -9,7 +9,7 @@ import pytest
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_image import mirror
 from tuneloop_mining import recipe
-from tuneloop_mining.sandbox.base import KIND, Built, SandboxError
+from tuneloop_mining.sandbox.base import KIND, Built, SandboxError, SandboxUnavailable
 
 db_only = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
@@ -73,6 +73,19 @@ def test_a_version_that_wont_build_says_why(tmp_path):
     p = Provider(fail_build="docker could not build the image: E: Unable to locate package protobuf")
     got = recipe.build(p, version(c), m)
     assert got == recipe.Outcome(None, "docker could not build the image: E: Unable to locate package protobuf")
+
+
+def test_a_build_the_provider_does_not_answer_is_no_failure_of_the_version(tmp_path):
+    """Raised for the recipe thread to hand the version back (AL-291), never an outcome that fails it."""
+    m, c = mirror(tmp_path)
+    p = Provider()
+
+    def busy(*a, **kw):
+        raise SandboxUnavailable("docker did not answer the naming of the image it built within 600 s: Read timed out.")
+
+    p.build = busy
+    with pytest.raises(SandboxUnavailable):
+        recipe.build(p, version(c), m)
 
 
 def test_a_version_that_changes_nothing_in_the_image_is_ready_on_the_base_unbuilt(tmp_path):

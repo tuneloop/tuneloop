@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .image import _files_at
 from .mirror import Mirror, fill_mirror
-from .sandbox import Provider, SandboxError
+from .sandbox import Provider, SandboxError, SandboxUnavailable
 from .sandbox.base import KIND
 
 BUILD_TIMEOUT = 2 * 3600
@@ -102,6 +102,8 @@ def build(provider: Provider, r: Recipe, mirror: Mirror) -> Outcome:
                 cache=True,
                 timeout=BUILD_TIMEOUT,
             )
+        except SandboxUnavailable:
+            raise  # the provider's failure, not the version's (AL-291): the recipe thread hands it back
         except SandboxError as e:
             return Outcome(None, str(e)[:2000])
     return Outcome(built.ref)
@@ -181,6 +183,15 @@ def finish(conn, r: Recipe, outcome: Outcome) -> bool:
         ),
     ).fetchone()
     return row is not None
+
+
+def release(conn, r: Recipe) -> None:
+    """Hand a claimed version back to be built, without spending an attempt: its provider didn't answer (AL-291)."""
+    conn.execute(
+        "update sandbox_recipes set status = 'queued', claimed_at = null, attempts = greatest(attempts - 1, 0) "
+        "where org_id = %s and repo = %s and version = %s and attempts = %s and status = 'running'",
+        (r.org_id, r.repo, r.version, r.attempts),
+    )
 
 
 def current(conn, org_id: str, repo: str, provider: str, base_image: str) -> Current | None:
