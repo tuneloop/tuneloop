@@ -9,7 +9,7 @@ import pytest
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_study_db import org
 from tuneloop_mining import recipe, recipe_agent, recipe_job
-from tuneloop_mining.sandbox import SandboxUnavailable
+from tuneloop_mining.sandbox import SandboxError, SandboxUnavailable
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
@@ -78,22 +78,44 @@ def test_one_request_runs_at_a_time_for_an_organization(conn):  # noqa: F811
     assert recipe_job.claim(conn).repos == ["acme/api"]
 
 
+class Engine:
+    """A Docker engine, faked: the images it has, and each pull, which fails with `fail_pull`."""
+
+    name = "docker"
+
+    def __init__(self, has=("base:1",), fail_pull=None):
+        self.images, self.pulls, self.fail_pull = set(has), [], fail_pull
+
+    def has(self, ref):
+        return ref in self.images
+
+    def pull(self, ref, *, timeout=3600):
+        self.pulls.append(ref)
+        if self.fail_pull:
+            raise SandboxError(self.fail_pull)
+        self.images.add(ref)
+        return f"sha256:{ref}"
+
+
 def context(conn, tmp_path, provider=None, synced=None):  # noqa: F811
     synced = [] if synced is None else synced
     github = SimpleNamespace(sync=lambda o: synced.append(o), token=lambda o: None)
     return recipe_job.Context(
         conn=conn, mirror_dir=str(tmp_path), github=github, gateway_url="http://gw",
-        provider_of=lambda setup: provider or SimpleNamespace(name="docker"),
+        provider_of=lambda setup: provider or Engine(),
         mining_key_of=lambda setup: "tl_sk_mining",
         listing_of=lambda url, key: {"bedrock/opus": {"id": "bedrock/opus"}}, base_image="default:1",
     )  # fmt: skip
 
 
-def fake_agent(monkeypatch, written):
+def fake_agent(monkeypatch, written, during=None):
+    """`during`: called as the agent runs, its answer kept as `asked["during"]`."""
     asked = {}
 
     def write(provider, base_image, harness_ref, repos, **kw):
         asked.update(base_image=base_image, harness_ref=harness_ref, repos=[r.name for r in repos], **kw)
+        if during:
+            asked["during"] = during()
         return written
 
     monkeypatch.setattr(recipe_agent, "write", write)
@@ -101,11 +123,11 @@ def fake_agent(monkeypatch, written):
     return asked
 
 
-def agent_run(conn, tmp_path, monkeypatch, written, req=None):  # noqa: F811
+def agent_run(conn, tmp_path, monkeypatch, written, req=None, provider=None, during=None):  # noqa: F811
     """A claimed request run with the agent faked by `written`; (its line, what the agent was asked)."""
-    asked = fake_agent(monkeypatch, written)
+    asked = fake_agent(monkeypatch, written, during)
     writes(conn)
-    return recipe_job.run_one(context(conn, tmp_path), req or recipe_job.claim(conn)), asked
+    return recipe_job.run_one(context(conn, tmp_path, provider), req or recipe_job.claim(conn)), asked
 
 
 def wrote(install, commit="b" * 40):
@@ -130,6 +152,74 @@ def test_a_request_runs_the_agent_and_saves_a_version_per_repo_it_wrote(conn, tm
         ("acme/web", 1, "agent", 1, "npm ci\n", "b" * 40, {"status": "done", "note": "ok"}, "queued"),
     ], "each queued to be built"
     assert conn.execute("select status, error from recipe_requests").fetchone() == ("done", None)
+
+
+def timeline(c):
+    """The request's step times, then when it ended, earliest first: `base:since`, `base:until`, `agent:since`,
+    `finished`. Each statement has a time of its own (the fixture's connection autocommits)."""
+    rows = c.execute(
+        "select k || ':' || t, (v ->> t)::timestamptz from recipe_requests, jsonb_each(steps) as s(k, v), "
+        "unnest(array['since', 'until']) as u(t) where v ? t "
+        "union all select 'finished', finished_at from recipe_requests where finished_at is not null"
+    ).fetchall()
+    return [name for name, _ in sorted(rows, key=lambda r: r[1])]
+
+
+def test_a_base_image_the_engine_lacks_is_downloaded_before_the_agent_runs(conn, tmp_path, monkeypatch):  # noqa: F811
+    """A step of its own on the study's page (AL-295): downloaded inside the agent's sandbox start, it read as the
+    agent working out the repo's tools, and waited on a control call's timeout."""
+    org(conn, "o1")
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    engine = Engine(has=())
+    shown = lambda: conn.execute("select steps from recipe_requests").fetchone()[0]  # noqa: E731
+    _, asked = agent_run(
+        conn, tmp_path, monkeypatch, recipe_agent.Written({"acme/web": wrote("npm ci\n")}), provider=engine,
+        during=shown,
+    )  # fmt: skip
+    assert engine.pulls == ["base:1"], "the organization's base image, once"
+    assert asked["during"]["base"]["pulled"] is True and "until" in asked["during"]["base"]
+    assert "since" in asked["during"]["agent"], "the agent's step is written as it starts"
+    assert timeline(conn) == ["base:since", "base:until", "agent:since", "finished"]
+
+
+def test_a_base_image_on_the_engine_already_is_not_downloaded_again(conn, tmp_path, monkeypatch):  # noqa: F811
+    org(conn, "o1")
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    engine = Engine(has=("base:1",))
+    agent_run(conn, tmp_path, monkeypatch, recipe_agent.Written({"acme/web": wrote("npm ci\n")}), provider=engine)
+    assert engine.pulls == []
+    assert conn.execute("select steps -> 'base' ->> 'pulled' from recipe_requests").fetchone() == ("false",)
+    assert timeline(conn) == ["base:since", "base:until", "agent:since", "finished"]
+
+
+def test_a_modal_organization_has_no_base_image_step(conn, tmp_path, monkeypatch):  # noqa: F811
+    """Modal starts a sandbox from a registry image itself; there is no engine to download it onto."""
+    org(conn, "o1")
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    written = recipe_agent.Written({"acme/web": wrote("npm ci\n")})
+    agent_run(conn, tmp_path, monkeypatch, written, provider=SimpleNamespace(name="modal"))
+    assert timeline(conn) == ["agent:since", "finished"]
+
+
+def test_a_base_image_that_wont_download_fails_the_request_before_the_agent_runs(conn, tmp_path, monkeypatch):  # noqa: F811
+    org(conn, "o1")
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    engine = Engine(has=(), fail_pull="docker could not pull base:1: manifest unknown")
+    line, asked = agent_run(conn, tmp_path, monkeypatch, recipe_agent.Written({}), provider=engine)
+    assert asked == {}, "the agent never ran"
+    assert "failed" in line
+    assert conn.execute("select status, error from recipe_requests").fetchone() == (
+        "failed", "its base image base:1 could not be downloaded: docker could not pull base:1: manifest unknown",
+    )  # fmt: skip
+
+
+def test_a_request_claimed_again_starts_its_steps_over(conn, tmp_path, monkeypatch):  # noqa: F811
+    """A lapsed claim's steps are another worker's run: the page times this one."""
+    org(conn, "o1")
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    conn.execute("""update recipe_requests set steps = '{"agent": {"since": "2026-01-01T00:00:00Z"}}'""")
+    recipe_job.claim(conn)
+    assert conn.execute("select steps from recipe_requests").fetchone() == ({},)
 
 
 def test_a_repo_the_agent_left_unwritten_is_said_on_its_request(conn, tmp_path, monkeypatch):  # noqa: F811

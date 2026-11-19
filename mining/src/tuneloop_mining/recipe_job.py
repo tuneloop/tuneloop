@@ -6,8 +6,11 @@ and building both run on the mining worker's thread of its own (`keep_writing`),
   for_study    a study's repos that no request has asked for and no version covers, asked for in one request, when
                the organization has a mining model and a provider the agent runs on; else nothing waits
   request      a row of `recipe_requests`; one runs at a time per organization
-  run_one      the agent over the request's repos (`recipe_agent.write`), from the base image: what it wrote saved as
-               a version per repo, queued to be built (a fix of a failed build starts from that version's files)
+  run_one      the agent over the request's repos (`recipe_agent.write`), from the base image, downloaded first onto
+               a Docker engine that lacks it: what it wrote saved as a version per repo, queued to be built (a fix of a
+               failed build starts from that version's files)
+  steps        what the claim has done so far, for the study's page (AL-295): `base`, then `agent`, each from when it
+               began, in the request's row
   build_one    a queued version built (`recipe.build`); an agent's that failed, asked for once more with the build's
                error, in the same transaction, while its ROUNDS last; then the study goes on without it
   work         a pass: a request run, then every version queued built
@@ -15,6 +18,7 @@ and building both run on the mining worker's thread of its own (`keep_writing`),
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -25,7 +29,7 @@ from . import recipe, recipe_agent
 from .mirror import Mirrors
 from .replay import harness, harness_image
 from .replay.loop import WAIT_S, WAITING
-from .sandbox import SandboxUnavailable
+from .sandbox import SandboxError, SandboxUnavailable
 
 ROUNDS = 2  # an agent's version and, after a failed build, one more (the user's call, 2026-11-19)
 LEASE_S = recipe.REQUEST_LEASE_S
@@ -104,8 +108,6 @@ def request(
     after_version: int | None = None,
     failure: str | None = None,
 ) -> int:
-    import json
-
     (id,) = conn.execute(
         "insert into recipe_requests (org_id, reason, repos, round, after_version, failure) "
         "values (%s, %s, %s, %s, %s, %s) returning id",
@@ -117,7 +119,7 @@ def request(
 def claim(conn, lease_s: float = LEASE_S, cap: int = ATTEMPTS) -> Request | None:
     """The oldest request queued, or whose worker's lease lapsed, of an organization with none running."""
     row = conn.execute(
-        "update recipe_requests q set status = 'running', claimed_at = now(), attempts = q.attempts + 1 "
+        "update recipe_requests q set status = 'running', claimed_at = now(), attempts = q.attempts + 1, steps = '{}' "
         "where (q.org_id, q.id) = (select r.org_id, r.id from recipe_requests r "
         "where r.attempts < %(cap)s and (r.status = 'queued' or (r.status = 'running' "
         "and r.claimed_at <= now() - make_interval(secs => %(lease)s))) "
@@ -147,6 +149,25 @@ def release(conn, req: Request) -> None:
         "update recipe_requests set status = 'queued', claimed_at = null, attempts = greatest(attempts - 1, 0) "
         "where org_id = %s and id = %s and attempts = %s",
         (req.org_id, req.id, req.attempts),
+    )
+
+
+def _began(conn, req: Request, step: str) -> None:
+    """A step of this claim begun now, over whatever an earlier one of that name left."""
+    conn.execute(
+        "update recipe_requests set steps = steps || jsonb_build_object(%s::text, jsonb_build_object('since', now())) "
+        "where org_id = %s and id = %s and attempts = %s",
+        (step, req.org_id, req.id, req.attempts),
+    )
+
+
+def _ended(conn, req: Request, step: str, **fields) -> None:
+    """A step of this claim ended now, with what came of it."""
+    conn.execute(
+        "update recipe_requests set steps = jsonb_set(steps, array[%s::text], "
+        "(steps -> %s::text) || jsonb_build_object('until', now()) || %s::jsonb) "
+        "where org_id = %s and id = %s and attempts = %s and steps ? %s::text",
+        (step, step, json.dumps(fields), req.org_id, req.id, req.attempts, step),
     )
 
 
@@ -182,6 +203,18 @@ def run_one(ctx: Context, req: Request) -> str:
     key = ctx.mining_key_of(setup)
     model_id = harness.CLAUDE_CODE.model_id(setup.mining_model, ctx.listing_of(ctx.gateway_url, key))
     base = setup.base_image or ctx.base_image
+    if provider.name in harness_image.PULLS:
+        # Downloaded here, a step its study shows, rather than inside the sandbox's start, under a control call's
+        # timeout. An image of the organization's own that no registry has is on the engine already.
+        _began(conn, req, "base")
+        try:
+            pulled = not provider.has(base)
+            if pulled:
+                provider.pull(base)
+        except SandboxError as e:
+            return fail(f"its base image {base} could not be downloaded: {e}")
+        _ended(conn, req, "base", pulled=pulled)
+    _began(conn, req, "agent")
     so_far = None
     if req.reason == "failed" and req.after_version is not None:
         so_far = {r: v for r in req.repos if (v := _version(conn, req.org_id, r, req.after_version))}

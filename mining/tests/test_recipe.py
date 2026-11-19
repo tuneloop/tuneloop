@@ -159,3 +159,15 @@ def test_a_finish_after_the_claim_moved_on_writes_nothing(conn):  # noqa: F811
     recipe.claim(conn)
     assert not recipe.finish(conn, first, recipe.Outcome("sha256:late", None))
     assert conn.execute("select status, image_ref from sandbox_recipes").fetchone() == ("running", None)
+
+
+@db_only
+def test_a_builds_claim_says_when_it_started_and_keeps_it_once_ended(conn):  # noqa: F811
+    """Its study's page times the build from it (AL-295): a version is saved, queued, before a worker takes it up."""
+    save(conn)
+    conn.execute("update sandbox_recipes set created_at = now() - interval '1 hour'")
+    claimed = recipe.claim(conn)
+    started = lambda: conn.execute("select started_at > now() - interval '1 minute' from sandbox_recipes").fetchone()[0]  # noqa: E731
+    assert started() is True, "when its claim was taken, not when it was saved"
+    recipe.finish(conn, claimed, recipe.Outcome("sha256:v1", None))
+    assert started() is True, "kept once it has ended"

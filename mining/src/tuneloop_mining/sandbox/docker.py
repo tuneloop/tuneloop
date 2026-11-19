@@ -261,6 +261,17 @@ class DockerProvider:
             raise SandboxError(f"docker could not name the image it built: {e}") from e
         return Built(f"{repository}:{tag}", log)
 
+    def has(self, ref: str) -> bool:
+        """Whether image `ref` is on this engine already, so a sandbox started from it downloads nothing."""
+        try:
+            with _answered(f"whether it has {ref}"):
+                self.client().images.get(ref)
+        except docker.errors.ImageNotFound:
+            return False
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker could not say whether it has {ref}: {e}") from e
+        return True
+
     def pull(self, ref: str, *, timeout: int = PULL_TIMEOUT) -> str:
         """Registry image `ref` fetched onto this engine, for its own platform; the image's id. A pull saves no
         image of ours, so it holds no lock."""

@@ -155,7 +155,8 @@ def save(
 def claim(conn, lease_s: float = LEASE_S, cap: int = ATTEMPTS) -> Recipe | None:
     """The oldest version queued, or whose worker's lease lapsed with attempts left, claimed."""
     row = conn.execute(
-        "update sandbox_recipes s set status = 'running', claimed_at = now(), attempts = s.attempts + 1 "
+        "update sandbox_recipes s set status = 'running', claimed_at = now(), started_at = now(), "
+        "attempts = s.attempts + 1 "
         "where (s.org_id, s.repo, s.version) = (select org_id, repo, version from sandbox_recipes "
         "where attempts < %(cap)s and (status = 'queued' or (status = 'running' "
         "and claimed_at <= now() - make_interval(secs => %(lease)s))) "
