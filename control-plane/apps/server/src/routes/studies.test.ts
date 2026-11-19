@@ -987,6 +987,7 @@ describe('a study run', () => {
         messages: 7,
         calls: 42,
         lastCallAt: new Date(1790000000500).toISOString(),
+        modelCalls: null,
         answers: 5,
         since: new Date(1789996000000).toISOString(),
         at: '2026-11-16T12:00:00.000Z',
@@ -1001,6 +1002,97 @@ describe('a study run', () => {
       await h.db.run(
         `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'queued' ELSE status END, progress = null,
                 progress_at = null
+          WHERE org_id = $1 AND study_id = $2`,
+        [owner.orgId, study.id],
+      )
+    }
+  })
+
+  it("lists a running run's latest model calls on its own page alone (AL-297)", async () => {
+    // What the worker writes beside its progress (`cell.Progress`, `study/db.py` `note_progress`).
+    const recent = [
+      {
+        at: 1790000000.5,
+        ended: 1790000012,
+        message: 2,
+        status: 200,
+        tools: [
+          { name: 'Edit', input: 'mining/rules.py' },
+          { name: 'Bash', input: null },
+        ],
+        output_tokens: 87,
+      },
+      { at: 1790000013, ended: 1790000013.25, message: 2, status: 429 },
+      { at: 1790000020, ended: 1790000021, message: 2, status: 200, error: 'Overloaded', text: 'Looking.' },
+      { at: 1790000030, grader: true, status: 200 },
+    ]
+    await h.db.run(
+      `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'running' ELSE status END,
+              progress = '{"phase": "grader", "model_calls": 140}', progress_at = '2026-11-16T12:00:00Z', recent_calls = $3
+        WHERE org_id = $1 AND study_id = $2`,
+      [owner.orgId, study.id, JSON.stringify(recent)],
+    )
+    try {
+      const t = (s: number) => new Date(s * 1000).toISOString()
+      const { run } = (await as(h.app, owner, { method: 'GET', url: runUrl('srun_queued') })).json()
+      expect(run.progress.modelCalls).toBe(140)
+      expect(run.recentCalls).toEqual([
+        {
+          at: t(1790000000.5),
+          ended: t(1790000012),
+          message: 2,
+          grader: false,
+          status: 200,
+          error: null,
+          tools: [
+            { name: 'Edit', input: 'mining/rules.py' },
+            { name: 'Bash', input: null },
+          ],
+          text: null,
+          outputTokens: 87,
+        },
+        {
+          at: t(1790000013),
+          ended: t(1790000013.25),
+          message: 2,
+          grader: false,
+          status: 429,
+          error: null,
+          tools: [],
+          text: null,
+          outputTokens: null,
+        },
+        {
+          at: t(1790000020),
+          ended: t(1790000021),
+          message: 2,
+          grader: false,
+          status: 200,
+          error: 'Overloaded',
+          tools: [],
+          text: 'Looking.',
+          outputTokens: null,
+        },
+        {
+          at: t(1790000030),
+          ended: null,
+          message: null,
+          grader: true,
+          status: 200,
+          error: null,
+          tools: [],
+          text: null,
+          outputTokens: null,
+        },
+      ])
+      const study_ = (await read(owner, study.id)).json().study
+      expect(JSON.stringify(study_), "the study's page never carries them").not.toContain('mining/rules.py')
+      const ended = (await as(h.app, owner, { method: 'GET', url: runUrl('srun_open') })).json().run
+      expect(ended.recentCalls, 'an ended run shows its transcript instead').toBeNull()
+    } finally {
+      await h.db.run(
+        `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'queued' ELSE status END, progress = null,
+                progress_at = null, recent_calls = null
           WHERE org_id = $1 AND study_id = $2`,
         [owner.orgId, study.id],
       )
