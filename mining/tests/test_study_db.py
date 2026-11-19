@@ -677,6 +677,20 @@ def test_a_runs_progress_is_written_only_while_its_claim_is_this_workers(conn): 
     assert conn.execute(shown, (run.id,)).fetchone()[0] == {"phase": "setup"}, "nor one after it ended"
 
 
+def test_a_runs_latest_calls_are_kept_apart_from_its_progress_until_it_ends(conn):  # noqa: F811
+    """Its live call list (AL-297) in a column of its own, so the study's page, which reads every run's progress,
+    never reads them; cleared when the run ends, when its transcript takes their place."""
+    ready(conn)
+    prep_done(conn, "o1", "s-1")
+    run = db.claim_run(conn, VERSION, GRADE)
+    shown = "select progress, recent_calls from study_runs where id = %s"
+    listed = [{"at": 10.0, "ended": 12.5, "message": 1, "status": 200}]
+    db.note_progress(conn, run, {"phase": "agent", "model_calls": 1, "recent_calls": listed})
+    assert conn.execute(shown, (run.id,)).fetchone() == ({"phase": "agent", "model_calls": 1}, listed)
+    assert db.finish_run(conn, run, status="ok", seconds=1.0)
+    assert conn.execute(shown, (run.id,)).fetchone() == ({"phase": "agent", "model_calls": 1}, None)
+
+
 def test_a_finished_run_keeps_what_came_of_it(conn):  # noqa: F811
     ready(conn)
     prep_done(conn, "o1", "s-1")

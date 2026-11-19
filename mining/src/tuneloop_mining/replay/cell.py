@@ -82,6 +82,9 @@ ENV_LOG_CLIP = 1500
 # How often a study run's progress is written while it runs, whether or not it changed (`Progress`): its pages call
 # a run quiet once a few of these have gone unwritten.
 PROGRESS_S = 30.0
+# Of a study run's model calls, how many its live call list holds (AL-297): the latest. All of them come with the
+# transcript once the run ends.
+RECENT_CALLS = 100
 DEFAULT_WINDOW = 200_000  # Claude Code's own for an id it doesn't know, and the gateway declares nothing
 LONG_WINDOW = 1_000_000  # an id the gateway lists as `[1m]`
 _HERE = Path(__file__).resolve().parent
@@ -210,6 +213,7 @@ class Progress:
         self._since = clock()  # this attempt's start: an earlier attempt's time is not this one's
         self._phase: dict = {"phase": "setup"}
         self._part: str | None = None
+        self._on: dict[str, int] = {}  # the session's message each agent run's part was on
         self._calls: list[dict] = []
         self._log: list[dict] = []
 
@@ -221,18 +225,40 @@ class Progress:
         """A phase begun, written at once: `part` is the relay's tag for its calls, when it has calls of its own."""
         with self._lock:  # never half of it in a snapshot the timer takes
             self._phase, self._part = {"phase": phase, **fields}, part
+            if part and fields.get("message") is not None:
+                self._on[part] = fields["message"]
         self.write()
 
     def snapshot(self) -> dict:
         calls = list(self._calls)
         at = [c["at"] for c in calls if c.get("at") is not None]
+        model = [c for c in calls if str(c.get("path") or "").split("?")[0] in relay.MODEL_PATHS]
         return {
             **self._phase,
             "since": self._since,
             "calls": sum(1 for c in calls if c.get("part") == self._part) if self._part else None,
             "last_call_at": max(at) if at else None,
             "answers": len(self._log),
+            "model_calls": len(model),
+            "recent_calls": [self._row(c) for c in model[-RECENT_CALLS:]],
         }
+
+    def _row(self, call: dict) -> dict:
+        """One model call for the run's live call list: when it came and ended, the session's message it was on
+        (or the grader's), and what its reply asked for. Only what it has: no end while it is answered."""
+        part, reply = str(call.get("part") or ""), call.get("reply") or {}
+        row = {
+            "at": call.get("at"),
+            "ended": call.get("ended"),
+            "message": self._on.get(part),
+            "grader": True if part.endswith("/grader") else None,
+            "status": call.get("status"),
+            "error": call.get("error") or reply.get("error"),
+            "tools": reply.get("tools") or None,
+            "text": reply.get("text"),
+            "output_tokens": reply.get("output_tokens"),
+        }
+        return {k: v for k, v in row.items() if v is not None}
 
     def write(self) -> None:
         if self._write is None:
