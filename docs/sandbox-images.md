@@ -171,12 +171,17 @@ The import-time trigger (2026-11-18: the agent wrote for an import's whole
 batch once it settled) is gone: in the 2026-11-18 run it wrote for 8 repos when
 the study needed one, and the first study's preps never used the image.
 
-**What the study shows** (the study page, above its sessions): "Preparing the
-sandbox image" while the agent writes or the images build, naming the repos;
-"Sandbox image not built" when a repo was asked for and none built, so its
-sessions use the default image. The Session Replay tab's "Sandbox image"
-section shows each repo's install steps that failed in its session snapshots
-since its current version was built, the backstop the per-repo checks were.
+**What the study shows** (the study page's Steps, above its sessions; AL-295,
+docs/studies.md "A study's steps"): the harness image, the base image, the
+agent's run and each build, then the preps and runs, each with its time, and
+skipped when an earlier study made it. A repo asked for and never built is
+named below them: its sessions use the default image. The base image is
+downloaded by the recipe job before the agent's sandbox starts, when the engine
+lacks it (`DockerProvider.has`), so it is a step of its own and has the pull's
+hour rather than a control call's ten minutes. The Session Replay tab's
+"Sandbox image" section shows each repo's install steps that failed in its
+session snapshots since its current version was built, the backstop the
+per-repo checks were.
 
 **A rebuild costs lazily.** A repo image's reference is part of each of its
 session snapshots' keys, but a study already prepped keeps its snapshots; a
