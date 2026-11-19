@@ -898,18 +898,21 @@ the walkthrough a new user follows:
   replay containers (sandboxes run beside them, and need no network: the
   relay carries their calls), and `SANDBOX_PROVIDERS=docker` on the control
   plane.
-- **One build:** the gateway's image (root `Dockerfile`), the control
-  plane's, and mining's, which takes `router` from the gateway's image
-  through a `service:gateway` build context (Compose 2.17+), so no image
-  needs to be in a registry. The root `.dockerignore` now leaves out
-  `.claude`, `control-plane` and `mining`, so worktrees and `node_modules`
-  stay out of the gateway's build context.
-- **The sandbox base image for this machine's architecture:**
-  `ghcr.io/tuneloop/sandbox:1` is amd64 only. Compose builds
-  `mining/sandbox-image` natively as `tuneloop-sandbox:local` and names it
-  the deployment's default (`SANDBOX_BASE_IMAGE`, on the control plane and
-  mining), so an organization sets no image of its own. The driver already
-  finds libfaketime under `aarch64-linux-gnu`.
+- **Published images (AL-280), or one build:** `docker-compose.yml` pulls
+  the router, control plane and mining images of the version its `x-images`
+  names, which CI publishes for amd64 and arm64
+  (`.github/workflows/images.yml`); the sandboxes' base image
+  (`ghcr.io/tuneloop/sandbox:2`, both architectures) and the harness image
+  are public, and are the mining service's to pull. `docker-compose.build.yml`
+  builds them all from the checkout instead: the gateway's image (root
+  `Dockerfile`), the control plane's, mining's, which takes `router` from the
+  gateway's image through a `service:gateway` build context (Compose 2.17+),
+  and `mining/sandbox-image` natively as `tuneloop-sandbox:local`, named the
+  deployment's default (`SANDBOX_BASE_IMAGE`, on the control plane and
+  mining). The root `.dockerignore` leaves out `.claude`, `control-plane`
+  and `mining`, so worktrees and `node_modules` stay out of the gateway's
+  build context. The driver already finds libfaketime under
+  `aarch64-linux-gnu`.
 - **No `CONTROL_PLANE_ORIGIN`:** nothing in front rewrites Host, so
   `localhost` and `127.0.0.1` both pass the CSRF check and get an Import
   command that reaches the machine.

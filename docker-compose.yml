@@ -4,14 +4,18 @@
 # containers on this machine's own daemon.
 #
 #   echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # once
-#   docker compose up --build -d
+#   docker compose up -d
 #   open http://localhost:4400
 #
 # README.md ("With Docker Compose") is the walkthrough. The control plane is
 # on http://localhost:4400 and the gateway on http://localhost:4318. What is
 # kept between runs is in named volumes (postgres, blobs, spool, mirrors);
-# `docker compose down -v` drops them. Needs Compose 2.17 or later, for the
-# mining image's `service:` build context.
+# `docker compose down -v` drops them.
+#
+# The images are the published ones, pulled (`x-images`, below). To build
+# them from this checkout instead, add docker-compose.build.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up --build -d
 #
 # The deployed shape is deploy/k8s; this follows it, service for service,
 # with three differences: one folder of blobs shared by every service in
@@ -28,10 +32,22 @@ x-database: &database
 x-config-key: &config-key
   TUNELOOP_CONFIG_KEY: ${TUNELOOP_CONFIG_KEY:?set TUNELOOP_CONFIG_KEY in .env, e.g. openssl rand -hex 32}
 
-# Each image is built by one service and only named by the others that run
-# it, with `pull_policy: never` so Compose doesn't look for it in a registry.
-# Services that build the same tag race to save it at the end, and on
-# Docker's containerd image store the losers fail with `already exists`.
+# The router (the gateway and the `router` CLI), the control plane and the
+# mining service, all three of one version, so the migrations `migrate` runs
+# are the ones the rest read. CI publishes a version once it is named here
+# and isn't in the registry yet (.github/workflows/images.yml), for
+# linux/amd64 and linux/arm64, and never pushes one twice: a new release is a
+# change to these three lines. `TUNELOOP_VERSION` in `.env` runs another.
+#
+# Private until the repository is public: pulling them needs a
+# `docker login ghcr.io` (README.md). The images the sandboxes start from and
+# mount (the base image and the harnesses) are public, and are the mining
+# service's to pull, not Compose's.
+x-images:
+  router: &router-image ghcr.io/tuneloop/router:${TUNELOOP_VERSION:-0.1.0}
+  control-plane: &control-plane-image ghcr.io/tuneloop/control-plane:${TUNELOOP_VERSION:-0.1.0}
+  mining: &mining-image ghcr.io/tuneloop/mining:${TUNELOOP_VERSION:-0.1.0}
+
 services:
   postgres:
     image: postgres:16
@@ -62,8 +78,7 @@ services:
   # data plane reads; the control plane's come after. A one-shot, so a Docker
   # restart leaves it exited: the schema is already in the volume.
   migrate:
-    image: tuneloop-router:local
-    pull_policy: never
+    image: *router-image
     entrypoint: ["router", "migrate"]
     environment:
       <<: *database
@@ -72,9 +87,7 @@ services:
         condition: service_healthy
 
   gateway:
-    image: tuneloop-router:local
-    # The gateway, and the `router` CLI beside it.
-    build: .
+    image: *router-image
     environment:
       <<: [*database, *config-key]
       ROUTER_BIND: 0.0.0.0:4318
@@ -95,8 +108,7 @@ services:
   # never need it; a study does, since grading reads each run's candidate
   # session as rebuilt from what the gateway captured.
   sessions:
-    image: tuneloop-router:local
-    pull_policy: never
+    image: *router-image
     entrypoint: ["router", "sessions"]
     environment:
       <<: *database
@@ -109,8 +121,7 @@ services:
     restart: unless-stopped
 
   control-plane-migrate:
-    image: tuneloop-control-plane:local
-    pull_policy: never
+    image: *control-plane-image
     entrypoint: ["node", "apps/server/dist/migrate-cli.js"]
     environment:
       <<: *database
@@ -119,8 +130,7 @@ services:
         condition: service_completed_successfully
 
   control-plane:
-    image: tuneloop-control-plane:local
-    build: control-plane
+    image: *control-plane-image
     # Root, unlike the image's `node`: it writes imported repos into the blob
     # folder, whose fan-out folders the gateway (root) may have made first.
     user: "0"
@@ -135,7 +145,6 @@ services:
       CONTROL_PLANE_COOKIE_INSECURE: "1"
       ROUTER_BLOB_DIR: /data/blobs
       SANDBOX_PROVIDERS: docker
-      SANDBOX_BASE_IMAGE: tuneloop-sandbox:local
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - blobs:/data/blobs
@@ -148,33 +157,16 @@ services:
         condition: service_started
     restart: unless-stopped
 
-  # The image every sandbox starts from, built for this machine's own
-  # architecture (the published one is linux/amd64 alone). Nothing runs from
-  # this service; it is here so `up --build` builds the image.
-  sandbox-image:
-    image: tuneloop-sandbox:local
-    build: mining/sandbox-image
-    entrypoint: ["true"]
-    restart: "no"
-
   # Sessions snapshotted, tasks drafted and frozen, and a study's picking and
   # prep. Sandboxes are containers on this machine's daemon, through its socket.
   mining:
-    image: tuneloop-mining:local
-    build:
-      context: mining
-      # The `router` binary comes from the gateway's image, built above.
-      args:
-        ROUTER_IMAGE: tuneloop-router
-      additional_contexts:
-        tuneloop-router: service:gateway
+    image: *mining-image
     command: ["snapshot", "--parallel", "2"]
     environment:
       <<: [*database, *config-key]
       ROUTER_BLOB_DIR: /data/blobs
       ROUTER_MIRROR_DIR: /var/lib/mirrors
       TUNELOOP_GATEWAY_URL: http://gateway:4318
-      SANDBOX_BASE_IMAGE: tuneloop-sandbox:local
     volumes:
       - blobs:/data/blobs
       - mirrors:/var/lib/mirrors
@@ -184,16 +176,13 @@ services:
         condition: service_completed_successfully
       gateway:
         condition: service_started
-      sandbox-image:
-        condition: service_completed_successfully
     restart: unless-stopped
 
   # The cells of a study's runs, their grading and judging. A cell's sandbox
   # has no network: its model and tool calls come back over the exec stream
   # to this container, which sends them to the gateway.
   replay:
-    image: tuneloop-mining:local
-    pull_policy: never
+    image: *mining-image
     command: ["replay", "--parallel", "2"]
     environment:
       <<: [*database, *config-key]
@@ -207,8 +196,6 @@ services:
         condition: service_completed_successfully
       gateway:
         condition: service_started
-      sandbox-image:
-        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
