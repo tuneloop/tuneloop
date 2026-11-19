@@ -128,6 +128,8 @@ export function RunPage({
 
   // each time the harness ran, it was sent a message: the session's first, a later one, or an answer to its question
   const sent = Array.isArray(r.detail.runs) ? r.detail.runs.length : 0
+  // A run's messages and changes are kept only once it ends (`finish_run`): until then, none is not zero.
+  const live = r.status === 'queued' || r.status === 'running'
   const grade = obj(r.detail.grade)
   return (
     <div className="flex flex-col gap-7">
@@ -169,7 +171,11 @@ export function RunPage({
           sub={r.verdict ?? (r.status === 'ok' ? 'not graded yet' : r.status)}
         />
         <Fact label="Time" value={duration(r.seconds)} sub={r.status} />
-        <Fact label="Messages sent" value={String(sent)} sub="to the agent, answers to its questions included" />
+        <Fact
+          label="Messages sent"
+          value={live ? '—' : String(sent)}
+          sub={live ? 'counted once the run ends' : 'to the agent, answers to its questions included'}
+        />
         <Fact label="Agent" value={money(r.costs.agent)} sub="the candidate's calls" />
         <Fact
           label="Support"
@@ -249,7 +255,11 @@ export function RunPage({
       )}
 
       <Section id="bmChanges" title="Changes">
-        <Changes run={run} />
+        {live ? (
+          <p className="text-[13px] italic text-muted-fg">The agent’s changes are collected once the run ends.</p>
+        ) : (
+          <Changes run={run} />
+        )}
       </Section>
 
       <Section id="bmSettings" title="Settings">
