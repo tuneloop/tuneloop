@@ -1,7 +1,7 @@
 /** What the study pages share: a study's status, and how its configs read. */
-import type { StudyPrepProgress, StudyRunProgress, StudyStatus } from '@/lib/api'
+import type { Study, StudyPrepProgress, StudyRunProgress, StudyStatus } from '@/lib/api'
 import { Badge } from '@/components/ui/misc'
-import { prepLine, prepShort, progressLine, progressShort, quietFor, quietNote } from './progress'
+import { imageStep, prepLine, prepShort, progressLine, progressShort, quietFor, quietNote } from './progress'
 
 /** Whether a study is still picking, running or judging: its pages read it again. */
 export const live = (status: StudyStatus) => status === 'selecting' || status === 'running' || status === 'judging'
@@ -97,6 +97,16 @@ export function Fact({ label, value, sub }: { label: string; value: string; sub:
       <div className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted-fg">{label}</div>
       <div className="mt-0.5 font-mono text-[18px] font-semibold">{value}</div>
       <div className="text-[12px] text-muted-fg">{sub}</div>
+    </div>
+  )
+}
+
+export function ImageStep({ image }: { image: NonNullable<Study['image']> }) {
+  const { label, line } = imageStep(image)
+  return (
+    <div className="flex flex-col gap-0.5 rounded-control border border-border bg-surface px-4 py-3">
+      <span className="text-[13px] font-medium">{label}</span>
+      <span className="text-[13px] text-muted-fg">{line}</span>
     </div>
   )
 }

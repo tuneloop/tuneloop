@@ -160,9 +160,10 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
     return reply.send({ deleted: await deleteSandboxSetup(deps.db, v.orgId) })
   })
 
-  const recipeSchema = z.object({
+  const repoSchema = z.object({ repo: z.string({ required_error: 'the repo' }).min(1, 'the repo') })
+  const recipeSchema = repoSchema.extend({
     dockerfile: z.string({ required_error: 'the Dockerfile' }).min(1, 'the Dockerfile'),
-    installs: z.record(z.string()).default({}),
+    install: z.string().default(''),
   })
 
   app.get('/api/sandbox/recipe', async (request, reply) => {
@@ -189,8 +190,10 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
   app.post('/api/sandbox/recipe/again', async (request, reply) => {
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    const body = parseOr400(repoSchema, request.body, reply)
+    if (!body) return
     try {
-      return reply.send(await askSandboxRecipeAgain(deps.db, v.orgId, deps.defaultBaseImage))
+      return reply.send(await askSandboxRecipeAgain(deps.db, v.orgId, body.repo, deps.defaultBaseImage))
     } catch (error) {
       if (!(error instanceof RecipeRefused)) throw error
       return reply.code(error.status).send({ error: error.message })
