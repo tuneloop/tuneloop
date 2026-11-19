@@ -1,18 +1,16 @@
-"""When the recipe agent runs, and what comes of a run (docs/sandbox-images.md, AL-283). On the mining worker's
-thread of its own (`keep_writing`), so a run that takes most of an hour holds no prep's thread, and off a study's
-path: a prep never waits for the agent or a version's build, and uses whichever version is ready when it runs.
+"""When the recipe agent runs, and what comes of a run (docs/sandbox-images.md, AL-283, AL-289): a study's first
+step. Once a study's sessions are picked, the repos they start in that have no recipe yet are asked for together,
+and their sessions' preps wait until each repo's version is built, or its rounds are spent (`recipe.BUSY`). Writing
+and building both run on the mining worker's thread of its own (`keep_writing`), so neither holds a prep's thread.
 
-  due          the repos an organization's sessions started in (captured: `sessions.repo`, once its mirror has it;
-               imported: each repo an import sent, once taken into its mirror) that no request has asked for and no
-               version has a script for, once none of them has come for QUIET_S, or the first has waited CAP_S. An
-               import sends its repos over a minute or so, and the first may be any of them, so the agent writes
-               for the whole batch in one run (the user's call, 2026-11-18).
+  for_study    a study's repos that no request has asked for and no version covers, asked for in one request, when
+               the organization has a mining model and a provider the agent runs on; else nothing waits
   request      a row of `recipe_requests`; one runs at a time per organization
-  run_one      the agent over the request's repos (`recipe_agent.write`), adding to the current recipe on its image
-               (a person's "write it again", `asked`: from the base, with nothing written); what it wrote saved as
-               the agent's version, queued for the worker to build and check
-  after_build  an agent's version that failed its build or check is asked for again, with that version and what
-               failed, until its ROUNDS run out; then it waits for a person
+  run_one      the agent over the request's repos (`recipe_agent.write`), from the base image: what it wrote saved as
+               a version per repo, queued to be built (a fix of a failed build starts from that version's files)
+  build_one    a queued version built (`recipe.build`); an agent's that failed, asked for once more with the build's
+               error, in the same transaction, while its ROUNDS last; then the study goes on without it
+  work         a pass: a request run, then every version queued built
 """
 
 from __future__ import annotations
@@ -28,11 +26,9 @@ from .mirror import Mirrors
 from .replay import harness, harness_image
 from .replay.loop import WAIT_S, WAITING
 
-QUIET_S = 120
-CAP_S = 3600
-ROUNDS = 3
-LEASE_S = recipe_agent.TIMEOUT_S + 3600  # its run, with the harness image and checkouts before it
-ATTEMPTS = 2
+ROUNDS = 2  # an agent's version and, after a failed build, one more (the user's call, 2026-11-19)
+LEASE_S = recipe.REQUEST_LEASE_S
+ATTEMPTS = recipe.REQUEST_ATTEMPTS
 EVERY_S = 30
 
 
@@ -40,7 +36,7 @@ EVERY_S = 30
 class Request:
     org_id: str
     id: int
-    reason: str  # repos | failed | asked
+    reason: str  # study | failed | asked
     repos: list[str]
     round: int
     after_version: int | None
@@ -60,52 +56,33 @@ class Context:
     base_image: str  # the deployment's, for an organization that names none
 
 
-# -- when --------------------------------------------------------------------------------------------
+# -- a study's repos ---------------------------------------------------------------------------------
 
 
-def _wanted(conn, org_id: str, mirrors: Mirrors) -> dict[str, float]:
-    """{repo: when it was first seen}: each repo the organization's sessions started in that its mirrors hold."""
-    rows = conn.execute(
-        "select repo, extract(epoch from min(received_at)) from repo_bundles "
-        "where org_id = %(o)s and taken_at is not null group by repo "
-        "union all select repo, extract(epoch from min(first_request_at)) from sessions "
-        "where org_id = %(o)s and repo is not null group by repo",
-        {"o": org_id},
-    ).fetchall()
-    out: dict[str, float] = {}
-    for repo, at in rows:
-        if mirrors.at(repo).path.exists():
-            out[repo] = min(out.get(repo, float(at)), float(at))
-    return out
+def writes(conn, org_id: str) -> bool:
+    """Whether the organization can run the agent: a mining model, and a provider that builds and mounts images."""
+    setup = mining_db.setup(conn, org_id)
+    return bool(setup and setup.mining_model and setup.mining_key and setup.provider in harness_image.BUILDS)
 
 
 def _covered(conn, org_id: str) -> set[str]:
-    """The repos a request has asked for, or a version has a script for."""
+    """The repos a request has asked for, or a version was saved for."""
     rows = conn.execute(
         "select jsonb_array_elements_text(repos) from recipe_requests where org_id = %(o)s "
-        "union select jsonb_object_keys(installs) from sandbox_recipes where org_id = %(o)s",
+        "union select repo from sandbox_recipes where org_id = %(o)s",
         {"o": org_id},
     ).fetchall()
     return {r for (r,) in rows}
 
 
-def due(conn, org_id: str, mirrors: Mirrors, now: float | None = None) -> list[str]:
-    """The repos to ask the agent for now: none while the batch is still arriving."""
-    now = now or time.time()
-    missing = {r: at for r, at in _wanted(conn, org_id, mirrors).items() if r not in _covered(conn, org_id)}
-    if not missing:
+def for_study(conn, org_id: str, repos: list[str]) -> list[str]:
+    """Ask for those of a study's repos that have no recipe, together; the repos asked for. A repo asked for before,
+    whatever came of it, isn't asked for again: a person writes it again from the Session Replay page."""
+    missing = sorted(set(repos) - _covered(conn, org_id))
+    if not missing or not writes(conn, org_id):
         return []
-    if now - max(missing.values()) < QUIET_S and now - min(missing.values()) < CAP_S:
-        return []
-    return sorted(missing)
-
-
-def start_due(conn, org_id: str, mirrors: Mirrors) -> list[str]:
-    """Ask for the repos `due` names, if any; those repos."""
-    repos = due(conn, org_id, mirrors)
-    if repos:
-        request(conn, org_id, "repos", repos)
-    return repos
+    request(conn, org_id, "study", missing)
+    return missing
 
 
 # -- requests ----------------------------------------------------------------------------------------
@@ -146,11 +123,14 @@ def claim(conn, lease_s: float = LEASE_S, cap: int = ATTEMPTS) -> Request | None
     return Request(*row) if row else None
 
 
-def finish(conn, req: Request, *, version: int | None, error: str | None) -> None:
+def finish(conn, req: Request, *, error: str | None, failed: bool | None = None) -> None:
+    """What the request came to: `failed` when nothing was written (by default, when there is an `error`); `error` on
+    a done one says which repos it wrote nothing for."""
+    failed = bool(error) if failed is None else failed
     conn.execute(
-        "update recipe_requests set status = %s, version = %s, error = %s, claimed_at = null, finished_at = now() "
+        "update recipe_requests set status = %s, error = %s, claimed_at = null, finished_at = now() "
         "where org_id = %s and id = %s and attempts = %s",
-        ("failed" if error else "done", version, error, req.org_id, req.id, req.attempts),
+        ("failed" if failed else "done", error, req.org_id, req.id, req.attempts),
     )
 
 
@@ -163,10 +143,10 @@ def release(conn, req: Request) -> None:
     )
 
 
-def _version(conn, org_id: str, version: int) -> recipe_agent.SoFar | None:
+def _version(conn, org_id: str, repo: str, version: int) -> recipe_agent.SoFar | None:
     row = conn.execute(
-        "select dockerfile, installs, read_at from sandbox_recipes where org_id = %s and version = %s",
-        (org_id, version),
+        "select dockerfile, install from sandbox_recipes where org_id = %s and repo = %s and version = %s",
+        (org_id, repo, version),
     ).fetchone()
     return recipe_agent.SoFar(*row) if row else None
 
@@ -175,11 +155,11 @@ def _version(conn, org_id: str, version: int) -> recipe_agent.SoFar | None:
 
 
 def run_one(ctx: Context, req: Request) -> str:
-    """The agent over the request's repos, and what it wrote saved as a version: a log line."""
+    """The agent over the request's repos, and what it wrote saved as a version per repo: a log line."""
     conn, name = ctx.conn, f"recipe agent {req.org_id} #{req.id}"
 
     def fail(why: str) -> str:
-        finish(conn, req, version=None, error=why[:2000])
+        finish(conn, req, error=why[:2000])
         return f"{name}: failed: {why}"[:500]
 
     setup = mining_db.setup(conn, req.org_id)
@@ -195,63 +175,77 @@ def run_one(ctx: Context, req: Request) -> str:
     key = ctx.mining_key_of(setup)
     model_id = harness.CLAUDE_CODE.model_id(setup.mining_model, ctx.listing_of(ctx.gateway_url, key))
     base = setup.base_image or ctx.base_image
-    current = recipe.current(conn, req.org_id, provider.name, base)
-    start_image = current.image_ref if current else None
+    so_far = None
     if req.reason == "failed" and req.after_version is not None:
-        so_far, failure = _version(conn, req.org_id, req.after_version), req.failure
-        repos = sorted(so_far.read_at) if so_far else req.repos
-    elif req.reason == "asked":  # a person asked for it again: from the base, with nothing written
-        so_far, failure, repos, start_image = None, None, req.repos, None
-    else:
-        so_far, failure, repos = (_version(conn, req.org_id, current.version) if current else None), None, req.repos
+        so_far = {r: v for r in req.repos if (v := _version(conn, req.org_id, r, req.after_version))}
     ctx.github.sync(req.org_id)
     mirrors = Mirrors(ctx.mirror_dir, req.org_id, ctx.github.token(req.org_id))
     written = recipe_agent.write(
-        provider, base, harness_ref, [recipe_agent.Repo(r, mirrors.at(r)) for r in repos],
+        provider, base, harness_ref, [recipe_agent.Repo(r, mirrors.at(r)) for r in req.repos],
         model_id=model_id, gateway_url=ctx.gateway_url, key=key, tag=f"recipe:{req.org_id}/{req.id}",
-        labels={"tuneloop.dev/org": req.org_id}, current_image=start_image,
-        so_far=so_far, failure=failure,
+        labels={"tuneloop.dev/org": req.org_id}, so_far=so_far, failure=req.failure,
     )  # fmt: skip
     if written.error:
         return fail(written.error)
-    args = written.version_args(provider=provider.name, base_image=base)
-    args["installs"] = {**(so_far.installs if so_far else {}), **written.installs}
-    version = recipe.save(conn, req.org_id, **args, round=req.round)
-    finish(conn, req, version=version, error=None)
-    return f"{name}: wrote v{version} for {', '.join(repos)}"
+    saved = []
+    with conn.transaction():
+        for repo, w in sorted(written.repos.items()):
+            v = recipe.save(
+                conn, req.org_id, repo, **w.version_args(provider=provider.name, base_image=base), round=req.round
+            )
+            saved.append(f"{repo} v{v}")
+        unwritten = sorted(written.unwritten)
+        finish(conn, req, error=f"the recipe agent wrote nothing for {', '.join(unwritten)}" if unwritten else None,
+               failed=False)  # fmt: skip
+    return f"{name}: wrote {', '.join(saved)}"
 
 
-def after_build(conn, r: recipe.Recipe) -> bool:
-    """Ask the agent again for an agent's version that failed its build or check, with what failed, while it has
-    rounds left: whether it was asked."""
-    row = conn.execute(
-        "select written_by, round, status, error, checks, read_at from sandbox_recipes where org_id = %s and version = %s",
-        (r.org_id, r.version),
-    ).fetchone()
-    if row is None:
-        return False
-    written_by, round, status, error, checks, read_at = row
-    if status != "failed" or written_by != "agent" or (round or 1) >= ROUNDS:
-        return False
-    logs = [f"{repo}'s check:\n{c.get('log', '')}" for repo, c in sorted((checks or {}).items()) if not c.get("ok")]
-    failure = "\n\n".join([error or "it failed", *logs])
-    request(
-        conn,
-        r.org_id,
-        "failed",
-        sorted(read_at or {}),
-        round=(round or 1) + 1,
-        after_version=r.version,
-        failure=failure,
-    )
-    return True
+def build_one(ctx: Context, r: recipe.Recipe) -> str:
+    """A claimed version built on its organization's provider, with the repo from its mirror, synced first: a log
+    line. One written for another provider than the organization's fails unbuilt: its image could not be started.
+    An agent's that failed is asked for once more, with what failed, in the same transaction as its failure."""
+    conn, name = ctx.conn, f"sandbox recipe {r.org_id} {r.repo} v{r.version}"
+    setup, took = mining_db.setup(conn, r.org_id), ""
+    if setup is None or setup.provider != r.provider:
+        now = setup.provider if setup else "no sandboxes"
+        outcome = recipe.Outcome(
+            None, f"it was written for {r.provider} sandboxes, and the organization now runs {now}"
+        )
+    else:
+        t0 = time.time()
+        try:
+            ctx.github.sync(r.org_id)
+            mirrors = Mirrors(ctx.mirror_dir, r.org_id, ctx.github.token(r.org_id))
+            outcome = recipe.build(ctx.provider_of(setup), r, mirrors.at(r.repo))
+        except Exception as e:  # a mirror that won't give the commit, the provider down: the version fails, said
+            outcome = recipe.Outcome(None, f"{type(e).__name__}: {e}"[:2000])
+        took = f" in {round(time.time() - t0)} s"
+    with conn.transaction():
+        if not recipe.finish(conn, r, outcome):
+            return f"{name}: lost its claim"
+        again = outcome.error is not None and r.written_by == "agent" and (r.round or 1) < ROUNDS
+        if again:
+            request(conn, r.org_id, "failed", [r.repo], (r.round or 1) + 1, r.version, outcome.error)
+    if outcome.error is None:
+        return f"{name}: ready, {outcome.image_ref}{took}"
+    return f"{name}: failed{took}: {outcome.error}"[:500] + ("; the recipe agent is asked again" if again else "")
+
+
+def work(ctx: Context) -> list[str]:
+    """One pass: a request run, if one is waiting, then every version queued built. Its log lines."""
+    lines = []
+    if (req := claim(ctx.conn)) is not None:
+        lines.append(run_one(ctx, req))
+    while (r := recipe.claim(ctx.conn)) is not None:
+        lines.append(build_one(ctx, r))
+    return lines
 
 
 def keep_writing(settings, github, key, sleep=time.sleep) -> None:
-    """Every EVERY_S: ask the agent for each organization's due repos, then run one request, and the next at once. A
-    request handed back to wait for its harness image is looked at again after WAIT_S: at once, the pass would take
-    it again as fast as the database answers until the build ends. On a thread of its own; one organization's
-    failure, or the database's, is said, and the next pass tries again."""
+    """Every EVERY_S: a pass (`work`), and the next at once while it found something. A request handed back to wait
+    for its harness image is looked at again after WAIT_S: at once, the pass would take it again as fast as the
+    database answers until the build ends. On a thread of its own; the database's failure, or a provider's, is said,
+    and the next pass tries again."""
     from .replay.cell import gateway_listing
     from .worker import provider_for_setup
 
@@ -270,19 +264,12 @@ def keep_writing(settings, github, key, sleep=time.sleep) -> None:
     while True:
         pause = EVERY_S
         try:
-            orgs = conn.execute(
-                "select org_id from org_sandbox where mining_model is not null and provider = any(%s)",
-                (list(harness_image.BUILDS),),
-            ).fetchall()
-            for (org_id,) in orgs:
-                if asked := start_due(conn, org_id, Mirrors(settings.mirror_dir, org_id)):
-                    print(f"recipe agent {org_id}: asked for {', '.join(asked)}", flush=True)
-            req = claim(conn)
-            if req is not None:
-                line = run_one(ctx, req)
+            lines = work(ctx)
+            for line in lines:
                 print(line, flush=True)
-                if WAITING not in line:
-                    continue
+            if lines and not any(WAITING in line for line in lines):
+                continue
+            if lines:
                 pause = WAIT_S
         except Exception as e:  # the database down, a provider's failure: the next pass tries again
             print(f"recipe agent: {type(e).__name__}: {e}"[:500], flush=True)

@@ -112,10 +112,10 @@ def session(c, org_id, id, days=1, source="claude-code", doc=True, synthetic=Non
         )
 
 
-def kept(c, st, session_id, turns=10, touched=3, version=VERSION, grade_version=GRADE):
+def kept(c, st, session_id, turns=10, touched=3, version=VERSION, grade_version=GRADE, repo=None):
     assert db.record_session(
         c, st, session_id, kept=True, dropped=None, detail=None, turns=turns, touched=touched, version=version,
-        grade_version=grade_version,
+        grade_version=grade_version, repo=repo,
     )  # fmt: skip
 
 
@@ -298,6 +298,67 @@ def test_a_kept_session_is_prepped_once_for_every_study_that_runs_it(conn):  # n
     assert db.claim_prep(conn, VERSION) is None
     # A newer prep version makes it again.
     assert db.claim_prep(conn, VERSION + 1).version == VERSION + 1
+
+
+def picked_and_kept(c, sessions):
+    """A study that picked `sessions` ({id: repo}) and finished picking."""
+    st = db.claim_study(c, lease_s=300)
+    db.pick_sessions(c, st, 10)
+    for sid, repo in sessions.items():
+        kept(c, st, sid, repo=repo)
+    return st
+
+
+def save_recipe(c, repo, **kw):
+    from tuneloop_mining import recipe
+
+    return recipe.save(
+        c, "o1", repo, dockerfile="ARG BASE\nFROM ${BASE}\nRUN true\n", install="npm ci\n", read_at="a" * 40,
+        written_by="agent", provider="docker", base_image="base:1", **kw,
+    )  # fmt: skip
+
+
+def test_a_prep_waits_for_its_studys_pick_and_its_repos_image(conn):  # noqa: F811
+    """AL-289: the image is a study's first step. Its sessions are prepped on it once it is built."""
+    from tuneloop_mining import recipe_job
+
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = picked_and_kept(conn, {"s-1": "acme/app"})
+    assert db.claim_prep(conn, VERSION) is None, "its study is still picking: it may yet ask for the repo"
+    assert db.finish_picking(conn, st)
+    recipe_job.request(conn, "o1", "study", ["acme/app"])
+    assert db.claim_prep(conn, VERSION) is None, "the recipe agent is writing for its repo"
+    conn.execute("update recipe_requests set status = 'done'")
+    save_recipe(conn, "acme/app")
+    assert db.claim_prep(conn, VERSION) is None, "its repo's image is being built"
+    conn.execute("update sandbox_recipes set status = 'ready', image_ref = 'sha256:app-1'")
+    assert db.claim_prep(conn, VERSION).session_id == "s-1"
+
+
+def test_a_prep_isnt_held_by_another_repo_a_failed_image_or_work_no_one_will_finish(conn):  # noqa: F811
+    from tuneloop_mining import recipe_job
+
+    org(conn)
+    study(conn, wanted=5)
+    for s in ("s-1", "s-2", "s-3", "s-4"):
+        session(conn, "o1", s)
+    st = picked_and_kept(conn, {"s-1": "acme/app", "s-2": "acme/web", "s-3": "acme/cli", "s-4": None})
+    assert db.finish_picking(conn, st)
+    recipe_job.request(conn, "o1", "study", ["acme/other"])
+    # acme/web's request: its attempts spent, its worker gone.
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    conn.execute(
+        "update recipe_requests set status = 'running', attempts = %s, claimed_at = now() - interval '1 day' "
+        "where repos ? 'acme/web'",
+        (recipe_job.ATTEMPTS,),
+    )
+    # acme/cli's version failed its last round: nothing more comes.
+    save_recipe(conn, "acme/cli", round=2)
+    conn.execute("update sandbox_recipes set status = 'failed', error = 'it failed' where repo = 'acme/cli'")
+    claimed = {db.claim_prep(conn, VERSION).session_id for _ in range(4)}
+    assert claimed == {"s-1", "s-2", "s-3", "s-4"}, "s-4 was kept with no repo, as before 066: it waits on nothing"
 
 
 def test_no_prep_for_a_cancelled_study_or_a_dropped_session(conn):  # noqa: F811

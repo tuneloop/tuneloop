@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .. import db as mining_db
+from .. import recipe
 from ..replay import db as replay_db
 
 # The harnesses a session can run in: replay's.
@@ -174,7 +175,7 @@ with held as (
      where org_id = %(org)s and id = %(id)s and claimed_at = %(claimed)s and status = 'selecting'
 )
 update study_sessions set kept = %(kept)s, dropped = %(dropped)s, dropped_detail = %(detail)s, turns = %(turns)s,
-       touched = %(touched)s, labelled_at = now()
+       touched = %(touched)s, repo = %(repo)s, labelled_at = now()
  where org_id = %(org)s and study_id = %(id)s and session_id = %(session)s and exists (select 1 from held)
 returning 1
 """
@@ -233,10 +234,12 @@ def record_session(
     touched: int,
     version: int,
     grade_version: int,
+    repo: str | None = None,
 ) -> bool:
     """What labelling a picked session found: kept, with a run queued per
-    config and its prep queued at this version, or dropped and why. False when
-    the lease had lapsed: nothing is written. A config some study already ran
+    config and its prep queued at this version, or dropped and why; `repo`, the
+    repo its start resolved in, which its prep waits on (`_CLAIM_PREP`). False
+    when the lease had lapsed: nothing is written. A config some study already ran
     the session under the same way, at this prep version and `grade_version`,
     reuses that run instead (`_QUEUE_RUNS`).
 
@@ -255,6 +258,7 @@ def record_session(
                 "detail": detail,
                 "turns": turns,
                 "touched": touched,
+                "repo": repo,
             },
         ).fetchone()
         if row is None:
@@ -312,6 +316,18 @@ def kept_count(conn, st: Study, chosen: bool | None = None) -> int:
         "and (%s::boolean is null or chosen = %s::boolean)",
         (st.org_id, st.id, chosen, chosen),
     ).fetchone()[0]
+
+
+def unprepped_repos(conn, st: Study, version: int) -> list[str]:
+    """The repos the study's kept sessions start in whose prep at this version isn't made: what its first step asks
+    the recipe agent for (AL-289)."""
+    rows = conn.execute(
+        "select distinct x.repo from study_sessions x where x.org_id = %s and x.study_id = %s and x.kept "
+        "and x.repo is not null and not exists (select 1 from session_prep p where p.org_id = x.org_id "
+        "and p.session_id = x.session_id and p.version = %s and p.status = 'ok') order by x.repo",
+        (st.org_id, st.id, version),
+    ).fetchall()
+    return [r for (r,) in rows]
 
 
 def unpick(conn, st: Study) -> None:
@@ -404,6 +420,9 @@ with next as (
       join org_sandbox o on o.org_id = x.org_id
       cross join lateral (select x.org_id) as d(org_id)
      where x.kept and s.status in ('selecting', 'running')
+       and (x.repo is null or (s.status = 'running' and not """
+    + recipe.BUSY
+    + """))
        and not exists (select 1 from session_prep p
                         where p.org_id = x.org_id and p.session_id = x.session_id and p.version = %(version)s
                           and (p.status = 'ok' or p.attempts >= %(cap)s
@@ -431,7 +450,10 @@ def claim_prep(conn, version: int, lease_s: float = mining_db.LEASE_PREP_S, cap:
     """A kept session of a live study whose prep at this version is queued,
     or has no row (kept before 053), claimed: one prep for every study that
     runs the session. One claim at a time among those held to the sandbox cap
-    (`mining_db.claiming`)."""
+    (`mining_db.claiming`). A session kept with its repo (066) waits for its
+    study's pick to end, which asks for the study's repos (`recipe_job.for_study`),
+    then while its repo's recipe is being written or built (`recipe.BUSY`), so
+    its snapshot is made on the repo's image (AL-289)."""
     with mining_db.claiming(conn):
         row = conn.execute(
             _CLAIM_PREP,

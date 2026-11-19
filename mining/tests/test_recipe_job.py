@@ -1,4 +1,4 @@
-"""When the recipe agent runs, and what comes of a run (`recipe_job.py`, AL-283), against a real Postgres:
+"""When the recipe agent runs, and what comes of a run (`recipe_job.py`, AL-283, AL-289), against a real Postgres:
 TUNELOOP_TEST_DATABASE_URL, a throwaway schema per test with the gateway's migrations applied."""
 
 import json
@@ -9,91 +9,72 @@ import pytest
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_study_db import org
 from tuneloop_mining import recipe, recipe_agent, recipe_job
-from tuneloop_mining.mirror import Mirrors
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 
-def bundle(c, repo, seconds_ago, taken=True):
-    """An imported repo's bundle, received `seconds_ago`, taken into its mirror or not yet."""
+def writes(c, provider="docker"):
+    """The organization can run the agent: a mining model, and a provider that builds."""
     c.execute(
-        "insert into repo_bundles (org_id, id, user_id, key_id, machine_id, repo, refs, received_at, taken_at) "
-        "values ('o1', %s, 'u', 'k', 'm', %s, '{}', now() - make_interval(secs => %s), case when %s then now() end)",
-        (f"b-{repo}-{seconds_ago}", repo, seconds_ago, taken),
+        "update org_sandbox set mining_model = 'bedrock/opus', base_image = 'base:1', mining_key = %s, provider = %s",
+        (json.dumps({"sealed": True}), provider),
     )
 
 
-def mirrored(tmp_path, *repos):
-    for r in repos:
-        Mirrors(tmp_path, "o1").at(r).path.mkdir(parents=True)
-    return Mirrors(tmp_path, "o1")
-
-
-def test_an_imports_repos_are_written_for_together_once_its_batch_has_settled(conn, tmp_path):  # noqa: F811
-    """The user's call (2026-11-18): an import sends its repos over a minute or so, and the first may be any repo,
-    so the agent waits until no new one has come for QUIET_S, then writes for all of them in one run."""
-    org(conn, "o1")
-    m = mirrored(tmp_path, "acme/web", "acme/api")
-    bundle(conn, "acme/web", 100)
-    bundle(conn, "acme/api", 30)
-    bundle(conn, "acme/lost", 10, taken=False)  # not in its mirror yet
-    assert recipe_job.due(conn, "o1", m) == [], "the batch is still arriving"
-    conn.execute("update repo_bundles set received_at = received_at - interval '5 minutes'")
-    assert recipe_job.due(conn, "o1", m) == ["acme/api", "acme/web"]
-
-
-def test_a_repo_a_captured_session_started_in_is_wanted_once_its_mirror_has_it(conn, tmp_path):  # noqa: F811
-    org(conn, "o1")
-    m = mirrored(tmp_path, "acme/app")
-    for sid, repo in (("s1", "acme/app"), ("s2", "acme/app"), ("s3", "someone/else")):
-        conn.execute(
-            "insert into sessions (org_id, session_id, source, repo, first_request_at, last_request_at) "
-            "values ('o1', %s, 'claude-code', %s, now() - interval '1 day', now() - interval '1 day')",
-            (sid, repo),
-        )
-    assert recipe_job.due(conn, "o1", m) == ["acme/app"], "a repo with no mirror can't be read"
-
-
-def test_a_steady_trickle_still_gets_a_run_after_an_hour(conn, tmp_path):  # noqa: F811
-    org(conn, "o1")
-    m = mirrored(tmp_path, "acme/a", "acme/b")
-    bundle(conn, "acme/a", recipe_job.CAP_S + 60)
-    bundle(conn, "acme/b", 5)
-    assert recipe_job.due(conn, "o1", m) == ["acme/a", "acme/b"]
-
-
-def test_a_repo_asked_for_once_is_not_asked_for_again(conn, tmp_path):  # noqa: F811
-    org(conn, "o1")
-    m = mirrored(tmp_path, "acme/web", "acme/api")
-    bundle(conn, "acme/web", 600)
-    assert recipe_job.start_due(conn, "o1", m) == ["acme/web"]
-    assert recipe_job.due(conn, "o1", m) == []
-    bundle(conn, "acme/api", 600)
-    assert recipe_job.due(conn, "o1", m) == ["acme/api"], "only the new one"
-    recipe.save(
-        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\n", installs={"acme/api": "make\n"}, read_at={},
-        written_by="u-1", provider="docker", base_image="base:1",
+def save(c, repo, **kw):
+    return recipe.save(
+        c, "o1", repo, **{
+            "dockerfile": "ARG BASE\nFROM ${BASE}\nRUN true\n", "install": "npm ci\n", "read_at": "a" * 40,
+            "written_by": "agent", "provider": "docker", "base_image": "base:1", **kw,
+        },
     )  # fmt: skip
-    assert recipe_job.due(conn, "o1", m) == [], "a person wrote its script"
+
+
+def test_a_study_asks_once_for_its_repos_that_have_no_recipe(conn):  # noqa: F811
+    org(conn, "o1")
+    writes(conn)
+    save(conn, "acme/web")
+    assert recipe_job.for_study(conn, "o1", ["acme/web", "acme/api", "acme/api", "acme/cli"]) == [
+        "acme/api",
+        "acme/cli",
+    ]
+    rows = conn.execute("select reason, repos, round, status from recipe_requests").fetchall()
+    assert rows == [("study", ["acme/api", "acme/cli"], 1, "queued")], "one request for the study's repos together"
+    assert recipe_job.for_study(conn, "o1", ["acme/api"]) == [], "a repo asked for once is not asked for again"
+    assert conn.execute("select count(*) from recipe_requests").fetchone()[0] == 1
+
+
+def test_an_organization_that_cant_run_the_agent_asks_nothing(conn):  # noqa: F811
+    org(conn, "o1")  # no mining model
+    assert recipe_job.for_study(conn, "o1", ["acme/web"]) == []
+    writes(conn, provider="kubernetes")
+    assert recipe_job.for_study(conn, "o1", ["acme/web"]) == [], "Kubernetes builds no image"
+    assert conn.execute("select count(*) from recipe_requests").fetchone()[0] == 0
 
 
 def test_one_request_runs_at_a_time_for_an_organization(conn):  # noqa: F811
     org(conn, "o1")
-    recipe_job.request(conn, "o1", "repos", ["acme/web"])
-    recipe_job.request(conn, "o1", "repos", ["acme/api"])
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    recipe_job.request(conn, "o1", "study", ["acme/api"])
     first = recipe_job.claim(conn)
-    assert (first.org_id, first.reason, first.repos, first.round) == ("o1", "repos", ["acme/web"], 1)
+    assert (first.org_id, first.reason, first.repos, first.round) == ("o1", "study", ["acme/web"], 1)
     assert recipe_job.claim(conn) is None, "the organization's other waits"
-    recipe_job.finish(conn, first, version=1, error=None)
+    recipe_job.finish(conn, first, error=None)
     assert recipe_job.claim(conn).repos == ["acme/api"]
 
 
-class Setup(SimpleNamespace):
-    pass
+def context(conn, tmp_path, provider=None, synced=None):  # noqa: F811
+    synced = [] if synced is None else synced
+    github = SimpleNamespace(sync=lambda o: synced.append(o), token=lambda o: None)
+    return recipe_job.Context(
+        conn=conn, mirror_dir=str(tmp_path), github=github, gateway_url="http://gw",
+        provider_of=lambda setup: provider or SimpleNamespace(name="docker"),
+        mining_key_of=lambda setup: "tl_sk_mining",
+        listing_of=lambda url, key: {"bedrock/opus": {"id": "bedrock/opus"}}, base_image="default:1",
+    )  # fmt: skip
 
 
-def agent_run(conn, tmp_path, monkeypatch, written, req=None):  # noqa: F811
-    """A claimed request run with the agent faked by `written`; (its line, what the agent was asked)."""
+def fake_agent(monkeypatch, written):
     asked = {}
 
     def write(provider, base_image, harness_ref, repos, **kw):
@@ -102,57 +83,54 @@ def agent_run(conn, tmp_path, monkeypatch, written, req=None):  # noqa: F811
 
     monkeypatch.setattr(recipe_agent, "write", write)
     monkeypatch.setattr(recipe_job.harness_image, "ensure", lambda conn, provider, org_id: ("ok", "sha256:harness"))
-    conn.execute(
-        "update org_sandbox set mining_model = 'bedrock/opus', base_image = 'base:1', mining_key = %s",
-        (json.dumps({"sealed": True}),),
-    )
-    github = SimpleNamespace(sync=lambda o: None, token=lambda o: None)
-    ctx = recipe_job.Context(
-        conn=conn, mirror_dir=str(tmp_path), github=github, gateway_url="http://gw",
-        provider_of=lambda setup: SimpleNamespace(name="docker"), mining_key_of=lambda setup: "tl_sk_mining",
-        listing_of=lambda url, key: {"bedrock/opus": {"id": "bedrock/opus"}}, base_image="default:1",
-    )  # fmt: skip
-    return recipe_job.run_one(ctx, req or recipe_job.claim(conn)), asked
+    return asked
 
 
-def test_a_request_runs_the_agent_and_saves_what_it_wrote_as_a_version(conn, tmp_path, monkeypatch):  # noqa: F811
+def agent_run(conn, tmp_path, monkeypatch, written, req=None):  # noqa: F811
+    """A claimed request run with the agent faked by `written`; (its line, what the agent was asked)."""
+    asked = fake_agent(monkeypatch, written)
+    writes(conn)
+    return recipe_job.run_one(context(conn, tmp_path), req or recipe_job.claim(conn)), asked
+
+
+def wrote(install, commit="b" * 40):
+    return recipe_agent.Wrote("ARG BASE\nFROM ${BASE}\nRUN true\n", install, commit, {"status": "done", "note": "ok"})
+
+
+def test_a_request_runs_the_agent_and_saves_a_version_per_repo_it_wrote(conn, tmp_path, monkeypatch):  # noqa: F811
     org(conn, "o1")
-    recipe_job.request(conn, "o1", "repos", ["acme/web"])
-    written = recipe_agent.Written("ARG BASE\nFROM ${BASE}\n", {"acme/web": "npm ci\n"}, {"acme/web": "a" * 40}, {})
+    recipe_job.request(conn, "o1", "study", ["acme/web", "acme/api"])
+    written = recipe_agent.Written({"acme/web": wrote("npm ci\n"), "acme/api": wrote("go mod download\n")})
     line, asked = agent_run(conn, tmp_path, monkeypatch, written)
-    assert "v1" in line, line
-    assert (asked["base_image"], asked["harness_ref"], asked["repos"]) == ("base:1", "sha256:harness", ["acme/web"])
+    assert "acme/api v1" in line and "acme/web v1" in line, line
+    assert (asked["base_image"], asked["harness_ref"]) == ("base:1", "sha256:harness"), "from the base image"
+    assert sorted(asked["repos"]) == ["acme/api", "acme/web"]
     assert (asked["model_id"], asked["key"], asked["gateway_url"]) == ("bedrock/opus", "tl_sk_mining", "http://gw")
-    assert asked["current_image"] is None and asked["so_far"] is None and asked["failure"] is None
-    row = conn.execute(
-        "select written_by, round, installs, provider, base_image, status from sandbox_recipes"
-    ).fetchone()
-    assert row == ("agent", 1, {"acme/web": "npm ci\n"}, "docker", "base:1", "queued"), "for the worker to build"
-    assert conn.execute("select status, version from recipe_requests").fetchone() == ("done", 1)
+    assert asked["so_far"] is None and asked["failure"] is None
+    rows = conn.execute(
+        "select repo, version, written_by, round, install, read_at, note, status from sandbox_recipes order by repo"
+    ).fetchall()
+    assert rows == [
+        ("acme/api", 1, "agent", 1, "go mod download\n", "b" * 40, {"status": "done", "note": "ok"}, "queued"),
+        ("acme/web", 1, "agent", 1, "npm ci\n", "b" * 40, {"status": "done", "note": "ok"}, "queued"),
+    ], "each queued to be built"
+    assert conn.execute("select status, error from recipe_requests").fetchone() == ("done", None)
 
 
-def test_a_request_adds_to_the_current_recipe_on_its_image(conn, tmp_path, monkeypatch):  # noqa: F811
+def test_a_repo_the_agent_left_unwritten_is_said_on_its_request(conn, tmp_path, monkeypatch):  # noqa: F811
     org(conn, "o1")
-    v = recipe.save(
-        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\nRUN true\n", installs={"acme/web": "npm ci\n"},
-        read_at={"acme/web": "a" * 40}, written_by="agent", provider="docker", base_image="base:1",
+    recipe_job.request(conn, "o1", "study", ["acme/web", "acme/api"])
+    written = recipe_agent.Written({"acme/web": wrote("npm ci\n")}, unwritten=["acme/api"])
+    agent_run(conn, tmp_path, monkeypatch, written)
+    assert conn.execute("select status, error from recipe_requests").fetchone() == (
+        "done", "the recipe agent wrote nothing for acme/api",
     )  # fmt: skip
-    conn.execute("update sandbox_recipes set status = 'ready', image_ref = 'sha256:v1' where version = %s", (v,))
-    recipe_job.request(conn, "o1", "repos", ["acme/api"])
-    written = recipe_agent.Written("ARG BASE\nFROM ${BASE}\nRUN true\n", {"acme/api": "go mod download\n"}, {}, {})
-    _, asked = agent_run(conn, tmp_path, monkeypatch, written)
-    assert asked["current_image"] == "sha256:v1"
-    assert asked["so_far"] == recipe_agent.SoFar(
-        "ARG BASE\nFROM ${BASE}\nRUN true\n", {"acme/web": "npm ci\n"}, {"acme/web": "a" * 40}
-    )
-    installs = conn.execute("select installs from sandbox_recipes where version = 2").fetchone()[0]
-    assert installs == {"acme/web": "npm ci\n", "acme/api": "go mod download\n"}, "the repos it was asked for, added"
 
 
 def test_a_request_whose_agent_wrote_nothing_fails_with_why(conn, tmp_path, monkeypatch):  # noqa: F811
     org(conn, "o1")
-    recipe_job.request(conn, "o1", "repos", ["acme/web"])
-    line, _ = agent_run(conn, tmp_path, monkeypatch, recipe_agent.Written(None, {}, {}, {}, "the agent gave no answer"))
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    line, _ = agent_run(conn, tmp_path, monkeypatch, recipe_agent.Written({}, "the agent gave no answer"))
     assert "failed" in line
     assert conn.execute("select status, error from recipe_requests").fetchone() == (
         "failed",
@@ -161,48 +139,97 @@ def test_a_request_whose_agent_wrote_nothing_fails_with_why(conn, tmp_path, monk
     assert conn.execute("select count(*) from sandbox_recipes").fetchone()[0] == 0
 
 
-def test_an_agents_version_that_fails_its_build_goes_back_to_it_until_its_rounds_run_out(conn, tmp_path, monkeypatch):  # noqa: F811
-    """The host's checks are its test runs: a failure comes back as a new run, with the recipe and what failed."""
+def test_a_person_asking_again_has_the_agent_write_the_repo_from_the_start(conn, tmp_path, monkeypatch):  # noqa: F811
     org(conn, "o1")
-    for n in range(1, recipe_job.ROUNDS + 1):
-        v = recipe.save(
-            conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\nRUN false\n", installs={"acme/web": "npm ci\n"},
-            read_at={"acme/web": "a" * 40}, written_by="agent", provider="docker", base_image="base:1", round=n,
-        )  # fmt: skip
-        r = recipe.claim(conn)
-        recipe.finish(
-            conn, r, recipe.Outcome("sha256:x", {"acme/web": {"ok": False, "log": "npm ERR! 404"}}, "it failed")
-        )
-        asked_again = recipe_job.after_build(conn, r)
-        if n < recipe_job.ROUNDS:
-            assert asked_again
-            req = recipe_job.claim(conn)
-            assert (req.reason, req.round, req.after_version) == ("failed", n + 1, v)
-            assert "it failed" in req.failure and "npm ERR! 404" in req.failure
-            recipe_job.finish(conn, req, version=None, error="faked")
-        else:
-            assert not asked_again, "then it waits for a person"
-    person = recipe.save(
-        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\nRUN false\n", installs={}, read_at={}, written_by="u-1",
-        provider="docker", base_image="base:1",
-    )  # fmt: skip
-    r = recipe.claim(conn)
-    assert r.version == person
-    recipe.finish(conn, r, recipe.Outcome(None, {}, "it failed"))
-    assert not recipe_job.after_build(conn, r), "a person's version that fails is the person's to fix"
-
-
-def test_a_person_asking_again_has_the_agent_write_it_from_the_start(conn, tmp_path, monkeypatch):  # noqa: F811
-    org(conn, "o1")
-    v = recipe.save(
-        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\nRUN true\n", installs={"acme/web": "npm ci\n"},
-        read_at={"acme/web": "a" * 40}, written_by="agent", provider="docker", base_image="base:1",
-    )  # fmt: skip
-    conn.execute("update sandbox_recipes set status = 'ready', image_ref = 'sha256:v1' where version = %s", (v,))
+    save(conn, "acme/web")
     recipe_job.request(conn, "o1", "asked", ["acme/web"])
-    written = recipe_agent.Written("ARG BASE\nFROM ${BASE}\n", {"acme/web": "pnpm i\n"}, {"acme/web": "b" * 40}, {})
-    _, asked = agent_run(conn, tmp_path, monkeypatch, written)
-    assert asked["current_image"] is None and asked["so_far"] is None, "from the base, with nothing written"
-    assert asked["repos"] == ["acme/web"]
-    installs = conn.execute("select installs from sandbox_recipes where version = 2").fetchone()[0]
-    assert installs == {"acme/web": "pnpm i\n"}
+    _, asked = agent_run(conn, tmp_path, monkeypatch, recipe_agent.Written({"acme/web": wrote("pnpm i\n")}))
+    assert asked["so_far"] is None and asked["repos"] == ["acme/web"], "from the base, with nothing written"
+    assert conn.execute("select version, install from sandbox_recipes where version = 2").fetchone() == (2, "pnpm i\n")
+
+
+def test_a_failed_round_gives_the_agent_the_versions_files_and_the_builds_error(conn, tmp_path, monkeypatch):  # noqa: F811
+    org(conn, "o1")
+    v = save(conn, "acme/web", dockerfile="ARG BASE\nFROM ${BASE}\nRUN false\n", round=1)
+    recipe_job.request(conn, "o1", "failed", ["acme/web"], round=2, after_version=v, failure="RUN false: exit 1")
+    _, asked = agent_run(conn, tmp_path, monkeypatch, recipe_agent.Written({"acme/web": wrote("npm ci\n")}))
+    assert asked["so_far"] == {"acme/web": recipe_agent.SoFar("ARG BASE\nFROM ${BASE}\nRUN false\n", "npm ci\n")}
+    assert asked["failure"] == "RUN false: exit 1"
+    assert conn.execute("select round from sandbox_recipes where version = 2").fetchone() == (2,)
+
+
+class Builds:
+    """`recipe.build`, faked: the versions it was given, each coming to `outcome`."""
+
+    def __init__(self, monkeypatch, outcome):
+        self.built = []
+        monkeypatch.setattr(recipe, "build", lambda p, r, m: self.built.append((p, r.repo, r.version, m)) or outcome)
+
+
+def test_the_thread_builds_a_claimed_version_on_its_organizations_provider_and_mirrors(conn, tmp_path, monkeypatch):  # noqa: F811
+    org(conn, "o1")
+    save(conn, "acme/web")
+    b, synced = Builds(monkeypatch, recipe.Outcome("sha256:web-1")), []
+    line = recipe_job.build_one(context(conn, tmp_path, provider="docker!", synced=synced), recipe.claim(conn))
+    ((provider, repo, version, mirror),) = b.built
+    assert (provider, repo, version, synced) == ("docker!", "acme/web", 1, ["o1"]), "its mirrors brought up to date"
+    assert mirror.path == tmp_path / "o1" / "acme" / "web.git"
+    assert "acme/web v1: ready" in line
+    assert recipe.current(conn, "o1", "acme/web", "docker", "base:1") == recipe.Current(1, "sha256:web-1", "npm ci\n")
+
+
+def test_a_version_for_a_provider_the_organization_no_longer_runs_fails_unbuilt(conn, tmp_path, monkeypatch):  # noqa: F811
+    org(conn, "o1")  # docker
+    save(conn, "acme/web", provider="modal")
+    b = Builds(monkeypatch, recipe.Outcome("sha256:x"))
+    line = recipe_job.build_one(context(conn, tmp_path), recipe.claim(conn))
+    assert "now runs docker" in line and b.built == []
+    assert conn.execute("select status, error from sandbox_recipes").fetchone() == (
+        "failed", "it was written for modal sandboxes, and the organization now runs docker",
+    )  # fmt: skip
+
+
+def test_an_agents_version_that_fails_its_build_goes_back_to_it_once(conn, tmp_path, monkeypatch):  # noqa: F811
+    """The build is its test run: a failure comes back as one more run, with the version and what failed."""
+    org(conn, "o1")
+    assert recipe_job.ROUNDS == 2
+    Builds(monkeypatch, recipe.Outcome(None, "docker could not build the image: RUN false"))
+    v = save(conn, "acme/web", round=1)
+    recipe_job.build_one(context(conn, tmp_path), recipe.claim(conn))
+    req = recipe_job.claim(conn)
+    assert (req.reason, req.repos, req.round, req.after_version) == ("failed", ["acme/web"], 2, v)
+    assert req.failure == "docker could not build the image: RUN false"
+    recipe_job.finish(conn, req, error=None)
+
+    save(conn, "acme/web", round=2)
+    recipe_job.build_one(context(conn, tmp_path), recipe.claim(conn))
+    assert recipe_job.claim(conn) is None, "its rounds are spent: the study goes on without it"
+
+    save(conn, "acme/web", written_by="u-1")
+    recipe_job.build_one(context(conn, tmp_path), recipe.claim(conn))
+    assert recipe_job.claim(conn) is None, "a person's version that fails is the person's to fix"
+
+
+def test_a_failed_build_and_its_next_round_are_written_together(conn, tmp_path, monkeypatch):  # noqa: F811
+    """No moment where the version has failed and nothing is being written for its repo: a prep claimed then would
+    go on without the image the next round makes (`recipe.BUSY`)."""
+    org(conn, "o1")
+    Builds(monkeypatch, recipe.Outcome(None, "it failed"))
+    save(conn, "acme/web", round=1)
+    monkeypatch.setattr(recipe_job, "request", lambda *a, **kw: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        recipe_job.build_one(context(conn, tmp_path), recipe.claim(conn))
+    assert conn.execute("select status from sandbox_recipes").fetchone() == ("running",), "the failure not written"
+
+
+def test_a_pass_writes_then_builds_what_was_written(conn, tmp_path, monkeypatch):  # noqa: F811
+    """The agent and the builds run on the recipe thread, one after the other: nothing builds in a prep's slot."""
+    org(conn, "o1")
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    fake_agent(monkeypatch, recipe_agent.Written({"acme/web": wrote("npm ci\n")}))
+    writes(conn)
+    b = Builds(monkeypatch, recipe.Outcome("sha256:web-1"))
+    lines = recipe_job.work(context(conn, tmp_path))
+    assert len(lines) == 2 and "wrote" in lines[0] and "ready" in lines[1], lines
+    assert [(repo, version) for _, repo, version, _ in b.built] == [("acme/web", 1)]
+    assert recipe_job.work(context(conn, tmp_path)) == [], "nothing left"

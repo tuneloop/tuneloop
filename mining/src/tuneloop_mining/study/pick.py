@@ -19,6 +19,9 @@ A claimed study works a few sessions at a time:
           ones it wants, handing back the rest of the batch, or when its range
           runs out; then queue every run a kept session lacks, which a config
           added to the study since (AL-286) has none of
+  image   the study's first step (AL-289): the repos its kept sessions start in,
+          those not yet prepped, asked for together before the pick ends; their
+          preps wait for the pick, then on that request (`db.claim_prep`)
 
 A session's touched turns over its turns is its exposure, kept on its row.
 """
@@ -34,8 +37,10 @@ from . import db, grade, prep
 
 BATCH = 5  # sessions labelled at a time
 
-# (org, session) -> None, or StartError when its start can't be placed.
-Resolve = Callable[[str, str], None]
+# (org, session) -> the repo its start is in, or StartError when its start can't be placed.
+Resolve = Callable[[str, str], str]
+# (org, repos) -> those asked for: a study's repos with no recipe, for the recipe agent (`recipe_job.for_study`).
+Ask = Callable[[str, list[str]], list[str]]
 # (org, session) -> its main thread's turns, from its document: what a study that labels nothing reads.
 Count = Callable[[str, str], int]
 
@@ -71,7 +76,7 @@ def touch(
     return Touch(len(routes), hit)
 
 
-def pick_one(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Count) -> str:
+def pick_one(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Count, ask: Ask) -> str:
     """Pick a claimed study's sessions until it has them or its range runs
     out. A log line.
 
@@ -82,7 +87,7 @@ def pick_one(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: C
     attempts are spent. Sessions labelled before it stay as they were."""
     name = f"study {st.org_id} {st.id}"
     try:
-        return _pick(conn, st, label, resolve, count, name)
+        return _pick(conn, st, label, resolve, count, ask, name)
     except labels.Refused as e:
         db.fail_study(conn, st, f"its sessions can't be labelled: {e}")
         return f"{name}: failed ({e})"
@@ -95,7 +100,7 @@ def pick_one(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: C
         return f"{name}: handed back for another attempt ({why})"
 
 
-def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Count, name: str) -> str:
+def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Count, ask: Ask, name: str) -> str:
     baseline: Side
     if st.baseline_model:
         baseline, drafts = [st.baseline_model], st.candidates
@@ -119,12 +124,12 @@ def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Coun
             else:  # every turn goes to each side's one model, at the candidates' effort
                 turns = count(st.org_id, p.session_id)
                 t = Touch(turns, turns if st.every_turn or any(side != baseline for side in sides) else 0)
-            dropped = detail = None
+            dropped = detail = repo = None
             if t.touched == 0 and not p.chosen:
                 dropped = "untouched"
             else:
                 try:
-                    resolve(st.org_id, p.session_id)
+                    repo = resolve(st.org_id, p.session_id)
                 except StartError as e:
                     dropped, detail = "no_start", str(e)[:500]
             if not db.record_session(
@@ -138,13 +143,16 @@ def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Coun
                 touched=t.touched,
                 version=prep.VERSION,
                 grade_version=grade.VERSION,
+                repo=repo,
             ):
                 return f"{name}: lost its lease"
             kept += dropped is None and not p.chosen
     db.unpick(conn, st)
     if not db.queue_missing(conn, st, prep.VERSION, grade.VERSION):
         return f"{name}: lost its lease"
+    asked = ask(st.org_id, db.unprepped_repos(conn, st, prep.VERSION))
     if not db.finish_picking(conn, st):
         return f"{name}: lost its lease"
     given = db.kept_count(conn, st, chosen=True)
-    return f"{name}: {given} sessions given and {kept} of {st.sessions_wanted} at random kept"
+    line = f"{name}: {given} sessions given and {kept} of {st.sessions_wanted} at random kept"
+    return line + (f"; the recipe agent is asked for {', '.join(asked)}" if asked else "")
