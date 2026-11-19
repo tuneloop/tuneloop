@@ -1481,7 +1481,11 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         secondsPerSession: rounded(num(x.secondsPerSession), 1),
       })),
     },
-    steps: await studySteps(db, orgId, id, { createdAt: iso(row.createdAt)!, configs: configs.length }),
+    steps: await studySteps(db, orgId, id, {
+      createdAt: iso(row.createdAt)!,
+      configs: configs.length,
+      status: row.status,
+    }),
   }
 }
 

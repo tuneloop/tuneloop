@@ -1227,6 +1227,7 @@ export type StudyStep =
       failed: number
       reused: number
     })
+  | (StudyStepTimes & { kind: 'judging'; comparisons: number; done: number; failed: number; reused: number })
 
 export interface StudySteps {
   steps: StudyStep[]

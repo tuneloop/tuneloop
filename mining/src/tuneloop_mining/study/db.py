@@ -975,7 +975,8 @@ with next as (
      for update of c skip locked
 )
 update study_comparisons c
-   set status = 'running', claimed_at = now(), attempts = c.attempts + 1, error = null
+   set status = 'running', claimed_at = now(), attempts = c.attempts + 1, started_at = coalesce(c.started_at, now()),
+       error = null
   from next
  where c.org_id = next.org_id and c.id = next.id
 returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, c.side_b, c.judge_model, c.attempts

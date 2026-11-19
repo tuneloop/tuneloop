@@ -1,7 +1,8 @@
 /**
  * A study's steps, in order, as its page lists them (docs/studies.md, "A study's steps"; AL-295): the harness image,
  * the base image, the recipe agent's run and each repo's image build (docs/sandbox-images.md), its sessions' preps,
- * then its runs. Each says whether it is to come, running, done, failed, or skipped, and when it ran.
+ * its runs, then their pairwise judging (AL-296). Each says whether it is to come, running, done, failed, or skipped,
+ * and when it ran.
  *
  * The first four make things the organization keeps, so a later study finds them made and skips them: a step that
  * ended before the study began reads as skipped. What the study waited on is read from the rows the mining service
@@ -12,9 +13,12 @@
  * - the base image: the `base` step of the first request below (`recipe_requests.steps`), Docker's alone;
  * - the recipe agent: each request naming one of the study's repos, made since the study began or still live, and
  *   before the study's first prep of the repo started (a later one held none of its preps); its `agent` step;
- * - the builds: each version of those repos, by the same rule, from its claim (`started_at`);
+ * - the builds: each version of those repos, by the same rule, from its claim (`started_at`); and while the agent
+ *   still works on a repo, the build its version will be, to come;
  * - the preps: each kept session's latest prep; one that ended before the study began was made for another;
- * - the runs: `study_runs`, its own and those it reuses.
+ * - the runs: `study_runs`, its own and those it reuses;
+ * - the judging: `study_comparisons`, its own (migration 068 times them) and those between two runs it reads that
+ *   an earlier study queued, which it never queues again (the mining service's `judged`).
  */
 import type { DB } from './db'
 
@@ -42,6 +46,7 @@ export type StudyStep =
       failed: number
       reused: number
     })
+  | (Timed & { kind: 'judging'; comparisons: number; done: number; failed: number; reused: number })
 
 export interface StudySteps {
   steps: StudyStep[]
@@ -95,7 +100,7 @@ export async function studySteps(
   db: DB,
   orgId: string,
   studyId: string,
-  study: { createdAt: string; configs: number },
+  study: { createdAt: string; configs: number; status: string },
 ): Promise<StudySteps> {
   const began = ms(study.createdAt)!
   const [setup, sessions, runs] = await Promise.all([
@@ -192,7 +197,81 @@ export async function studySteps(
     failed: r.failed,
     reused: r.reused,
   })
+  steps.push(await judging(db, orgId, studyId, study.status))
   return { steps, defaultImage: image.defaultImage }
+}
+
+/**
+ * The pairwise judging of its runs: its own comparisons, cancelled ones aside, and each pair it reads that another
+ * study judged or is judging, which it waits on rather than queue again, as the mining service's `judged` reads them:
+ * two graded runs (`ok`, scored) it reads, its own or those it reuses. Judging begins once every run has ended, so it
+ * is to come while the study picks or runs, again after sessions or configs are added (AL-286).
+ */
+async function judging(db: DB, orgId: string, studyId: string, status: string): Promise<StudyStep> {
+  const rows = await db.all<{
+    own: boolean
+    runA: string
+    runB: string
+    status: 'queued' | 'running' | 'ok' | 'error'
+    startedAt: Date | null
+    finishedAt: Date | null
+  }>(
+    `WITH mine AS (
+       SELECT u.id FROM study_runs x JOIN study_runs u ON u.org_id = x.org_id AND u.id = coalesce(x.reuses, x.id)
+        WHERE x.org_id = $1 AND x.study_id = $2 AND u.status = 'ok' AND u.score IS NOT NULL)
+     SELECT j.study_id = $2 AS own, j.run_a AS "runA", j.run_b AS "runB", j.status, j.started_at AS "startedAt",
+            j.finished_at AS "finishedAt"
+       FROM study_comparisons j JOIN studies js ON js.org_id = j.org_id AND js.id = j.study_id
+      WHERE j.org_id = $1
+        AND (j.study_id = $2 AND j.status <> 'cancelled'
+             OR j.study_id <> $2 AND (j.status = 'ok' OR j.status IN ('queued', 'running') AND js.status = 'judging')
+                AND j.run_a IN (SELECT id FROM mine) AND j.run_b IN (SELECT id FROM mine))
+      ORDER BY j.created_at, j.id`,
+    [orgId, studyId],
+  )
+  const pair = (j: { runA: string; runB: string }) => [j.runA, j.runB].sort().join(' ')
+  const own = rows.filter((j) => j.own)
+  const ownPairs = new Set(own.map(pair))
+  // A pair judged before, once, however many studies judged it: done once any of them is.
+  const before = new Map<string, boolean>()
+  for (const j of rows) {
+    if (j.own || ownPairs.has(pair(j))) continue
+    before.set(pair(j), (before.get(pair(j)) ?? false) || j.status === 'ok')
+  }
+  const reusedDone = [...before.values()].filter(Boolean).length
+  const ownEnded = own.filter((j) => j.status === 'ok' || j.status === 'error')
+  const comparisons = own.length + before.size
+  const done = own.filter((j) => j.status === 'ok').length + reusedDone
+  const failed = own.filter((j) => j.status === 'error').length
+  const ended = ownEnded.length + reusedDone
+  const starts = own.map((j) => ms(j.startedAt)).filter((t): t is number => t !== null)
+  const state: StudyStepState =
+    status === 'selecting' || status === 'running'
+      ? 'waiting'
+      : !comparisons
+        ? status === 'done'
+          ? 'skipped'
+          : 'waiting'
+        : ended === comparisons
+          ? !own.length
+            ? 'skipped'
+            : done
+              ? 'done'
+              : 'failed'
+          : starts.length || ownEnded.length
+            ? 'running'
+            : 'waiting'
+  const ends = ownEnded.map((j) => ms(j.finishedAt)).filter((t): t is number => t !== null)
+  return {
+    kind: 'judging',
+    state,
+    since: state !== 'waiting' && state !== 'skipped' && starts.length ? iso(new Date(Math.min(...starts))) : null,
+    until: (state === 'done' || state === 'failed') && ends.length ? iso(new Date(Math.max(...ends))) : null,
+    comparisons,
+    done,
+    failed,
+    reused: before.size,
+  }
 }
 
 /** The organization's harness image for its provider: the latest of its bundles, the one being made, or none yet. */
@@ -299,6 +378,16 @@ async function imageSteps(
         error: q.error,
       },
     })
+    // While the agent works, the build each repo's version will have, to come (AL-296). The agent writes its
+    // versions as the request ends, so a version made since the request is that build, read before the request's end.
+    if (!live(q.status)) continue
+    for (const repo of named) {
+      if (!held(repo, q) || versions.some((v) => v.repo === repo && ms(v.createdAt)! >= ms(q.createdAt)!)) continue
+      ours.push({
+        at: ms(q.createdAt)!,
+        step: { kind: 'build', state: 'waiting', since: null, until: null, repos: [repo], round: q.round, error: null },
+      })
+    }
   }
   for (const v of versions) {
     if (!held(v.repo, v)) continue
