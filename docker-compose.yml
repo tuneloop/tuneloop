@@ -44,9 +44,9 @@ x-config-key: &config-key
 # mount (the base image and the harnesses) are public, and are the mining
 # service's to pull, not Compose's.
 x-images:
-  router: &router-image ghcr.io/tuneloop/router:${TUNELOOP_VERSION:-0.1.0}
-  control-plane: &control-plane-image ghcr.io/tuneloop/control-plane:${TUNELOOP_VERSION:-0.1.0}
-  mining: &mining-image ghcr.io/tuneloop/mining:${TUNELOOP_VERSION:-0.1.0}
+  router: &router-image ghcr.io/tuneloop/router:${TUNELOOP_VERSION:-0.1.1}
+  control-plane: &control-plane-image ghcr.io/tuneloop/control-plane:${TUNELOOP_VERSION:-0.1.1}
+  mining: &mining-image ghcr.io/tuneloop/mining:${TUNELOOP_VERSION:-0.1.1}
 
 services:
   postgres:
