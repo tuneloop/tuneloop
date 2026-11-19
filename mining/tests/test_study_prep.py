@@ -523,7 +523,7 @@ def test_a_prep_waiting_on_another_workers_session_snapshot_is_handed_back(conn,
     monkeypatch.setattr(worker.db, "claim_session_snapshot", lambda *a, **k: False)
     monkeypatch.setattr(worker.db, "session_snapshot", lambda *a, **k: ("running", None, []))
     line = prep_one(conn, root, tmp_path, Recorded())
-    assert "waiting" in line
+    assert worker.WAITING in line, "the line the loop reads as handed back to wait (`worker.run`)"
     assert conn.execute("select status, attempts from session_prep").fetchall() == [("queued", 0)], (
         "still waiting, no attempt spent"
     )

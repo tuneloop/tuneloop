@@ -34,8 +34,9 @@ from ..study import run as study_run
 from . import cell as cell_mod
 from . import harness_image
 
-# A pass whose claim was handed back to wait (each of the two writes `<name>: waiting (<why>)`) looks again after
-# this, sooner than an idle pass's `interval`: what it waits on, a harness image, is being built already.
+# A pass whose claim was handed back to wait (each of the two writes `<name>: waiting (<why>)`, as do the mining
+# worker's preps and recipe agent, whose loops pause the same) looks again after this, sooner than an idle pass's
+# `interval`: what it waits on, a harness image or a session snapshot, is being built already.
 WAITING = ": waiting ("
 WAIT_S = 5.0
 

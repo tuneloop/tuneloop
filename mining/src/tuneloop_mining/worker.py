@@ -16,6 +16,11 @@ the studies' (docs/studies.md), each pass in turn:
             reference, replayed from the snapshot; and its decision list
   title     a kept session titled (`title_one`), for every page that shows it
 
+A prep waiting on another worker's session snapshot is handed back without
+spending an attempt, and a pass that did nothing else pauses `WAIT_S` before
+the next, as the replay worker's does: else it takes the same prep again at
+once, as fast as the database answers.
+
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key.
 
@@ -44,6 +49,7 @@ from .mirror import Mirrors
 from .plan import anchored
 from .replay import stand_ins
 from .replay import task as replay_task
+from .replay.loop import WAIT_S, WAITING
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
 from .start import StartError, home_of, others, resolve
@@ -390,7 +396,7 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
             return fail(f"its session's snapshot could not be made: {type(e).__name__}: {e}")
         if made == "waiting":
             study_db.release_prep(conn, job, "waiting for its session's snapshot, which another worker is making")
-            return f"{name}: waiting for its session's snapshot"
+            return f"{name}: waiting (another worker is making its session's snapshot)"
         if made == "failed":
             return fail(f"its session's snapshot could not be made: {'; '.join(ref)}")
 
@@ -567,8 +573,11 @@ def run(
                 resolve, count = start_resolver(conn, github, settings), turn_counter(conn)
                 print(study_pick.pick_one(conn, st, label, resolve, count), flush=True)
             prepping = study_db.claim_prep(conn, study_prep.VERSION) if settings.gateway_url else None
+            waited = False
             if prepping is not None:
-                print(prep_one(conn, prepping, settings, github, blobs, key), flush=True)
+                line = prep_one(conn, prepping, settings, github, blobs, key)
+                print(line, flush=True)
+                waited = WAITING in line
             titling = study_db.claim_title(conn) if settings.gateway_url else None
             if titling is not None:
                 print(title_one(conn, titling, settings, key), flush=True)
@@ -576,10 +585,10 @@ def run(
             building = recipe.claim(conn)
             if building is not None:
                 print(build_recipe(conn, building, settings, github, key), flush=True)
-            if st is None and prepping is None and titling is None and building is None:
+            if st is None and (prepping is None or waited) and titling is None and building is None:
                 if once:
                     return
-                time.sleep(interval)
+                time.sleep(min(interval, WAIT_S) if waited else interval)
 
     threads = [threading.Thread(target=loop, daemon=True) for _ in range(parallel)]
     for t in threads:
