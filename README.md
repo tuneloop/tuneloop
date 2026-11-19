@@ -21,10 +21,10 @@ gateway and its migrations, the session rebuilder, the control plane and its
 migrations, and the mining and replay workers. Sandboxes are containers on
 this machine's own Docker.
 
-You need Docker with Compose, given 8 GB of memory or more
-(Docker Desktop: Settings → Resources): each sandbox runs a repo's
-dependency installs, or a coding agent. To import sessions you also need
-Node 22 or later on this machine.
+You need Docker with Compose and, to import sessions, Node 22 or later on
+this machine. A study needs memory and disk on the machine itself, not only
+in Docker's share of it: read [Memory and disk](#memory-and-disk) before the
+first one.
 
 The images are published to GitHub's registry and, until this repository is
 public, private: sign in to it once, with a token that can read packages.
@@ -83,6 +83,58 @@ Then open <http://localhost:4400> and go through the UI in this order:
 The mining and replay containers are given this machine's Docker socket, to
 start sandboxes beside them. Anything holding that socket controls Docker
 here, so this setup is for one person's machine, not for a shared host.
+
+#### Memory and disk
+
+**Memory.** Size Docker's share of memory by the machine's RAM.
+Docker Desktop's VM keeps the memory it has used, mostly as page cache, so
+over a study it holds everything you gave it. On an 8 GB machine, give
+Docker 4–5 GB (Settings → Resources). At 8 GB, macOS swaps, and one link of
+a test binary in a sandbox can take 20 minutes.
+
+The stack takes about 1.2 GB. On Docker, a study runs one sandbox at a time:
+a session's prep and the runs take turns. A sandbox building a Rust
+workspace's tests takes about 2.5 GB more, so raise the count only with that
+much memory free for each extra sandbox. Two settings hold it to one, and
+both need raising:
+
+- **Sandboxes at once**, under Session Replay → Sandboxes: 1 on Docker,
+  4 on Kubernetes and Modal. It caps everything the organization runs, and
+  a new study's **Parallel runs** starts from it.
+- `--parallel 1` on the `replay` service in `docker-compose.yml`: the runs
+  this machine's replay worker takes at once.
+
+To tell whether Docker is swapping on a Mac (Apple Virtualization
+framework), compare the VM's footprint with how much of it is in RAM:
+
+```sh
+pid=$(pgrep -f com.apple.Virtualization.VirtualMachine | head -1)
+footprint -p "$pid" | grep -i footprint  # the Mac's memory the VM holds
+ps -o rss= -p "$pid"                     # KB of it in RAM; the rest is compressed or swapped out
+vm_stat | grep -E 'Swapins|Swapouts'     # run twice: rising counts mean swapping
+sysctl vm.swapusage
+```
+
+A footprint near Docker's whole share with little of it in RAM, and swap
+counts rising while a study runs, mean the machine is swapping. Give Docker
+less memory, or run fewer sandboxes at once.
+
+**Disk.** Everything a study writes lands on the machine's own disk.
+Docker's disk is a file on it that grows as Docker writes, up to the size
+set in Settings → Resources, and macOS swap uses the same disk. Plan for
+about 5 GB of images (the stack, the sandbox image, the harnesses), a
+snapshot of a few GB for each session studied, and a running sandbox's
+build: a cold build of a Rust workspace's tests writes about 5 GB. If
+Docker's disk fills, Postgres stops, and the stack goes down with it.
+Check both:
+
+```sh
+df -h ~           # free space on the machine
+docker system df  # what Docker holds: images, containers, volumes, build cache
+du -h ~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw  # space Docker's disk file takes now
+```
+
+`ls -l` shows that file at its maximum size, not the space it takes.
 
 ### By hand
 
