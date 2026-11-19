@@ -93,7 +93,7 @@ describe('reading', () => {
     expect(res.statusCode).toBe(200)
     expect(res.json()).toEqual({
       offered: ['kubernetes', 'docker', 'modal'],
-      defaultBaseImage: 'ghcr.io/tuneloop/sandbox:1',
+      defaultBaseImage: 'ghcr.io/tuneloop/sandbox:2',
       setup: null,
       miningModels: ['bedrock/claude-haiku-4-5', MODEL],
     })

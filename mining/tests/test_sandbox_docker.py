@@ -70,7 +70,16 @@ class FakeDocker:
         self.archive, self.auto_removed, self.down = b"", False, False
         self.containers = SimpleNamespace(run=self._run, get=lambda cid: self.container)
         self.removed, self.locked_at_commit = [], []
-        self.images = SimpleNamespace(get=self._image, remove=lambda ref, **kw: self.removed.append(ref))
+        self.images = SimpleNamespace(
+            get=self._image, remove=lambda ref, **kw: self.removed.append(ref), pull=self._pull
+        )
+        self.pulled, self.pull_error = [], None
+
+    def _pull(self, ref):
+        self.pulled.append(ref)
+        if self.pull_error:
+            raise self.pull_error
+        return SimpleNamespace(id="sha256:9a11ed0123456789")
 
     def _image(self, image_id):
         def tag(repository, tag=None):
@@ -343,6 +352,21 @@ def test_failures_are_sandbox_errors(provider, fake):
         provider.check()
 
 
+def test_pull_fetches_a_registry_image_and_answers_its_id(provider, fake):
+    assert provider.pull("ghcr.io/tuneloop/harness:abc", timeout=900) == "sha256:9a11ed0123456789"
+    assert fake.pulled == ["ghcr.io/tuneloop/harness:abc"]
+    assert fake.timeouts[-1] >= 900, "a pull reads for as long as it downloads, not a control call's minute"
+
+
+def test_a_pull_that_fails_says_why(provider, fake):
+    fake.pull_error = docker.errors.NotFound("manifest unknown")
+    with pytest.raises(SandboxError, match="manifest unknown"):
+        provider.pull("ghcr.io/tuneloop/harness:abc")
+    fake.down = True
+    with pytest.raises(SandboxError, match="could not pull"):
+        provider.pull("ghcr.io/tuneloop/harness:abc")
+
+
 def test_check_does_not_wait_long(provider, fake):
     provider.check()
     assert fake.timeouts == [5]
@@ -380,6 +404,19 @@ def test_round_trip_on_a_real_daemon(real):
         if again:
             again.close()
             docker.from_env().images.remove(image, force=True)
+
+
+@pytest.mark.docker
+def test_a_pulled_image_mounts_by_the_reference_its_pull_answers_on_a_real_daemon(real):
+    """As the published harness image is (`harness_image.ensure`)."""
+    ref = real.pull("debian:bookworm-slim")
+    sb = real.start(
+        "debian:bookworm-slim", limits=Limits(cpu=1, memory_mb=512, timeout_s=300), mounts={"/opt/pulled": ref}
+    )
+    try:
+        assert sb.exec("test -s /opt/pulled/etc/debian_version", timeout=10).code == 0
+    finally:
+        sb.close()
 
 
 @pytest.mark.docker

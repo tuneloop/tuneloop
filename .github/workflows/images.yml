@@ -1,0 +1,124 @@
+name: Images
+
+# Publishes every image a pin in this checkout names that the registry doesn't
+# have yet (scripts/images.py says which and why), for linux/amd64 and
+# linux/arm64, each built on a runner of its own architecture: the router's
+# Rust build under emulation would take hours. A tag is never pushed twice, so
+# a run with nothing new to publish builds nothing.
+#
+#   router, control-plane, mining   docker-compose.yml's version: private
+#   sandbox                         DEFAULT_BASE_IMAGE: public
+#   harness                         harness_image.published(): public
+#
+# A pull request runs the plan alone: its pins agree, and its sandbox number
+# is still its Dockerfile's. Pushes publish; `local-import-conform` is the
+# long-lived branch that compose lives on until it reaches main.
+#
+# Once per package, by an owner of the organization (Package settings):
+#   - a package this workflow creates starts private: make sandbox and harness
+#     public there;
+#   - sandbox was first pushed by hand, so this repository needs Write under
+#     "Manage Actions access" before it can push a new number.
+
+on:
+  push:
+    branches: [main, local-import-conform]
+    paths:
+      - docker-compose.yml
+      - mining/src/tuneloop_mining/worker.py
+      - control-plane/packages/store/src/sandbox.ts
+      - mining/sandbox-image/**
+      - mining/src/tuneloop_mining/replay/harness*
+      - scripts/images.py
+      - .github/workflows/images.yml
+      - .github/workflows/image.yml
+  pull_request:
+    paths:
+      - docker-compose.yml
+      - mining/src/tuneloop_mining/worker.py
+      - control-plane/packages/store/src/sandbox.ts
+      - mining/sandbox-image/**
+      - mining/src/tuneloop_mining/replay/harness*
+      - scripts/images.py
+      - .github/workflows/images.yml
+      - .github/workflows/image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One publish at a time, so two pushes can't both find a tag missing and push
+# it twice. A pull request's plan is its own, and a newer push cancels it.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('images-{0}', github.ref) || 'images-publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      router: ${{ steps.plan.outputs.router }}
+      mining: ${{ steps.plan.outputs.mining }}
+      rest: ${{ steps.plan.outputs.rest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # For the harness image's name and build arguments, read from mining's own code.
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: 0.8.4
+          enable-cache: true
+          cache-dependency-glob: mining/uv.lock
+      - id: plan
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/images.py plan >> "$GITHUB_OUTPUT"
+
+  router:
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.router != '[]'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.router) }}
+    uses: ./.github/workflows/image.yml
+    with:
+      image: ${{ toJSON(matrix.image) }}
+
+  rest:
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.rest != '[]'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.rest) }}
+    uses: ./.github/workflows/image.yml
+    with:
+      image: ${{ toJSON(matrix.image) }}
+
+  # On the router of the same version, published by the job before or already.
+  mining:
+    needs: [plan, router]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.mining != '[]'
+      && (needs.router.result == 'success' || needs.router.result == 'skipped') }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.mining) }}
+    uses: ./.github/workflows/image.yml
+    with:
+      image: ${{ toJSON(matrix.image) }}

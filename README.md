@@ -21,19 +21,40 @@ gateway and its migrations, the session rebuilder, the control plane and its
 migrations, and the mining and replay workers. Sandboxes are containers on
 this machine's own Docker.
 
-You need Docker with Compose 2.17 or later, given 8 GB of memory or more
+You need Docker with Compose, given 8 GB of memory or more
 (Docker Desktop: Settings → Resources): each sandbox runs a repo's
 dependency installs, or a coding agent. To import sessions you also need
 Node 22 or later on this machine.
 
+The images are published to GitHub's registry and, until this repository is
+public, private: sign in to it once, with a token that can read packages.
+
 ```sh
-echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # once, and keep it
-docker compose up --build -d
+gh auth refresh -h github.com -s read:packages
+gh auth token | docker login ghcr.io -u <your GitHub login> --password-stdin
 ```
 
-The first build takes a while: it compiles the gateway in release mode and
-pulls a few base images. `TUNELOOP_CONFIG_KEY` seals every credential you
-enter, so a new key means entering them again.
+Then:
+
+```sh
+echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # once, and keep it
+docker compose up -d
+```
+
+That pulls the images of the version `docker-compose.yml` names, about 2 GB.
+The image sandboxes start from (about 1.8 GB) and the harnesses (about
+1.4 GB) are public, and are pulled when the first session is prepped and the
+first study starts. `TUNELOOP_CONFIG_KEY` seals every credential you enter,
+so a new key means entering them again.
+
+To run this checkout's own code instead, when you are working on it or its
+version isn't published, build every image from source (Compose 2.17 or
+later; about 14 minutes the first time, most of it the gateway's Rust
+build):
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.build.yml up --build -d
+```
 
 Then open <http://localhost:4400> and go through the UI in this order:
 

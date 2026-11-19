@@ -47,9 +47,9 @@ harness image ──────────────────────
 
 | Image | Built from | Holds | Built when | Keyed on |
 |---|---|---|---|---|
-| **Base** (`ghcr.io/tuneloop/sandbox:<n>`, or the organization's own) | `node:22-bookworm` | the OS, git, python3, zsh, faketime, uv, corepack, rustup with no toolchain | at our release; compose builds it locally | its tag |
+| **Base** (`ghcr.io/tuneloop/sandbox:<n>`, or the organization's own) | `node:22-bookworm` | the OS, git, python3, zsh, faketime, uv, corepack, rustup with no toolchain | by CI, public, for amd64 and arm64, once `<n>` is new (AL-280); `docker-compose.build.yml` builds it locally | its tag |
 | **Org image** (AL-283) | the base | the recipe's `Dockerfile`: every toolchain the repos ask for, side by side (Rust 1.98, Go 1.24, Node 20 and 22, bun, Python 3.12), system packages (`protoc`), caches warmed from each default branch's lockfile. No checkouts | when the organization's repos change, or its recipe does ([When](#when-the-org-image-is-built)) | the base's reference and the recipe version |
-| **Harness image** (AL-284) | `replay/harness.Dockerfile` | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | once per organization, provider and bundle of harness versions, when a study starts | the bundle (`harness_image.bundle()`) |
+| **Harness image** (AL-284) | `replay/harness.Dockerfile` | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | by CI, public, once per bundle (AL-288); pulled, or built when the pull fails, once per organization, provider and bundle, when a study starts | the bundle (`harness_image.bundle()`) |
 | **Session snapshot** (today's) | the org image | the session's checkouts at its start, history as it stood then, and each repo's install script run at that commit: `node_modules`, `.venv`, the cargo and Go downloads, a toolchain the org image lacks | in a study's prep, once per session | the org image's reference, the checkouts and commits, the install scripts |
 
 Not images: a **run's sandbox** starts from the session snapshot with the
@@ -272,12 +272,22 @@ versions (`replay/harness_image.py`):
   opencode with ripgrep, pi; the versions in `replay/harness.py`, the latest of
   each on 2026-11-18), and a wrapper per command (`bin/`) that runs it on that
   Node, plus `rg`.
-- **Built from `replay/harness.Dockerfile`** by the organization's provider
-  (`Provider.build`), the versions passed as build arguments, with no build
-  context. Not published by us: a Modal organization's image has to be in its
-  own workspace anyway, so every provider builds its own. Its last stage is the
-  folder alone, so mounting the whole image gives `/opt/tuneloop`.
-- **Built when a study starts** (`harness_image.prebuild`): a thread of the
+- **Built from `replay/harness.Dockerfile`**, the versions passed as build
+  arguments, with no build context. Its last stage is the folder alone, so
+  mounting the whole image gives `/opt/tuneloop`.
+- **Published (AL-288)** by CI (`.github/workflows/images.yml`), public, for
+  linux/amd64 and linux/arm64, as `ghcr.io/tuneloop/harness:<tag>`, the tag
+  the first 12 hex digits of the bundle's sha256 (`harness_image.published()`).
+  A Docker organization pulls it (`DockerProvider.pull`) and builds it with its
+  provider (`Provider.build`) only when the pull fails: offline, or pins nobody
+  has published, as on a change not yet merged. So the build is off the first
+  study's path (4m13s in the 2026-11-18 run, holding the engine's save lock),
+  and every install on the same pins runs the same bytes: a build resolves each
+  harness's own dependencies on the day it runs, since `npm install -g
+  <pkg>@<version>` pins only the top package. A Modal organization still
+  builds its own, in its own workspace: whether an `Image.from_registry` image
+  mounts with `Sandbox.mount_image` is unchecked.
+- **Made when a study starts** (`harness_image.prebuild`): a thread of the
   replay worker's own looks every 30 s for organizations with a study that is
   picking or prepping its sessions and no image of the current bundle, and
   builds theirs, so it is ready by the time the sessions are prepped (their

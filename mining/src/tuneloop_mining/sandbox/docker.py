@@ -7,7 +7,7 @@ A sandbox is a container idling in `sleep`, with no network unless asked
 `auto_remove`, so when the sleep ends the container is gone even if nobody
 closed it. A snapshot is `docker commit`, and its reference is the image id.
 An image mounted into it (`mounts`) is Docker's own image mount, read-only
-(Docker 28 and later).
+(Docker 28 and later): one this provider built, or pulled (`pull`).
 
 A build is BuildKit's (`docker buildx build`, so the Docker CLI with buildx
 must be installed), on the engine's own builder, its reference the image id.
@@ -71,8 +71,9 @@ import docker.errors
 from . import deadline
 from .base import KIND, Built, Exec, Limits, SandboxError
 
-CONTROL_TIMEOUT = 60  # everything but exec, commit and build
+CONTROL_TIMEOUT = 60  # everything but exec, commit, build and pull
 COMMIT_TIMEOUT = 1800  # writing a large container's layer
+PULL_TIMEOUT = 3600  # a large image over a slow link
 BUILD_LOG = 8  # the lines of a failed build's log its error keeps
 CHECK_TIMEOUT = 5
 GRACE = 60  # beyond a command's own deadline, for the reply to arrive
@@ -215,6 +216,15 @@ class DockerProvider:
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker could not name the image it built: {e}") from e
         return Built(image_id, log)
+
+    def pull(self, ref: str, *, timeout: int = PULL_TIMEOUT) -> str:
+        """Registry image `ref` fetched onto this engine, for its own platform; the image's id. A pull saves no
+        image of ours, so it holds no lock."""
+        try:
+            with closing(self._connect(timeout)) as client:
+                return client.images.pull(ref).id
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker could not pull {ref}: {e}") from e
 
     def check(self) -> None:
         try:

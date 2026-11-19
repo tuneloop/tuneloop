@@ -24,7 +24,7 @@ from tuneloop_mining.messages import Declined, Reply
 from tuneloop_mining.replay import attachments, db, harness, harness_image, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import task as task_mod
-from tuneloop_mining.sandbox.base import Built, Exec, Recorded
+from tuneloop_mining.sandbox.base import Built, Exec, Recorded, SandboxError
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -133,6 +133,9 @@ class Provider:
 
     def __init__(self, test):
         self.test, self.started, self.mounts, self.builds = test, [], [], []
+
+    def pull(self, ref, *, timeout=3600):
+        raise SandboxError(f"{ref}: manifest unknown")  # not published: the harness image is built
 
     def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
         self.builds.append((dockerfile, args, labels))

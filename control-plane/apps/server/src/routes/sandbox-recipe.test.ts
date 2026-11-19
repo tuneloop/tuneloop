@@ -39,7 +39,7 @@ async function version(orgId: string, v: number, fields: Record<string, unknown>
     written_by: 'agent',
     notes: { 'acme/web': { status: 'done', note: 'Node 22 from .nvmrc' } },
     provider: 'docker',
-    base_image: 'ghcr.io/tuneloop/sandbox:1',
+    base_image: 'ghcr.io/tuneloop/sandbox:2',
     status: 'ready',
     image_ref: `sha256:v${v}`,
     checks: { 'acme/web': { ok: true, log: 'added 9 packages' } },
@@ -107,7 +107,7 @@ describe('reading', () => {
       notes: null,
     })
     const body = (await shown(owner)).json()
-    expect(body.current).toMatchObject({ version: 1, status: 'ready', baseImage: 'ghcr.io/tuneloop/sandbox:1' })
+    expect(body.current).toMatchObject({ version: 1, status: 'ready', baseImage: 'ghcr.io/tuneloop/sandbox:2' })
     expect(body.latest).toMatchObject({
       version: 2,
       status: 'failed',
@@ -171,7 +171,7 @@ describe('saving an edit', () => {
       written_by: admin.userId,
       round: null,
       provider: 'docker',
-      base_image: 'ghcr.io/tuneloop/sandbox:1',
+      base_image: 'ghcr.io/tuneloop/sandbox:2',
       read_at: { 'acme/web': COMMIT },
       installs: { 'acme/web': 'n auto\npnpm install\n' },
     })

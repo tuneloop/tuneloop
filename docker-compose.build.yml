@@ -1,0 +1,74 @@
+# Every image built from this checkout, in place of the published ones that
+# docker-compose.yml pulls. For working on the code, or a checkout whose
+# version isn't published:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up --build -d
+#
+# or `COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml` in `.env`, so
+# every `docker compose` in this checkout uses both. The first build takes
+# about 14 minutes on an M-series Mac, most of it the router's Rust build.
+# Needs Compose 2.17 or later, for the mining image's `service:` build context.
+#
+# The images are named `tuneloop-*:local`, never the published names: a later
+# `docker compose up -d` without this file pulls the release, rather than
+# running a local build under the release's name.
+#
+# Each image is built by one service and only named by the others that run
+# it, with `pull_policy: never` so Compose doesn't look for it in a registry.
+# Services that build the same tag race to save it at the end, and on
+# Docker's containerd image store the losers fail with `already exists`.
+
+services:
+  migrate:
+    image: tuneloop-router:local
+    pull_policy: never
+
+  gateway:
+    image: tuneloop-router:local
+    # The gateway, and the `router` CLI beside it.
+    build: .
+
+  sessions:
+    image: tuneloop-router:local
+    pull_policy: never
+
+  control-plane-migrate:
+    image: tuneloop-control-plane:local
+    pull_policy: never
+
+  control-plane:
+    image: tuneloop-control-plane:local
+    build: control-plane
+    environment:
+      SANDBOX_BASE_IMAGE: tuneloop-sandbox:local
+
+  # The image every sandbox starts from, built for this machine's own
+  # architecture. Nothing runs from this service; it is here so `up --build`
+  # builds the image.
+  sandbox-image:
+    image: tuneloop-sandbox:local
+    build: mining/sandbox-image
+    entrypoint: ["true"]
+    restart: "no"
+
+  mining:
+    image: tuneloop-mining:local
+    build:
+      context: mining
+      # The `router` binary comes from the gateway's image, built above.
+      args:
+        ROUTER_IMAGE: tuneloop-router
+      additional_contexts:
+        tuneloop-router: service:gateway
+    environment:
+      SANDBOX_BASE_IMAGE: tuneloop-sandbox:local
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+
+  replay:
+    image: tuneloop-mining:local
+    pull_policy: never
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully

@@ -3,6 +3,7 @@ organization, provider and bundle of versions from `replay/harness.Dockerfile`, 
 sandbox that runs one. The claims against a real Postgres: TUNELOOP_TEST_DATABASE_URL, a throwaway schema per
 test with the gateway's migrations applied."""
 
+import hashlib
 import re
 
 import pytest
@@ -15,14 +16,23 @@ db_only = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not 
 
 
 class Provider:
-    """Builds and starts on record: each build its Dockerfile, args and labels; each start its image, network and
-    mounts, and the sandbox it handed out."""
+    """Pulls, builds and starts on record: each pull its reference; each build its Dockerfile, args and labels; each
+    start its image, network and mounts, and the sandbox it handed out. Nothing is published unless `fail_pull` is
+    None, so a pull fails and the image is built."""
 
     name = "docker"
 
-    def __init__(self, fail_build: str | None = None, link: Exec | None = None):
-        self.fail_build, self.link = fail_build, link or Exec(0, "", "")
-        self.builds, self.started = [], []
+    def __init__(
+        self, fail_build: str | None = None, link: Exec | None = None, fail_pull: str | None = "manifest unknown"
+    ):
+        self.fail_build, self.link, self.fail_pull = fail_build, link or Exec(0, "", ""), fail_pull
+        self.builds, self.started, self.pulls = [], [], []
+
+    def pull(self, ref, *, timeout=3600):
+        self.pulls.append(ref)
+        if self.fail_pull:
+            raise SandboxError(self.fail_pull)
+        return f"sha256:pulled-{len(self.pulls)}"
 
     def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
         self.builds.append((dockerfile, args, labels))
@@ -69,6 +79,40 @@ def test_the_bundle_names_every_version_and_the_dockerfile_itself():
     ):
         assert part in b.split(","), (part, b)
     assert re.search(r"(^|,)dockerfile=[0-9a-f]{12}(,|$)", b), b
+
+
+def test_the_published_image_is_named_by_its_bundle():
+    """Published from CI for every bundle (.github/workflows/images.yml), so two installs on the same pins run the
+    same bytes; a new version, or a changed Dockerfile, is a new tag."""
+    tag = hashlib.sha256(harness_image.bundle().encode()).hexdigest()[:12]
+    assert harness_image.published() == f"ghcr.io/tuneloop/harness:{tag}"
+
+
+@db_only
+def test_a_docker_organization_pulls_the_published_image_and_builds_none(conn):  # noqa: F811
+    p = Provider(fail_pull=None)
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:pulled-1")
+    assert p.pulls == [harness_image.published()] and p.builds == []
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:pulled-1"), "pulled once"
+    assert len(p.pulls) == 1
+
+
+@db_only
+def test_an_image_that_wont_pull_is_built(conn, capsys):  # noqa: F811
+    """Offline, or pins no one has published (a fork's, or a change not yet merged)."""
+    p = Provider(fail_pull="manifest unknown")
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:harness-1")
+    assert p.pulls == [harness_image.published()] and len(p.builds) == 1
+    assert "manifest unknown" in capsys.readouterr().out, "says why it builds"
+
+
+@db_only
+def test_a_modal_organization_builds_without_a_pull(conn):  # noqa: F811
+    """Whether Modal mounts an image from a registry is unchecked (AL-288)."""
+    p = Provider(fail_pull=None)
+    p.name = "modal"
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:harness-1")
+    assert p.pulls == []
 
 
 @db_only

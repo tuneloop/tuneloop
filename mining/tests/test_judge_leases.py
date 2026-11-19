@@ -45,6 +45,9 @@ def test_a_slow_harness_image_start_and_preparation_keep_the_comparison_owned(co
         class SlowProvider:
             name = provider.name
 
+            def pull(self, *args, **kwargs):
+                return provider.pull(*args, **kwargs)
+
             def build(self, *args, **kwargs):
                 return provider.build(*args, **kwargs)
 
@@ -105,6 +108,9 @@ def test_a_reclaimed_attempt_never_calls_the_judge_or_overwrites_the_new_owner(c
 
             class LostProvider:
                 name = provider.name
+
+                def pull(self, *args, **kwargs):
+                    return provider.pull(*args, **kwargs)
 
                 def build(self, *args, **kwargs):
                     return provider.build(*args, **kwargs)
