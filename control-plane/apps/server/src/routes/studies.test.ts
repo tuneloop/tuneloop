@@ -12,7 +12,7 @@
  * the organization's own studies are seen.
  */
 import { gzipSync } from 'node:zlib'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { publishSnapshot } from '@tuneloop/cp-store'
 import {
   as,
@@ -1212,6 +1212,66 @@ describe("a kept session's reference", () => {
       expect((await as(h.app, member, { method: 'GET', url })).statusCode).toBe(403)
     }
     expect(blobs.asked.length).toBe(asked)
+  })
+})
+
+describe("a study's first step: its repos' sandbox images (AL-289)", () => {
+  let id: string
+  const image = async () => (await read(owner, id)).json().study.image
+
+  beforeAll(async () => {
+    resetValidator()
+    id = (await create(owner, { ...PLANNING, label: 'imaged' })).json().study.id
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at, repo)
+       VALUES ($1, $2, 's-img-1', true, 5, 2, now(), 'acme/app'), ($1, $2, 's-img-2', true, 5, 2, now(), 'acme/web')`,
+      [owner.orgId, id],
+    )
+  })
+
+  afterEach(async () => {
+    await h.db.run(`DELETE FROM recipe_requests WHERE org_id = $1`, [owner.orgId])
+    await h.db.run(`DELETE FROM sandbox_recipes WHERE org_id = $1`, [owner.orgId])
+    await h.db.run(`DELETE FROM session_prep WHERE org_id = $1 AND session_id LIKE 's-img-%'`, [owner.orgId])
+  })
+
+  const request = (repos: string[], status: string, error: string | null = null) =>
+    h.db.run(`INSERT INTO recipe_requests (org_id, reason, repos, status, error) VALUES ($1, 'study', $2, $3, $4)`, [
+      owner.orgId,
+      JSON.stringify(repos),
+      status,
+      error,
+    ])
+  const version = (repo: string, status: string) =>
+    h.db.run(
+      `INSERT INTO sandbox_recipes (org_id, repo, version, dockerfile, install, read_at, written_by, provider,
+                                    base_image, status)
+       VALUES ($1, $2, 1, 'ARG BASE\nFROM \${BASE}\n', '', $3, 'agent', 'docker', 'base:1', $4)`,
+      [owner.orgId, repo, 'a'.repeat(40), status],
+    )
+
+  it('says which repos the recipe agent is writing for, then which images are being built', async () => {
+    expect(await image(), 'nothing asked for: nothing to say').toBeNull()
+    await request(['acme/app'], 'running')
+    expect(await image()).toEqual({ state: 'writing', repos: ['acme/app'] })
+    await h.db.run(`UPDATE recipe_requests SET status = 'done' WHERE org_id = $1`, [owner.orgId])
+    await version('acme/app', 'running')
+    expect(await image()).toEqual({ state: 'building', repos: ['acme/app'] })
+    await h.db.run(`UPDATE sandbox_recipes SET status = 'ready' WHERE org_id = $1`, [owner.orgId])
+    expect(await image(), 'built: the sessions are prepped on it').toBeNull()
+  })
+
+  it('says which repos were asked for and never built: their sessions use the default image', async () => {
+    await request(['acme/web'], 'failed', 'the agent gave no answer')
+    expect(await image()).toEqual({ state: 'failed', repos: ['acme/web'] })
+  })
+
+  it('says nothing of the image of a repo whose sessions are prepped', async () => {
+    await request(['acme/app'], 'running')
+    await h.db.run(`INSERT INTO session_prep (org_id, session_id, version, status) VALUES ($1, 's-img-1', 9, 'ok')`, [
+      owner.orgId,
+    ])
+    expect(await image()).toBeNull()
   })
 })
 

@@ -931,17 +931,17 @@ def test_a_session_that_worked_in_a_sibling_worktree_of_its_repo_has_it_everywhe
     assert not any(f["kind"] == "unmirrored_repo" for f in reference["flags"])
 
 
-def with_recipe(conn, status, image_ref=None, installs=None):
-    """A version of the organization's sandbox recipe for its provider and the base image (AL-283)."""
+def with_recipe(conn, status, image_ref=None, repo="acme/router", install="make deps\n"):
+    """A version of a repo's sandbox recipe for the organization's provider and the base image (AL-289)."""
     from tuneloop_mining import recipe
 
     v = recipe.save(
-        conn, "o1", dockerfile="ARG BASE\nFROM ${BASE}\n", installs=installs or {"acme/router": "make deps\n"},
-        read_at={"acme/router": "c" * 40}, written_by="agent", provider="docker", base_image="base:1",
+        conn, "o1", repo, dockerfile="ARG BASE\nFROM ${BASE}\n", install=install, read_at="c" * 40,
+        written_by="agent", provider="docker", base_image="base:1",
     )  # fmt: skip
     conn.execute(
-        "update sandbox_recipes set status = %s, image_ref = %s where org_id = 'o1' and version = %s",
-        (status, image_ref, v),
+        "update sandbox_recipes set status = %s, image_ref = %s where org_id = 'o1' and repo = %s and version = %s",
+        (status, image_ref, repo, v),
     )
     return v
 
@@ -956,10 +956,11 @@ class Starting(Provider):
         return super().start(image, network=network)
 
 
-def test_a_session_snapshot_starts_from_the_organizations_image_and_runs_its_repos_script(conn, mirrors, tmp_path):  # noqa: F811
+def test_a_session_snapshot_starts_from_its_repos_image_and_runs_its_script(conn, mirrors, tmp_path):  # noqa: F811
     root, commit = mirrors
     kept_in_a_study(conn, commit, talked(commit))
-    with_recipe(conn, "ready", "sha256:org-image")
+    with_recipe(conn, "ready", "sha256:router-image")
+    with_recipe(conn, "ready", "sha256:other-image", repo="acme/other", install="go mod download\n")
     box, started = Recorded(), []
     Starting.started = started
     job = study_db.claim_prep(conn, prep.VERSION)
@@ -969,7 +970,7 @@ def test_a_session_snapshot_starts_from_the_organizations_image_and_runs_its_rep
         provider_of=lambda setup, key: Starting(box), model_of=lambda s, k, st: ScriptedModel(NO_DECISIONS),
     )  # fmt: skip
     assert "ok" in line, line
-    assert started[0] == "sha256:org-image", "the session snapshot is made on the organization's image"
+    assert started[0] == "sha256:router-image", "the session snapshot is made on its repo's image, not another repo's"
     script = next(c for c in box.commands if "git tag -f start" in c)
     assert "make deps" in script and "npm" not in script, "the recipe's script for its repo, not the rules"
     keyed = conn.execute("select key from tr_session_snapshots").fetchone()[0]
@@ -991,9 +992,9 @@ def _start_of(conn, root, commit):
     return start, image.tips_at(start.mirror, started)
 
 
-def test_a_prep_never_waits_for_a_version_being_built(conn, mirrors, tmp_path):  # noqa: F811
-    """The user's call (2026-11-18): nothing on a study's path waits for the sandbox recipe. A prep goes ahead on the
-    last ready version, or on the base image with the rules, while a newer one is built."""
+def test_a_prep_made_while_a_version_is_built_uses_the_last_one_built_or_the_rules(conn, mirrors, tmp_path):  # noqa: F811
+    """A prep claimed while its repo's recipe is being built (one kept before 066, with no repo to wait on:
+    `study_db.claim_prep`) goes ahead on the last version built, or on the base image with the rules."""
     root, commit = mirrors
     kept_in_a_study(conn, commit, talked(commit))
     with_recipe(conn, "running")

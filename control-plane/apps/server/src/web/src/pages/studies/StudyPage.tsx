@@ -33,6 +33,7 @@ import {
   transient,
 } from '../benchmarks/parts'
 import {
+  ImageStep,
   Fact,
   PrepProgress,
   RunProgress,
@@ -255,6 +256,8 @@ export function StudyPage({
           </table>
         </TableCard>
       </Section>
+
+      {study.image ? <ImageStep image={study.image} /> : null}
 
       <Section
         title="Sessions"

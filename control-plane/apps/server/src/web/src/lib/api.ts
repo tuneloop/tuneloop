@@ -896,7 +896,7 @@ export const sandbox = {
 }
 
 // ---- Sandbox recipe ---------------------------------------------------------
-// The server's `packages/store/src/recipe.ts` (docs/sandbox-images.md, AL-283).
+// The server's `packages/store/src/recipe.ts` (docs/sandbox-images.md, AL-289): a recipe per repo.
 
 export type RecipeStatus = 'queued' | 'running' | 'ready' | 'failed'
 
@@ -905,9 +905,8 @@ export interface RecipeVersion {
   status: RecipeStatus
   writtenBy: { agent: boolean; name: string | null }
   dockerfile: string
-  installs: Record<string, string>
-  notes: Record<string, { status: 'done' | 'blocked'; note: string }> | null
-  checks: Record<string, { ok: boolean; log: string }> | null
+  install: string
+  note: { status: 'done' | 'blocked'; note: string } | null
   error: string | null
   provider: string
   baseImage: string
@@ -916,7 +915,8 @@ export interface RecipeVersion {
   finishedAt: string | null
 }
 
-export interface RecipeShown {
+export interface RepoRecipe {
+  repo: string
   current: RecipeVersion | null
   latest: RecipeVersion | null
   versions: {
@@ -927,21 +927,24 @@ export interface RecipeShown {
     createdAt: string
     finishedAt: string | null
   }[]
-  asking: {
-    reason: 'repos' | 'failed' | 'asked'
-    status: 'queued' | 'running'
-    repos: string[]
-    createdAt: string
-  } | null
+  asking: { reason: 'study' | 'failed' | 'asked'; status: 'queued' | 'running'; createdAt: string } | null
+  /** Why the last request for it wrote it no version, when none came since. */
+  unwritten: string | null
+  /** From its session snapshots since its current version was built. */
+  failedSteps: { sessionId: string; step: string; at: string }[]
+}
+
+export interface RecipeShown {
+  repos: RepoRecipe[]
 }
 
 export const sandboxRecipe = {
   get: () => api.get<RecipeShown>('/api/sandbox/recipe'),
-  /** A new version, queued to build. */
-  save: (input: { dockerfile: string; installs: Record<string, string> }) =>
+  /** A new version of the repo's recipe, queued to build. */
+  save: (input: { repo: string; dockerfile: string; install: string }) =>
     api.post<RecipeShown>('/api/sandbox/recipe', input),
-  /** Ask the recipe agent to write it again, from the start. */
-  again: () => api.post<RecipeShown>('/api/sandbox/recipe/again'),
+  /** Ask the recipe agent to write the repo again, from the start. */
+  again: (repo: string) => api.post<RecipeShown>('/api/sandbox/recipe/again', { repo }),
 }
 
 // ---- Studies ----------------------------------------------------------------
@@ -1192,6 +1195,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
     ratings: Record<string, Record<string, Record<string, SideRating>>>
     stats: StudyConfigStat[]
   }
+  /** Its first step, its repos' sandbox images (AL-289), while its sessions wait on it or when it came to nothing. */
+  image: { state: 'writing' | 'building' | 'failed'; repos: string[] } | null
 }
 
 export interface StudyOptions {

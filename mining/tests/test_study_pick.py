@@ -80,8 +80,8 @@ def no_count(org_id, session_id):
     raise AssertionError("a study with a draft reads its turns from labelling")
 
 
-def picked(conn, st, label, resolve, count=no_count):  # noqa: F811
-    return pick.pick_one(conn, st, label, resolve, count)
+def picked(conn, st, label, resolve, count=no_count, ask=None):  # noqa: F811
+    return pick.pick_one(conn, st, label, resolve, count, ask or (lambda org_id, repos: []))
 
 
 def counter(turns):
@@ -93,10 +93,13 @@ def counter(turns):
     return count
 
 
-def resolver(fails=()):
+def resolver(fails=(), repos=None):
+    """Each session's start placed in the repo `repos` names (else acme/app), or not, for those in `fails`."""
+
     def resolve(org_id, session_id):
         if session_id in fails:
             raise StartError(f"acme/app has no commit for {session_id}")
+        return (repos or {}).get(session_id, "acme/app")
 
     return resolve
 
@@ -403,3 +406,29 @@ def test_picking_again_queues_the_runs_of_a_config_added_since_and_runs_on(conn)
     runs = conn.execute("select config_id, status from study_runs order by config_id").fetchall()
     assert runs == [("std_1-b", "queued"), ("std_1-c", "queued"), ("std_1-h", "queued")]
     assert conn.execute("select status from studies").fetchone() == ("running",)
+
+
+def test_a_kept_session_keeps_its_repo_and_the_study_asks_for_its_repos_once_as_picking_ends(conn):  # noqa: F811
+    """AL-289: the study's first step. The repos its sessions start in are asked for together, before the pick
+    ends: a prep waits for the pick, then on what the request writes and builds (`recipe.BUSY`)."""
+    from test_study_db import prep_done
+
+    org(conn)
+    study(conn, wanted=5)
+    for s in ("s-a", "s-b", "s-c", "s-d"):
+        session(conn, "o1", s)
+    prep_done(conn, "o1", "s-d", version=prep.VERSION)  # another study's prep of it is made
+    label = Labeller({s: TOUCHED for s in ("s-a", "s-b", "s-c", "s-d")})
+    asked = []
+
+    def ask(org_id, repos):
+        status = conn.execute("select status from studies").fetchone()[0]
+        asked.append((org_id, repos, status))
+        return repos
+
+    repos = {"s-a": "acme/app", "s-b": "acme/web", "s-d": "acme/old"}
+    picked(conn, db.claim_study(conn), label, resolver(fails={"s-c"}, repos=repos), ask=ask)
+    rows = conn.execute("select session_id, repo from study_sessions order by session_id").fetchall()
+    assert rows == [("s-a", "acme/app"), ("s-b", "acme/web"), ("s-c", None), ("s-d", "acme/old")]
+    assert asked == [("o1", ["acme/app", "acme/web"], "selecting")], "once, for the sessions still to be prepped"
+    assert conn.execute("select status from studies").fetchone()[0] == "running"

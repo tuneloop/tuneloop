@@ -37,7 +37,6 @@ def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch
         worker, "prep_one", lambda *a: "session prep o1 s1: waiting (another worker is making its session's snapshot)"
     )
     monkeypatch.setattr(worker.study_db, "claim_title", lambda conn: None)
-    monkeypatch.setattr(worker.recipe, "claim", lambda conn: None)
     monkeypatch.setattr(worker.GitHub, "keep_synced", lambda self: None)
     monkeypatch.setattr(worker.recipe_job, "thread", lambda *a: SimpleNamespace(start=lambda: None))
     monkeypatch.setattr(worker.time, "sleep", sleep)
@@ -52,13 +51,13 @@ def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch
 def test_a_recipe_request_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch):
     """Its harness image building on another worker (2026-11-18: 21,295 claims in 3m46s)."""
     claims, released, sleeps = [], [], []
-    conn = SimpleNamespace(execute=lambda *a: SimpleNamespace(fetchall=lambda: []))  # no organization's repos due
+    conn = SimpleNamespace()
 
     def claim(conn):
         claims.append(1)
         if len(claims) > CAP:
             raise Stop
-        return recipe_job.Request("o1", 1, "repos", ["acme/api"], 1, None, None, 1)
+        return recipe_job.Request("o1", 1, "study", ["acme/api"], 1, None, None, 1)
 
     def sleep(s):
         sleeps.append(s)
@@ -67,6 +66,7 @@ def test_a_recipe_request_handed_back_to_wait_is_looked_at_again_after_a_pause(m
 
     monkeypatch.setattr(recipe_job.mining_db, "connect", lambda url: conn)
     monkeypatch.setattr(recipe_job, "claim", claim)
+    monkeypatch.setattr(recipe_job.recipe, "claim", lambda conn: None)  # no version to build
     monkeypatch.setattr(recipe_job.mining_db, "setup", lambda c, org: SimpleNamespace(mining_model="m", mining_key="k"))
     monkeypatch.setattr(worker, "provider_for_setup", lambda setup, key: SimpleNamespace(name="docker"))
     monkeypatch.setattr(recipe_job.harness_image, "ensure", lambda c, provider, org: ("wait", None))
