@@ -65,23 +65,29 @@ def writes(conn, org_id: str) -> bool:
     return bool(setup and setup.mining_model and setup.mining_key and setup.provider in harness_image.BUILDS)
 
 
-def _covered(conn, org_id: str) -> set[str]:
-    """The repos a request has asked for, or a version was saved for."""
+def _covered(conn, setup, base_image: str) -> set[str]:
+    """The repos with a version for the setup's provider and base image, whatever came of it, or that a request made
+    since the setup was last saved asked for: a version is built for one provider and base image, and a request was
+    made for the setup as it was then."""
     rows = conn.execute(
-        "select jsonb_array_elements_text(repos) from recipe_requests where org_id = %(o)s "
-        "union select repo from sandbox_recipes where org_id = %(o)s",
-        {"o": org_id},
+        "select jsonb_array_elements_text(q.repos) from recipe_requests q join org_sandbox o on o.org_id = q.org_id "
+        "where q.org_id = %(o)s and q.created_at >= o.updated_at "
+        "union select repo from sandbox_recipes where org_id = %(o)s and provider = %(p)s and base_image = %(b)s",
+        {"o": setup.org_id, "p": setup.provider, "b": base_image},
     ).fetchall()
     return {r for (r,) in rows}
 
 
-def for_study(conn, org_id: str, repos: list[str]) -> list[str]:
+def for_study(conn, org_id: str, repos: list[str], default_base: str) -> list[str]:
     """Ask for those of a study's repos that have no recipe, together; the repos asked for. A repo asked for before,
-    whatever came of it, isn't asked for again: a person writes it again from the Session Replay page."""
-    missing = sorted(set(repos) - _covered(conn, org_id))
-    if not missing or not writes(conn, org_id):
+    whatever came of it, isn't asked for again until the setup is saved: a person writes it again from the Session
+    Replay page. `default_base`: the deployment's base image, for an organization that names none."""
+    if not repos or not writes(conn, org_id):
         return []
-    request(conn, org_id, "study", missing)
+    setup = mining_db.setup(conn, org_id)
+    missing = sorted(set(repos) - _covered(conn, setup, setup.base_image or default_base))
+    if missing:
+        request(conn, org_id, "study", missing)
     return missing
 
 

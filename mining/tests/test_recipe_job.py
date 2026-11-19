@@ -34,21 +34,35 @@ def test_a_study_asks_once_for_its_repos_that_have_no_recipe(conn):  # noqa: F81
     org(conn, "o1")
     writes(conn)
     save(conn, "acme/web")
-    assert recipe_job.for_study(conn, "o1", ["acme/web", "acme/api", "acme/api", "acme/cli"]) == [
+    assert recipe_job.for_study(conn, "o1", ["acme/web", "acme/api", "acme/api", "acme/cli"], "default:1") == [
         "acme/api",
         "acme/cli",
     ]
     rows = conn.execute("select reason, repos, round, status from recipe_requests").fetchall()
     assert rows == [("study", ["acme/api", "acme/cli"], 1, "queued")], "one request for the study's repos together"
-    assert recipe_job.for_study(conn, "o1", ["acme/api"]) == [], "a repo asked for once is not asked for again"
+    assert recipe_job.for_study(conn, "o1", ["acme/api"], "default:1") == [], "a repo asked for once isn't again"
     assert conn.execute("select count(*) from recipe_requests").fetchone()[0] == 1
+
+
+def test_a_setup_saved_with_another_base_image_has_its_repos_asked_for_again(conn):  # noqa: F811
+    """A version is built for one provider and base image, and a request was made for the setup as it was then."""
+    org(conn, "o1")
+    writes(conn)
+    save(conn, "acme/web")
+    assert recipe_job.for_study(conn, "o1", ["acme/web", "acme/api"], "default:1") == ["acme/api"]
+    conn.execute("update org_sandbox set base_image = 'ghcr.io/acme/dev:3', updated_at = now() + interval '1 second'")
+    assert recipe_job.for_study(conn, "o1", ["acme/web", "acme/api"], "default:1") == ["acme/api", "acme/web"]
+    conn.execute("update org_sandbox set base_image = null, updated_at = now() + interval '2 seconds'")
+    assert recipe_job.for_study(conn, "o1", ["acme/web"], "default:1") == ["acme/web"], "the deployment's base"
+    save(conn, "acme/web", base_image="default:1")
+    assert recipe_job.for_study(conn, "o1", ["acme/web"], "default:1") == []
 
 
 def test_an_organization_that_cant_run_the_agent_asks_nothing(conn):  # noqa: F811
     org(conn, "o1")  # no mining model
-    assert recipe_job.for_study(conn, "o1", ["acme/web"]) == []
+    assert recipe_job.for_study(conn, "o1", ["acme/web"], "default:1") == []
     writes(conn, provider="kubernetes")
-    assert recipe_job.for_study(conn, "o1", ["acme/web"]) == [], "Kubernetes builds no image"
+    assert recipe_job.for_study(conn, "o1", ["acme/web"], "default:1") == [], "Kubernetes builds no image"
     assert conn.execute("select count(*) from recipe_requests").fetchone()[0] == 0
 
 

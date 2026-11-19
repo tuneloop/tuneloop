@@ -552,7 +552,7 @@ def run(
             st = study_db.claim_study(conn)
             if st is not None:
                 resolve, count = start_resolver(conn, github, settings), turn_counter(conn)
-                ask = lambda org_id, repos: recipe_job.for_study(conn, org_id, repos)  # noqa: E731
+                ask = lambda org_id, repos: recipe_job.for_study(conn, org_id, repos, settings.base_image)  # noqa: E731
                 print(study_pick.pick_one(conn, st, label, resolve, count, ask), flush=True)
             prepping = study_db.claim_prep(conn, study_prep.VERSION) if settings.gateway_url else None
             waited = False
