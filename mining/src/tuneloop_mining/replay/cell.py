@@ -38,7 +38,7 @@ import requests
 from .. import db as mining_db
 from ..llm import Model, Unavailable
 from ..messages import Declined, ModelError
-from ..sandbox import Limits, Provider, SandboxError
+from ..sandbox import Limits, Provider, SandboxError, SandboxUnavailable
 from ..session import unix
 from . import (
     attachments,
@@ -392,13 +392,18 @@ def run(
         return Outcome("waiting", error="its harness image is being built")
     if state != "ok":
         return Outcome("error", error=f"its harness image could not be built: {ref}")
-    sb = harness_image.start(
-        provider,
-        snapshot["ref"],
-        ref,
-        limits=Limits(cpu=2, memory_mb=8192, timeout_s=limits.sandbox_s),
-        labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"},
-    )
+    # A sandbox provider that doesn't answer is its own failure, not the run's (AL-291): the run waits, to be made
+    # again from the start, and keeps nothing of this attempt.
+    try:
+        sb = harness_image.start(
+            provider,
+            snapshot["ref"],
+            ref,
+            limits=Limits(cpu=2, memory_mb=8192, timeout_s=limits.sandbox_s),
+            labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"},
+        )
+    except SandboxUnavailable as e:
+        return Outcome("waiting", error=f"{type(e).__name__}: {e}"[:500])
     out = Outcome("ok")
     candidate = Candidate(adapter.model_id(cell.model, listed), window)
     grader_id = harness.CLAUDE_CODE.model_id(grader_model, listed)  # the grader is always Claude Code
@@ -408,11 +413,14 @@ def run(
             ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade,
             sim_window, progress,
         )  # fmt: skip
+    except SandboxUnavailable as e:
+        out.status, out.error = "waiting", f"{type(e).__name__}: {e}"[:500]
     except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
         sb.close()
-    _outputs(ctx, cell, out, seen)
+    if out.status != "waiting":
+        _outputs(ctx, cell, out, seen)
     return out
 
 

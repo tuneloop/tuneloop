@@ -25,6 +25,7 @@ from . import recipe, recipe_agent
 from .mirror import Mirrors
 from .replay import harness, harness_image
 from .replay.loop import WAIT_S, WAITING
+from .sandbox import SandboxUnavailable
 
 ROUNDS = 2  # an agent's version and, after a failed build, one more (the user's call, 2026-11-19)
 LEASE_S = recipe.REQUEST_LEASE_S
@@ -223,6 +224,9 @@ def build_one(ctx: Context, r: recipe.Recipe) -> str:
             ctx.github.sync(r.org_id)
             mirrors = Mirrors(ctx.mirror_dir, r.org_id, ctx.github.token(r.org_id))
             outcome = recipe.build(ctx.provider_of(setup), r, mirrors.at(r.repo))
+        except SandboxUnavailable as e:  # the provider's failure, not the recipe's (AL-291): built again, not rewritten
+            recipe.release(conn, r)
+            return f"{name}: waiting ({type(e).__name__}: {e})"[:500]
         except Exception as e:  # a mirror that won't give the commit, the provider down: the version fails, said
             outcome = recipe.Outcome(None, f"{type(e).__name__}: {e}"[:2000])
         took = f" in {round(time.time() - t0)} s"
@@ -244,14 +248,16 @@ def work(ctx: Context) -> list[str]:
         lines.append(run_one(ctx, req))
     while (r := recipe.claim(ctx.conn)) is not None:
         lines.append(build_one(ctx, r))
+        if WAITING in lines[-1]:
+            break  # handed back: claimed again at once, it would meet the same busy provider
     return lines
 
 
 def keep_writing(settings, github, key, sleep=time.sleep) -> None:
     """Every EVERY_S: a pass (`work`), and the next at once while it found something. A request handed back to wait
-    for its harness image is looked at again after WAIT_S: at once, the pass would take it again as fast as the
-    database answers until the build ends. On a thread of its own; the database's failure, or a provider's, is said,
-    and the next pass tries again."""
+    for its harness image, or a version whose provider didn't answer, is looked at again after WAIT_S: at once, the
+    pass would take it again as fast as the database answers. On a thread of its own; the database's failure, or a
+    provider's, is said, and the next pass tries again."""
     from .replay.cell import gateway_listing
     from .worker import provider_for_setup
 

@@ -20,7 +20,7 @@ from test_snapshot import Scripted as ScriptedDriver
 from test_worker import KEY_HEX, GitHub, at, document, mirrors, requested, stored, with_mining_model  # noqa: F401
 from tuneloop_mining import worker
 from tuneloop_mining.blobs import LocalBlobs
-from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.sandbox.base import Exec, Recorded, SandboxUnavailable
 from tuneloop_mining.sealed import ConfigKey
 from tuneloop_mining.study import db as study_db
 from tuneloop_mining.study import prep
@@ -527,6 +527,30 @@ def test_a_prep_waiting_on_another_workers_session_snapshot_is_handed_back(conn,
     assert conn.execute("select status, attempts from session_prep").fetchall() == [("queued", 0)], (
         "still waiting, no attempt spent"
     )
+
+
+@pytest.mark.parametrize("busy", ["snapshot", "reference"])
+def test_a_prep_the_daemon_does_not_answer_is_handed_back(conn, mirrors, tmp_path, monkeypatch, busy):  # noqa: F811
+    """The provider's failure, not the prep's (AL-291): neither the prep nor its session's snapshot spends an attempt
+    on it, and the next claim makes it from the start."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    start = Provider.start
+
+    def unanswered(self, image, *, network=False, **kw):
+        if network == (busy == "snapshot"):  # the snapshot is made with network, the reference replayed without
+            raise SandboxUnavailable(f"docker did not answer the start of {image} within 600 s: Read timed out.")
+        return start(self, image, network=network, **kw)
+
+    monkeypatch.setattr(Provider, "start", unanswered)
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert worker.WAITING in line, line
+    assert conn.execute("select status, attempts from session_prep").fetchall() == [("queued", 0)]
+
+    monkeypatch.setattr(Provider, "start", start)
+    assert prep_one(conn, root, tmp_path, Recorded()) == "session prep o1 s1: ok"
+    assert conn.execute("select status, attempts from session_prep").fetchall() == [("ok", 1)]
+    assert conn.execute("select status, attempts from tr_session_snapshots").fetchall() == [("ok", 1)]
 
 
 def test_picking_resolves_a_sessions_start_against_the_mirror(conn, mirrors):  # noqa: F811

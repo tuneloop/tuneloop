@@ -9,6 +9,7 @@ import pytest
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
 from test_study_db import org
 from tuneloop_mining import recipe, recipe_agent, recipe_job
+from tuneloop_mining.sandbox import SandboxUnavailable
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
@@ -222,6 +223,25 @@ def test_an_agents_version_that_fails_its_build_goes_back_to_it_once(conn, tmp_p
     save(conn, "acme/web", written_by="u-1")
     recipe_job.build_one(context(conn, tmp_path), recipe.claim(conn))
     assert recipe_job.claim(conn) is None, "a person's version that fails is the person's to fix"
+
+
+def test_a_build_the_daemon_does_not_answer_is_built_again_not_rewritten(conn, tmp_path, monkeypatch):  # noqa: F811
+    """The provider's failure, not the recipe's (AL-291): the version is handed back to be built, its attempt not
+    spent, and the pass ends there, for the thread to look again after WAIT_S rather than at once."""
+    org(conn, "o1")
+    save(conn, "acme/web", round=1)
+
+    def busy(provider, r, mirror):
+        raise SandboxUnavailable("docker did not answer which engine it is within 600 s: Read timed out.")
+
+    monkeypatch.setattr(recipe, "build", busy)
+    lines = recipe_job.work(context(conn, tmp_path))
+    assert len(lines) == 1 and recipe_job.WAITING in lines[0], lines
+    assert conn.execute("select status, attempts, error from sandbox_recipes").fetchall() == [("queued", 0, None)]
+    assert recipe_job.claim(conn) is None, "nothing asked of the agent"
+
+    Builds(monkeypatch, recipe.Outcome("sha256:web-1"))
+    assert "acme/web v1: ready" in recipe_job.work(context(conn, tmp_path))[0]
 
 
 def test_a_failed_build_and_its_next_round_are_written_together(conn, tmp_path, monkeypatch):  # noqa: F811

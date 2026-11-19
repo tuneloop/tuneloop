@@ -171,6 +171,16 @@ def finish_session_snapshot(
     )
 
 
+def release_session_snapshot(conn: psycopg.Connection, org_id: str, key: str, why: str) -> None:
+    """Hand the making of a session snapshot back without spending an attempt: its provider didn't answer (AL-291).
+    The next claim takes it as it takes a failed one with attempts left."""
+    conn.execute(
+        "update tr_session_snapshots set status = 'failed', attempts = attempts - 1, claimed_at = null, reasons = %s "
+        "where org_id = %s and key = %s and status = 'running'",
+        (json.dumps([why]), org_id, key),
+    )
+
+
 # How long after a setup is saved before its Mining key is used: a key the
 # control plane minted reaches the gateway on its next reconcile pass, every 30s.
 SETTLE_S = 60

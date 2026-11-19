@@ -50,6 +50,7 @@ from .plan import anchored
 from .replay import stand_ins
 from .replay import task as replay_task
 from .replay.loop import WAIT_S, WAITING
+from .sandbox import SandboxUnavailable
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
 from .start import StartError, home_of, others, resolve
@@ -244,6 +245,9 @@ def _session_snapshot(
         ref, made = image.session_snapshot(
             provider, base, start, started, labels={"tuneloop.dev/org": org_id}, others=list(others), scripts=scripts
         )
+    except SandboxUnavailable as e:  # the provider's failure, not the snapshot's (AL-291)
+        db.release_session_snapshot(conn, org_id, key, f"{type(e).__name__}: {e}"[:500])
+        raise
     except Exception as e:
         db.finish_session_snapshot(
             conn,
@@ -323,6 +327,12 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         study_db.finish_prep(conn, job, status="failed", snapshot_key=None, sandbox=None, host=None, error=why[:500])
         return steps.failed(why)
 
+    def wait(e: SandboxUnavailable) -> str:
+        """The provider's failure, not the prep's (AL-291): handed back, to be made again from the start."""
+        why = f"{type(e).__name__}: {e}"[:500]
+        study_db.release_prep(conn, job, why)
+        return f"{name}: waiting ({why})"
+
     steps.step("snapshot")
     try:
         raw = db.document(conn, job.org_id, job.session_id)
@@ -373,6 +383,8 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
                 elsewhere.checkouts,
                 scripts,
             )
+        except SandboxUnavailable as e:
+            return wait(e)
         except Exception as e:
             return fail(f"its session's snapshot could not be made: {type(e).__name__}: {e}")
         if made == "waiting":
@@ -440,6 +452,8 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         return fail(f"its replay did not finish: {e}")
     except (SpanError, ModelError) as e:
         return fail(str(e))
+    except SandboxUnavailable as e:
+        return wait(e)
     except Exception as e:
         return fail(f"{type(e).__name__}: {e}")
     steps.done()
