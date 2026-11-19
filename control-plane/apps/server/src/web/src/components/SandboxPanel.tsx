@@ -23,6 +23,7 @@ import { ConfirmButton } from '@/components/ui/confirm-button'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
+import { countOnPick } from '@/components/sandbox-count'
 
 const NAMES: Record<SandboxProvider, string> = { kubernetes: 'Kubernetes', docker: 'Docker', modal: 'Modal' }
 
@@ -39,7 +40,7 @@ const when = (iso: string) =>
 
 export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChange: (next: SandboxShown) => void }) {
   const [editing, setEditing] = useState(false)
-  const { offered, defaultBaseImage, setup, miningModels } = shown
+  const { offered, defaultBaseImage, defaultMaxSandboxes, setup, miningModels } = shown
 
   if (!setup) {
     return (
@@ -55,6 +56,7 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
           <SandboxForm
             offered={offered}
             defaultBaseImage={defaultBaseImage}
+            defaultMaxSandboxes={defaultMaxSandboxes}
             miningModels={miningModels}
             setup={null}
             onSaved={onChange}
@@ -72,6 +74,7 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
           <SandboxForm
             offered={offered}
             defaultBaseImage={defaultBaseImage}
+            defaultMaxSandboxes={defaultMaxSandboxes}
             miningModels={miningModels}
             setup={setup}
             onSaved={(next) => {
@@ -207,6 +210,7 @@ function SandboxSummary({
 function SandboxForm({
   offered,
   defaultBaseImage,
+  defaultMaxSandboxes,
   miningModels,
   setup,
   onSaved,
@@ -214,6 +218,7 @@ function SandboxForm({
 }: {
   offered: SandboxProvider[]
   defaultBaseImage: string
+  defaultMaxSandboxes: Record<SandboxProvider, number>
   miningModels: string[]
   setup: SandboxSetup | null
   onSaved: (next: SandboxShown) => void
@@ -226,13 +231,17 @@ function SandboxForm({
   const [own, setOwn] = useState(Boolean(setup?.baseImage))
   const [baseImage, setBaseImage] = useState(setup?.baseImage ?? '')
   const [registrySecret, setRegistrySecret] = useState(setup?.modalRegistrySecret ?? '')
-  const [max, setMax] = useState(String(setup?.maxSandboxes ?? 4))
+  const [max, setMax] = useState(String(setup?.maxSandboxes ?? defaultMaxSandboxes[provider]))
   const [miningModel, setMiningModel] = useState(setup?.miningModel ?? miningModels[0] ?? '')
   const [judges, setJudges] = useState<string[]>(setup?.judges ?? [])
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
 
   const modal = provider === 'modal'
+  function pick(next: SandboxProvider) {
+    setMax(countOnPick(max, provider, next, defaultMaxSandboxes))
+    setProvider(next)
+  }
   /** A secret is stored for this token id: empty keeps it. A new id needs its own. */
   const keeps = Boolean(setup?.hasModalSecret && setup.modalTokenId === tokenId.trim())
 
@@ -266,7 +275,7 @@ function SandboxForm({
     <div className="flex flex-col gap-4">
       <Field label="Run sandboxes on" error={fieldError('provider')} hint={ABOUT[provider]}>
         <div>
-          <Seg options={offered.map((p) => ({ value: p, label: NAMES[p] }))} value={provider} onChange={setProvider} />
+          <Seg options={offered.map((p) => ({ value: p, label: NAMES[p] }))} value={provider} onChange={pick} />
         </div>
       </Field>
       {offered.length === 1 ? (

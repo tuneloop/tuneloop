@@ -867,6 +867,8 @@ export interface SandboxShown {
   offered: SandboxProvider[]
   /** The image sandboxes start from when an organization names none: ours, public, unless the deployment names another. */
   defaultBaseImage: string
+  /** Each provider's sandboxes at once when a save names no count: one on Docker, which is one machine. */
+  defaultMaxSandboxes: Record<SandboxProvider, number>
   setup: SandboxSetup | null
   /** The models mining may ask: the published configuration's, on credentials of its own. */
   miningModels: string[]
@@ -881,6 +883,7 @@ export interface SandboxInput {
   modalRegistrySecret?: string
   /** Left out, sandboxes start from the deployment's. */
   baseImage?: string
+  /** Left out, the provider's own (`defaultMaxSandboxes`). */
   maxSandboxes?: number
   /** One of `miningModels`. */
   miningModel: string

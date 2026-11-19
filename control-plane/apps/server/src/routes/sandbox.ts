@@ -4,7 +4,8 @@
  *
  * - `GET /api/sandbox`: what can be picked (the deployment's providers, then
  *   Modal, and the models mining may ask), the image sandboxes start from when
- *   an organization names none, and the setup chosen, if any. Never Modal's
+ *   an organization names none, each provider's sandboxes at once when a save
+ *   names no count (one on Docker), and the setup chosen, if any. Never Modal's
  *   secret or the Mining key, only whether one is stored.
  * - `PUT /api/sandbox`: choose, or change, the setup. Modal's secret is sealed
  *   under the organization; left out, the stored one is kept. Modal's registry
@@ -30,6 +31,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { MasterKey } from '@tuneloop/cp-config'
 import {
+  DEFAULT_MAX_SANDBOXES,
   RecipeRefused,
   SANDBOX_PROVIDERS,
   SandboxRefused,
@@ -88,7 +90,8 @@ function saveSchema(offered: readonly string[]) {
     modalTokenSecret: optional(z.string().trim().min(1).max(256).regex(/^\S+$/, 'a Modal token secret, such as as-…')),
     modalRegistrySecret: optional(z.string().trim().min(1).max(64, MODAL_NAME_HINT).regex(MODAL_NAME, MODAL_NAME_HINT)),
     baseImage: optional(z.string().trim().min(1).max(512, IMAGE_HINT).regex(IMAGE_REFERENCE, IMAGE_HINT)),
-    maxSandboxes: z.number({ invalid_type_error: WHOLE }).int(WHOLE).min(1, WHOLE).max(100, WHOLE).default(4),
+    // Left out: the provider's own (`DEFAULT_MAX_SANDBOXES`).
+    maxSandboxes: z.number({ invalid_type_error: WHOLE }).int(WHOLE).min(1, WHOLE).max(100, WHOLE).optional(),
     miningModel: z
       .string({ required_error: 'choose the model mining asks' })
       .trim()
@@ -114,6 +117,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
     return reply.send({
       offered,
       defaultBaseImage: deps.defaultBaseImage,
+      defaultMaxSandboxes: DEFAULT_MAX_SANDBOXES,
       setup: await sandboxSetup(deps.db, v.orgId),
       miningModels: await miningModels(deps.db, v.orgId),
     })
@@ -137,7 +141,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
         modalTokenSecret: modal ? (body.modalTokenSecret ?? null) : null,
         modalRegistrySecret: modal ? (body.modalRegistrySecret ?? null) : null,
         baseImage: body.baseImage ?? null,
-        maxSandboxes: body.maxSandboxes,
+        maxSandboxes: body.maxSandboxes ?? DEFAULT_MAX_SANDBOXES[body.provider],
         miningModel: body.miningModel,
         judges: body.judges,
         updatedBy: v.userId,
@@ -145,6 +149,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
       return reply.send({
         offered,
         defaultBaseImage: deps.defaultBaseImage,
+        defaultMaxSandboxes: DEFAULT_MAX_SANDBOXES,
         setup,
         miningModels: await miningModels(deps.db, v.orgId),
       })

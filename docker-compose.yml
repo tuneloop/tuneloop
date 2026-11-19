@@ -180,10 +180,13 @@ services:
 
   # The cells of a study's runs, their grading and judging. A cell's sandbox
   # has no network: its model and tool calls come back over the exec stream
-  # to this container, which sends them to the gateway.
+  # to this container, which sends them to the gateway. One run at a time, as
+  # a Docker organization's "Sandboxes at once" defaults to: two runs' builds
+  # at once swap an 8 GB machine (AL-292). Raise both together on a machine
+  # with memory to spare (README, "Memory and disk").
   replay:
     image: *mining-image
-    command: ["replay", "--parallel", "2"]
+    command: ["replay", "--parallel", "1"]
     environment:
       <<: [*database, *config-key]
       ROUTER_BLOB_DIR: /data/blobs
