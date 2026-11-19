@@ -364,10 +364,12 @@ class WatchedHarness(SessionHarness):
     def __init__(self, conn, blobs, **kw):
         super().__init__(conn, blobs, **kw)
         self.seen = []  # (what was running, the run's progress then)
+        self.recent = []  # (what was running, its latest calls then)
 
     def look(self, during: str) -> None:
-        (p,) = self.conn.execute("select progress from study_runs where id = 'srun_1'").fetchone()
+        p, recent = self.conn.execute("select progress, recent_calls from study_runs where id = 'srun_1'").fetchone()
         self.seen.append((during, p))
+        self.recent.append((during, recent))
 
     def harness_run(self, command):
         self.look("agent")
@@ -407,6 +409,14 @@ def test_a_running_run_shows_its_phase_agent_run_and_message_as_it_goes(conn):  
     ((_, graded),) = [x for x in h.seen if x[0] == "grader"]
     assert graded["phase"] == "grader" and graded["calls"] == 0
 
+    # its latest calls in a column of their own (AL-297), which the study's page, reading every run's progress, skips
+    assert all("recent_calls" not in p for _, p in h.seen)
+    ((_, listed),) = [x for x in h.recent if x[0] == "grader"]
+    assert [(c["at"], c["message"]) for c in listed] == [(1790000000.0 + n, n) for n in (1, 2, 3)]
+    assert conn.execute("select recent_calls from study_runs where id = 'srun_1'").fetchone() == (None,), (
+        "gone once the run has ended, when its transcript takes the list's place"
+    )
+
 
 def test_progress_counts_its_phases_calls_and_the_environments_answers():
     written = []
@@ -426,11 +436,67 @@ def test_progress_counts_its_phases_calls_and_the_environments_answers():
         "calls": 2,
         "last_call_at": 30.0,
         "answers": 1,
+        "model_calls": 0,
+        "recent_calls": [],
     }, "the calls of its own agent run; the latest of any"
     p.phase("verifier")
-    assert written[-1] == {"phase": "verifier", "since": 100.0, "calls": None, "last_call_at": 30.0, "answers": 1}, (
-        "a phase says only its own: no agent run, and no calls of its own to count"
-    )
+    assert written[-1] == {
+        "phase": "verifier",
+        "since": 100.0,
+        "calls": None,
+        "last_call_at": 30.0,
+        "answers": 1,
+        "model_calls": 0,
+        "recent_calls": [],
+    }, "a phase says only its own: no agent run, and no calls of its own to count"
+
+
+def test_progress_lists_the_latest_model_calls_each_with_the_message_it_was_on():
+    """A running run's live call list (AL-297): every model call the relay passed on, the agent's and the grader's,
+    never by its agent run but by the session's message it was on; one still answering has no end."""
+    written = []
+    p = cell_mod.Progress(written.append, clock=lambda: 100.0)
+    calls = []
+    p.watch(calls, [])
+    edit = {"tools": [{"name": "Edit", "input": "/r/a.py"}], "text": None, "output_tokens": 87, "error": None}
+    p.phase("agent", part="r/agent-1", agent_run=1, message=1, messages=3)
+    calls += [
+        {
+            "part": "r/agent-1",
+            "path": "/v1/messages?beta=true",
+            "status": 200,
+            "at": 10.0,
+            "ended": 14.5,
+            "reply": edit,
+        },
+        {"part": "r/agent-1", "path": "/v1/messages/count_tokens", "status": 200, "at": 11.0, "ended": 11.1},
+    ]
+    p.phase("agent", part="r/agent-2", agent_run=2, message=1, messages=3)  # an answer to its question
+    calls += [
+        {"part": "r/agent-2", "path": "/v1/responses", "status": 429, "at": 20.0, "ended": 20.2},
+        {"part": "r/agent-2", "path": "/v1/messages", "status": 200, "at": 21.0, "ended": 22.0, "error": "cut off"},
+    ]
+    p.phase("agent", part="r/agent-3", agent_run=3, message=2, messages=3)
+    p.phase("grader", part="r/grader")
+    calls += [{"part": "r/grader", "path": "/v1/messages", "status": 200, "at": 30.0}]
+    p.write()
+    assert written[-1]["model_calls"] == 4, "a token count is not a model call"
+    assert written[-1]["recent_calls"] == [
+        {"at": 10.0, "ended": 14.5, "message": 1, "status": 200, "tools": edit["tools"], "output_tokens": 87},
+        {"at": 20.0, "ended": 20.2, "message": 1, "status": 429},
+        {"at": 21.0, "ended": 22.0, "message": 1, "status": 200, "error": "cut off"},
+        {"at": 30.0, "grader": True, "status": 200},
+    ]
+
+
+def test_progress_lists_no_more_than_the_latest_hundred_calls():
+    written = []
+    p = cell_mod.Progress(written.append)
+    calls = [{"part": "r/agent-1", "path": "/v1/messages", "status": 200, "at": float(n)} for n in range(130)]
+    p.watch(calls, [])
+    p.write()
+    assert written[-1]["model_calls"] == 130
+    assert [c["at"] for c in written[-1]["recent_calls"]] == [float(n) for n in range(30, 130)]
 
 
 def test_progress_is_written_as_it_starts_then_on_a_timer_changed_or_not():
@@ -444,7 +510,17 @@ def test_progress_is_written_as_it_starts_then_on_a_timer_changed_or_not():
 
     p = cell_mod.Progress(write, clock=lambda: 100.0)
     with p.ticking(every=0.01):
-        assert written == [{"phase": "setup", "since": 100.0, "calls": None, "last_call_at": None, "answers": 0}]
+        assert written == [
+            {
+                "phase": "setup",
+                "since": 100.0,
+                "calls": None,
+                "last_call_at": None,
+                "answers": 0,
+                "model_calls": 0,
+                "recent_calls": [],
+            }
+        ]
         assert enough.wait(5), "it went on writing"
     n = len(written)
     time.sleep(0.05)

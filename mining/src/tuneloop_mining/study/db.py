@@ -644,7 +644,7 @@ with next as (
 )
 update study_runs c
    set status = 'running', claimed_at = now(), attempts = c.attempts + 1, started_at = coalesce(c.started_at, now()),
-       error = null, prep_version = %(version)s, grade_version = %(grade)s
+       error = null, prep_version = %(version)s, grade_version = %(grade)s, recent_calls = null
   from next
  where c.org_id = next.org_id and c.id = next.id
 returning c.org_id, c.id, c.study_id, c.session_id, c.config_id, c.harness, c.attempts
@@ -712,7 +712,7 @@ def finish_run(
         "update study_runs set status = %s, seconds = %s, stopped_reason = %s, error = %s, "
         "detail = coalesce(%s::jsonb, detail), blobs = coalesce(%s::jsonb, blobs), "
         "agent_cost_usd = %s, grade_cost_usd = %s, replay_cost_usd = %s, score = %s, verdict = %s, "
-        "checks = %s, finished_at = now(), claimed_at = null "
+        "checks = %s, finished_at = now(), claimed_at = null, recent_calls = null "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
         (
             status,
@@ -736,12 +736,15 @@ def finish_run(
 
 
 def note_progress(conn, run: Run, progress: dict) -> None:
-    """What the run is doing, for its pages (`cell.Progress`; AL-268), and when it was written. Nothing once the
-    claim is no longer this worker's: its run ended, or it lapsed and another worker holds it."""
+    """What the run is doing, for its pages (`cell.Progress`; AL-268), and when it was written. Its latest calls
+    (AL-297) go to a column of their own, which only the run's own page reads. Nothing once the claim is no longer
+    this worker's: its run ended, or it lapsed and another worker holds it."""
+    progress = dict(progress)
+    recent = progress.pop("recent_calls", None)
     conn.execute(
-        "update study_runs set progress = %s, progress_at = now() "
+        "update study_runs set progress = %s, recent_calls = %s, progress_at = now() "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s",
-        (json.dumps(progress), run.org_id, run.id, run.attempts),
+        (json.dumps(progress), _json(recent), run.org_id, run.id, run.attempts),
     )
 
 
@@ -805,7 +808,7 @@ def close_studies(
         (version, prep_attempts),
     )
     conn.execute(
-        "update study_runs set status = 'error', finished_at = now(), claimed_at = null, "
+        "update study_runs set status = 'error', finished_at = now(), claimed_at = null, recent_calls = null, "
         "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "
         "where status = 'running' and claimed_at < now() - make_interval(secs => %s) and attempts >= %s",
         (replay_db.STUDY_RUN_LEASE_S, run_attempts),

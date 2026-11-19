@@ -22,6 +22,20 @@ from tuneloop_mining.replay import frames
 from tuneloop_mining.replay.relay import PipeStream, Relay, RelayError
 
 KEY = "tl_sk_mining"
+# A Messages reply that asks for one tool: what the relay reads of a call as it passes (AL-297; test_replay_tap.py).
+TOOL_REPLY = b"".join(
+    f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode()
+    for e in (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "name": "Read", "input": {}}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"file_path": "/r/a.py"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 31}},
+    )
+)
 
 
 def test_frames_come_back_whole_however_the_bytes_are_cut():
@@ -71,6 +85,8 @@ def gateway():
             self.send_header("transfer-encoding", "chunked")
             self.end_headers()
             parts = [b"event: one\ndata: {}\n\n", b'event: two\ndata: {"\xc3\xa9": 1}\n\n']
+            if self.path == "/v1/tools":
+                parts = [TOOL_REPLY[:40], TOOL_REPLY[40:]]
             for i, part in enumerate(parts):
                 if i == 1 and self.path == "/v1/parts":
                     next_part.wait(10)
@@ -184,6 +200,41 @@ def test_a_harness_call_reaches_the_gateway_on_the_mining_key_marked_as_a_replay
     assert before <= relayed["relay"].calls[0]["at"] <= time.time(), "when it came, for a study run's progress"
 
 
+def test_each_call_is_stamped_when_its_answer_ended_with_what_it_asked_for(relayed):
+    """For a study run's live call list (AL-297): read as the reply passes, after each part has gone on."""
+    r = post_harness(relayed["base"], "/v1/tools", b"{}")
+    assert r.content == TOOL_REPLY, "the harness gets the reply as the gateway sent it"
+    (call,) = relayed["relay"].calls
+    assert call["at"] <= call["ended"] <= time.time()
+    assert call["reply"] == {
+        "tools": [{"name": "Read", "input": "/r/a.py"}],
+        "text": None,
+        "output_tokens": 31,
+        "error": None,
+    }
+
+
+def test_a_call_in_progress_has_no_end_yet(relayed):
+    r = post_harness(relayed["base"], "/v1/parts", b"{}", stream=True)
+    next(r.iter_lines())
+    (call,) = relayed["relay"].calls
+    assert "ended" not in call and call["status"] == 200, "answering: the gateway has begun its reply"
+    relayed["next_part"].set()
+    list(r.iter_lines())
+    for _ in range(100):
+        if "ended" in call:
+            break
+        time.sleep(0.02)
+    assert "ended" in call
+
+
+def test_a_refused_call_is_stamped_as_ended_and_its_answer_never_read(relayed):
+    post_harness(relayed["base"], "/v1/limited", b"{}")
+    (call,) = relayed["relay"].calls
+    assert call["status"] == 429 and call["ended"] >= call["at"]
+    assert "reply" not in call, "a refusal is not a model's reply"
+
+
 def test_a_stream_reaches_the_harness_as_it_arrives(relayed):
     r = post_harness(relayed["base"], "/v1/parts", b"{}", stream=True)
     lines = r.iter_lines()
@@ -256,6 +307,7 @@ def test_a_gateway_that_cannot_be_reached_is_a_502():
         r = post_harness(f"http://127.0.0.1:{port}", "/v1/messages", b"{}")
         assert r.status_code == 502
         assert "gateway" in r.json()["error"]["message"]
+        assert relay.calls[0]["status"] == 502 and "ended" in relay.calls[0]
     finally:
         relay.close()
         proc.kill()

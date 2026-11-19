@@ -266,6 +266,8 @@ export interface StudyRunProgress {
   calls: number | null
   /** When the latest relayed call came, in any phase. */
   lastCallAt: string | null
+  /** Every model call the run has made so far, the agent's and the grader's (AL-297). */
+  modelCalls: number | null
   /** The environment agent's answers so far. */
   answers: number
   /** When this attempt began. */
@@ -348,6 +350,30 @@ export interface StudyRunResult {
   comparisons: StudyRunComparison[]
   /** What it is doing, while it runs (AL-268); null otherwise. */
   progress: StudyRunProgress | null
+  /** Its latest model calls, oldest first, while it runs (AL-297); null otherwise, when its transcript has them. */
+  recentCalls: StudyRunCall[] | null
+}
+
+/**
+ * One model call of a running run, as its worker last wrote it (`replay/cell.py` `Progress`): one step of the agent's
+ * loop, or of its grader's. What it asked for is read from its reply as the relay passed it on (`replay/tap.py`).
+ */
+export interface StudyRunCall {
+  at: string
+  /** None while it is answered. */
+  ended: string | null
+  /** The session's message it was on, for the agent's; null for the grader's. */
+  message: number | null
+  grader: boolean
+  /** The gateway's; null until it answers. */
+  status: number | null
+  /** Why its answer broke off, or the error its stream ended in. */
+  error: string | null
+  /** The tools its reply called, each by the input that names its target. */
+  tools: Array<{ name: string; input: string | null }>
+  /** The first line of its reply's text. */
+  text: string | null
+  outputTokens: number | null
 }
 
 export interface StudyListItem {
@@ -1553,6 +1579,7 @@ function progressOf(p: Record<string, unknown> | null, at: Date | null): StudyRu
     messages: n(p.messages),
     calls: n(p.calls),
     lastCallAt: time(p.last_call_at),
+    modelCalls: n(p.model_calls),
     answers: n(p.answers) ?? 0,
     since: time(p.since),
     at: new Date(at).toISOString(),
@@ -1561,6 +1588,34 @@ function progressOf(p: Record<string, unknown> | null, at: Date | null): StudyRu
 
 /** A time the worker wrote, in its clock's seconds. */
 const time = (x: unknown) => (typeof x === 'number' ? new Date(x * 1000).toISOString() : null)
+
+/** The worker's latest calls (`Progress._row`): each row as it wrote it, its times in its clock's seconds. */
+function recentCallsOf(x: unknown): StudyRunCall[] {
+  if (!Array.isArray(x)) return []
+  const n = (v: unknown) => (typeof v === 'number' ? v : null)
+  const s = (v: unknown) => (typeof v === 'string' ? v : null)
+  return x.flatMap((c: Record<string, unknown>): StudyRunCall[] => {
+    const at = time(c?.at)
+    if (!at) return []
+    return [
+      {
+        at,
+        ended: time(c.ended),
+        message: n(c.message),
+        grader: c.grader === true,
+        status: n(c.status),
+        error: s(c.error),
+        tools: Array.isArray(c.tools)
+          ? c.tools.flatMap((t: Record<string, unknown>) =>
+              typeof t?.name === 'string' ? [{ name: t.name, input: s(t.input) }] : [],
+            )
+          : [],
+        text: s(c.text),
+        outputTokens: n(c.output_tokens),
+      },
+    ]
+  })
+}
 
 /** The prep worker's snapshot (`study/prep.py` `Steps`). */
 function prepProgressOf(p: Record<string, unknown> | null, at: Date | null): StudyPrepProgress | null {
@@ -1594,6 +1649,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
       blobs: Record<string, string> | null
       checks: CellCheck[] | null
       decisions: StudyDecision[] | null
+      recentCalls: unknown
     }
   >(
     `SELECT ${RUN_SUMMARY}, r.checks,
@@ -1602,7 +1658,8 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
             r.study_id AS "studyId", s.label AS "studyLabel", r.session_id AS "sessionId",
             ${sessionTitle('x')} AS title, x.first_prompt AS "firstPrompt", x.repo, r.harness, c.id AS "configId", c.role, c.label AS "configLabel",
             coalesce(c.model, d.routing ->> 'model_id') AS "servedAs", r.started_at AS "startedAt",
-            r.finished_at AS "finishedAt", s.settings, r.detail, r.blobs
+            r.finished_at AS "finishedAt", s.settings, r.detail, r.blobs,
+            CASE WHEN r.status = 'running' THEN r.recent_calls END AS "recentCalls"
        FROM study_runs r
        JOIN studies s ON s.org_id = r.org_id AND s.id = r.study_id
        JOIN study_configs c ON c.org_id = r.org_id AND c.study_id = r.study_id AND c.id = r.config_id
@@ -1681,6 +1738,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     decisions: Array.isArray(row.decisions) ? row.decisions : [],
     comparisons,
     progress: summary.progress,
+    recentCalls: summary.progress ? recentCallsOf(row.recentCalls) : null,
   }
 }
 

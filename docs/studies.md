@@ -833,6 +833,42 @@ study runs write it; a replay cell has no `Progress` to write.
 The control plane reads `progress` only while the run is `running`. What an
 ended run last wrote stays in the row, unread.
 
+### Its live call list
+
+A run's transcript is rebuilt from capture only once the run ends, so while
+it runs, its page lists its latest model calls instead (AL-297). One row per
+call: when it came, the session's message it was on (or "grading"), how long
+its answer took and its output tokens, and what the reply asked for: the
+tools it called, each by the input that names its target, or the first line
+of its text. A call still being answered is the last row, "answering since".
+Tool results aren't in it: they reach the model only inside the next call.
+
+**Read in the relay, never from capture.** The relay's worker half
+(`replay/relay.py`) streams each reply back to the harness. After each part
+has gone on, it feeds the part to a `Tap` (`replay/tap.py`), which reads the
+harness's own wire: Messages for Claude Code, pi and OpenCode, Responses for
+Codex, or a reply sent whole as JSON (Claude Code's retry without
+streaming). The relay stamps each call with when it ended. A refusal is
+stamped but not read. The tap never raises and holds at most one line of
+the stream: a Responses stream's events that restate the request are passed
+over unparsed. It runs in the mining worker, so it reads the same under
+Docker and Modal; nothing of it runs in the sandbox or the gateway.
+
+**Written with the progress, apart from it.** `Progress` adds the run's
+count of model calls (`model_calls`; a token count isn't one) and its latest
+`RECENT_CALLS` (100) as `recent_calls`. `note_progress` writes the list to a
+column of its own, `study_runs.recent_calls` (migration 069), on the same
+30-second tick: no write of its own. The study's page reads every run's
+`progress`, never the list. Only the run's own page reads it, while the run
+is `running`. Ending the run clears it (`finish_run`, the lapsed-lease
+close), and so does claiming it again.
+
+**On the page,** the list takes the Replay section's place while the run
+runs, in a box of fixed height that keeps the newest row in view. If the
+reader scrolls up, the box stays on the row they are reading as older rows
+drop off. Once the run ends, the page's last read carries no list, and the
+transcript shows in its place.
+
 ## A prep's progress
 
 A prep writes what came of it only when it ends, and one can take many

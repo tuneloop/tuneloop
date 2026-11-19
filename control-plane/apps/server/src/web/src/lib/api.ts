@@ -1079,6 +1079,8 @@ export interface StudyRunProgress {
   calls: number | null
   /** When the latest relayed call came, in any phase. */
   lastCallAt: string | null
+  /** Every model call the run has made so far, the agent's and the grader's. */
+  modelCalls: number | null
   answers: number
   /** When this attempt began. */
   since: string | null
@@ -1146,6 +1148,27 @@ export interface StudyRunResult {
   comparisons: StudyRunComparison[]
   /** What it is doing, while it runs; null otherwise. */
   progress: StudyRunProgress | null
+  /** Its latest model calls, oldest first, while it runs; null otherwise, when its transcript has them all. */
+  recentCalls: StudyRunCall[] | null
+}
+
+/** One model call of a running run: one step of the agent's loop, or of its grader's. */
+export interface StudyRunCall {
+  at: string
+  /** None while it is answered. */
+  ended: string | null
+  /** The session's message it was on, for the agent's; null for the grader's. */
+  message: number | null
+  grader: boolean
+  /** The gateway's; null until it answers. */
+  status: number | null
+  /** Why its answer broke off, or the error its stream ended in. */
+  error: string | null
+  /** The tools its reply called, each by the input that names its target. */
+  tools: Array<{ name: string; input: string | null }>
+  /** The first line of its reply's text. */
+  text: string | null
+  outputTokens: number | null
 }
 
 export interface StudyListItem {
