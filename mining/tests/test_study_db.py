@@ -1064,6 +1064,39 @@ def test_two_claims_at_once_cannot_both_pass_a_studys_parallel_setting(conn):  #
     assert got["first"] is not None and got["second"] is None
 
 
+def test_at_a_cap_of_one_claims_at_once_start_one_sandbox_whatever_the_workers_threads(conn):  # noqa: F811
+    """AL-299: compose runs each worker with several threads, and the cap alone holds a Docker organization to
+    one sandbox. While one claim is uncommitted, a run and a prep claimed at once wait for it, then find the cap
+    full, though the study's parallel setting and the queue have room for both."""
+    org(conn, cap=1)
+    study(conn, wanted=2, settings={**SETTINGS, "parallel": 4})
+    session(conn, "o1", "s-1")
+    session(conn, "o1", "s-2")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    kept(conn, st, "s-2")  # its prep queued
+    prep_done(conn, "o1", "s-1")  # its two runs ready
+    got = {}
+    claims = {"run": lambda c: db.claim_run(c, VERSION, GRADE), "prep": lambda c: db.claim_prep(c, VERSION)}
+    with other_connection(conn) as a, other_connection(conn) as b:
+        with conn.transaction():  # the first claim, not yet committed
+            got["first"] = db.claim_run(conn, VERSION, GRADE)
+            threads = [
+                threading.Thread(target=lambda k=k, c=c: got.__setitem__(k, claims[k](c)))
+                for k, c in (("run", a), ("prep", b))
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(1.0)
+            assert all(t.is_alive() for t in threads), "the other claims wait for the first"
+        for t in threads:
+            t.join(10)
+    assert got["first"] is not None
+    assert (got["run"], got["prep"]) == (None, None), "the first filled the cap"
+
+
 CLAIMS_UNDER_THE_CAP = {
     "study comparison": lambda c: db.claim_comparison(c),
     "session prep": lambda c: db.claim_prep(c, VERSION),
