@@ -868,20 +868,22 @@ the page used to cover with one line: the harness image, the base image, the
 recipe agent and its repo's image build (docs/sandbox-images.md), then the
 session preps. Most are made once and kept, so a second study of the same
 repos skips straight to its preps and runs. The study page lists them as
-steps, in order (AL-295), each with:
+steps, in order (AL-295), through its runs and their pairwise judging
+(AL-296), each with:
 
 - **where it stands**: to come, running, done, failed, or skipped (made before
   the study began: "already on this machine", "already built", …);
 - **its time** once it has ended, or since when while it runs. No estimate of
   the wait (the user's call, 2026-11-19);
 - **what it costs**: one-time (the harness and base images), once per repo
-  (the agent, the build), once per session (preps), or every study (runs).
+  (the agent, the build), once per session (preps), or every study (runs,
+  judging).
 
 The steps stay on the page once the study ends, as the record of where its
 time went.
 
-**What each reads** (`cp-store` `study-steps.ts`; migration 067 adds the times
-the mining service didn't keep):
+**What each reads** (`cp-store` `study-steps.ts`; migrations 067 and 068 add
+the times the mining service didn't keep):
 
 - **Harness image**: the organization's latest `harness_images` row for its
   provider, with `started_at`, `finished_at` and `how` (`pull`, or `build` on
@@ -896,13 +898,27 @@ the mining service didn't keep):
   its `agent` step to `finished_at`. A second round (after a failed build)
   reads "Work out the tools again".
 - **Build the image**: each version of those repos, by the same rule, from
-  `started_at` (its claim) to `finished_at`.
+  `started_at` (its claim) to `finished_at`. While a request is queued or
+  running, each repo it names with no version made since the request gets a
+  build to come after it, so the page shows a build follows before the agent
+  is done. The agent writes its versions as the request ends, so a version
+  made since the request is that build, read before the request's end.
 - **Prepare N sessions**: each kept session's latest prep, from `started_at`
   (its claim; the row is written, queued, when the session is kept). A prep
   that ended before the study began was made for another study: counted as
   already prepared.
 - **Run N configs on M sessions**: the study's `study_runs`, those it reuses
   included.
+- **Pairwise judging**: the study's own `study_comparisons` (cancelled ones
+  aside), from the first's `started_at` (migration 068: its first claim, kept
+  across claims; `claimed_at` is renewed while the judge runs and cleared at
+  its end) to the last `finished_at`. Plus each pair between two graded runs
+  the study reads that another study judged or is judging, which the mining
+  service never queues again (`study/db.py` `judged`): counted as
+  already judged. To come while the study picks or runs, which includes after
+  sessions or configs are added to it. Skipped as "already judged" when every
+  pair was judged before, or as "nothing to compare" when a done study had no
+  two graded runs of any session.
 
 A request claimed again (a lapsed lease) starts its `steps` over. None of the
 image steps show for an organization that can't run the agent, or a study
