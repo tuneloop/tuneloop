@@ -40,12 +40,14 @@ export function offeredSandboxProviders(deployment: readonly DeploymentSandboxPr
 
 /**
  * The image sessions start from when an organization names none of its own:
- * `mining/sandbox-image`, published. Public, so that no organization needs
- * credentials to pull it. A deployment names another with
+ * `mining/sandbox-image`, published for linux/amd64 and linux/arm64
+ * (.github/workflows/images.yml). Public, so that no organization needs
+ * credentials to pull it. The same in the mining service (DEFAULT_BASE_IMAGE
+ * in worker.py); CI refuses the two apart. A deployment names another with
  * `SANDBOX_BASE_IMAGE`, here and to the mining service alike, and it too must
  * be public: a registry secret goes only with an organization's own image.
  */
-export const DEFAULT_BASE_IMAGE = 'ghcr.io/tuneloop/sandbox:1'
+export const DEFAULT_BASE_IMAGE = 'ghcr.io/tuneloop/sandbox:2'
 
 /** What the Session Replay tab shows of a setup. No secret is in it. */
 export interface SandboxSetup {

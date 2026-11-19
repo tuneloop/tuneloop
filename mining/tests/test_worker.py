@@ -202,8 +202,8 @@ def test_a_modal_setup_pulls_with_the_registry_secret_it_names(conn):  # noqa: F
 def test_sessions_start_from_our_published_image_unless_the_deployment_names_its_own(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", URL)
     monkeypatch.delenv("SANDBOX_BASE_IMAGE", raising=False)
-    assert worker.Settings.from_env().base_image == "ghcr.io/tuneloop/sandbox:1"
+    assert worker.Settings.from_env().base_image == "ghcr.io/tuneloop/sandbox:2"
     monkeypatch.setenv("SANDBOX_BASE_IMAGE", " ")
-    assert worker.Settings.from_env().base_image == "ghcr.io/tuneloop/sandbox:1"
+    assert worker.Settings.from_env().base_image == "ghcr.io/tuneloop/sandbox:2"
     monkeypatch.setenv("SANDBOX_BASE_IMAGE", "registry.internal/sandbox:7")
     assert worker.Settings.from_env().base_image == "registry.internal/sandbox:7"

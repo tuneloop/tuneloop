@@ -52,10 +52,11 @@ from .study import decisions as study_decisions
 from .study import pick as study_pick
 from .study import prep as study_prep
 
-# mining/sandbox-image, published, and public: an organization needs no
-# credentials to start from it. `SANDBOX_BASE_IMAGE` names another, as it does
+# mining/sandbox-image, published for linux/amd64 and linux/arm64, and public
+# (.github/workflows/images.yml): an organization needs no credentials to start
+# from it. `SANDBOX_BASE_IMAGE` names another, as it does
 # to the control plane, which shows it (DEFAULT_BASE_IMAGE in cp-store).
-DEFAULT_BASE_IMAGE = "ghcr.io/tuneloop/sandbox:1"
+DEFAULT_BASE_IMAGE = "ghcr.io/tuneloop/sandbox:2"
 
 
 @dataclass

@@ -41,8 +41,8 @@ describe('SANDBOX_BASE_IMAGE', () => {
     })
 
   it('is our published image when unset or empty', () => {
-    expect(withImage(undefined).defaultBaseImage).toBe('ghcr.io/tuneloop/sandbox:1')
-    expect(withImage(' ').defaultBaseImage).toBe('ghcr.io/tuneloop/sandbox:1')
+    expect(withImage(undefined).defaultBaseImage).toBe('ghcr.io/tuneloop/sandbox:2')
+    expect(withImage(' ').defaultBaseImage).toBe('ghcr.io/tuneloop/sandbox:2')
   })
 
   it('names a deployment’s own, as the mining service’s does', () => {

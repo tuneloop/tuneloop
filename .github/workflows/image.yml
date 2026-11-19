@@ -1,0 +1,86 @@
+name: Image
+
+# One image of scripts/images.py's plan, published by images.yml: built on an
+# amd64 and an arm64 runner, each pushed by its digest alone, then both named
+# by the one tag. Nothing is tagged until both have built, so a tag never
+# names half an image.
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "One entry of the plan, as JSON: name, ref, repository, context, file, build_args, labels"
+        type: string
+        required: true
+
+jobs:
+  build:
+    name: ${{ fromJSON(inputs.image).name }} (${{ matrix.arch }})
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    # The router's release build, cold, on two cores.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ fromJSON(inputs.image).context }}
+          file: ${{ fromJSON(inputs.image).file }}
+          build-args: ${{ fromJSON(inputs.image).build_args }}
+          labels: ${{ fromJSON(inputs.image).labels }}
+          platforms: linux/${{ matrix.arch }}
+          # A plain image under each digest, so the tag's index lists the two
+          # images and nothing else (the Kubernetes provider copies linux/amd64
+          # out of it, sandbox/registry.py).
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ fromJSON(inputs.image).repository }},push-by-digest=true,name-canonical=true,push=true
+      - name: Keep the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: mkdir -p digests && echo "$DIGEST" > "digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ fromJSON(inputs.image).name }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+
+  tag:
+    name: ${{ fromJSON(inputs.image).name }} (tag)
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ fromJSON(inputs.image).name }}-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Name both by the tag, unless it was published meanwhile
+        env:
+          REF: ${{ fromJSON(inputs.image).ref }}
+          REPOSITORY: ${{ fromJSON(inputs.image).repository }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if docker buildx imagetools inspect "$REF" >/dev/null 2>&1; then
+            echo "::error::$REF is published already, and a tag is never pushed twice"
+            exit 1
+          fi
+          docker buildx imagetools create -t "$REF" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            "$REPOSITORY@$(cat digests/amd64)" "$REPOSITORY@$(cat digests/arm64)"
+          docker buildx imagetools inspect "$REF"
