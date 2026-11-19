@@ -10,7 +10,10 @@ An image mounted into it (`mounts`) is Docker's own image mount, read-only
 (Docker 28 and later): one this provider built, or pulled (`pull`).
 
 A build is BuildKit's (`docker buildx build`, so the Docker CLI with buildx
-must be installed), on the engine's own builder, its reference the image id.
+must be installed), on the engine's own builder, its reference the image's
+name (`tuneloop-<kind>:<short id>`, below): a build on it, as a session's
+snapshot is on its repo's image, resolves `FROM` by name, and reads
+`FROM sha256:<id>` as an image on Docker Hub (AL-294).
 A session's snapshot is a build too (`snapshots_by_build`, `image.py`): on
 Docker Desktop's containerd image store a build's step is already the image's
 snapshot, where a commit compresses it and unpacks it again, so a build saved
@@ -248,14 +251,15 @@ class DockerProvider:
             if got.returncode:
                 raise SandboxError(f"docker could not build the image: {' | '.join(_log_tail(log))}")
             image_id = (Path(tmp) / "iid").read_text().strip()
+        tag = image_id.removeprefix("sha256:")[:12]
         try:
             with _answered("the naming of the image it built"):
                 client = self.client()
-                client.images.get(image_id).tag(repository, tag=image_id.removeprefix("sha256:")[:12])
+                client.images.get(image_id).tag(repository, tag=tag)
                 client.images.remove(pending)  # an untag: the image keeps its own name
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker could not name the image it built: {e}") from e
-        return Built(image_id, log)
+        return Built(f"{repository}:{tag}", log)
 
     def pull(self, ref: str, *, timeout: int = PULL_TIMEOUT) -> str:
         """Registry image `ref` fetched onto this engine, for its own platform; the image's id. A pull saves no
@@ -417,8 +421,12 @@ def demux(parts: Iterator[bytes]) -> Iterator[bytes]:
 
 
 def _log_tail(log: str) -> list[str]:
-    """The last BUILD_LOG lines of a build's log, its step and its error."""
-    return [line.strip() for line in log.splitlines() if line.strip()][-BUILD_LOG:]
+    """A failed build's error, then the last BUILD_LOG lines of its log (its step, the Dockerfile's lines around it).
+    BuildKit says its error after an excerpt of the Dockerfile, and a session snapshot's long RUN lines in it filled
+    what a prep keeps of the error before the cause (AL-294)."""
+    lines = [line.strip() for line in log.splitlines() if line.strip()]
+    error = [line for line in lines if line.startswith("ERROR:")]
+    return error + [line for line in lines[-BUILD_LOG:] if line not in error]
 
 
 def _text(data: bytes | None) -> str:
