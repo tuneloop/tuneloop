@@ -113,15 +113,44 @@ class Written:
     unwritten: list[str] = field(default_factory=list)  # repos it was given and left without both files
 
 
-def instructions(repos: list[tuple[Repo, str, list[str]]], fixing: bool, failure: str | None) -> str:
-    """RECIPE.md: the rules, the repos (each with its commit and `toolchain.installs`' guesses), and what failed."""
+def _reads_the_repo(provider: str, name: str) -> tuple[str, str]:
+    """How a Dockerfile step may read the repo, said beside it and in the Dockerfile's rules. Docker builds with the
+    repo as a named build context, read through a bind mount, which leaves none of it in the image. Modal's builder
+    skips `RUN --mount`, and a COPY would leave the default branch's files, newer than the sessions' commits, in the
+    image their runs use (AL-299): on Modal the build reads none of the repo."""
+    if provider == "modal":
+        return (
+            "the image is built without its files",
+            "No step reads the repo's files: the image is built without them, as they are newer than the commits "
+            "of the sessions it runs, and nothing of them may be in it. Write what you read in them into the "
+            "steps as tools and versions (`# rust-toolchain.toml asks for 1.98` above `RUN rustup toolchain "
+            "install 1.98 ...`), never a file's contents. Warming a package cache from a lockfile belongs in "
+            "install.sh, which runs at the session's own commit. Put every tool on root's PATH without a login "
+            "shell (`ENV PATH=...`, or a link in /usr/local/bin). No `RUN --mount` (this builder skips it), "
+            "`COPY`, `ADD`, `USER` (sandboxes run as root), `CMD` or `ENTRYPOINT`.",
+        )
+    return (
+        f"in the Dockerfile its files are the build context `from={name}`",
+        "A step that needs the repo's files (warming a package cache from its lockfile) reads them with "
+        "`RUN --mount=type=bind,from=<its context>,target=/w cd /w && ...`. Put every tool on root's PATH without a "
+        "login shell (`ENV PATH=...`, or a link in /usr/local/bin). No `USER` (sandboxes run as root), `CMD`, "
+        "`ENTRYPOINT`, or `COPY` of anything but the repo's context.",
+    )
+
+
+def instructions(
+    repos: list[tuple[Repo, str, list[str]]], fixing: bool, failure: str | None, *, provider: str
+) -> str:
+    """RECIPE.md: the rules, the repos (each with its commit and `toolchain.installs`' guesses), and what failed.
+    `provider`: the organization's, whose builder the Dockerfile is for."""
     listed = "\n".join(
         f"- `{r.name}`: checked out at `{REPOS}/{context_name(r.name)}` (commit `{commit}`). Write "
-        f"`{context_name(r.name)}/Dockerfile` and `{context_name(r.name)}/install.sh`; in the Dockerfile its files "
-        f"are the build context `from={context_name(r.name)}`. Hand-written rules would install it with:\n"
+        f"`{context_name(r.name)}/Dockerfile` and `{context_name(r.name)}/install.sh`; "
+        f"{_reads_the_repo(provider, context_name(r.name))[0]}. Hand-written rules would install it with:\n"
         + ("\n".join(f"      {step}" for step in hints) if hints else "      (nothing they recognize)")
         for r, commit, hints in repos
     )
+    reading = _reads_the_repo(provider, "")[1]
     failed = (
         f"\n\n## The last recipe failed to build\n\nIts files are in place. The host built its Dockerfile, and this "
         f"failed. Fix the recipe so it builds.\n\n```\n{failure}\n```"
@@ -140,11 +169,8 @@ in `/recipe/<its folder>/`:
 
 - **`/recipe/<folder>/Dockerfile`**: it starts `ARG BASE` then `FROM ${{BASE}}` (the organization's base image: the
   one this sandbox runs). Add a step for each toolchain version, system package or tool the repo needs that the base
-  lacks, with a comment above it naming the file that asked for it (`# .nvmrc asks for 20`). A step that needs the
-  repo's files (warming a package cache from its lockfile) reads them with
-  `RUN --mount=type=bind,from=<its context>,target=/w cd /w && ...`. Put every tool on root's PATH without a login
-  shell (`ENV PATH=...`, or a link in /usr/local/bin). No `USER` (sandboxes run as root), `CMD`, `ENTRYPOINT`,
-  or `COPY` of anything but the repo's context. Each repo's image is its own: write only what that repo needs.
+  lacks, with a comment above it naming the file that asked for it (`# .nvmrc asks for 20`). {reading} Each repo's
+  image is its own: write only what that repo needs.
 - **`/recipe/<folder>/install.sh`**: run with bash from the root of a checkout of the repo at a session's commit,
   possibly an old one, after the image is built. It installs that commit's own dependencies: read versions from the
   commit's own files where the tool can (`rustup toolchain install`, `n auto`, `uv sync`); a frozen install first,
@@ -234,7 +260,8 @@ def write(
         for r, _, _, tar in laid:
             sb.put_tar(f"{REPOS}/{context_name(r.name)}", tar)
         sb.exec(GIT_SYSTEM, timeout=60)
-        sb.put(f"{DIR}/RECIPE.md", instructions([(r, c, h) for r, c, h, _ in laid], bool(so_far), failure).encode())
+        listed = [(r, c, h) for r, c, h, _ in laid]
+        sb.put(f"{DIR}/RECIPE.md", instructions(listed, bool(so_far), failure, provider=provider.name).encode())
         sb.put(f"{DIR}/schema.json", json.dumps(SCHEMA).encode())
         for r, *_ in laid:
             had = (so_far or {}).get(r.name)

@@ -94,6 +94,12 @@ RUN --mount=type=bind,from=acme-engine,target=/w cd /w && cargo fetch --locked
   build), so the base image setting keeps one meaning.
 - The repo is a named build context at the commit the recipe was written from
   (`read_at`), so a step can read its files without copying them into a layer.
+  That matters beyond size: `read_at` is the default branch's tip when the
+  study starts, newer than the commits of the sessions the image runs, so a
+  file of it left in the image would show a candidate the repo's future. On
+  Modal, whose builder can't mount, the build reads none of the repo (below).
+  What a warming step writes does stay (a registry warmed from the default
+  branch's lockfile holds the crates it names).
 - A build reuses the steps an earlier version of the repo already built.
 - `CMD` and `ENTRYPOINT` mean nothing (a sandbox runs `sleep`). `USER` other
   than root is refused on save: sandboxes run as root. `COPY` has only the
@@ -127,9 +133,17 @@ built as the agent's is, and becomes the one preps use once it builds.
 - **Docker:** BuildKit, as it builds session snapshots and the harness image
   already ([Saving images on Docker](#saving-images-on-docker-al-285)), with
   the repos as named build contexts.
-- **Modal:** `Image.from_dockerfile`. Unchecked: whether it takes named build
-  contexts. If not, a cache-warming step copies only the lockfiles and
-  manifests it needs.
+- **Modal:** `Image.from_dockerfile`, with no repo. Checked on Modal
+  (2026-11-19, AL-299; probes in the main checkout's
+  `.claude/experiments/al-299/`): it takes no named build contexts; it skips
+  `RUN --mount`, of any type, and runs the step without it; it sends only the
+  files a `COPY` names; and it doesn't fill a global `ARG` into `FROM`. A
+  `COPY` would leave the repo's newer files in the image, so the agent is told
+  that on Modal no step reads the repo: what it reads goes into the steps as
+  tools and versions, and warming a cache moves to the install script, at the
+  session's own commit. The provider writes `BASE` into `FROM`, refuses
+  `RUN --mount` before building, and puts the end of a failed build's log
+  (`Image.logs`) in its error, which the agent's second round reads.
 - **Kubernetes:** no builder in the cluster. Either a subset (`ARG`, `ENV`,
   `RUN`, `WORKDIR`) run as exec and snapshot, or a BuildKit service. Waits
   with Kubernetes replays, which aren't built (`kubernetes.py`'s `stream`).
@@ -276,8 +290,9 @@ versions (`replay/harness_image.py`):
   and every install on the same pins runs the same bytes: a build resolves each
   harness's own dependencies on the day it runs, since `npm install -g
   <pkg>@<version>` pins only the top package. A Modal organization still
-  builds its own, in its own workspace: whether an `Image.from_registry` image
-  mounts with `Sandbox.mount_image` is unchecked.
+  builds its own, in its own workspace: on 2026-11-19 (AL-299) the build took
+  58 s and mounted, every harness at its pinned version. Whether an
+  `Image.from_registry` image mounts with `Sandbox.mount_image` is unchecked.
 - **Made when a study starts** (`harness_image.prebuild`): a thread of the
   replay worker's own looks every 30 s for organizations with a study that is
   picking or prepping its sessions and no image of the current bundle, and
@@ -300,8 +315,11 @@ its grader, a study's judge; the recipe agent's, when it is built), at
 finds it on any PATH an image sets (`harness_image.start`):
 
 - Docker: an image mount (`--mount type=image`, Docker 28 and later).
-- Modal: `Sandbox.mount_image`, once the sandbox is up. Unchecked on Modal
-  itself: whether its Dockerfile builder takes a last stage `FROM scratch`.
+- Modal: `Sandbox.mount_image`, once the sandbox is up. Its builder takes the
+  Dockerfile's last stage `FROM scratch` and `COPY --from=build`, and the build
+  args of the `ARG`s inside a stage (checked 2026-11-19, AL-299). Modal adds
+  its own folders to such an image (`__modal`, `dev`, `proc`, …), which sit
+  unused under `/opt/tuneloop`.
 - Kubernetes: refused, for builds and mounts alike, as Kubernetes runs no
   replays yet (image volumes, or an init container that copies it in, later).
 
@@ -370,8 +388,6 @@ the Mac (25 GB free at the start) and crashed the engine.
 
 ## Open questions
 
-- **Modal and named build contexts.** Unchecked; the fallback is copying
-  lockfiles and manifests.
 - **A builder for Kubernetes.** A subset run as exec and snapshot, or a
   BuildKit service. Waits with Kubernetes replays.
 - **Floating channels.** A repo on `channel = "stable"`: does a session take
