@@ -121,11 +121,11 @@ def _reads_the_repo(provider: str, name: str) -> tuple[str, str]:
     if provider == "modal":
         return (
             "the image is built without its files",
-            "No step reads the repo's files: the image is built without them, as they are newer than the commits "
-            "of the sessions it runs, and nothing of them may be in it. Write what you read in them into the "
-            "steps as tools and versions (`# rust-toolchain.toml asks for 1.98` above `RUN rustup toolchain "
-            "install 1.98 ...`), never a file's contents. Warming a package cache from a lockfile belongs in "
-            "install.sh, which runs at the session's own commit. Put every tool on root's PATH without a login "
+            "No Dockerfile step reads the repo's files: you read them here, but the image is built without them, "
+            "as they are newer than the commits of the sessions it runs, and nothing of them may be in it. Write "
+            "what you read in them into the steps as tools and versions (`# rust-toolchain.toml asks for 1.98` "
+            "above `RUN rustup toolchain install 1.98 ...`), never a file's contents. The repo's dependencies are "
+            "install.sh's, which runs at the session's own commit. Put every tool on root's PATH without a login "
             "shell (`ENV PATH=...`, or a link in /usr/local/bin). No `RUN --mount` (this builder skips it), "
             "`COPY`, `ADD`, `USER` (sandboxes run as root), `CMD` or `ENTRYPOINT`.",
         )

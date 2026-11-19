@@ -923,7 +923,9 @@ the times the mining service didn't keep):
 
 - **Harness image**: the organization's latest `harness_images` row for its
   provider, with `started_at`, `finished_at` and `how` (`pull`, or `build` on
-  Modal or after a pull failed, set as the build starts).
+  Modal or after a pull failed, set as the build starts). Its provider says
+  where it is kept: one made before the study is "already on this machine"
+  on Docker, "already in your Modal workspace" on Modal (AL-299).
 - **Base image** (Docker only): the `base` step of the first recipe request
   below (`recipe_requests.steps`, `{since, until, pulled}`). `pulled: false`
   is a base already on the engine: skipped.
@@ -938,7 +940,10 @@ the times the mining service didn't keep):
   running, each repo it names with no version made since the request gets a
   build to come after it, so the page shows a build follows before the agent
   is done. The agent writes its versions as the request ends, so a version
-  made since the request is that build, read before the request's end.
+  made since the request is that build, read before the request's end. A
+  version that adds nothing to the base image is ready with the base as its
+  image and no build (`image_ref = base_image`): skipped, as "nothing to add
+  to the base image" (AL-299).
 - **Prepare N sessions**: each kept session's latest prep, from `started_at`
   (its claim; the row is written, queued, when the session is kept). A prep
   that ended before the study began was made for another study: counted as

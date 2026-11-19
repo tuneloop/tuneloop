@@ -1236,10 +1236,10 @@ interface StudyStepTimes {
 
 /** One of a study's steps (cp-store's `study-steps.ts`). */
 export type StudyStep =
-  | (StudyStepTimes & { kind: 'harness'; how: 'pull' | 'build' })
+  | (StudyStepTimes & { kind: 'harness'; how: 'pull' | 'build'; provider: string })
   | (StudyStepTimes & { kind: 'base' })
   | (StudyStepTimes & { kind: 'tools'; repos: string[]; round: number; error: string | null })
-  | (StudyStepTimes & { kind: 'build'; repos: string[]; round: number; error: string | null })
+  | (StudyStepTimes & { kind: 'build'; repos: string[]; round: number; error: string | null; unbuilt: boolean })
   | (StudyStepTimes & { kind: 'prep'; sessions: number; done: number; failed: number; before: number })
   | (StudyStepTimes & {
       kind: 'runs'
