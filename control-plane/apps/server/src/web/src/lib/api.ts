@@ -1198,8 +1198,40 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
     ratings: Record<string, Record<string, Record<string, SideRating>>>
     stats: StudyConfigStat[]
   }
-  /** Its first step, its repos' sandbox images (AL-289), while its sessions wait on it or when it came to nothing. */
-  image: { state: 'writing' | 'building' | 'failed'; repos: string[] } | null
+  /** Its steps, in order (AL-295): the images it needs, its sessions' preps, its runs; each with when it ran. */
+  steps: StudySteps
+}
+
+export type StudyStepState = 'waiting' | 'running' | 'done' | 'skipped' | 'failed'
+
+interface StudyStepTimes {
+  state: StudyStepState
+  /** When it began and ended, as far as either is known: null for a step to come, or skipped. */
+  since: string | null
+  until: string | null
+}
+
+/** One of a study's steps (cp-store's `study-steps.ts`). */
+export type StudyStep =
+  | (StudyStepTimes & { kind: 'harness'; how: 'pull' | 'build' })
+  | (StudyStepTimes & { kind: 'base' })
+  | (StudyStepTimes & { kind: 'tools'; repos: string[]; round: number; error: string | null })
+  | (StudyStepTimes & { kind: 'build'; repos: string[]; round: number; error: string | null })
+  | (StudyStepTimes & { kind: 'prep'; sessions: number; done: number; failed: number; before: number })
+  | (StudyStepTimes & {
+      kind: 'runs'
+      sessions: number
+      configs: number
+      runs: number
+      done: number
+      failed: number
+      reused: number
+    })
+
+export interface StudySteps {
+  steps: StudyStep[]
+  /** Its repos asked for and never built: their sessions use the default image. */
+  defaultImage: string[]
 }
 
 export interface StudyOptions {

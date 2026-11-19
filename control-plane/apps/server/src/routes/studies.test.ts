@@ -1215,63 +1215,209 @@ describe("a kept session's reference", () => {
   })
 })
 
-describe("a study's first step: its repos' sandbox images (AL-289)", () => {
+describe("a study's steps, in order, with when each ran (AL-295)", () => {
   let id: string
-  const image = async () => (await read(owner, id)).json().study.image
+  let configs: Array<{ id: string }>
+  const stepsOf = async () => (await read(owner, id)).json().study.steps
+  const brief = async () => (await stepsOf()).steps.map((s: any) => `${s.kind}:${s.state}`)
+  const step = async (kind: string, n = 0) => (await stepsOf()).steps.filter((s: any) => s.kind === kind)[n]
+  const ago = (s: number) => `now() - interval '${s} seconds'`
+  const later = (s: number) => `now() + interval '${s} seconds'`
 
   beforeAll(async () => {
-    resetValidator()
-    id = (await create(owner, { ...PLANNING, label: 'imaged' })).json().study.id
+    await h.db.run(`UPDATE org_sandbox SET provider = 'docker' WHERE org_id = $1`, [owner.orgId])
+  })
+  afterAll(async () => {
+    await h.db.run(`UPDATE org_sandbox SET provider = 'kubernetes' WHERE org_id = $1`, [owner.orgId])
+  })
+
+  beforeEach(async () => {
+    const made = (await create(owner, { ...PLANNING, label: 'stepped' })).json().study
+    ;({ id, configs } = made)
     await h.db.run(
       `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at, repo)
-       VALUES ($1, $2, 's-img-1', true, 5, 2, now(), 'acme/app'), ($1, $2, 's-img-2', true, 5, 2, now(), 'acme/web')`,
+       VALUES ($1, $2, 's-step-1', true, 5, 2, now(), 'acme/app'), ($1, $2, 's-step-2', true, 5, 2, now(), 'acme/app')`,
       [owner.orgId, id],
     )
   })
 
   afterEach(async () => {
-    await h.db.run(`DELETE FROM recipe_requests WHERE org_id = $1`, [owner.orgId])
-    await h.db.run(`DELETE FROM sandbox_recipes WHERE org_id = $1`, [owner.orgId])
-    await h.db.run(`DELETE FROM session_prep WHERE org_id = $1 AND session_id LIKE 's-img-%'`, [owner.orgId])
+    for (const table of ['recipe_requests', 'sandbox_recipes', 'harness_images']) {
+      await h.db.run(`DELETE FROM ${table} WHERE org_id = $1`, [owner.orgId])
+    }
+    await h.db.run(`DELETE FROM session_prep WHERE org_id = $1 AND session_id LIKE 's-step-%'`, [owner.orgId])
+    await h.db.run(`DELETE FROM study_runs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, id])
   })
 
-  const request = (repos: string[], status: string, error: string | null = null) =>
-    h.db.run(`INSERT INTO recipe_requests (org_id, reason, repos, status, error) VALUES ($1, 'study', $2, $3, $4)`, [
-      owner.orgId,
-      JSON.stringify(repos),
-      status,
-      error,
-    ])
-  const version = (repo: string, status: string) =>
+  /** The rows the mining service leaves (migration 067), each made `at` (an SQL time). */
+  const harnessImage = (status: string, at: string, how = 'pull') =>
     h.db.run(
-      `INSERT INTO sandbox_recipes (org_id, repo, version, dockerfile, install, read_at, written_by, provider,
-                                    base_image, status)
-       VALUES ($1, $2, 1, 'ARG BASE\nFROM \${BASE}\n', '', $3, 'agent', 'docker', 'base:1', $4)`,
-      [owner.orgId, repo, 'a'.repeat(40), status],
+      `INSERT INTO harness_images (org_id, provider, bundle, status, how, started_at, finished_at, created_at)
+       VALUES ($1, 'docker', 'b1', $2, $3, ${at}, CASE WHEN $2 = 'running' THEN null ELSE ${at} END, ${at})`,
+      [owner.orgId, status, how],
     )
+  const request = (fields: { status: string; at: string; round?: number; steps?: object }) =>
+    h.db.run(
+      `INSERT INTO recipe_requests (org_id, reason, repos, round, status, steps, created_at, finished_at)
+       VALUES ($1, $2, '["acme/app"]', $3, $4, $5, ${fields.at},
+               CASE WHEN $4 IN ('done', 'failed') THEN ${fields.at} END)`,
+      [
+        owner.orgId,
+        (fields.round ?? 1) > 1 ? 'failed' : 'study',
+        fields.round ?? 1,
+        fields.status,
+        JSON.stringify(fields.steps ?? {}),
+      ],
+    )
+  const version = (v: number, status: string, at: string) =>
+    h.db.run(
+      `INSERT INTO sandbox_recipes (org_id, repo, version, dockerfile, install, read_at, written_by, round, provider,
+                                    base_image, status, created_at, started_at, finished_at)
+       VALUES ($1, 'acme/app', $2, 'ARG BASE', '', $3, 'agent', $2, 'docker', 'base:1', $4, ${at},
+               CASE WHEN $4 <> 'queued' THEN ${at} END, CASE WHEN $4 IN ('ready', 'failed') THEN ${at} END)`,
+      [owner.orgId, v, 'a'.repeat(40), status],
+    )
+  const prep = (session: string, status: string, at: string) =>
+    h.db.run(
+      `INSERT INTO session_prep (org_id, session_id, version, status, started_at, finished_at)
+       VALUES ($1, $2, 9, $3, ${at}, CASE WHEN $3 IN ('ok', 'failed') THEN ${at} END)
+       ON CONFLICT (org_id, session_id, version) DO UPDATE SET status = excluded.status,
+         started_at = excluded.started_at, finished_at = excluded.finished_at`,
+      [owner.orgId, session, status],
+    )
+  const now = async () => new Date((await h.db.get<{ t: Date }>(`SELECT now() AS t`))!.t).toISOString()
+  const T = new Date().toISOString()
 
-  it('says which repos the recipe agent is writing for, then which images are being built', async () => {
-    expect(await image(), 'nothing asked for: nothing to say').toBeNull()
-    await request(['acme/app'], 'running')
-    expect(await image()).toEqual({ state: 'writing', repos: ['acme/app'] })
-    await h.db.run(`UPDATE recipe_requests SET status = 'done' WHERE org_id = $1`, [owner.orgId])
-    await version('acme/app', 'running')
-    expect(await image()).toEqual({ state: 'building', repos: ['acme/app'] })
-    await h.db.run(`UPDATE sandbox_recipes SET status = 'ready' WHERE org_id = $1`, [owner.orgId])
-    expect(await image(), 'built: the sessions are prepped on it').toBeNull()
-  })
+  it('walks a first study on a new machine through each step, each timed once it has begun', async () => {
+    expect(await brief(), 'nothing asked for its repo yet').toEqual(['harness:waiting', 'prep:waiting', 'runs:waiting'])
+    expect(await step('harness')).toMatchObject({ how: 'pull', since: null })
 
-  it('says which repos were asked for and never built: their sessions use the default image', async () => {
-    await request(['acme/web'], 'failed', 'the agent gave no answer')
-    expect(await image()).toEqual({ state: 'failed', repos: ['acme/web'] })
-  })
-
-  it('says nothing of the image of a repo whose sessions are prepped', async () => {
-    await request(['acme/app'], 'running')
-    await h.db.run(`INSERT INTO session_prep (org_id, session_id, version, status) VALUES ($1, 's-img-1', 9, 'ok')`, [
+    await harnessImage('running', later(1))
+    expect(await step('harness')).toMatchObject({ state: 'running', since: expect.any(String), until: null })
+    await h.db.run(`UPDATE harness_images SET status = 'ok', finished_at = ${later(120)} WHERE org_id = $1`, [
       owner.orgId,
     ])
-    expect(await image()).toBeNull()
+    const harness = await step('harness')
+    expect(Date.parse(harness.until) - Date.parse(harness.since)).toBeGreaterThanOrEqual(118_000)
+
+    await request({ status: 'queued', at: later(2) })
+    expect(await brief()).toEqual(['harness:done', 'base:waiting', 'tools:waiting', 'prep:waiting', 'runs:waiting'])
+    const t = await now()
+    await h.db.run(`UPDATE recipe_requests SET status = 'running', steps = $2 WHERE org_id = $1`, [
+      owner.orgId,
+      JSON.stringify({ base: { since: t } }),
+    ])
+    expect((await brief()).slice(1, 3), 'downloading the base image').toEqual(['base:running', 'tools:waiting'])
+    await h.db.run(`UPDATE recipe_requests SET steps = $2 WHERE org_id = $1`, [
+      owner.orgId,
+      JSON.stringify({ base: { since: t, until: t, pulled: true }, agent: { since: t } }),
+    ])
+    expect((await brief()).slice(1, 3)).toEqual(['base:done', 'tools:running'])
+    expect(await step('tools')).toMatchObject({ repos: ['acme/app'], round: 1, since: t, until: null })
+
+    await h.db.run(`UPDATE recipe_requests SET status = 'done', finished_at = now() WHERE org_id = $1`, [owner.orgId])
+    await version(1, 'running', later(3))
+    expect((await brief()).slice(2, 4)).toEqual(['tools:done', 'build:running'])
+    await h.db.run(`UPDATE sandbox_recipes SET status = 'ready', finished_at = ${later(60)} WHERE org_id = $1`, [
+      owner.orgId,
+    ])
+    expect(await step('build')).toMatchObject({ state: 'done', repos: ['acme/app'], since: expect.any(String) })
+
+    await prep('s-step-1', 'running', later(61))
+    expect(await step('prep')).toMatchObject({ state: 'running', sessions: 2, done: 0, until: null })
+    await prep('s-step-1', 'ok', later(70))
+    await prep('s-step-2', 'ok', later(80))
+    expect(await step('prep')).toMatchObject({ state: 'done', sessions: 2, done: 2, before: 0 })
+
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, started_at)
+       VALUES ($1, 'srun_step_1', $2, 's-step-1', $3, 'claude-code', 'running', ${later(81)}),
+              ($1, 'srun_step_2', $2, 's-step-2', $3, 'claude-code', 'queued', null)`,
+      [owner.orgId, id, configs[0]!.id],
+    )
+    expect(await step('runs')).toMatchObject({ state: 'running', runs: 2, done: 0, configs: configs.length })
+    await h.db.run(`UPDATE study_runs SET status = 'ok', finished_at = ${later(90)} WHERE study_id = $1`, [id])
+    expect(await brief()).toEqual(['harness:done', 'base:done', 'tools:done', 'build:done', 'prep:done', 'runs:done'])
+    expect((await stepsOf()).defaultImage).toEqual([])
+  })
+
+  it('skips, for a later study, what an earlier one made: a second study on the same repo goes to its preps', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: ago(86400), steps: { base: { since: T, until: T, pulled: true } } })
+    await version(1, 'ready', ago(86000))
+    expect(await brief()).toEqual([
+      'harness:skipped',
+      'base:skipped',
+      'tools:skipped',
+      'build:skipped',
+      'prep:waiting',
+      'runs:waiting',
+    ])
+    await prep('s-step-1', 'ok', ago(3600))
+    await prep('s-step-2', 'ok', ago(3600))
+    expect(await step('prep'), 'prepared for another study').toMatchObject({ state: 'skipped', before: 2 })
+  })
+
+  it('shows a build that failed, the agent asked again, and a repo never built using the base image', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: later(1), steps: { base: { since: T, until: T, pulled: false } } })
+    await version(1, 'failed', later(2))
+    await request({ status: 'running', at: later(3), round: 2, steps: { agent: { since: await now() } } })
+    expect(await brief()).toEqual([
+      'harness:skipped',
+      'base:skipped',
+      'tools:done',
+      'build:failed',
+      'tools:running',
+      'prep:waiting',
+      'runs:waiting',
+    ])
+    expect(await step('tools', 1)).toMatchObject({ round: 2 })
+    expect((await stepsOf()).defaultImage, 'still being written').toEqual([])
+    await h.db.run(`UPDATE recipe_requests SET status = 'done', finished_at = now() WHERE round = 2 AND org_id = $1`, [
+      owner.orgId,
+    ])
+    await version(2, 'failed', later(4))
+    expect((await brief()).slice(4, 6)).toEqual(['tools:done', 'build:failed'])
+    expect((await step('build', 1)).round).toBe(2)
+    expect((await stepsOf()).defaultImage).toEqual(['acme/app'])
+  })
+
+  it('leaves out what was asked for its repo once its preps had begun: none of them waited on it', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: later(1), steps: { base: { since: T, until: T, pulled: true } } })
+    await version(1, 'ready', later(2))
+    await prep('s-step-1', 'running', later(3))
+    await h.db.run(
+      `INSERT INTO recipe_requests (org_id, reason, repos, status, created_at)
+       VALUES ($1, 'asked', '["acme/app"]', 'running', ${later(4)})`,
+      [owner.orgId],
+    )
+    expect(await brief()).toEqual([
+      'harness:skipped',
+      'base:done',
+      'tools:done',
+      'build:done',
+      'prep:running',
+      'runs:waiting',
+    ])
+  })
+
+  it('has a Modal organization build its harness image, with no base image to download', async () => {
+    await h.db.run(
+      `UPDATE org_sandbox SET provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}' WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    try {
+      await request({ status: 'running', at: later(1), steps: { agent: { since: await now() } } })
+      expect(await brief()).toEqual(['harness:waiting', 'tools:running', 'prep:waiting', 'runs:waiting'])
+      expect(await step('harness')).toMatchObject({ how: 'build' })
+    } finally {
+      await h.db.run(
+        `UPDATE org_sandbox SET provider = 'docker', modal_token_id = null, modal_token_secret = null WHERE org_id = $1`,
+        [owner.orgId],
+      )
+    }
   })
 })
 

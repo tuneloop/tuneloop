@@ -49,7 +49,7 @@ import { ValidatorUnavailable, type SignalMethod, type ValidationError, type Val
 import { readSignals } from './config-signals'
 import type { DB } from './db'
 import { githubConnection } from './github'
-import { studyImage, type StudyImage } from './recipe'
+import { studySteps, type StudySteps } from './study-steps'
 import { hasImportedRepo } from './repo-bundles'
 import { newStudyConfigId, newStudyId } from './ids'
 import { REBUILT, sessionTitle } from './sessions'
@@ -400,8 +400,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
   judging: { comparisons: number; judged: number; failed: number; costUsd: number }
   results: StudyResults
-  /** Its first step, its repos' sandbox images (AL-289), while its sessions wait on it or when it came to nothing. */
-  image: StudyImage | null
+  /** Its steps, in order (AL-295): the images it needs, its sessions' preps, its runs; each with when it ran. */
+  steps: StudySteps
 }
 
 /** What the New study dialog is offered. */
@@ -1314,7 +1314,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     id,
   ])
   if (!row) return undefined
-  const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats, image] = await Promise.all([
+  const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats] = await Promise.all([
     db.all<{
       id: string
       role: 'baseline' | 'candidate'
@@ -1418,7 +1418,6 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         GROUP BY x.config_id ORDER BY avg(r.score) DESC, x.config_id`,
       [orgId, id],
     ),
-    studyImage(db, orgId, id),
   ])
   const byRun = new Map<string, Record<string, StudyRunSummary>>()
   for (const r of runs) {
@@ -1482,7 +1481,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         secondsPerSession: rounded(num(x.secondsPerSession), 1),
       })),
     },
-    image,
+    steps: await studySteps(db, orgId, id, { createdAt: iso(row.createdAt)!, configs: configs.length }),
   }
 }
 
