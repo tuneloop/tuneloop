@@ -35,6 +35,17 @@ A stream is a low-level exec with stdin attached, on a socket of its own.
 Without a TTY Docker multiplexes the command's output: each part is an 8-byte
 header (which stream, and how long) and its bytes. `demux` keeps stdout.
 
+A control call (any but exec, commit, build and pull) waits CONTROL_TIMEOUT for
+the daemon's answer. A daemon busy saving images answered them minutes late,
+and a run, a prep and recipe versions failed on its 60 s timeout (AL-291). A slow
+call is still running in the daemon, so it is waited for, never sent again: a
+second `containers.run` would start a second container. One the daemon doesn't
+answer even then is `SandboxUnavailable`, the provider's failure, not the
+work's: the work is handed back without spending an attempt. An exec's or a
+commit's time is the work's own (a command's child holding its output open, a
+container too large to save), so running past it stays the work's failure:
+handed back, the work would run into the same wall every time.
+
 Two things the SDK doesn't do for us:
 
   - `exec_run` has no timeout, and reads its output under the client's
@@ -67,16 +78,42 @@ from pathlib import Path
 
 import docker
 import docker.errors
+import requests
 
 from . import deadline
-from .base import KIND, Built, Exec, Limits, SandboxError
+from .base import KIND, Built, Exec, Limits, SandboxError, SandboxUnavailable
 
-CONTROL_TIMEOUT = 60  # everything but exec, commit, build and pull
+CONTROL_TIMEOUT = 600  # everything but exec, commit, build and pull: a busy daemon's answer (AL-291)
 COMMIT_TIMEOUT = 1800  # writing a large container's layer
 PULL_TIMEOUT = 3600  # a large image over a slow link
 BUILD_LOG = 8  # the lines of a failed build's log its error keeps
 CHECK_TIMEOUT = 5
 GRACE = 60  # beyond a command's own deadline, for the reply to arrive
+
+
+# A read the daemon didn't answer in time: the SDK's request (requests), its streamed body (urllib3's, raised from the
+# socket's), or the version check of a client it opens (a DockerException raised from one of those).
+_TIMEOUTS = (requests.exceptions.Timeout, TimeoutError)
+
+
+def _timed_out(e: BaseException | None) -> bool:
+    while e is not None:
+        if isinstance(e, _TIMEOUTS):
+            return True
+        e = e.__cause__
+    return False
+
+
+@contextlib.contextmanager
+def _answered(what: str) -> Iterator[None]:
+    """A control call: one the daemon doesn't answer in CONTROL_TIMEOUT is `SandboxUnavailable`; its other failures
+    are the caller's to say."""
+    try:
+        yield
+    except Exception as e:
+        if _timed_out(e):
+            raise SandboxUnavailable(f"docker did not answer {what} within {CONTROL_TIMEOUT} s: {e}") from e
+        raise
 
 
 def engine_lock(database_url: str) -> Callable[[str], contextlib.AbstractContextManager]:
@@ -126,7 +163,8 @@ class DockerProvider:
             return contextlib.nullcontext()
         if self._engine is None:
             try:
-                self._engine = self.client().info()["ID"]
+                with _answered("which engine it is"):
+                    self._engine = self.client().info()["ID"]
             except docker.errors.DockerException as e:
                 raise SandboxError(f"docker could not say which engine it is: {e}") from e
         return self._lock(f"tuneloop-docker-save:{self._engine}")
@@ -154,18 +192,19 @@ class DockerProvider:
                 {"Type": "image", "Source": ref, "Target": path, "ReadOnly": True} for path, ref in mounts.items()
             ]
         try:
-            container = self.client().containers.run(
-                image,
-                entrypoint=["sleep"],
-                command=[str(limits.timeout_s)],
-                detach=True,
-                auto_remove=True,
-                **kw,
-                nano_cpus=int(limits.cpu * 1e9),
-                mem_limit=f"{limits.memory_mb}m",
-                labels=labels or {},
-            )
-            config = container.image.attrs.get("Config") or {}
+            with _answered(f"the start of {image}"):
+                container = self.client().containers.run(
+                    image,
+                    entrypoint=["sleep"],
+                    command=[str(limits.timeout_s)],
+                    detach=True,
+                    auto_remove=True,
+                    **kw,
+                    nano_cpus=int(limits.cpu * 1e9),
+                    mem_limit=f"{limits.memory_mb}m",
+                    labels=labels or {},
+                )
+                config = container.image.attrs.get("Config") or {}
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker could not start {image}: {e}") from e
         base_command = {"Entrypoint": config.get("Entrypoint"), "Cmd": config.get("Cmd")}
@@ -210,9 +249,10 @@ class DockerProvider:
                 raise SandboxError(f"docker could not build the image: {' | '.join(_log_tail(log))}")
             image_id = (Path(tmp) / "iid").read_text().strip()
         try:
-            client = self.client()
-            client.images.get(image_id).tag(repository, tag=image_id.removeprefix("sha256:")[:12])
-            client.images.remove(pending)  # an untag: the image keeps its own name
+            with _answered("the naming of the image it built"):
+                client = self.client()
+                client.images.get(image_id).tag(repository, tag=image_id.removeprefix("sha256:")[:12])
+                client.images.remove(pending)  # an untag: the image keeps its own name
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker could not name the image it built: {e}") from e
         return Built(image_id, log)
@@ -269,27 +309,30 @@ class DockerSandbox:
     def put_tar(self, directory: str, tar: bytes) -> None:
         self._must(f"mkdir -p {shlex.quote(directory)}")
         try:
-            if not self._container.put_archive(directory, tar):
-                raise SandboxError(f"docker refused the archive for {directory}")
+            with _answered(f"put_archive {directory}"):
+                if not self._container.put_archive(directory, tar):
+                    raise SandboxError(f"docker refused the archive for {directory}")
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker put_archive {directory}: {e}") from e
 
     def get_tar(self, directory: str) -> bytes:
         directory = directory.rstrip("/") or "/"
         try:
-            stream, _ = self._container.get_archive(directory)
-            raw = b"".join(stream)
+            with _answered(f"get_archive {directory}"):
+                stream, _ = self._container.get_archive(directory)
+                raw = b"".join(stream)
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker get_archive {directory}: {e}") from e
         return _rebase(raw)
 
     def stream(self, argv: list[str]) -> DockerStream:
         try:
-            client = self._provider._connect(CONTROL_TIMEOUT)
-            exec_id = client.api.exec_create(
-                self._container.id, argv, stdin=True, stdout=True, stderr=False, tty=False, workdir="/", user="0"
-            )["Id"]
-            sock = client.api.exec_start(exec_id, socket=True)
+            with _answered(f"the start of {argv[0]!r}"):
+                client = self._provider._connect(CONTROL_TIMEOUT)
+                exec_id = client.api.exec_create(
+                    self._container.id, argv, stdin=True, stdout=True, stderr=False, tty=False, workdir="/", user="0"
+                )["Id"]
+                sock = client.api.exec_start(exec_id, socket=True)
         except docker.errors.DockerException as e:
             raise SandboxError(f"docker could not hold {argv[0]!r} open: {e}") from e
         raw = getattr(sock, "_sock", sock)
@@ -316,6 +359,8 @@ class DockerSandbox:
         except docker.errors.APIError as e:
             if e.status_code != 409:  # already being removed
                 raise SandboxError(f"docker could not remove the sandbox: {e}") from e
+        except _TIMEOUTS:
+            pass  # the daemon busy: the work is done or failed either way, and the container ends with its sleep
 
     def _must(self, script: str) -> None:
         result = self.exec(script, timeout=CONTROL_TIMEOUT)

@@ -72,6 +72,11 @@ class SandboxError(Exception):
     command's own failure, which is an `Exec` with its exit code."""
 
 
+class SandboxUnavailable(SandboxError):
+    """The provider didn't answer a call in its time (AL-291): nothing the work did, so the work is handed back
+    without spending an attempt, to be tried again from the start."""
+
+
 class Sandbox(Protocol):
     def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
         """`bash -c command`, as root, from `/`."""
