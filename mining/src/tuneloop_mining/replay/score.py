@@ -94,9 +94,10 @@ def check_output_present(ev: Evidence, args: dict) -> CheckResult:
 
 @register("grader")
 def check_grader(ev: Evidence, args: dict) -> CheckResult:
-    """The in-sandbox grader's answer (`grader.py`), scored by its rubric (`rubrics.compose`). Its criteria
-    become informational sub-rows. No answer (the grader failed or did not run) leaves the cell ungraded
-    rather than scored 0, so it can be graded later."""
+    """The in-sandbox grader's answer (`grader.py`), scored by the rubric it was asked by (`rubrics.compose`):
+    its study's own, which `grade.json` holds as `definition`. Its criteria become informational sub-rows. No
+    answer (the grader failed or did not run) leaves the cell ungraded rather than scored 0, so it can be graded
+    later."""
     weight = float(args.get("weight", 1))
     trial = ev.scratch.get("trial_dir")
     path = Path(trial) / "grader" / "grade.json" if trial else None
@@ -104,7 +105,7 @@ def check_grader(ev: Evidence, args: dict) -> CheckResult:
     if not doc.get("ok") or not isinstance(doc.get("answer"), dict):
         ev.scratch["ungraded"] = doc.get("error") or "the grader did not run"
         return CheckResult("grader", "judge", 0.0, weight, False, f"not graded: {ev.scratch['ungraded']}")
-    c = rubrics.compose(doc["rubric"], doc["answer"])
+    c = rubrics.compose(doc["definition"], doc["answer"])
     ev.scratch["analysis"] = c["analysis"]
     ev.scratch["criteria"] = [
         {

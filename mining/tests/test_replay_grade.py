@@ -33,13 +33,13 @@ class Rubrics(unittest.TestCase):
             },
             "analysis": "ok",
         }
-        c = rubrics.compose("session", answer)
+        c = rubrics.compose(rubrics.RUBRICS["session"], answer)
         self.assertEqual(c["score"], round((4 * 0.67 + 4 * 1 + 1 * 0.67) / 9, 3))
         self.assertIsNone(next(r for r in c["criteria"] if r["name"] == "tests")["score"])
         self.assertIsNone(next(r for r in c["criteria"] if r["name"] == "decisions")["score"], "none to honour")
         self.assertIsNone(c["cap"])
         answer["criteria"]["correctness"]["label"] = "wrong_or_broken"
-        self.assertEqual(rubrics.compose("session", answer)["cap"]["value"], 0.3)
+        self.assertEqual(rubrics.compose(rubrics.RUBRICS["session"], answer)["cap"]["value"], 0.3)
 
     def test_decisions_are_counted_over_those_that_apply(self):
         answer = {
@@ -54,7 +54,7 @@ class Rubrics(unittest.TestCase):
                 "scope": {"evidence": "", "label": "focused"},
             },
         }
-        c = rubrics.compose("session_answer", answer)
+        c = rubrics.compose(rubrics.RUBRICS["session_answer"], answer)
         decided = next(r for r in c["criteria"] if r["name"] == "decisions")
         self.assertEqual((decided["score"], decided["label"]), (0.5, "1 of 2"))
         self.assertEqual(c["score"], round((2 * 0.5 + 4 + 2 + 1) / 9, 3))
@@ -254,7 +254,10 @@ class HostGrading(unittest.TestCase):
             },
             "analysis": "It told the user the opposite.",
         }
-        g = self.grade({"rubric": "session_answer", "ok": True, "cost_usd": 0.8, "turns": 12, "answer": answer})
+        g = self.grade(
+            {"rubric": "session_answer", "definition": rubrics.RUBRICS["session_answer"], "ok": True}
+            | {"cost_usd": 0.8, "turns": 12, "answer": answer}
+        )
         self.assertEqual(g["score"], round((2 * 0 + 4 * 0 + 2 * 0 + 1 * 1) / 9, 3))  # as `rubrics.compose` rounds
         self.assertEqual(g["analysis"], "It told the user the opposite.")
         self.assertEqual(g["verdict"], "unresolved")
@@ -283,7 +286,9 @@ class HostGrading(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "grader").mkdir()
             (Path(d) / "grader" / "grade.json").write_text(
-                json.dumps({"rubric": "session", "ok": True, "answer": answer})
+                json.dumps(
+                    {"rubric": "session", "definition": rubrics.RUBRICS["session"], "ok": True, "answer": answer}
+                )
             )
             empty = score.evaluate(task, "done", "", "diff --git a/x b/x", trial_dir=d)
             patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@\n-a\n+b\n"
@@ -307,7 +312,7 @@ class HostGrading(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 (Path(d) / "grader").mkdir()
                 (Path(d) / "grader" / "grade.json").write_text(
-                    json.dumps({"rubric": rubric, "ok": True, "answer": answer})
+                    json.dumps({"rubric": rubric, "definition": rubrics.RUBRICS[rubric], "ok": True, "answer": answer})
                 )
                 g = score.evaluate({"type": "session", "gt_git": gt_git}, "", "", "diff --git a/x b/x", trial_dir=d)
             self.assertEqual((g["score"], g["verdict"]), (1.0, "resolved"), rubric)
@@ -335,7 +340,11 @@ class InlineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cell = Path(d)
             (cell / "grader").mkdir()
-            (cell / "grader" / "grade.json").write_text(json.dumps({"rubric": "session", "ok": True, "answer": answer}))
+            (cell / "grader" / "grade.json").write_text(
+                json.dumps(
+                    {"rubric": "session", "definition": rubrics.RUBRICS["session"], "ok": True, "answer": answer}
+                )
+            )
             # what the verifier leaves when a command ran and the patch named no test file
             (cell / "verifier").mkdir()
             (cell / "verifier" / "new_tests.txt").write_text("")
@@ -372,14 +381,21 @@ class EnvironmentJudgment(unittest.TestCase):
             "analysis": "",
         }
         self.assertEqual(
-            rubrics.schema("session_answer", [])["properties"]["environment"]["properties"]["verdict"]["enum"],
+            rubrics.schema(rubrics.RUBRICS["session_answer"], [])["properties"]["environment"]["properties"]["verdict"][
+                "enum"
+            ],
             ["no", "worked_around", "blocked"],
         )
-        self.assertEqual(rubrics.compose("session_answer", answer)["environment"]["verdict"], "blocked")
+        self.assertEqual(
+            rubrics.compose(rubrics.RUBRICS["session_answer"], answer)["environment"]["verdict"], "blocked"
+        )
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "grader").mkdir()
             (Path(d) / "grader" / "grade.json").write_text(
-                json.dumps({"rubric": "session_answer", "ok": True, "answer": answer})
+                json.dumps(
+                    {"rubric": "session_answer", "definition": rubrics.RUBRICS["session_answer"], "ok": True}
+                    | {"answer": answer}
+                )
             )
             g = score.evaluate({"type": "session", "gt_git": False}, "an answer", "", "ref", trial_dir=d)
         env = next(c for c in g["checks"] if c["name"] == "environment")
@@ -387,5 +403,5 @@ class EnvironmentJudgment(unittest.TestCase):
         self.assertIn("blocked: queries on insights refused | every query refused | no other path", env["detail"])
         without = {k: v for k, v in answer.items() if k != "environment"}
         self.assertEqual(
-            g["score"], rubrics.compose("session_answer", without)["score"]
+            g["score"], rubrics.compose(rubrics.RUBRICS["session_answer"], without)["score"]
         )  # the environment never moves the score

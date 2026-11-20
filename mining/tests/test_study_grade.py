@@ -31,26 +31,26 @@ def answer(outcome="same_outcome", decisions=("honoured", "violated", "n_a")):
 
 
 def test_decisions_are_counted_on_the_host_honoured_over_those_that_apply():
-    c = rubrics.compose("session", answer())
+    c = rubrics.compose(rubrics.RUBRICS["session"], answer())
     rows = {r["name"]: r for r in c["criteria"]}
     assert (rows["decisions"]["score"], rows["decisions"]["label"]) == (0.5, "1 of 2")
     assert rows["decisions"]["note"] == "1 of 2 applicable decisions honoured, 1 violated, 1 not applicable"
     assert rows["tests"]["score"] is None
     r = rubrics.RUBRICS["session"]
-    w = {c["name"]: c["weight"] for c in r["criteria"]} | {"decisions": r["decided"]["weight"]}
+    w = {c["name"]: c["weight"] for c in r["criteria"]} | {"decisions": r["decisions"]["weight"]}
     assert max(w, key=w.get) == "outcome", "the outcome weighs most"
     applied = w["outcome"] + w["decisions"] + w["correctness"] + w["scope"]
     assert c["score"] == round((w["outcome"] + 0.5 * w["decisions"] + w["correctness"] + w["scope"]) / applied, 3)
 
 
 def test_a_session_whose_decisions_none_apply_is_graded_on_the_rest():
-    c = rubrics.compose("session", answer(decisions=("n_a", "n_a", "n_a")))
+    c = rubrics.compose(rubrics.RUBRICS["session"], answer(decisions=("n_a", "n_a", "n_a")))
     assert next(r for r in c["criteria"] if r["name"] == "decisions")["score"] is None
-    assert rubrics.compose("session", {**answer(), "decisions": []})["score"] is not None
+    assert rubrics.compose(rubrics.RUBRICS["session"], {**answer(), "decisions": []})["score"] is not None
 
 
 def test_the_schema_asks_for_each_decision_by_id():
-    s = rubrics.schema("session", [d["id"] for d in DECISIONS])
+    s = rubrics.schema(rubrics.RUBRICS["session"], [d["id"] for d in DECISIONS])
     d = s["properties"]["decisions"]
     assert (d["minItems"], d["maxItems"]) == (3, 3)
     assert d["items"]["properties"]["id"]["enum"] == ["D1", "D2", "D3"]
@@ -219,3 +219,93 @@ def test_simulator_text_says_which_messages_went_out_late_and_shows_a_nudge():
     text = grade.simulator_text(steps, script)
     assert "3. nudge, about no message of the session's (none was left)\n  sent: 'Go ahead and implement it.'" in text
     assert "4. send, about the session's message 2, skipped earlier and sent once none was left: 'rebase" in text
+
+
+def custom() -> dict:
+    """A study's own grading: its own rules, the outcome asked yes or no, a docs criterion of five labels that may
+    not apply, the decisions weighing nothing, no cap; the rubric for a session that changed nothing left as is."""
+    labels = lambda *names: [{"label": n, "meaning": f"it is {n}"} for n in names]  # noqa: E731
+    return {
+        **grade.defaults(),
+        "rules": "Grade it strictly.\n",
+        "session": {
+            "decisions": {"weight": 0},
+            "cap": None,
+            "criteria": [
+                {"name": "outcome", "weight": 1, "question": "Does it ship?", "na": None, "items": None,
+                 "labels": labels("yes", "no")},
+                {"name": "docs", "weight": 3, "question": "Are the docs kept current?", "na": "no docs exist",
+                 "items": "each doc touched", "labels": labels("great", "good", "fair", "poor", "none")},
+            ],
+        },
+    }  # fmt: skip
+
+
+def graded_by(grading: dict | None) -> dict[str, str]:
+    return grade.inputs(
+        {}.get,
+        "session",
+        grading=grading,
+        reference={"patches": [], "flags": [], "empty": "x"},
+        decisions=DECISIONS[:1],
+        session={"events": [], "toolCalls": []},
+        first="r1",
+        places=[],
+        patches={},
+        doc=None,
+        runs=[],
+        simulator=[],
+        script=[],
+        entries=[],
+        start_dir="/Users/dev/app",
+        checkouts=[{"path": "/Users/dev/app", "repo": "acme/app"}],
+        work_dir="/Users/dev/app",
+        has_tests=False,
+        baseline=None,
+    )
+
+
+def test_a_studys_own_rubric_is_what_its_grader_is_told_and_asked():
+    files = graded_by(custom())
+    md = files["GRADE.md"]
+    assert "Grade it strictly." in md and grade.SESSION_RULES not in md, "the study's rules, not the code's"
+    assert "**docs**: Are the docs kept current? In the evidence, list each doc touched." in md
+    assert "- `great`: it is great\n" in md and "- `n_a`: only if no docs exist\n" in md
+    assert "**correctness**" not in md, "a criterion the study removed is not asked"
+    asked = json.loads(files["schema.json"])["properties"]["criteria"]["properties"]
+    assert list(asked) == ["outcome", "docs"]
+    assert asked["docs"]["properties"]["label"]["enum"] == ["great", "good", "fair", "poor", "none", "n_a"]
+    assert asked["outcome"]["properties"]["label"]["enum"] == ["yes", "no"]
+
+
+def test_with_no_rubric_of_its_own_a_run_is_graded_by_the_default():
+    assert graded_by(None) == graded_by(grade.defaults())
+    assert grade.SESSION_RULES in graded_by(None)["GRADE.md"]
+
+
+def test_a_criterions_labels_score_evenly_from_its_best_to_its_worst():
+    assert [rubrics.values(n) for n in (2, 3, 4, 5)] == [
+        (1.0, 0.0),
+        (1.0, 0.5, 0.0),
+        (1.0, 0.67, 0.33, 0.0),
+        (1.0, 0.75, 0.5, 0.25, 0.0),
+    ]
+
+
+def test_a_studys_own_weights_and_labels_score_its_runs():
+    marks = {
+        "decisions": [{"id": "D1", "evidence": "e", "verdict": "violated"}],
+        "criteria": {"outcome": {"evidence": "e", "label": "yes"}, "docs": {"evidence": "e", "label": "fair"}},
+        "analysis": "",
+    }
+    c = rubrics.compose(custom()["session"], marks)
+    rows = {r["name"]: r for r in c["criteria"]}
+    assert (rows["outcome"]["score"], rows["docs"]["score"], rows["decisions"]["weight"]) == (1.0, 0.5, 0.0)
+    assert c["score"] == round((1 * 1.0 + 3 * 0.5) / 4, 3), "a violated decision weighing nothing moves nothing"
+    assert c["cap"] is None
+
+
+def test_a_studys_own_cap_holds_its_score_down():
+    rubric = {**custom()["session"], "cap": {"criterion": "docs", "label": "poor", "value": 0.2}}
+    marks = {"criteria": {"outcome": {"label": "yes"}, "docs": {"label": "poor"}}, "decisions": []}
+    assert rubrics.compose(rubric, marks)["cap"] == {"value": 0.2, "reason": "docs = poor"}

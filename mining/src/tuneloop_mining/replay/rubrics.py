@@ -5,16 +5,24 @@ Enterprise's `eval/taskreplay/replay/rubrics.py`, ported, with only the session'
 rubrics kept, built from its criteria.
 
 A criterion is answered with one label from a fixed set, best first; a label's value
-is its position (4 labels: 1 / .67 / .33 / 0, 3 labels: 1 / .5 / 0), so the model
-never writes a number. A session's decisions are counted instead: the grader marks
-each honoured, violated or not applicable. The arithmetic runs on the host, so a weight
-or a value can change without grading anything again.
+is its position, evenly from 1 to 0 (`values`: 4 labels 1 / .67 / .33 / 0, 3 labels
+1 / .5 / 0), so the model never writes a number. A session's decisions are counted
+instead: the grader marks each honoured, violated or not applicable. The arithmetic
+runs on the host.
+
+These are the defaults. A study keeps its own copy, made when it was created and
+fixed from then on, which the user may have edited (`study/grade.py` `defaults`); its
+runs are asked and scored by that copy (`schema`, `compose`).
 """
 
 from __future__ import annotations
 
 NA = "n_a"
-_VALUES = {4: (1.0, 0.67, 0.33, 0.0), 3: (1.0, 0.5, 0.0)}
+
+
+def values(n: int) -> tuple[float, ...]:
+    """The values of a criterion's `n` labels, best first: evenly from 1 to 0, to two places."""
+    return tuple(round((n - 1 - i) / (n - 1), 2) for i in range(n)) if n > 1 else (1.0,)
 
 
 def crit(
@@ -34,7 +42,7 @@ def crit(
         "question": question,
         "na": na,
         "items": items,
-        "labels": [{"label": lab, "meaning": m, "value": v} for (lab, m), v in zip(labels, _VALUES[len(labels)])],
+        "labels": [{"label": lab, "meaning": m} for lab, m in labels],
     }
 
 
@@ -97,11 +105,21 @@ DECIDED = {
     NA: "the outcome has nothing it is about (the run never built the part it constrains); what is missing counts "
     "under outcome, not here",
 }
+# What GRADE.md says each rubric's session is: the code's, never a study's.
+ABOUT = {
+    "session": {
+        "task": "a whole coding session, redone from its first message",
+        "intro": "The outcome is judged against the session's whole reference: every place its own calls changed.",
+    },
+    "session_answer": {
+        "task": "a whole coding session whose own calls changed no files, redone from its first message",
+        "intro": "Its outcome is what the candidate told the user, against what the session's agent told the "
+        "developer (`session.txt`).",
+    },
+}
 RUBRICS["session"] = {
-    "task": "a whole coding session, redone from its first message",
-    "intro": "The outcome is judged against the session's whole reference: every place its own calls changed.",
+    "decisions": {"weight": 2},
     "cap": {"criterion": "correctness", "label": "wrong_or_broken", "value": 0.3},
-    "decided": {"weight": 2},
     "criteria": [
         crit(
             "outcome",
@@ -122,10 +140,8 @@ RUBRICS["session"] = {
     ],
 }
 RUBRICS["session_answer"] = {
-    "task": "a whole coding session whose own calls changed no files, redone from its first message",
-    "intro": "Its outcome is what the candidate told the user, against what the session's agent told the developer "
-    "(`session.txt`).",
-    "decided": {"weight": 2},
+    "decisions": {"weight": 2},
+    "cap": None,
     "criteria": [
         crit(
             "answers",
@@ -149,11 +165,10 @@ RUBRICS["session_answer"] = {
 # --- the answer's shape ----------------------------------------------------------------
 
 
-def schema(name: str, ref_ids: list[str]) -> dict:
-    """The JSON schema of the grader's answer (Claude Code's --json-schema). Evidence comes before each
-    label, so the label follows from it. `ref_ids` are a counted rubric's reference items, or a session's
-    decisions."""
-    rubric = RUBRICS[name]
+def schema(rubric: dict, ref_ids: list[str], environment: dict | None = None) -> dict:
+    """The JSON schema of the grader's answer (Claude Code's --json-schema) by `rubric` (a `RUBRICS` value, or a
+    study's own). Evidence comes before each label, so the label follows from it. `ref_ids` are a session's
+    decisions; `environment` the environment question's verdicts ({verdict: meaning}), `ENVIRONMENT` by default."""
     obj = lambda props, required=None: {
         "type": "object",
         "additionalProperties": False,  # noqa: E731
@@ -170,7 +185,7 @@ def schema(name: str, ref_ids: list[str]) -> dict:
         for c in rubric["criteria"]
     }
     props: dict = {}
-    if rubric.get("decided"):
+    if rubric.get("decisions"):
         item = (
             obj(
                 {
@@ -189,7 +204,7 @@ def schema(name: str, ref_ids: list[str]) -> dict:
         {
             "evidence": {"type": "string"},
             "gaps": {"type": "array", "items": {"type": "string"}},
-            "verdict": {"type": "string", "enum": list(ENVIRONMENT)},
+            "verdict": {"type": "string", "enum": list(environment or ENVIRONMENT)},
             "another_path": {"type": "boolean"},
         }
     )
@@ -234,19 +249,19 @@ evidence (false otherwise).
 # --- the arithmetic (host) ----------------------------------------------------------------
 
 
-def compose(name: str, answer: dict) -> dict:
+def compose(rubric: dict, answer: dict) -> dict:
     """{score, criteria: [{name, weight, score | None (n/a), label, note}], cap, analysis} from the grader's
-    answer. The score is the weighted mean over the criteria that apply; None when none does."""
-    rubric = RUBRICS[name]
+    answer, by the rubric it was asked by. The score is the weighted mean over the criteria that apply; None when
+    none does."""
     rows: list[dict] = []
-    if rubric.get("decided"):
+    if rubric.get("decisions"):
         marked = [d for d in answer.get("decisions") or [] if isinstance(d, dict)]
         honoured = sum(1 for d in marked if d.get("verdict") == "honoured")
         violated = sum(1 for d in marked if d.get("verdict") == "violated")
         rows.append(
             {
                 "name": "decisions",
-                "weight": float(rubric["decided"]["weight"]),
+                "weight": float(rubric["decisions"]["weight"]),
                 "score": round(honoured / (honoured + violated), 3) if honoured + violated else None,
                 "label": f"{honoured} of {honoured + violated}" if honoured + violated else NA,
                 "note": (
@@ -261,7 +276,8 @@ def compose(name: str, answer: dict) -> dict:
     for c in rubric["criteria"]:
         got = given.get(c["name"]) or {}
         label = got.get("label")
-        value = next((lab["value"] for lab in c["labels"] if lab["label"] == label), None)
+        names = [lab["label"] for lab in c["labels"]]
+        value = values(len(names))[names.index(label)] if label in names else None
         rows.append(
             {
                 "name": c["name"],
