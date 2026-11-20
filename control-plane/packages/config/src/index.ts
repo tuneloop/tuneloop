@@ -1,5 +1,6 @@
 export * from './blobs'
 export * from './compile'
+export * from './custom-providers'
 export * from './import'
 export * from './public'
 export * from './rows'
