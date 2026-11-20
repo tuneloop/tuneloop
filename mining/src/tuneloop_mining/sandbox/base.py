@@ -13,8 +13,8 @@ new reference. References are the provider's own and opaque to everyone else:
 
 A sandbox runs as root, from the image's filesystem, with no network unless
 `network` is asked for, and with other images mounted read-only at paths of
-their own when `mounts` asks (the harness image, AL-284: Docker and Modal; not
-Kubernetes yet). A provider also builds an image from a Dockerfile (`build`),
+their own when `mounts` asks (the harness image, AL-284: an image mount on
+Docker, `mount_image` on Modal, an image volume on Kubernetes). A provider also builds an image from a Dockerfile (`build`),
 with a context folder when one is given. One whose `snapshots_by_build` is
 true makes a session's snapshot as a build rather than in a sandbox it then
 snapshots (`image.session_snapshot`; Docker's BuildKit, AL-285). Commands run through `bash -c`. `stream` holds a

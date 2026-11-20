@@ -142,11 +142,11 @@ the other configs on the same sessions and rated. It is the mining image in a
 Deployment of its own, with the same ServiceAccount, so it needs nothing
 beyond sections 1, 2 and 5:
 
-- **Sandboxes on Modal** (or Docker). A run's sandbox has no network: the
-  harness's calls come back over the provider's exec stream to the worker,
-  which sends them to the gateway on the organization's Mining key. Kubernetes
-  sandboxes have no such stream yet, so an organization on them can't run
-  studies.
+- **Sandboxes on Modal, Kubernetes or Docker.** A run's sandbox has no
+  network: the harness's calls come back over the provider's exec stream to
+  the worker, which sends them to the gateway on the organization's Mining
+  key. On Kubernetes that stream is the exec websocket, through the API
+  server.
 - **The worker reaches the gateway's Service and Modal's API.** Nothing has to
   reach the sandbox, and the sandbox reaches nothing.
 - **The models**, picked per study from those the organization's published
@@ -161,8 +161,9 @@ beyond sections 1, 2 and 5:
 The harnesses are one image per organization and harness bundle
 (`replay/harness.Dockerfile`, docs/sandbox-images.md), built by the
 organization's provider when one of its studies starts, on a thread of the
-replay worker's own, and mounted read-only into every run's sandbox. Kubernetes sandboxes can't mount or build it yet, as
-they run no replays.
+replay worker's own, and mounted read-only into every run's sandbox. On
+Kubernetes, which builds no images, the published one is copied into the
+snapshot repository and mounted as an image volume.
 
 `deploy.sh` rolls the worker after the gateway, whose migrations make its
 tables and whose model listing carries each model's window, and only while it

@@ -12,15 +12,23 @@ A sandbox is a Pod idling in `sleep infinity`, in the sandbox namespace:
     namespace's NetworkPolicies select on. The label is the network.
 
 Commands go over the exec stream, under `timeout` (deadline.py). Files go in
-and out as base64 text, since binary frames are unreliable in the Python
-client, and in pieces: each exec moves at most `chunk_size` bytes through a
-file in the pod's scratch dir. One exec per piece bounds memory too, as the
-client keeps everything an exec prints.
+and out as base64 text, and in pieces: each exec moves at most `chunk_size`
+bytes through a file in the pod's scratch dir. One exec per piece bounds
+memory too, as the client keeps everything an exec prints.
+
+A command held open (`stream`, the replay relay's) is the same exec in binary
+mode, with stdin, driven by one thread of its own (`KubernetesStream`).
+
+An image mounted into the sandbox (`mounts`, the harness image) is an image
+volume, read-only at its path: Kubernetes's own, on in EKS 1.37 (checked
+2026-11-20; older versions not checked).
 
 A snapshot is an OCI image, built with no image builder:
 
   1. At start, once the pod runs, capture.sh records a baseline: a marker
-     file, then every path on the root filesystem.
+     file, then every path on the root filesystem. Only for a sandbox labelled
+     with the image it makes (`KIND`): the walk takes a while under gVisor,
+     and a run's or a judgment's sandbox never snapshots.
   2. `snapshot()` runs it again: a tar of every path whose ctime is newer
      than the marker, and the baseline paths that are gone.
   3. Host side, layer.py turns those into one gzipped layer with whiteouts,
@@ -43,16 +51,18 @@ import base64
 import io
 import os
 import posixpath
+import queue
 import secrets
 import tarfile
 import tempfile
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from importlib import resources
 from typing import Any, BinaryIO
 
 from . import deadline
-from .base import Exec, Limits, SandboxError
+from .base import KIND, Exec, Limits, SandboxError
 from .layer import build_layer, parse_listing
 from .registry import Snapshots
 
@@ -60,7 +70,8 @@ CAPTURE = (resources.files(__package__) / "capture.sh").read_text()
 
 NETWORK_LABEL = "tuneloop.dev/sandbox-network"
 SCRATCH = "/.tuneloop"  # the provider's own files in the pod; capture.sh leaves it out
-FRAME = 256 << 10  # characters per stdin frame
+FRAME = 256 << 10  # characters per stdin frame; bytes, for a held-open stream
+PUMP_WAIT = 0.02  # how long a stream's pump waits for output before it looks for more to send
 TRANSFER_TIMEOUT = 600  # one piece of a file, in or out
 CAPTURE_TIMEOUT = 3600  # listing and tarring a whole root filesystem
 GRACE = 60  # beyond a command's own deadline, for the stream to close
@@ -85,7 +96,7 @@ class KubernetesProvider:
         runtime_class: str = "gvisor",
         node_selector: dict[str, str] | None = None,
         api: Any = None,
-        connect: Callable[[str, list[str], bool], Any] | None = None,
+        connect: Callable[..., Any] | None = None,  # (pod, argv, stdin, binary=False) -> a WSClient
         scratch: str = SCRATCH,
         chunk_size: int = 8 << 20,
         clock: Callable[[], float] = time.monotonic,
@@ -113,7 +124,7 @@ class KubernetesProvider:
             self._api = client.CoreV1Api()
         return self._api
 
-    def _stream(self, pod: str, argv: list[str], stdin: bool):
+    def _stream(self, pod: str, argv: list[str], stdin: bool, binary: bool = False):
         from kubernetes import client
         from kubernetes.stream import stream
 
@@ -129,10 +140,26 @@ class KubernetesProvider:
             stderr=True,
             tty=False,
             _preload_content=False,
+            binary=binary,
         )
 
-    def pod_manifest(self, name: str, image: str, network: bool, limits: Limits, labels: dict[str, str] | None) -> dict:
+    def pod_manifest(
+        self,
+        name: str,
+        image: str,
+        network: bool,
+        limits: Limits,
+        labels: dict[str, str] | None,
+        mounts: dict[str, str] | None = None,
+    ) -> dict:
         resources_ = {"cpu": f"{round(limits.cpu * 1000)}m", "memory": f"{limits.memory_mb}Mi"}
+        volumes = [
+            {"name": f"mount-{i}", "image": {"reference": ref, "pullPolicy": "IfNotPresent"}}
+            for i, ref in enumerate((mounts or {}).values())
+        ]
+        volume_mounts = [
+            {"name": f"mount-{i}", "mountPath": path, "readOnly": True} for i, path in enumerate(mounts or {})
+        ]
         spec: dict[str, Any] = {}
         if self.runtime_class:
             spec["runtimeClassName"] = self.runtime_class
@@ -154,8 +181,10 @@ class KubernetesProvider:
                     "workingDir": "/",
                     "securityContext": {"runAsUser": 0, "runAsGroup": 0},
                     "resources": {"requests": dict(resources_), "limits": dict(resources_)},
+                    **({"volumeMounts": volume_mounts} if volume_mounts else {}),
                 }
             ],
+            **({"volumes": volumes} if volumes else {}),
         }
         return {
             "apiVersion": "v1",
@@ -181,15 +210,12 @@ class KubernetesProvider:
         labels: dict[str, str] | None = None,
         mounts: dict[str, str] | None = None,
     ) -> KubernetesSandbox:
-        if mounts:
-            # Image volumes, or an init container that copies one in: not built while Kubernetes runs no replays
-            # (`stream`), the only sandboxes that mount one.
-            raise SandboxError("image mounts are not built for Kubernetes sandboxes yet: use Modal or Docker")
         from kubernetes import client
 
         pinned = self.snapshots.ensure(image)
+        mounted = {path: self.snapshots.ensure(ref) for path, ref in (mounts or {}).items()}
         name = f"sandbox-{secrets.token_hex(6)}"
-        body = client.V1Pod.model_validate(self.pod_manifest(name, pinned, network, limits, labels))
+        body = client.V1Pod.model_validate(self.pod_manifest(name, pinned, network, limits, labels, mounted))
         try:
             self.api().create_namespaced_pod(self.namespace, body)
         except client.ApiException as e:
@@ -197,7 +223,9 @@ class KubernetesProvider:
         sandbox = KubernetesSandbox(self, name, pinned)
         try:
             self._wait_running(name)
-            sandbox._sh(CAPTURE, self.scratch, "baseline", timeout=CAPTURE_TIMEOUT, script_name="capture")
+            if (labels or {}).get(KIND):
+                sandbox._sh(CAPTURE, self.scratch, "baseline", timeout=CAPTURE_TIMEOUT, script_name="capture")
+                sandbox._baseline = True
         except BaseException:
             sandbox.close()
             raise
@@ -239,6 +267,11 @@ class KubernetesProvider:
             raise SandboxError(f"kubernetes unreachable: {e}") from e
         self.snapshots.check()
 
+    def pull(self, ref: str) -> str:
+        """Registry image `ref` as this deployment's: copied into the snapshot repository, pinned by digest. How a
+        published image (the harness image) becomes one a sandbox mounts."""
+        return self.snapshots.ensure(ref)
+
     def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
         raise SandboxError("image builds are not built for Kubernetes sandboxes yet: use Modal or Docker")
 
@@ -247,14 +280,21 @@ class KubernetesSandbox:
     def __init__(self, provider: KubernetesProvider, pod: str, image: str):
         self._provider, self.pod, self.image = provider, pod, image
         self._closed = False
+        self._streams: list[KubernetesStream] = []
+        self._baseline = False  # what a snapshot is taken against, recorded at start for a KIND-labelled sandbox
 
     def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
         return self._run(deadline.argv(command, timeout, env), timeout)
 
-    def stream(self, argv: list[str]):
-        # The exec websocket `_run` already uses, held open with stdin: not built while the Kubernetes path is
-        # shelved (docs/task-replay.md §5.1).
-        raise SandboxError("task replay's streams are not built for Kubernetes sandboxes yet: use Modal or Docker")
+    def stream(self, argv: list[str]) -> KubernetesStream:
+        """`argv` held open over the exec websocket, in binary mode, with stdin (docs/task-replay.md §5.1)."""
+        try:
+            ws = self._provider._connect(self.pod, argv, True, binary=True)
+        except Exception as e:  # ApiException(status=0) for a failed websocket handshake
+            raise SandboxError(f"exec in pod {self.pod} could not hold {argv[0]!r} open: {e}") from e
+        held = KubernetesStream(ws, f"{argv[0]!r} in pod {self.pod}")
+        self._streams.append(held)
+        return held
 
     def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
         directory, name = posixpath.split(path)
@@ -281,6 +321,11 @@ class KubernetesSandbox:
             self._sh('rm -f "$1"', part)
 
     def snapshot(self) -> str:
+        if not self._baseline:
+            raise SandboxError(
+                f"pod {self.pod} has no baseline to snapshot against: a sandbox that makes an image is started "
+                f"with the {KIND} label"
+            )
         scratch = self._provider.scratch
         self._sh(CAPTURE, scratch, "diff", timeout=CAPTURE_TIMEOUT, script_name="capture")
         try:
@@ -298,6 +343,8 @@ class KubernetesSandbox:
         if self._closed:
             return
         self._closed = True
+        for held in self._streams:
+            held.abort()  # its command dies with the pod; on the v4 protocol, its stdin couldn't be closed
         from kubernetes import client
 
         try:
@@ -384,3 +431,91 @@ class KubernetesSandbox:
         if deadline.timed_out(code, self._provider._clock() - started, timeout):
             code = None
         return Exec(code, "".join(out), "".join(err))
+
+
+class _Discard:
+    """In place of the client's copy of everything an exec prints (`WSClient._all`), which `stream()` keeps with no
+    way to turn it off: a relay held open for hours would grow it by hundreds of MB."""
+
+    def write(self, data) -> None:
+        pass
+
+    def getvalue(self) -> bytes:
+        return b""
+
+
+_CLOSE, _ABORT = object(), object()
+
+
+class KubernetesStream:
+    """A command held open over its exec websocket (`Sandbox.stream`). One thread, the pump, makes every call on the
+    websocket: the client is built to be driven from one thread, and a TLS connection read in one thread while
+    another writes it isn't safe. The relay sends from several threads and reads in another, so `send` queues what
+    the pump writes, and `chunks` yields what it read. The pump writes what is queued, then waits up to PUMP_WAIT
+    for output: a write waits at most that long.
+
+    stdout comes back; stderr is read and dropped. `close` ends stdin once what was sent before it is written (the
+    v5 protocol's CLOSE; on v4 stdin stays open until the pod goes). A connection that breaks ends `chunks`, and
+    every `send` after it, with an OSError, which the relay counts as its stream breaking."""
+
+    def __init__(self, ws, what: str):
+        self._ws, self._what = ws, what
+        ws._all = _Discard()
+        self._out: queue.SimpleQueue = queue.SimpleQueue()
+        self._in: queue.SimpleQueue = queue.SimpleQueue()
+        self._error: BaseException | None = None
+        self._done = threading.Event()
+        threading.Thread(target=self._pump, name=f"stream {what}", daemon=True).start()
+
+    def send(self, data: bytes) -> None:
+        if self._done.is_set():
+            raise OSError(f"{self._what}: the stream has ended" + (f": {self._error}" if self._error else ""))
+        self._out.put(bytes(data))
+
+    def chunks(self) -> Iterator[bytes]:
+        while (chunk := self._in.get()) is not None:
+            yield chunk
+        if self._error is not None:
+            raise OSError(f"{self._what}: the stream broke: {self._error}") from self._error
+
+    def close(self) -> None:
+        self._out.put(_CLOSE)
+
+    def abort(self) -> None:
+        """Hang up, whatever is left to send or read."""
+        self._out.put(_ABORT)
+
+    def _read(self, ws, wait: float) -> None:
+        ws.update(timeout=wait)
+        ws.read_stderr(timeout=0)
+        if out := ws.read_stdout(timeout=0):
+            self._in.put(out)
+
+    def _pump(self) -> None:
+        ws = self._ws
+        try:
+            while ws.is_open():
+                while True:
+                    try:
+                        item = self._out.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is _ABORT:
+                        return
+                    if item is _CLOSE:
+                        ws.close_channel(0)
+                        continue
+                    for i in range(0, len(item), FRAME):
+                        ws.write_stdin(item[i : i + FRAME])
+                        self._read(ws, 0)  # between frames, so a large send never stops what comes back
+                self._read(ws, PUMP_WAIT)
+            self._read(ws, 0)
+        except Exception as e:  # OSError, WebSocketException: the connection broke under it
+            self._error = e
+        finally:
+            self._done.set()
+            try:
+                ws.close()
+            except Exception:
+                pass
+            self._in.put(None)

@@ -10,19 +10,25 @@ The registry is test_sandbox_fakes' HTTP fake.
 import io
 import json
 import os
+import select
 import subprocess
+import sys
 import tarfile
+import threading
+import time
 
 import pytest
 from kubernetes import client
 from kubernetes.client import ApiException
 
 from test_sandbox_fakes import FakeRegistry, docker_answers, layer_files, push_image, tar_of
-from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError
+from tuneloop_mining.replay import relay
+from tuneloop_mining.sandbox.base import KIND, Exec, Limits, SandboxError
 from tuneloop_mining.sandbox.kubernetes import CAPTURE, KubernetesProvider
 from tuneloop_mining.sandbox.registry import Registry, Snapshots
 
 FILES = {"etc": None, "etc/os-release": b"ID=debian\n"}
+MAKES_AN_IMAGE = {KIND: "task-snapshot"}
 
 
 class FakeWS:
@@ -80,10 +86,101 @@ class FakeWS:
         self.open = False
 
 
+class FakeExecStream:
+    """WSClient in binary mode with stdin, over a real process's pipes: what `stream` holds open. It keeps the
+    client's copy of everything printed (`_all`, which `capture_all` turns off and `stream()` never passes), and
+    notes the thread of every call."""
+
+    subprotocol = "v5.channel.k8s.io"  # whose CLOSE frame ends stdin
+
+    def __init__(self, argv):
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.kept = io.BytesIO()
+        self._all = self.kept
+        self.channels, self.threads, self.sent = {}, set(), []
+        self.open, self.fail = True, None
+        # What is sent reaches the command as the network carries it: buffered, so a send returns before the
+        # command has read it (a pipe written directly would block the sender on the command's full stdout).
+        self._wire: list = []
+        self._wired = threading.Condition()
+        threading.Thread(target=self._feed, daemon=True).start()
+
+    def _feed(self):
+        while True:
+            with self._wired:
+                while not self._wire:
+                    self._wired.wait()
+                data = self._wire.pop(0)
+            try:
+                if data is None:
+                    self.proc.stdin.close()
+                    return
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (BrokenPipeError, ValueError):
+                return
+
+    def _put(self, data):
+        with self._wired:
+            self._wire.append(data)
+            self._wired.notify()
+
+    def _call(self):
+        self.threads.add(threading.get_ident())
+        if self.fail:
+            raise self.fail
+
+    def write_stdin(self, data):
+        self._call()
+        assert isinstance(data, bytes), "binary mode: bytes go out as binary frames"
+        self.sent.append(len(data))
+        self._put(data)
+
+    def close_channel(self, channel):
+        self._call()
+        assert channel == 0
+        self._put(None)
+
+    def update(self, timeout=0):
+        self._call()
+        pipes = [f for f in (self.proc.stdout, self.proc.stderr) if not f.closed]
+        if not pipes:
+            self.open = False
+            return
+        ready, _, _ = select.select(pipes, [], [], timeout)
+        for f in ready:
+            data = os.read(f.fileno(), 65536)
+            if not data:
+                f.close()
+                continue
+            channel = 1 if f is self.proc.stdout else 2
+            self.channels[channel] = self.channels.get(channel, b"") + data
+            self._all.write(data)
+
+    def is_open(self):
+        self._call()
+        return self.open
+
+    def read_stdout(self, timeout=None):
+        self._call()
+        return self.channels.pop(1, b"")
+
+    def read_stderr(self, timeout=None):
+        self._call()
+        return self.channels.pop(2, b"")
+
+    def close(self):
+        self.threads.add(threading.get_ident())
+        self.open = False
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
 class FakeCluster:
     def __init__(self, scratch):
         self.scratch = scratch
-        self.pods, self.deleted, self.execs, self.captures = {}, [], [], []
+        self.pods, self.deleted, self.execs, self.captures, self.streams = {}, [], [], [], []
         self.phases = ["Pending", "Running"]
         self.waiting = None
         self.forbidden = False
@@ -122,10 +219,14 @@ class FakeCluster:
             raise ApiException(status=403, reason="Forbidden")
         return client.V1PodList(items=[])
 
-    # The exec stream
-    def connect(self, pod, argv, stdin):
+    # The exec stream: one-shot commands as text, a held-open one in binary.
+    def connect(self, pod, argv, stdin, binary=False):
         assert pod in self.pods
         self.execs.append(argv)
+        if binary:
+            assert stdin
+            self.streams.append(FakeExecStream(argv))
+            return self.streams[-1]
         return FakeWS(self, argv, stdin)
 
     def capture(self, scratch, mode):
@@ -235,12 +336,23 @@ def test_start_waits_for_running_then_records_a_baseline(cluster, ours, base):
         scratch=cluster.scratch,
         sleep=sleeps.append,
     )
-    provider.start(base)
+    provider.start(base, labels=MAKES_AN_IMAGE)
 
     assert len(sleeps) == 2
     assert cluster.captures == [(cluster.scratch, "baseline")]
     assert cluster.execs[0][:4] == ["timeout", "-s", "KILL", cluster.execs[0][3]]
     assert cluster.execs[0][4:6] == ["bash", "-c"]
+
+
+def test_only_a_sandbox_that_makes_an_image_records_a_baseline(cluster, ours, base):
+    """The baseline lists every path on the root filesystem, which under gVisor takes a while; a run's or a
+    judgment's sandbox never snapshots, so it starts without one. One that does is labelled with what it makes."""
+    sb = make(cluster, ours).start(base, labels={"tuneloop.dev/org": "o"})
+    assert cluster.captures == []
+    with pytest.raises(SandboxError, match="baseline"):
+        sb.snapshot()
+    make(cluster, ours).start(base, labels=MAKES_AN_IMAGE)
+    assert cluster.captures == [(cluster.scratch, "baseline")]
 
 
 def test_a_pod_that_cannot_start_is_deleted(cluster, ours, base):
@@ -330,7 +442,7 @@ def test_files_go_in_and_out_in_chunks(cluster, ours, base, tmp_path):
 
 
 def test_snapshot_appends_what_the_capture_found(cluster, ours, base):
-    sb = make(cluster, ours, chunk_size=1000).start(base)
+    sb = make(cluster, ours, chunk_size=1000).start(base, labels=MAKES_AN_IMAGE)
     cluster.layer_tar = tar_of({"srv/repo": None, "srv/repo/a.py": b"print(1)\n" * 300})
     cluster.gone = b"etc/os-release\0"
 
@@ -356,14 +468,167 @@ def test_snapshot_appends_what_the_capture_found(cluster, ours, base):
     assert len(again["layers"]) == len(base_manifest["layers"]) + 1
 
 
-def test_image_mounts_and_builds_are_refused_before_a_pod_starts(cluster, ours, base):
-    """AL-284's harness image: neither is built for Kubernetes, which runs no replays yet (`stream`)."""
-    provider = make(cluster, ours)
+def test_a_mount_is_an_image_volume_read_only_at_its_path(cluster, ours, base):
+    """AL-284's harness image, as Kubernetes mounts an image: an image volume (on in EKS 1.37, checked
+    2026-11-20), its files at the path and nothing written there."""
+    harness = f"{ours.host}/snaps@{push_image(ours, 'snaps', 'harness', {'bin': None, 'bin/claude': b'#!/bin/sh'})}"
+    make(cluster, ours).start(base, mounts={"/opt/tuneloop": harness})
+    _, pod = pod_dict(cluster)
+    (volume,) = pod["spec"]["volumes"]
+    assert volume["image"] == {"reference": harness, "pullPolicy": "IfNotPresent"}
+    (container,) = pod["spec"]["containers"]
+    assert container["volumeMounts"] == [{"name": volume["name"], "mountPath": "/opt/tuneloop", "readOnly": True}]
+
+
+def test_a_mounts_image_from_elsewhere_is_copied_in_first(cluster, ours, base):
+    """As the pod's own image: every image a sandbox runs is the deployment's registry's, by digest."""
+    public = FakeRegistry()
+    try:
+        digest = push_image(public, "tuneloop/harness", "abc", {"bin": None})
+        make(cluster, ours).start(base, mounts={"/opt/tuneloop": f"{public.host}/tuneloop/harness:abc"})
+        _, pod = pod_dict(cluster)
+        assert pod["spec"]["volumes"][0]["image"]["reference"] == f"{ours.host}/snaps@{digest}"
+    finally:
+        public.close()
+
+
+def test_pull_copies_a_published_image_in_and_pins_it(cluster, ours):
+    """How the published harness image becomes the organization's (`harness_image.ensure`)."""
+    public = FakeRegistry()
+    try:
+        digest = push_image(public, "tuneloop/harness", "abc", {"bin": None})
+        ours.repos.add("snaps")
+        assert make(cluster, ours).pull(f"{public.host}/tuneloop/harness:abc") == f"{ours.host}/snaps@{digest}"
+        assert cluster.pods == {}, "a pull starts no pod"
+    finally:
+        public.close()
+
+
+def test_builds_are_refused(cluster, ours):
+    """No image builder in the cluster (docs/sandbox-images.md): a harness image is pulled, and an organization
+    on Kubernetes has no repo images written for it (`recipe_job.writes`)."""
     with pytest.raises(SandboxError, match="not built for Kubernetes"):
-        provider.start(base, mounts={"/opt/tuneloop": base})
-    assert cluster.pods == {}, "no pod made for a sandbox that can't have its mount"
-    with pytest.raises(SandboxError, match="not built for Kubernetes"):
-        provider.build("FROM scratch\n", args={})
+        make(cluster, ours).build("FROM scratch\n", args={})
+
+
+def read_until(stream, want: bytes, within: float = 10) -> bytes:
+    got, give_up = b"", time.monotonic() + within
+    for chunk in stream.chunks():
+        got += chunk
+        if want in got or time.monotonic() > give_up:
+            break
+    return got
+
+
+def test_a_stream_carries_bytes_both_ways_and_ends_when_its_stdin_does(cluster, ours, base):
+    """The relay's frames are binary, so the exec is held open in binary mode, and what is sent arrives byte for
+    byte; closing the stream ends the command's stdin, and its output then ends."""
+    sb = make(cluster, ours).start(base)
+    s = sb.stream(["cat"])
+    payload = bytes(range(256)) * 4
+    s.send(payload)
+    assert read_until(s, payload) == payload
+    s.close()
+    assert b"".join(s.chunks()) == b""  # cat saw its stdin end and exited; nothing more, and no error
+
+
+def test_a_large_send_goes_in_frames_of_a_bounded_size(cluster, ours, base):
+    """A late request in a long session is about a megabyte; a websocket frame that size is the API server's to
+    refuse, so it goes as several."""
+    sb = make(cluster, ours).start(base)
+    s = sb.stream(["cat"])
+    payload = os.urandom(1 << 20)
+    s.send(payload)
+    assert read_until(s, payload[-64:], within=20) == payload
+    assert max(cluster.streams[0].sent) <= 256 << 10 and len(cluster.streams[0].sent) >= 4
+    s.close()
+
+
+def test_a_stream_drops_its_stderr_and_keeps_no_copy_of_what_it_carried(cluster, ours, base):
+    """Hours of a relay's traffic, hundreds of MB, would otherwise sit in the client's buffers: its stderr unread,
+    and its copy of everything."""
+    sb = make(cluster, ours).start(base)
+    s = sb.stream(["sh", "-c", "echo noise >&2; cat"])
+    s.send(b"signal")
+    assert read_until(s, b"signal") == b"signal"
+    s.close()
+    list(s.chunks())
+    ws = cluster.streams[0]
+    assert ws.kept.getvalue() == b"", "the client's copy of everything is turned off"
+    assert 2 not in ws.channels, "stderr is read away, not kept"
+
+
+def test_one_thread_drives_the_websocket_whoever_sends(cluster, ours, base):
+    """The relay sends from several threads and reads in another; a TLS connection read and written from two
+    threads at once isn't safe, so one thread of the stream's own makes every call on it."""
+    sb = make(cluster, ours).start(base)
+    s = sb.stream(["cat"])
+    senders = [threading.Thread(target=s.send, args=(b"x" * 100,)) for _ in range(8)]
+    for t in senders:
+        t.start()
+    for t in senders:
+        t.join()
+    assert read_until(s, b"x" * 800) == b"x" * 800
+    s.close()
+    list(s.chunks())
+    ws = cluster.streams[0]
+    assert len(ws.threads) == 1 and threading.get_ident() not in ws.threads
+
+
+def test_a_broken_stream_is_an_os_error_to_its_reader_and_its_senders(cluster, ours, base):
+    """What the relay counts as its stream breaking (`Relay._read`, `_beat`), so the cell says why it ended."""
+    from websocket import WebSocketConnectionClosedException
+
+    sb = make(cluster, ours).start(base)
+    s = sb.stream(["cat"])
+    cluster.streams[0].fail = WebSocketConnectionClosedException("Connection to remote host was lost.")
+    with pytest.raises(OSError, match="lost"):
+        list(s.chunks())
+    with pytest.raises(OSError):
+        s.send(b"more")
+
+
+def test_closing_the_sandbox_ends_its_streams(cluster, ours, base):
+    """On the v4 protocol stdin can't be closed, so a stream's command would run until its pod went."""
+    sb = make(cluster, ours).start(base)
+    s = sb.stream(["cat"])
+    sb.close()
+    assert b"".join(s.chunks()) == b""
+    assert not cluster.streams[0].open
+
+
+def test_the_relay_works_over_a_kubernetes_stream(cluster, ours, base):
+    """The sandbox's half of the relay, run here as the provider would run it, answers the worker's half."""
+    sb = make(cluster, ours).start(base)
+    env_port, port = (relay_port() for _ in range(2))
+    s = sb.stream(
+        [sys.executable, "-m", "tuneloop_mining.replay.relay_server", "--port", str(port), "--env-port", str(env_port)]
+    )
+    asked = []
+
+    def environment(method, path, body):
+        asked.append((method, path, body))
+        return 200, {"output": "recorded"}
+
+    link = relay.Relay(
+        s, "http://127.0.0.1:1", "tl_sk_mining", tag=lambda: "c/agent-1", environment=environment
+    ).start()
+    try:
+        import requests
+
+        r = requests.post(f"http://127.0.0.1:{env_port}/decide", data=b'{"command": "ls"}', timeout=10)
+        assert r.status_code == 200 and r.json() == {"output": "recorded"}
+        assert asked == [("POST", "/decide", b'{"command": "ls"}')]
+    finally:
+        link.close()
+
+
+def relay_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def test_close_deletes_the_pod_once(cluster, ours, base):

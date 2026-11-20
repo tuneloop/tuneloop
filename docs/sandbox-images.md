@@ -149,9 +149,10 @@ built as the agent's is, and becomes the one preps use once it builds.
   without it). Only a build whose one `FROM` is that image gets it: Modal
   refuses a registry secret with a multi-stage Dockerfile, as the harness
   image's is.
-- **Kubernetes:** no builder in the cluster. Either a subset (`ARG`, `ENV`,
-  `RUN`, `WORKDIR`) run as exec and snapshot, or a BuildKit service. Waits
-  with Kubernetes replays, which aren't built (`kubernetes.py`'s `stream`).
+- **Kubernetes:** no builder in the cluster, so no repo images: its
+  organizations' sessions install by the rules (`recipe_job.writes`). Either
+  a subset (`ARG`, `ENV`, `RUN`, `WORKDIR`) run as exec and snapshot, or a
+  BuildKit service, later.
 
 ## When a repo's image is built
 
@@ -325,8 +326,10 @@ finds it on any PATH an image sets (`harness_image.start`):
   args of the `ARG`s inside a stage (checked 2026-11-19, AL-299). Modal adds
   its own folders to such an image (`__modal`, `dev`, `proc`, …), which sit
   unused under `/opt/tuneloop`.
-- Kubernetes: refused, for builds and mounts alike, as Kubernetes runs no
-  replays yet (image volumes, or an init container that copies it in, later).
+- Kubernetes: an image volume (`volumes[].image`), read-only at the path:
+  on in EKS 1.37 (checked 2026-11-20); older versions not checked. With no
+  builder, the published image is pulled: copied into the snapshot repository
+  and pinned by digest (`KubernetesProvider.pull`), as base images are.
 
 Only the wrappers go on PATH, never the harness's `node`, so a candidate's
 `npm test` runs on the Node the repo's script selected.
@@ -394,7 +397,7 @@ the Mac (25 GB free at the start) and crashed the engine.
 ## Open questions
 
 - **A builder for Kubernetes.** A subset run as exec and snapshot, or a
-  BuildKit service. Waits with Kubernetes replays.
+  BuildKit service.
 - **Floating channels.** A repo on `channel = "stable"`: does a session take
   the image's stable, or download a newer one (`rustup toolchain install`
   updates a channel)?
