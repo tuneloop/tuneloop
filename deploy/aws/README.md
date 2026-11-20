@@ -327,7 +327,10 @@ in its events); its health check killed it, and the rollout stopped on the
 first node. To recover from that: annotate the ServiceAccount
 (`kubectl annotate sa aws-node -n kube-system eks.amazonaws.com/role-arn=$ROLE`),
 delete the crashing pod, let the rollout end, then run the update above with
-the role, so the add-on keeps the annotation.
+the role, so the add-on keeps the annotation. Deleting is the step that
+matters: a pod's role is added when the pod is made, so the crashing one
+restarts without it however long it loops (55 times here) until it is
+deleted and made again.
 
 **The snapshot repository**, and the mining role's right to push to it.
 Mining and the replay workers append each sandbox's snapshot to the image it
