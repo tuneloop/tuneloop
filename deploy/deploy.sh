@@ -34,10 +34,17 @@
 #   deploy/deploy.sh --cluster <name>                    build, push, roll out, verify -- all
 #   deploy/deploy.sh --cluster <name> --dry-run          print what it would do and stop
 #   deploy/deploy.sh --cluster <name> --skip-build       roll out this commit's images, already in ECR
+#   deploy/deploy.sh --cluster <name> --images <commit>  roll out that commit's images, already in ECR,
+#                                                        with this commit's manifests: a rollback, or images
+#                                                        another cluster's deploy built from the same code
 #   deploy/deploy.sh --cluster <name> --only gateway     the data plane: gateway, workers, mining
 #   deploy/deploy.sh --cluster <name> --only mining      mining and replay, on the router already in ECR
 #   deploy/deploy.sh --cluster <name> --only replay      the replay worker alone, on the router in ECR
 #   deploy/deploy.sh --cluster <name> --only control-plane   leave the data plane alone
+#
+# Builds run on the buildx builder BUILDER (default `tuneloop`, made once as
+# deploy/README.md says), named on each build rather than taken from
+# `docker buildx use`, which Docker Desktop resets.
 
 set -euo pipefail
 
@@ -45,12 +52,20 @@ NAMESPACE=tuneloop
 CLUSTER=""
 DRY_RUN=false
 SKIP_BUILD=false
+IMAGES=""
 ONLY=""
+BUILDER=${BUILDER:-tuneloop}
 while [ $# -gt 0 ]; do
   case "$1" in
     --cluster)    shift; CLUSTER="${1:-}" ;;
     --dry-run)    DRY_RUN=true ;;
     --skip-build) SKIP_BUILD=true ;;
+    --images)
+      shift
+      IMAGES="${1:-}"
+      [ -n "$IMAGES" ] || { echo "--images takes the commit whose images to roll out" >&2; exit 2; }
+      SKIP_BUILD=true
+      ;;
     --only)
       shift
       case "${1:-}" in
@@ -123,7 +138,10 @@ done
 k() { kubectl --context "$CTX" "$@"; }
 
 COMMIT=$(git rev-parse --short HEAD)
+# The images' tag: this commit's, or the one --images names.
+TAG=${IMAGES:-$COMMIT}
 printf '   commit    %s  %s\n' "$COMMIT" "$(git log -1 --format='%s')"
+[ -z "$IMAGES" ] || printf '   images    %s, with this commit'"'"'s manifests\n' "$TAG"
 printf '   cluster   %s (%s)\n' "$CLUSTER" "$OVERLAY"
 printf '   context   %s\n' "$CTX"
 printf '   namespace %s\n' "$NAMESPACE"
@@ -139,9 +157,9 @@ kind: Kustomization
 resources:
   - ../../clusters/$CLUSTER
 images:
-  - {name: ${ECR}, newTag: ${COMMIT}}
-  - {name: ${MINING_ECR}, newTag: ${COMMIT}}
-  - {name: ${CP_ECR}, newTag: ${COMMIT}}
+  - {name: ${ECR}, newTag: ${TAG}}
+  - {name: ${MINING_ECR}, newTag: ${TAG}}
+  - {name: ${CP_ECR}, newTag: ${TAG}}
 PIN
 RENDERED=$RENDER/all.yaml
 kubectl kustomize "$RENDER" > "$RENDERED" || die "$OVERLAY does not render"
@@ -151,8 +169,8 @@ if grep -nE 'SET-|example\.com' "$RENDERED"; then die "$OVERLAY leaves the place
 # An image the pin missed (the overlay names another registry than
 # cluster.env's) would run whatever that tag holds.
 UNPINNED=$(grep -E 'image: (.*/)?tuneloop-(router|mining|control-plane)(:|$)' "$RENDERED" \
-             | grep -vE "image: ${REGISTRY}/tuneloop-(router|mining|control-plane):${COMMIT}\$" || true)
-[ -z "$UNPINNED" ] || die "images not pinned to ${REGISTRY}/…:${COMMIT}: $UNPINNED"
+             | grep -vE "image: ${REGISTRY}/tuneloop-(router|mining|control-plane):${TAG}\$" || true)
+[ -z "$UNPINNED" ] || die "images not pinned to ${REGISTRY}/…:${TAG}: $UNPINNED"
 printf '   rendered  %s\n' "$RENDERED"
 
 # Migrations that ship with this image but the cluster has not applied. The
@@ -160,7 +178,8 @@ printf '   rendered  %s\n' "$RENDERED"
 PENDING=$(ls migrations/*.sql | xargs -n1 basename | sed 's/\.sql$//')
 printf '   migrations in this image: %s\n' "$(echo "$PENDING" | tr '\n' ' ')"
 
-if ! $DRY_RUN; then
+# Not with --images: none of this commit's code ships.
+if ! $DRY_RUN && [ -z "$IMAGES" ]; then
   say "tests"
   # `cargo test --workspace` prints one summary per target, and the last of
   # them is the doc-tests run, which has no tests -- so a `tail` of the output
@@ -172,6 +191,8 @@ fi
 
 # ------------------------------------------------------------- build & push
 if ! $SKIP_BUILD; then
+  docker buildx inspect "$BUILDER" >/dev/null 2>&1 \
+    || die "no buildx builder '$BUILDER': docker buildx create --name tuneloop --driver docker-container --bootstrap (deploy/README.md)"
   # Not one-time setup: the token expires after 12 hours, and an expired one
   # fails at the push rather than at login.
   say "ECR login (expires every 12h)"
@@ -192,6 +213,7 @@ if ! $SKIP_BUILD; then
   CACHE_FROM="type=registry,ref=${ECR}:buildcache"
   CACHE_TO="${CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
   BUILD_ARGS=(
+    --builder "$BUILDER"
     --platform linux/amd64
     --cache-from "$CACHE_FROM"
     --cache-to "$CACHE_TO"
@@ -210,6 +232,7 @@ if ! $SKIP_BUILD; then
     # Rust tree and `target/` into the build.
     CP_CACHE_FROM="type=registry,ref=${CP_ECR}:buildcache"
     CP_BUILD_ARGS=(
+      --builder "$BUILDER"
       --platform linux/amd64
       --cache-from "$CP_CACHE_FROM"
       --cache-to "${CP_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
@@ -235,6 +258,7 @@ if ! $SKIP_BUILD; then
     fi
     MINING_CACHE_FROM="type=registry,ref=${MINING_ECR}:buildcache"
     MINING_BUILD_ARGS=(
+      --builder "$BUILDER"
       --platform linux/amd64
       --build-arg "ROUTER_IMAGE=${ROUTER_IMAGE}"
       --cache-from "$MINING_CACHE_FROM"
@@ -269,13 +293,13 @@ if ! $SKIP_BUILD; then
   # leaves nothing new in the local store, so that ships an older image.
 fi
 
-if $SKIP_BUILD && ! $DRY_RUN; then
-  # The images this deploy rolls are this commit's, so they must have been
-  # built: by an earlier run at this commit, or by CI.
+if $SKIP_BUILD; then
+  # The images this deploy rolls must have been built: this commit's by an
+  # earlier run at it, or the commit --images names.
   for repo in $(do_gateway && echo "$ECR") $(do_replay && echo "$MINING_ECR") $(do_control_plane && echo "$CP_ECR"); do
     aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" --repository-name "${repo#*/}" \
-        --image-ids imageTag="$COMMIT" --query 'imageDetails[0].imagePushedAt' --output text >/dev/null 2>&1 \
-      || die "--skip-build, but ${repo}:${COMMIT} isn't in ECR: build it (drop --skip-build)"
+        --image-ids imageTag="$TAG" --query 'imageDetails[0].imagePushedAt' --output text >/dev/null 2>&1 \
+      || die "${repo}:${TAG} isn't in ECR: build it (drop --skip-build or --images)"
   done
 fi
 
