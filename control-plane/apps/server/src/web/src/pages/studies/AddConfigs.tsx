@@ -204,7 +204,14 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
         </p>
 
         <Field label={bySignals ? 'Everything else' : 'Models to try'}>
-          <MultiSelect all="Pick models" noun="models" options={models} value={fallback} onChange={setFallback} />
+          <MultiSelect
+            all="Pick models"
+            noun="models"
+            search="Search models"
+            options={models}
+            value={fallback}
+            onChange={setFallback}
+          />
           <p className="mt-1 text-[12px] text-muted-fg">
             {!bySignals
               ? 'Each runs every session from its first turn to its last, as the one model for every turn, and is graded against what the session itself did.'

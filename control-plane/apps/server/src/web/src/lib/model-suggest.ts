@@ -65,12 +65,21 @@ export function complete(value: string, caret: number, ref: string, list: boolea
 const fold = (s: string) => s.toLowerCase().replace(/[._-]/g, '-')
 
 /**
- * The choices that complete `text`, in the order given: every word typed must
- * appear in the id, in any order. `taken` -- the list's other entries -- is
- * left out, since a list naming a model twice is refused.
+ * Every word of `text` appears in `id`, in any order: how a typed model is
+ * found, here and in the pickers' search (AL-301).
+ */
+export function matches(id: string, text: string): boolean {
+  const folded = fold(id)
+  return fold(text)
+    .split(/\s+/)
+    .every((w) => folded.includes(w))
+}
+
+/**
+ * The choices that complete `text`, in the order given. `taken` -- the list's
+ * other entries -- is left out, since a list naming a model twice is refused.
  */
 export function suggest(choices: ModelChoice[], text: string, taken: string[]): ModelChoice[] {
-  const words = fold(text).split(/\s+/).filter(Boolean)
   const skip = new Set(taken)
-  return choices.filter((c) => !skip.has(c.ref) && words.every((w) => fold(c.ref).includes(w)))
+  return choices.filter((c) => !skip.has(c.ref) && matches(c.ref, text))
 }

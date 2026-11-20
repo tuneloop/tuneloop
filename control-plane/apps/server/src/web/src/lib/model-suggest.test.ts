@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { complete, entryAt, suggest, type ModelChoice } from './model-suggest'
+import { complete, entryAt, matches, suggest, type ModelChoice } from './model-suggest'
 
 const choices: ModelChoice[] = [
   { ref: 'anthropic/claude-opus-5-5' },
@@ -66,5 +66,18 @@ describe('suggest', () => {
       'bedrock/claude-sonnet-5-5',
       'fireworks/glm-5.3',
     ])
+  })
+})
+
+describe('matches', () => {
+  it('finds every word typed in a model picker, in any order, a version typed either way', () => {
+    expect(matches('bedrock/claude-opus-5-5', 'OPUS bed')).toBe(true)
+    expect(matches('bedrock/claude-opus-5-5', 'opus 5.5')).toBe(true)
+    expect(matches('fireworks/glm-5.3', 'glm 5-3')).toBe(true)
+    expect(matches('bedrock/claude-opus-5-5', 'opus 7')).toBe(false)
+  })
+
+  it('takes everything when nothing is typed', () => {
+    expect(matches('fireworks/glm-5.3', '  ')).toBe(true)
   })
 })
