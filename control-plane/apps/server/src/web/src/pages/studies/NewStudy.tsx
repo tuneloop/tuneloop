@@ -51,6 +51,7 @@ import { Dialog } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Field, Label } from '@/components/ui/misc'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { SearchSelect } from '@/components/ui/search-select'
 import { Seg } from '@/components/ui/seg'
 import { cn } from '@/lib/utils'
 import { money, plural } from '../benchmarks/parts'
@@ -64,6 +65,9 @@ const ROLES: ReadonlyArray<[Role, string]> = [
   ['environment', 'Environment'],
   ['grader', 'Grader'],
 ]
+
+/** The single-model pickers' words. */
+const PICK_A_MODEL = { placeholder: 'Pick a model', search: 'Search models', noun: 'models' } as const
 
 type Baseline = 'routing' | 'model'
 const BASELINES: ReadonlyArray<{ value: Baseline; label: string }> = [
@@ -322,7 +326,14 @@ export function NewStudy({
         </Field>
 
         <Field label={bySignals ? 'Everything else' : 'Models to try'}>
-          <MultiSelect all="Pick models" noun="models" options={models} value={fallback} onChange={setFallback} />
+          <MultiSelect
+            all="Pick models"
+            noun="models"
+            search="Search models"
+            options={models}
+            value={fallback}
+            onChange={setFallback}
+          />
           <p className="mt-1 text-[12px] text-muted-fg">
             {!bySignals
               ? 'Each runs every session from its first turn to its last, as the one model for every turn, and is graded against what the session itself did.'
@@ -336,21 +347,17 @@ export function NewStudy({
           <div className="flex flex-wrap items-center gap-3">
             {bySignals ? <Seg options={BASELINES} value={baselineKind} onChange={setBaselineKind} /> : null}
             {baseline === 'model' ? (
-              <Select
+              <SearchSelect
                 aria-label="Baseline model"
                 className="w-[280px]"
+                {...PICK_A_MODEL}
+                options={models}
                 value={baselineModel}
-                onChange={(e) => {
+                onChange={(m) => {
                   setBaselinePicked(true)
-                  setBaselineModel(e.target.value)
+                  setBaselineModel(m)
                 }}
-              >
-                {(data?.models ?? []).map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </Select>
+              />
             ) : null}
           </div>
           {baseline === 'model' ? (
@@ -431,17 +438,13 @@ export function NewStudy({
           {ROLES.map(([role, label]) => (
             <div key={role} className="flex flex-col gap-1.5">
               <Label htmlFor={`study-${role}`}>{label}</Label>
-              <Select
+              <SearchSelect
                 id={`study-${role}`}
+                {...PICK_A_MODEL}
+                options={models}
                 value={support[role]}
-                onChange={(e) => setSupport((s) => ({ ...s, [role]: e.target.value }))}
-              >
-                {(data?.models ?? []).map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </Select>
+                onChange={(m) => setSupport((s) => ({ ...s, [role]: m }))}
+              />
             </div>
           ))}
           <div className="flex flex-col gap-1.5">
