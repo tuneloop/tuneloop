@@ -1,4 +1,4 @@
-"""A study comparison's ownership through slow harness layers, sandbox startup and pair preparation."""
+"""A study comparison's ownership through a slow harness image, sandbox startup and pair preparation."""
 
 import psycopg
 import pytest
@@ -29,27 +29,33 @@ def fresh(conn, table):
     return conn.execute(f"select claimed_at > now() - interval '5 seconds' from {table}").fetchone()[0]
 
 
-def test_slow_layer_start_and_preparation_keep_the_comparison_owned(conn, comparison, monkeypatch):
+def test_a_slow_harness_image_start_and_preparation_keep_the_comparison_owned(conn, comparison, monkeypatch):
     module, judge, table, claimed, ctx = comparison
-    original_layer = module.judging.layer.ensure
+    original_image = module.judging.harness_image.ensure
 
-    def slow_layer(*args, **kwargs):
-        got = original_layer(*args, **kwargs)
+    def slow_image(*args, **kwargs):
+        got = original_image(*args, **kwargs)
         age(conn, table, replay_db.JUDGE_LEASE_S - 60)
         return got
 
-    monkeypatch.setattr(module.judging.layer, "ensure", slow_layer)
+    monkeypatch.setattr(module.judging.harness_image, "ensure", slow_image)
     provider = ctx.provider_of(None)
     with psycopg.connect(URL, autocommit=True, options=conn.info.options) as rival:
 
         class SlowProvider:
             name = provider.name
 
-            def start(self, image, *, network=False, limits=None, labels=None):
+            def pull(self, *args, **kwargs):
+                return provider.pull(*args, **kwargs)
+
+            def build(self, *args, **kwargs):
+                return provider.build(*args, **kwargs)
+
+            def start(self, image, *, network=False, limits=None, labels=None, mounts=None):
                 if not network:
-                    assert fresh(conn, table), "layer construction must not consume the judge sandbox's lease"
+                    assert fresh(conn, table), "the harness image must not consume the judge sandbox's lease"
                     assert limits.timeout_s == 2 * 3600
-                sb = provider.start(image, network=network, limits=limits, labels=labels)
+                sb = provider.start(image, network=network, limits=limits, labels=labels, mounts=mounts)
                 if not network:
                     age(conn, table, replay_db.JUDGE_LEASE_S - 60)
                     original_exec = sb.exec
@@ -78,7 +84,7 @@ def test_slow_layer_start_and_preparation_keep_the_comparison_owned(conn, compar
     assert conn.execute(f"select status, attempts from {table}").fetchone() == ("ok", 1)
 
 
-@pytest.mark.parametrize("stage", ("layer", "start"))
+@pytest.mark.parametrize("stage", ("image", "start"))
 def test_a_reclaimed_attempt_never_calls_the_judge_or_overwrites_the_new_owner(conn, comparison, monkeypatch, stage):
     module, judge, table, claimed, ctx = comparison
     with psycopg.connect(URL, autocommit=True, options=conn.info.options) as rival:
@@ -88,23 +94,29 @@ def test_a_reclaimed_attempt_never_calls_the_judge_or_overwrites_the_new_owner(c
             next_claim = module.db.claim_comparison(rival)
             assert next_claim is not None and next_claim.attempts == claimed.attempts + 1
 
-        if stage == "layer":
-            original_layer = module.judging.layer.ensure
+        if stage == "image":
+            original_image = module.judging.harness_image.ensure
 
-            def lost_layer(*args, **kwargs):
-                got = original_layer(*args, **kwargs)
+            def lost_image(*args, **kwargs):
+                got = original_image(*args, **kwargs)
                 take_over()
                 return got
 
-            monkeypatch.setattr(module.judging.layer, "ensure", lost_layer)
+            monkeypatch.setattr(module.judging.harness_image, "ensure", lost_image)
         else:
             provider = ctx.provider_of(None)
 
             class LostProvider:
                 name = provider.name
 
-                def start(self, image, *, network=False, limits=None, labels=None):
-                    sb = provider.start(image, network=network, limits=limits, labels=labels)
+                def pull(self, *args, **kwargs):
+                    return provider.pull(*args, **kwargs)
+
+                def build(self, *args, **kwargs):
+                    return provider.build(*args, **kwargs)
+
+                def start(self, image, *, network=False, limits=None, labels=None, mounts=None):
+                    sb = provider.start(image, network=network, limits=limits, labels=labels, mounts=mounts)
                     if not network:
                         take_over()
                     return sb
@@ -115,7 +127,7 @@ def test_a_reclaimed_attempt_never_calls_the_judge_or_overwrites_the_new_owner(c
     assert judge.parts == [], "a stale worker must not spend on the judge"
     assert conn.execute(f"select status, attempts, preference from {table}").fetchone() == ("running", 2, None)
     sandboxes = [sb for _, network, _, sb in judge.started if not network]
-    if stage == "layer":
+    if stage == "image":
         assert sandboxes == []
     else:
         assert sandboxes and all(sb.closed for sb in sandboxes)

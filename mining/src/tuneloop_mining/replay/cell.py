@@ -1,9 +1,9 @@
 """One cell (docs/task-replay.md §5): a study's session run (`study/run.py`), its session's prep run by one
-model in one harness, in a sandbox started from the session's harness layer. Enterprise's
+model in one harness, in a sandbox started from the session's snapshot with the harness image mounted. Enterprise's
 `eval/taskreplay/replay/cell.py` `run`, ported:
 
-  setup      the organization's sandbox setup, the session's harness layer
-  sandbox    started from the layer with no network; the relay held open in it
+  setup      the organization's sandbox setup, its harness image (`harness_image`)
+  sandbox    started from the session's snapshot with no network, the harness image mounted; the relay held open in it
   prep       the session's test commands and their baseline, made by its first run
   files      the hook, the MCP stub and the harness's own config
   runs       agent runs, one per message: the first is the session's first message, with any conversation before
@@ -38,7 +38,7 @@ import requests
 from .. import db as mining_db
 from ..llm import Model, Unavailable
 from ..messages import Declined, ModelError
-from ..sandbox import Limits, Provider, SandboxError
+from ..sandbox import Limits, Provider, SandboxError, SandboxUnavailable
 from ..session import unix
 from . import (
     attachments,
@@ -47,9 +47,9 @@ from . import (
     env_agent,
     grader,
     harness,
+    harness_image,
     history,
     instructions,
-    layer,
     prep,
     relay,
     simulator,
@@ -82,6 +82,9 @@ ENV_LOG_CLIP = 1500
 # How often a study run's progress is written while it runs, whether or not it changed (`Progress`): its pages call
 # a run quiet once a few of these have gone unwritten.
 PROGRESS_S = 30.0
+# Of a study run's model calls, how many its live call list holds (AL-297): the latest. All of them come with the
+# transcript once the run ends.
+RECENT_CALLS = 100
 DEFAULT_WINDOW = 200_000  # Claude Code's own for an id it doesn't know, and the gateway declares nothing
 LONG_WINDOW = 1_000_000  # an id the gateway lists as `[1m]`
 _HERE = Path(__file__).resolve().parent
@@ -105,11 +108,16 @@ class RunLimits:
     sandbox_s: int  # the sandbox's life
     grade: bool  # whether the grader phase runs after the verifier phase
     support_ceiling_usd: float = SUPPORT_CEILING_USD  # what support may spend
+    # Whether the repo's tests run: the baseline in prep, and the suite and fail-on-base in the verifier phase. Off,
+    # the verifier phase takes the candidate's patches only, and the grader is told the tests were not run.
+    tests: bool = True
 
 
-# A study's session run (docs/studies.md) sends every user turn of the session. Generous on purpose: no session is dropped for its length (docs/studies.md, decisions). Graded by the session
-# grader its run passes (`study/grade.py`).
-SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=True)
+# A study's session run (docs/studies.md) sends every user turn of the session. Generous on purpose: no session is
+# dropped for its length (docs/studies.md, decisions). Graded by the session grader its run passes
+# (`study/grade.py`). No tests for now (AL-277): a cold build of the suite twice in setup and twice more after the
+# candidate cost most of a run on a laptop; the gates that read them are off with them (`score.SESSION_GATES`).
+SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=True, tests=False)
 
 
 def gateway_listing(gateway_url: str, key: str) -> dict[str, dict]:
@@ -174,6 +182,7 @@ class ToGrade:
     work_dir: str
     notes: list[str]
     detail: dict  # the cell's detail so far: its simulated user's decisions, its verifier phase
+    tests_run: bool = True  # whether the repo's tests ran (`RunLimits.tests`)
 
 
 @dataclass
@@ -204,6 +213,7 @@ class Progress:
         self._since = clock()  # this attempt's start: an earlier attempt's time is not this one's
         self._phase: dict = {"phase": "setup"}
         self._part: str | None = None
+        self._on: dict[str, int] = {}  # the session's message each agent run's part was on
         self._calls: list[dict] = []
         self._log: list[dict] = []
 
@@ -215,18 +225,40 @@ class Progress:
         """A phase begun, written at once: `part` is the relay's tag for its calls, when it has calls of its own."""
         with self._lock:  # never half of it in a snapshot the timer takes
             self._phase, self._part = {"phase": phase, **fields}, part
+            if part and fields.get("message") is not None:
+                self._on[part] = fields["message"]
         self.write()
 
     def snapshot(self) -> dict:
         calls = list(self._calls)
         at = [c["at"] for c in calls if c.get("at") is not None]
+        model = [c for c in calls if str(c.get("path") or "").split("?")[0] in relay.MODEL_PATHS]
         return {
             **self._phase,
             "since": self._since,
             "calls": sum(1 for c in calls if c.get("part") == self._part) if self._part else None,
             "last_call_at": max(at) if at else None,
             "answers": len(self._log),
+            "model_calls": len(model),
+            "recent_calls": [self._row(c) for c in model[-RECENT_CALLS:]],
         }
+
+    def _row(self, call: dict) -> dict:
+        """One model call for the run's live call list: when it came and ended, the session's message it was on
+        (or the grader's), and what its reply asked for. Only what it has: no end while it is answered."""
+        part, reply = str(call.get("part") or ""), call.get("reply") or {}
+        row = {
+            "at": call.get("at"),
+            "ended": call.get("ended"),
+            "message": self._on.get(part),
+            "grader": True if part.endswith("/grader") else None,
+            "status": call.get("status"),
+            "error": call.get("error") or reply.get("error"),
+            "tools": reply.get("tools") or None,
+            "text": reply.get("text"),
+            "output_tokens": reply.get("output_tokens"),
+        }
+        return {k: v for k, v in row.items() if v is not None}
 
     def write(self) -> None:
         if self._write is None:
@@ -381,17 +413,23 @@ def run(
             return Outcome("error", error=f"the gateway does not serve the {role}'s model, {m}, to this organization")
     sim_window = window_of(cell.settings.get("simulator") or cell.model, listed) or DEFAULT_WINDOW
     provider: Provider = ctx.provider_of(setup)
-    state, ref = layer.ensure(conn, provider, cell.org_id, snapshot)
+    state, ref = harness_image.ensure(conn, provider, cell.org_id)
     if state == "wait":
-        return Outcome("waiting", error="its harness layer is being made")
+        return Outcome("waiting", error="its harness image is being built")
     if state != "ok":
-        return Outcome("error", error=f"its harness layer could not be made: {ref}")
-    sb = provider.start(
-        ref,
-        network=False,
-        limits=Limits(cpu=2, memory_mb=8192, timeout_s=limits.sandbox_s),
-        labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"},
-    )
+        return Outcome("error", error=f"its harness image could not be built: {ref}")
+    # A sandbox provider that doesn't answer is its own failure, not the run's (AL-291): the run waits, to be made
+    # again from the start, and keeps nothing of this attempt.
+    try:
+        sb = harness_image.start(
+            provider,
+            snapshot["ref"],
+            ref,
+            limits=Limits(cpu=2, memory_mb=8192, timeout_s=limits.sandbox_s),
+            labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"},
+        )
+    except SandboxUnavailable as e:
+        return Outcome("waiting", error=f"{type(e).__name__}: {e}"[:500])
     out = Outcome("ok")
     candidate = Candidate(adapter.model_id(cell.model, listed), window)
     grader_id = harness.CLAUDE_CODE.model_id(grader_model, listed)  # the grader is always Claude Code
@@ -401,11 +439,14 @@ def run(
             ctx, cell, task, adapter, candidate, grader_id, sb, key, out, seen, limits, renew, grade,
             sim_window, progress,
         )  # fmt: skip
+    except SandboxUnavailable as e:
+        out.status, out.error = "waiting", f"{type(e).__name__}: {e}"[:500]
     except (SandboxError, relay.RelayError, verifier.RecordError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
         sb.close()
-    _outputs(ctx, cell, out, seen)
+    if out.status != "waiting":
+        _outputs(ctx, cell, out, seen)
     return out
 
 
@@ -433,13 +474,16 @@ def _replay(
     # files the recordings read that the sandbox lacks: there, empty, before anything runs (docs/task-replay.md §5.2)
     placeholders = stand_ins.make(sb, task, ctx.blobs.get, dev_home)
 
-    # What a task's cells share, made by its first.
-    made = db.prep(conn, cell.org_id, task.id, PREP_VERSION)
-    if made is None:
-        tests = prep.tests_of(sb, task.sandbox, home) if home else []
-        made = (tests, prep.baseline(sb, home, tests, dev_home) if home else None)
-        db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, tests=made[0], baseline=made[1])
-    tests, baseline = made
+    # What a task's cells share, made by its first. A run with no tests neither reads nor keeps it: kept with none, it
+    # would serve none once its runs have tests again.
+    tests, baseline = [], None
+    if limits.tests:
+        made = db.prep(conn, cell.org_id, task.id, PREP_VERSION)
+        if made is None:
+            tests = prep.tests_of(sb, task.sandbox, home) if home else []
+            made = (tests, prep.baseline(sb, home, tests, dev_home) if home else None)
+            db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, tests=made[0], baseline=made[1])
+        tests, baseline = made
     out.detail["settings"] = {
         "harness": cell.harness,
         "effort": settings.get("effort"),
@@ -512,6 +556,7 @@ def _replay(
                     seen,
                     renew,
                     grade,
+                    tests_run=limits.tests,
                 )
     finally:
         link.close()
@@ -546,6 +591,8 @@ def _grade(
     seen: dict,
     renew: Callable[[], str],
     grade: Callable,
+    *,
+    tests_run: bool = True,
 ) -> None:
     """The grader phase, in the same sandbox, then the score (§5.7), on the candidate's session as capture holds it
     (`TRANSCRIPT_TRIES`): `grade`, a study's session run's (`study/grade.py`)."""
@@ -569,6 +616,7 @@ def _grade(
         work_dir=(files.get("work_dir") or b"").decode(errors="replace").strip() or work,
         notes=notes,
         detail=out.detail,
+        tests_run=tests_run,
     )
     grade(g, out, ctx.blobs.put)
 

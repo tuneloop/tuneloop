@@ -20,7 +20,7 @@ from test_snapshot import Scripted as ScriptedDriver
 from test_worker import KEY_HEX, GitHub, at, document, mirrors, requested, stored, with_mining_model  # noqa: F401
 from tuneloop_mining import worker
 from tuneloop_mining.blobs import LocalBlobs
-from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.sandbox.base import Exec, Recorded, SandboxUnavailable
 from tuneloop_mining.sealed import ConfigKey
 from tuneloop_mining.study import db as study_db
 from tuneloop_mining.study import prep
@@ -28,8 +28,9 @@ from tuneloop_mining.study import prep
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 
-def kept_in_a_study(conn, commit, doc=None):  # noqa: F811
-    """Session s1 kept by a live study, with its document, its turns' requests and a mining model chosen."""
+def kept_in_a_study(conn, commit, doc=None, requests=True):  # noqa: F811
+    """Session s1 kept by a live study, with its document, its turns' requests (none for an import) and a mining
+    model chosen."""
     seed(conn)
     conn.execute("insert into organizations (id, name, slug) values ('o1', 'o1', 'o1')")
     conn.execute(
@@ -44,7 +45,8 @@ def kept_in_a_study(conn, commit, doc=None):  # noqa: F811
         "values ('o1', 'std_1', 'l', '{}', 'base1', 1, '{}', 'u')"
     )
     stored(conn, doc or document(commit))
-    requested(conn, ("s1-r1", "s1-r2"))
+    if requests:
+        requested(conn, ("s1-r1", "s1-r2"))
     with_mining_model(conn)
     conn.execute(
         "insert into study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at) "
@@ -182,6 +184,21 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
 
     # Prepped once, for every study that runs it.
     assert study_db.claim_prep(conn, prep.VERSION) is None
+
+
+def test_an_imported_session_is_prepped_from_the_turns_its_document_declares(conn, mirrors, tmp_path):  # noqa: F811
+    """An import has no request rows: its developer's messages say which open a turn (`turnKind`), and its prep
+    reads them as a captured session's rows (docs/local-session-import.md, piece 9)."""
+    root, commit = mirrors
+    doc = talked(commit)
+    doc["events"][0]["turnKind"] = doc["events"][2]["turnKind"] = "user"
+    kept_in_a_study(conn, commit, doc, requests=False)
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert "ok" in line, line
+    sandbox, host = conn.execute("select sandbox, host from session_prep").fetchone()
+    assert sandbox["input"] == "read a.py"
+    assert [m["user"] for m in host["replay"]] == ["now set x to 2"]
+    assert (host["source"]["first_request_id"], host["source"]["last_request_id"]) == ("s1-r1", "s1-r2")
 
 
 def test_a_prep_shows_each_step_as_it_starts_and_logs_each_as_it_finishes(conn, mirrors, tmp_path, monkeypatch, capsys):  # noqa: F811
@@ -506,10 +523,34 @@ def test_a_prep_waiting_on_another_workers_session_snapshot_is_handed_back(conn,
     monkeypatch.setattr(worker.db, "claim_session_snapshot", lambda *a, **k: False)
     monkeypatch.setattr(worker.db, "session_snapshot", lambda *a, **k: ("running", None, []))
     line = prep_one(conn, root, tmp_path, Recorded())
-    assert "waiting" in line
+    assert worker.WAITING in line, "the line the loop reads as handed back to wait (`worker.run`)"
     assert conn.execute("select status, attempts from session_prep").fetchall() == [("queued", 0)], (
         "still waiting, no attempt spent"
     )
+
+
+@pytest.mark.parametrize("busy", ["snapshot", "reference"])
+def test_a_prep_the_daemon_does_not_answer_is_handed_back(conn, mirrors, tmp_path, monkeypatch, busy):  # noqa: F811
+    """The provider's failure, not the prep's (AL-291): neither the prep nor its session's snapshot spends an attempt
+    on it, and the next claim makes it from the start."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    start = Provider.start
+
+    def unanswered(self, image, *, network=False, **kw):
+        if network == (busy == "snapshot"):  # the snapshot is made with network, the reference replayed without
+            raise SandboxUnavailable(f"docker did not answer the start of {image} within 600 s: Read timed out.")
+        return start(self, image, network=network, **kw)
+
+    monkeypatch.setattr(Provider, "start", unanswered)
+    line = prep_one(conn, root, tmp_path, Recorded())
+    assert worker.WAITING in line, line
+    assert conn.execute("select status, attempts from session_prep").fetchall() == [("queued", 0)]
+
+    monkeypatch.setattr(Provider, "start", start)
+    assert prep_one(conn, root, tmp_path, Recorded()) == "session prep o1 s1: ok"
+    assert conn.execute("select status, attempts from session_prep").fetchall() == [("ok", 1)]
+    assert conn.execute("select status, attempts from tr_session_snapshots").fetchall() == [("ok", 1)]
 
 
 def test_picking_resolves_a_sessions_start_against_the_mirror(conn, mirrors):  # noqa: F811
@@ -912,3 +953,100 @@ def test_a_session_that_worked_in_a_sibling_worktree_of_its_repo_has_it_everywhe
         {"path": SIBLING, "repo": "acme/router", "base": x},
     ]
     assert not any(f["kind"] == "unmirrored_repo" for f in reference["flags"])
+
+
+def with_recipe(conn, status, image_ref=None, repo="acme/router", install="make deps\n"):
+    """A version of a repo's sandbox recipe for the organization's provider and the base image (AL-289)."""
+    from tuneloop_mining import recipe
+
+    v = recipe.save(
+        conn, "o1", repo, dockerfile="ARG BASE\nFROM ${BASE}\n", install=install, read_at="c" * 40,
+        written_by="agent", provider="docker", base_image="base:1",
+    )  # fmt: skip
+    conn.execute(
+        "update sandbox_recipes set status = %s, image_ref = %s where org_id = 'o1' and repo = %s and version = %s",
+        (status, image_ref, repo, v),
+    )
+    return v
+
+
+class Starting(Provider):
+    """The prep's provider, saying what each sandbox started from."""
+
+    started: list
+
+    def start(self, image, *, network=False, limits=None, labels=None):
+        self.started.append(image)
+        return super().start(image, network=network)
+
+
+def test_a_session_snapshot_starts_from_its_repos_image_and_runs_its_script(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    with_recipe(conn, "ready", "sha256:router-image")
+    with_recipe(conn, "ready", "sha256:other-image", repo="acme/other", install="go mod download\n")
+    box, started = Recorded(), []
+    Starting.started = started
+    job = study_db.claim_prep(conn, prep.VERSION)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1", gateway_url="http://gw")
+    line = worker.prep_one(
+        conn, job, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), ConfigKey.from_hex(KEY_HEX),
+        provider_of=lambda setup, key: Starting(box), model_of=lambda s, k, st: ScriptedModel(NO_DECISIONS),
+    )  # fmt: skip
+    assert "ok" in line, line
+    assert started[0] == "sha256:router-image", "the session snapshot is made on its repo's image, not another repo's"
+    script = next(c for c in box.commands if "git tag -f start" in c)
+    assert "make deps" in script and "npm" not in script, "the recipe's script for its repo, not the rules"
+    keyed = conn.execute("select key from tr_session_snapshots").fetchone()[0]
+    assert keyed != worker._session_key(worker.db.setup(conn, "o1"), "base:1", *_start_of(conn, root, commit)), (
+        "a snapshot made on another image, with another script, is another snapshot"
+    )
+
+
+def _start_of(conn, root, commit):
+    from tuneloop_mining import image
+    from tuneloop_mining.mirror import Mirrors
+    from tuneloop_mining.session import Document, unix
+    from tuneloop_mining.start import resolve
+
+    raw = worker.db.document(conn, "o1", "s1")
+    doc = Document(raw)
+    started = unix(raw.get("startedAt")) or doc.calls[0].ts
+    start = resolve(doc, Mirrors(root, "o1", None), started)
+    return start, image.tips_at(start.mirror, started)
+
+
+def test_a_prep_made_while_a_version_is_built_uses_the_last_one_built_or_the_rules(conn, mirrors, tmp_path):  # noqa: F811
+    """A prep claimed while its repo's recipe is being built (one kept before 066, with no repo to wait on:
+    `study_db.claim_prep`) goes ahead on the last version built, or on the base image with the rules."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    with_recipe(conn, "running")
+    box, started = Recorded(), []
+    Starting.started = started
+    job = study_db.claim_prep(conn, prep.VERSION)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1", gateway_url="http://gw")
+    line = worker.prep_one(
+        conn, job, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), ConfigKey.from_hex(KEY_HEX),
+        provider_of=lambda setup, key: Starting(box), model_of=lambda s, k, st: ScriptedModel(NO_DECISIONS),
+    )  # fmt: skip
+    assert "ok" in line, line
+    assert started[0] == "base:1" and box.snapshots == 1
+    assert not any("make deps" in c for c in box.commands), "the rules' installs: the version isn't ready"
+
+
+def test_a_prep_goes_ahead_on_the_base_image_when_its_repos_version_failed(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    with_recipe(conn, "failed")
+    box, started = Recorded(), []
+    Starting.started = started
+    job = study_db.claim_prep(conn, prep.VERSION)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1", gateway_url="http://gw")
+    line = worker.prep_one(
+        conn, job, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), ConfigKey.from_hex(KEY_HEX),
+        provider_of=lambda setup, key: Starting(box), model_of=lambda s, k, st: ScriptedModel(NO_DECISIONS),
+    )  # fmt: skip
+    assert "ok" in line, line
+    assert started[0] == "base:1"
+    assert not any("make deps" in c for c in box.commands), "the rules' installs, as with no recipe"

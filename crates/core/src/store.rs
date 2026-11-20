@@ -252,8 +252,44 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/059_study_run_progress.sql"),
     ),
     (
+        "060_import_keys",
+        include_str!("../../../migrations/060_import_keys.sql"),
+    ),
+    (
+        "061_repo_bundles",
+        include_str!("../../../migrations/061_repo_bundles.sql"),
+    ),
+    (
         "062_session_prep_progress",
         include_str!("../../../migrations/062_session_prep_progress.sql"),
+    ),
+    (
+        "063_mining_versions",
+        include_str!("../../../migrations/063_mining_versions.sql"),
+    ),
+    (
+        "064_harness_images",
+        include_str!("../../../migrations/064_harness_images.sql"),
+    ),
+    (
+        "065_sandbox_recipes",
+        include_str!("../../../migrations/065_sandbox_recipes.sql"),
+    ),
+    (
+        "066_repo_images",
+        include_str!("../../../migrations/066_repo_images.sql"),
+    ),
+    (
+        "067_study_step_times",
+        include_str!("../../../migrations/067_study_step_times.sql"),
+    ),
+    (
+        "068_study_comparison_started",
+        include_str!("../../../migrations/068_study_comparison_started.sql"),
+    ),
+    (
+        "069_study_run_recent_calls",
+        include_str!("../../../migrations/069_study_run_recent_calls.sql"),
     ),
 ];
 
@@ -1144,9 +1180,11 @@ impl Store {
     /// Every key the gateway should currently hold, with the organization each
     /// one authenticates as.
     ///
-    /// Two filters, for two different reasons. `revoked_at is null` is
+    /// Three filters, for different reasons. `revoked_at is null` is
     /// authoritative: a revoked key is gone, and the only lag is how long until
-    /// the next refresh. `expires_at` is **not** enforced here -- the window
+    /// the next refresh. `kind = 'gateway'` leaves out the control plane's
+    /// import tokens, which upload transcripts and must never make a model
+    /// call. `expires_at` is **not** enforced here -- the window
     /// deliberately reaches a day past expiry, because the check that matters
     /// happens in process when a key is presented, where it can be exact rather
     /// than granular to a refresh interval. The bound exists only so the
@@ -1159,6 +1197,7 @@ impl Store {
                         (extract(epoch from expires_at) * 1000)::bigint
                  from api_keys
                  where revoked_at is null
+                   and kind = 'gateway'
                    and (expires_at is null or expires_at > now() - interval '1 day')",
                 &[],
             )
@@ -1451,6 +1490,11 @@ impl Store {
     /// across that I/O is what turns a queue into an incident. `skip locked`
     /// keeps two workers sweeping at once off each other's rows, and the lease
     /// keeps them off once the claim has committed.
+    ///
+    /// A session the control plane imported from a transcript
+    /// (`cost_source = 'import'`) has nothing to rebuild from until the gateway
+    /// captures it too. Then it is rebuilt, and the captured document replaces
+    /// the imported one (docs/local-session-import.md).
     pub async fn claim_sessions(
         &self,
         claim: &SessionClaim,
@@ -1465,6 +1509,7 @@ impl Store {
                        and (rebuilt_captures is null
                             or rebuilt_captures < captures
                             or parse_version is distinct from $2)
+                       and (cost_source <> 'import' or captures > 0)
                        and (claimed_at is null
                             or claimed_at < now() - $3::double precision * interval '1 second')
                        and rebuild_attempts < $4
@@ -1648,6 +1693,7 @@ impl Store {
                                  rebuilt_captures = $20,
                                  cwd = $21, repo = $22, branch = $23,
                                  start_commit = $24, start_source = $25,
+                                 cost_source = 'gateway',
                                  claimed_at = null,
                                  rebuild_attempts = 0, rebuild_error = null
                              where org_id = $1 and session_id = $2 and claimed_at = $3
@@ -2133,6 +2179,30 @@ mod postgres_backed {
         assert_eq!(alpha_identity.prefix, alpha.prefix);
         assert_eq!(alpha_identity.expires_at_ms, None);
         assert_eq!(beta_identity.org_id, "org_beta");
+    }
+
+    /// An import token uploads transcripts to the control plane and nothing
+    /// else: the gateway never loads one, so it can't make a model call.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_import_token_is_not_a_gateway_key() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        let gateway = key(&store, "org_alpha", "gateway").await.unwrap();
+        let import = key(&store, "org_alpha", "import").await.unwrap();
+        store
+            .client
+            .execute(
+                "update api_keys set kind = 'import' where id = $1",
+                &[&import.id],
+            )
+            .await
+            .unwrap();
+
+        let active = store.active_keys().await.expect("reading the set");
+        let holds = |hash: &str| active.iter().any(|(h, _)| h == hash);
+        assert!(holds(&gateway.hash));
+        assert!(!holds(&import.hash));
     }
 
     #[tokio::test]
@@ -3234,6 +3304,84 @@ mod postgres_backed {
             .await
             .unwrap();
         assert_eq!(claimed_ids(&store).await, ["s1"]);
+    }
+
+    /// A session as the control plane imports it from a transcript: its
+    /// document, no captures to rebuild it from, and no `parse_version`, since
+    /// the gateway's parser never read it.
+    async fn imported(store: &Store, session: &str) {
+        store
+            .client
+            .execute(
+                "insert into sessions (org_id, session_id, source, key_id, first_request_at,
+                                       last_request_at, captures, rebuilt_captures, cost_source)
+                 values ('org_test', $1, 'claude-code', 'k_import', now() - interval '2 hours',
+                         now() - interval '1 hour', 0, 0, 'import')",
+                &[&session],
+            )
+            .await
+            .expect("an imported session");
+        store
+            .client
+            .execute(
+                "insert into session_blobs (org_id, session_id, gz) values ('org_test', $1, '\\x09')",
+                &[&session],
+            )
+            .await
+            .expect("its document");
+    }
+
+    /// `router sessions` rebuilds from captures. An imported session has none,
+    /// so a rebuild would replace its document with an empty one, and a
+    /// `PARSE_VERSION` it was never parsed under must not make it due.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_imported_session_is_not_rebuilt() {
+        let (store, _schema) = migrated().await;
+        imported(&store, "s_imported").await;
+        assert!(claimed_ids(&store).await.is_empty());
+    }
+
+    /// The same session captured too keeps the captured document: once the
+    /// gateway has its requests, it is rebuilt from them, and is no longer
+    /// marked as imported.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_imported_session_the_gateway_captures_is_rebuilt_from_capture() {
+        let (store, _schema) = migrated().await;
+        // One person's import token and gateway key.
+        org(&store, "org_test").await;
+        key(&store, "org_test", "test").await.unwrap();
+        key(&store, "org_test", "import").await.unwrap();
+        store
+            .client
+            .execute(
+                "update api_keys set kind = 'import' where id = 'k_import'",
+                &[],
+            )
+            .await
+            .unwrap();
+        imported(&store, "s1").await;
+        insert(&store, in_session("r1", "s1", 3600)).await;
+
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(store
+            .finish_session(&claimed[0], 1, &rebuilt())
+            .await
+            .unwrap());
+        let row = store
+            .client
+            .query_one(
+                "select s.cost_source, b.gz from sessions s
+                   join session_blobs b using (org_id, session_id)
+                  where s.session_id = 's1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "gateway");
+        assert_eq!(row.get::<_, Vec<u8>>(1), [1, 2, 3]);
     }
 
     /// A worker that died holding a claim loses it when the lease lapses, and

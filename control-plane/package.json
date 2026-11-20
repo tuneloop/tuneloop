@@ -16,7 +16,8 @@
     "dev": "pnpm --filter @tuneloop/cp-server dev",
     "migrate": "tsx packages/store/src/migrate-cli.ts",
     "emit-snapshots": "tsx scripts/emit-snapshots.ts",
-    "emit-vectors": "tsx scripts/emit-vectors.ts"
+    "emit-vectors": "tsx scripts/emit-vectors.ts",
+    "import-drift": "tsx scripts/import-drift.ts"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

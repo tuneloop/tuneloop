@@ -12,14 +12,21 @@ from tuneloop_mining.replay import db
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 
-def test_a_harness_layer_is_made_once_and_waited_for_meanwhile(conn):
-    assert db.claim_layer(conn, "o1", "sk", "cc-1", "docker") == ("mine", None)
-    assert db.claim_layer(conn, "o1", "sk", "cc-1", "docker") == ("wait", None)
-    db.finish_layer(conn, "o1", "sk", "cc-1", ref="sha256:layer", error=None)
-    assert db.claim_layer(conn, "o1", "sk", "cc-1", "docker") == ("ok", "sha256:layer")
-    assert db.claim_layer(conn, "o1", "sk", "cc-2", "docker") == ("mine", None), "another bundle is another layer"
-    db.finish_layer(conn, "o1", "sk", "cc-2", ref=None, error="npm install failed")
-    assert db.claim_layer(conn, "o1", "sk", "cc-2", "docker") == ("mine", None), "a failed one is tried again"
+def test_a_harness_image_is_made_once_and_waited_for_meanwhile(conn):
+    assert db.claim_image(conn, "o1", "docker", "cc-1") == ("mine", None)
+    assert db.claim_image(conn, "o1", "docker", "cc-1") == ("wait", None)
+    db.finish_image(conn, "o1", "docker", "cc-1", ref="sha256:harness", error=None)
+    assert db.claim_image(conn, "o1", "docker", "cc-1") == ("ok", "sha256:harness")
+    assert db.claim_image(conn, "o1", "modal", "cc-1") == ("mine", None), "another provider is another image"
+    assert db.claim_image(conn, "o1", "docker", "cc-2") == ("mine", None), "another bundle is another image"
+    db.finish_image(conn, "o1", "docker", "cc-2", ref=None, error="npm install failed")
+    assert db.claim_image(conn, "o1", "docker", "cc-2") == ("mine", None), "a failed one is tried again"
+    db.finish_image(conn, "o1", "docker", "cc-2", ref=None, error="npm install failed")
+    assert db.claim_image(conn, "o1", "docker", "cc-2") == ("mine", None)
+    db.finish_image(conn, "o1", "docker", "cc-2", ref=None, error="npm install failed")
+    assert db.claim_image(conn, "o1", "docker", "cc-2") == ("failed", "npm install failed"), (
+        "until its attempts run out"
+    )
 
 
 def test_a_tasks_prep_and_its_environment_decisions_are_kept_for_its_next_cells(conn):

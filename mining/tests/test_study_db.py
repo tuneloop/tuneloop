@@ -52,16 +52,20 @@ def study(
     force=False,
     baseline_effort=None,
     candidate_effort=None,
+    candidate_model=None,
 ):
     """A study as the control plane makes one: a candidate on a draft of its
-    own, and its baseline, the base routing's draft or one model (which has no
-    base), each at its effort (None: the harness's own). Each config's identity
-    is its model, or its draft's own unless `candidate` names the candidate's:
-    what another study's config must share for its runs to be reused."""
+    own, or of one model (`candidate_model`, a rule with no entries, which has
+    no draft), and its baseline, the base routing's draft or one model (which
+    has no base), each at its effort (None: the harness's own). Each config's
+    identity is its model, or its draft's own unless `candidate` names the
+    candidate's: what another study's config must share for its runs to be
+    reused."""
     base = None if baseline_model else f"base{id[-1]}"
     if base:
         draft(c, org_id, base)
-    draft(c, org_id, f"cand{id[-1]}")
+    if not candidate_model:
+        draft(c, org_id, f"cand{id[-1]}")
     c.execute(
         "insert into studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, "
         "settings, force, created_by) "
@@ -80,6 +84,13 @@ def study(
             "values (%s, %s, %s, 'baseline', %s, %s, 'Published routing', 0, %s)",
             (org_id, id, f"{id}-b", base, f"routing:{base}", baseline_effort),
         )
+    if candidate_model:
+        c.execute(
+            "insert into study_configs (org_id, study_id, id, role, model, identity, label, position, effort) "
+            "values (%s, %s, %s, 'candidate', %s, %s, %s, 1, %s)",
+            (org_id, id, f"{id}-c", candidate_model, f"model:{candidate_model}", candidate_model, candidate_effort),
+        )
+        return
     c.execute(
         "insert into study_configs (org_id, study_id, id, role, draft_id, identity, label, position, effort) "
         "values (%s, %s, %s, 'candidate', %s, %s, 'planning: sonnet', 1, %s)",
@@ -101,10 +112,10 @@ def session(c, org_id, id, days=1, source="claude-code", doc=True, synthetic=Non
         )
 
 
-def kept(c, st, session_id, turns=10, touched=3, version=VERSION, grade_version=GRADE):
+def kept(c, st, session_id, turns=10, touched=3, version=VERSION, grade_version=GRADE, repo=None):
     assert db.record_session(
         c, st, session_id, kept=True, dropped=None, detail=None, turns=turns, touched=touched, version=version,
-        grade_version=grade_version,
+        grade_version=grade_version, repo=repo,
     )  # fmt: skip
 
 
@@ -289,6 +300,67 @@ def test_a_kept_session_is_prepped_once_for_every_study_that_runs_it(conn):  # n
     assert db.claim_prep(conn, VERSION + 1).version == VERSION + 1
 
 
+def picked_and_kept(c, sessions):
+    """A study that picked `sessions` ({id: repo}) and finished picking."""
+    st = db.claim_study(c, lease_s=300)
+    db.pick_sessions(c, st, 10)
+    for sid, repo in sessions.items():
+        kept(c, st, sid, repo=repo)
+    return st
+
+
+def save_recipe(c, repo, **kw):
+    from tuneloop_mining import recipe
+
+    return recipe.save(
+        c, "o1", repo, dockerfile="ARG BASE\nFROM ${BASE}\nRUN true\n", install="npm ci\n", read_at="a" * 40,
+        written_by="agent", provider="docker", base_image="base:1", **kw,
+    )  # fmt: skip
+
+
+def test_a_prep_waits_for_its_studys_pick_and_its_repos_image(conn):  # noqa: F811
+    """AL-289: the image is a study's first step. Its sessions are prepped on it once it is built."""
+    from tuneloop_mining import recipe_job
+
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = picked_and_kept(conn, {"s-1": "acme/app"})
+    assert db.claim_prep(conn, VERSION) is None, "its study is still picking: it may yet ask for the repo"
+    assert db.finish_picking(conn, st)
+    recipe_job.request(conn, "o1", "study", ["acme/app"])
+    assert db.claim_prep(conn, VERSION) is None, "the recipe agent is writing for its repo"
+    conn.execute("update recipe_requests set status = 'done'")
+    save_recipe(conn, "acme/app")
+    assert db.claim_prep(conn, VERSION) is None, "its repo's image is being built"
+    conn.execute("update sandbox_recipes set status = 'ready', image_ref = 'sha256:app-1'")
+    assert db.claim_prep(conn, VERSION).session_id == "s-1"
+
+
+def test_a_prep_isnt_held_by_another_repo_a_failed_image_or_work_no_one_will_finish(conn):  # noqa: F811
+    from tuneloop_mining import recipe_job
+
+    org(conn)
+    study(conn, wanted=5)
+    for s in ("s-1", "s-2", "s-3", "s-4"):
+        session(conn, "o1", s)
+    st = picked_and_kept(conn, {"s-1": "acme/app", "s-2": "acme/web", "s-3": "acme/cli", "s-4": None})
+    assert db.finish_picking(conn, st)
+    recipe_job.request(conn, "o1", "study", ["acme/other"])
+    # acme/web's request: its attempts spent, its worker gone.
+    recipe_job.request(conn, "o1", "study", ["acme/web"])
+    conn.execute(
+        "update recipe_requests set status = 'running', attempts = %s, claimed_at = now() - interval '1 day' "
+        "where repos ? 'acme/web'",
+        (recipe_job.ATTEMPTS,),
+    )
+    # acme/cli's version failed its last round: nothing more comes.
+    save_recipe(conn, "acme/cli", round=2)
+    conn.execute("update sandbox_recipes set status = 'failed', error = 'it failed' where repo = 'acme/cli'")
+    claimed = {db.claim_prep(conn, VERSION).session_id for _ in range(4)}
+    assert claimed == {"s-1", "s-2", "s-3", "s-4"}, "s-4 was kept with no repo, as before 066: it waits on nothing"
+
+
 def test_no_prep_for_a_cancelled_study_or_a_dropped_session(conn):  # noqa: F811
     org(conn)
     study(conn)
@@ -350,6 +422,23 @@ def test_a_kept_session_has_its_prep_queued_at_once_and_a_made_one_is_left_alone
     assert (job.session_id, job.version, job.attempts) == ("s-1", VERSION, 1)
     assert preps(conn)[1] == ("s-1", VERSION, "running", 1)
     assert db.claim_prep(conn, VERSION) is None, "s-2's is made"
+
+
+def test_a_claimed_prep_says_when_it_started_and_keeps_it_once_ended(conn):  # noqa: F811
+    """Its study's page times the prep step from it (AL-295): `finished_at` alone would leave a prep's time unknown,
+    since its row is written when the session is kept, long before a worker takes it up."""
+    org(conn)
+    study(conn)
+    session(conn, "o1", "s-1")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    conn.execute("update session_prep set created_at = now() - interval '1 hour'")
+    job = db.claim_prep(conn, VERSION)
+    started = lambda: conn.execute("select started_at > now() - interval '1 minute' from session_prep").fetchone()[0]  # noqa: E731
+    assert started() is True, "when its claim was taken, not when it was queued"
+    db.finish_prep(conn, job, status="ok", snapshot_key="sk", sandbox={}, host={}, error=None)
+    assert started() is True, "kept once it has ended"
 
 
 def test_a_released_prep_is_claimed_again_without_spending_an_attempt(conn):  # noqa: F811
@@ -534,7 +623,7 @@ def test_a_study_runs_no_more_at_once_than_its_parallel_setting_or_the_sandbox_c
     assert db.claim_run(conn, VERSION, GRADE) is not None
 
 
-def test_a_prep_and_a_harness_layer_being_made_count_against_the_sandbox_cap_too(conn):  # noqa: F811
+def test_a_prep_and_a_harness_image_being_made_count_against_the_sandbox_cap_too(conn):  # noqa: F811
     ready(conn, cap=2)
     prep_done(conn, "o1", "s-1")
     conn.execute(
@@ -543,11 +632,11 @@ def test_a_prep_and_a_harness_layer_being_made_count_against_the_sandbox_cap_too
         (VERSION,),
     )
     conn.execute(
-        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
-        "values ('o1', 'sk', 'b', 'docker', 'running', now(), 1)"
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) "
+        "values ('o1', 'docker', 'b', 'running', now(), 1)"
     )
-    assert db.claim_run(conn, VERSION, GRADE) is None, "a prep and a layer fill a cap of two"
-    conn.execute("update replay_images set status = 'ok'")
+    assert db.claim_run(conn, VERSION, GRADE) is None, "a prep and an image being built fill a cap of two"
+    conn.execute("update harness_images set status = 'ok'")
     assert db.claim_run(conn, VERSION, GRADE) is not None
 
 
@@ -586,6 +675,20 @@ def test_a_runs_progress_is_written_only_while_its_claim_is_this_workers(conn): 
     assert db.finish_run(conn, taken, status="ok", seconds=1.0)
     db.note_progress(conn, taken, {"phase": "grader"})
     assert conn.execute(shown, (run.id,)).fetchone()[0] == {"phase": "setup"}, "nor one after it ended"
+
+
+def test_a_runs_latest_calls_are_kept_apart_from_its_progress_until_it_ends(conn):  # noqa: F811
+    """Its live call list (AL-297) in a column of its own, so the study's page, which reads every run's progress,
+    never reads them; cleared when the run ends, when its transcript takes their place."""
+    ready(conn)
+    prep_done(conn, "o1", "s-1")
+    run = db.claim_run(conn, VERSION, GRADE)
+    shown = "select progress, recent_calls from study_runs where id = %s"
+    listed = [{"at": 10.0, "ended": 12.5, "message": 1, "status": 200}]
+    db.note_progress(conn, run, {"phase": "agent", "model_calls": 1, "recent_calls": listed})
+    assert conn.execute(shown, (run.id,)).fetchone() == ({"phase": "agent", "model_calls": 1}, listed)
+    assert db.finish_run(conn, run, status="ok", seconds=1.0)
+    assert conn.execute(shown, (run.id,)).fetchone() == ({"phase": "agent", "model_calls": 1}, None)
 
 
 def test_a_finished_run_keeps_what_came_of_it(conn):  # noqa: F811
@@ -684,6 +787,96 @@ def test_closing_queues_a_new_versions_preps_for_live_studies_and_drops_those_no
     conn.execute("update studies set status = 'cancelled' where id = 'std_2'")
     db.close_studies(conn, VERSION + 1)
     assert preps(conn) == [("s-1", VERSION, "queued", 0), ("s-1", VERSION + 1, "queued", 0)]
+
+
+# ---- adding to a study (AL-286) ----
+
+
+def reopened(c, study_id="std_1"):
+    """What adding sessions or configs does to a study (`studies.ts`): back to picking, claimed afresh."""
+    c.execute(
+        "update studies set status = 'selecting', claimed_at = null, attempts = 0, finished_at = null where id = %s",
+        (study_id,),
+    )
+
+
+def added(c, model="haiku", study_id="std_1", position=2):
+    """A config of one model added to a study since it kept its sessions."""
+    c.execute(
+        "insert into study_configs (org_id, study_id, id, role, model, identity, label, position) "
+        "values ('o1', %s, %s, 'candidate', %s, %s, %s, %s)",
+        (study_id, f"{study_id}-{model}", model, f"model:{model}", model, position),
+    )
+
+
+def test_a_config_added_since_its_sessions_were_kept_has_a_run_of_each_queued_once(conn):  # noqa: F811
+    org(conn)
+    for s in ("s-1", "s-2"):
+        session(conn, "o1", s)
+    st = keeping(conn, "std_1", ["s-1", "s-2"])
+    added(conn)
+    reopened(conn)
+    st = db.claim_study(conn, lease_s=300)
+    assert db.queue_missing(conn, st, VERSION, GRADE)
+    assert db.queue_missing(conn, st, VERSION, GRADE)
+    rows = conn.execute("select session_id, config_id, status from study_runs order by 1, 2").fetchall()
+    assert rows == [
+        (s, k, "queued") for s in ("s-1", "s-2") for k in ("std_1-b", "std_1-c", "std_1-haiku")
+    ]  # fmt: skip
+
+
+def test_queueing_missing_runs_writes_nothing_once_the_lease_lapsed(conn):  # noqa: F811
+    org(conn)
+    session(conn, "o1", "s-1")
+    keeping(conn, "std_1", ["s-1"])
+    added(conn)
+    reopened(conn)
+    st = db.claim_study(conn, lease_s=300)
+    conn.execute("update studies set claimed_at = now() - interval '1 hour' where id = 'std_1'")
+    assert not db.queue_missing(conn, st, VERSION, GRADE)
+    assert len(statuses(conn)) == 2
+
+
+def test_a_config_added_since_reuses_an_earlier_studys_run_made_the_same_way(conn):  # noqa: F811
+    made = first_study(conn)  # std_1's runs of s-1, its candidate routing as `sonnet` does
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="other")
+    added(conn, model="sonnet-routing", study_id="std_2")
+    conn.execute("update study_configs set identity = 'routing:sonnet' where id = 'std_2-sonnet-routing'")
+    reopened(conn, "std_2")
+    st = db.claim_study(conn, lease_s=300)
+    assert db.queue_missing(conn, st, VERSION, GRADE)
+    assert reads(conn, "std_2")[("s-1", "std_2-sonnet-routing")] == ("reused", made["std_1-c"])
+
+
+def test_closing_preps_a_reopened_studys_sessions_again_only_where_there_is_more_to_run_or_judge(conn):  # noqa: F811
+    """A newer prep version for a study's kept session is wanted for runs still to make, and for judging pairs
+    not judged yet; a session whose runs all ended and were judged needs none, so adding sessions to a study made
+    on an older version doesn't prep its old ones again."""
+    org(conn)
+    for s in ("s-1", "s-2", "s-3"):
+        session(conn, "o1", s)
+        prep_done(conn, "o1", s)
+    keeping(conn, "std_1", ["s-1", "s-2", "s-3"])
+    conn.execute(
+        "update study_runs set status = 'ok', score = 0.5, finished_at = now() where session_id in ('s-1', 's-3')"
+    )
+    a, b = (r[0] for r in conn.execute("select id from study_runs where session_id = 's-1' order by id"))
+    conn.execute(
+        "insert into study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model, "
+        "judge_version, status) values ('o1', 'scmp_1', 'std_1', 's-1', %s, %s, 'std_1-b', 'std_1-c', 'j', 'v', 'ok')",
+        (a, b),
+    )
+    db.close_studies(conn, VERSION + 1)
+    newer = [r for r in preps(conn) if r[1] == VERSION + 1]
+    # s-1: ended and judged; s-2: runs to make; s-3: ended, not judged yet.
+    assert [r[0] for r in newer] == ["s-2", "s-3"]
+
+
+def test_the_versions_runs_are_made_at_are_written_for_the_control_plane(conn):  # noqa: F811
+    db.note_versions(conn, 7, 3)
+    db.note_versions(conn, 8, 3)
+    rows = conn.execute("select name, version from mining_versions order by name").fetchall()
+    assert rows == [("study_grade", 3), ("study_prep", 8)]
 
 
 # ---- reusing runs (AL-245) ----
@@ -871,6 +1064,39 @@ def test_two_claims_at_once_cannot_both_pass_a_studys_parallel_setting(conn):  #
     assert got["first"] is not None and got["second"] is None
 
 
+def test_at_a_cap_of_one_claims_at_once_start_one_sandbox_whatever_the_workers_threads(conn):  # noqa: F811
+    """AL-299: compose runs each worker with several threads, and the cap alone holds a Docker organization to
+    one sandbox. While one claim is uncommitted, a run and a prep claimed at once wait for it, then find the cap
+    full, though the study's parallel setting and the queue have room for both."""
+    org(conn, cap=1)
+    study(conn, wanted=2, settings={**SETTINGS, "parallel": 4})
+    session(conn, "o1", "s-1")
+    session(conn, "o1", "s-2")
+    st = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, st, 10)
+    kept(conn, st, "s-1")
+    kept(conn, st, "s-2")  # its prep queued
+    prep_done(conn, "o1", "s-1")  # its two runs ready
+    got = {}
+    claims = {"run": lambda c: db.claim_run(c, VERSION, GRADE), "prep": lambda c: db.claim_prep(c, VERSION)}
+    with other_connection(conn) as a, other_connection(conn) as b:
+        with conn.transaction():  # the first claim, not yet committed
+            got["first"] = db.claim_run(conn, VERSION, GRADE)
+            threads = [
+                threading.Thread(target=lambda k=k, c=c: got.__setitem__(k, claims[k](c)))
+                for k, c in (("run", a), ("prep", b))
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(1.0)
+            assert all(t.is_alive() for t in threads), "the other claims wait for the first"
+        for t in threads:
+            t.join(10)
+    assert got["first"] is not None
+    assert (got["run"], got["prep"]) == (None, None), "the first filled the cap"
+
+
 CLAIMS_UNDER_THE_CAP = {
     "study comparison": lambda c: db.claim_comparison(c),
     "session prep": lambda c: db.claim_prep(c, VERSION),
@@ -979,6 +1205,22 @@ def test_comparisons_are_claimed_while_the_study_judges_and_kept_once_judged(con
         }
     ]
     assert db.judged(conn, "o1", "std_1") == {(frozenset((cmp.run_a, cmp.run_b)), "v1")}
+
+
+def test_a_claimed_comparison_says_when_it_started_and_keeps_its_first_claims_time(conn):  # noqa: F811
+    """Its study's page times the pairwise judging step from it (AL-296): `claimed_at` is renewed while the judge
+    runs and cleared at its end, so it says nothing of when judging began."""
+    st = judged_ready(conn)
+    queue_all(conn, st)
+    started = lambda: conn.execute("select started_at from study_comparisons").fetchone()[0]  # noqa: E731
+    assert started() is None, "queued, not begun"
+    cmp = db.claim_comparison(conn)
+    first = started()
+    assert first is not None, "when its claim was taken"
+    db.release_comparison(conn, cmp, "its harness layer is being made")
+    cmp = db.claim_comparison(conn)
+    db.finish_comparison(conn, cmp, status="ok", preference="tie")
+    assert started() == first, "its first claim's, kept once it has ended"
 
 
 def test_a_failed_comparison_is_queued_again_and_a_released_one_spends_no_attempt(conn):  # noqa: F811

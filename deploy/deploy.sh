@@ -279,7 +279,7 @@ if do_replay; then
   # Not while it holds anything, as mining: a restart strands each run it is
   # in until its lease lapses (four hours), and what the run spent so far is
   # lost; its sandbox runs on to its own timeout. So it is asked first (`busy
-  # --replay` exits 3 while any run, comparison or harness layer is held). A
+  # --replay` exits 3 while any run, comparison or harness image build is held). A
   # busy one keeps its image, and this says how to roll it later.
   BUSY_RC=0
   if ! $DRY_RUN && kubectl get deployment/replay -n "$NAMESPACE" >/dev/null 2>&1; then

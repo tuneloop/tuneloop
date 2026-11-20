@@ -1,8 +1,10 @@
-/** What the study pages share: a study's status, and how its rule reads. */
-import type { StudyPrepProgress, StudyRunProgress, StudyStatus } from '@/lib/api'
-import { entryName, type StudyRule } from '@/lib/study-rule'
+/** What the study pages share: a study's status, and how its configs read. */
+import type { StudyPrepProgress, StudyRunProgress, StudyStatus, StudySteps } from '@/lib/api'
 import { Badge } from '@/components/ui/misc'
+import { cn } from '@/lib/utils'
+import { TableCard, td } from '../benchmarks/parts'
 import { prepLine, prepShort, progressLine, progressShort, quietFor, quietNote } from './progress'
+import { defaultImageNote, stepHover, stepLabel, stepMark, stepRepos, stepStatus, stepTag } from './steps'
 
 /** Whether a study is still picking, running or judging: its pages read it again. */
 export const live = (status: StudyStatus) => status === 'selecting' || status === 'running' || status === 'judging'
@@ -82,12 +84,14 @@ export const flagName = (kind: string, size: 'short' | 'long' = 'short') => FLAG
 /** A model id without its provider, as a label reads it: `claude-opus-5-5`. */
 export const shortModel = (model: string) => model.slice(model.indexOf('/') + 1)
 
-/** `coding:plan: opus | sol · everything else: sonnet` */
-export function ruleText(rule: StudyRule): string {
-  const parts = rule.rules.map((e) => `${entryName(e.match)}: ${e.candidates.map(shortModel).join(' | ')}`)
-  if (rule.default?.length) parts.push(`everything else: ${rule.default.map(shortModel).join(' | ')}`)
-  return parts.join(' · ')
-}
+/**
+ * A config's label with its models' providers left out, as a list reads it:
+ * `coding:plan: claude-sonnet-5-5 · default: claude-opus-5-5`.
+ */
+export const shortLabel = (label: string) => label.replace(/\b[a-z0-9][a-z0-9-]*\//g, '')
+
+/** Whether a study can be added to (AL-286): any that wasn't cancelled and didn't fail. */
+export const addable = (status: StudyStatus) => status !== 'cancelled' && status !== 'failed'
 
 /** A figure in a page's head: Sessions, Runs, Spent; Time, Agent runs, Cost. */
 export function Fact({ label, value, sub }: { label: string; value: string; sub: string }) {
@@ -96,6 +100,46 @@ export function Fact({ label, value, sub }: { label: string; value: string; sub:
       <div className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted-fg">{label}</div>
       <div className="mt-0.5 font-mono text-[18px] font-semibold">{value}</div>
       <div className="text-[12px] text-muted-fg">{sub}</div>
+    </div>
+  )
+}
+
+const MARK_TONE = {
+  done: 'text-primary',
+  running: 'text-warn',
+  waiting: 'text-subtle',
+  skipped: 'text-subtle',
+  failed: 'text-danger',
+} as const
+
+/**
+ * A study's steps (AL-295), in order: each with its mark, its name (and repo, for the image's), what it costs, and
+ * its time or why it was skipped; what it does on hover. Read at each render, which the page's polling brings.
+ */
+export function StudyStepsList({ steps }: { steps: StudySteps }) {
+  const now = Date.now()
+  return (
+    <div className="flex flex-col gap-2">
+      <TableCard>
+        <table className="w-full border-collapse text-[13.5px]">
+          <tbody>
+            {steps.steps.map((step, i) => (
+              <tr key={i} title={stepHover(step)} className="[&:last-child>td]:border-b-0">
+                <td className={cn(td, 'w-8 text-center', MARK_TONE[step.state])}>{stepMark(step)}</td>
+                <td className={cn(td, step.state === 'skipped' && 'text-muted-fg')}>
+                  {stepLabel(step)}
+                  {stepRepos(step) ? <span className="text-muted-fg"> · {stepRepos(step)}</span> : null}
+                </td>
+                <td className={cn(td, 'whitespace-nowrap text-[12px] text-muted-fg')}>{stepTag(step)}</td>
+                <td className={cn(td, 'text-muted-fg')}>{stepStatus(step, now)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableCard>
+      {steps.defaultImage.length ? (
+        <p className="text-[13px] text-muted-fg">{defaultImageNote(steps.defaultImage)}</p>
+      ) : null}
     </div>
   )
 }

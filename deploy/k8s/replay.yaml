@@ -17,7 +17,7 @@
 # (`busy --replay`). Its one-time setup is mining's (MINING.md): the same
 # image and the `mining` ServiceAccount.
 #
-# Any number of replicas can run: a cell, a comparison and a harness layer
+# Any number of replicas can run: a cell, a comparison and a harness image build
 # are each claimed with a lease, within each organization's sandbox cap and
 # each run's own `parallel`. What runs at once is the least of the replicas'
 # threads together, the organization's "Sandboxes at once", and the study's

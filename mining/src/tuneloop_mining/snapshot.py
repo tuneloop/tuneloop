@@ -25,7 +25,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from .sandbox.base import Exec, Limits, Provider
+from .sandbox.base import KIND, Exec, Limits, Provider
 from .shims import SHIMS
 
 # 2: the task's changed files are kept as they ended (`ended`). 3: EnterWorktree as Claude Code prints it, git
@@ -108,6 +108,8 @@ def run(
     is no snapshot, and `ref` is None."""
     t0 = time.time()
     env = {"HOME": plan["user_home"]} if plan.get("user_home") else None
+    if task_image:
+        labels = {**(labels or {}), KIND: "task-snapshot"}
     box = provider.start(session_ref, network=False, limits=Limits(timeout_s=timeout), labels=labels)
     try:
         _setup(box)

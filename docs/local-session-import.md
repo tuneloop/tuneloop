@@ -1,6 +1,7 @@
 # Local session import
 
-Status (2026-11-13): design only, nothing built. A way to bring a
+Status (2026-11-16): the converter, the server, the client, repos and
+whole-session studies are built; see [Status](#status). A way to bring a
 developer's existing coding-agent sessions, and the repos they ran in, into a
 deployment that has never seen them, so a first study can run minutes after
 sign-up.
@@ -29,19 +30,26 @@ sign-up.
    with the server and a token filled in:
 
    ```sh
-   npx tuneloop-plugin-setup --server <origin> --token <import token> \
-     --harness all --backfill --since 14 --dry-run   # what would be sent
-   npx tuneloop-plugin-setup --server <origin> --token <import token> \
-     --harness all --backfill --since 14
+   npx -y <origin>/api/import/client/tuneloop-import-<hash>.tgz \
+     --server <origin> --token <import token> --dry-run   # what would be sent
+   npx -y <origin>/api/import/client/tuneloop-import-<hash>.tgz \
+     --server <origin> --token <import token>
    ```
 
 3. Imported sessions appear on the Sessions tab, marked as imported.
-4. A new study picks from them as from captured sessions.
+4. **A new study runs them on other models** (piece 9): choose the models to
+   try and the sessions, and each session runs start to end once per model,
+   graded against what the session itself did. No signals, classifier or
+   routing are set up for it. Studies that route turns by signals are the
+   advanced option, there when wanted.
 
 ## Decisions
 
-- **The client is `tuneloop-plugin-setup`**, our npm package (the ingest
-  client split out of enterprise), extended, not a new tool (Reuse, below).
+- **The client is in this repo and the control plane serves it**
+  (decided 2026-11-16): `tuneloop-import`, plugin-setup's backfill taken
+  for one-time imports, none of its per-harness plugin setup (Reuse, below).
+  The server still takes plugin-setup's upload as it is, so either client
+  works.
 - **Only the session path is taken.** Environment capture, such as the
   skills inventory, is not ported.
 - **The client runs on the developer's machine; the services run in
@@ -61,12 +69,19 @@ sign-up.
 - **A session's start is read, not guessed.** The client records each
   session's repo, root, commit and branch from the harness's own record and
   git's reflog, and the server takes them as declared.
+- **The first study needs no signals** (decided 2026-11-16). Re-running whole
+  sessions on another model is the study an imported session is for, and it
+  routes nothing, so signals, a classifier and a published routing are not
+  asked for. A study that routes turns by signals stays, as the advanced path
+  (piece 9).
 
 ## Reuse
 
-The client is `tuneloop-plugin-setup` (repo `tuneloop/tuneloop-plugin-setup`,
-0.2.0 on npm): the ingest client split out of enterprise's `packages/ingest`,
-and since then the one with the fixes. The server side comes from enterprise.
+The client is taken from `tuneloop-plugin-setup` (repo
+`tuneloop/tuneloop-plugin-setup`, 0.2.0 on npm): the ingest client split out
+of enterprise's `packages/ingest`, and since then the one with the fixes. Its
+backfill is copied into this repo (Status, step 3). The server side comes
+from enterprise.
 
 | Piece | From | Here |
 |---|---|---|
@@ -74,13 +89,12 @@ and since then the one with the fixes. The server side comes from enterprise.
 | Session bundling | plugin-setup `bundle.ts` (a Claude Code session's `<id>/` folder, subagents included; its session key from the transcript) and `codex.ts` (sub-agent threads fold into their root, a fork stays its own session, and each session is keyed so a resume or re-upload replaces the older bundle) | As is |
 | Repo context | plugin-setup `git.ts`: remote, branch, toplevel, every worktree root, git email; `TUNELOOP_EMAIL` overrides the email | As is, extended by piece 7 |
 | Upload | plugin-setup `upload.ts`: gzipped multipart to `/api/ingest/transcript`, Bearer token, content hash | As is, with new parts (pieces 6 to 8) |
-| opencode | plugin-setup `opencode.ts`: read `opencode.db`, normalize on the client | As is |
-| Directory filter | enterprise `config.ts` `cwdAllowed` (`--dir`), added there after the split and missing from plugin-setup | Ported to plugin-setup |
+| opencode | plugin-setup `opencode.ts`: read `opencode.db` and upload each session's rows as they are (`opencode-raw`); the server loads them into a database in memory for enterprise's adapter | As is |
+| Directory filter | enterprise `config.ts` `cwdAllowed` (`--dir`), added there after the split and missing from plugin-setup | Ported |
 | Per-harness plugins | plugin-setup `generate/`: a Claude Code plugin or marketplace, a Codex hook (trusted through `codex app-server`, managed-hook artifacts for fleets, a detached upload because Codex allows its hook only a few seconds), an opencode plugin, a pi extension | Not part of import; the way to keep uploading without the gateway (open questions) |
 | Upload route | enterprise `routes/ingest.ts`: hash the bytes, store, parse off the request path | Same path and shape (piece 4) |
 | Parsers | enterprise `packages/core/src/adapters/{claude-code,codex,pi,opencode}/parse.ts`, `core/model.ts` | As is, then a conform step of ours (piece 5) |
 | Merging a session's files | enterprise `core/merge.ts` (`trimInheritedPrefix`, `mergeSessions`), grouping by root, `assignSeq`, as `apps/worker/src/analyze.ts` runs them | As is |
-| Fallback distribution | enterprise `apps/server/src/routes/install.ts`: the server hands out the client and an installer with its URL baked in | Only for deployments without npm access |
 
 The parsers are OSS tuneloop's sync surface: enterprise keeps them
 file-compatible with `tuneloop/tuneloop` and checks drift with
@@ -117,9 +131,8 @@ plugin-setup's backfill, with these changes:
 - **A preview before anything is sent**: sessions per repo and harness, the
   repos, how big each bundle is, which branches go, and what is skipped and
   why (no repo, a repo that is gone, a filter).
-- **The client version it reports is the package's.** `upload.ts` sends
-  `CLIENT_VERSION = '0.1.0'` while the package is 0.2.0, and the server's
-  version check (piece 2) depends on it.
+- **The client version it reports is its own.** plugin-setup's `upload.ts`
+  sends `CLIENT_VERSION = '0.1.0'` while the package is 0.2.0.
 - **Node 22**, as the package requires (`engines`); reading opencode's
   database is what needs it.
 - **No Node at all, under compose:** `docker compose run --rm import ...`
@@ -131,15 +144,13 @@ plugin-setup's backfill, with these changes:
 
 ### 2. Distribution, and where the client posts
 
-- **The client comes from npm** (`npx tuneloop-plugin-setup`), as it does for
-  enterprise's users today. For an open-source product a public package is
-  the usual way in, and it needs no installer.
-- **Version drift is the cost.** The upload carries its client version, and
-  the server answers a client too old for it with an error naming the version
-  it needs. A deployment without npm access falls back to the control plane
-  handing out the client, as enterprise's `install.ts` does.
-- **The server URL and the token are flags**, since plugin-setup keeps no
-  config file. The Import page fills `--server` with the control plane's
+- **The control plane serves the client** as an npm tarball, and `npx` runs
+  it from that URL. The URL names the tarball's content hash: npx keeps what
+  it installed under the URL it came from, so a fixed name would never be
+  fetched again. Each deployment hands out the client it was built with, so
+  there is no version drift and no npm package to publish.
+- **The server URL and the token are flags**; the client keeps no config
+  file. The Import page fills `--server` with the control plane's
   configured public origin, or else the origin the page was opened at. A
   developer who can open the page can reach the endpoint, because they are one
   origin. Under compose that is `http://localhost:4400`, which works because
@@ -196,7 +207,8 @@ plugin-setup's backfill, with these changes:
   workers under compose, S3 on Kubernetes.
 - **Costs** are priced from the transcript's token usage with our price
   table (`crates/core/data/models.json`), not enterprise's copy, and marked
-  `cost_source = 'import'`.
+  `cost_source = 'import'`. The control plane holds no copy of the table, as
+  it holds no YAML parser: the parse loop asks the gateway (step 5).
 
 ### 5. Document fidelity
 
@@ -207,7 +219,7 @@ readers) gives these gaps. Each one is a reader that fails or misreads:
 
 | Gap | Who reads it | Adapter output | Filled from |
 |---|---|---|---|
-| `requestId` on user events, and which of them open a turn | `Document.turns`, `asks`, `span`, `attached`; the simulator; decisions; `db.openings` | none, and no request rows, so `turns()` is empty and prep fails (`SpanError`) | the transcript's own id for the message (a Claude Code entry's `uuid`, a Codex turn's id), and an opener flag in the document |
+| `requestId` on user events, and which of them open a turn | `Document.turns`, `asks`, `span`, `attached`; the simulator; decisions; `db.openings` | none, and no request rows, so `turns()` is empty and prep fails (`SpanError`) | on each message the developer sent, the id of its turn's first such message, the harness's own (a Claude Code entry's `uuid`, a Codex rollout item, a pi entry, an OpenCode message), and `turnKind`; no request is named (see Status) |
 | `abandoned` on what a rewind or an edited prompt left behind | `session.py`, the simulator, `segment.py` | none: `parentUuid` is kept as written | Claude Code's `parentUuid` tree: whatever is off the path from the session's last leaf to its root |
 | `git.start` | `start.py`, which raises without a `source` | none: only `project.cwd` and `branch` | the client's start facts (piece 7), under a `source` of their own, ranked first |
 | image and document blocks with a `sha256` | `prep.attachments` | dropped: only text and tool results are kept | the raw transcript's content blocks, with the bytes to the blob store |
@@ -250,10 +262,10 @@ checkout, a sibling `../repo-x` and `.claude/worktrees/x` are one repo and
 one bundle. A worktree removed since still has its commits in that folder.
 A folder that is no repo, or no longer exists, is reported in the preview.
 
-**Identity.** A repo is named by its remote, normalized to `host/path`
-(`github.com/owner/name`, `gitlab.example.com/group/sub/name`). The mirror's
-`<org>/<owner>/<name>.git` layout assumes GitHub's two levels and needs to
-take the host and a deeper path. With several remotes, `origin` is the name,
+**Identity.** A repo is named by its remote: `owner/name` on GitHub, as the
+App names it, so an import and the App fill one mirror, and `host/path`
+elsewhere (`gitlab.example.com/group/sub/name`). Mirrors sit at
+`<org>/<name>.git`, at any depth. With several remotes, `origin` is the name,
 since a fork's upstream is not where the developer pushes. A repo with no
 remote gets a local name from its root folder and the client's machine id,
 and can't be matched with anyone else's. The same repo from two machines, or
@@ -275,18 +287,17 @@ those refs reach. Git fetches from it as from a remote.
   those commits there, and bundles from it. Nothing is ever written into the
   developer's repo. Commits git has already garbage-collected (about two weeks
   after nothing reaches them) are gone.
-- **Which branches** is a privacy choice (piece 10). The default is the
-  branches the sessions touched, the default branch, and their remote-tracking
-  refs.
+- **Which branches** is a privacy choice (piece 10). The default (decided
+  2026-11-16) is the branches in use while the sessions ran, read from the
+  reflogs, the default branch, and their remote-tracking refs.
 - **Shallow clones** (`git clone --depth N`) send their `.git/shallow` list
   with the bundle. A bundle from a shallow repo can't be cloned on its own
   ("remote did not send all necessary objects"); with the list written into
   the mirror before the fetch, it can, and the mirror is as shallow as the
   developer's clone.
 - **Partial clones** (`--filter=blob:none`) lack old file versions, and
-  bundling one makes git fetch them from the developer's remote first, which
-  needs their network and credentials. The client says so in the preview.
-  Untested.
+  bundling one would make git fetch them from the developer's remote first,
+  with their network and credentials. The client leaves one out and counts it.
 - **Git LFS** files are not in git, so a bundle carries only their pointers.
   The client sends the LFS objects the start commits point to, from
   `.git/lfs/objects`. The GitHub path has the same gap today: the mirror
@@ -295,9 +306,10 @@ those refs reach. Git fetches from it as from a remote.
   `.git/modules/<name>`. The GitHub path has this gap too: its fetches pass
   `--recurse-submodules=no`.
 
-**On the server**, the bundle goes to the blob store and the mining worker
-fetches it into the organization's mirror, the same mirror the GitHub App
-fills. Refs go under a namespace per machine (`refs/imported/<machine>/…`),
+**On the server**, the bundle goes to the blob store, kept (decided
+2026-11-16), and the mining worker fetches it into the organization's
+mirror, the same mirror the GitHub App fills. Refs go under a namespace per
+machine (`refs/imported/<machine>/…`),
 so two developers' branches never overwrite each other's, and objects are
 shared. An organization that later connects the App gets GitHub's refs in the
 same mirror. Snapshots read it as they read any mirror.
@@ -373,7 +385,48 @@ lines around each change.
 
 ### 9. Studies on imported sessions
 
-What reads captured requests in the study path today, and what changes:
+Two paths, one kind of study ([studies.md](studies.md)). The first is the one
+the Import page leads to; the second is today's study, for when routing by
+signals is the question.
+
+**Whole sessions on other models.** Each session runs from its first turn to
+its last on one model, once per model tried. In a study's own terms: a rule
+with no entries, Everything else's candidates the models tried, and a
+one-model baseline. Each config is one model for every turn, and runs, grading
+and judging are as for any study.
+
+- **What it asks for:**
+  - the models to try, at least one, each one the Mining key is served;
+  - a baseline model, prefilled with the model most of the chosen sessions
+    ran on (the documents record it), so the verdict reads as "against what
+    you used";
+  - the sessions: chosen by hand (the Import page offers the ones just
+    imported) and N more at random from a range, as today;
+  - the run settings, as today.
+- **What it doesn't ask for:** signals, a classifier, or a published routing.
+  Readiness is a published configuration whose providers serve the models,
+  a sandbox setup with its mining model and key, and repos (an import, or
+  the GitHub App).
+- **Its configs are models, not drafts** (decided 2026-11-16). A config of
+  one model for every turn runs as that model, as a one-model baseline
+  always has: no draft, no validator, and no published routing whose
+  `model_id` a draft is served under. Its identity is `model:<m>`, so a run
+  of a session on that model is reused by any study, in either role.
+- **Picking labels nothing.** With no entries, every turn of a session takes
+  the config's model, so every session is touched by every candidate that
+  isn't the baseline model, with an exposure of 1. A session is kept when its
+  start resolves. `router labels` isn't called, so an imported session needs
+  no classifying on this path.
+- **The dialog opens on it.** New study shows Models to try, Baseline, the
+  sessions and the run settings. "Route by signals" is a section below,
+  closed, that adds the rule's entries and the current-routing baseline; it
+  is offered when the published configuration has signals and a classifier,
+  and says what is missing otherwise.
+
+**Studies that route by signals** (the advanced path) are today's: entries
+per signal, Everything else, a current-routing or one-model baseline, and the
+base routing ([studies.md](studies.md)). On imported sessions they need more
+than captured sessions do:
 
 - **Picking (`router labels`).** The classifier claims turns from `requests`
   (`turn_kind`, the request body, its headers) and writes status on those
@@ -382,10 +435,14 @@ What reads captured requests in the study path today, and what changes:
   assistant text, the tools used), which enterprise's `extractTurns` built
   from the same model. Labels go in `classifications`, whose `request_id` has
   no foreign key to `requests`. Signals read from headers have none to read.
+- **Readiness** adds a published routing with signals, and a classifier.
+
+On both paths:
+
 - **Which user messages open a turn** (`db.openings`, from
   `requests.turn_kind`): the imported document carries it (piece 5).
 - **Attachments**: by hash from the blob store (pieces 4 and 5).
-- **Readiness**: a GitHub App, or an imported repo for each session picked.
+- **Repos**: a GitHub App, or an imported repo for each session picked.
 - Everything else (prep, runs, grading, judging) reads the document or the
   run's own traffic, which still goes through the gateway.
 
@@ -446,18 +503,13 @@ the home folder; reflogs turned off; two machines importing one repo.
 - **Uploading without the gateway:** offer plugin-setup's per-harness plugins
   to an organization that never sets up the gateway, or leave the gateway as
   the only ongoing path?
-- **Client distribution:** npm (proposed), with the control plane handing out
-  the client only where npm can't be reached, or the control plane always.
 - **Where parsing runs:** the control plane's process (proposed), or a worker
   of its own.
 - **How the adapters are shared:** copied with a drift check (proposed first),
   or a package.
-- **Which branches go by default:** the sessions' branches and the default
-  branch (proposed), or all.
 - **The import marker:** `cost_source = 'import'`, or a column of its own.
 - **Claude Code through our assembler** (piece 5): only if the diff says the
   conform step can't match it.
-- **The mirror layout** for non-GitHub hosts and deeper paths.
 
 ## Order of work
 
@@ -471,5 +523,420 @@ the home folder; reflogs turned off; two machines importing one repo.
    Import page.
 4. **Repos and starts:** bundles, start facts, intake into the mirror,
    readiness.
-5. **Studies:** classifying from the document, openings, attachments by hash.
-6. **Uncommitted starts** from Claude Code's file history.
+5. **Whole-session studies** (piece 9): readiness by path, configs with a
+   `model_id` of their own, picking without labels, and the dialog's first
+   form. This is what the onboarding flow needs.
+6. **Attachments by hash**, on both paths.
+7. **Studies that route by signals, on imports:** classifying from the
+   document.
+8. **Uncommitted starts** from Claude Code's file history.
+
+## Status
+
+*2026-11-16: steps 1 to 3 are built (the converter, the server, the
+client), imported sessions open their turns and record their starts, and
+the client sends their repos, which the mining worker takes into the
+organization's mirror (step 4, repos). A study of models alone can be made
+of them, with nothing routed (step 5).*
+
+### Step 1: the converter
+
+The converter is `control-plane/packages/import` (`@tuneloop/cp-import`):
+
+- `src/enterprise/`: enterprise's parse layer, copied verbatim. `pnpm
+  import-drift` byte-compares it against an enterprise checkout.
+- `group.ts`: `analyze.ts`'s trim, grouping and merge.
+- `build.ts`: the entry. `build(harness, paths)` takes transcript files;
+  `buildOpencode(uploads)` takes plugin-setup's `opencode-raw` rows.
+- The conform step, one module per harness: `conform.ts` (Claude Code),
+  `codex.ts`, `pi.ts`, `opencode.ts`, sharing `event.ts` and `openers.ts`.
+
+**Turns are named, not requests.** The readers key a turn on the message that
+opens it, and a transcript holds no request. So an import puts `requestId`
+and `turnKind` (`user` or `subagent`) only on the messages the developer
+sent; `requestId` is the id of the turn's first such message. A compaction's
+summary opens no turn. A reply the provider refused (nothing in it, nothing
+billed) is no reply, so a retry goes with the message it repeats.
+
+**The diff** is `python -m tuneloop_mining.import_diff`. Run against one
+machine's sessions that the gateway also captured:
+
+| Harness | Sessions | Captured turns the import matches |
+|---|---|---|
+| Claude Code | 108 | 928 of 946 |
+| Codex | 44 | 100 of 105 |
+| pi | 5 | 11 of 11 |
+| OpenCode | 7 | 14 of 16; the other 2 open at the same message |
+
+The scripts that build and total it are not in the repo.
+
+Differences that are expected (the import's on purpose, or the wire's):
+
+- A compaction's summary is a captured turn only (16 Claude Code, 3 Codex).
+- Prompts typed mid-turn show as imported turns only (51): prod rows from
+  before `ddd9ca0` recorded them as `continuation`, and `turn_kind` is never
+  recomputed.
+- The harness's own text sent with a prompt; the diff compares it away.
+- OpenCode's system prompt is a captured `context` mark only. OpenCode doesn't
+  keep it, and no reader reads the mark.
+- A tool's result with an image: the capture keeps what went over the wire,
+  the import what the harness recorded.
+- When OpenCode couldn't read an attached file, it wrote an error into the
+  prompt it sent; its database has the prompt as typed.
+- An MCP call with no arguments: `{"_raw": ""}` captured, `{}` imported.
+- A retry after a call the gateway refused before recording opens at the
+  first try, so its turn starts earlier.
+
+Open in step 1:
+
+- **Attachments:** only Codex fills the markers (`sha256`). Claude Code, pi
+  and OpenCode don't yet. OpenCode's file parts hold data URLs, as Codex's do.
+- **Claude Code:** it stores Bash commands without the model's leading
+  `cd <dir> &&`, which needs a decision (undo the stripping, or accept the
+  difference for imports). Branches a rewind left aren't marked abandoned
+  (6). System marks such as `turn_duration` aren't written.
+- **Codex:** a paginated `/fork` holds no copied history. acorn reads more
+  calls out of an `exec` program than `exec.rs` does. The compaction
+  handling is provisional.
+- **pi and OpenCode, with no local data to check against:** compaction, pi's
+  `!` commands (`bashExecution`) and extension messages, OpenCode's synthetic
+  parts, pi forks. A pi file with branches makes a document per branch, as
+  enterprise splits it.
+- `model.rs` doesn't declare `turnKind`.
+
+Gateway bugs the diff found:
+
+- **AL-271:** a Codex compaction is read as `history_branch`, and the work
+  before it is marked abandoned.
+- **pi's tools are read as `other`** when pi's user agent says `pi`:
+  `Vocabulary::of` in `assemble.rs` maps only the older `Anthropic` label to
+  pi.
+
+### Step 2: the server
+
+The server takes plugin-setup's upload as it is today, so its published
+client works against it unchanged.
+
+- **The import token** is an `api_keys` row of kind `import` (gateway
+  migration 060). `POST /api/import/tokens` mints one for the viewer
+  (`tl_imp_…`); the Keys tab lists it and revokes it. `Store::active_keys`
+  loads only kind `gateway`, so the gateway refuses it. An imported session's
+  `key_id` is its token, so its owner comes through `api_keys.user_id` as a
+  captured session's does, and no reader changed.
+- **`POST /api/ingest/transcript`** (`routes/ingest.ts`) checks the token,
+  the format, the gzip and the bundle, stores the upload in
+  `session_uploads` (control-plane migration 016) and answers. The same bytes
+  twice are one upload.
+- **The parse loop** (`import-loop.ts`, in the control plane's process)
+  claims uploads under a lease, writes each bundle to a temporary folder for
+  the adapters, and writes the `sessions` row and `session_blobs` document.
+  An upload is due until it has been parsed under the current
+  `IMPORT_VERSION` (`packages/import/src/upload.ts`), so a bump parses every
+  stored upload again.
+- **The import marker is `cost_source = 'import'`.** An imported row has no
+  captures and no `parse_version`, and its `first_prompt` follows
+  `assemble.rs`'s rule (`summary.ts`).
+- **Captured wins.** The import never writes over a row that has captures, a
+  row the gateway opened, someone else's session, or a document that ends
+  later. `router sessions` skips an imported row until the gateway captures
+  the session; its rebuild then replaces the document and sets `cost_source`
+  back to `gateway`.
+- **A session that grew** arrives with a new hash. Its document is replaced,
+  and its older uploads are deleted once the new one parses.
+- **OpenCode** uploads one bundle per session. A subagent's rows go into its
+  root's document, so each parse builds the whole family from each session's
+  newest upload. A subagent that arrives before its root waits for it.
+
+Run end to end (2026-11-16): plugin-setup 0.2.0's backfill against the built
+server on a scratch database, from one machine's sessions. All 87 uploads
+parsed (15 Claude Code, 15 Codex, 15 pi, 42 OpenCode). The Sessions API lists
+85 sessions, each with its owner: OpenCode's 2 subagents went into their
+roots. A second backfill stored only the session that had grown since.
+
+Found by that run, not handled yet:
+
+- **Codex guardian threads become sessions.** A thread with `thread_source:
+  guardian_review` names a parent, but plugin-setup folds only
+  `thread_source: subagent` into its root, so it uploads a guardian thread as
+  a session of its own (3 of the 15). The gateway makes them side calls that
+  are never mined. The import's own client skips them (step 3).
+- **A Codex `/fork` arrives without its parent.** plugin-setup uploads a fork
+  as its own session, so its inherited history isn't trimmed
+  (`trimInheritedPrefix` needs the parent in the same set). The step-1 smoke
+  built forks with their parents, so the diff didn't show it.
+
+Open in step 2:
+
+- **Attachments** aren't stored in the blob store yet. The control plane can
+  write it since step 4 (`cp-config/blob-store.ts`).
+- **The loop parses in the request process.** A large upload's parse holds
+  the event loop while it runs.
+
+### Step 3: the client
+
+`control-plane/packages/import-client` is plugin-setup's backfill (0.2.0,
+6e722b0): its discovery, bundles, Codex grouping, OpenCode reader, git
+context and upload, without the live hooks, the plugin generators or the
+skills report. On top of it:
+
+- **Every harness by default** (`--harness` narrows it), `CLAUDE_CONFIG_DIR`
+  for Claude Code, `XDG_DATA_HOME` for OpenCode, and `--dir` (enterprise's
+  `cwdAllowed`).
+- **OpenCode is cut by `--since` and `--limit` too**, a session and its
+  subagents together, so no subagent goes without its root.
+- **Left out, and counted:** Codex guardian threads (`thread_source:
+  guardian_review`), and Codex threads opened and never used (nothing past
+  `session_meta`), which made empty sessions.
+- **`--dry-run` previews** sessions and sizes by harness and repo (a
+  removed worktree's under the repo it was a worktree of), a folder that no
+  longer exists, and what is left out with why.
+- **Its version is its own** (0.3.0, above plugin-setup's), and `node:sqlite`
+  loads only for OpenCode, so a Node without it still imports the rest.
+
+The server's build bundles it to `dist/import-client/cli.js`; the server
+packs that into the tarball at startup (`import-client.ts`) and serves it at
+`/api/import/client/<file>`, public like the upload. `GET
+/api/import/client` names it for the **Import** tab, which mints a token on
+request and shows the dry run and the upload, filled in.
+
+Run end to end (2026-11-16): the built server on the scratch database, the
+command from the page through `npx -y` from that URL: 24 sessions from the
+last two days uploaded and parsed, every repo session with a start commit.
+
+### Step 4: repos
+
+The client sends the repos of the sessions it sent, and the mining worker
+takes each into the organization's mirror, with or without a GitHub App.
+
+- **The client** (`packages/import-client/src/repos.ts`, 0.4.0). One repo
+  per common git folder among the folders the sessions worked in (each
+  transcript's `cwd` values; a folder removed since, such as a cleaned-up
+  `.claude/worktrees/x`, is looked for from the nearest folder above it,
+  short of a repo at the home folder). From `git log -g --all`, over a window
+  from the repo's first session's start, less an hour: the default branch;
+  every branch a worktree has checked out, HEAD moved to or from, or that
+  moved; their remote-tracking branches; and the commits those reflogs name
+  in the window, and where each stood when it opened, that none of them
+  reaches, as `refs/tuneloop/kept/<commit>`. The bundle is cut from a
+  temporary bare repo that borrows the developer's objects, less the commits
+  the server already holds; with nothing new, the refs alone go. A partial
+  clone is left out and counted. `--no-repos` sends the sessions alone, and
+  `--dry-run` lists each repo with its folder, its branches and its size on
+  disk, and counts the sessions no repo was read for at all.
+- **Other repos a session used** (`reads.ts`): the paths its tool calls'
+  inputs name, by mining's rule (`start.others`), never their results: the
+  path fields, the home-folder paths in a command, the files a Codex patch
+  names. Subagents' transcripts and Codex sub-agent threads count. Each path's
+  repo goes as any other (a repo at the home folder never does), counted as
+  "read by N sessions", and mining checks it out beside the session's own.
+  `--dir` picks sessions alone (decided 2026-11-16): a session it keeps sends
+  the other repos it read, wherever they are.
+- **The control plane** (`routes/import-repos.ts`). `POST /api/import/repos`
+  names each repo's mirror and lists the commits the server holds of it, from
+  the bundles a mirror has taken. `POST /api/import/repos/bundle` streams the
+  bundle into the blob store and writes a `repo_bundles` row (gateway
+  migration 061). The control plane now writes the blob store itself
+  (`cp-config/blob-store.ts`: the gateway's layout and variables), through a
+  temporary file, so a bundle is never held in memory and nothing partial is
+  stored. With no store configured both routes answer 503, and the client
+  still sends the sessions. On Kubernetes the control plane's new
+  `control-plane` ServiceAccount needs the gateway's S3 policy through IRSA
+  (`deploy/k8s/control-plane.yaml`).
+- **Names.** `owner/name` on GitHub, as the App names it, so an import and
+  the App share a mirror; `host/path` elsewhere; `local/<machine>/<folder>`
+  with no remote. Mining (`mirror.repo_of_remote`) and the control plane
+  (`cp-import/repos.ts`) test against one fixture,
+  `mining/tests/fixtures/remote-names.json`. Mirrors are listed at any depth,
+  and a working folder matches a mirror by its name's last part.
+- **The mirror** (`Mirrors.intake`). Each machine's refs go under
+  `refs/imported/<machine>/{heads,remotes/origin,kept}/`, and nothing prunes
+  them. `Mirror.branches` reads them after GitHub's branches and the sync's
+  record, a remote-tracking branch before the developer's own. A shallow
+  clone's bundle is taken with its shallow list, and a mark goes once the
+  mirror holds what lies behind it. A mirror an import made takes the App
+  later as a partial clone. A checkout of a repo with no remote has no
+  `origin`, and its branches are local ones.
+- **The worker.** `GitHub.sync` takes each bundle a mirror hasn't
+  (`tuneloop-bundles.json` in the mirror), each repo's oldest first, so a
+  mirror lost since is made again from its bundles. One that won't take is
+  tried three times, and its repo's later bundles wait for it. An
+  organization with no App has no token and asks nothing of GitHub, and the
+  background sync covers every organization with an import.
+- **Readiness.** A study needs a GitHub App or an imported repo.
+
+Run end to end (2026-11-16) on the scratch database: the built server and
+client, over two days of one machine's sessions, sent one repo (5.4 MB, 17
+branches, 7 commits no branch reached); a second run sent 12 KB. The worker
+took both. Of the organization's imported sessions, every declared start
+resolved in the imported mirror (Claude Code 13 of 13, Codex 15 of 15); pi
+and OpenCode sessions in that repo resolved to the default branch, guessed;
+the rest ran in scratch folders, or in repos that run didn't send. A checkout
+built from the mirror stood at the start commit, clean, with 17 branches as
+`origin/*`.
+
+Open in step 4:
+
+- **Relative paths** a session reached through `cd` don't name another repo:
+  following its shell is mining's (`start._shells`), and the client reads
+  absolute and home-folder paths alone.
+- **Starts from the reflog** (piece 7). pi and OpenCode starts are still
+  guessed from the default branch, and a checkout in a folder not named like
+  its remote finds its mirror only by a commit.
+- LFS objects and submodules aren't sent; partial clones are left out.
+- Two machines' branches of one name: the first machine by id wins.
+- A bundle the worker gives up on is said only in its log.
+
+### Toward studies on imports
+
+- **Openings.** The worker reads a turn's opening from `requests.turn_kind`,
+  and an import has no request rows. `worker._openings` now adds what the
+  document declares (`Document.declared_openings`: `turnKind`), so spans,
+  drafts and study prep see an imported session's turns.
+- **Starts from the transcript** (`start.ts`), in the gateway's order. Claude
+  Code records the git status block it sends as a `session_context`
+  attachment (`attachment.context.gitStatus`), in every session run in a
+  repo here, 2.1.288 to 2.1.325; the import reads the main thread's first,
+  under the gateway's source, `claude_code_git_status`. A Codex rollout's
+  `session_meta.git` gives the full commit, the branch and the remote, under
+  a source of its own, `codex_session_meta` (declared in `model.rs`).
+  Otherwise, and for pi and OpenCode, the working directory alone. The
+  reflog (piece 7) is still the client's.
+- **Diffed** against the captured starts: Claude Code matches in all 108
+  sessions. Codex matches commit and remote in all 44, and differs as
+  expected: the source, a branch only the rollout has, `dirty` only the
+  turn header has, and, once, the folder (the rollout's is where the session
+  ran, below the checkout; the header names the checkout, and `_root` walks
+  up to it either way).
+
+- **Repos** (step 4): imported sessions' starts resolve in mirrors filled
+  from the developer's clones.
+
+- **Whole-session studies** (step 5).
+
+### Step 5: whole-session studies
+
+A study of models alone, with no signals, classifier or published routing:
+the onboarding path (piece 9).
+
+- **Configs of one model** (`createStudy`, `study-rule.ts`). A rule with no
+  entries makes a config of each model it tries, which runs as that model,
+  with no draft. One equal to a one-model baseline is left out, as one equal
+  to the base routing is. Drafts, and with them the published routing and
+  the validator, are made only for entries or a current-routing baseline
+  (`routesBySignals`).
+- **Readiness by path.** Every study needs providers, a sandbox setup with
+  its mining model and key, and repos (`unready`). Routing by signals, or a
+  current-routing baseline, also needs a published routing and a classifier
+  (`unreadySignals`).
+- **Picking labels nothing** when a study has no draft (`pick.py`). Each
+  session's main-thread turns come from its document, as prep reads them
+  (`worker.turn_counter`), and every turn is touched: exposure 1, nothing
+  spent. A one-model candidate against the base routing is compared turn by
+  turn, as before.
+- **Prep needed no change.** Its document steps (openings, the whole-thread
+  span, the draft, the halves, the decisions' conversation) pass for every
+  imported session with turns in the scratch database (116 of 121; the
+  other 5 are plugin-setup's uploads of Codex guardian and never-used
+  threads, which the import client now leaves out). Where the step-4 mirrors
+  were filled, every start that resolves builds its reference's replay plan:
+  63, none dropped. A prep test pins declared openings.
+- **Prices.** The gateway's `POST /internal/price` prices calls named by
+  their model alone (`pricing::price_of_model`: a Bedrock id by its vendor,
+  else every list by `price_for`'s rules, a leading `provider/` dropped; the
+  lists that answer must agree, so an open model hosts serve at different
+  rates is unpriced). The parse loop sends every reply's model and tokens and
+  writes the sum as `cost_usd`; none when nothing is priced or the gateway
+  can't be asked. IMPORT_VERSION 3 prices the stored uploads.
+- **The dialog** opens on Models to try and a baseline model, prefilled with
+  the one the chosen sessions first replied with (`usualModel`). "Route by
+  signals", closed below, holds the entries, the current-routing baseline
+  and the base routing, and says what is missing when the organization
+  can't route.
+- **From the Import tab**, "New study of my imported sessions" opens New
+  study (`/session-replay?new=imported`) on the viewer's latest ten (the
+  sessions list's hidden `imported=1`), none at random.
+
+Checked in a browser against a local control plane with the fake validator:
+an organization with providers alone made a study of two models from its
+imported sessions, with no draft validated.
+
+Open in step 5:
+
+- **A live study on imported sessions** (sandboxes and model spend): not run
+  yet.
+- The study page shows the rule as authored, so a model equal to the
+  baseline is still listed under "tries".
+
+Still open for studies, in order:
+
+1. **Attachments** by hash.
+2. **Picking by signals on imports:** `router labels` claims turns from
+   `requests`. The advanced path only.
+
+### Next: a study end to end on one machine
+
+The goal (the user's, 2026-11-16): a study of imported sessions run on a
+developer's own machine, everything under docker compose, the replays in
+Docker containers, no Modal. CI has run the Docker provider only through
+replay cells.
+
+**`docker-compose.yml`**, at the root, and README's "With Docker Compose" is
+the walkthrough a new user follows:
+
+- **Services**, as `deploy/k8s` has them: Postgres 16, `router migrate`,
+  the gateway, `router sessions` (grading reads a run's candidate session as
+  it rebuilds it), the control plane's migrator and server, the mining
+  worker (`snapshot`) and the replay loop (`replay`), all sharing one
+  `TUNELOOP_CONFIG_KEY` from `.env`. No Redis: one gateway keeps its tables
+  in memory.
+- **Volumes:** one blob folder (`ROUTER_BLOB_DIR=/data/blobs`) for the
+  gateway, `router sessions`, the control plane, mining and replay, in place
+  of S3; the mirrors for mining; the gateway's spool; Postgres. The control
+  plane runs as root here, since it writes into fan-out folders the gateway
+  (root) may have made.
+- **Docker sandboxes:** the host's `/var/run/docker.sock` in the mining and
+  replay containers (sandboxes run beside them, and need no network: the
+  relay carries their calls), and `SANDBOX_PROVIDERS=docker` on the control
+  plane.
+- **Published images (AL-280), or one build:** `docker-compose.yml` pulls
+  the router, control plane and mining images of the version its `x-images`
+  names, which CI publishes for amd64 and arm64
+  (`.github/workflows/images.yml`); the sandboxes' base image
+  (`ghcr.io/tuneloop/sandbox:2`, both architectures) and the harness image
+  are public, and are the mining service's to pull. `docker-compose.build.yml`
+  builds them all from the checkout instead: the gateway's image (root
+  `Dockerfile`), the control plane's, mining's, which takes `router` from the
+  gateway's image through a `service:gateway` build context (Compose 2.17+),
+  and `mining/sandbox-image` natively as `tuneloop-sandbox:local`, named the
+  deployment's default (`SANDBOX_BASE_IMAGE`, on the control plane and
+  mining). The root `.dockerignore` leaves out `.claude`, `control-plane`
+  and `mining`, so worktrees and `node_modules` stay out of the gateway's
+  build context. The driver already finds libfaketime under
+  `aarch64-linux-gnu`.
+- **No `CONTROL_PLANE_ORIGIN`:** nothing in front rewrites Host, so
+  `localhost` and `127.0.0.1` both pass the CSRF check and get an Import
+  command that reaches the machine.
+
+Checked so far: `docker compose config`; mining's Docker tests
+(`test_e2e_docker.py`, `test_offline_docker.py`) on Docker Desktop, arm64;
+the mining build resolving the gateway's stages through its context. The
+first `docker compose up` is the user's, as a new user would do it.
+
+Left, in order:
+
+- **Onboarding in the UI:** sign up, a provider billed per token published
+  (a subscription can't serve the Mining key, which prep, the grader and the
+  judge call on), the sandbox setup (Docker, the mining model), which mints
+  the Mining key.
+- **Import from the host:** the Import tab's `npx` command; sessions and
+  repo bundles land in the shared blob folder, and the mining worker fills
+  the mirrors from them.
+- **Prep's first real Docker run:** session snapshot, harness layer,
+  reference replay and decisions have run only in tests and the dry run, so
+  expect fixes here.
+- **A small first study:** one or two imported sessions against two models.
+  It spends real money: the candidates, the simulated user (the candidate
+  unless a study names one), the grader and the judge.
+- **Known gaps that may show:** an imported session's attachments don't
+  reach its runs yet (attachments by hash, above), and Claude Code's stripped
+  `cd <dir> &&` is undecided (step 1).

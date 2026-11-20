@@ -33,13 +33,13 @@ LEASE_PREP_S = LEASE_S
 LEASE_TITLE_S = 10 * 60
 
 # The sandboxes an organization has running: sessions being prepped for a
-# study, and replay's harness layers, study runs and their comparisons, while
+# study, and replay's harness image builds, study runs and their comparisons, while
 # their leases hold (replay's leases are `replay.db`'s, written here to keep
 # one cap).
 _SANDBOXES = """(
     (select count(*) from session_prep p where p.org_id = d.org_id and p.status = 'running'
        and p.claimed_at > now() - make_interval(secs => %(lease)s))
-  + (select count(*) from replay_images i where i.org_id = d.org_id and i.status = 'running'
+  + (select count(*) from harness_images i where i.org_id = d.org_id and i.status = 'running'
        and i.claimed_at > now() - interval '1 hour')
   + (select count(*) from study_runs y where y.org_id = d.org_id and y.status = 'running'
        and y.claimed_at > now() - interval '4 hours')
@@ -171,6 +171,16 @@ def finish_session_snapshot(
     )
 
 
+def release_session_snapshot(conn: psycopg.Connection, org_id: str, key: str, why: str) -> None:
+    """Hand the making of a session snapshot back without spending an attempt: its provider didn't answer (AL-291).
+    The next claim takes it as it takes a failed one with attempts left."""
+    conn.execute(
+        "update tr_session_snapshots set status = 'failed', attempts = attempts - 1, claimed_at = null, reasons = %s "
+        "where org_id = %s and key = %s and status = 'running'",
+        (json.dumps([why]), org_id, key),
+    )
+
+
 # How long after a setup is saved before its Mining key is used: a key the
 # control plane minted reaches the gateway on its next reconcile pass, every 30s.
 SETTLE_S = 60
@@ -297,3 +307,51 @@ def in_flight(conn: psycopg.Connection) -> dict[str, int]:
         if n:
             held[step] = n
     return held
+
+
+# --- repos imported from developers' machines (docs/local-session-import.md, piece 6) -----------------------------
+
+
+@dataclass
+class RepoBundle:
+    """One upload of a repo (`repo_bundles`): what `mirror.Mirrors.intake` takes."""
+
+    org_id: str
+    id: str
+    repo: str
+    machine_id: str
+    refs: dict[str, str]
+    shallow: list[str]
+    default_branch: str | None
+    blob: str | None
+    attempts: int
+
+
+def repo_bundles(conn, org_id: str, max_attempts: int) -> list[RepoBundle]:
+    """The organization's imported bundles not given up on, each repo's oldest first: each builds on those before."""
+    rows = conn.execute(
+        "select org_id, id, repo, machine_id, refs, shallow, default_branch, blob, attempts from repo_bundles "
+        "where org_id = %s and attempts < %s order by repo, received_at, id",
+        (org_id, max_attempts),
+    ).fetchall()
+    return [RepoBundle(*r[:4], dict(r[4] or {}), list(r[5] or []), *r[6:]) for r in rows]
+
+
+def bundle_taken(conn, org_id: str, bundle_id: str) -> None:
+    """A mirror took it: from now on its refs' commits are the server's, which the next import leaves out."""
+    conn.execute(
+        "update repo_bundles set taken_at = coalesce(taken_at, now()), error = null where org_id = %s and id = %s",
+        (org_id, bundle_id),
+    )
+
+
+def bundle_failed(conn, org_id: str, bundle_id: str, error: str) -> None:
+    conn.execute(
+        "update repo_bundles set attempts = attempts + 1, error = %s where org_id = %s and id = %s",
+        (error[:1000], org_id, bundle_id),
+    )
+
+
+def importing_orgs(conn) -> list[str]:
+    """The organizations with a repo imported: their mirrors are synced whether or not they have an App."""
+    return [org for (org,) in conn.execute("select distinct org_id from repo_bundles order by org_id").fetchall()]

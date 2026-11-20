@@ -152,6 +152,14 @@ export const keys = {
     ),
 }
 
+/** Importing a developer's local sessions (docs/local-session-import.md). */
+export const imports = {
+  /** The client this deployment serves, and the server it uploads to; a 503 when it was built without one. */
+  client: () => api.get<{ client: string; server: string; version: string }>('/api/import/client'),
+  /** An import token for the viewer, shown once: it can upload sessions and do nothing else. */
+  mintToken: () => api.post<{ id: string; prefix: string; token: string }>('/api/import/tokens'),
+}
+
 export const invites = {
   preview: (token: string) =>
     api.get<{ email: string; role: OrgRole; orgName: string; expiresAt: string }>(
@@ -707,6 +715,8 @@ export interface SessionQuery {
   user?: string
   /** `1`: only sessions a study can run, for the New study dialog to choose from. */
   runnable?: '1'
+  /** `1`: only sessions imported from a developer's machine, for the Import tab to start a study of. */
+  imported?: '1'
   /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
   synthetic?: '1'
 }
@@ -857,6 +867,8 @@ export interface SandboxShown {
   offered: SandboxProvider[]
   /** The image sandboxes start from when an organization names none: ours, public, unless the deployment names another. */
   defaultBaseImage: string
+  /** Each provider's sandboxes at once when a save names no count: one on Docker, which is one machine. */
+  defaultMaxSandboxes: Record<SandboxProvider, number>
   setup: SandboxSetup | null
   /** The models mining may ask: the published configuration's, on credentials of its own. */
   miningModels: string[]
@@ -871,6 +883,7 @@ export interface SandboxInput {
   modalRegistrySecret?: string
   /** Left out, sandboxes start from the deployment's. */
   baseImage?: string
+  /** Left out, the provider's own (`defaultMaxSandboxes`). */
   maxSandboxes?: number
   /** One of `miningModels`. */
   miningModel: string
@@ -883,6 +896,58 @@ export const sandbox = {
   /** Choose or change the setup. Every save clears the last check: the mining service checks again. */
   save: (input: SandboxInput) => api.put<SandboxShown>('/api/sandbox', input),
   remove: () => api.del<{ deleted: boolean }>('/api/sandbox'),
+}
+
+// ---- Sandbox recipe ---------------------------------------------------------
+// The server's `packages/store/src/recipe.ts` (docs/sandbox-images.md, AL-289): a recipe per repo.
+
+export type RecipeStatus = 'queued' | 'running' | 'ready' | 'failed'
+
+export interface RecipeVersion {
+  version: number
+  status: RecipeStatus
+  writtenBy: { agent: boolean; name: string | null }
+  dockerfile: string
+  install: string
+  note: { status: 'done' | 'blocked'; note: string } | null
+  error: string | null
+  provider: string
+  baseImage: string
+  imageRef: string | null
+  createdAt: string
+  finishedAt: string | null
+}
+
+export interface RepoRecipe {
+  repo: string
+  current: RecipeVersion | null
+  latest: RecipeVersion | null
+  versions: {
+    version: number
+    status: RecipeStatus
+    writtenBy: { agent: boolean; name: string | null }
+    error: string | null
+    createdAt: string
+    finishedAt: string | null
+  }[]
+  asking: { reason: 'study' | 'failed' | 'asked'; status: 'queued' | 'running'; createdAt: string } | null
+  /** Why the last request for it wrote it no version, when none came since. */
+  unwritten: string | null
+  /** From its session snapshots since its current version was built. */
+  failedSteps: { sessionId: string; step: string; at: string }[]
+}
+
+export interface RecipeShown {
+  repos: RepoRecipe[]
+}
+
+export const sandboxRecipe = {
+  get: () => api.get<RecipeShown>('/api/sandbox/recipe'),
+  /** A new version of the repo's recipe, queued to build. */
+  save: (input: { repo: string; dockerfile: string; install: string }) =>
+    api.post<RecipeShown>('/api/sandbox/recipe', input),
+  /** Ask the recipe agent to write the repo again, from the start. */
+  again: (repo: string) => api.post<RecipeShown>('/api/sandbox/recipe/again', { repo }),
 }
 
 // ---- Studies ----------------------------------------------------------------
@@ -908,6 +973,8 @@ export interface StudyConfig {
   choice: Choice | null
   /** The effort its runs start their harness with; null is the harness's own. */
   effort: StudyEffort | null
+  /** Its draft's lists, which Add configs leaves out one the study runs already by; null for one model. */
+  lists: StudyBase | null
 }
 
 export interface StudySession {
@@ -1012,6 +1079,8 @@ export interface StudyRunProgress {
   calls: number | null
   /** When the latest relayed call came, in any phase. */
   lastCallAt: string | null
+  /** Every model call the run has made so far, the agent's and the grader's. */
+  modelCalls: number | null
   answers: number
   /** When this attempt began. */
   since: string | null
@@ -1079,6 +1148,27 @@ export interface StudyRunResult {
   comparisons: StudyRunComparison[]
   /** What it is doing, while it runs; null otherwise. */
   progress: StudyRunProgress | null
+  /** Its latest model calls, oldest first, while it runs; null otherwise, when its transcript has them all. */
+  recentCalls: StudyRunCall[] | null
+}
+
+/** One model call of a running run: one step of the agent's loop, or of its grader's. */
+export interface StudyRunCall {
+  at: string
+  /** None while it is answered. */
+  ended: string | null
+  /** The session's message it was on, for the agent's; null for the grader's. */
+  message: number | null
+  grader: boolean
+  /** The gateway's; null until it answers. */
+  status: number | null
+  /** Why its answer broke off, or the error its stream ended in. */
+  error: string | null
+  /** The tools its reply called, each by the input that names its target. */
+  tools: Array<{ name: string; input: string | null }>
+  /** The first line of its reply's text. */
+  text: string | null
+  outputTokens: number | null
 }
 
 export interface StudyListItem {
@@ -1088,6 +1178,8 @@ export interface StudyListItem {
   rule: StudyRule
   baselineModel: string | null
   configs: number
+  /** Its candidate configs' labels, in order: what it tries against the baseline. */
+  tries: string[]
   /** Those it was given by hand and those it picks at random, together. */
   sessionsWanted: number
   /** Those it was given by hand. */
@@ -1129,6 +1221,41 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
     ratings: Record<string, Record<string, Record<string, SideRating>>>
     stats: StudyConfigStat[]
   }
+  /** Its steps, in order (AL-295): the images it needs, its sessions' preps, its runs; each with when it ran. */
+  steps: StudySteps
+}
+
+export type StudyStepState = 'waiting' | 'running' | 'done' | 'skipped' | 'failed'
+
+interface StudyStepTimes {
+  state: StudyStepState
+  /** When it began and ended, as far as either is known: null for a step to come, or skipped. */
+  since: string | null
+  until: string | null
+}
+
+/** One of a study's steps (cp-store's `study-steps.ts`). */
+export type StudyStep =
+  | (StudyStepTimes & { kind: 'harness'; how: 'pull' | 'build'; provider: string })
+  | (StudyStepTimes & { kind: 'base' })
+  | (StudyStepTimes & { kind: 'tools'; repos: string[]; round: number; error: string | null })
+  | (StudyStepTimes & { kind: 'build'; repos: string[]; round: number; error: string | null; unbuilt: boolean })
+  | (StudyStepTimes & { kind: 'prep'; sessions: number; done: number; failed: number; before: number })
+  | (StudyStepTimes & {
+      kind: 'runs'
+      sessions: number
+      configs: number
+      runs: number
+      done: number
+      failed: number
+      reused: number
+    })
+  | (StudyStepTimes & { kind: 'judging'; comparisons: number; done: number; failed: number; reused: number })
+
+export interface StudySteps {
+  steps: StudyStep[]
+  /** Its repos asked for and never built: their sessions use the default image. */
+  defaultImage: string[]
 }
 
 export interface StudyOptions {
@@ -1140,7 +1267,18 @@ export interface StudyOptions {
   sessions: { pickable: number; meanCostUsd: number | null }
   planning: { gradeUsd: number | null; replayUsd: number | null }
   limits: { configs: number; runs: number }
+  /** What the organization must do before any study, or null. */
   unready: string | null
+  /** What else routing by signals, or a current-routing baseline, needs: a routing and a classifier; or null. */
+  unreadySignals: string | null
+}
+
+/** What adding to a study can take (AL-286): the New study options over its range, and what is left. */
+export interface StudyAddOptions extends StudyOptions {
+  /** Sessions in its range it has not picked yet. */
+  sessionsLeft: number
+  /** Why configs can't be added to it, or null. */
+  configsRefused: string | null
 }
 
 export interface NewStudy {
@@ -1171,6 +1309,11 @@ export const studies = {
   },
   create: (input: NewStudy) => api.post<{ study: Study }>('/api/studies', input),
   cancel: (id: string) => api.post<{ cancelled: true }>(`/api/studies/${encodeURIComponent(id)}/cancel`),
+  addOptions: (id: string) => api.get<StudyAddOptions>(`/api/studies/${encodeURIComponent(id)}/options`),
+  addSessions: (id: string, input: { chosen: string[]; sessions: number }) =>
+    api.post<{ study: Study }>(`/api/studies/${encodeURIComponent(id)}/sessions`, input),
+  addConfigs: (id: string, input: { rule: StudyRule }) =>
+    api.post<{ study: Study }>(`/api/studies/${encodeURIComponent(id)}/configs`, input),
   reference: (id: string, session: string) =>
     api.get<{ reference: StudySessionReference | null }>(
       `/api/studies/${encodeURIComponent(id)}/sessions/${encodeURIComponent(session)}/reference`,

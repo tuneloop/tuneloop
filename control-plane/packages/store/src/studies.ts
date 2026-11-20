@@ -10,6 +10,10 @@
  *
  * - **A config stands alone**: the rule's entries and Everything else, with
  *   the published block's settings. None of the published lists are in it.
+ * - **A config of one model runs as that model**, as a one-model baseline
+ *   does: a rule with no entries makes no draft. A study of models alone
+ *   against a one-model baseline (docs/local-session-import.md, piece 9) so
+ *   needs no published routing, no classifier and no validator.
  * - **The base routing is a current-routing baseline's**: the published
  *   routing, with its lists replaced by the study's own when it gives them
  *   (subscription models swapped for ones the Mining key is served). It is
@@ -26,6 +30,12 @@
  * - **Nothing runs here.** The mining service claims the study, picks and
  *   preps its sessions and queues their runs; the replay loop runs them.
  *   Cancelling stops what hasn't started, and retires the study's drafts.
+ * - **A study can be added to** (AL-286): more sessions, or more configs,
+ *   unless it was cancelled or failed. Either sends it back to picking, where
+ *   the mining service keeps the new sessions and queues every run a kept
+ *   session lacks, then runs, judges the pairs not judged yet and rates it
+ *   again. Configs are refused for a study whose runs were made at older prep
+ *   or grade versions than the mining service runs now (`mining_versions`).
  * - **A run another study made of a kept session the same way is reused**
  *   (AL-245), unless the study is forced to run them all again: each config
  *   carries its identity (`configIdentity`) for the mining service's keep to
@@ -35,10 +45,12 @@
  * Every query is scoped by organization as well as by id.
  */
 import { createHash } from 'node:crypto'
-import type { SignalMethod, ValidationError, Validator } from '@tuneloop/cp-config'
+import { ValidatorUnavailable, type SignalMethod, type ValidationError, type Validator } from '@tuneloop/cp-config'
 import { readSignals } from './config-signals'
 import type { DB } from './db'
 import { githubConnection } from './github'
+import { studySteps, type StudySteps } from './study-steps'
+import { hasImportedRepo } from './repo-bundles'
 import { newStudyConfigId, newStudyId } from './ids'
 import { REBUILT, sessionTitle } from './sessions'
 import { FROM_SIDE, HARNESSES, MAX_PARALLEL, ratingsOf, type CellCheck, type Ratings } from './replay'
@@ -47,6 +59,7 @@ import {
   draftBase,
   insertRoutingDraft,
   validateRoutingDraft,
+  type DraftBase,
   type ValidatedDraft,
 } from './routing-drafts'
 import { miningModels, sandboxSetup } from './sandbox'
@@ -57,8 +70,11 @@ import {
   effortLabel,
   expandStudy,
   meanSessionCost,
+  routesBySignals,
+  sameAsBaseline,
   studyEstimate,
   unservedModels,
+  type Baseline,
   type Choice,
   type RoutingBlock,
   type StudyBase,
@@ -80,22 +96,27 @@ export interface StudySettings {
   environment: string
 }
 
-export type StudyBaseline = { routing: true } | { model: string }
+export type StudyBaseline = Baseline
 
 export interface StudyConfig {
   id: string
   role: 'baseline' | 'candidate'
   label: string
-  /** The draft it runs on; null for a one-model baseline. */
+  /** The draft it runs on; null for a config of one model. */
   draftId: string | null
-  /** The one-model baseline's model; null for a draft. */
+  /** The model it runs as, a one-model baseline's or a config's of a rule with no entries; null for a draft. */
   model: string | null
   /** The model id its runs name: the draft's served id, or the model. */
   servedAs: string
-  /** What each entry took; null for the baseline. */
+  /** What each entry took, of the rule it was made from; null for the baseline. */
   choice: Choice | null
   /** The effort its runs start their harness with (AL-270); null is the harness's own. */
   effort: StudyEffort | null
+  /**
+   * Its draft's lists, its default and its rules, which the Add configs dialog leaves out a config the study
+   * runs already by; null for a config of one model.
+   */
+  lists: StudyBase | null
 }
 
 export interface StudySession {
@@ -245,6 +266,8 @@ export interface StudyRunProgress {
   calls: number | null
   /** When the latest relayed call came, in any phase. */
   lastCallAt: string | null
+  /** Every model call the run has made so far, the agent's and the grader's (AL-297). */
+  modelCalls: number | null
   /** The environment agent's answers so far. */
   answers: number
   /** When this attempt began. */
@@ -327,6 +350,30 @@ export interface StudyRunResult {
   comparisons: StudyRunComparison[]
   /** What it is doing, while it runs (AL-268); null otherwise. */
   progress: StudyRunProgress | null
+  /** Its latest model calls, oldest first, while it runs (AL-297); null otherwise, when its transcript has them. */
+  recentCalls: StudyRunCall[] | null
+}
+
+/**
+ * One model call of a running run, as its worker last wrote it (`replay/cell.py` `Progress`): one step of the agent's
+ * loop, or of its grader's. What it asked for is read from its reply as the relay passed it on (`replay/tap.py`).
+ */
+export interface StudyRunCall {
+  at: string
+  /** None while it is answered. */
+  ended: string | null
+  /** The session's message it was on, for the agent's; null for the grader's. */
+  message: number | null
+  grader: boolean
+  /** The gateway's; null until it answers. */
+  status: number | null
+  /** Why its answer broke off, or the error its stream ended in. */
+  error: string | null
+  /** The tools its reply called, each by the input that names its target. */
+  tools: Array<{ name: string; input: string | null }>
+  /** The first line of its reply's text. */
+  text: string | null
+  outputTokens: number | null
 }
 
 export interface StudyListItem {
@@ -336,6 +383,8 @@ export interface StudyListItem {
   rule: StudyRule
   baselineModel: string | null
   configs: number
+  /** Its candidate configs' labels, in order: what it tries against the baseline. */
+  tries: string[]
   /** Those it was given by hand and those it picks at random, together. */
   sessionsWanted: number
   /** Those it was given by hand (AL-258). */
@@ -377,6 +426,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
   judging: { comparisons: number; judged: number; failed: number; costUsd: number }
   results: StudyResults
+  /** Its steps, in order (AL-295): the images it needs, its sessions' preps, its runs; each with when it ran. */
+  steps: StudySteps
 }
 
 /** What the New study dialog is offered. */
@@ -391,7 +442,18 @@ export interface StudyOptions {
   /** The support agents' and grading's means per study run so far, for that part of the estimate. */
   planning: { gradeUsd: number | null; replayUsd: number | null }
   limits: { configs: number; runs: number }
+  /** What the organization must do before any study, or null. */
   unready: string | null
+  /** What else a study that routes by signals, or runs the current routing, needs (`routesBySignals`), or null. */
+  unreadySignals: string | null
+}
+
+/** What a study can be added to with (AL-286): the New study dialog's options, over the study's own range. */
+export interface StudyAddOptions extends StudyOptions {
+  /** Sessions in its range it has not picked yet: the most it can add at random, before the rule's touch. */
+  sessionsLeft: number
+  /** Why configs can't be added to it, or null. */
+  configsRefused: string | null
 }
 
 export interface NewStudy {
@@ -428,16 +490,17 @@ export class StudyRefused extends Error {
   }
 }
 
-const NOT_PUBLISHED =
-  'Publish a configuration before making a study: its configs are routing drafts, served with your providers.'
-const NO_ROUTING = 'Your published configuration does not route: a study’s configs are made from its routing.'
+const NOT_PUBLISHED = 'Publish a configuration before making a study: its runs call models through your providers.'
+const NO_ROUTING =
+  'Your published configuration does not route: a study that routes by signals, or runs the current routing, is made from its routing.'
 const NO_CLASSIFIER =
-  'Your published configuration has no classifier: a study picks the sessions its rule touches by labelling their turns with it.'
+  'Your published configuration has no classifier: a study that routes by signals picks the sessions its rule touches by labelling their turns with it.'
 const NO_SETUP = 'Choose how sandboxes run, and the mining model, above the studies before making one.'
 const NO_MINING_MODEL =
   'Choose the mining model in the sandbox setup above the studies before making one: its runs call models on its key.'
-const NO_GITHUB =
-  'Install your GitHub App (Settings → GitHub) before making a study: each session starts from your repo’s history.'
+const NO_REPOS =
+  'Bring your repos in before making a study, from the Import tab or with your GitHub App (Settings → GitHub): each ' +
+  'session starts from its repo’s history.'
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -491,7 +554,7 @@ export function configIdentity(
 }
 
 async function readiness(db: DB, orgId: string) {
-  const [published, setup, github] = await Promise.all([
+  const [published, setup, github, imported] = await Promise.all([
     db.get<{ compiled: Record<string, unknown> }>(
       `SELECT v.compiled FROM organizations o
          JOIN org_config_versions v ON v.org_id = o.id AND v.version = o.active_config_version
@@ -500,22 +563,28 @@ async function readiness(db: DB, orgId: string) {
     ),
     sandboxSetup(db, orgId),
     githubConnection(db, orgId),
+    hasImportedRepo(db, orgId),
   ])
   const routing = isObject(published?.compiled.routing) ? (published!.compiled.routing as RoutingBlock) : null
+  // What every study needs: providers to call, a sandbox and the mining model to run on, and repos to start from.
   const why = !published
+    ? NOT_PUBLISHED
+    : !setup
+      ? NO_SETUP
+      : !setup.miningModel || !setup.hasMiningKey
+        ? NO_MINING_MODEL
+        : !github?.installed && !imported
+          ? NO_REPOS
+          : null
+  // And what routing by signals does too: drafts made from the published routing, sessions picked by labelling.
+  const signalsWhy = !published
     ? NOT_PUBLISHED
     : !routing
       ? NO_ROUTING
       : !isObject(published.compiled.classifier)
         ? NO_CLASSIFIER
-        : !setup
-          ? NO_SETUP
-          : !setup.miningModel || !setup.hasMiningKey
-            ? NO_MINING_MODEL
-            : !github?.installed
-              ? NO_GITHUB
-              : null
-  return { why, setup, routing }
+        : null
+  return { why, signalsWhy, setup, routing }
 }
 
 /** Sessions a study could pick in the range: mineable (`tr_mineable_sessions`), in a harness replay runs. */
@@ -616,7 +685,7 @@ export async function studyOptions(
   since: Date | null,
   until: Date | null,
 ): Promise<StudyOptions> {
-  const { why, setup, routing } = await readiness(db, orgId)
+  const { why, signalsWhy, setup, routing } = await readiness(db, orgId)
   const [signals, models, sessions, planning] = await Promise.all([
     publishedSignals(db, orgId),
     miningModels(db, orgId),
@@ -636,17 +705,84 @@ export async function studyOptions(
     planning,
     limits: { configs: MAX_STUDY_CONFIGS, runs: MAX_STUDY_RUNS },
     unready: why,
+    unreadySignals: signalsWhy,
   }
+}
+
+/** A config's draft validated by the gateway, or why not: `StudyRefused` naming it, 422 or 409. */
+async function validateConfig(
+  validator: Pick<Validator, 'validate'> | null,
+  base: DraftBase,
+  routing: RoutingBlock,
+  label: string,
+): Promise<ValidatedDraft> {
+  if (!validator) {
+    throw new ValidatorUnavailable('a study’s drafts are validated by the gateway: set TUNELOOP_GATEWAY_URL')
+  }
+  try {
+    return await validateRoutingDraft(validator, base, routing)
+  } catch (error) {
+    if (error instanceof RoutingDraftRefused) {
+      throw new StudyRefused(error.reason === 'invalid' ? 422 : 409, `${label}: ${error.message}`, error.errors)
+    }
+    throw error
+  }
+}
+
+/** A config's identity as its row keeps it (`configIdentity`): its draft's compiled routing, or its model. */
+const identityOf = (runs: { draft: ValidatedDraft } | { model: string }, effort: StudyEffort | null) =>
+  configIdentity('draft' in runs ? { routing: runs.draft.routing } : runs, effort)
+
+/** One of a study's configs, on its draft or as its one model. */
+function insertStudyConfig(
+  tx: DB,
+  orgId: string,
+  studyId: string,
+  config: {
+    position: number
+    role: 'baseline' | 'candidate'
+    label: string
+    runs: { draft: ValidatedDraft } | { model: string }
+    choice: Choice | null
+    effort: StudyEffort | null
+  },
+) {
+  const { runs } = config
+  return tx.run(
+    `INSERT INTO study_configs (org_id, study_id, id, role, draft_id, model, identity, choice, label, position, effort)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      orgId,
+      studyId,
+      newStudyConfigId(),
+      config.role,
+      'draft' in runs ? runs.draft.id : null,
+      'model' in runs ? runs.model : null,
+      identityOf(runs, config.effort),
+      config.choice ? JSON.stringify(config.choice) : null,
+      config.label,
+      config.position,
+      config.effort,
+    ],
+  )
 }
 
 /**
  * Make a study: check it, validate every config's draft, then write the
  * drafts, the study and its configs together. Throws `StudyRefused`;
- * `ValidatorUnavailable` passes through, and nothing is written either way.
+ * `ValidatorUnavailable` passes through, as it is thrown when there are drafts
+ * to validate and no validator (`validator` null: no gateway configured), and
+ * nothing is written either way.
  */
-export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>, input: NewStudy): Promise<Study> {
-  const { why, setup } = await readiness(db, input.orgId)
+export async function createStudy(
+  db: DB,
+  validator: Pick<Validator, 'validate'> | null,
+  input: NewStudy,
+): Promise<Study> {
+  const { why, signalsWhy, setup } = await readiness(db, input.orgId)
   if (why) throw new StudyRefused(409, why)
+  const routing = routesBySignals(input.rule, input.baseline)
+  if (routing && signalsWhy) throw new StudyRefused(409, signalsWhy)
   const offered = await miningModels(db, input.orgId)
   const served = new Set(offered)
   const checked = checkStudyRule(input.rule, await publishedSignals(db, input.orgId), offered)
@@ -668,37 +804,44 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
     }
   }
 
-  let base
-  try {
-    base = await draftBase(db, input.orgId)
-  } catch (error) {
-    if (error instanceof RoutingDraftRefused) throw new StudyRefused(409, error.message)
-    throw error
-  }
   const routingBaseline = 'routing' in input.baseline
   if (input.base && !routingBaseline) {
     throw new StudyRefused(400, 'a base routing is what a current-routing baseline runs: a one-model baseline has none')
   }
+  // Drafts are made from the published routing, so only a study that routes needs it.
+  let base: DraftBase | null = null
+  if (routing) {
+    try {
+      base = await draftBase(db, input.orgId)
+    } catch (error) {
+      if (error instanceof RoutingDraftRefused) throw new StudyRefused(409, error.message)
+      throw error
+    }
+  }
   // The published block, with the study's lists in place of its own: its EV
-  // settings and `model_id` stay the published ones, and every config carries
+  // settings and `model_id` stay the published ones, and every draft carries
   // them. Only a current-routing baseline runs its lists.
-  const published = base.active as RoutingBlock
-  const baseRouting: RoutingBlock = input.base
-    ? { ...published, default: input.base.default, rules: input.base.rules }
-    : published
+  const published = (base?.active ?? null) as RoutingBlock | null
+  const baseRouting: RoutingBlock | null =
+    published && input.base ? { ...published, default: input.base.default, rules: input.base.rules } : published
   const efforts: StudyEfforts = {
     baseline: input.effort?.baseline ?? null,
     candidates: input.effort?.candidates ?? null,
   }
   const expanded = expandStudy(baseRouting, rule, efforts).configs
   const unserved = unservedModels(
-    [...(routingBaseline ? [baseRouting] : []), ...expanded.map((c) => c.routing)],
+    [...(routingBaseline && baseRouting ? [baseRouting] : []), ...expanded.map((c) => c.routing)],
     offered,
   )
   if (unserved) throw new StudyRefused(400, unserved)
-  const planned = expanded.filter((c) => !(routingBaseline && c.sameAsBase))
+  const planned = expanded.filter((c) => !sameAsBaseline(c, input.baseline, efforts.baseline))
   if (planned.length === 0) {
-    throw new StudyRefused(400, 'every combination is the base routing, which is the baseline: nothing to compare')
+    throw new StudyRefused(
+      400,
+      routingBaseline
+        ? 'every combination is the base routing, which is the baseline: nothing to compare'
+        : `every model it tries is the baseline's, ${(input.baseline as { model: string }).model}: nothing to compare`,
+    )
   }
   if (planned.length > MAX_STUDY_CONFIGS) {
     throw new StudyRefused(
@@ -718,26 +861,20 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
   if (cannot) throw new StudyRefused(400, cannot)
 
   // Every draft validated before any is written, one at a time, so the first
-  // refusal stops the rest.
-  const validate = async (routing: RoutingBlock, label: string): Promise<ValidatedDraft> => {
-    try {
-      return await validateRoutingDraft(validator, base, routing)
-    } catch (error) {
-      if (error instanceof RoutingDraftRefused) {
-        throw new StudyRefused(error.reason === 'invalid' ? 422 : 409, `${label}: ${error.message}`, error.errors)
-      }
-      throw error
-    }
+  // refusal stops the rest. A config of one model has none.
+  const baseDraft = routingBaseline ? await validateConfig(validator, base!, baseRouting!, 'the base routing') : null
+  const drafts: Array<ValidatedDraft | null> = []
+  for (const config of planned) {
+    drafts.push(
+      config.model ? null : await validateConfig(validator, base!, config.routing, `the config ${config.label}`),
+    )
   }
-  const baseDraft = routingBaseline ? await validate(baseRouting, 'the base routing') : null
-  const drafts: ValidatedDraft[] = []
-  for (const config of planned) drafts.push(await validate(config.routing, `the config ${config.label}`))
 
   const id = newStudyId()
   await db.tx(async (tx) => {
-    if (baseDraft) await insertRoutingDraft(tx, base, baseDraft, `${input.label} · base routing`, input.createdBy)
+    if (baseDraft) await insertRoutingDraft(tx, base!, baseDraft, `${input.label} · base routing`, input.createdBy)
     for (const [i, draft] of drafts.entries()) {
-      await insertRoutingDraft(tx, base, draft, `${input.label} · ${planned[i]!.label}`, input.createdBy)
+      if (draft) await insertRoutingDraft(tx, base!, draft, `${input.label} · ${planned[i]!.label}`, input.createdBy)
     }
     await tx.run(
       `INSERT INTO studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, until,
@@ -773,29 +910,7 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
       runs: { draft: ValidatedDraft } | { model: string },
       choice: Choice | null,
       effort: StudyEffort | null,
-    ) => {
-      const draftId = 'draft' in runs ? runs.draft.id : null
-      const model = 'model' in runs ? runs.model : null
-      const identity = configIdentity('draft' in runs ? { routing: runs.draft.routing } : runs, effort)
-      return tx.run(
-        `INSERT INTO study_configs (org_id, study_id, id, role, draft_id, model, identity, choice, label, position,
-                                    effort)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [
-          input.orgId,
-          id,
-          newStudyConfigId(),
-          role,
-          draftId,
-          model,
-          identity,
-          choice ? JSON.stringify(choice) : null,
-          label,
-          position,
-          effort,
-        ],
-      )
-    }
+    ) => insertStudyConfig(tx, input.orgId, id, { position, role, label, runs, choice, effort })
     const baselineLabel = baseDraft ? 'Base routing' : (input.baseline as { model: string }).model
     await insertConfig(
       0,
@@ -806,10 +921,304 @@ export async function createStudy(db: DB, validator: Pick<Validator, 'validate'>
       efforts.baseline,
     )
     for (const [i, config] of planned.entries()) {
-      await insertConfig(i + 1, 'candidate', config.label, { draft: drafts[i]! }, config.choice, config.effort)
+      const runs = config.model ? { model: config.model } : { draft: drafts[i]! }
+      await insertConfig(i + 1, 'candidate', config.label, runs, config.choice, config.effort)
     }
   })
   return (await readStudy(db, input.orgId, id))!
+}
+
+// ---- adding to a study (AL-286) ----
+
+// Shown in the Add dialogs as they are (wording confirmed with the user, 2026-11-18).
+const CLOSED: Partial<Record<StudyStatus, string>> = {
+  cancelled: 'A cancelled study can’t be added to.',
+  failed: 'A failed study can’t be added to: start a new one.',
+}
+const OLDER_VERSIONS =
+  'This study’s runs were made before Session Replay was last updated, so new configs can’t be compared with ' +
+  'them fairly. Start a new study to try them.'
+const NO_VERSIONS =
+  'Session Replay hasn’t started since it was last updated, so it can’t tell yet whether this study’s runs are ' +
+  'current. Try again in a minute.'
+
+interface Addable {
+  label: string
+  status: StudyStatus
+  baselineModel: string | null
+  since: Date | null
+  until: Date | null
+  /** Those it picks at random, and those it was given by hand: what it means to keep. */
+  sessionsWanted: number
+  sessionsChosen: number
+  configs: number
+}
+
+/** A study to add to; undefined for one the organization doesn't have. Refused once cancelled or failed. */
+async function addable(db: DB, orgId: string, id: string): Promise<Addable | undefined> {
+  const row = await db.get<Addable>(
+    `SELECT s.label, s.status, s.baseline_model AS "baselineModel", s.since, s.until,
+            s.sessions_wanted AS "sessionsWanted",
+            (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.chosen)
+              AS "sessionsChosen",
+            (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs
+       FROM studies s WHERE s.org_id = $1 AND s.id = $2`,
+    [orgId, id],
+  )
+  return row ?? undefined
+}
+
+function refuseClosed(study: Addable) {
+  const closed = CLOSED[study.status]
+  if (closed) throw new StudyRefused(409, closed)
+}
+
+/**
+ * Why configs can't be added to a study now, or null: some run it reads (its own or one it reuses, ended `ok` or
+ * running) was made at another prep or grade version than the mining service makes runs at, as its replay loop
+ * wrote them when it started (`mining_versions`, migration 063). A new config's runs, made at the current ones,
+ * would be compared with them on another script, reference or rubric. Unknown versions can't be told apart.
+ */
+async function versionsRefusal(db: DB, orgId: string, id: string): Promise<string | null> {
+  const rows = await db.all<{ name: string; version: number }>(
+    `SELECT name, version FROM mining_versions WHERE name IN ('study_prep', 'study_grade')`,
+  )
+  const prep = rows.find((r) => r.name === 'study_prep')?.version
+  const grade = rows.find((r) => r.name === 'study_grade')?.version
+  if (prep === undefined || grade === undefined) return NO_VERSIONS
+  const older = await db.get<{ n: number }>(
+    `SELECT count(*)::int AS n FROM study_runs x
+       JOIN study_runs u ON u.org_id = x.org_id AND u.id = coalesce(x.reuses, x.id)
+      WHERE x.org_id = $1 AND x.study_id = $2 AND u.status IN ('ok', 'running')
+        AND (u.prep_version IS DISTINCT FROM $3 OR u.grade_version IS DISTINCT FROM $4)`,
+    [orgId, id, prep, grade],
+  )
+  return older!.n ? OLDER_VERSIONS : null
+}
+
+/**
+ * Send a study back to picking, as a new one starts: the mining service claims it afresh (no attempts spent, and
+ * any claim it held is no longer its), keeps the sessions it has yet to, queues each run a kept session lacks, and
+ * moves it on to running, judging and done from there. False when it was cancelled or failed meanwhile.
+ */
+async function reopen(tx: DB, orgId: string, id: string): Promise<boolean> {
+  const row = await tx.get(
+    `UPDATE studies SET status = 'selecting', claimed_at = NULL, attempts = 0, finished_at = NULL, error = NULL,
+                        short_reason = NULL
+      WHERE org_id = $1 AND id = $2 AND status IN ('selecting', 'running', 'judging', 'done')
+      RETURNING 1`,
+    [orgId, id],
+  )
+  return Boolean(row)
+}
+
+const ENDED_MEANWHILE = 'The study was cancelled or failed meanwhile.'
+
+/** The options for adding to a study: the New study dialog's over its range, and what it has left to add. */
+export async function studyAddOptions(db: DB, orgId: string, id: string): Promise<StudyAddOptions | undefined> {
+  const study = await addable(db, orgId, id)
+  if (!study) return undefined
+  const [options, left, configsRefused] = await Promise.all([
+    studyOptions(db, orgId, study.since, study.until),
+    db.get<{ n: number }>(
+      `SELECT count(*)::int AS n
+         FROM tr_mineable_sessions($1, $2, $3) m
+         JOIN sessions s ON s.org_id = $1 AND s.session_id = m.session_id
+        WHERE s.source = ANY($4)
+          AND NOT EXISTS (SELECT 1 FROM study_sessions x
+                           WHERE x.org_id = $1 AND x.study_id = $5 AND x.session_id = m.session_id)`,
+      [orgId, study.since, study.until, [...HARNESSES], id],
+    ),
+    versionsRefusal(db, orgId, id),
+  ])
+  return { ...options, sessionsLeft: left?.n ?? 0, configsRefused }
+}
+
+export interface StudySessionsToAdd {
+  orgId: string
+  id: string
+  /** Chosen by hand: anywhere in time, kept touched or not, as a new study's are. */
+  chosen: string[]
+  /** How many more to pick at random from its range. */
+  sessions: number
+}
+
+/**
+ * Add sessions to a study (AL-286): those chosen by hand, written unlabelled, and how many more it picks at random
+ * from its own range; then it picks again. A session it dropped before is taken back as chosen; one it holds
+ * (kept, or still to be labelled) is refused. Refusals write nothing. Undefined for no such study.
+ */
+export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promise<Study | undefined> {
+  const study = await addable(db, input.orgId, input.id)
+  if (!study) return undefined
+  refuseClosed(study)
+  const { why } = await readiness(db, input.orgId)
+  if (why) throw new StudyRefused(409, why)
+  const chosen = [...new Set(input.chosen)]
+  if (chosen.length + input.sessions === 0) {
+    throw new StudyRefused(400, 'no sessions to add: choose some, or ask for some at random')
+  }
+  const held = await db.all<{ title: string | null; id: string }>(
+    `SELECT ${sessionTitle('s')} AS title, x.session_id AS id FROM study_sessions x
+       LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+      WHERE x.org_id = $1 AND x.study_id = $2 AND x.session_id = ANY($3) AND (x.kept OR x.labelled_at IS NULL)
+      ORDER BY x.session_id`,
+    [input.orgId, input.id, chosen],
+  )
+  if (held.length) {
+    throw new StudyRefused(400, `Already in this study: ${held.map((r) => r.title ?? r.id).join(', ')}.`)
+  }
+  const runs = (study.sessionsWanted + study.sessionsChosen + chosen.length + input.sessions) * study.configs
+  if (runs > MAX_STUDY_RUNS) {
+    throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
+  }
+  const cannot = await unrunnable(db, input.orgId, chosen)
+  if (cannot) throw new StudyRefused(400, cannot)
+
+  await db.tx(async (tx) => {
+    if (!(await reopen(tx, input.orgId, input.id))) throw new StudyRefused(409, ENDED_MEANWHILE)
+    await tx.run(`UPDATE studies SET sessions_wanted = sessions_wanted + $3 WHERE org_id = $1 AND id = $2`, [
+      input.orgId,
+      input.id,
+      input.sessions,
+    ])
+    if (chosen.length) {
+      // A dropped one is labelled again, as chosen: then it is kept touched or not.
+      await tx.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, chosen)
+         SELECT $1, $2, unnest($3::text[]), true
+         ON CONFLICT (org_id, study_id, session_id) DO UPDATE
+           SET chosen = true, kept = NULL, dropped = NULL, dropped_detail = NULL, turns = NULL, touched = NULL,
+               labelled_at = NULL, picked_at = now()`,
+        [input.orgId, input.id, chosen],
+      )
+    }
+  })
+  return readStudy(db, input.orgId, input.id)
+}
+
+export interface StudyConfigsToAdd {
+  orgId: string
+  id: string
+  /** As a new study's: several models on an entry are a config each, every combination made. */
+  rule: StudyRule
+  createdBy: string
+}
+
+/** A draft's routing as it was made, served under the id it was made from rather than the draft's own. */
+function asMade(routing: RoutingBlock, draftId: string): RoutingBlock {
+  const served = typeof routing.model_id === 'string' ? routing.model_id : ''
+  return { ...routing, model_id: served.endsWith(`-${draftId}`) ? served.slice(0, -draftId.length - 1) : served }
+}
+
+/**
+ * Add configs to a study (AL-286): the rule's combinations, as a new study's are made, less any it runs already
+ * (the same identity) and any that is its baseline. They take the study's own routing settings, its base's or a
+ * candidate draft's, not today's published ones, so they differ from its other configs by their lists alone;
+ * and its candidates' effort. Then it picks again, which queues their runs of every kept session. Refused when
+ * its runs were made at older versions (`versionsRefusal`). Refusals write nothing. Undefined for no such study.
+ */
+export async function addStudyConfigs(
+  db: DB,
+  validator: Pick<Validator, 'validate'> | null,
+  input: StudyConfigsToAdd,
+): Promise<Study | undefined> {
+  const study = await addable(db, input.orgId, input.id)
+  if (!study) return undefined
+  refuseClosed(study)
+  const { why, signalsWhy } = await readiness(db, input.orgId)
+  if (why) throw new StudyRefused(409, why)
+  const baseline: Baseline = study.baselineModel ? { model: study.baselineModel } : { routing: true }
+  if (routesBySignals(input.rule, baseline) && signalsWhy) throw new StudyRefused(409, signalsWhy)
+  const versions = await versionsRefusal(db, input.orgId, input.id)
+  if (versions) throw new StudyRefused(409, versions)
+  const offered = await miningModels(db, input.orgId)
+  const checked = checkStudyRule(input.rule, await publishedSignals(db, input.orgId), offered)
+  if ('error' in checked) throw new StudyRefused(400, checked.error)
+  const rule = checked.rule
+
+  const existing = await db.all<{
+    role: 'baseline' | 'candidate'
+    draftId: string | null
+    identity: string | null
+    effort: StudyEffort | null
+    position: number
+    routing: RoutingBlock | null
+  }>(
+    `SELECT c.role, c.draft_id AS "draftId", c.identity, c.effort, c.position, d.routing
+       FROM study_configs c
+       LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
+      WHERE c.org_id = $1 AND c.study_id = $2
+      ORDER BY c.position`,
+    [input.orgId, input.id],
+  )
+  const efforts: StudyEfforts = {
+    baseline: existing.find((c) => c.role === 'baseline')?.effort ?? null,
+    candidates: existing.find((c) => c.role === 'candidate')?.effort ?? null,
+  }
+  // A rule with entries makes drafts, on the study's own settings: its base's (whose lists a combination that
+  // is the baseline has too), else a candidate draft's. A study with no draft yet takes the published block's.
+  let base: DraftBase | null = null
+  let block: RoutingBlock | null = null
+  if (rule.rules.length) {
+    try {
+      base = await draftBase(db, input.orgId)
+    } catch (error) {
+      if (error instanceof RoutingDraftRefused) throw new StudyRefused(409, error.message)
+      throw error
+    }
+    const made = existing.find((c) => c.role === 'baseline' && c.draftId) ?? existing.find((c) => c.draftId)
+    block = made ? asMade(made.routing!, made.draftId!) : ((base.active ?? null) as RoutingBlock | null)
+  }
+  const planned = expandStudy(block, rule, efforts).configs.filter(
+    (c) => !sameAsBaseline(c, baseline, efforts.baseline),
+  )
+  if (planned.length === 0) throw new StudyRefused(400, 'Every config here is the baseline: nothing to add.')
+  const unserved = unservedModels(
+    planned.map((c) => c.routing),
+    offered,
+  )
+  if (unserved) throw new StudyRefused(400, unserved)
+
+  const have = new Set(existing.map((c) => c.identity).filter((x): x is string => x !== null))
+  const adding: Array<{ config: (typeof planned)[number]; runs: { draft: ValidatedDraft } | { model: string } }> = []
+  for (const config of planned) {
+    const runs = config.model
+      ? { model: config.model }
+      : { draft: await validateConfig(validator, base!, config.routing, `the config ${config.label}`) }
+    const identity = identityOf(runs, config.effort)
+    if (have.has(identity)) continue
+    have.add(identity)
+    adding.push({ config, runs })
+  }
+  if (adding.length === 0) throw new StudyRefused(400, 'Every config here is one the study already runs.')
+  const candidates = existing.filter((c) => c.role === 'candidate').length + adding.length
+  if (candidates > MAX_STUDY_CONFIGS) {
+    throw new StudyRefused(400, `${candidates} configs: a study runs at most ${MAX_STUDY_CONFIGS} besides its baseline`)
+  }
+  const runs = (study.sessionsWanted + study.sessionsChosen) * (existing.length + adding.length)
+  if (runs > MAX_STUDY_RUNS) {
+    throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
+  }
+
+  const after = Math.max(...existing.map((c) => c.position))
+  await db.tx(async (tx) => {
+    if (!(await reopen(tx, input.orgId, input.id))) throw new StudyRefused(409, ENDED_MEANWHILE)
+    for (const [i, { config, runs }] of adding.entries()) {
+      if ('draft' in runs) {
+        await insertRoutingDraft(tx, base!, runs.draft, `${study.label} · ${config.label}`, input.createdBy)
+      }
+      await insertStudyConfig(tx, input.orgId, input.id, {
+        position: after + 1 + i,
+        role: 'candidate',
+        label: config.label,
+        runs,
+        choice: config.choice,
+        effort: config.effort,
+      })
+    }
+  })
+  return readStudy(db, input.orgId, input.id)
 }
 
 interface StudyRow {
@@ -831,6 +1240,7 @@ interface StudyRow {
   createdAt: Date
   finishedAt: Date | null
   configs: number
+  tries: string[]
   sessionsChosen: number
   sessionsKept: number
   runs: number
@@ -850,6 +1260,8 @@ const STUDY_COLUMNS = `
   s.error, s.select_cost_usd AS "selectCostUsd", s.created_by AS "createdBy", s.created_at AS "createdAt",
   s.finished_at AS "finishedAt",
   (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs,
+  (SELECT coalesce(array_agg(c.label ORDER BY c.position), '{}') FROM study_configs c
+    WHERE c.org_id = s.org_id AND c.study_id = s.id AND c.role = 'candidate') AS tries,
   (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.chosen)
     AS "sessionsChosen",
   (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.kept)
@@ -886,6 +1298,7 @@ function listItem(row: StudyRow): StudyListItem {
     rule: row.rule,
     baselineModel: row.baselineModel,
     configs: row.configs,
+    tries: row.tries,
     // `sessions_wanted` is those it picks at random (057).
     sessionsWanted: row.sessionsWanted + row.sessionsChosen,
     sessionsChosen: row.sessionsChosen,
@@ -937,9 +1350,18 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       servedAs: string | null
       choice: Choice | null
       effort: StudyEffort | null
+      lists: StudyBase | null
     }>(
+      // A draft's lists as a rule writes them, a match and its models, whatever else compiling adds.
       `SELECT c.id, c.role, c.label, c.draft_id AS "draftId", c.model, c.choice, c.effort,
-              d.routing ->> 'model_id' AS "servedAs"
+              d.routing ->> 'model_id' AS "servedAs",
+              CASE WHEN d.id IS NOT NULL THEN jsonb_build_object(
+                'default', coalesce(d.routing -> 'default', '[]'),
+                'rules', coalesce((SELECT jsonb_agg(jsonb_build_object('match', e.r -> 'match', 'models', e.r -> 'models')
+                                                    ORDER BY e.n)
+                                     FROM jsonb_array_elements(coalesce(d.routing -> 'rules', '[]'))
+                                          WITH ORDINALITY AS e(r, n)), '[]')
+              ) END AS lists
          FROM study_configs c
          LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
         WHERE c.org_id = $1 AND c.study_id = $2
@@ -1085,6 +1507,11 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         secondsPerSession: rounded(num(x.secondsPerSession), 1),
       })),
     },
+    steps: await studySteps(db, orgId, id, {
+      createdAt: iso(row.createdAt)!,
+      configs: configs.length,
+      status: row.status,
+    }),
   }
 }
 
@@ -1152,6 +1579,7 @@ function progressOf(p: Record<string, unknown> | null, at: Date | null): StudyRu
     messages: n(p.messages),
     calls: n(p.calls),
     lastCallAt: time(p.last_call_at),
+    modelCalls: n(p.model_calls),
     answers: n(p.answers) ?? 0,
     since: time(p.since),
     at: new Date(at).toISOString(),
@@ -1160,6 +1588,34 @@ function progressOf(p: Record<string, unknown> | null, at: Date | null): StudyRu
 
 /** A time the worker wrote, in its clock's seconds. */
 const time = (x: unknown) => (typeof x === 'number' ? new Date(x * 1000).toISOString() : null)
+
+/** The worker's latest calls (`Progress._row`): each row as it wrote it, its times in its clock's seconds. */
+function recentCallsOf(x: unknown): StudyRunCall[] {
+  if (!Array.isArray(x)) return []
+  const n = (v: unknown) => (typeof v === 'number' ? v : null)
+  const s = (v: unknown) => (typeof v === 'string' ? v : null)
+  return x.flatMap((c: Record<string, unknown>): StudyRunCall[] => {
+    const at = time(c?.at)
+    if (!at) return []
+    return [
+      {
+        at,
+        ended: time(c.ended),
+        message: n(c.message),
+        grader: c.grader === true,
+        status: n(c.status),
+        error: s(c.error),
+        tools: Array.isArray(c.tools)
+          ? c.tools.flatMap((t: Record<string, unknown>) =>
+              typeof t?.name === 'string' ? [{ name: t.name, input: s(t.input) }] : [],
+            )
+          : [],
+        text: s(c.text),
+        outputTokens: n(c.output_tokens),
+      },
+    ]
+  })
+}
 
 /** The prep worker's snapshot (`study/prep.py` `Steps`). */
 function prepProgressOf(p: Record<string, unknown> | null, at: Date | null): StudyPrepProgress | null {
@@ -1193,6 +1649,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
       blobs: Record<string, string> | null
       checks: CellCheck[] | null
       decisions: StudyDecision[] | null
+      recentCalls: unknown
     }
   >(
     `SELECT ${RUN_SUMMARY}, r.checks,
@@ -1201,7 +1658,8 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
             r.study_id AS "studyId", s.label AS "studyLabel", r.session_id AS "sessionId",
             ${sessionTitle('x')} AS title, x.first_prompt AS "firstPrompt", x.repo, r.harness, c.id AS "configId", c.role, c.label AS "configLabel",
             coalesce(c.model, d.routing ->> 'model_id') AS "servedAs", r.started_at AS "startedAt",
-            r.finished_at AS "finishedAt", s.settings, r.detail, r.blobs
+            r.finished_at AS "finishedAt", s.settings, r.detail, r.blobs,
+            CASE WHEN r.status = 'running' THEN r.recent_calls END AS "recentCalls"
        FROM study_runs r
        JOIN studies s ON s.org_id = r.org_id AND s.id = r.study_id
        JOIN study_configs c ON c.org_id = r.org_id AND c.study_id = r.study_id AND c.id = r.config_id
@@ -1280,6 +1738,7 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     decisions: Array.isArray(row.decisions) ? row.decisions : [],
     comparisons,
     progress: summary.progress,
+    recentCalls: summary.progress ? recentCallsOf(row.recentCalls) : null,
   }
 }
 

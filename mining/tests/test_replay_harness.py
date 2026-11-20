@@ -119,10 +119,8 @@ def test_its_stream_says_its_session_its_reply_and_whether_it_failed():
     assert "no result" in nothing.error
 
 
-def test_its_harness_layer_installs_the_pinned_version():
-    assert CC.install == f"npm install -g --no-audit --no-fund @anthropic-ai/claude-code@{harness.CLAUDE_CODE_VERSION}"
-    assert CC.check == "claude --version"
-    assert harness.ADAPTERS["claude-code"] is CC
+def test_it_is_the_claude_code_adapter():
+    assert harness.ADAPTERS["claude-code"] is CC and CC.version == harness.CLAUDE_CODE_VERSION
 
 
 PI = harness.PI
@@ -361,10 +359,8 @@ def test_codex_parses_its_reply_and_reads_failure_from_its_turn():
     assert (killed.ok, killed.error) == (False, "the turn never completed: killed, or crashed") and killed.session
 
 
-def test_every_harness_is_in_the_layer():
-    from tuneloop_mining.replay import layer
+def test_every_harness_is_in_the_harness_image():
+    from tuneloop_mining.replay import harness_image
 
-    assert layer.bundle() == (
-        f"claude-code={harness.CLAUDE_CODE_VERSION},codex={harness.CODEX_VERSION},"
-        f"opencode={harness.OPENCODE_VERSION},pi={harness.PI_VERSION}"
-    )
+    bundle = harness_image.bundle().split(",")
+    assert all(f"{name}={a.version}" in bundle for name, a in harness.ADAPTERS.items()), bundle

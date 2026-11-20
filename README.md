@@ -14,11 +14,133 @@ The gateway reads a **published snapshot** from Postgres and never a file; the c
 
 ## Running the whole thing locally
 
+### With Docker Compose
+
+`docker-compose.yml` brings up every service on one machine: Postgres, the
+gateway and its migrations, the session rebuilder, the control plane and its
+migrations, and the mining and replay workers. Sandboxes are containers on
+this machine's own Docker.
+
+You need Docker with Compose and, to import sessions, Node 22 or later on
+this machine. A study needs memory and disk on the machine itself, not only
+in Docker's share of it: read [Memory and disk](#memory-and-disk) before the
+first one.
+
+The images are published to GitHub's registry and, until this repository is
+public, private: sign in to it once, with a token that can read packages.
+
+```sh
+gh auth refresh -h github.com -s read:packages
+gh auth token | docker login ghcr.io -u <your GitHub login> --password-stdin
+```
+
+Then:
+
+```sh
+echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # once, and keep it
+docker compose up -d
+```
+
+That pulls the images of the version `docker-compose.yml` names, about 2 GB.
+The image sandboxes start from (about 1.8 GB) and the harnesses (about
+1.4 GB) are public, and are pulled when the first session is prepped and the
+first study starts. `TUNELOOP_CONFIG_KEY` seals every credential you enter,
+so a new key means entering them again.
+
+To run this checkout's own code instead, when you are working on it or its
+version isn't published, build every image from source (Compose 2.17 or
+later; about 14 minutes the first time, most of it the gateway's Rust
+build):
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.build.yml up --build -d
+```
+
+Then open <http://localhost:4400> and go through the UI in this order:
+
+1. **Sign up.** That creates your organization, with you as its owner.
+2. **Gateway:** add a provider with an API key and pick its models, then
+   **Publish**. Studies spend on it, so it has to be one billed per token,
+   not a subscription.
+3. **Session Replay → Sandboxes:** choose Docker, and the mining model,
+   which preps sessions and grades and judges runs. Saving mints the key it
+   is asked with.
+4. **Import:** run the command it gives you on this machine. It sends your
+   Claude Code, Codex, pi and OpenCode sessions, and the repos they ran in.
+5. **New study of my imported sessions**, from the Import tab: the models
+   to try, and the one to compare them with. A study spends real money: each
+   model's runs, and the models that play the user, grade and judge.
+
+| | |
+|---|---|
+| Control plane | <http://localhost:4400> |
+| Gateway | <http://localhost:4318> |
+| Postgres | `127.0.0.1:5434`, user, password and database `tuneloop` |
+| Logs | `docker compose logs -f mining replay` (or any service) |
+| Stop | `docker compose down`; `down -v` also drops the volumes: the database, blobs and repo mirrors |
+| Disk | Each studied session keeps a snapshot, often a few GB, and the harnesses are one image of about 1.4 GB: `docker images --filter label=tuneloop.dev/kind`. `docker image prune` leaves them; `prune -a` deletes them, and the studies that use them can't run again until they are made again |
+
+The mining and replay containers are given this machine's Docker socket, to
+start sandboxes beside them. Anything holding that socket controls Docker
+here, so this setup is for one person's machine, not for a shared host.
+
+#### Memory and disk
+
+**Memory.** Size Docker's share of memory by the machine's RAM.
+Docker Desktop's VM keeps the memory it has used, mostly as page cache, so
+over a study it holds everything you gave it. On an 8 GB machine, give
+Docker 4–5 GB (Settings → Resources). At 8 GB, macOS swaps, and one link of
+a test binary in a sandbox can take 20 minutes.
+
+The stack takes about 1.2 GB. On Docker, a study runs one sandbox at a time:
+a session's prep and the runs take turns. A sandbox building a Rust
+workspace's tests takes about 2.5 GB more, so raise the count only with that
+much memory free for each extra sandbox. One setting holds it to one:
+**Sandboxes at once**, under Session Replay → Sandboxes (1 on Docker, 4 on
+Kubernetes and Modal). It caps everything the organization runs, and a new
+study's **Parallel runs** starts from it. The `mining` and `replay` services
+in `docker-compose.yml` each take up to 4 at once (`--parallel 4`), so above
+4, raise those too.
+
+To tell whether Docker is swapping on a Mac (Apple Virtualization
+framework), compare the VM's footprint with how much of it is in RAM:
+
+```sh
+pid=$(pgrep -f com.apple.Virtualization.VirtualMachine | head -1)
+footprint -p "$pid" | grep -i footprint  # the Mac's memory the VM holds
+ps -o rss= -p "$pid"                     # KB of it in RAM; the rest is compressed or swapped out
+vm_stat | grep -E 'Swapins|Swapouts'     # run twice: rising counts mean swapping
+sysctl vm.swapusage
+```
+
+A footprint near Docker's whole share with little of it in RAM, and swap
+counts rising while a study runs, mean the machine is swapping. Give Docker
+less memory, or run fewer sandboxes at once.
+
+**Disk.** Everything a study writes lands on the machine's own disk.
+Docker's disk is a file on it that grows as Docker writes, up to the size
+set in Settings → Resources, and macOS swap uses the same disk. Plan for
+about 5 GB of images (the stack, the sandbox image, the harnesses), a
+snapshot of a few GB for each session studied, and a running sandbox's
+build: a cold build of a Rust workspace's tests writes about 5 GB. If
+Docker's disk fills, Postgres stops, and the stack goes down with it.
+Check both:
+
+```sh
+df -h ~           # free space on the machine
+docker system df  # what Docker holds: images, containers, volumes, build cache
+du -h ~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw  # space Docker's disk file takes now
+```
+
+`ls -l` shows that file at its maximum size, not the space it takes.
+
+### By hand
+
 Everything below assumes a Postgres you do not mind being written to. The two
 processes share one database and **each migrates its own tables**, so the order
 in step 2 is not a preference.
 
-### 1. One environment, shared by every process
+#### 1. One environment, shared by every process
 
 ```sh
 createdb tuneloop_dev
@@ -34,7 +156,7 @@ with a sentence saying exactly that — not at the first request. Save it: it is
 the only thing that opens credentials already in the database, and there is no
 second key slot to rotate through (`TBD.md`).
 
-### 2. Migrations, gateway first
+#### 2. Migrations, gateway first
 
 ```sh
 cargo run -p tuneloop-cli -- migrate          # requests, api_keys, organizations, org_config_versions
@@ -45,7 +167,7 @@ cd control-plane && pnpm install && pnpm migrate   # users, auth_sessions, invit
 request, and `users.org_id` references it — so `pnpm migrate` checks and refuses
 rather than letting a foreign key fail with a missing relation.
 
-### 3. The gateway
+#### 3. The gateway
 
 ```sh
 ROUTER_BIND=127.0.0.1:4318 cargo run -p tuneloop-gateway
@@ -62,7 +184,7 @@ correct rather than broken: there is no seeded org and no single-tenant mode.
 | `ROUTER_SPOOL_KEEP` | `0` | Drained spool day-files to keep. The gateway deletes the rest once they're past a 6-hour grace after midnight UTC, because S3 and Postgres already hold them. Raise it to keep a local spool for debugging |
 | `ROUTER_BLOB_DIR` | `blobs` | Where compressed bodies go, without S3 |
 
-### 4. The control plane
+#### 4. The control plane
 
 ```sh
 cd control-plane
@@ -83,7 +205,7 @@ For frontend work, `pnpm dev` runs the API under `tsx watch` and
 `pnpm --filter @tuneloop/cp-server dev:web` runs Vite with hot reload, proxying
 `/api` to the API.
 
-### 5. Configure, publish, and mint a key
+#### 5. Configure, publish, and mint a key
 
 In the UI, on the **Gateway** tab: add a provider and its credential and pick its
 models, set up signals and routing, then **Publish** from the bar across the top,
@@ -113,7 +235,7 @@ reconcile pass.** A 401 or a stale configuration in the seconds after any of the
 three is the schedule, not a bug. `/healthz` is not a readiness signal for one
 organization either — `orgs_serving` counts every organization in the database.
 
-### Optional
+#### Optional
 
 - **Classifier worker** — fills `task_type` on captured turns, one worker per
   organization: `cargo run -p tuneloop-cli -- classify` (`--once` for a single

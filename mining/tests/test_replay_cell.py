@@ -21,10 +21,10 @@ import pytest
 
 from tuneloop_mining.llm import Answer, Unavailable, Usage
 from tuneloop_mining.messages import Declined, Reply
-from tuneloop_mining.replay import attachments, db, harness, history, rubrics
+from tuneloop_mining.replay import attachments, db, harness, harness_image, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
 from tuneloop_mining.replay import task as task_mod
-from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.sandbox.base import Built, Exec, Recorded, SandboxError, SandboxUnavailable
 
 URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
@@ -132,11 +132,19 @@ class Provider:
     name = "docker"
 
     def __init__(self, test):
-        self.test, self.started = test, []
+        self.test, self.started, self.mounts, self.builds = test, [], [], []
 
-    def start(self, image, *, network=False, limits=None, labels=None):
+    def pull(self, ref, *, timeout=3600):
+        raise SandboxError(f"{ref}: manifest unknown")  # not published: the harness image is built
+
+    def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=3600):
+        self.builds.append((dockerfile, args, labels))
+        return Built(f"sha256:harness-{len(self.builds)}", "")
+
+    def start(self, image, *, network=False, limits=None, labels=None, mounts=None):
+        self.mounts.append(mounts)
         sb = (
-            Recorded(answers=[("claude --version", Exec(0, "2.1.318", ""))])
+            Recorded()
             if network
             else CellSandbox(
                 self.test,
@@ -415,6 +423,11 @@ def graded(g: cell_mod.ToGrade, out: cell_mod.Outcome, put) -> None:
     out.score, out.verdict = 1.0, "resolved"
 
 
+# The repo's tests in a run: off for a study's session runs (AL-277, `SESSION_LIMITS.tests`), their code kept behind
+# the switch, and checked here with it on.
+TESTED = dataclasses.replace(cell_mod.SESSION_LIMITS, tests=True)
+
+
 def run(h: "Harness", claimed: Seeded, ctx: cell_mod.Context | None = None, **kw) -> cell_mod.Outcome:
     """The cell on its seeded prep, as a study run calls it: the session's limits, the harness's lease, a grader."""
     kw.setdefault("task", claimed.task)
@@ -509,14 +522,15 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     blobs = Blobs()
     claimed = seed(conn, blobs)
     h = Harness(conn, blobs)
-    out = run(h, claimed)
+    out = run(h, claimed, limits=TESTED)
     assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
 
-    (layer_image, layer_net, layer_sb), (cell_image, cell_net, sb) = h.provider.started
-    assert (layer_image, layer_net) == ("img-task", True), "the harness layer is made on the task's snapshot"
-    assert harness.CLAUDE_CODE.install in layer_sb.commands
-    assert (cell_image, cell_net) == ("recorded-1", False), "the cell starts from the layer, with no network"
-    assert conn.execute("select status, ref from replay_images").fetchone() == ("ok", "recorded-1")
+    ((cell_image, cell_net, sb),) = h.provider.started
+    assert (cell_image, cell_net) == ("img-task", False), "the cell starts from the task's own snapshot, no network"
+    assert h.provider.mounts == [{"/opt/tuneloop": "sha256:harness-1"}], "with the harness image mounted"
+    assert sb.commands[0] == harness_image.LINK, "and its harnesses on the sandbox's PATH before anything runs"
+    assert len(h.provider.builds) == 1
+    assert conn.execute("select status, ref from harness_images").fetchone() == ("ok", "sha256:harness-1")
 
     assert sb.files[harness.MESSAGE].startswith(b"[Current time: "), "the session's own time, not today's"
     runs = [c for c in sb.commands if "claude -p" in c and "--json-schema" not in c]
@@ -541,7 +555,7 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     assert [(e or {}).get("HOME") for e in tests_run] == ["/Users/dev"] * 2, (
         "the baseline and the verifier phase run the tests in the developer's home, as the candidate works"
     )
-    assert h.relay.closed and layer_sb.closed and sb.closed
+    assert h.relay.closed and sb.closed
 
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
@@ -567,7 +581,7 @@ def test_a_cell_runs_the_tests_the_verifier_froze_into_its_task(conn):
     ]
     claimed = seed(conn, blobs, tests=frozen)
     h = Harness(conn, blobs)
-    out = run(h, claimed)
+    out = run(h, claimed, limits=TESTED)
     assert out.status == "ok", out.error
     sb = h.provider.started[-1][2]
     assert not any("ls -1A" in c for c in sb.commands), "nothing is guessed from the checkout"
@@ -1258,6 +1272,44 @@ def test_a_cell_whose_start_cannot_be_recorded_is_an_error_and_the_candidate_nev
     assert not [c for c in h.provider.started[-1][2].commands if "claude -p" in c]
 
 
+BUSY = SandboxUnavailable("docker did not answer get_archive /logs/verifier within 600 s: Read timed out.")
+
+
+def test_a_run_the_daemon_stops_answering_is_handed_back_to_wait(conn):
+    """The provider's failure, not the run's (AL-291): made again from the start, its attempt not spent
+    (`study.run.run_one`), so no transcript is kept of this one."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    start = h.provider.start
+
+    def busy(image, **kw):
+        sb = start(image, **kw)
+        if not kw.get("network"):
+            sb.get_tar = lambda directory: (_ for _ in ()).throw(BUSY)  # the verifier's, once the candidate ran
+        return sb
+
+    h.provider.start = busy
+    out = run(h, claimed)
+    assert (out.status, out.error) == ("waiting", f"SandboxUnavailable: {BUSY}")
+    assert h.runs, "it failed after the candidate ran"
+    assert "transcript" not in out.blobs
+    assert h.provider.started[-1][2].closed
+
+
+def test_a_run_whose_sandbox_the_daemon_will_not_start_is_handed_back_to_wait(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+
+    def busy(image, **kw):
+        raise SandboxUnavailable("docker did not answer the start of sha256:snap within 600 s: Read timed out.")
+
+    h.provider.start = busy
+    out = run(h, claimed)
+    assert out.status == "waiting" and "did not answer the start" in out.error
+
+
 def test_every_harness_a_run_may_name_has_an_adapter():
     (migration,) = (Path(__file__).parents[2] / "migrations").glob("*_studies.sql")
     sql = migration.read_text()
@@ -1272,13 +1324,13 @@ def test_a_session_prepped_on_another_provider_is_an_error(conn):
     assert out.status == "error" and "prepped on modal" in out.error
 
 
-def test_a_cell_waits_while_another_worker_makes_its_harness_layer(conn):
+def test_a_cell_waits_while_another_worker_makes_its_harness_image(conn):
     blobs = Blobs()
     claimed = seed(conn, blobs)
     conn.execute(
-        "insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
-        "values ('o1', 'sk', %s, 'docker', 'running', now(), 1)",
-        (cell_mod.layer.bundle(),),
+        "insert into harness_images (org_id, provider, bundle, status, claimed_at, attempts) "
+        "values ('o1', 'docker', %s, 'running', now(), 1)",
+        (harness_image.bundle(),),
     )
     out = run(Harness(conn, blobs), claimed)
     assert out.status == "waiting"

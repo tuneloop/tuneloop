@@ -14,6 +14,7 @@ import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Keys } from '@/pages/Keys'
 import { Gateway } from '@/pages/Gateway'
+import { Import } from '@/pages/Import'
 import { GithubInstalled } from '@/pages/GithubInstalled'
 import { GithubSetup } from '@/pages/GithubSetup'
 import { SessionReplay } from '@/pages/SessionReplay'
@@ -31,6 +32,8 @@ const TABS = [
   { path: '/gateway', label: 'Gateway' },
   { path: '/usage', label: 'Usage' },
   { path: '/sessions', label: 'Sessions' },
+  // Sessions from a developer's machine, for a deployment the gateway hasn't seen them through.
+  { path: '/import', label: 'Import' },
   // Studies (docs/studies.md): a rule's candidates run over whole sessions.
   // Owners and admins only, as the server decides: a study replays everyone's
   // sessions.
@@ -136,6 +139,8 @@ export function App() {
           <Usage />
         ) : tab === '/sessions' ? (
           <Sessions />
+        ) : tab === '/import' ? (
+          <Import canStudy={me.user.role !== 'member'} />
         ) : tab === '/session-replay' ? (
           <SessionReplay />
         ) : tab === '/keys' ? (

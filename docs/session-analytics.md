@@ -554,7 +554,9 @@ sandboxes (decided 2026-10-30).
     from registry images.
   - *Modal:* `snapshot_filesystem`, kept with no expiry. Its ids are tracked
     in Postgres, since Modal has no listing.
-  - *Docker,* for development and single-host installs: `docker commit`.
+  - *Docker,* for development and single-host installs: a session snapshot is
+    a BuildKit build, one save at a time per engine (AL-285,
+    [sandbox-images.md](sandbox-images.md)); a sandbox's own snapshot is `docker commit`.
   - Layers are shared by digest, so a session's tasks differ by one small
     layer, and a node that has started one pulls only that layer for the next.
     The session layer is the one that costs, so it carries dependencies, not

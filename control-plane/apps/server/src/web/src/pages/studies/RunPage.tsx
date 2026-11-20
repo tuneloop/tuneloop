@@ -8,8 +8,9 @@
  * message the simulated user sent, what the candidate did, where the
  * environment answered a call); the candidate's changes, a patch per place;
  * and its settings. While it is queued or running it is read again, and says
- * what it is doing (AL-268). It never names an agent run (AL-274): it counts
- * the messages sent to the agent instead.
+ * what it is doing (AL-268); while it runs, its latest model calls stand in
+ * for the replay, which it has only once it ends (AL-297). It never names an
+ * agent run (AL-274): it counts the messages sent to the agent instead.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studyRuns as runsApi, type StudyRunResult } from '@/lib/api'
@@ -31,6 +32,7 @@ import {
   transient,
 } from '../benchmarks/parts'
 import { Changes, Replay, SettingsFacts, replayTail, type ReplayRun } from '../benchmarks/replay-parts'
+import { LiveCalls } from './LiveCalls'
 import { Fact, RunProgress, runTone } from './parts'
 
 type Any = Record<string, unknown>
@@ -126,6 +128,8 @@ export function RunPage({
 
   // each time the harness ran, it was sent a message: the session's first, a later one, or an answer to its question
   const sent = Array.isArray(r.detail.runs) ? r.detail.runs.length : 0
+  // A run's messages and changes are kept only once it ends (`finish_run`): until then, none is not zero.
+  const live = r.status === 'queued' || r.status === 'running'
   const grade = obj(r.detail.grade)
   return (
     <div className="flex flex-col gap-7">
@@ -167,7 +171,11 @@ export function RunPage({
           sub={r.verdict ?? (r.status === 'ok' ? 'not graded yet' : r.status)}
         />
         <Fact label="Time" value={duration(r.seconds)} sub={r.status} />
-        <Fact label="Messages sent" value={String(sent)} sub="to the agent, answers to its questions included" />
+        <Fact
+          label="Messages sent"
+          value={live ? '—' : String(sent)}
+          sub={live ? 'counted once the run ends' : 'to the agent, answers to its questions included'}
+        />
         <Fact label="Agent" value={money(r.costs.agent)} sub="the candidate's calls" />
         <Fact
           label="Support"
@@ -229,16 +237,29 @@ export function RunPage({
         </Section>
       ) : null}
 
-      <Section
-        id="bmReplay"
-        title="Replay"
-        sub={[`${plural(sent, 'message')} sent`, ...replayTail(r.detail)].join(' · ')}
-      >
-        <Replay run={run} />
-      </Section>
+      {r.recentCalls ? (
+        <Section id="bmReplay" title="Replay" sub="live: the agent’s model calls so far, newest last">
+          <LiveCalls calls={r.recentCalls} total={r.progress?.modelCalls ?? null} />
+          <div className="text-[12px] text-muted-fg">
+            The full replay, with what each command returned, shows here once the run ends.
+          </div>
+        </Section>
+      ) : (
+        <Section
+          id="bmReplay"
+          title="Replay"
+          sub={[`${plural(sent, 'message')} sent`, ...replayTail(r.detail)].join(' · ')}
+        >
+          <Replay run={run} />
+        </Section>
+      )}
 
       <Section id="bmChanges" title="Changes">
-        <Changes run={run} />
+        {live ? (
+          <p className="text-[13px] italic text-muted-fg">The agent’s changes are collected once the run ends.</p>
+        ) : (
+          <Changes run={run} />
+        )}
       </Section>
 
       <Section id="bmSettings" title="Settings">

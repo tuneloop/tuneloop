@@ -6,7 +6,8 @@ import globals from 'globals'
 import tseslint from 'typescript-eslint'
 
 export default defineConfig(
-  { ignores: ['**/dist/**'] },
+  // Enterprise's parse layer, copied verbatim and linted there: a local fix would be drift.
+  { ignores: ['**/dist/**', 'packages/import/src/enterprise/**'] },
   js.configs.recommended,
   tseslint.configs.recommended,
   {

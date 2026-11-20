@@ -13,6 +13,7 @@ const progress = (over: Partial<StudyRunProgress> = {}): StudyRunProgress => ({
   messages: 7,
   calls: 42,
   lastCallAt: ago(8),
+  modelCalls: 120,
   answers: 5,
   since: ago(72 * 60 + 5),
   at: ago(10),

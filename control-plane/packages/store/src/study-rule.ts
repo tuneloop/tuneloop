@@ -14,8 +14,14 @@
  * published. Only the block's settings (the EV knobs, `model_id`) are the
  * published ones.
  *
- * The base routing is the baseline's alone, when the baseline is the current
- * routing: a config equal to it is that baseline, and isn't run twice.
+ * A rule with no entries makes configs of one model each: every turn goes to
+ * Everything else's candidate. Such a config runs as that model, as a
+ * one-model baseline does, with no draft, so a study of models alone needs no
+ * published routing (docs/local-session-import.md, piece 9).
+ *
+ * The baseline is never run twice: a config equal to it is left out. The base
+ * routing is the baseline's alone, when the baseline is the current routing;
+ * otherwise the baseline is one model.
  */
 import { checkFilters, type FilterSignal } from './signal-filters'
 
@@ -84,10 +90,15 @@ export type StudyBase = {
   rules: RoutingRule[]
 }
 
+/** What a study's configs are compared with: the current routing, or one model for the whole session. */
+export type Baseline = { routing: true } | { model: string }
+
 export interface PlannedConfig {
   choice: Choice
   /** The choice as a routing of its own, with the settings of the block it was made from. */
   routing: RoutingBlock
+  /** Its one model, when the rule has no entries: it runs as that model, with no draft. Null for a draft. */
+  model: string | null
   /** The candidates' effort; null is the harness's own. */
   effort: StudyEffort | null
   label: string
@@ -152,29 +163,71 @@ function combinations(rule: StudyRule): Choice[] {
 
 /**
  * The rule's configs, each with the settings of `base`, at the candidates'
- * effort, and compared with its lists and the baseline's effort. Efforts make
- * no configs of their own. Which of them run is the caller's to decide by the
- * baseline: one equal to the base is dropped only when the base is the
- * baseline.
+ * effort, and compared with its lists and the baseline's effort; `base` is
+ * null when nothing is published that routes, which a rule with no entries
+ * doesn't need. Efforts make no configs of their own. Which of them run is the
+ * caller's to decide by the baseline (`sameAsBaseline`).
  */
 export function expandStudy(
-  base: RoutingBlock,
+  base: RoutingBlock | null,
   rule: StudyRule,
   efforts: StudyEfforts = NO_EFFORT,
 ): { configs: PlannedConfig[] } {
   const effort = efforts.candidates
   return {
     configs: combinations(rule).map((choice) => {
-      const routing = placeChoice(base, rule, choice)
+      const routing = placeChoice(base ?? {}, rule, choice)
+      const model = rule.rules.length === 0 ? choice.default : null
       return {
         choice,
         routing,
+        model,
         effort,
-        label: effortLabel(labelOf(rule, choice), effort),
-        sameAsBase: effort === efforts.baseline && sameRouting(routing, base),
+        label: effortLabel(model ?? labelOf(rule, choice), effort),
+        sameAsBase: base !== null && effort === efforts.baseline && sameRouting(routing, base),
       }
     }),
   }
+}
+
+/**
+ * A config that is its baseline, so it isn't run twice: the base routing's own, or the baseline's one model, at the
+ * baseline's effort. The baseline's model at another effort is a config of its own.
+ */
+export function sameAsBaseline(
+  config: PlannedConfig,
+  baseline: Baseline,
+  baselineEffort: StudyEffort | null = null,
+): boolean {
+  return 'model' in baseline ? config.model === baseline.model && config.effort === baselineEffort : config.sameAsBase
+}
+
+/**
+ * Whether a study runs a config already (AL-286), as its Add configs dialog
+ * previews what it adds: one of its configs routes the same way at the same
+ * effort, a model run as itself, a draft by its lists, its rules in any order.
+ * The server leaves one out by its identity (`configIdentity`), which also
+ * takes in what compiling adds.
+ */
+export function runsAlready(
+  config: PlannedConfig,
+  existing: ReadonlyArray<{ model: string | null; lists: StudyBase | null; effort: StudyEffort | null }>,
+): boolean {
+  return existing.some(
+    (c) =>
+      c.effort === config.effort &&
+      (config.model ? c.model === config.model : c.lists !== null && sameRouting(config.routing, c.lists)),
+  )
+}
+
+/**
+ * Whether a study is routing, made into drafts from the published block and
+ * its sessions picked by labelling their turns with the classifier: an entry
+ * that names a signal, or the current routing as its baseline. A study of
+ * models alone is neither, so it needs no published routing or classifier.
+ */
+export function routesBySignals(rule: StudyRule, baseline: Baseline): boolean {
+  return 'routing' in baseline || rule.rules.some((e) => Object.values(e.match).some((values) => values.length > 0))
 }
 
 /**
@@ -276,6 +329,27 @@ export function ruleOf(entries: StudyEntry[], fallback: string[]): StudyRule {
     }))
     .filter((e) => Object.keys(e.match).length > 0 || e.candidates.length > 0)
   return { rules, default: fallback.length ? fallback : null }
+}
+
+/**
+ * The baseline a study of models alone starts on: the model its chosen
+ * sessions ran on, so its verdict reads as against what was used. Each
+ * session's first model to reply (a session's `models` are in the order they
+ * first replied), as the first offered model (`provider/model`) that names it:
+ * the one most sessions name, the earliest chosen's on a tie. Null when none
+ * names a model offered.
+ */
+export function usualModel(sessions: ReadonlyArray<{ models: string[] }>, offered: string[]): string | null {
+  const bare = (id: string) => id.slice(id.lastIndexOf('/') + 1)
+  const counts = new Map<string, number>()
+  for (const s of sessions) {
+    const first = s.models[0]
+    const match = first === undefined ? undefined : offered.find((o) => o === first || bare(o) === bare(first))
+    if (match) counts.set(match, (counts.get(match) ?? 0) + 1)
+  }
+  let best: string | null = null
+  for (const [model, n] of counts) if (best === null || n > counts.get(best)!) best = model
+  return best
 }
 
 export interface StudyEstimate {

@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tuneloop_mining.replay import rubrics, score, tests_check
 
@@ -267,6 +268,9 @@ class HostGrading(unittest.TestCase):
         self.assertEqual((g["score"], g["verdict"]), (None, "ungraded"))
         self.assertIsNone(self.grade(None)["score"])
 
+    # AL-277 has a study's session run scored by its grader alone (`score.SESSION_GATES` off), with the gated mapping
+    # kept behind the switch: checked here with it on.
+    @mock.patch.object(score, "SESSION_GATES", True)
     def test_a_session_whose_reference_has_patches_is_gated_on_its_patch_and_the_suite(self):
         answer = {
             "criteria": {
@@ -287,7 +291,30 @@ class HostGrading(unittest.TestCase):
         self.assertEqual(empty["score"], 0.0, "no patch: nothing is scored")
         self.assertEqual((full["score"], full["verdict"]), (1.0, "resolved"))
 
+    def test_a_session_run_is_scored_by_its_grader_alone_for_now(self):
+        """AL-277: a study's session run has no gates, and no fail-on-base or files_touched. A run that changed
+        nothing and said nothing is the grader's to mark, whether its session's reference has patches or not."""
+        off = {"patch_nonempty", "output_present", "tests_p2p", "tests_fail_on_base", "files_touched"}
+        for rubric, gt_git in (("session", True), ("session_answer", False)):
+            answer = {
+                "decisions": [],
+                "criteria": {
+                    c["name"]: {"evidence": "", "label": c["labels"][0]["label"]}
+                    for c in rubrics.RUBRICS[rubric]["criteria"]
+                },
+                "analysis": "fine",
+            }
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "grader").mkdir()
+                (Path(d) / "grader" / "grade.json").write_text(
+                    json.dumps({"rubric": rubric, "ok": True, "answer": answer})
+                )
+                g = score.evaluate({"type": "session", "gt_git": gt_git}, "", "", "diff --git a/x b/x", trial_dir=d)
+            self.assertEqual((g["score"], g["verdict"]), (1.0, "resolved"), rubric)
+            self.assertFalse({c["name"] for c in g["checks"]} & off, rubric)
 
+
+@mock.patch.object(score, "SESSION_GATES", True)  # fail-on-base is a gated session run's (AL-277)
 class InlineTests(unittest.TestCase):
     """Rust tests in a source file: they count as tests, and fail-on-base says why it can't check them."""
 

@@ -42,9 +42,12 @@ from pathlib import Path
 
 import requests
 
-from . import frames
+from . import frames, tap
 
 SYNTHETIC = "replay"
+# The gateway's model calls, by path (its query left off); the rest a harness sends are not a step of its loop:
+# `/v1/messages/count_tokens`, `/v1/models`.
+MODEL_PATHS = ("/v1/messages", "/v1/responses")
 # Where the relay server's code goes in the sandbox, and where it listens, on loopback.
 CODE = "/tr/relay"
 HARNESS_PORT, ENV_PORT = 8081, 8080
@@ -154,8 +157,9 @@ class Relay:
         self.stream, self.gateway, self.key, self.tag = stream, gateway_url.rstrip("/"), key, tag
         self.environment = environment
         self.heartbeat_s, self.ready_s, self.timeout = heartbeat_s, ready_s, timeout
-        # Each model call relayed: its part, path, model and status, for the cell's record, and when it came, for a
-        # study run's progress (`cell.Progress`).
+        # Each model call relayed: its part, path, model and status, for the cell's record; and for a study run's
+        # progress (`cell.Progress`), when it came and when it ended (none while it is answered), and what its reply
+        # asked for (`tap.py`: none for a refusal).
         self.calls: list[dict] = []
         self.broken: str | None = None  # why the stream ended, when it ended under the cell
         self._ready = threading.Event()
@@ -242,10 +246,16 @@ class Relay:
     # -- the harness's model calls -------------------------------------------------
 
     def _forward(self, header: dict, body: bytes) -> None:
-        rid = header["id"]
         part = self.tag()
         call = {"part": part, "path": header.get("path"), "model": _model(body), "status": None, "at": time.time()}
         self.calls.append(call)
+        try:
+            self._relay(header, body, part, call)
+        finally:
+            call["ended"] = time.time()  # answered, refused or broken off: no longer in progress
+
+    def _relay(self, header: dict, body: bytes, part: str, call: dict) -> None:
+        rid = header["id"]
         headers = {
             k: v
             for k, v in header.get("headers") or []
@@ -266,6 +276,8 @@ class Relay:
             self._send({"t": "error", "id": rid, "message": f"the gateway did not answer: {type(e).__name__}"})
             return
         call["status"] = r.status_code
+        # what the reply asks for, for a study run's live call list (`tap.py`); a refusal is no model's reply
+        reading = tap.Tap(r.headers.get("content-type")) if 200 <= r.status_code < 300 else None
         try:
             back = [[k, v] for k, v in r.headers.items() if k.lower() not in HOP_BACK]
             self._send({"t": "head", "id": rid, "status": r.status_code, "headers": back})
@@ -274,6 +286,8 @@ class Relay:
                 if not data:
                     break
                 self._send({"t": "data", "id": rid}, data)
+                if reading:
+                    reading.feed(data)  # once it has gone on: the harness never waits on the read
             self._send({"t": "end", "id": rid})
         except (requests.RequestException, OSError, ValueError) as e:
             call["error"] = f"{type(e).__name__}: {e}"
@@ -284,6 +298,8 @@ class Relay:
         finally:
             r.close()
             self._cancelled.discard(rid)
+            if reading:
+                call["reply"] = reading.reply()
 
 
 def _model(body: bytes) -> str | None:

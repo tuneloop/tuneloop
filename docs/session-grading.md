@@ -98,7 +98,9 @@ judge read a cell's today (`grader.inputs`, `pairwise.side`).
 - `outside.json` and `written/`: its calls to outside systems, and the files
   it wrote outside its checkouts.
 - `patches/`: one patch per worktree or branch, labelled (above).
-- The tests on the final tree, from the verifier phase.
+- The tests on the final tree, from the verifier phase. Off for now
+  (AL-277): `GRADE.md` says they weren't run, and the grader runs them where
+  that settles a question.
 - `simulator.txt` (my call): each of the simulated user's decisions, with its
   reason. It explains a short run; it doesn't excuse one (Option A).
 
@@ -158,6 +160,8 @@ label, the host scores it):
 - **Quality:** correctness and tests, as the implement rubric asks them.
 
 The score is composed with the verifier's gates as a cell's is (`score.py`).
+For now it is the grader's alone (`score.SESSION_GATES`, AL-277): no gates,
+no fail-on-base, no files_touched.
 A session with an empty reference is graded on decisions, scope and what it
 told the user (my call).
 
@@ -168,8 +172,8 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
 - **Queued** when a study's runs have all ended: every pair of configs' runs
   on each session, the baseline's included. A and B and the judge are drawn
   per pair, as today.
-- **Run** in a fresh sandbox from the session's harness layer, the one its
-  runs used, with no network. The session snapshot is tagged `start`, so a
+- **Run** in a fresh sandbox from the session's snapshot with the harness
+  image mounted, as its runs had, with no network. The session snapshot is tagged `start`, so a
   worktree at `start` with a side's patches applied works as it does for a
   task. The judge is Claude Code on the judge's model, through the relay as
   the comparison's `judge` part.
@@ -181,7 +185,7 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
   stop without structured output remains an error: it is not retried from
   scratch or turned into a verdict on only part of the evidence.
 - **Ownership:** the comparison's three-hour lease is renewed after preparing
-  the harness layer and after starting the judge sandbox. It covers the
+  the harness image and after starting the judge sandbox. It covers the
   sandbox's entire two-hour lifetime, including bundle fetches, worktrees and
   patch application. A worker that has lost its claim stops before judging.
 - **Inputs:** per side, the run's files (above), and its worktrees with its
@@ -268,6 +272,7 @@ confirmed.
   outcome, not twice.
 - Gates: a session whose reference has patches is gated as an implement cell
   is (changed files, existing tests). An empty one is gated on output only.
+  Both are off for now, with the tests they read (AL-277).
 - `cell.run` takes the grader phase as `grade`, and `SESSION_LIMITS.grade` is
   now true. The study's grader gets the reference and decisions on its
   task's host (`host.study`).

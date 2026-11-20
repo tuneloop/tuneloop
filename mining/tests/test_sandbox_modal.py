@@ -12,6 +12,7 @@ import io
 import os
 import subprocess
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +34,12 @@ class FakeNotFoundError(FakeError):
     pass
 
 
+class FakeImageBuildError(FakeError):
+    def __init__(self, message, image_id):
+        super().__init__(message)
+        self.image_id = image_id
+
+
 class FakeSecret:
     def __init__(self, sdk, name):
         self.sdk, self.name = sdk, name
@@ -45,6 +52,26 @@ class FakeSecret:
         if self.name in self.sdk.missing:
             raise FakeNotFoundError(f"Secret '{self.name}' not found in environment 'main'")
         return self
+
+
+class FakeImage:
+    """An image by its id, as `Image.from_id` gives one: equal to any with the same id, its build log read through
+    `logs.fetch`."""
+
+    def __init__(self, sdk, image_id):
+        self.sdk, self.id = sdk, image_id
+        self.logs = SimpleNamespace(fetch=self._fetch)
+
+    def __eq__(self, other):
+        return getattr(other, "id", None) == self.id
+
+    def _fetch(self, *args, **kw):
+        self.sdk.record("ImageLogsManager.fetch", (None, *args), kw)
+        fetches = self.sdk.build_logs.get(self.id) or [[]]
+        lines = fetches.pop(0) if len(fetches) > 1 else fetches[0]
+        if isinstance(lines, Exception):
+            raise lines
+        return iter(SimpleNamespace(message=line) for line in lines)
 
 
 class FakeProcess:
@@ -117,6 +144,11 @@ class FakeSandbox:
         self.sdk.record("Sandbox.snapshot_filesystem", (self, *args), kw)
         return SimpleNamespace(object_id="im-snap1")
 
+    def mount_image(self, *args, **kw):
+        self.sdk.record("Sandbox.mount_image", (self, *args), kw)
+        if self.sdk.refuse_mount:
+            raise FakeError("image mounts are not enabled for this workspace")
+
     def terminate(self, *args, **kw):
         self.sdk.record("Sandbox.terminate", (self, *args), kw)
         self.terminated += 1
@@ -131,6 +163,10 @@ class FakeSDK:
         self.sandboxes = []
         self.timeout_next = False
         self.refuse = False
+        self.refuse_mount = False
+        self.built = []  # each build's Dockerfile, as Modal read it from its path
+        self.fail_build = None  # the image id a build fails as
+        self.build_logs = {}  # {image id: each fetch's lines, in turn, the last repeated}: a log comes in as it ends
         self.missing = set()  # Secret names the workspace has none of
         self.exception = SimpleNamespace(Error=FakeError, AuthError=FakeAuthError, NotFoundError=FakeNotFoundError)
         sdk = self
@@ -144,8 +180,9 @@ class FakeSDK:
         self.Client = SimpleNamespace(from_credentials=self._from_credentials)
         self.App = SimpleNamespace(lookup=lambda *a, **kw: self.record("App.lookup", a, kw) or self.app)
         self.Image = SimpleNamespace(
-            from_id=lambda *a, **kw: self.record("Image.from_id", (None, *a), kw) or SimpleNamespace(id=a[0]),
+            from_id=self._from_id,
             from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or SimpleNamespace(tag=a[0]),
+            from_dockerfile=self._from_dockerfile,
         )
         self.Sandbox = SimpleNamespace(create=self._create)
         self.stream_type = SimpleNamespace(StreamType=SimpleNamespace(DEVNULL="devnull", PIPE="pipe"))
@@ -162,6 +199,28 @@ class FakeSDK:
     def _from_credentials(self, *args, **kw):
         self.record("Client.from_credentials", (None, *args), kw)
         return self.client
+
+    def _from_id(self, *args, **kw):
+        self.record("Image.from_id", (None, *args), kw)
+        return FakeImage(self, args[0])
+
+    def _from_dockerfile(self, *args, **kw):
+        self.record("Image.from_dockerfile", args, kw)
+        with open(args[0]) as f:
+            self.built.append(f.read())
+        sdk = self
+
+        def build(*a, **k):
+            sdk.record("Image.build", (None, *a), k)
+            if sdk.fail_build:
+                raise FakeImageBuildError(
+                    f"Image build for {sdk.fail_build} failed.\nView the build logs:\n  modal image logs "
+                    f"{sdk.fail_build}",
+                    sdk.fail_build,
+                )
+            return SimpleNamespace(object_id="im-built1")
+
+        return SimpleNamespace(build=build)
 
     def _create(self, *args, **kw):
         self.record("Sandbox.create", args, kw)
@@ -254,6 +313,93 @@ def test_files_round_trip(provider, sdk, tmp_path):
     assert os.listdir(tmp_path / "scratch") == []
 
 
+def test_an_image_mounts_at_its_path_once_the_sandbox_is_up(provider, sdk):
+    """AL-284: Modal mounts an image into a running sandbox (`Sandbox.mount_image`), by its id."""
+    provider.start("im-session", mounts={"/opt/tuneloop": "im-harness"})
+    assert sdk.named("Image.from_id")[-1] == ((None, "im-harness"), {"client": sdk.client})
+    ((args, kw),) = sdk.named("Sandbox.mount_image")
+    assert args == (sdk.sandboxes[0], "/opt/tuneloop", SimpleNamespace(id="im-harness")) and kw == {}
+
+
+def test_a_sandbox_whose_image_wont_mount_is_ended(provider, sdk):
+    sdk.refuse_mount = True
+    with pytest.raises(SandboxError, match="not enabled"):
+        provider.start("im-session", mounts={"/opt/tuneloop": "im-harness"})
+    assert sdk.sandboxes[0].terminated == 1, "not left running until its timeout"
+
+
+def test_build_builds_the_dockerfile_in_the_organizations_workspace(provider, sdk):
+    got = provider.build("FROM scratch\n", args={"V": "1"}, labels={"tuneloop.dev/kind": "harness-image"})
+    assert got.ref == "im-built1" and got.log == ""
+    assert sdk.built == ["FROM scratch\n"]
+    ((args, kw),) = sdk.named("Image.from_dockerfile")
+    assert kw["build_args"] == {"V": "1"} and kw["force_build"] is False
+    assert kw["context_dir"] == str(Path(args[0]).parent), "a folder holding the Dockerfile alone: nothing to send"
+    assert sdk.named("Image.build") == [((None, sdk.app), {})]
+
+
+def test_a_build_with_named_contexts_is_refused(provider, sdk, tmp_path):
+    """Modal's Dockerfile builder takes one context folder, no named ones."""
+    with pytest.raises(SandboxError, match="named build contexts"):
+        provider.build("FROM scratch\n", args={}, contexts={"acme-r": tmp_path})
+    assert sdk.named("Image.from_dockerfile") == []
+
+
+def test_a_build_writes_its_global_args_into_from_as_modals_builder_fills_none_in(provider, sdk):
+    """AL-299: Modal's builder stops at `FROM ${BASE}` ("failed to substitute arg variables"), so the provider
+    writes the value in, or the ARG's default. An ARG inside a stage Modal fills from the build args itself, as the
+    harness image's are."""
+    provider.build("ARG BASE\nFROM ${BASE}\nARG V\nRUN echo $V\n", args={"BASE": "ghcr.io/x/y:2", "V": "1"})
+    provider.build("ARG B=debian:12\nARG C\nFROM $B AS one\nFROM ${C}\n", args={"C": "alpine:3"})
+    assert sdk.built == ["FROM ghcr.io/x/y:2\nARG V\nRUN echo $V\n", "FROM debian:12 AS one\nFROM alpine:3\n"]
+    assert sdk.named("Image.from_dockerfile")[0][1]["build_args"] == {"BASE": "ghcr.io/x/y:2", "V": "1"}
+
+
+def test_a_build_from_the_organizations_own_image_pulls_it_with_its_registry_secret(sdk, tmp_path):
+    """AL-299: the secret pulled `start`'s sandboxes, but a recipe's build from the same private image went without it
+    ("authentication required", checked on Modal). Only a single-stage build from that image gets it: Modal refuses a
+    registry secret on a multi-stage Dockerfile, and the harness image's (multi-stage, from a public image) needs
+    none."""
+    own = "123456789012.dkr.ecr.us-east-1.amazonaws.com/sandbox:1"
+    p = ModalProvider(
+        "ak-id", "as-secret", registry_secret="ecr-pull", base_image=own, sdk=sdk, scratch=str(tmp_path / "s")
+    )
+    p.build("ARG BASE\nFROM ${BASE}\nRUN true\n", args={"BASE": own})
+    p.build("FROM debian:12 AS build\nRUN true\nFROM scratch\nCOPY --from=build /x /\n", args={})
+    p.build("FROM debian:12\nRUN true\n", args={})
+    got = [kw.get("registry_secret") for _, kw in sdk.named("Image.from_dockerfile")]
+    assert got == [FakeSecret(sdk, "ecr-pull"), None, None]
+
+
+def test_a_run_mount_is_refused_as_modals_builder_runs_the_step_without_it(provider, sdk):
+    """AL-299: Modal skips `RUN --mount` ("Skipping unsupported RUN OPTIONS") and runs the command as if it had no
+    mount, so a step reading a bind mount's files would read nothing. Refused before the build, with why."""
+    with pytest.raises(SandboxError, match="RUN --mount"):
+        provider.build("FROM debian:12\nRUN --mount=type=cache,target=/root/.cache true\n", args={})
+    assert sdk.named("Image.from_dockerfile") == []
+
+
+def test_a_failed_build_says_what_its_log_says(provider, sdk, monkeypatch):
+    """AL-299: Modal's error names only the image (`modal image logs im-…`). The recipe agent's next round needs what
+    failed: the build's log, which comes in as the build ends, its error line first."""
+    monkeypatch.setattr("tuneloop_mining.sandbox.modal._sleep", lambda s: None)
+    sdk.fail_build = "im-bad1"
+    end = 'Terminating task due to error: failed to run builder command "make": container exit status: 2'
+    sdk.build_logs["im-bad1"] = [
+        ["Building image im-bad1", "=> Step 0: FROM debian:12"],
+        ["Building image im-bad1", "=> Step 0: FROM debian:12", "=> Step 1: RUN make", "make: *** No rule", end],
+    ]
+    with pytest.raises(SandboxError) as got:
+        provider.build("FROM debian:12\nRUN make\n", args={})
+    assert str(got.value) == f"Modal could not build the image: {end} | " + " | ".join(
+        ["Building image im-bad1", "=> Step 0: FROM debian:12", "=> Step 1: RUN make", "make: *** No rule"]
+    )
+
+    sdk.build_logs["im-bad1"] = [FakeError("logs unavailable")]
+    with pytest.raises(SandboxError, match="Modal could not build the image: Image build for im-bad1 failed"):
+        provider.build("FROM debian:12\nRUN make\n", args={})
+
+
 def test_snapshot_keeps_the_image_with_no_expiry(provider, sdk):
     sb = provider.start("debian:12")
     assert sb.snapshot() == "im-snap1"
@@ -282,7 +428,12 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     from modal.sandbox.sandbox import SandboxFilesystem
 
     provider = ModalProvider(
-        "ak-id", "as-secret", registry_secret="ecr-pull", sdk=sdk, scratch=str(tmp_path / "scratch")
+        "ak-id",
+        "as-secret",
+        registry_secret="ecr-pull",
+        base_image="acme.example/base:1",
+        sdk=sdk,
+        scratch=str(tmp_path / "scratch"),
     )
     sb = provider.start("debian:12", labels={"a": "b"})
     provider.start("im-abc")
@@ -297,7 +448,14 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     sb.snapshot()
     sb.close()
     provider.check()
+    provider.start("im-session", mounts={"/opt/tuneloop": "im-harness"})
+    provider.build("FROM scratch\n", args={"V": "1"})
+    provider.build("FROM acme.example/base:1\n", args={})
+    sdk.fail_build, sdk.build_logs["im-bad"] = "im-bad", [["Terminating task due to error: boom"]]
+    with pytest.raises(SandboxError):
+        provider.build("FROM scratch\n", args={})
 
+    from modal._logs_manager import ImageLogsManager
     from modal.io_streams import StreamWriter
 
     real = {
@@ -306,9 +464,13 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
         "App.lookup": modal.App.lookup,
         "Image.from_id": modal.Image.from_id,
         "Image.from_registry": modal.Image.from_registry,
+        "Image.from_dockerfile": modal.Image.from_dockerfile,
+        "Image.build": modal.Image.build,
+        "ImageLogsManager.fetch": ImageLogsManager.fetch,
         "Sandbox.create": modal.Sandbox.create,
         "Sandbox.exec": modal.Sandbox.exec,
         "Sandbox.snapshot_filesystem": modal.Sandbox.snapshot_filesystem,
+        "Sandbox.mount_image": modal.Sandbox.mount_image,
         "Sandbox.terminate": modal.Sandbox.terminate,
         "SandboxFilesystem.write_bytes": SandboxFilesystem.write_bytes,
         "SandboxFilesystem.read_bytes": SandboxFilesystem.read_bytes,

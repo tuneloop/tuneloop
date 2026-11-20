@@ -282,7 +282,8 @@ def test_the_setup_check_asks_once_with_a_small_call(gateway):
     replies.append(stream(("text", "OK"), stop="end_turn"))
     model(url).ping()
     assert sent[0]["headers"]["x-tuneloop-synthetic"] == "mining"
-    assert sent[0]["body"]["max_tokens"] <= 16
+    # AL-298: OpenAI's Responses API refuses a `max_output_tokens` below 16.
+    assert 16 <= sent[0]["body"]["max_tokens"] <= 64
 
 
 def test_a_replay_call_carries_its_own_headers_and_they_never_replace_the_key(gateway):

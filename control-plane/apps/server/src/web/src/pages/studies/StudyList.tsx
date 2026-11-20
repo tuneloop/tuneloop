@@ -7,19 +7,51 @@
  * starts a sandbox from it.
  */
 import { useEffect, useState } from 'react'
-import { sandbox as sandboxApi, studies as studiesApi, type SandboxShown, type StudyListItem } from '@/lib/api'
+import {
+  sandbox as sandboxApi,
+  studies as studiesApi,
+  type SandboxShown,
+  type SessionListItem,
+  type StudyListItem,
+} from '@/lib/api'
 import { SandboxPanel } from '@/components/SandboxPanel'
+import { SandboxImage } from '@/components/SandboxImage'
 import { Button } from '@/components/ui/button'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
 import { POLL_MS, Reconnecting, TableCard, day, money, td, th, transient } from '../benchmarks/parts'
+import { IMPORTED_CHOSEN, importedSessions } from '../Import'
 import { NewStudy } from './NewStudy'
-import { StudyStatusBadge, live, ruleText, shortModel } from './parts'
+import { StudyStatusBadge, live, shortLabel, shortModel } from './parts'
 
-export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
+export function StudyList({
+  onOpen,
+  startImported = false,
+}: {
+  onOpen: (id: string) => void
+  /** Open New study at once, on the viewer's latest imported sessions: the Import tab's way to a first study. */
+  startImported?: boolean
+}) {
   const [rows, setRows] = useState<StudyListItem[] | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [creating, setCreating] = useState(false)
+  const [initialChosen, setInitialChosen] = useState<SessionListItem[]>([])
+
+  useEffect(() => {
+    if (!startImported) return
+    let on = true
+    importedSessions().then(
+      (res) => {
+        if (!on) return
+        setInitialChosen(res.sessions.slice(0, IMPORTED_CHOSEN))
+        setCreating(true)
+      },
+      (e: Error) => on && setError(e),
+    )
+    return () => {
+      on = false
+    }
+  }, [startImported])
   const [sandbox, setSandbox] = useState<SandboxShown | undefined>(undefined)
   const [setupError, setSetupError] = useState<Error | null>(null)
 
@@ -70,12 +102,22 @@ export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
         </div>
       </div>
       <p className="max-w-[760px] text-[13.5px] text-muted-fg">
-        A study runs a routing rule&rsquo;s candidates over whole sessions the rule touches: every combination is a
-        routing config, and each session is replayed from its start under every config and the baseline.
+        A study re-runs whole sessions under other models, or under routing configs that send turns by signals: each
+        session is replayed from its start under every config and the baseline, and graded against what it did.
       </p>
       {setupError ? <Alert>{setupError.message}</Alert> : null}
       {sandbox ? <SandboxPanel shown={sandbox} onChange={setSandbox} /> : null}
-      {creating ? <NewStudy onClose={() => setCreating(false)} onCreated={onOpen} /> : null}
+      {sandbox?.setup ? <SandboxImage /> : null}
+      {creating ? (
+        <NewStudy
+          initialChosen={initialChosen}
+          onClose={() => {
+            setCreating(false)
+            setInitialChosen([])
+          }}
+          onCreated={onOpen}
+        />
+      ) : null}
       {error && !(rows && transient(error)) ? (
         <Alert>
           {error.message}
@@ -94,7 +136,7 @@ export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
             <thead>
               <tr>
                 <th className={th}>Study</th>
-                <th className={th}>Rule</th>
+                <th className={th}>Tries</th>
                 <th className={th}>Baseline</th>
                 <th className={cn(th, 'text-right')}>Configs</th>
                 <th className={cn(th, 'text-right')}>Sessions</th>
@@ -112,8 +154,14 @@ export function StudyList({ onOpen }: { onOpen: (id: string) => void }) {
                   onClick={() => onOpen(s.id)}
                 >
                   <td className={cn(td, 'font-medium text-primary')}>{s.label}</td>
-                  <td className={cn(td, 'max-w-[340px] truncate text-muted-fg')} title={ruleText(s.rule)}>
-                    {ruleText(s.rule)}
+                  {/* A line per config, up to three; every one on hover. */}
+                  <td className={cn(td, 'max-w-[340px] text-muted-fg')} title={s.tries.map(shortLabel).join('\n')}>
+                    {s.tries.slice(0, 3).map((t, i) => (
+                      <div key={i} className="truncate">
+                        {shortLabel(t)}
+                      </div>
+                    ))}
+                    {s.tries.length > 3 ? <div>+{s.tries.length - 3} more</div> : null}
                   </td>
                   <td className={td}>{s.baselineModel ? shortModel(s.baselineModel) : 'Base routing'}</td>
                   <td className={cn(td, 'text-right font-mono')}>{s.configs}</td>

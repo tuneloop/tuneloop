@@ -126,6 +126,8 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/config/vocabulary", get(config_vocabulary))
         .route("/internal/config/parse", post(parse_config_source))
         .route("/internal/config/convert", post(convert_config))
+        // What calls cost by the price table: an imported session's.
+        .route("/internal/price", post(price_calls))
         // The control plane's reads of what mining stored: a frozen task's
         // patch, its recorded calls' inputs and outputs.
         .route("/internal/blobs/{digest}", get(read_blob))
@@ -273,6 +275,71 @@ async fn convert_config(
 /// know produces a configuration that reads as configured and routes nothing,
 /// which is exactly what `UnknownTaskType` refuses -- so the form is served its
 /// options by the thing that will judge them.
+/// What calls cost, each named by its model alone, for the control plane: an
+/// imported session's (docs/local-session-import.md, piece 4), whose
+/// transcript records each reply's model and tokens and no price.
+///
+/// **The control plane holds no price table**, for the reason it holds no YAML
+/// parser: a captured session and an imported one are priced by one table and
+/// one lookup (`pricing::price_of_model`), so a study's estimate weighs them
+/// alike. A model the table can't price answers `usd: null`, never zero.
+async fn price_calls(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Usage {
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_create_5m: u64,
+        cache_create_1h: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Call {
+        model: String,
+        #[serde(default)]
+        usage: Usage,
+    }
+    #[derive(serde::Deserialize)]
+    struct Calls {
+        calls: Vec<Call>,
+    }
+
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let asked: Calls = match serde_json::from_slice(&body) {
+        Ok(asked) => asked,
+        Err(error) => {
+            return bad_request(&format!(
+                "the request body is not `{{calls: [{{model, usage}}]}}`: {error}"
+            ))
+        }
+    };
+    let calls: Vec<serde_json::Value> = asked
+        .calls
+        .iter()
+        .map(|call| {
+            let u = &call.usage;
+            let tokens = tuneloop_core::pricing::Tokens {
+                input: u.input,
+                output: u.output,
+                cache_read: u.cache_read,
+                cache_creation_total: u.cache_create_5m + u.cache_create_1h,
+                cache_creation_5m: u.cache_create_5m,
+                cache_creation_1h: u.cache_create_1h,
+            };
+            let usd = tuneloop_core::pricing::price_of_model(&call.model)
+                .map(|price| tuneloop_core::pricing::usd_at(&price, tokens));
+            serde_json::json!({ "usd": usd })
+        })
+        .collect();
+    axum::Json(serde_json::json!({
+        "calls": calls,
+        "tableVersion": tuneloop_core::pricing::PRICE_TABLE_VERSION,
+    }))
+    .into_response()
+}
+
 async fn config_vocabulary(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(refusal) = internal_caller(&state, &headers) {
         return refusal;
@@ -8822,6 +8889,60 @@ providers:
         }
         let (status, _) = call_internal("/internal/config/vocabulary", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// An imported session's calls (docs/local-session-import.md, piece 4):
+    /// each named by its model alone, priced at the gateway's table, since the
+    /// control plane holds none.
+    #[tokio::test]
+    async fn calls_named_by_their_model_alone_are_priced_at_the_table() {
+        let million = 1_000_000;
+        let (status, body) = call_internal(
+            "/internal/price",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "calls": [
+                { "model": "claude-opus-5-5", "usage": {
+                    "input": million, "output": million, "cacheRead": million,
+                    "cacheCreate5m": million, "cacheCreate1h": million,
+                } },
+                { "model": "big-pickle", "usage": { "input": 10 } },
+            ] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let p = tuneloop_core::pricing::price_of_model("claude-opus-5-5").expect("priced");
+        let usd = body["calls"][0]["usd"].as_f64().expect("a figure");
+        let want = p.input + p.output + p.cache_read + p.cache_write_5m + p.cache_write_1h;
+        assert!((usd - want).abs() < 1e-9, "{usd} against {want}");
+        assert_eq!(
+            body["calls"][1],
+            serde_json::json!({ "usd": null }),
+            "no price, not free"
+        );
+        assert_eq!(
+            body["tableVersion"],
+            tuneloop_core::pricing::PRICE_TABLE_VERSION
+        );
+    }
+
+    #[tokio::test]
+    async fn the_price_refuses_a_caller_with_no_token_and_a_body_it_cannot_read() {
+        for bearer in [None, Some("not-the-token")] {
+            let (status, _) = call_internal(
+                "/internal/price",
+                bearer,
+                Some(serde_json::json!({ "calls": [] })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "bearer {bearer:?}");
+        }
+        let (status, _) = call_internal(
+            "/internal/price",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "calls": [{ "usage": {} }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

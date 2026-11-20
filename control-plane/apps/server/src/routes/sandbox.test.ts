@@ -88,18 +88,20 @@ beforeEach(async () => {
 })
 
 describe('reading', () => {
-  it('with nothing chosen: what the deployment offers, Modal last, its image, and no setup', async () => {
+  it('with nothing chosen: what the deployment offers, Modal last, its image, each one’s count, and no setup', async () => {
     const res = await shown(owner)
     expect(res.statusCode).toBe(200)
     expect(res.json()).toEqual({
       offered: ['kubernetes', 'docker', 'modal'],
-      defaultBaseImage: 'ghcr.io/tuneloop/sandbox:1',
+      defaultBaseImage: 'ghcr.io/tuneloop/sandbox:2',
+      defaultMaxSandboxes: { kubernetes: 4, docker: 1, modal: 4 },
       setup: null,
       miningModels: ['bedrock/claude-haiku-4-5', MODEL],
     })
     expect((await shown(bareOwner, bare)).json()).toEqual({
       offered: ['modal'],
       defaultBaseImage: BARE_IMAGE,
+      defaultMaxSandboxes: { kubernetes: 4, docker: 1, modal: 4 },
       setup: null,
       miningModels: [],
     })
@@ -130,6 +132,14 @@ describe('choosing a provider', () => {
     expect(new Date(setup.updatedAt).getTime()).toBeGreaterThanOrEqual(before - 60_000)
     expect(await row(owner.orgId)).toMatchObject({ provider: 'kubernetes', updated_by: admin.userId })
     expect((await shown(owner)).json().setup).toEqual(setup)
+  })
+
+  it('docker, one at a time when it names no count: two Rust builds at once swap a laptop (AL-292)', async () => {
+    const res = await save(owner, { provider: 'docker' })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().setup).toMatchObject({ provider: 'docker', maxSandboxes: 1 })
+    expect(await row(owner.orgId)).toMatchObject({ provider: 'docker', max_sandboxes: 1 })
+    expect((await save(owner, modal())).json().setup.maxSandboxes).toBe(4)
   })
 
   it('docker, with an image of its own and a cap', async () => {

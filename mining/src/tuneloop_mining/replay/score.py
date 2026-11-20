@@ -256,7 +256,14 @@ GRADER_SPECS: dict[str, dict] = {
         ],
     },
     "text": _graded("output_present"),
+    # A study's session run while SESSION_GATES is off (AL-277): the grader alone.
+    "session": {"mode": "weighted", "checks": [{"name": "grader", "weight": 3}]},
 }
+
+# Whether a study's session run is gated and checked as a task is (AL-277: off for now). Off, it is scored by its
+# grader alone: no patch_nonempty, output_present or tests_p2p gate, no tests_fail_on_base, no files_touched. The
+# tests those read are off with it (`cell.SESSION_LIMITS.tests`).
+SESSION_GATES = False
 
 
 def _validate_specs() -> None:
@@ -280,8 +287,11 @@ _validate_specs()
 
 
 def spec_for(task: dict) -> dict:
-    """A study's session run's checks: gated as an implement cell is when its session's reference has patches (a
-    run that changed nothing, or broke a passing test, is not scored); else on its output."""
+    """A study's session run's checks. While SESSION_GATES is off (AL-277), its grader alone. On, gated as an
+    implement cell is when its session's reference has patches (a run that changed nothing, or broke a passing
+    test, is not scored); else on its output."""
+    if task.get("type") == "session" and not SESSION_GATES:
+        return GRADER_SPECS["session"]
     return GRADER_SPECS["implement" if task.get("gt_git") else "text"]
 
 

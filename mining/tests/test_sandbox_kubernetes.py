@@ -356,6 +356,16 @@ def test_snapshot_appends_what_the_capture_found(cluster, ours, base):
     assert len(again["layers"]) == len(base_manifest["layers"]) + 1
 
 
+def test_image_mounts_and_builds_are_refused_before_a_pod_starts(cluster, ours, base):
+    """AL-284's harness image: neither is built for Kubernetes, which runs no replays yet (`stream`)."""
+    provider = make(cluster, ours)
+    with pytest.raises(SandboxError, match="not built for Kubernetes"):
+        provider.start(base, mounts={"/opt/tuneloop": base})
+    assert cluster.pods == {}, "no pod made for a sandbox that can't have its mount"
+    with pytest.raises(SandboxError, match="not built for Kubernetes"):
+        provider.build("FROM scratch\n", args={})
+
+
 def test_close_deletes_the_pod_once(cluster, ours, base):
     sb = make(cluster, ours).start(base)
     sb.close()

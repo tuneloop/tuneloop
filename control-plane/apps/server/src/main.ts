@@ -6,6 +6,7 @@
  * `router migrate`. A server that migrates on boot races every other replica
  * of itself, and the first thing it would race on is a table it does not own.
  */
+import { blobWriterFromEnv } from '@tuneloop/cp-config/blob-store'
 import {
   deriveValidatorToken,
   httpBlobReader,
@@ -17,6 +18,7 @@ import {
 import { openDb } from '@tuneloop/cp-store'
 import { buildApp } from './app'
 import { loadServerConfig } from './config'
+import { startImportLoop } from './import-loop'
 
 const config = loadServerConfig()
 const db = openDb(config.databaseUrl)
@@ -51,10 +53,15 @@ if (config.gatewayUrl && config.configKeyHex) {
   console.warn('configuration editing is disabled: set TUNELOOP_GATEWAY_URL and TUNELOOP_CONFIG_KEY')
 }
 
+// The blob store itself, for the repos an import sends; the gateway's variables, so the two share it.
+const blobWriter = blobWriterFromEnv()
+if (!blobWriter) console.warn('imported repos are refused: set BLOB_S3_BUCKET or ROUTER_BLOB_DIR as the gateway has it')
+
 const app = await buildApp({
   db,
   validator,
   blobs,
+  blobWriter,
   configKey,
   cookieSecure: config.cookieSecure,
   publicOrigin: config.publicOrigin,
@@ -63,11 +70,15 @@ const app = await buildApp({
   logLevel: config.logLevel,
 })
 
+// Uploaded sessions into documents (docs/local-session-import.md), beside the API.
+const imports = startImportLoop(db, app.log, { pricer: validator })
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     app.log.info(`${signal} -- closing`)
     void app
       .close()
+      .then(() => imports.stop())
       .then(() => db.close())
       .then(() => process.exit(0))
   })

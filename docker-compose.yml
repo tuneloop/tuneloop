@@ -1,0 +1,211 @@
+# Everything on one machine (docs/local-session-import.md, "A study end to
+# end on one machine"): Postgres, the gateway, the session rebuilder, the
+# control plane, and the mining and replay workers, with sandboxes as Docker
+# containers on this machine's own daemon.
+#
+#   echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # once
+#   docker compose up -d
+#   open http://localhost:4400
+#
+# README.md ("With Docker Compose") is the walkthrough. The control plane is
+# on http://localhost:4400 and the gateway on http://localhost:4318. What is
+# kept between runs is in named volumes (postgres, blobs, spool, mirrors);
+# `docker compose down -v` drops them.
+#
+# The images are the published ones, pulled (`x-images`, below). To build
+# them from this checkout instead, add docker-compose.build.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up --build -d
+#
+# The deployed shape is deploy/k8s; this follows it, service for service,
+# with three differences: one folder of blobs shared by every service in
+# place of S3, Docker sandboxes in place of Modal or Kubernetes, and no Redis
+# (one gateway keeps its tables in memory).
+
+name: tuneloop
+
+x-database: &database
+  DATABASE_URL: postgres://tuneloop:tuneloop@postgres:5432/tuneloop
+
+# The master key every published credential is sealed with, the same in each
+# service that opens one or asks the gateway's internal routes. From `.env`.
+x-config-key: &config-key
+  TUNELOOP_CONFIG_KEY: ${TUNELOOP_CONFIG_KEY:?set TUNELOOP_CONFIG_KEY in .env, e.g. openssl rand -hex 32}
+
+# The router (the gateway and the `router` CLI), the control plane and the
+# mining service, all three of one version, so the migrations `migrate` runs
+# are the ones the rest read. CI publishes a version once it is named here
+# and isn't in the registry yet (.github/workflows/images.yml), for
+# linux/amd64 and linux/arm64, and never pushes one twice: a new release is a
+# change to these three lines. `TUNELOOP_VERSION` in `.env` runs another.
+#
+# Private until the repository is public: pulling them needs a
+# `docker login ghcr.io` (README.md). The images the sandboxes start from and
+# mount (the base image and the harnesses) are public, and are the mining
+# service's to pull, not Compose's.
+x-images:
+  router: &router-image ghcr.io/tuneloop/router:${TUNELOOP_VERSION:-0.1.3}
+  control-plane: &control-plane-image ghcr.io/tuneloop/control-plane:${TUNELOOP_VERSION:-0.1.3}
+  mining: &mining-image ghcr.io/tuneloop/mining:${TUNELOOP_VERSION:-0.1.3}
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: tuneloop
+      POSTGRES_PASSWORD: tuneloop
+      POSTGRES_DB: tuneloop
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    # On loopback only, for psql from the host.
+    ports:
+      - "127.0.0.1:${TUNELOOP_POSTGRES_PORT:-5434}:5432"
+    # Over TCP: on a fresh volume the image first runs a server for its
+    # init scripts that listens on the Unix socket alone, and a socket check
+    # passes then, before the real server is up for the other containers.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "tuneloop", "-d", "tuneloop"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    # Like every service that keeps running: when Docker itself restarts, it
+    # starts this again. Without it, the rest come back to no database. That
+    # restart starts them all at once, not in `depends_on` order; the gateway
+    # and workers that come up before Postgres answers exit and start again.
+    restart: unless-stopped
+
+  # The gateway's migrations, which own `organizations` and everything the
+  # data plane reads; the control plane's come after. A one-shot, so a Docker
+  # restart leaves it exited: the schema is already in the volume.
+  migrate:
+    image: *router-image
+    entrypoint: ["router", "migrate"]
+    environment:
+      <<: *database
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  gateway:
+    image: *router-image
+    environment:
+      <<: [*database, *config-key]
+      ROUTER_BIND: 0.0.0.0:4318
+      ROUTER_BLOB_DIR: /data/blobs
+      ROUTER_SPOOL_DIR: /data/spool
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - blobs:/data/blobs
+      - spool:/data/spool
+    ports:
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Rebuilds sessions from the gateway's capture once they go quiet. Imports
+  # never need it; a study does, since grading reads each run's candidate
+  # session as rebuilt from what the gateway captured.
+  sessions:
+    image: *router-image
+    entrypoint: ["router", "sessions"]
+    environment:
+      <<: *database
+      ROUTER_BLOB_DIR: /data/blobs
+    volumes:
+      - blobs:/data/blobs
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  control-plane-migrate:
+    image: *control-plane-image
+    entrypoint: ["node", "apps/server/dist/migrate-cli.js"]
+    environment:
+      <<: *database
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  control-plane:
+    image: *control-plane-image
+    # Root, unlike the image's `node`: it writes imported repos into the blob
+    # folder, whose fan-out folders the gateway (root) may have made first.
+    user: "0"
+    environment:
+      <<: [*database, *config-key]
+      TUNELOOP_GATEWAY_URL: http://gateway:4318
+      # No CONTROL_PLANE_ORIGIN: with nothing in front rewriting Host, the
+      # request's own is right, so http://localhost:4400 and
+      # http://127.0.0.1:4400 both pass the CSRF check and both give the
+      # Import tab a command that reaches this machine.
+      # Plain http on localhost: a Secure cookie would never be sent.
+      CONTROL_PLANE_COOKIE_INSECURE: "1"
+      ROUTER_BLOB_DIR: /data/blobs
+      SANDBOX_PROVIDERS: docker
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - blobs:/data/blobs
+    ports:
+      - "127.0.0.1:4400:4400"
+    depends_on:
+      control-plane-migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+  # Sessions snapshotted, tasks drafted and frozen, and a study's picking and
+  # prep. Sandboxes are containers on this machine's daemon, through its socket.
+  # Up to four claims at once; how many of them hold a sandbox is the
+  # organization's "Sandboxes at once" (README, "Memory and disk").
+  mining:
+    image: *mining-image
+    command: ["snapshot", "--parallel", "4"]
+    environment:
+      <<: [*database, *config-key]
+      ROUTER_BLOB_DIR: /data/blobs
+      ROUTER_MIRROR_DIR: /var/lib/mirrors
+      TUNELOOP_GATEWAY_URL: http://gateway:4318
+    volumes:
+      - blobs:/data/blobs
+      - mirrors:/var/lib/mirrors
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      control-plane-migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+  # The cells of a study's runs, their grading and judging. A cell's sandbox
+  # has no network: its model and tool calls come back over the exec stream
+  # to this container, which sends them to the gateway. Up to four runs at
+  # once; how many it takes is the organization's "Sandboxes at once" and the
+  # study's "Parallel runs". On Docker, Sandboxes at once defaults to 1: two
+  # runs' builds at once swap an 8 GB machine (AL-292). See README, "Memory
+  # and disk".
+  replay:
+    image: *mining-image
+    command: ["replay", "--parallel", "4"]
+    environment:
+      <<: [*database, *config-key]
+      ROUTER_BLOB_DIR: /data/blobs
+      TUNELOOP_GATEWAY_URL: http://gateway:4318
+    volumes:
+      - blobs:/data/blobs
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      control-plane-migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres:
+  blobs:
+  spool:
+  mirrors:

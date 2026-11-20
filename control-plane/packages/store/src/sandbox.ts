@@ -39,13 +39,24 @@ export function offeredSandboxProviders(deployment: readonly DeploymentSandboxPr
 }
 
 /**
+ * Sandboxes at once when a setup names no count (`max_sandboxes`, which caps a
+ * session's prep and every study's runs together). Docker's run on one machine,
+ * often a laptop, where one Rust test build takes about 2.5 GB and two at once
+ * swap an 8 GB machine to a crawl (AL-292), so there they take turns. A cluster
+ * or a Modal workspace has room for more. Either way the organization can raise it.
+ */
+export const DEFAULT_MAX_SANDBOXES: Readonly<Record<SandboxProvider, number>> = { kubernetes: 4, docker: 1, modal: 4 }
+
+/**
  * The image sessions start from when an organization names none of its own:
- * `mining/sandbox-image`, published. Public, so that no organization needs
- * credentials to pull it. A deployment names another with
+ * `mining/sandbox-image`, published for linux/amd64 and linux/arm64
+ * (.github/workflows/images.yml). Public, so that no organization needs
+ * credentials to pull it. The same in the mining service (DEFAULT_BASE_IMAGE
+ * in worker.py); CI refuses the two apart. A deployment names another with
  * `SANDBOX_BASE_IMAGE`, here and to the mining service alike, and it too must
  * be public: a registry secret goes only with an organization's own image.
  */
-export const DEFAULT_BASE_IMAGE = 'ghcr.io/tuneloop/sandbox:1'
+export const DEFAULT_BASE_IMAGE = 'ghcr.io/tuneloop/sandbox:2'
 
 /** What the Session Replay tab shows of a setup. No secret is in it. */
 export interface SandboxSetup {

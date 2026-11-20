@@ -9,17 +9,25 @@ the studies' (docs/studies.md), each pass in turn:
   prep      a kept session prepped for its runs (`prep_one`): its session
             snapshot, made once against the organization's mirrors, kept from
             its GitHub App (`GitHub`), whose installation token git carries for
-            the contents it fetches; what its calls reached outside
-            (`outside.py`); `draft.draft` over its whole main thread; its
+            the contents it fetches, and from the repos its developers
+            imported (docs/local-session-import.md, piece 6); what its calls
+            reached outside (`outside.py`); `draft.draft` over its whole main
+            thread; its
             reference, replayed from the snapshot; and its decision list
   title     a kept session titled (`title_one`), for every page that shows it
+
+A prep waiting on another worker's session snapshot is handed back without
+spending an attempt, and a pass that did nothing else pauses `WAIT_S` before
+the next, as the replay worker's does: else it takes the same prep again at
+once, as fast as the database answers.
 
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key.
 
-Beside the claims, a thread syncs every installed organization's mirrors
-every `mirror_every_s` (`GitHub.keep_synced`), so a branch is recorded while
-GitHub still has it, not only when a snapshot happens to be made.
+Beside the claims, a thread syncs every organization's mirrors every
+`mirror_every_s` (`GitHub.keep_synced`), so a branch is recorded while GitHub
+still has it, and an imported repo is taken in, not only when a snapshot
+happens to be made.
 """
 
 from __future__ import annotations
@@ -27,11 +35,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
-from . import db, github, image, labels, outside, sandbox, snapshot, titles
+from . import db, github, image, labels, outside, recipe, recipe_job, sandbox, snapshot, titles
 from .blobs import Blobs
 from .draft import draft
 from .llm import Model, ModelError
@@ -39,6 +49,8 @@ from .mirror import Mirrors
 from .plan import anchored
 from .replay import stand_ins
 from .replay import task as replay_task
+from .replay.loop import WAIT_S, WAITING
+from .sandbox import SandboxUnavailable
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
 from .start import StartError, home_of, others, resolve
@@ -47,10 +59,11 @@ from .study import decisions as study_decisions
 from .study import pick as study_pick
 from .study import prep as study_prep
 
-# mining/sandbox-image, published, and public: an organization needs no
-# credentials to start from it. `SANDBOX_BASE_IMAGE` names another, as it does
+# mining/sandbox-image, published for linux/amd64 and linux/arm64, and public
+# (.github/workflows/images.yml): an organization needs no credentials to start
+# from it. `SANDBOX_BASE_IMAGE` names another, as it does
 # to the control plane, which shows it (DEFAULT_BASE_IMAGE in cp-store).
-DEFAULT_BASE_IMAGE = "ghcr.io/tuneloop/sandbox:1"
+DEFAULT_BASE_IMAGE = "ghcr.io/tuneloop/sandbox:2"
 
 
 @dataclass
@@ -75,55 +88,98 @@ class Settings:
         )
 
 
+# Tries at taking one imported repo's bundle into its mirror before it is given up on.
+BUNDLE_ATTEMPTS = 3
+
+
 @dataclass
 class GitHub:
-    """An organization's installation token and repo mirrors, from the App it
-    connected (`github.py`, `mirror.py`), shared by the worker's threads."""
+    """An organization's repo mirrors, shared by the worker's threads: the repos its GitHub App reaches
+    (`github.py`), with an installation token git carries for the contents it fetches, and the repos its developers
+    imported (`repo_bundles`, `mirror.Mirrors.intake`). An organization may have either, or both, in one mirror."""
 
     settings: Settings
     key: ConfigKey | None = None  # opens the App's sealed key
     http: github.Http = github.send  # GitHub's API
+    blobs: Blobs | None = None  # where imported repos' bundles are; none: no imports are taken
     _tokens: dict[str, github.Token] = field(default_factory=dict)
     _synced: dict[str, float] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
-    def _app(self, org: str) -> github.App:
+    def _app(self, org: str) -> github.App | None:
+        """The organization's App, or None while it has none installed."""
         with db.connect(self.settings.database_url) as conn:
+            if not github.installed_for(conn, org):
+                return None
             return github.app_for(conn, self.key, org, http=self.http)
 
-    def _token(self, org: str) -> github.Token:
+    def _token(self, org: str) -> github.Token | None:
         with self._lock:
             held = self._tokens.get(org)
             if held is None or not held.fresh(600):  # a fetch can take a while
-                held = self._tokens[org] = self._app(org).token()
+                app = self._app(org)
+                if app is None:
+                    return None
+                held = self._tokens[org] = app.token()
             return held
 
-    def token(self, org: str) -> str:
-        return self._token(org).token
+    def token(self, org: str) -> str | None:
+        """The installation token git carries to GitHub; None with no App installed."""
+        held = self._token(org)
+        return held.token if held else None
 
     def sync(self, org: str) -> None:
-        """Every repo the App reaches, cloned or fetched, at most every
-        `mirror_every_s`. A repo that won't clone is said and left out."""
+        """Every repo the App reaches, cloned or fetched, at most every `mirror_every_s` (a repo that won't clone
+        is said and left out), then every imported repo's bundles the mirrors haven't taken (`take_bundles`)."""
         with self._lock:
-            if time.time() - self._synced.get(org, 0) < self.settings.mirror_every_s:
-                return
-            token, app = self._token(org), self._app(org)
-            repos = app.repos(token)
-            pulls = lambda name, since: app.pulls(token, name, since)  # noqa: E731
-            for repo, error in Mirrors(self.settings.mirror_dir, org, token.token).sync(repos, pulls=pulls):
-                if error is not None:
-                    print(f"{org} {repo.full_name}: {error}", flush=True)
-            self._synced[org] = time.time()
+            if time.time() - self._synced.get(org, 0) >= self.settings.mirror_every_s:
+                app = self._app(org)
+                if app is not None:
+                    token = self._token(org)
+                    repos = app.repos(token)
+                    pulls = lambda name, since: app.pulls(token, name, since)  # noqa: E731
+                    for repo, error in Mirrors(self.settings.mirror_dir, org, token.token).sync(repos, pulls=pulls):
+                        if error is not None:
+                            print(f"{org} {repo.full_name}: {error}", flush=True)
+                self._synced[org] = time.time()
+            self.take_bundles(org)
+
+    def take_bundles(self, org: str) -> None:
+        """Each imported repo's bundles that its mirror hasn't taken (`Mirror.taken`), oldest first, so a mirror
+        lost since is made again from all of them. One that won't take is said and tried again at the next sync, up
+        to BUNDLE_ATTEMPTS; what comes after it in its repo waits until then, since it builds on it."""
+        if self.blobs is None:
+            return
+        with self._lock, db.connect(self.settings.database_url) as conn:
+            mirrors = Mirrors(self.settings.mirror_dir, org)
+            done: set[str] = set()  # repos whose next bundle didn't take this round
+            for b in db.repo_bundles(conn, org, BUNDLE_ATTEMPTS):
+                if b.repo in done or b.id in mirrors.at(b.repo).taken():
+                    continue
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = None
+                        if b.blob:
+                            path = Path(tmp) / "repo.bundle"
+                            self.blobs.save(b.blob, path)
+                        mirrors.intake(b.repo, path, b.machine_id, b.refs, b.shallow, b.default_branch, bundle_id=b.id)
+                except Exception as e:  # one bundle's failure is said, not the end of the others
+                    db.bundle_failed(conn, org, b.id, f"{type(e).__name__}: {e}")
+                    print(f"{org} {b.repo}: bundle {b.id} not taken: {type(e).__name__}: {e}"[:500], flush=True)
+                    done.add(b.repo)
+                    continue
+                db.bundle_taken(conn, org, b.id)
 
     def keep_synced(self, sleep=time.sleep) -> None:
-        """Each organization whose App is installed, synced every `mirror_every_s`, whether or not a snapshot is
-        being made: a sync records each branch under `mirror.SEEN` before its fetch prunes the ones GitHub deleted,
-        so a branch deleted after its merge is kept once any sync has seen it. One organization's failure, or the
-        database's, is said, and the next round tries again."""
+        """Each organization whose App is installed or that has imported a repo, synced every `mirror_every_s`,
+        whether or not a snapshot is being made: a sync records each branch under `mirror.SEEN` before its fetch
+        prunes the ones GitHub deleted, so a branch deleted after its merge is kept once any sync has seen it, and an
+        imported repo is in its mirror before a study asks for it. One organization's failure, or the database's,
+        is said, and the next round tries again."""
         while True:
             try:
                 with db.connect(self.settings.database_url) as conn:
-                    orgs = github.installed(conn)
+                    orgs = sorted({*github.installed(conn), *db.importing_orgs(conn)})
                 for org in orgs:
                     try:
                         self.sync(org)
@@ -141,15 +197,20 @@ def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
         modal_token_id=setup.modal_token_id,
         modal_token_secret=secret,
         modal_registry_secret=setup.modal_registry_secret,
+        base_image=setup.base_image,
     )
 
 
-def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str], others=(), started=None) -> str:
+def _session_key(
+    setup: db.Setup | None, base: str, start, tips: dict[str, str], others=(), started=None, scripts=None
+) -> str:
     """A session snapshot is the provider's own: another provider, or another
     Modal workspace, can't start it. The session's other repos (AL-223) are
     part of it too, each where its branches stood, and the worktrees of the
     start's (AL-230), each on its branch at its commit; with none, the key is
-    the one a snapshot of the start alone always had."""
+    the one a snapshot of the start alone always had. So is the start repo's
+    install script from its sandbox recipe (AL-289), whose image is then
+    `base`; with none, the key is as it was before recipes."""
     made_by = [setup.provider, setup.modal_token_id or ""] if setup else []
     parts = [made_by, base, start.repo, start.path, start.commit, sorted(tips.items()), image.RECIPE_VERSION]
     for o in others:
@@ -157,11 +218,13 @@ def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str],
             parts.append(["worktree", o.path, o.branch, o.commit])
         else:
             parts.append([o.repo, o.path, o.commit, sorted(image.tips_at(o.mirror, started).items())])
+    if scripts:
+        parts.append(["scripts", sorted(scripts.items())])
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
 
 
 def _session_snapshot(
-    conn, org_id, session_id, provider_name, provider, base, start, started, key, others=()
+    conn, org_id, session_id, provider_name, provider, base, start, started, key, others=(), scripts=None
 ) -> tuple[str, str | list[str] | None]:
     """The session's snapshot, made now if no one has: `("ok", ref)`;
     `("waiting", None)` while another worker makes it; `("failed", reasons)`
@@ -181,8 +244,11 @@ def _session_snapshot(
     t0 = time.time()
     try:
         ref, made = image.session_snapshot(
-            provider, base, start, started, labels={"tuneloop.dev/org": org_id}, others=list(others)
+            provider, base, start, started, labels={"tuneloop.dev/org": org_id}, others=list(others), scripts=scripts
         )
+    except SandboxUnavailable as e:  # the provider's failure, not the snapshot's (AL-291)
+        db.release_session_snapshot(conn, org_id, key, f"{type(e).__name__}: {e}"[:500])
+        raise
     except Exception as e:
         db.finish_session_snapshot(
             conn,
@@ -201,18 +267,34 @@ def _session_snapshot(
 def start_resolver(conn, github, settings: Settings) -> study_pick.Resolve:
     """Whether a session's start places in its organization's mirror
     (`start.resolve`), for picking: a touched session with no start can't be
-    run, so it isn't kept. Raises `StartError` with the reason."""
+    run, so it isn't kept. The repo it is in, which its study asks the recipe
+    agent for (AL-289); else raises `StartError` with the reason."""
 
-    def resolve_start(org_id: str, session_id: str) -> None:
+    def resolve_start(org_id: str, session_id: str) -> str:
         raw = db.document(conn, org_id, session_id)
         if raw is None:
             raise StartError("the session's document is gone")
         doc = Document(raw)
         started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None)
         github.sync(org_id)
-        resolve(doc, Mirrors(settings.mirror_dir, org_id, github.token(org_id)), started)
+        return resolve(doc, Mirrors(settings.mirror_dir, org_id, github.token(org_id)), started).repo
 
     return resolve_start
+
+
+def turn_counter(conn) -> study_pick.Count:
+    """A session's main-thread turns, from its document, as its prep reads them (`study_prep.candidate`): what
+    picking counts for a study that labels nothing, models alone against a one-model baseline. A session with no
+    document has none."""
+
+    def count(org_id: str, session_id: str) -> int:
+        raw = db.document(conn, org_id, session_id)
+        if raw is None:
+            return 0
+        doc = Document(raw)
+        return len(doc.turns(doc.asks(_openings(conn, org_id, doc))))
+
+    return count
 
 
 def prep_one(
@@ -246,6 +328,12 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         study_db.finish_prep(conn, job, status="failed", snapshot_key=None, sandbox=None, host=None, error=why[:500])
         return steps.failed(why)
 
+    def wait(e: SandboxUnavailable) -> str:
+        """The provider's failure, not the prep's (AL-291): handed back, to be made again from the start."""
+        why = f"{type(e).__name__}: {e}"[:500]
+        study_db.release_prep(conn, job, why)
+        return f"{name}: waiting ({why})"
+
     steps.step("snapshot")
     try:
         raw = db.document(conn, job.org_id, job.session_id)
@@ -274,8 +362,14 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         setup = db.setup(conn, job.org_id)
         provider = provider_of(setup, key)
         base = (setup.base_image if setup else None) or settings.base_image
+        # The start repo's own image and install script, from its sandbox recipe (AL-289), when one is built: the prep
+        # was claimed once its study's first step ended (`study_db.claim_prep`). The session's other repos install by
+        # the rules.
+        made_from = recipe.current(conn, job.org_id, start.repo, setup.provider, base)
+        scripts = {start.repo: made_from.install} if made_from else {}
+        base = made_from.image_ref if made_from else base
         tips = image.tips_at(start.mirror, started)
-        session_key = _session_key(setup, base, start, tips, elsewhere.checkouts, started)
+        session_key = _session_key(setup, base, start, tips, elsewhere.checkouts, started, scripts)
         try:
             made, ref = _session_snapshot(
                 conn,
@@ -288,12 +382,15 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
                 started,
                 session_key,
                 elsewhere.checkouts,
+                scripts,
             )
+        except SandboxUnavailable as e:
+            return wait(e)
         except Exception as e:
             return fail(f"its session's snapshot could not be made: {type(e).__name__}: {e}")
         if made == "waiting":
             study_db.release_prep(conn, job, "waiting for its session's snapshot, which another worker is making")
-            return f"{name}: waiting for its session's snapshot"
+            return f"{name}: waiting (another worker is making its session's snapshot)"
         if made == "failed":
             return fail(f"its session's snapshot could not be made: {'; '.join(ref)}")
 
@@ -356,6 +453,8 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         return fail(f"its replay did not finish: {e}")
     except (SpanError, ModelError) as e:
         return fail(str(e))
+    except SandboxUnavailable as e:
+        return wait(e)
     except Exception as e:
         return fail(f"{type(e).__name__}: {e}")
     steps.done()
@@ -442,8 +541,10 @@ def check_setups(
 
 
 def _openings(conn, org_id: str, doc: Document) -> set[str]:
+    """The requests that open a turn: the captured ones' rows say (`turn_kind`), and an imported document, which
+    has no rows, says itself (`turnKind`)."""
     ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
-    return db.openings(conn, org_id, ids)
+    return db.openings(conn, org_id, ids) | doc.declared_openings()
 
 
 def run(
@@ -455,7 +556,7 @@ def run(
     interval: float = 30.0,
     label: labels.Label | None = None,
 ) -> None:
-    github = GitHub(settings, key)
+    github = GitHub(settings, key, blobs=blobs)
     label = label or labels.router_labels(settings.router, settings.database_url)
 
     def loop() -> None:
@@ -465,22 +566,29 @@ def run(
             # Studies (docs/studies.md): sessions picked, then each kept one prepped for its runs and titled.
             st = study_db.claim_study(conn)
             if st is not None:
-                print(study_pick.pick_one(conn, st, label, start_resolver(conn, github, settings)), flush=True)
+                resolve, count = start_resolver(conn, github, settings), turn_counter(conn)
+                ask = lambda org_id, repos: recipe_job.for_study(conn, org_id, repos, settings.base_image)  # noqa: E731
+                print(study_pick.pick_one(conn, st, label, resolve, count, ask), flush=True)
             prepping = study_db.claim_prep(conn, study_prep.VERSION) if settings.gateway_url else None
+            waited = False
             if prepping is not None:
-                print(prep_one(conn, prepping, settings, github, blobs, key), flush=True)
+                line = prep_one(conn, prepping, settings, github, blobs, key)
+                print(line, flush=True)
+                waited = WAITING in line
             titling = study_db.claim_title(conn) if settings.gateway_url else None
             if titling is not None:
                 print(title_one(conn, titling, settings, key), flush=True)
-            if st is None and prepping is None and titling is None:
+            if st is None and (prepping is None or waited) and titling is None:
                 if once:
                     return
-                time.sleep(interval)
+                time.sleep(min(interval, WAIT_S) if waited else interval)
 
     threads = [threading.Thread(target=loop, daemon=True) for _ in range(parallel)]
     for t in threads:
         t.start()
     if not once:  # beside the claims, not one of them: a claim can hold its thread for hours
         threading.Thread(target=github.keep_synced, daemon=True, name="mirrors").start()
+        if settings.gateway_url:  # the recipe agent's model calls go through the gateway
+            recipe_job.thread(settings, github, key).start()
     for t in threads:
         t.join()

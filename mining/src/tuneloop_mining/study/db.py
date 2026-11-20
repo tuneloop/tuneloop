@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .. import db as mining_db
+from .. import recipe
 from ..replay import db as replay_db
 
 # The harnesses a session can run in: replay's.
@@ -41,6 +42,9 @@ class Study:
     baseline_model: str | None
     # Its candidate configs' drafts: what a turn is compared with the baseline on.
     candidates: list[str]
+    # Its candidate configs of one model each (a rule with no entries): every turn goes to that model, so none
+    # needs a draft to route it (docs/local-session-import.md, piece 9).
+    models: list[str]
     # How many to keep at random, besides the sessions it was given by hand (AL-258).
     sessions_wanted: int
     since: datetime | None
@@ -84,21 +88,19 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
     if not row:
         return None
     org_id, id, base, model, wanted, since, until, attempts, claimed_at = row
-    candidates = [
-        r[0]
-        for r in conn.execute(
-            "select distinct draft_id from study_configs where org_id = %s and study_id = %s "
-            "and role = 'candidate' and draft_id is not null order by draft_id",
-            (org_id, id),
-        ).fetchall()
-    ]
+    configs = conn.execute(
+        "select draft_id, model from study_configs where org_id = %s and study_id = %s and role = 'candidate'",
+        (org_id, id),
+    ).fetchall()
+    candidates = sorted({d for d, _ in configs if d is not None})
+    models = sorted({m for d, m in configs if d is None and m is not None})
     (every_turn,) = conn.execute(
         "select coalesce(bool_or(c.effort is distinct from b.effort), false) from study_configs c "
         "join study_configs b on b.org_id = c.org_id and b.study_id = c.study_id and b.role = 'baseline' "
         "where c.org_id = %s and c.study_id = %s and c.role = 'candidate'",
         (org_id, id),
     ).fetchone()
-    return Study(org_id, id, base, model, candidates, wanted, since, until, attempts, claimed_at, every_turn)
+    return Study(org_id, id, base, model, candidates, models, wanted, since, until, attempts, claimed_at, every_turn)
 
 
 def add_select_cost(conn, st: Study, spent_usd: float) -> None:
@@ -173,7 +175,7 @@ with held as (
      where org_id = %(org)s and id = %(id)s and claimed_at = %(claimed)s and status = 'selecting'
 )
 update study_sessions set kept = %(kept)s, dropped = %(dropped)s, dropped_detail = %(detail)s, turns = %(turns)s,
-       touched = %(touched)s, labelled_at = now()
+       touched = %(touched)s, repo = %(repo)s, labelled_at = now()
  where org_id = %(org)s and study_id = %(id)s and session_id = %(session)s and exists (select 1 from held)
 returning 1
 """
@@ -232,10 +234,12 @@ def record_session(
     touched: int,
     version: int,
     grade_version: int,
+    repo: str | None = None,
 ) -> bool:
     """What labelling a picked session found: kept, with a run queued per
-    config and its prep queued at this version, or dropped and why. False when
-    the lease had lapsed: nothing is written. A config some study already ran
+    config and its prep queued at this version, or dropped and why; `repo`, the
+    repo its start resolved in, which its prep waits on (`_CLAIM_PREP`). False
+    when the lease had lapsed: nothing is written. A config some study already ran
     the session under the same way, at this prep version and `grade_version`,
     reuses that run instead (`_QUEUE_RUNS`).
 
@@ -254,11 +258,48 @@ def record_session(
                 "detail": detail,
                 "turns": turns,
                 "touched": touched,
+                "repo": repo,
             },
         ).fetchone()
         if row is None:
             return False
         if kept:
+            conn.execute(
+                _QUEUE_RUNS,
+                {"org": st.org_id, "id": st.id, "session": session_id, "prep": version, "grade": grade_version},
+            )
+            conn.execute(_QUEUE_PREP, (st.org_id, session_id, version))
+    return True
+
+
+_MISSING = """
+select x.session_id
+  from study_sessions x
+ where x.org_id = %(org)s and x.study_id = %(id)s and x.kept
+   and exists (select 1 from study_configs c
+                where c.org_id = x.org_id and c.study_id = x.study_id
+                  and not exists (select 1 from study_runs r
+                                   where r.org_id = c.org_id and r.study_id = c.study_id
+                                     and r.session_id = x.session_id and r.config_id = c.id))
+ order by x.session_id
+"""
+
+
+def queue_missing(conn, st: Study, version: int, grade_version: int) -> bool:
+    """Queue every run a kept session lacks: a config added to the study since
+    the session was kept (AL-286) has none. Each as a keep queues them
+    (`_QUEUE_RUNS`), so a run some study made the same way is reused, and with
+    the session's prep queued at this version. False when the lease had
+    lapsed: nothing is written."""
+    with conn.transaction():
+        held = conn.execute(
+            "select 1 from studies where org_id = %s and id = %s and claimed_at = %s and status = 'selecting' "
+            "for update",
+            (st.org_id, st.id, st.claimed_at),
+        ).fetchone()
+        if held is None:
+            return False
+        for (session_id,) in conn.execute(_MISSING, {"org": st.org_id, "id": st.id}).fetchall():
             conn.execute(
                 _QUEUE_RUNS,
                 {"org": st.org_id, "id": st.id, "session": session_id, "prep": version, "grade": grade_version},
@@ -275,6 +316,18 @@ def kept_count(conn, st: Study, chosen: bool | None = None) -> int:
         "and (%s::boolean is null or chosen = %s::boolean)",
         (st.org_id, st.id, chosen, chosen),
     ).fetchone()[0]
+
+
+def unprepped_repos(conn, st: Study, version: int) -> list[str]:
+    """The repos the study's kept sessions start in whose prep at this version isn't made: what its first step asks
+    the recipe agent for (AL-289)."""
+    rows = conn.execute(
+        "select distinct x.repo from study_sessions x where x.org_id = %s and x.study_id = %s and x.kept "
+        "and x.repo is not null and not exists (select 1 from session_prep p where p.org_id = x.org_id "
+        "and p.session_id = x.session_id and p.version = %s and p.status = 'ok') order by x.repo",
+        (st.org_id, st.id, version),
+    ).fetchall()
+    return [r for (r,) in rows]
 
 
 def unpick(conn, st: Study) -> None:
@@ -367,6 +420,9 @@ with next as (
       join org_sandbox o on o.org_id = x.org_id
       cross join lateral (select x.org_id) as d(org_id)
      where x.kept and s.status in ('selecting', 'running')
+       and (x.repo is null or (s.status = 'running' and not """
+    + recipe.BUSY
+    + """))
        and not exists (select 1 from session_prep p
                         where p.org_id = x.org_id and p.session_id = x.session_id and p.version = %(version)s
                           and (p.status = 'ok' or p.attempts >= %(cap)s
@@ -378,10 +434,10 @@ with next as (
      order by min(s.created_at), x.session_id
      limit 1
 )
-insert into session_prep (org_id, session_id, version, status, claimed_at, attempts)
-select org_id, session_id, %(version)s, 'running', now(), 1 from next
+insert into session_prep (org_id, session_id, version, status, claimed_at, started_at, attempts)
+select org_id, session_id, %(version)s, 'running', now(), now(), 1 from next
 on conflict (org_id, session_id, version) do update
-    set status = 'running', claimed_at = now(), attempts = session_prep.attempts + 1, error = null
+    set status = 'running', claimed_at = now(), started_at = now(), attempts = session_prep.attempts + 1, error = null
     where session_prep.attempts < %(cap)s
       and (session_prep.status in ('queued', 'failed')
            or (session_prep.status = 'running' and session_prep.claimed_at <= now() - make_interval(secs => %(lease)s)))
@@ -394,7 +450,10 @@ def claim_prep(conn, version: int, lease_s: float = mining_db.LEASE_PREP_S, cap:
     """A kept session of a live study whose prep at this version is queued,
     or has no row (kept before 053), claimed: one prep for every study that
     runs the session. One claim at a time among those held to the sandbox cap
-    (`mining_db.claiming`)."""
+    (`mining_db.claiming`). A session kept with its repo (066) waits for its
+    study's pick to end, which asks for the study's repos (`recipe_job.for_study`),
+    then while its repo's recipe is being written or built (`recipe.BUSY`), so
+    its snapshot is made on the repo's image (AL-289)."""
     with mining_db.claiming(conn):
         row = conn.execute(
             _CLAIM_PREP,
@@ -585,7 +644,7 @@ with next as (
 )
 update study_runs c
    set status = 'running', claimed_at = now(), attempts = c.attempts + 1, started_at = coalesce(c.started_at, now()),
-       error = null, prep_version = %(version)s, grade_version = %(grade)s
+       error = null, prep_version = %(version)s, grade_version = %(grade)s, recent_calls = null
   from next
  where c.org_id = next.org_id and c.id = next.id
 returning c.org_id, c.id, c.study_id, c.session_id, c.config_id, c.harness, c.attempts
@@ -653,7 +712,7 @@ def finish_run(
         "update study_runs set status = %s, seconds = %s, stopped_reason = %s, error = %s, "
         "detail = coalesce(%s::jsonb, detail), blobs = coalesce(%s::jsonb, blobs), "
         "agent_cost_usd = %s, grade_cost_usd = %s, replay_cost_usd = %s, score = %s, verdict = %s, "
-        "checks = %s, finished_at = now(), claimed_at = null "
+        "checks = %s, finished_at = now(), claimed_at = null, recent_calls = null "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s returning 1",
         (
             status,
@@ -677,12 +736,15 @@ def finish_run(
 
 
 def note_progress(conn, run: Run, progress: dict) -> None:
-    """What the run is doing, for its pages (`cell.Progress`; AL-268), and when it was written. Nothing once the
-    claim is no longer this worker's: its run ended, or it lapsed and another worker holds it."""
+    """What the run is doing, for its pages (`cell.Progress`; AL-268), and when it was written. Its latest calls
+    (AL-297) go to a column of their own, which only the run's own page reads. Nothing once the claim is no longer
+    this worker's: its run ended, or it lapsed and another worker holds it."""
+    progress = dict(progress)
+    recent = progress.pop("recent_calls", None)
     conn.execute(
-        "update study_runs set progress = %s, progress_at = now() "
+        "update study_runs set progress = %s, recent_calls = %s, progress_at = now() "
         "where org_id = %s and id = %s and status = 'running' and attempts = %s",
-        (json.dumps(progress), run.org_id, run.id, run.attempts),
+        (json.dumps(progress), _json(recent), run.org_id, run.id, run.attempts),
     )
 
 
@@ -703,7 +765,9 @@ def close_studies(
 ) -> list[tuple[str, str, str]]:
     """Move studies along: a live study's kept session with no prep at this
     version has one queued, as a keep queues it (a newer version deployed
-    while the study runs); a queued prep no live study keeps is dropped, since
+    while the study runs), when it has runs still to make or no comparison
+    judged yet: one whose runs all ended and were judged needs none, as in a
+    study sessions were added to since (AL-286); a queued prep no live study keeps is dropped, since
     no claim takes it and it would stand in for the prep an ended study's runs
     read; a prep whose last attempt stopped without saying how it ended is
     failed, since no claim takes it again; a run whose session's prep failed
@@ -715,7 +779,12 @@ def close_studies(
         "insert into session_prep (org_id, session_id, version, status) "
         "select distinct x.org_id, x.session_id, %s, 'queued' from study_sessions x "
         "join studies s on s.org_id = x.org_id and s.id = x.study_id "
-        "where x.kept and s.status in ('selecting', 'running') on conflict do nothing",
+        "where x.kept and s.status in ('selecting', 'running') "
+        "and (exists (select 1 from study_runs r where r.org_id = x.org_id and r.study_id = x.study_id "
+        "             and r.session_id = x.session_id and r.status in ('queued', 'running')) "
+        "     or not exists (select 1 from study_comparisons j where j.org_id = x.org_id "
+        "                    and j.study_id = x.study_id and j.session_id = x.session_id and j.status = 'ok')) "
+        "on conflict do nothing",
         (version,),
     )
     conn.execute(
@@ -739,7 +808,7 @@ def close_studies(
         (version, prep_attempts),
     )
     conn.execute(
-        "update study_runs set status = 'error', finished_at = now(), claimed_at = null, "
+        "update study_runs set status = 'error', finished_at = now(), claimed_at = null, recent_calls = null, "
         "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "
         "where status = 'running' and claimed_at < now() - make_interval(secs => %s) and attempts >= %s",
         (replay_db.STUDY_RUN_LEASE_S, run_attempts),
@@ -751,6 +820,18 @@ def close_studies(
         "returning s.org_id, s.id, s.status"
     ).fetchall()
     return sorted(tuple(r) for r in rows)
+
+
+def note_versions(conn, prep_version: int, grade_version: int) -> None:
+    """The versions this service makes study runs at, for the control plane
+    (`mining_versions`, migration 063), which refuses configs for a study whose
+    runs were made at others (AL-286)."""
+    for name, version in (("study_prep", prep_version), ("study_grade", grade_version)):
+        conn.execute(
+            "insert into mining_versions (name, version) values (%s, %s) "
+            "on conflict (name) do update set version = excluded.version, written_at = now()",
+            (name, version),
+        )
 
 
 # ---- judging ----
@@ -897,7 +978,8 @@ with next as (
      for update of c skip locked
 )
 update study_comparisons c
-   set status = 'running', claimed_at = now(), attempts = c.attempts + 1, error = null
+   set status = 'running', claimed_at = now(), attempts = c.attempts + 1, started_at = coalesce(c.started_at, now()),
+       error = null
   from next
  where c.org_id = next.org_id and c.id = next.id
 returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, c.side_b, c.judge_model, c.attempts
@@ -964,7 +1046,7 @@ def finish_comparison(
 
 
 def release_comparison(conn, cmp: Comparison, why: str) -> None:
-    """Hand a claim back without spending an attempt: its session's harness layer is being made."""
+    """Hand a claim back without spending an attempt: its organization's harness image is being built."""
     conn.execute(
         "update study_comparisons set status = 'queued', claimed_at = null, attempts = greatest(attempts - 1, 0), "
         "error = %s where org_id = %s and id = %s and attempts = %s",

@@ -3,7 +3,7 @@
 the database; nothing here reads a credential). With Modal the stubs still run on this host, reached through the
 relay as a deployed worker reaches the gateway.
 
-  TR_TEST_IMAGE            the base image (default: ghcr.io/tuneloop/sandbox:1)
+  TR_TEST_IMAGE            the base image (default: the worker's, DEFAULT_BASE_IMAGE)
   TR_TEST_REGISTRY_SECRET  Modal: the Secret that pulls it, for a private registry
 """
 
@@ -17,9 +17,10 @@ import pytest
 from test_sandbox_fakes import docker_answers
 from tuneloop_mining.sandbox.docker import DockerProvider
 from tuneloop_mining.sandbox.modal import ModalProvider
+from tuneloop_mining.worker import DEFAULT_BASE_IMAGE
 
 NAME = os.environ.get("TR_TEST_PROVIDER", "docker")
-IMAGE = os.environ.get("TR_TEST_IMAGE", "ghcr.io/tuneloop/sandbox:1")
+IMAGE = os.environ.get("TR_TEST_IMAGE", DEFAULT_BASE_IMAGE)
 
 
 class CliModal(ModalProvider):

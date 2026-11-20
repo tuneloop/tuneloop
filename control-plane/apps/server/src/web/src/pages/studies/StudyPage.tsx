@@ -1,15 +1,18 @@
 /**
- * One study: what it is (its rule, baseline and range), how far it has got
+ * One study: what it is (its configs, baseline and range), how far it has got
  * (sessions picked of wanted, runs done, comparisons judged, spend against
  * the estimate), its results once rated (each candidate against the
  * baseline, quality against cost, the leaderboard), its configs, and the sessions it kept with their references' flags
  * and each config's run and score, marked when it reuses an earlier study's
  * run of the session. A session opens its page, and a run's cell its run's.
- * Read again while it is picking, running or judging.
+ * Read again while it is picking, running or judging. Sessions and configs can
+ * be added to it (AL-286) unless it was cancelled or failed; until it is rated
+ * again, its ratings are those from before.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { studies as studiesApi, type Study } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
+import { Button } from '@/components/ui/button'
 import { ConfirmButton } from '@/components/ui/confirm-button'
 import { cn } from '@/lib/utils'
 import { Leaderboard, QualityCost, pct, signed } from '../benchmarks/Judging'
@@ -34,12 +37,15 @@ import {
   PrepProgress,
   RunProgress,
   StudyStatusBadge,
+  StudyStepsList,
+  addable,
   flagName,
   live,
-  ruleText,
   runTone,
   shortModel,
 } from './parts'
+import { AddConfigs } from './AddConfigs'
+import { AddSessions } from './AddSessions'
 import { againstBaseline, studyView, type AgainstBaseline } from './results'
 
 const DROPPED: Record<string, string> = {
@@ -62,6 +68,7 @@ export function StudyPage({
   const [error, setError] = useState<Error | null>(null)
   const [cancelError, setCancelError] = useState<Error | null>(null)
   const [reload, setReload] = useState(0)
+  const [adding, setAdding] = useState<'sessions' | 'configs' | null>(null)
 
   useEffect(() => {
     let on = true
@@ -97,6 +104,12 @@ export function StudyPage({
     }
   }
 
+  /** Added to: it is picking again, so read it again, and go on polling. */
+  function added() {
+    setAdding(null)
+    setReload((n) => n + 1)
+  }
+
   const v = useMemo(() => (study ? studyView(study) : null), [study])
   if (!study || !v) {
     return error ? <Alert>{error.message}</Alert> : <div className="text-sm text-muted-fg">Loading…</div>
@@ -116,7 +129,7 @@ export function StudyPage({
           </>
         }
         facts={[
-          ruleText(study.rule),
+          plural(candidates.length, 'config'),
           study.baselineModel ? `baseline ${shortModel(study.baselineModel)}` : 'baseline: the base routing',
           // The range is the random picks' alone: a study of chosen sessions only has none to show.
           study.sessionsWanted > study.sessionsChosen ? rangeText(study.since, study.until) : 'chosen sessions only',
@@ -124,11 +137,25 @@ export function StudyPage({
           `created ${day(study.createdAt)}`,
         ]}
         actions={
-          live(study.status) ? (
-            <ConfirmButton idle="Cancel study" armed="Cancel it?" onConfirm={() => void cancel()} danger />
-          ) : null
+          <>
+            {addable(study.status) ? (
+              <>
+                <Button size="sm" variant="outline" onClick={() => setAdding('sessions')}>
+                  + Add sessions
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setAdding('configs')}>
+                  + Add configs
+                </Button>
+              </>
+            ) : null}
+            {live(study.status) ? (
+              <ConfirmButton idle="Cancel study" armed="Cancel it?" onConfirm={() => void cancel()} danger />
+            ) : null}
+          </>
         }
       />
+      {adding === 'sessions' ? <AddSessions study={study} onClose={() => setAdding(null)} onAdded={added} /> : null}
+      {adding === 'configs' ? <AddConfigs study={study} onClose={() => setAdding(null)} onAdded={added} /> : null}
       {cancelError ? <Alert>{cancelError.message}</Alert> : null}
       {study.error ? <Alert>{study.error}</Alert> : null}
       {study.shortReason ? (
@@ -175,14 +202,24 @@ export function StudyPage({
                   : 'once its runs end'
           }
         />
-        <Fact label="Labelling" value={money(study.selectCostUsd)} sub="picking its sessions" />
+        {/* A study with no draft (models alone, against one model) routes nothing, so it labels nothing. */}
+        {study.configs.some((c) => c.draftId) ? (
+          <Fact label="Labelling" value={money(study.selectCostUsd)} sub="picking its sessions" />
+        ) : (
+          <Fact label="Labelling" value="—" sub="none: each config is one model" />
+        )}
       </div>
 
       {rated || study.results.stats.length ? (
         <>
           <Section
             title="Against the baseline"
-            sub={rated ? 'combined rating, the baseline at 1000, with the 90% interval' : 'not rated yet'}
+            sub={
+              rated
+                ? // Rated before sessions or configs were added: rated again once they have run.
+                  `combined rating, the baseline at 1000, with the 90% interval${live(study.status) ? ' · from before what was just added' : ''}`
+                : 'not rated yet'
+            }
           >
             <Against rows={againstBaseline(study)} />
           </Section>
@@ -218,6 +255,10 @@ export function StudyPage({
             </tbody>
           </table>
         </TableCard>
+      </Section>
+
+      <Section title="Steps" sub="in order · a one-time step is skipped once it’s done on this machine">
+        <StudyStepsList steps={study.steps} />
       </Section>
 
       <Section

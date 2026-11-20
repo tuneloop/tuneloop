@@ -90,6 +90,8 @@ function publicKey(key: GatewayKey, now: number): Record<string, unknown> {
   return {
     id: key.id,
     name: key.name,
+    // `import`: a token that uploads local sessions (`routes/ingest.ts`) and that the gateway refuses.
+    kind: key.kind,
     prefix: key.prefix,
     createdAt: key.createdAt,
     expiresAt: key.expiresAt,

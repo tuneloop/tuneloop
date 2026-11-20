@@ -12,7 +12,7 @@
  * the organization's own studies are seen.
  */
 import { gzipSync } from 'node:zlib'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { publishSnapshot } from '@tuneloop/cp-store'
 import {
   as,
@@ -138,9 +138,9 @@ async function connectGithub(orgId: string) {
   )
 }
 
-async function setUp(who: Session, compiled: Record<string, unknown> = COMPILED) {
+async function setUp(who: Session, compiled: Record<string, unknown> = COMPILED, github = true) {
   await publishSnapshot(h.db, { orgId: who.orgId, compiled, publishedBy: who.userId, label: null })
-  await connectGithub(who.orgId)
+  if (github) await connectGithub(who.orgId)
   const saved = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
@@ -250,14 +250,27 @@ describe('what a study can be made with', () => {
     expect(body.limits).toEqual({ configs: 8, runs: 1000 })
   })
 
-  it('says what is missing when the organization cannot run one', async () => {
+  it('says what is missing to route by signals, apart from what every study needs', async () => {
     const res = await options(unclassified)
     expect(res.statusCode).toBe(200)
-    expect(res.json().unready).toMatch(/classifier/)
+    expect(res.json()).toMatchObject({ unready: null, unreadySignals: expect.stringMatching(/classifier/) })
+    expect((await options(owner)).json().unreadySignals).toBeNull()
   })
 
   it('is for owners and admins', async () => {
     expect((await options(member)).statusCode).toBe(403)
+  })
+
+  it('needs its repos from a GitHub App or an import, either one', async () => {
+    const importer = await signup(h.app, { email: 'owner@importer-studies.test', orgName: 'Importer Co' })
+    await setUp(importer, COMPILED, false)
+    expect((await options(importer)).json().unready).toMatch(/Import tab.*GitHub App/)
+    await h.db.run(
+      `INSERT INTO repo_bundles (org_id, id, user_id, key_id, machine_id, repo, refs)
+       VALUES ($1, 'rb_1', $2, 'k', 'ee55ee55ee55', 'acme/app', '{}')`,
+      [importer.orgId, importer.userId],
+    )
+    expect((await options(importer)).json().unready).toBeNull()
   })
 })
 
@@ -340,12 +353,12 @@ describe('creating a study', () => {
     expect(new Set(study.configs.slice(1).map((c: any) => c.draftId)).size).toBe(2)
   })
 
-  it('sends every turn no entry matches to Everything else’s model, with nothing behind it', async () => {
+  it('runs Everything else alone as its one model, with no draft and nothing behind it', async () => {
     const res = await create(owner, { ...PLANNING, rule: { rules: [], default: [SONNET] } })
     expect(res.statusCode).toBe(201)
-    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
-    expect(sent[1]).toMatchObject({ default: [SONNET], rules: [] })
-    expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
+    expect(h.validator.seen).toHaveLength(1) // the base routing's draft alone
+    const config = res.json().study.configs[1]
+    expect([config.label, config.model, config.draftId, config.servedAs]).toEqual([SONNET, SONNET, null, SONNET])
   })
 
   it('takes an entry for all signals as Everything else, with none of its own (AL-253)', async () => {
@@ -354,9 +367,8 @@ describe('creating a study', () => {
       rule: { rules: [{ match: {}, candidates: [SONNET] }], default: null },
     })
     expect(res.statusCode).toBe(201)
-    const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
-    expect(sent[1]).toMatchObject({ default: [SONNET], rules: [] })
-    expect(res.json().study.configs[1].label).toBe(`default: ${SONNET}`)
+    expect(h.validator.seen).toHaveLength(1)
+    expect(res.json().study.configs[1]).toMatchObject({ label: SONNET, model: SONNET, draftId: null })
   })
 
   it('is for owners and admins', async () => {
@@ -492,6 +504,104 @@ describe('effort (AL-270)', () => {
     expect((await create(owner, { ...PLANNING, effort: { baseline: 'ultra' } })).statusCode).toBe(400)
     expect((await create(owner, { ...PLANNING, effort: { candidates: 'none' } })).statusCode).toBe(400)
     expect(await count('studies', owner.orgId)).toBe(before)
+  })
+})
+
+describe('a study of models alone (docs/local-session-import.md, piece 9)', () => {
+  // Providers published, and nothing else: no signals, no classifier, no routing. An organization that imported
+  // its sessions and has never routed a request.
+  let plain: Session
+  const MODELS = {
+    label: 'sonnet or haiku for whole sessions?',
+    rule: { rules: [], default: [SONNET, HAIKU] },
+    baseline: { model: OPUS },
+    sessions: 2,
+  }
+  const identities = async (orgId: string, id: string) =>
+    (
+      await h.db.all<{ identity: string }>(
+        `SELECT identity FROM study_configs WHERE org_id = $1 AND study_id = $2 ORDER BY position`,
+        [orgId, id],
+      )
+    ).map((r) => r.identity)
+
+  beforeAll(async () => {
+    plain = await signup(h.app, { email: 'owner@plain-studies.test', orgName: 'Plain Co' })
+    await setUp(plain, { providers: COMPILED.providers })
+  })
+
+  it('can be made with no routing or classifier, which only routing by signals needs', async () => {
+    const body = (await options(plain)).json()
+    expect(body.unready).toBeNull()
+    expect(body.unreadySignals).toMatch(/does not route/)
+    expect(body.base).toBeNull()
+    expect(body.models).toEqual([HAIKU, OPUS, SONNET])
+  })
+
+  it('runs each model it tries as that model, as a one-model baseline runs: no draft, and no validator', async () => {
+    h.validator.unavailable = true
+    const res = await create(plain, MODELS)
+    expect(res.statusCode).toBe(201)
+    const { study } = res.json()
+    expect(study.configs.map((c: any) => [c.role, c.label, c.model, c.draftId, c.servedAs])).toEqual([
+      ['baseline', OPUS, OPUS, null, OPUS],
+      ['candidate', SONNET, SONNET, null, SONNET],
+      ['candidate', HAIKU, HAIKU, null, HAIKU],
+    ])
+    expect(study.configs[1].choice).toEqual({ rules: [], default: SONNET })
+    expect(h.validator.seen).toHaveLength(0)
+    expect(await count('routing_drafts', plain.orgId)).toBe(0)
+    // The same model, whichever study runs it and in which role: another study's run of a session is reused.
+    expect(await identities(plain.orgId, study.id)).toEqual([`model:${OPUS}`, `model:${SONNET}`, `model:${HAIKU}`])
+  })
+
+  it("leaves out the baseline's own model, and refuses a study that tries only that", async () => {
+    const res = await create(plain, { ...MODELS, rule: { rules: [], default: [OPUS, SONNET] } })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().study.configs.map((c: any) => c.label)).toEqual([OPUS, SONNET])
+    const before = await count('studies', plain.orgId)
+    const alone = await create(plain, { ...MODELS, rule: { rules: [], default: [OPUS] } })
+    expect(alone.statusCode).toBe(400)
+    expect(alone.json().error).toMatch(/baseline/)
+    expect(await count('studies', plain.orgId)).toBe(before)
+  })
+
+  it("keeps the baseline's own model when the candidates run at another effort (AL-270)", async () => {
+    const res = await create(plain, {
+      ...MODELS,
+      rule: { rules: [], default: [OPUS, SONNET] },
+      effort: { baseline: 'high', candidates: 'max' },
+    })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().study.configs.map((c: any) => [c.label, c.model, c.effort])).toEqual([
+      [`${OPUS} · effort high`, OPUS, 'high'],
+      [`${OPUS} · effort max`, OPUS, 'max'],
+      [`${SONNET} · effort max`, SONNET, 'max'],
+    ])
+  })
+
+  it('needs a routing and a classifier to route by signals, or to run the current routing', async () => {
+    const before = await count('studies', plain.orgId)
+    const entries = await create(plain, {
+      ...MODELS,
+      rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: [OPUS] },
+    })
+    expect(entries.statusCode).toBe(409)
+    expect(entries.json().error).toMatch(/does not route/)
+    const current = await create(plain, { ...MODELS, baseline: { routing: true } })
+    expect(current.statusCode).toBe(409)
+    expect(await count('studies', plain.orgId)).toBe(before)
+  })
+
+  it('runs the current routing, as its baseline, as a draft, and each model it tries as itself', async () => {
+    const res = await create(owner, { ...MODELS, baseline: { routing: true } })
+    expect(res.statusCode).toBe(201)
+    expect(h.validator.seen).toHaveLength(1)
+    expect(res.json().study.configs.map((c: any) => [c.role, c.label, c.model])).toEqual([
+      ['baseline', 'Base routing', null],
+      ['candidate', SONNET, SONNET],
+      ['candidate', HAIKU, HAIKU],
+    ])
   })
 })
 
@@ -666,6 +776,8 @@ describe('reading studies', () => {
     expect(row).toMatchObject({
       label: 'to read',
       configs: 3,
+      // What it tries, config by config, not its rule.
+      tries: [`coding:plan: ${SONNET} · default: ${OPUS}`, `coding:plan: ${HAIKU} · default: ${OPUS}`],
       sessionsKept: 1,
       sessionsWanted: 5,
       runs: 2,
@@ -875,6 +987,7 @@ describe('a study run', () => {
         messages: 7,
         calls: 42,
         lastCallAt: new Date(1790000000500).toISOString(),
+        modelCalls: null,
         answers: 5,
         since: new Date(1789996000000).toISOString(),
         at: '2026-11-16T12:00:00.000Z',
@@ -889,6 +1002,97 @@ describe('a study run', () => {
       await h.db.run(
         `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'queued' ELSE status END, progress = null,
                 progress_at = null
+          WHERE org_id = $1 AND study_id = $2`,
+        [owner.orgId, study.id],
+      )
+    }
+  })
+
+  it("lists a running run's latest model calls on its own page alone (AL-297)", async () => {
+    // What the worker writes beside its progress (`cell.Progress`, `study/db.py` `note_progress`).
+    const recent = [
+      {
+        at: 1790000000.5,
+        ended: 1790000012,
+        message: 2,
+        status: 200,
+        tools: [
+          { name: 'Edit', input: 'mining/rules.py' },
+          { name: 'Bash', input: null },
+        ],
+        output_tokens: 87,
+      },
+      { at: 1790000013, ended: 1790000013.25, message: 2, status: 429 },
+      { at: 1790000020, ended: 1790000021, message: 2, status: 200, error: 'Overloaded', text: 'Looking.' },
+      { at: 1790000030, grader: true, status: 200 },
+    ]
+    await h.db.run(
+      `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'running' ELSE status END,
+              progress = '{"phase": "grader", "model_calls": 140}', progress_at = '2026-11-16T12:00:00Z', recent_calls = $3
+        WHERE org_id = $1 AND study_id = $2`,
+      [owner.orgId, study.id, JSON.stringify(recent)],
+    )
+    try {
+      const t = (s: number) => new Date(s * 1000).toISOString()
+      const { run } = (await as(h.app, owner, { method: 'GET', url: runUrl('srun_queued') })).json()
+      expect(run.progress.modelCalls).toBe(140)
+      expect(run.recentCalls).toEqual([
+        {
+          at: t(1790000000.5),
+          ended: t(1790000012),
+          message: 2,
+          grader: false,
+          status: 200,
+          error: null,
+          tools: [
+            { name: 'Edit', input: 'mining/rules.py' },
+            { name: 'Bash', input: null },
+          ],
+          text: null,
+          outputTokens: 87,
+        },
+        {
+          at: t(1790000013),
+          ended: t(1790000013.25),
+          message: 2,
+          grader: false,
+          status: 429,
+          error: null,
+          tools: [],
+          text: null,
+          outputTokens: null,
+        },
+        {
+          at: t(1790000020),
+          ended: t(1790000021),
+          message: 2,
+          grader: false,
+          status: 200,
+          error: 'Overloaded',
+          tools: [],
+          text: 'Looking.',
+          outputTokens: null,
+        },
+        {
+          at: t(1790000030),
+          ended: null,
+          message: null,
+          grader: true,
+          status: 200,
+          error: null,
+          tools: [],
+          text: null,
+          outputTokens: null,
+        },
+      ])
+      const study_ = (await read(owner, study.id)).json().study
+      expect(JSON.stringify(study_), "the study's page never carries them").not.toContain('mining/rules.py')
+      const ended = (await as(h.app, owner, { method: 'GET', url: runUrl('srun_open') })).json().run
+      expect(ended.recentCalls, 'an ended run shows its transcript instead').toBeNull()
+    } finally {
+      await h.db.run(
+        `UPDATE study_runs SET status = CASE id WHEN 'srun_queued' THEN 'queued' ELSE status END, progress = null,
+                progress_at = null, recent_calls = null
           WHERE org_id = $1 AND study_id = $2`,
         [owner.orgId, study.id],
       )
@@ -1100,6 +1304,390 @@ describe("a kept session's reference", () => {
       expect((await as(h.app, member, { method: 'GET', url })).statusCode).toBe(403)
     }
     expect(blobs.asked.length).toBe(asked)
+  })
+})
+
+describe("a study's steps, in order, with when each ran (AL-295)", () => {
+  let id: string
+  let configs: Array<{ id: string }>
+  const stepsOf = async () => (await read(owner, id)).json().study.steps
+  const brief = async () => (await stepsOf()).steps.map((s: any) => `${s.kind}:${s.state}`)
+  const step = async (kind: string, n = 0) => (await stepsOf()).steps.filter((s: any) => s.kind === kind)[n]
+  const ago = (s: number) => `now() - interval '${s} seconds'`
+  const later = (s: number) => `now() + interval '${s} seconds'`
+
+  beforeAll(async () => {
+    await h.db.run(`UPDATE org_sandbox SET provider = 'docker' WHERE org_id = $1`, [owner.orgId])
+  })
+  afterAll(async () => {
+    await h.db.run(`UPDATE org_sandbox SET provider = 'kubernetes' WHERE org_id = $1`, [owner.orgId])
+  })
+
+  beforeEach(async () => {
+    const made = (await create(owner, { ...PLANNING, label: 'stepped' })).json().study
+    ;({ id, configs } = made)
+    await h.db.run(
+      `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at, repo)
+       VALUES ($1, $2, 's-step-1', true, 5, 2, now(), 'acme/app'), ($1, $2, 's-step-2', true, 5, 2, now(), 'acme/app')`,
+      [owner.orgId, id],
+    )
+  })
+
+  afterEach(async () => {
+    for (const table of ['recipe_requests', 'sandbox_recipes', 'harness_images']) {
+      await h.db.run(`DELETE FROM ${table} WHERE org_id = $1`, [owner.orgId])
+    }
+    await h.db.run(`DELETE FROM session_prep WHERE org_id = $1 AND session_id LIKE 's-step-%'`, [owner.orgId])
+    await h.db.run(`DELETE FROM study_runs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, id])
+  })
+
+  /** The rows the mining service leaves (migration 067), each made `at` (an SQL time). */
+  const harnessImage = (status: string, at: string, how = 'pull') =>
+    h.db.run(
+      `INSERT INTO harness_images (org_id, provider, bundle, status, how, started_at, finished_at, created_at)
+       VALUES ($1, 'docker', 'b1', $2, $3, ${at}, CASE WHEN $2 = 'running' THEN null ELSE ${at} END, ${at})`,
+      [owner.orgId, status, how],
+    )
+  const request = (fields: { status: string; at: string; round?: number; steps?: object }) =>
+    h.db.run(
+      `INSERT INTO recipe_requests (org_id, reason, repos, round, status, steps, created_at, finished_at)
+       VALUES ($1, $2, '["acme/app"]', $3, $4, $5, ${fields.at},
+               CASE WHEN $4 IN ('done', 'failed') THEN ${fields.at} END)`,
+      [
+        owner.orgId,
+        (fields.round ?? 1) > 1 ? 'failed' : 'study',
+        fields.round ?? 1,
+        fields.status,
+        JSON.stringify(fields.steps ?? {}),
+      ],
+    )
+  const version = (v: number, status: string, at: string) =>
+    h.db.run(
+      `INSERT INTO sandbox_recipes (org_id, repo, version, dockerfile, install, read_at, written_by, round, provider,
+                                    base_image, status, created_at, started_at, finished_at)
+       VALUES ($1, 'acme/app', $2, 'ARG BASE', '', $3, 'agent', $2, 'docker', 'base:1', $4, ${at},
+               CASE WHEN $4 <> 'queued' THEN ${at} END, CASE WHEN $4 IN ('ready', 'failed') THEN ${at} END)`,
+      [owner.orgId, v, 'a'.repeat(40), status],
+    )
+  const prep = (session: string, status: string, at: string) =>
+    h.db.run(
+      `INSERT INTO session_prep (org_id, session_id, version, status, started_at, finished_at)
+       VALUES ($1, $2, 9, $3, ${at}, CASE WHEN $3 IN ('ok', 'failed') THEN ${at} END)
+       ON CONFLICT (org_id, session_id, version) DO UPDATE SET status = excluded.status,
+         started_at = excluded.started_at, finished_at = excluded.finished_at`,
+      [owner.orgId, session, status],
+    )
+  const now = async () => new Date((await h.db.get<{ t: Date }>(`SELECT now() AS t`))!.t).toISOString()
+  const T = new Date().toISOString()
+
+  it('walks a first study on a new machine through each step, each timed once it has begun', async () => {
+    expect(await brief(), 'nothing asked for its repo yet').toEqual([
+      'harness:waiting',
+      'prep:waiting',
+      'runs:waiting',
+      'judging:waiting',
+    ])
+    expect(await step('harness')).toMatchObject({ how: 'pull', since: null })
+
+    await harnessImage('running', later(1))
+    expect(await step('harness')).toMatchObject({ state: 'running', since: expect.any(String), until: null })
+    await h.db.run(`UPDATE harness_images SET status = 'ok', finished_at = ${later(120)} WHERE org_id = $1`, [
+      owner.orgId,
+    ])
+    const harness = await step('harness')
+    expect(Date.parse(harness.until) - Date.parse(harness.since)).toBeGreaterThanOrEqual(118_000)
+
+    await request({ status: 'queued', at: later(2) })
+    expect(await brief(), 'the build the recipe will be for, to come').toEqual([
+      'harness:done',
+      'base:waiting',
+      'tools:waiting',
+      'build:waiting',
+      'prep:waiting',
+      'runs:waiting',
+      'judging:waiting',
+    ])
+    expect(await step('build')).toMatchObject({ repos: ['acme/app'], round: 1, since: null, until: null })
+    const t = await now()
+    await h.db.run(`UPDATE recipe_requests SET status = 'running', steps = $2 WHERE org_id = $1`, [
+      owner.orgId,
+      JSON.stringify({ base: { since: t } }),
+    ])
+    expect((await brief()).slice(1, 3), 'downloading the base image').toEqual(['base:running', 'tools:waiting'])
+    await h.db.run(`UPDATE recipe_requests SET steps = $2 WHERE org_id = $1`, [
+      owner.orgId,
+      JSON.stringify({ base: { since: t, until: t, pulled: true }, agent: { since: t } }),
+    ])
+    expect((await brief()).slice(1, 4)).toEqual(['base:done', 'tools:running', 'build:waiting'])
+    expect(await step('tools')).toMatchObject({ repos: ['acme/app'], round: 1, since: t, until: null })
+
+    // Its version, read before the request it ends with: the build it stood for, not a second one.
+    await version(1, 'running', later(3))
+    expect((await brief()).slice(2, 5)).toEqual(['tools:running', 'build:running', 'prep:waiting'])
+    await h.db.run(`UPDATE recipe_requests SET status = 'done', finished_at = now() WHERE org_id = $1`, [owner.orgId])
+    expect((await brief()).slice(2, 5)).toEqual(['tools:done', 'build:running', 'prep:waiting'])
+    await h.db.run(`UPDATE sandbox_recipes SET status = 'ready', finished_at = ${later(60)} WHERE org_id = $1`, [
+      owner.orgId,
+    ])
+    expect(await step('build')).toMatchObject({ state: 'done', repos: ['acme/app'], since: expect.any(String) })
+
+    await prep('s-step-1', 'running', later(61))
+    expect(await step('prep')).toMatchObject({ state: 'running', sessions: 2, done: 0, until: null })
+    await prep('s-step-1', 'ok', later(70))
+    await prep('s-step-2', 'ok', later(80))
+    expect(await step('prep')).toMatchObject({ state: 'done', sessions: 2, done: 2, before: 0 })
+
+    await h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, started_at)
+       VALUES ($1, 'srun_step_1', $2, 's-step-1', $3, 'claude-code', 'running', ${later(81)}),
+              ($1, 'srun_step_2', $2, 's-step-2', $3, 'claude-code', 'queued', null)`,
+      [owner.orgId, id, configs[0]!.id],
+    )
+    expect(await step('runs')).toMatchObject({ state: 'running', runs: 2, done: 0, configs: configs.length })
+    await h.db.run(`UPDATE study_runs SET status = 'ok', finished_at = ${later(90)} WHERE study_id = $1`, [id])
+    expect(await brief()).toEqual([
+      'harness:done',
+      'base:done',
+      'tools:done',
+      'build:done',
+      'prep:done',
+      'runs:done',
+      'judging:waiting',
+    ])
+    expect((await stepsOf()).defaultImage).toEqual([])
+  })
+
+  it('shows a recipe that adds nothing to the base image as a build skipped, and where a harness image is (AL-299)', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: later(1) })
+    await version(1, 'ready', later(2))
+    await h.db.run(`UPDATE sandbox_recipes SET image_ref = base_image WHERE org_id = $1`, [owner.orgId])
+    expect(await step('build'), 'its image is the base itself').toMatchObject({ state: 'skipped', unbuilt: true })
+    expect(await step('harness')).toMatchObject({ state: 'skipped', provider: 'docker' })
+
+    await h.db.run(`UPDATE sandbox_recipes SET image_ref = 'tuneloop-repo-image:1' WHERE org_id = $1`, [owner.orgId])
+    expect(await step('build'), 'built').toMatchObject({ state: 'done', unbuilt: false })
+
+    const was = await h.db.get<{ id: string | null; secret: unknown }>(
+      `SELECT modal_token_id AS id, modal_token_secret AS secret FROM org_sandbox WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    await h.db.run(
+      `UPDATE org_sandbox SET provider = 'modal', modal_token_id = 'ak-test', modal_token_secret = '{}'
+        WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    try {
+      await h.db.run(
+        `INSERT INTO harness_images (org_id, provider, bundle, status, how, started_at, finished_at, created_at)
+         VALUES ($1, 'modal', 'b1', 'ok', 'build', ${ago(86400)}, ${ago(86400)}, ${ago(86400)})`,
+        [owner.orgId],
+      )
+      expect(await step('harness'), 'in the Modal workspace').toMatchObject({
+        state: 'skipped',
+        how: 'build',
+        provider: 'modal',
+      })
+    } finally {
+      await h.db.run(
+        `UPDATE org_sandbox SET provider = 'docker', modal_token_id = $2, modal_token_secret = $3 WHERE org_id = $1`,
+        [owner.orgId, was!.id, was!.secret === null ? null : JSON.stringify(was!.secret)],
+      )
+    }
+  })
+
+  it('skips, for a later study, what an earlier one made: a second study on the same repo goes to its preps', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: ago(86400), steps: { base: { since: T, until: T, pulled: true } } })
+    await version(1, 'ready', ago(86000))
+    expect(await brief()).toEqual([
+      'harness:skipped',
+      'base:skipped',
+      'tools:skipped',
+      'build:skipped',
+      'prep:waiting',
+      'runs:waiting',
+      'judging:waiting',
+    ])
+    await prep('s-step-1', 'ok', ago(3600))
+    await prep('s-step-2', 'ok', ago(3600))
+    expect(await step('prep'), 'prepared for another study').toMatchObject({ state: 'skipped', before: 2 })
+  })
+
+  it('shows a build that failed, the agent asked again, and a repo never built using the base image', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: later(1), steps: { base: { since: T, until: T, pulled: false } } })
+    await version(1, 'failed', later(2))
+    await request({ status: 'running', at: later(3), round: 2, steps: { agent: { since: await now() } } })
+    expect(await brief()).toEqual([
+      'harness:skipped',
+      'base:skipped',
+      'tools:done',
+      'build:failed',
+      'tools:running',
+      'build:waiting',
+      'prep:waiting',
+      'runs:waiting',
+      'judging:waiting',
+    ])
+    expect(await step('build', 1)).toMatchObject({ round: 2, since: null })
+    expect(await step('tools', 1)).toMatchObject({ round: 2 })
+    expect((await stepsOf()).defaultImage, 'still being written').toEqual([])
+    await h.db.run(`UPDATE recipe_requests SET status = 'done', finished_at = now() WHERE round = 2 AND org_id = $1`, [
+      owner.orgId,
+    ])
+    await version(2, 'failed', later(4))
+    expect((await brief()).slice(4, 6)).toEqual(['tools:done', 'build:failed'])
+    expect((await step('build', 1)).round).toBe(2)
+    expect((await stepsOf()).defaultImage).toEqual(['acme/app'])
+  })
+
+  it('leaves out what was asked for its repo once its preps had begun: none of them waited on it', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: later(1), steps: { base: { since: T, until: T, pulled: true } } })
+    await version(1, 'ready', later(2))
+    await prep('s-step-1', 'running', later(3))
+    await h.db.run(
+      `INSERT INTO recipe_requests (org_id, reason, repos, status, created_at)
+       VALUES ($1, 'asked', '["acme/app"]', 'running', ${later(4)})`,
+      [owner.orgId],
+    )
+    expect(await brief()).toEqual([
+      'harness:skipped',
+      'base:done',
+      'tools:done',
+      'build:done',
+      'prep:running',
+      'runs:waiting',
+      'judging:waiting',
+    ])
+  })
+
+  it('has a Modal organization build its harness image, with no base image to download', async () => {
+    await h.db.run(
+      `UPDATE org_sandbox SET provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}' WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    try {
+      await request({ status: 'running', at: later(1), steps: { agent: { since: await now() } } })
+      expect(await brief()).toEqual([
+        'harness:waiting',
+        'tools:running',
+        'build:waiting',
+        'prep:waiting',
+        'runs:waiting',
+        'judging:waiting',
+      ])
+      expect(await step('harness')).toMatchObject({ how: 'build' })
+    } finally {
+      await h.db.run(
+        `UPDATE org_sandbox SET provider = 'docker', modal_token_id = null, modal_token_secret = null WHERE org_id = $1`,
+        [owner.orgId],
+      )
+    }
+  })
+
+  /** A graded run of a study's session, `ok` as the judge reads them; `reuses` makes it the study's keep of another. */
+  const graded = (run: string, study: string, session: string, config: string, reuses?: string) =>
+    h.db.run(
+      `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, score, reuses,
+                              started_at, finished_at)
+       VALUES ($1, $2, $3, $4, $5, 'claude-code', $6, $7, $8, now(), now())`,
+      [owner.orgId, run, study, session, config, reuses ? 'reused' : 'ok', reuses ? null : 0.5, reuses ?? null],
+    )
+  /** A comparison of two runs, queued by `study`; `at` (an SQL time) is its claim, and its end once it has ended. */
+  const comparison = (cmp: string, study: string, runs: [string, string], status: string, at: string | null) =>
+    h.db.run(
+      `INSERT INTO study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model,
+                                     judge_version, status, started_at, finished_at)
+       VALUES ($1, $2, $3, 's-step-1', $4, $5, 'a', 'b', 'j', 'v', $6, ${at ?? 'null::timestamptz'},
+               CASE WHEN $6 IN ('ok', 'error') THEN ${at ?? 'null::timestamptz'} END)`,
+      [owner.orgId, cmp, study, runs[0], runs[1], status],
+    )
+  const status = (study: string, to: string) =>
+    h.db.run(`UPDATE studies SET status = $2 WHERE org_id = $1 AND id = $3`, [owner.orgId, to, study])
+
+  it('judges the runs in pairs once they have all ended, timed from its first claim (AL-296)', async () => {
+    const [a, b] = configs
+    for (const s of ['s-step-1', 's-step-2']) {
+      await graded(`srun_${s}_a`, id, s, a!.id)
+      await graded(`srun_${s}_b`, id, s, b!.id)
+    }
+    await status(id, 'running')
+    expect(await step('judging'), 'its runs ended, not yet moved on').toMatchObject({ state: 'waiting', since: null })
+
+    await status(id, 'judging')
+    await comparison('scmp_step_1', id, ['srun_s-step-1_a', 'srun_s-step-1_b'], 'queued', null)
+    await comparison('scmp_step_2', id, ['srun_s-step-2_a', 'srun_s-step-2_b'], 'queued', null)
+    expect(await step('judging')).toMatchObject({ state: 'waiting', comparisons: 2, done: 0, since: null })
+
+    await h.db.run(`UPDATE study_comparisons SET status = 'running', started_at = ${later(1)} WHERE id = $1`, [
+      'scmp_step_1',
+    ])
+    expect(await step('judging')).toMatchObject({ state: 'running', comparisons: 2, done: 0, until: null })
+    await h.db.run(`UPDATE study_comparisons SET status = 'ok', finished_at = ${later(75)} WHERE id = $1`, [
+      'scmp_step_1',
+    ])
+    await h.db.run(
+      `UPDATE study_comparisons SET status = 'error', started_at = ${later(76)}, finished_at = ${later(150)}
+        WHERE id = $1`,
+      ['scmp_step_2'],
+    )
+    const judged = await step('judging')
+    expect(judged).toMatchObject({ state: 'done', comparisons: 2, done: 1, failed: 1, reused: 0 })
+    const took = Date.parse(judged.until) - Date.parse(judged.since)
+    expect(took, 'from the first claim to the last end').toBeGreaterThanOrEqual(149_000)
+    expect(took).toBeLessThan(150_000)
+
+    await h.db.run(`UPDATE study_comparisons SET status = 'cancelled' WHERE id = $1`, ['scmp_step_1'])
+    await h.db.run(`UPDATE study_comparisons SET status = 'error' WHERE id = $1`, ['scmp_step_2'])
+    expect(await step('judging'), 'a cancelled one is no comparison of its').toMatchObject({
+      state: 'failed',
+      comparisons: 1,
+      failed: 1,
+    })
+  })
+
+  it('skips judging a pair an earlier study judged, when this one reuses both runs; or with nothing to compare', async () => {
+    await status(id, 'done')
+    expect(await step('judging'), 'no session with two graded runs').toMatchObject({
+      state: 'skipped',
+      comparisons: 0,
+      reused: 0,
+    })
+
+    const earlier = (await create(owner, { ...PLANNING, label: 'judged before' })).json().study
+    try {
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at, repo)
+         VALUES ($1, $2, 's-step-1', true, 5, 2, now(), 'acme/app'), ($1, $2, 's-step-2', true, 5, 2, now(), 'acme/app')`,
+        [owner.orgId, earlier.id],
+      )
+      const [a, b] = earlier.configs
+      for (const s of ['s-step-1', 's-step-2']) {
+        await graded(`srun_${s}_made_a`, earlier.id, s, a!.id)
+        await graded(`srun_${s}_made_b`, earlier.id, s, b!.id)
+        await graded(`srun_${s}_a`, id, s, configs[0]!.id, `srun_${s}_made_a`)
+      }
+      await graded('srun_s-step-1_b', id, 's-step-1', configs[1]!.id, 'srun_s-step-1_made_b')
+      await comparison('scmp_made_1', earlier.id, ['srun_s-step-1_made_a', 'srun_s-step-1_made_b'], 'ok', ago(3600))
+      expect(await step('judging')).toMatchObject({
+        state: 'skipped',
+        comparisons: 1,
+        done: 1,
+        reused: 1,
+        since: null,
+        until: null,
+      })
+
+      // One run of its own on the second session: a pair to judge, beside the one it reused.
+      await graded('srun_s-step-2_b', id, 's-step-2', configs[1]!.id)
+      await comparison('scmp_own_2', id, ['srun_s-step-2_made_a', 'srun_s-step-2_b'], 'ok', later(1))
+      expect(await step('judging')).toMatchObject({ state: 'done', comparisons: 2, done: 2, reused: 1 })
+    } finally {
+      await h.db.run(`DELETE FROM study_runs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, id])
+      await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND id = $2`, [owner.orgId, earlier.id])
+    }
   })
 })
 
@@ -1493,5 +2081,276 @@ describe('sessions chosen by hand (AL-258)', () => {
     expect(ids).toEqual(['s-2', 's-1', 's-0'])
     const all = (await as(h.app, owner, { method: 'GET', url: '/api/sessions' })).json().sessions
     expect(all.map((s: { id: string }) => s.id)).toContain('s-3')
+  })
+})
+
+describe('adding to a study (AL-286)', () => {
+  let adder: Session
+  const addSessions = (who: Session, id: string, payload: Record<string, unknown>) =>
+    as(h.app, who, { method: 'POST', url: `/api/studies/${id}/sessions`, payload })
+  const addConfigs = (who: Session, id: string, payload: Record<string, unknown>) =>
+    as(h.app, who, { method: 'POST', url: `/api/studies/${id}/configs`, payload })
+  const addOptions = (who: Session, id: string) => as(h.app, who, { method: 'GET', url: `/api/studies/${id}/options` })
+  const studyRow = (id: string) =>
+    h.db.get<{
+      status: string
+      attempts: number
+      claimed_at: Date | null
+      finished_at: Date | null
+      sessions_wanted: number
+    }>(`SELECT status, attempts, claimed_at, finished_at, sessions_wanted FROM studies WHERE org_id = $1 AND id = $2`, [
+      adder.orgId,
+      id,
+    ])
+  const sessionRows = (id: string) =>
+    h.db.all<{ session_id: string; chosen: boolean; kept: boolean | null; labelled_at: Date | null }>(
+      `SELECT session_id, chosen, kept, labelled_at FROM study_sessions WHERE org_id = $1 AND study_id = $2
+        ORDER BY session_id`,
+      [adder.orgId, id],
+    )
+  const VERSIONS = `INSERT INTO mining_versions (name, version) VALUES ('study_prep', 19), ('study_grade', 2)
+                    ON CONFLICT (name) DO UPDATE SET version = excluded.version`
+
+  beforeAll(async () => {
+    resetValidator()
+    adder = await signup(h.app, { email: 'owner@adding-studies.test', orgName: 'Adding Co' })
+    await setUp(adder)
+    await session(adder.orgId, 'a-1', '2026-11-01T10:00:00Z', 1)
+    await session(adder.orgId, 'a-2', '2026-11-02T10:00:00Z', 2)
+    await session(adder.orgId, 'a-3', '2026-11-03T10:00:00Z', 3)
+    // What the replay loop writes as it starts: the versions it makes runs at.
+    await h.db.run(VERSIONS)
+  })
+
+  type Made = { id: string; configs: Array<{ id: string; label: string }> }
+
+  /** A study as the mining service leaves one done: `kept` kept, each config's run of them ok at `versions`, rated. */
+  async function done(payload: Record<string, unknown>, kept: string[], versions = { prep: 19, grade: 2 }) {
+    const res = await create(adder, { since: '2026-10-15T00:00:00Z', ...payload })
+    expect(res.statusCode).toBe(201)
+    const study = res.json().study as Made
+    for (const s of kept) {
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, turns, touched, labelled_at)
+         VALUES ($1, $2, $3, true, 4, 2, now())`,
+        [adder.orgId, study.id, s],
+      )
+      for (const c of study.configs) {
+        await h.db.run(
+          `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, score,
+                                  prep_version, grade_version, finished_at)
+           VALUES ($1, $2, $3, $4, $5, 'claude-code', 'ok', 0.5, $6, $7, now())`,
+          [adder.orgId, `srun_${s}_${c.id}`, study.id, s, c.id, versions.prep, versions.grade],
+        )
+      }
+    }
+    await h.db.run(
+      `UPDATE studies SET status = 'done', attempts = 2, finished_at = now(), rated_at = now()
+        WHERE org_id = $1 AND id = $2`,
+      [adder.orgId, study.id],
+    )
+    return study
+  }
+
+  describe('sessions', () => {
+    it('adds sessions chosen by hand and more at random, and picks again', async () => {
+      const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+      const res = await addSessions(adder, study.id, { chosen: ['a-2', 'a-2'], sessions: 2 })
+      expect(res.statusCode).toBe(200)
+      expect(res.json().study).toMatchObject({ status: 'selecting', sessionsWanted: 4, sessionsChosen: 1 })
+      expect(await studyRow(study.id)).toEqual({
+        status: 'selecting',
+        attempts: 0,
+        claimed_at: null,
+        finished_at: null,
+        sessions_wanted: 3,
+      })
+      expect(await sessionRows(study.id)).toEqual([
+        expect.objectContaining({ session_id: 'a-1', kept: true }),
+        { session_id: 'a-2', chosen: true, kept: null, labelled_at: null },
+      ])
+    })
+
+    it('takes a session it dropped back as chosen, and refuses one it holds', async () => {
+      const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at)
+         VALUES ($1, $2, 'a-3', false, 'untouched', 3, 0, now())`,
+        [adder.orgId, study.id],
+      )
+      const held = await addSessions(adder, study.id, { chosen: ['a-1'], sessions: 0 })
+      expect(held.statusCode).toBe(400)
+      expect(held.json().error).toMatch(/a-1/)
+      expect((await studyRow(study.id))!.status).toBe('done')
+
+      expect((await addSessions(adder, study.id, { chosen: ['a-3'], sessions: 0 })).statusCode).toBe(200)
+      expect((await sessionRows(study.id)).find((r) => r.session_id === 'a-3')).toEqual({
+        session_id: 'a-3',
+        chosen: true,
+        kept: null,
+        labelled_at: null,
+      })
+    })
+
+    it('refuses a session a study cannot run, and asking for none, and writes nothing', async () => {
+      const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+      const res = await addSessions(adder, study.id, { chosen: ['nope'], sessions: 1 })
+      expect(res.statusCode).toBe(400)
+      expect(res.json().error).toMatch(/nope \(no such session\)/)
+      expect((await addSessions(adder, study.id, { chosen: [], sessions: 0 })).statusCode).toBe(400)
+      expect(await studyRow(study.id)).toMatchObject({ status: 'done', sessions_wanted: 1 })
+    })
+
+    it('counts the sessions it adds toward the runs a study makes at most', async () => {
+      // Three configs: 5 sessions wanted and 328 more are 999 runs; 329 more is past the limit.
+      const study = await done({ ...PLANNING, sessions: 5 }, ['a-1'])
+      expect((await addSessions(adder, study.id, { sessions: 329 })).statusCode).toBe(400)
+      expect((await addSessions(adder, study.id, { sessions: 328 })).statusCode).toBe(200)
+    })
+  })
+
+  describe('configs', () => {
+    it("adds each new combination as a draft on the study's own routing settings, at its candidates' effort", async () => {
+      const study = await done({ ...PLANNING, effort: { baseline: 'high', candidates: 'max' } }, ['a-1'])
+      // Published since: settings the study's drafts were not made with.
+      await publishSnapshot(h.db, {
+        orgId: adder.orgId,
+        compiled: { ...COMPILED, routing: { ...COMPILED.routing, switch_threshold: 0.9 } },
+        publishedBy: adder.userId,
+        label: null,
+      })
+      try {
+        resetValidator()
+        const res = await addConfigs(adder, study.id, {
+          rule: { rules: [{ match: IMPLEMENT, candidates: [SONNET, HAIKU] }], default: [OPUS] },
+        })
+        expect(res.statusCode).toBe(200)
+        const read_ = res.json().study
+        expect(read_.status).toBe('selecting')
+        expect(read_.configs.map((c: any) => [c.role, c.label, c.effort])).toEqual([
+          ['baseline', 'Base routing · effort high', 'high'],
+          ['candidate', `coding:plan: ${SONNET} · default: ${OPUS} · effort max`, 'max'],
+          ['candidate', `coding:plan: ${HAIKU} · default: ${OPUS} · effort max`, 'max'],
+          ['candidate', `coding:implement: ${SONNET} · default: ${OPUS} · effort max`, 'max'],
+          ['candidate', `coding:implement: ${HAIKU} · default: ${OPUS} · effort max`, 'max'],
+        ])
+        expect(read_.configs[3].lists).toEqual({ default: [OPUS], rules: [{ match: IMPLEMENT, models: [SONNET] }] })
+        expect(read_.configs[0].lists).toEqual({ default: [OPUS], rules: COMPILED.routing.rules })
+        const sent = h.validator.seen.map((d) => (d as Record<string, any>).routing)
+        expect(sent).toHaveLength(2)
+        for (const routing of sent) {
+          expect(routing.model_id).toMatch(/^tuneloop-auto-[0-9a-z]{8}$/)
+          expect(routing).not.toHaveProperty('switch_threshold')
+        }
+        expect(await studyRow(study.id)).toMatchObject({ status: 'selecting', attempts: 0, finished_at: null })
+      } finally {
+        await publishSnapshot(h.db, { orgId: adder.orgId, compiled: COMPILED, publishedBy: adder.userId, label: null })
+      }
+    })
+
+    it('leaves out a config the study runs already, and refuses when that leaves none', async () => {
+      const study = await done({ ...PLANNING, baseline: { model: OPUS } }, ['a-1'])
+      const same = await addConfigs(adder, study.id, {
+        rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: [OPUS] },
+      })
+      expect(same.statusCode).toBe(400)
+      expect(same.json().error).toMatch(/already/)
+      const res = await addConfigs(adder, study.id, {
+        rule: { rules: [{ match: PLAN, candidates: [SONNET, OPUS] }], default: [OPUS] },
+      })
+      expect(res.statusCode).toBe(200)
+      expect(res.json().study.configs.map((c: any) => c.label)).toEqual([
+        OPUS,
+        `coding:plan: ${SONNET} · default: ${OPUS}`,
+        `coding:plan: ${HAIKU} · default: ${OPUS}`,
+        `coding:plan: ${OPUS} · default: ${OPUS}`,
+      ])
+    })
+
+    it("adds models alone as themselves, with no draft, and leaves out the baseline's", async () => {
+      const study = await done(
+        { label: 'models', rule: { rules: [], default: [SONNET] }, baseline: { model: OPUS }, sessions: 1 },
+        ['a-1'],
+      )
+      resetValidator()
+      const res = await addConfigs(adder, study.id, { rule: { rules: [], default: [HAIKU, SONNET, OPUS] } })
+      expect(res.statusCode).toBe(200)
+      const added = res.json().study.configs.slice(2)
+      expect(added).toEqual([expect.objectContaining({ model: HAIKU, draftId: null, lists: null })])
+      expect(h.validator.seen).toHaveLength(0)
+    })
+
+    it('refuses configs for a study whose runs were made at older versions, but not sessions', async () => {
+      const rule = { rules: [], default: [HAIKU] }
+      const one = { ...PLANNING, baseline: { model: OPUS } }
+      for (const versions of [
+        { prep: 18, grade: 2 },
+        { prep: 19, grade: 1 },
+      ]) {
+        const study = await done(one, ['a-1'], versions)
+        const res = await addConfigs(adder, study.id, { rule })
+        expect(res.statusCode).toBe(409)
+        expect(res.json().error).toMatch(/before Session Replay was last updated/)
+        expect((await read(adder, study.id)).json().study.configs).toHaveLength(3)
+        expect((await addOptions(adder, study.id)).json().configsRefused).toMatch(
+          /before Session Replay was last updated/,
+        )
+        expect((await addSessions(adder, study.id, { sessions: 1 })).statusCode).toBe(200)
+      }
+      // Before the mining service has said which versions it runs, it can't be told.
+      const study = await done(one, ['a-1'])
+      await h.db.run(`DELETE FROM mining_versions`)
+      try {
+        expect((await addConfigs(adder, study.id, { rule })).statusCode).toBe(409)
+      } finally {
+        await h.db.run(VERSIONS)
+      }
+      expect((await addConfigs(adder, study.id, { rule })).statusCode).toBe(200)
+    })
+
+    it("counts the configs it adds toward a study's limits", async () => {
+      // Two candidates, and eight more past the eight a study runs besides its baseline.
+      const study = await done({ ...PLANNING, baseline: { model: OPUS } }, ['a-1'])
+      const res = await addConfigs(adder, study.id, {
+        rule: {
+          rules: [
+            { match: IMPLEMENT, candidates: [SONNET, HAIKU] },
+            { match: EXPLORE, candidates: [SONNET, HAIKU] },
+          ],
+          default: [OPUS, SONNET],
+        },
+      })
+      expect(res.statusCode).toBe(400)
+      expect(res.json().error).toMatch(/at most 8/)
+    })
+  })
+
+  it('offers what adding to it can take: the sessions in its range it has not looked at yet', async () => {
+    const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+    const res = await addOptions(adder, study.id)
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toMatchObject({
+      models: [HAIKU, OPUS, SONNET],
+      sessions: { pickable: 3, meanCostUsd: 2 },
+      sessionsLeft: 2,
+      configsRefused: null,
+    })
+  })
+
+  it('refuses a cancelled or failed study, and is for owners and admins of its organization', async () => {
+    const study = await done({ ...PLANNING, sessions: 1 }, ['a-1'])
+    const invited = await inviteAndAccept(h.app, adder, { email: 'member@adding-studies.test', role: 'member' })
+    const rule = { rules: [], default: [HAIKU] }
+    expect((await addSessions(invited, study.id, { sessions: 1 })).statusCode).toBe(403)
+    expect((await addConfigs(invited, study.id, { rule })).statusCode).toBe(403)
+    expect((await addOptions(invited, study.id)).statusCode).toBe(403)
+    expect((await addSessions(owner, study.id, { sessions: 1 })).statusCode).toBe(404)
+    expect((await addConfigs(owner, study.id, { rule })).statusCode).toBe(404)
+    expect((await addOptions(owner, study.id)).statusCode).toBe(404)
+    for (const status of ['cancelled', 'failed']) {
+      await h.db.run(`UPDATE studies SET status = $3 WHERE org_id = $1 AND id = $2`, [adder.orgId, study.id, status])
+      expect((await addSessions(adder, study.id, { sessions: 1 })).statusCode).toBe(409)
+      expect((await addConfigs(adder, study.id, { rule })).statusCode).toBe(409)
+    }
   })
 })

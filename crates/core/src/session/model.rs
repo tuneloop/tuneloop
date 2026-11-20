@@ -273,6 +273,10 @@ pub enum GitSource {
     TuneloopHeader,
     /// Codex's `x-codex-turn-metadata.workspaces`, on every user turn.
     CodexHeader,
+    /// A Codex rollout's own record of its checkout (`session_meta.git`):
+    /// written by a local import (`control-plane/packages/import`), never by
+    /// the rebuild.
+    CodexSessionMeta,
     /// The git status block Claude Code puts in its first user message.
     ClaudeCodeGitStatus,
     /// The working directory alone, from the agent's system prompt.

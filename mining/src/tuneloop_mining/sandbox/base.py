@@ -6,12 +6,18 @@ new reference. References are the provider's own and opaque to everyone else:
   kubernetes   an image in the deployment's registry, by digest
                (`<registry>/<repo>@sha256:…`); a snapshot is a layer appended
                to the image the sandbox started from, pushed there
-  docker       a local image id (`sha256:…`); a snapshot is `docker commit`
+  docker       a local image id (`sha256:…`), or a built image's name
+               (`tuneloop-<kind>:<short id>`); a snapshot is `docker commit`
   modal        a registry image to start from, or a Modal image id (`im-…`);
                a snapshot is `snapshot_filesystem`, kept with no expiry
 
 A sandbox runs as root, from the image's filesystem, with no network unless
-`network` is asked for. Commands run through `bash -c`. `stream` holds a
+`network` is asked for, and with other images mounted read-only at paths of
+their own when `mounts` asks (the harness image, AL-284: Docker and Modal; not
+Kubernetes yet). A provider also builds an image from a Dockerfile (`build`),
+with a context folder when one is given. One whose `snapshots_by_build` is
+true makes a session's snapshot as a build rather than in a sandbox it then
+snapshots (`image.session_snapshot`; Docker's BuildKit, AL-285). Commands run through `bash -c`. `stream` holds a
 command open, its stdin and stdout piped to the caller, over the provider's
 own exec channel, so it works in a sandbox with no network: that is how a
 replay cell's model calls reach the worker (docs/task-replay.md §5.1).
@@ -21,7 +27,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
+
+# The label a sandbox that makes an image carries, or a build, saying what the
+# image will be: `session-snapshot`, `task-snapshot` or `harness-image`. The
+# Docker provider names the images it commits or builds after it.
+KIND = "tuneloop.dev/kind"
 
 
 @dataclass(frozen=True)
@@ -30,6 +42,12 @@ class Limits:
     memory_mb: int = 8192
     # The sandbox's whole life; it is gone after this even if never closed.
     timeout_s: int = 3 * 3600
+
+
+@dataclass(frozen=True)
+class Built:
+    ref: str  # the provider's reference to the image
+    log: str  # what the build printed, its steps' output among it ('' when the provider gives none)
 
 
 @dataclass(frozen=True)
@@ -53,6 +71,11 @@ class Stream(Protocol):
 class SandboxError(Exception):
     """The provider failed: it would not start, answer or snapshot. Not a
     command's own failure, which is an `Exec` with its exit code."""
+
+
+class SandboxUnavailable(SandboxError):
+    """The provider didn't answer a call in its time (AL-291): nothing the work did, so the work is handed back
+    without spending an attempt, to be tried again from the start."""
 
 
 class Sandbox(Protocol):
@@ -91,10 +114,35 @@ class Provider(Protocol):
     name: str
 
     def start(
-        self, image: str, *, network: bool = False, limits: Limits = Limits(), labels: dict[str, str] | None = None
+        self,
+        image: str,
+        *,
+        network: bool = False,
+        limits: Limits = Limits(),
+        labels: dict[str, str] | None = None,
+        mounts: dict[str, str] | None = None,
     ) -> Sandbox:
         """A sandbox from `image`: a registry reference, or one of this
-        provider's own snapshots."""
+        provider's own snapshots or builds. `mounts`: {path: an image of this
+        provider's own}, each image's filesystem at its path, read-only."""
+        ...
+
+    def build(
+        self,
+        dockerfile: str,
+        *,
+        args: dict[str, str],
+        labels: dict[str, str] | None = None,
+        context: Path | None = None,
+        contexts: dict[str, Path] | None = None,
+        cache: bool = True,
+        timeout: int = 3600,
+    ) -> Built:
+        """A new image built from `dockerfile` and its build arguments, from
+        `context` (none: nothing to read) and the named build contexts
+        `contexts` (`--build-context`), using the build cache unless told
+        not to, within `timeout` seconds. A failed build is a `SandboxError`
+        with the end of its log."""
         ...
 
     def check(self) -> None:

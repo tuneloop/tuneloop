@@ -12,6 +12,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=router /usr/local/bin/router /usr/local/bin/router
+# The Docker CLI with buildx, for the Docker sandbox provider's builds (src/tuneloop_mining/sandbox/docker.py):
+# both are static binaries, so Docker's own Alpine image has them for any Linux.
+COPY --from=docker:29.2.1-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:29.2.1-cli /usr/local/libexec/docker/cli-plugins/docker-buildx \
+     /usr/local/libexec/docker/cli-plugins/docker-buildx
 WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --frozen --no-dev --no-install-project

@@ -6,10 +6,11 @@ import json
 import os
 import subprocess
 import tarfile
+from pathlib import Path
 
 from tuneloop_mining import image, toolchain
 from tuneloop_mining.mirror import Mirror, Mirrors
-from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.sandbox.base import KIND, Built, Exec, Recorded
 from tuneloop_mining.start import Checkout
 
 DAY = lambda n: 1_700_000_000 + n * 86400
@@ -186,6 +187,22 @@ def test_a_session_snapshot_lays_the_checkout_in_installs_and_snapshots(tmp_path
     assert json.loads(json.dumps(summary))["installs"]
 
 
+def test_a_session_snapshot_sandbox_says_what_it_makes(tmp_path):
+    """AL-275: the Docker provider names the image it commits by its sandbox's kind."""
+    m, c = mirror(tmp_path)
+
+    class Provider:
+        name = "recorded"
+        labels = []
+
+        def start(self, image_ref, *, network=False, limits=None, labels=None):
+            self.labels.append(labels)
+            return Recorded()
+
+    image.session_snapshot(Provider(), "base:1", start(m, c["m1"]), started=DAY(3), labels={"tuneloop.dev/org": "o"})
+    assert Provider.labels == [{"tuneloop.dev/org": "o", "tuneloop.dev/kind": "session-snapshot"}]
+
+
 def test_a_session_snapshot_holds_each_other_repo_the_session_used_at_its_own_path(tmp_path):
     """AL-223: the session's other mirrored repos are checkouts too, each at the session's path for it, installed and
     tagged `start` as the start's is. The start's installs run last, so its toolchain is the one left as the default."""
@@ -345,3 +362,146 @@ def test_a_worktree_inside_that_git_doesnt_ignore_stays_out_of_the_start(tmp_pat
     ran = install(tmp_path, repo, [repo / ".claude/worktrees/x"])
     assert ran.returncode == 0, ran.stdout + ran.stderr
     assert git(repo, "ls-tree", "-r", "--name-only", "start").split() == [".gitignore", "package-lock.json"]
+
+
+class Builder:
+    """A provider that makes a session snapshot as a build (`snapshots_by_build`, Docker's BuildKit, AL-285): each
+    build's Dockerfile, the files of its context, its labels and whether it may use the build cache. Its log is
+    `log`. It starts no sandbox."""
+
+    name = "docker"
+    snapshots_by_build = True
+
+    def __init__(self, log: str = ""):
+        self.log, self.builds = log, []
+
+    def build(self, dockerfile, *, args, labels=None, context=None, contexts=None, cache=True, timeout=None):
+        files = {p.name: p.read_bytes() for p in Path(context).iterdir()} if context else {}
+        self.builds.append({"dockerfile": dockerfile, "files": files, "labels": labels, "cache": cache, "args": args})
+        return Built("sha256:snap", self.log)
+
+    def start(self, *a, **kw):
+        raise AssertionError("a provider that builds its snapshots starts no sandbox for one")
+
+
+def run_lines(dockerfile: str) -> list[str]:
+    return [line for line in dockerfile.splitlines() if line.startswith("RUN ")]
+
+
+def test_a_provider_that_builds_makes_the_session_snapshot_from_a_dockerfile(tmp_path):
+    """The same steps as a sandbox's (laid in, worktrees, installs, `start` tagged), as one build from the base image
+    whose context holds the checkout's tar and its install script: no sandbox, no commit."""
+    m, c = mirror(tmp_path)
+    b = Builder()
+    ref, summary = image.session_snapshot(
+        b, "base:1", start(m, c["m1"]), started=DAY(3), labels={"tuneloop.dev/org": "o"}
+    )
+    assert ref == "sha256:snap"
+    ((built),) = b.builds
+    assert built["labels"] == {"tuneloop.dev/org": "o", KIND: "session-snapshot"}
+    assert built["cache"] is False, "the installs run again for every snapshot, as the network gives them now"
+    df = built["dockerfile"]
+    assert df.startswith("FROM base:1\n")
+    runs = run_lines(df)
+    assert runs[0] == "RUN mkdir -p /Users/b"
+    assert "source=checkout-0.tar" in runs[1] and "tar -xf" in runs[1] and "-C /Users/b/r" in runs[1]
+    assert "source=install-0.sh" in runs[-1] and "HOME=/Users/b" in runs[-1] and "timeout" in runs[-1]
+    script = built["files"]["install-0.sh"].decode()
+    assert "npm ci" in script and "git tag -f start" in script and "git reset -q base" in script
+    untar(built["files"]["checkout-0.tar"], tmp_path / "laid")
+    assert (tmp_path / "laid" / "m1.txt").read_text() == "m1"
+    assert summary["installs"] and summary["failed"] == []
+
+
+def test_a_built_snapshot_lays_other_repos_and_worktrees_as_a_sandbox_would(tmp_path):
+    """Other repos laid in by their path's length, the worktrees made from the start's checkout once it is in, and
+    the installs in the sandbox's order: other repos, worktrees, then the start's, whose toolchain is left."""
+    (tmp_path / "r").mkdir()
+    (tmp_path / "w").mkdir()
+    m, c = mirror(tmp_path / "r")
+    w, cw = mirror(tmp_path / "w")
+    web = Checkout(
+        path="/Users/b/projects/web", cwd="/Users/b/projects/web", repo="acme/web", commit=cw["m5"], branch="main",
+        home="/Users/b", how="t", guessed=True, mirror=w,
+    )  # fmt: skip
+    fix = Checkout(
+        path="/Users/b/r-fix", cwd="/Users/b/r-fix", repo="acme/r", commit=c["f6"], branch="fix", home="/Users/b",
+        how="t", guessed=True, mirror=m, worktree=True,
+    )  # fmt: skip
+    b = Builder()
+    image.session_snapshot(b, "base:1", start(m, c["m1"]), started=DAY(6), others=[web, fix])
+    ((built),) = b.builds
+    runs = run_lines(built["dockerfile"])
+    laid = [r for r in runs if "tar -xf" in r]
+    assert [r.split("-C ")[1] for r in laid] == ["/Users/b/r", "/Users/b/projects/web"]
+    add = next(i for i, r in enumerate(runs) if "worktree add" in r)
+    assert runs[add] == f"RUN git -C /Users/b/r worktree add -q -B fix /Users/b/r-fix {c['f6']}"
+    assert image.GIT_SYSTEM in runs[add - 1] and add > runs.index(laid[-1])
+    installs = [r for r in runs if "source=install-" in r]
+    scripts = [built["files"][r.split("source=")[1].split(",")[0]].decode() for r in installs]
+    assert [s.split("cd ", 2)[1].split(" ")[0] for s in scripts] == [
+        "/Users/b/projects/web",
+        "/Users/b/r-fix",
+        "/Users/b/r",
+    ]
+    assert runs.index(installs[0]) > add
+
+
+def test_a_built_snapshot_says_which_install_steps_failed_from_its_log(tmp_path):
+    """The build's log has each RUN step's output, as BuildKit's plain progress prints it: an install step that
+    failed (and was let fail) is the start's, or another repo's by its path."""
+    (tmp_path / "r").mkdir()
+    (tmp_path / "w").mkdir()
+    m, c = mirror(tmp_path / "r")
+    w, cw = mirror(tmp_path / "w")
+    web = Checkout(
+        path="/Users/b/projects/web", cwd="/Users/b/projects/web", repo="acme/web", commit=cw["m5"], branch="main",
+        home="/Users/b", how="t", guessed=True, mirror=w,
+    )  # fmt: skip
+    log = "\n".join([
+        "#7 [5/6] RUN --mount=type=bind,source=install-0.sh,target=/tmp/tuneloop-snapshot/install-0.sh HOME=/Users/b",
+        "#7 3.112 [install] step 0 failed: npm ERR! code E404 npm ERR! 404 Not Found",
+        "#7 DONE 3.2s",
+        "#8 [6/6] RUN --mount=type=bind,source=install-1.sh,target=/tmp/tuneloop-snapshot/install-1.sh HOME=/Users/b",
+        "#8 9.871 [install] step 1 failed: error: no such command: `fetch`",
+        "#8 9.871 [install] step 1 is not a failure line: just output",
+        "#8 DONE 9.9s",
+    ])  # fmt: skip
+    _, summary = image.session_snapshot(Builder(log), "base:1", start(m, c["m1"]), started=DAY(6), others=[web])
+    assert summary["failed"] == [
+        "/Users/b/projects/web: [install] step 0 failed: npm ERR! code E404 npm ERR! 404 Not Found",
+        "[install] step 1 failed: error: no such command: `fetch`",
+    ]
+
+
+def test_a_failed_install_step_says_its_log_on_one_line():
+    """So a build's log, which splits a RUN step's output by line, keeps the whole of it with the step."""
+    script = image.install_script("/r", ["false"], DAY(1), tag=False)
+    assert "| tr '\\n' ' '" in script
+
+
+def test_rust_is_installed_without_its_docs(tmp_path):
+    """AL-283: rustup's `default` profile is rust-docs too, 1.4 GB of the toolchain on 11-17, which nothing in a
+    sandbox reads. So the minimal profile, with the repo's own components and, for `default` (rustup's when the repo
+    names none), rustfmt and clippy, each once."""
+    (tmp_path / "Cargo.toml").write_text("[package]\n")
+
+    def rustup(toolchain_file: str | None) -> str:
+        if toolchain_file is not None:
+            (tmp_path / "rust-toolchain.toml").write_text(toolchain_file)
+        return next(s for s in toolchain.installs(tmp_path) if s.startswith("rustup "))
+
+    assert (
+        rustup(None)
+        == "rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable"
+    )
+    pinned = '[toolchain]\nchannel = "1.98"\nprofile = "default"\ncomponents = ["clippy", "rust-src"]\n'
+    assert rustup(pinned) == (
+        "rustup toolchain install 1.98 --profile minimal -c clippy -c rust-src -c rustfmt && rustup default 1.98"
+    )
+    assert rustup('[toolchain]\nchannel = "1.98"\n') == (
+        "rustup toolchain install 1.98 --profile minimal -c rustfmt -c clippy && rustup default 1.98"
+    ), "no profile named: rustup's own, `default`"
+    assert rustup('[toolchain]\nchannel = "nightly"\nprofile = "minimal"\n') == (
+        "rustup toolchain install nightly --profile minimal && rustup default nightly"
+    )
