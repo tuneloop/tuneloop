@@ -93,9 +93,13 @@ def queue(conn, st: db.Judged) -> int:
 
 
 def rate(conn, st: db.Judged, boot: int = BOOT) -> None:
-    """The study's ratings: its comparisons and its runs' own grades, one pool, the baseline at 1000."""
+    """The study's ratings: its comparisons and its runs' own grades, one pool, the baseline at 1000. Only the
+    comparisons judged under its own judging count: a pair another study judged under other criteria, which this
+    one judged again under its own (`queue`), would count twice, once under criteria it doesn't use."""
     panel = panel_of(mining_db.setup(conn, st.org_id))
-    js, runs = db.judgments(conn, st.org_id, st.id), db.graded_runs(conn, st.org_id, st.id)
+    mine = {rubric: judge.version(rubric, st.judging or judge.defaults()) for rubric in judge.CRITERIA}
+    js = [j for j in db.judgments(conn, st.org_id, st.id) if j["judge_version"] == mine.get(j["rubric"])]
+    runs = db.graded_runs(conn, st.org_id, st.id)
     rows = pairwise.rated(js, runs, panel, boot=boot, anchor=st.baseline or pairwise.ANCHOR, scoped=False)
     replay_db.save_ratings(conn, st.org_id, pool(st.id), rows)
 

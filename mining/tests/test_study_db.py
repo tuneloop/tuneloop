@@ -1230,6 +1230,7 @@ def test_comparisons_are_claimed_while_the_study_judges_and_kept_once_judged(con
             "answer": {"overall": {"preference": "A_slightly"}},
             "judge_version": "v1",
             "judge": "j",
+            "rubric": "session",
         }
     ]
     assert db.judged(conn, "o1", "std_1") == {(frozenset((cmp.run_a, cmp.run_b)), "v1")}

@@ -1082,11 +1082,12 @@ def release_comparison(conn, cmp: Comparison, why: str) -> None:
 
 
 def judgments(conn, org_id: str, study_id: str) -> list[dict]:
-    """The ok comparisons between two graded runs the study reads, whichever study queued them, each side the
-    study's own config, as `pairwise.ratings` reads them."""
+    """The ok comparisons between two graded runs the study reads, whichever study queued them and under whatever
+    judging, each side the study's own config, as `pairwise.ratings` reads them, with the rubric each was judged
+    by: `judging.rate` keeps those under the study's own judging."""
     rows = conn.execute(
         f"with mine as ({_GRADED_READS}) "
-        "select j.session_id, a.config_id, b.config_id, j.preference, j.judge_version, j.judge_model "
+        "select j.session_id, a.config_id, b.config_id, j.preference, j.judge_version, j.judge_model, j.rubric "
         "from study_comparisons j join mine a on a.id = j.run_a join mine b on b.id = j.run_b "
         "where j.org_id = %(org)s and j.status = 'ok' order by j.session_id, j.id",
         {"org": org_id, "id": study_id},
@@ -1102,8 +1103,9 @@ def judgments(conn, org_id: str, study_id: str) -> list[dict]:
             "answer": {"overall": {"preference": p}},
             "judge_version": v,
             "judge": who,
+            "rubric": rubric,
         }
-        for session, a, b, p, v, who in rows
+        for session, a, b, p, v, who, rubric in rows
     ]
 
 

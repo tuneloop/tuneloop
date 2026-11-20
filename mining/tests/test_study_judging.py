@@ -452,6 +452,51 @@ def test_a_study_with_its_own_judge_criteria_has_its_pairs_judged_by_them(conn):
     assert "**speed**: Which got there in fewer steps?" in blobs.get(md).decode()
 
 
+def test_a_study_with_its_own_judging_is_rated_on_its_own_comparisons_alone(conn):  # noqa: F811
+    """std_2 reuses both of std_1's runs of s1 and judges them again under its own criteria: std_1's comparison of
+    the pair, judged under the defaults, is not std_2's to rate on."""
+    seed(conn, Blobs(), configs=("std_1-b", "std_1-c"), sessions=("s1",))
+    judging.close(conn)
+    # std_1's judge prefers the baseline
+    conn.execute(
+        "update study_comparisons set status = 'ok', "
+        "preference = case when side_a = 'std_1-b' then 'A_clearly' else 'B_clearly' end"
+    )
+    assert judging.close(conn, boot=50)["done"] == [("o1", "std_1")]
+    conn.execute(
+        "insert into studies (org_id, id, label, rule, baseline_model, sessions_wanted, settings, created_by, status) "
+        "values ('o1', 'std_2', 'l', '{}', 'bedrock/m0', 1, %s, 'u', 'running')",
+        (json.dumps({"parallel": 4, "rubrics": {"judging": own_judging()}}),),
+    )
+    conn.execute(
+        "insert into study_sessions (org_id, study_id, session_id, kept, labelled_at) "
+        "values ('o1', 'std_2', 's1', true, now())"
+    )
+    for n, c in enumerate(("std_2-b", "std_2-c")):
+        conn.execute(
+            "insert into study_configs (org_id, study_id, id, role, model, label, position) "
+            "values ('o1', 'std_2', %s, %s, %s, %s, %s)",
+            (c, "baseline" if n == 0 else "candidate", f"bedrock/m{n}", c, n),
+        )
+        conn.execute(
+            "insert into study_runs (org_id, id, study_id, session_id, config_id, harness, status, reuses, "
+            "finished_at) values ('o1', %s, 'std_2', 's1', %s, 'claude-code', 'reused', %s, now())",
+            (f"srun_2_{c[-1]}", c, f"srun_s1_{c[-1]}"),
+        )
+    assert judging.close(conn) == {"judging": [("o1", "std_2")], "done": []}
+    # std_2's judge, under its own criteria, prefers the candidate
+    conn.execute(
+        "update study_comparisons set status = 'ok', "
+        "preference = case when side_a = 'std_2-c' then 'A_clearly' else 'B_clearly' end where study_id = 'std_2'"
+    )
+    assert judging.close(conn, boot=50)["done"] == [("o1", "std_2")]
+    ratings, n = conn.execute(
+        "select ratings, comparisons from replay_ratings where pool = 'study:std_2' and metric = 'pairwise'"
+    ).fetchone()
+    assert n == 1, "the pair counted once, under std_2's judging"
+    assert [ratings["std_2-c"][k] for k in ("wins", "ties", "losses")] == [1, 0, 0]
+
+
 @pytest.mark.parametrize("budget_stop", [False, True])
 def test_a_long_pair_gets_a_larger_budget_and_a_stop_without_a_verdict_stays_an_error(conn, monkeypatch, budget_stop):
     blobs = Blobs()
