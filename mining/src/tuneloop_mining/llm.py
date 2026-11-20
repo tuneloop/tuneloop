@@ -184,11 +184,12 @@ class Model:
             return reply
 
     def ping(self) -> None:
-        """One small call: that the key works and the gateway serves the model."""
+        """One small call: that the key works and the gateway serves the model. Small, but over OpenAI's floor:
+        its Responses API refuses a `max_output_tokens` below 16 (AL-298)."""
         self._ask(
             {
                 "model": self.model,
-                "max_tokens": 8,
+                "max_tokens": 64,
                 "stream": True,
                 "messages": [{"role": "user", "content": "Reply with OK."}],
             }
