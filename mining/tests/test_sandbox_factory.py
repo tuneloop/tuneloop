@@ -84,11 +84,16 @@ def test_modal_takes_the_organization_credentials():
         provider_for("modal", environ={})
 
 
-def test_modal_takes_the_organization_registry_secret():
+def test_modal_takes_the_organization_registry_secret_and_the_image_it_pulls():
     p = provider_for(
-        "modal", modal_token_id="ak-1", modal_token_secret="as-2", modal_registry_secret="ecr-pull", environ={}
+        "modal",
+        modal_token_id="ak-1",
+        modal_token_secret="as-2",
+        modal_registry_secret="ecr-pull",
+        base_image="acme.example/base:1",
+        environ={},
     )
-    assert p.registry_secret == "ecr-pull"
+    assert (p.registry_secret, p.base_image) == ("ecr-pull", "acme.example/base:1")
 
 
 def test_unknown_names_the_choices():

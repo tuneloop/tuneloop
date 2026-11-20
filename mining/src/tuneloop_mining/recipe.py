@@ -5,7 +5,8 @@ recipe agent writes a version, or a person saves one, and the recipe thread (`re
 
   build   the Dockerfile, with the repo's files at `read_at` (the commit the recipe was written from, with no .git)
           as the named build context `<context_name(repo)>` when a step reads it
-          (`RUN --mount=type=bind,from=<context>`)
+          (`RUN --mount=type=bind,from=<context>`). On Modal no step reads it: its builder can't mount, and a COPY
+          would leave `read_at`'s files, newer than the sessions' commits, in the image (AL-299, `recipe_agent`)
 
 The build is a version's only test. A failed `RUN` leaves no image; an install script isn't run until a session
 snapshot runs it, which goes on past a failed step and records it (`image.install_script`). A version whose

@@ -61,9 +61,10 @@ class Relay:
         self.closed = True
 
 
-def write(tmp_path, sb, repos=("acme/r",), **kw):
+def write(tmp_path, sb, repos=("acme/r",), provider="docker", **kw):
     m, c = mirror(tmp_path)
     p, relay = Provider(sb), Relay()
+    p.name = provider
     got = recipe_agent.write(
         p, "base:1", "sha256:harness", [recipe_agent.Repo(r, m) for r in repos], model_id="bedrock/claude-opus-5-5",
         gateway_url="http://gw", key="tl_sk_mining", tag="recipe:o1/agent", labels={"tuneloop.dev/org": "o1"},
@@ -125,6 +126,18 @@ def test_a_repo_the_agent_left_unwritten_is_left_out_and_said(tmp_path):
     assert list(got.repos) == ["acme/r"], "no Dockerfile for acme/api"
     assert got.error is None
     assert got.unwritten == ["acme/api"]
+
+
+def test_on_modal_no_step_of_the_image_reads_the_repo(tmp_path):
+    """AL-299: Modal's builder runs a `RUN --mount` step without its mount, and a COPY would leave the default
+    branch's files, newer than the sessions' commits, in the image their runs use. So on Modal the image reads none
+    of the repo: what the agent reads here goes into the steps as values, and caches warm in install.sh, at the
+    session's own commit."""
+    sb = AgentSandbox()
+    write(tmp_path, sb, provider="modal")
+    md = sb.files["/recipe/RECIPE.md"].decode()
+    assert "/repos/acme-r" in md, "read here, by the agent"
+    assert "from=acme-r" not in md and "--mount=type=bind" not in md, "never by the build"
 
 
 def test_an_agent_fixing_a_failed_build_starts_from_its_files_and_is_told_what_failed(tmp_path):

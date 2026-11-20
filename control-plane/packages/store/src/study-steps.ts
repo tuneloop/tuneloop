@@ -32,10 +32,12 @@ interface Timed {
 }
 
 export type StudyStep =
-  | (Timed & { kind: 'harness'; how: 'pull' | 'build' })
+  /** `provider`: where it is kept, this machine's Docker or the organization's Modal workspace. */
+  | (Timed & { kind: 'harness'; how: 'pull' | 'build'; provider: string })
   | (Timed & { kind: 'base' })
   | (Timed & { kind: 'tools'; repos: string[]; round: number; error: string | null })
-  | (Timed & { kind: 'build'; repos: string[]; round: number; error: string | null })
+  /** `unbuilt`: its recipe adds nothing to the base image, whose image is then the base itself (AL-299). */
+  | (Timed & { kind: 'build'; repos: string[]; round: number; error: string | null; unbuilt: boolean })
   | (Timed & { kind: 'prep'; sessions: number; done: number; failed: number; before: number })
   | (Timed & {
       kind: 'runs'
@@ -87,6 +89,8 @@ interface VersionRow {
   createdAt: Date
   startedAt: Date | null
   finishedAt: Date | null
+  /** Ready with the base as its image: nothing to build (the mining service's `recipe.changes_the_image`). */
+  unbuilt: boolean
 }
 
 interface SessionRow {
@@ -287,13 +291,14 @@ async function harness(db: DB, orgId: string, provider: string, began: number): 
     [orgId, provider],
   )
   const how = row?.how ?? (PULLS.includes(provider) ? 'pull' : 'build')
-  if (!row) return { kind: 'harness', how, state: 'waiting', since: null, until: null }
+  if (!row) return { kind: 'harness', how, provider, state: 'waiting', since: null, until: null }
   // One made before 067 says nothing of when: it was there before any study that reads it.
   const earlier = row.status === 'ok' && (ms(row.finishedAt) ?? 0) < began
-  if (earlier) return { kind: 'harness', how, state: 'skipped', since: null, until: null }
+  if (earlier) return { kind: 'harness', how, provider, state: 'skipped', since: null, until: null }
   return {
     kind: 'harness',
     how,
+    provider,
     state: row.status === 'ok' ? 'done' : row.status,
     since: iso(row.startedAt),
     until: row.status === 'running' ? null : iso(row.finishedAt),
@@ -323,7 +328,7 @@ async function imageSteps(
     ),
     db.all<VersionRow>(
       `SELECT repo, round, status, error, created_at AS "createdAt", started_at AS "startedAt",
-              finished_at AS "finishedAt"
+              finished_at AS "finishedAt", coalesce(status = 'ready' AND image_ref = base_image, false) AS unbuilt
          FROM sandbox_recipes WHERE org_id = $1 AND repo = ANY($2::text[]) ORDER BY created_at, version`,
       [orgId, repos],
     ),
@@ -385,24 +390,41 @@ async function imageSteps(
       if (!held(repo, q) || versions.some((v) => v.repo === repo && ms(v.createdAt)! >= ms(q.createdAt)!)) continue
       ours.push({
         at: ms(q.createdAt)!,
-        step: { kind: 'build', state: 'waiting', since: null, until: null, repos: [repo], round: q.round, error: null },
+        step: {
+          kind: 'build',
+          state: 'waiting',
+          since: null,
+          until: null,
+          repos: [repo],
+          round: q.round,
+          error: null,
+          unbuilt: false,
+        },
       })
     }
   }
   for (const v of versions) {
     if (!held(v.repo, v)) continue
-    const state: StudyStepState =
-      v.status === 'ready' ? 'done' : v.status === 'failed' ? 'failed' : v.status === 'running' ? 'running' : 'waiting'
+    const state: StudyStepState = v.unbuilt
+      ? 'skipped'
+      : v.status === 'ready'
+        ? 'done'
+        : v.status === 'failed'
+          ? 'failed'
+          : v.status === 'running'
+            ? 'running'
+            : 'waiting'
     ours.push({
       at: ms(v.createdAt)!,
       step: {
         kind: 'build',
         state,
-        since: iso(v.startedAt),
+        since: v.unbuilt ? null : iso(v.startedAt),
         until: state === 'done' || state === 'failed' ? iso(v.finishedAt) : null,
         repos: [v.repo],
         round: v.round ?? 1,
         error: v.error,
+        unbuilt: v.unbuilt,
       },
     })
   }
@@ -420,24 +442,27 @@ async function imageSteps(
   const before = repos.filter((r) => asked(r) || versions.some((v) => v.repo === r))
   if (!before.length) return { steps: [], defaultImage }
   const skipped = (kind: 'base') => ({ kind, state: 'skipped' as const, since: null, until: null })
+  // Each repo's current version (its latest ready one): built, or the base itself.
+  const current = new Map(versions.filter((v) => v.status === 'ready').map((v) => [v.repo, v]))
   const built = before.filter((r) => ready.has(r))
+  const builds = [false, true]
+    .map((unbuilt) => ({ unbuilt, repos: built.filter((r) => current.get(r)!.unbuilt === unbuilt) }))
+    .filter((b) => b.repos.length)
+    .map(({ unbuilt, repos }) => ({
+      kind: 'build' as const,
+      state: 'skipped' as const,
+      since: null,
+      until: null,
+      repos,
+      round: 1,
+      error: null,
+      unbuilt,
+    }))
   return {
     steps: [
       ...(pulls ? [skipped('base')] : []),
       { kind: 'tools', state: 'skipped', since: null, until: null, repos: before, round: 1, error: null },
-      ...(built.length
-        ? [
-            {
-              kind: 'build' as const,
-              state: 'skipped' as const,
-              since: null,
-              until: null,
-              repos: built,
-              round: 1,
-              error: null,
-            },
-          ]
-        : []),
+      ...builds,
     ],
     defaultImage,
   }

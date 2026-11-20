@@ -95,14 +95,12 @@ a test binary in a sandbox can take 20 minutes.
 The stack takes about 1.2 GB. On Docker, a study runs one sandbox at a time:
 a session's prep and the runs take turns. A sandbox building a Rust
 workspace's tests takes about 2.5 GB more, so raise the count only with that
-much memory free for each extra sandbox. Two settings hold it to one, and
-both need raising:
-
-- **Sandboxes at once**, under Session Replay → Sandboxes: 1 on Docker,
-  4 on Kubernetes and Modal. It caps everything the organization runs, and
-  a new study's **Parallel runs** starts from it.
-- `--parallel 1` on the `replay` service in `docker-compose.yml`: the runs
-  this machine's replay worker takes at once.
+much memory free for each extra sandbox. One setting holds it to one:
+**Sandboxes at once**, under Session Replay → Sandboxes (1 on Docker, 4 on
+Kubernetes and Modal). It caps everything the organization runs, and a new
+study's **Parallel runs** starts from it. The `mining` and `replay` services
+in `docker-compose.yml` each take up to 4 at once (`--parallel 4`), so above
+4, raise those too.
 
 To tell whether Docker is swapping on a Mac (Apple Virtualization
 framework), compare the VM's footprint with how much of it is in RAM:

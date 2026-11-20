@@ -1457,6 +1457,45 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
     expect((await stepsOf()).defaultImage).toEqual([])
   })
 
+  it('shows a recipe that adds nothing to the base image as a build skipped, and where a harness image is (AL-299)', async () => {
+    await harnessImage('ok', ago(86400))
+    await request({ status: 'done', at: later(1) })
+    await version(1, 'ready', later(2))
+    await h.db.run(`UPDATE sandbox_recipes SET image_ref = base_image WHERE org_id = $1`, [owner.orgId])
+    expect(await step('build'), 'its image is the base itself').toMatchObject({ state: 'skipped', unbuilt: true })
+    expect(await step('harness')).toMatchObject({ state: 'skipped', provider: 'docker' })
+
+    await h.db.run(`UPDATE sandbox_recipes SET image_ref = 'tuneloop-repo-image:1' WHERE org_id = $1`, [owner.orgId])
+    expect(await step('build'), 'built').toMatchObject({ state: 'done', unbuilt: false })
+
+    const was = await h.db.get<{ id: string | null; secret: unknown }>(
+      `SELECT modal_token_id AS id, modal_token_secret AS secret FROM org_sandbox WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    await h.db.run(
+      `UPDATE org_sandbox SET provider = 'modal', modal_token_id = 'ak-test', modal_token_secret = '{}'
+        WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    try {
+      await h.db.run(
+        `INSERT INTO harness_images (org_id, provider, bundle, status, how, started_at, finished_at, created_at)
+         VALUES ($1, 'modal', 'b1', 'ok', 'build', ${ago(86400)}, ${ago(86400)}, ${ago(86400)})`,
+        [owner.orgId],
+      )
+      expect(await step('harness'), 'in the Modal workspace').toMatchObject({
+        state: 'skipped',
+        how: 'build',
+        provider: 'modal',
+      })
+    } finally {
+      await h.db.run(
+        `UPDATE org_sandbox SET provider = 'docker', modal_token_id = $2, modal_token_secret = $3 WHERE org_id = $1`,
+        [owner.orgId, was!.id, was!.secret === null ? null : JSON.stringify(was!.secret)],
+      )
+    }
+  })
+
   it('skips, for a later study, what an earlier one made: a second study on the same repo goes to its preps', async () => {
     await harnessImage('ok', ago(86400))
     await request({ status: 'done', at: ago(86400), steps: { base: { since: T, until: T, pulled: true } } })

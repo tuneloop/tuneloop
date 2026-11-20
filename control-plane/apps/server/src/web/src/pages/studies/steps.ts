@@ -78,7 +78,10 @@ const SKIPPED: Record<StudyStep['kind'], string> = {
 /** Where it stands, in a few words: its time once ended, since when while it runs, or why it was skipped. */
 export function stepStatus(step: StudyStep, now: number): string {
   if (step.state === 'skipped') {
-    return step.kind === 'judging' && !step.comparisons ? 'nothing to compare' : SKIPPED[step.kind]
+    if (step.kind === 'judging' && !step.comparisons) return 'nothing to compare'
+    if (step.kind === 'harness' && step.provider === 'modal') return 'already in your Modal workspace'
+    if (step.kind === 'build' && step.unbuilt) return 'nothing to add to the base image'
+    return SKIPPED[step.kind]
   }
   const parts: string[] = []
   if (step.kind === 'prep' && step.state === 'running') parts.push(`${step.done} of ${step.sessions} done`)
@@ -108,8 +111,9 @@ export function stepHover(step: StudyStep): string {
   switch (step.kind) {
     case 'harness':
       return step.how === 'build'
-        ? 'The coding agents runs use (Claude Code, Codex, OpenCode, pi), as one image, built here. Built once; ' +
-            'again only when an update changes their versions.'
+        ? 'The coding agents runs use (Claude Code, Codex, OpenCode, pi), as one image, built ' +
+            (step.provider === 'modal' ? 'in your Modal workspace' : 'here') +
+            '. Built once; again only when an update changes their versions.'
         : 'The coding agents runs use (Claude Code, Codex, OpenCode, pi), as one image. Downloaded once; again ' +
             'only when an update changes their versions.'
     case 'base':

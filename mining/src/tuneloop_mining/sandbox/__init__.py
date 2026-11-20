@@ -58,6 +58,7 @@ def provider_for(
     modal_token_id: str | None = None,
     modal_token_secret: str | None = None,
     modal_registry_secret: str | None = None,
+    base_image: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> Provider:
     env = os.environ if environ is None else environ
@@ -72,7 +73,9 @@ def provider_for(
 
         if not modal_token_id or not modal_token_secret:
             raise SandboxError("the Modal provider needs the organization's token id and token secret")
-        return ModalProvider(modal_token_id, modal_token_secret, registry_secret=modal_registry_secret)
+        return ModalProvider(
+            modal_token_id, modal_token_secret, registry_secret=modal_registry_secret, base_image=base_image
+        )
     raise SandboxError(f"no sandbox provider {name!r}: the choices are {', '.join(NAMES)}")
 
 
