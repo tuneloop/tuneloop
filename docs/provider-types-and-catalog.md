@@ -47,7 +47,7 @@ pub enum ProviderType {
 }
 ```
 
-Every provider in authored config must name one of these types. There is no `custom` escape hatch (see [Migration Path](#migration-path)).
+Every provider in authored config must name one of these types. There is no `custom` escape hatch (see [Migration Path](#migration-path)). (Since 2026-11-20, a customer's own gateway is the exception: see [custom-providers.md](custom-providers.md).)
 
 Each type expands to a pre-configured `Provider` with:
 - **Fixed**: `transport`, `base_url` (or region for Bedrock), `strip_path_prefix`, `allow_client_credential`, `billing`, `price_list`, and a default `wire`
