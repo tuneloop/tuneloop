@@ -488,6 +488,7 @@ mod tests {
             bearer_auth: false,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
             translate: None,
+            custom: Default::default(),
         }
     }
 

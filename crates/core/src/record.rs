@@ -208,6 +208,38 @@ pub fn summarize_anthropic_sse(raw: &[u8]) -> StreamSummary {
     summary
 }
 
+/// The cost a custom provider's gateway reported for this response, in USD:
+/// the `cost` beside its usage (docs/custom-providers.md, "Cost").
+///
+/// OpenRouter writes it on every response and LiteLLM on a stream when asked,
+/// each into the usage it already sends: a non-streamed body's `usage`, a
+/// Messages stream's `message_delta`, a Responses stream's terminal
+/// `response.usage`, a chat stream's last chunk. So this looks in the same few
+/// places in any of them, and the last figure seen is the total.
+///
+/// Read for a custom provider alone. A catalog host that sent the field would
+/// not be believed over the price table.
+pub fn reported_usd(body: &[u8]) -> Option<f64> {
+    let cost_in = |value: &serde_json::Value| {
+        [
+            value.get("usage"),
+            value.get("response").and_then(|r| r.get("usage")),
+            value.get("message").and_then(|m| m.get("usage")),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|usage| usage.get("cost").and_then(serde_json::Value::as_f64))
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)
+    };
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        return cost_in(&value);
+    }
+    body.split(|b| *b == b'\n').rev().find_map(|line| {
+        let payload = trim_ascii(strip_cr(line).strip_prefix(b"data:")?);
+        cost_in(&serde_json::from_slice::<serde_json::Value>(payload).ok()?)
+    })
+}
+
 fn strip_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }

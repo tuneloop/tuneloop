@@ -257,7 +257,7 @@ impl Default for Cost {
 }
 
 impl Cost {
-    fn absent(reason: CostAbsent) -> Self {
+    pub fn absent(reason: CostAbsent) -> Self {
         Self {
             usd: None,
             table_version: PRICE_TABLE_VERSION.to_string(),
@@ -364,6 +364,42 @@ pub fn cost_of(
         } else {
             CostBasis::Billed
         }),
+    }
+}
+
+/// `Cost::table_version` for a figure the upstream reported itself: a custom
+/// provider's gateway says what the request cost (docs/custom-providers.md),
+/// and no table here can recompute it.
+pub const REPORTED: &str = "reported";
+
+/// `Cost::table_version` for a figure priced at rates the snapshot carries on
+/// the model, rather than at the price table's.
+pub const SNAPSHOT_RATES: &str = "snapshot";
+
+/// A metered request at the cost its upstream reported.
+///
+/// Billed: it is what the gateway charged the key. Which the record keeps
+/// apart from a figure priced here through `table_version`, not the basis,
+/// because the basis says who pays and a spend total sums every billed row.
+pub fn reported_cost(usd: f64) -> Cost {
+    Cost {
+        usd: Some(usd),
+        table_version: REPORTED.to_string(),
+        absent: None,
+        basis: Some(CostBasis::Billed),
+    }
+}
+
+/// A metered request priced at rates the model carries itself.
+pub fn cost_at_rates(price: &ModelPrice, tokens: Tokens, usage_reported: bool) -> Cost {
+    if !usage_reported {
+        return Cost::absent(CostAbsent::UsageAbsent);
+    }
+    Cost {
+        usd: Some(usd_at(price, tokens)),
+        table_version: SNAPSHOT_RATES.to_string(),
+        absent: None,
+        basis: Some(CostBasis::Billed),
     }
 }
 

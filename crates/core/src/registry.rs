@@ -19,7 +19,7 @@
 //! first-writer-wins, and globs -- so no organization's routing changes under
 //! it until it republishes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use regex::Regex;
 
@@ -27,6 +27,7 @@ use crate::capability::Capabilities;
 use crate::config::{
     Alias, Billing, Credential, OtherWire, PriceRef, ResolvedProvider, Transport, Wire,
 };
+use crate::pricing::ModelPrice;
 use crate::translate::{adapter_exists, Translation};
 
 #[derive(Debug, thiserror::Error)]
@@ -79,8 +80,22 @@ pub enum ResolveError {
     UnknownAliasOption { alias: String, option: String },
 }
 
+/// What a custom provider adds to a request (docs/custom-providers.md).
+/// Empty on every catalog type.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CustomTraits {
+    /// See `Provider::auth_header`.
+    pub auth_header: Option<String>,
+    /// See `Provider::headers`.
+    pub headers: BTreeMap<String, String>,
+    /// See `ModelSpec::Mapped::body`.
+    pub body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// See `ModelSpec::Mapped::rates`.
+    pub rates: Option<ModelPrice>,
+}
+
 /// Where a request is going, under what name, and how to talk to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
     /// The gateway id that answered: the namespaced `provider/model` when the
     /// request named an alias, and otherwise the name it asked for with any
@@ -138,6 +153,8 @@ pub struct Resolved {
     /// [`Capabilities::declines_long_context`], the first caller on this side
     /// of the decision.
     pub capabilities: Capabilities,
+    /// What a custom provider adds. Empty for every catalog type.
+    pub custom: CustomTraits,
 }
 
 impl Resolved {
@@ -168,6 +185,22 @@ impl Resolved {
         }
     }
 
+    /// This model's rates: written on the model when it carries its own, and
+    /// otherwise the price table's at [`Resolved::price_key`]. `None` is a
+    /// model with no price anywhere.
+    pub fn rates(&self) -> Option<ModelPrice> {
+        self.custom.rates.or_else(|| {
+            let (list, key) = self.price_key();
+            crate::pricing::price_for(list, key)
+        })
+    }
+
+    /// Whether this model is a custom provider's, whose gateway reports what
+    /// a request cost and which publish may leave unpriced.
+    pub fn is_custom(&self) -> bool {
+        self.provider_type == Some(crate::catalog::ProviderType::Custom)
+    }
+
     /// Whether this model is reached through Bedrock's InvokeModel. Only Claude
     /// models are; an OpenAI-format one on Bedrock keeps only the signing.
     pub fn invokes_bedrock(&self) -> bool {
@@ -190,6 +223,10 @@ struct Entry {
     /// The model's own endpoint, trailing slash removed. See
     /// `ModelSpec::Mapped::base_url`.
     base_url: Option<String>,
+    /// See `ModelSpec::Mapped::body`.
+    body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// See `ModelSpec::Mapped::rates`.
+    rates: Option<ModelPrice>,
 }
 
 struct Pattern {
@@ -318,6 +355,8 @@ impl Registry {
                         base_url: spec
                             .base_url()
                             .map(|url| url.trim_end_matches('/').to_string()),
+                        body: spec.body().cloned(),
+                        rates: spec.rates(),
                     },
                 );
             }
@@ -557,6 +596,8 @@ impl Registry {
                 capabilities: entry.capabilities.clone(),
                 price: entry.price.clone(),
                 base_url: entry.base_url.clone(),
+                body: entry.body.clone(),
+                rates: entry.rates,
             })
         } else {
             self.patterns.iter().find_map(|pattern| {
@@ -572,6 +613,8 @@ impl Registry {
                     capabilities: Capabilities::default(),
                     price: None,
                     base_url: None,
+                    body: None,
+                    rates: None,
                 })
             })
         };
@@ -635,6 +678,12 @@ impl Registry {
             bearer_auth: provider.bearer_auth,
             upstream_model: found.upstream,
             translate,
+            custom: CustomTraits {
+                auth_header: provider.auth_header.clone(),
+                headers: provider.headers.clone(),
+                body: found.body,
+                rates: found.rates,
+            },
         })
     }
 
@@ -666,6 +715,8 @@ struct Found {
     capabilities: Capabilities,
     price: Option<PriceRef>,
     base_url: Option<String>,
+    body: Option<serde_json::Map<String, serde_json::Value>>,
+    rates: Option<ModelPrice>,
 }
 
 /// Where one model is reached: its own endpoint when the snapshot names one,

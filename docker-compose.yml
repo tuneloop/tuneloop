@@ -93,6 +93,10 @@ services:
       ROUTER_BIND: 0.0.0.0:4318
       ROUTER_BLOB_DIR: /data/blobs
       ROUTER_SPOOL_DIR: /data/spool
+      # A custom provider here is usually a gateway on this machine or behind
+      # its VPN (http://host.docker.internal:4000). A hosted gateway leaves
+      # this unset: custom providers then reach public https:// addresses only.
+      ROUTER_CUSTOM_PROVIDERS_PRIVATE: allow
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - blobs:/data/blobs

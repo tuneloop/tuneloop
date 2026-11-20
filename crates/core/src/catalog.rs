@@ -63,10 +63,21 @@ pub enum ProviderType {
     DeepSeek,
     #[serde(rename = "zai")]
     Zai,
+    /// A gateway of the customer's own -- a LiteLLM proxy, an OpenRouter
+    /// account -- whose address, key and model names are all theirs
+    /// (docs/custom-providers.md).
+    ///
+    /// Not a catalog type: it has no entry in `providers.json`, is not in
+    /// [`ProviderType::ALL`], and [`ProviderType::parse`] does not return it.
+    /// `compile` recognises its spelling before looking a type up, and builds
+    /// it from what the author wrote. Its models declare no capabilities, so
+    /// nothing reshapes their requests.
+    #[serde(rename = "custom")]
+    Custom,
 }
 
 impl ProviderType {
-    /// Every type, for the control plane's type picker.
+    /// Every catalog type, for the control plane's type picker.
     pub const ALL: [ProviderType; 15] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
@@ -105,14 +116,18 @@ impl ProviderType {
             ProviderType::Moonshot => "moonshot",
             ProviderType::DeepSeek => "deepseek",
             ProviderType::Zai => "zai",
+            ProviderType::Custom => "custom",
         }
     }
 
+    /// A catalog type by its spelling. Never [`ProviderType::Custom`], which
+    /// has no catalog entry to look up.
     pub fn parse(name: &str) -> Option<ProviderType> {
         Self::ALL.into_iter().find(|t| t.as_str() == name)
     }
 
-    /// What this type fixes. Every variant has an entry; a test holds that.
+    /// What this type fixes. Every catalog variant has an entry; a test holds
+    /// that. Panics on [`ProviderType::Custom`], which fixes nothing.
     pub fn spec(self) -> &'static TypeSpec {
         catalog()
             .types
@@ -334,6 +349,18 @@ mod tests {
             ProviderType::ALL.len(),
             "an entry in providers.json that no variant names is unreachable"
         );
+    }
+
+    /// A compiled snapshot names `custom`, so the gateway reads it; nothing
+    /// looks it up in the catalog, which has no entry for it.
+    #[test]
+    fn custom_reads_from_a_snapshot_and_is_no_catalog_type() {
+        let parsed: ProviderType = serde_json::from_value(Value::String("custom".into())).unwrap();
+        assert_eq!(parsed, ProviderType::Custom);
+        assert_eq!(parsed.as_str(), "custom");
+        assert_eq!(ProviderType::parse("custom"), None);
+        assert!(!ProviderType::ALL.contains(&ProviderType::Custom));
+        assert!(!catalog().types.contains_key("custom"));
     }
 
     /// §5: two providers serving one model get one declaration. Haiku's

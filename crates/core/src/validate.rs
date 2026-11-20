@@ -2169,4 +2169,41 @@ mod tests {
         );
         assert!(json["errors"][0]["message"].is_string());
     }
+
+    /// docs/custom-providers.md: a custom provider publishes, and its models
+    /// route once they carry rates, as a study's draft needs them to.
+    #[test]
+    fn a_custom_provider_publishes_and_its_priced_models_route() {
+        let custom = |rates: Value| {
+            json!({
+                "providers": [{
+                    "id": "openrouter",
+                    "type": "custom",
+                    "base_url": "https://openrouter.ai/api",
+                    "wires": ["anthropic_messages", "openai_responses"],
+                    "models": [
+                        {"id": "anthropic/claude-opus-5.5", "rates": rates},
+                        "moonshotai/kimi-k3",
+                    ],
+                }],
+                "routing": {
+                    "model_id": "tuneloop-auto",
+                    "default": ["openrouter/anthropic/claude-opus-5.5"],
+                    "rules": [],
+                },
+            })
+        };
+        let report = validate(custom(json!({"input": 5, "output": 25})));
+        assert!(report.ok, "{:?}", report.errors);
+        let compiled = report.compiled.expect("a snapshot");
+        assert_eq!(
+            compiled["routing"]["rank_prices"],
+            json!({"openrouter/anthropic/claude-opus-5.5": 25.0})
+        );
+
+        let mut unranked = custom(json!({"input": 5, "output": 25}));
+        unranked["routing"]["default"] = json!(["openrouter/moonshotai/kimi-k3"]);
+        let refused = format!("{:?}", refusal(unranked));
+        assert!(refused.contains("`rates`"), "{refused}");
+    }
 }

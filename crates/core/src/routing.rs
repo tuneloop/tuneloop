@@ -1121,7 +1121,8 @@ pub enum RoutingError {
     #[error(
         "routing: `{model}` has no rank price. `rank_prices` is written at publish from each \
          listed model's output price, and the router ranks by it; republish, and if it is still \
-         missing, the price table has no rate for this model"
+         missing, the price table has no rate for this model. A custom provider's model is \
+         ranked only by the `rates` written on it"
     )]
     MissingRankPrice { model: String },
     #[error(

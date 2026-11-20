@@ -89,6 +89,12 @@ pub struct InFlight {
     /// every model against. `None` only on a request refused before dispatch,
     /// which reached no upstream and is not priced.
     pub price: Option<(String, String)>,
+    /// A custom provider's request (docs/custom-providers.md): priced at what
+    /// its gateway reports, and otherwise at `rates`.
+    pub custom: bool,
+    /// Rates the model carries itself, over the price table's. Only a custom
+    /// model's ever does.
+    pub rates: Option<tuneloop_core::pricing::ModelPrice>,
     /// The provider charges a flat subscription, so a priced turn is plan
     /// consumption rather than money owed. See `config::Billing`.
     pub subscription: bool,
@@ -379,6 +385,8 @@ impl InFlight {
             client_tools: Default::default(),
             upstream_wire: String::new(),
             price: None,
+            custom: false,
+            rates: None,
             subscription: false,
             transport: String::new(),
             model_requested: None,
@@ -835,10 +843,17 @@ fn cost_and_limits(
     in_flight: &InFlight,
     usage: &Usage,
     response_headers: &std::collections::BTreeMap<String, String>,
+    response_body: &[u8],
 ) -> (
     tuneloop_core::pricing::Cost,
     Option<tuneloop_core::record::AnthropicLimits>,
 ) {
+    if in_flight.custom {
+        return (
+            custom_cost(in_flight, usage, response_headers, response_body),
+            anthropic_limits_from(response_headers),
+        );
+    }
     // The reference the resolution carried, set at dispatch. Absent only on a
     // request that never reached an upstream, which has no usage to price.
     let Some((price_list, price_model)) = in_flight.price.clone() else {
@@ -863,6 +878,50 @@ fn cost_and_limits(
         in_flight.subscription,
     );
     (cost, anthropic_limits_from(response_headers))
+}
+
+/// What a custom provider's request cost (docs/custom-providers.md, "Cost"):
+/// what its gateway reported in the response, then LiteLLM's cost header on a
+/// response that did not stream, then the model's own rates, and otherwise
+/// nothing -- never a price-table entry that happens to share its name.
+///
+/// The header only off a stream: LiteLLM sends it before the body, which on a
+/// stream is before anything is known to price.
+fn custom_cost(
+    in_flight: &InFlight,
+    usage: &Usage,
+    response_headers: &std::collections::BTreeMap<String, String>,
+    response_body: &[u8],
+) -> tuneloop_core::pricing::Cost {
+    use tuneloop_core::pricing::{cost_at_rates, reported_cost, Cost, CostAbsent};
+    if let Some(usd) = tuneloop_core::record::reported_usd(response_body) {
+        return reported_cost(usd);
+    }
+    if !in_flight.stream {
+        if let Some(usd) = response_headers
+            .get("x-litellm-response-cost")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+        {
+            return reported_cost(usd);
+        }
+    }
+    match &in_flight.rates {
+        Some(rates) => cost_at_rates(
+            rates,
+            Tokens {
+                input: usage.input_tokens,
+                output: usage.output_tokens,
+                cache_read: usage.cache_read_tokens,
+                cache_creation_total: usage.cache_creation_tokens,
+                cache_creation_5m: usage.cache_creation_5m,
+                cache_creation_1h: usage.cache_creation_1h,
+            },
+            usage.source == UsageSource::Reported,
+        ),
+        None if usage.source == UsageSource::Reported => Cost::absent(CostAbsent::UnknownModel),
+        None => Cost::absent(CostAbsent::UsageAbsent),
+    }
 }
 
 /// Read the response back in whichever vocabulary it was written.
@@ -974,7 +1033,12 @@ fn assemble(captured: &Captured) -> CaptureRecord {
     );
 
     let aborted = really_aborted(captured, &stop_reason);
-    let (cost, anthropic_limits) = cost_and_limits(in_flight, &usage, &captured.response_headers);
+    let (cost, anthropic_limits) = cost_and_limits(
+        in_flight,
+        &usage,
+        &captured.response_headers,
+        &captured.response_body,
+    );
 
     CaptureRecord {
         id: in_flight.id.clone(),
@@ -1241,8 +1305,9 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
     let summary = summarize_anthropic_sse(&sse);
     let aborted = really_aborted(captured, &summary.stop_reason);
     let in_flight = &captured.in_flight;
+    // Bedrock's event stream: a catalog provider, so never a reported cost.
     let (cost, anthropic_limits) =
-        cost_and_limits(in_flight, &summary.usage, &captured.response_headers);
+        cost_and_limits(in_flight, &summary.usage, &captured.response_headers, &[]);
 
     CaptureRecord {
         id: in_flight.id.clone(),
@@ -1920,6 +1985,95 @@ mod tests {
         c.in_flight.price = Some(("anthropic".into(), "claude-haiku-4-5".into()));
         let record = build_record(&c);
         assert!(record.cost.usd.is_some(), "{:?}", record.cost);
+    }
+
+    /// docs/custom-providers.md, "Cost": a custom provider's request is
+    /// priced at what its gateway reported, then at the model's own rates.
+    fn custom(stream: bool, response: &'static [u8]) -> Captured {
+        let mut c = captured(stream, response);
+        c.in_flight.custom = true;
+        // A list that does price this name: a custom model must not take it.
+        c.in_flight.price = Some(("custom".into(), "claude-haiku-4-5".into()));
+        c
+    }
+
+    /// LiteLLM writes it into a stream's `message_delta` usage when asked,
+    /// OpenRouter into every response's.
+    #[test]
+    fn a_custom_providers_stream_is_priced_at_the_cost_it_reported() {
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":17,\"cost\":0.0042}}\n\n";
+        let record = build_record(&custom(true, sse));
+        assert_eq!(record.cost.usd, Some(0.0042));
+        assert_eq!(record.cost.table_version, tuneloop_core::pricing::REPORTED);
+        assert_eq!(
+            record.cost.basis,
+            Some(tuneloop_core::pricing::CostBasis::Billed)
+        );
+    }
+
+    #[test]
+    fn a_custom_providers_responses_body_is_priced_at_the_cost_it_reported() {
+        let json = br#"{"id":"resp_1","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"cost":0.25}}"#;
+        let mut c = custom(false, json);
+        c.in_flight.wire = Wire::OpenaiResponses;
+        c.in_flight.upstream_wire = "openai_responses".into();
+        assert_eq!(build_record(&c).cost.usd, Some(0.25));
+    }
+
+    /// LiteLLM's header, off a stream only: it is sent before the body.
+    #[test]
+    fn litellms_cost_header_prices_a_custom_response_that_did_not_stream() {
+        let json = br#"{"id":"msg_2","stop_reason":"end_turn","usage":{"input_tokens":13,"output_tokens":5}}"#;
+        let mut c = custom(false, json);
+        c.response_headers
+            .insert("x-litellm-response-cost".into(), "0.0031".into());
+        assert_eq!(build_record(&c).cost.usd, Some(0.0031));
+
+        let sse = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":13,\"output_tokens\":5}}\n\n";
+        let mut streamed = custom(true, sse);
+        streamed
+            .response_headers
+            .insert("x-litellm-response-cost".into(), "0.0".into());
+        assert_eq!(build_record(&streamed).cost.usd, None);
+    }
+
+    /// Nothing reported: the model's own rates, and without them no price
+    /// at all -- not the price table's, under a name that happens to match.
+    #[test]
+    fn an_unreported_custom_cost_is_priced_at_the_models_rates_or_not_at_all() {
+        let json = br#"{"id":"msg_2","stop_reason":"end_turn","usage":{"input_tokens":1000000,"output_tokens":1000000}}"#;
+        let mut c = custom(false, json);
+        let unpriced = build_record(&c);
+        assert_eq!(unpriced.cost.usd, None);
+        assert_eq!(
+            unpriced.cost.absent,
+            Some(tuneloop_core::pricing::CostAbsent::UnknownModel)
+        );
+
+        c.in_flight.rates = Some(tuneloop_core::pricing::ModelPrice {
+            input: 1.0,
+            output: 4.0,
+            cache_write_5m: 1.0,
+            cache_write_1h: 1.0,
+            cache_read: 0.1,
+        });
+        let priced = build_record(&c);
+        assert_eq!(priced.cost.usd, Some(5.0));
+        assert_eq!(
+            priced.cost.table_version,
+            tuneloop_core::pricing::SNAPSHOT_RATES
+        );
+    }
+
+    /// The field is believed from a custom provider alone.
+    #[test]
+    fn a_catalog_providers_reported_cost_is_not_believed() {
+        let json = br#"{"id":"msg_2","stop_reason":"end_turn","usage":{"input_tokens":13,"output_tokens":5,"cost":99.0}}"#;
+        let mut c = captured(false, json);
+        c.in_flight.price = Some(("anthropic".into(), "claude-haiku-4-5".into()));
+        let record = build_record(&c);
+        assert_ne!(record.cost.usd, Some(99.0));
+        assert!(record.cost.usd.is_some());
     }
 
     #[test]

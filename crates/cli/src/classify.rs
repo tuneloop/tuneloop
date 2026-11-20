@@ -645,6 +645,7 @@ mod tests {
             bearer_auth: false,
             upstream_model: "claude-haiku-4-5".to_string(),
             translate: None,
+            custom: Default::default(),
         }
     }
 

@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::catalog::{CatalogModel, EndpointSpec, ProviderType, TypeSpec};
+use crate::catalog::{CatalogModel, EndpointSpec, ProviderType};
 use crate::config::{Alias, AliasOption, Billing, PriceRef, Transport};
 
 /// What happens to the bare name of a model two providers both serve.
@@ -299,7 +299,7 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
         };
         let provider_id = owner.split('/').next().unwrap_or_default();
         if let Some(provider) = expanded.iter().find(|p| p.id == provider_id) {
-            if provider.credential_missing && !provider.spec.allow_client_credential {
+            if provider.credential_missing && !provider.forwards_caller {
                 warnings.push(format!(
                     "`{}` is owned by `{provider_id}`, which has no credential: the bare name will \
                      be refused while `{owner}` is unavailable",
@@ -312,7 +312,7 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
     let climbs = subscription_first(&mut root, &expanded);
     let subscription_types: Vec<(String, ProviderType)> = expanded
         .iter()
-        .filter(|p| p.spec.allow_client_credential)
+        .filter(|p| p.forwards_caller)
         .map(|p| (p.id.clone(), p.provider_type))
         .collect();
 
@@ -358,7 +358,7 @@ fn subscription_first(root: &mut Map<String, Value>, expanded: &[Expanded]) -> b
         Some(Value::Bool(set)) => *set,
         // Anything else is the parser's to refuse, with a path, below.
         Some(_) => return false,
-        None => expanded.iter().any(|p| p.spec.allow_client_credential),
+        None => expanded.iter().any(|p| p.forwards_caller),
     };
     routing.insert(key.to_string(), json!(resolved));
     resolved
@@ -436,10 +436,7 @@ fn rank_prices(document: &Value, listed: &[String]) -> Option<BTreeMap<String, f
     let config = Config::from_json(document.clone()).ok()?;
     let providers = config.clone().resolve(&structural_opener()).ok()?;
     let registry = config.registry(providers).ok()?;
-    let output = |model: &crate::registry::Resolved| {
-        let (list, key) = model.price_key();
-        crate::pricing::price_for(list, key).map(|price| price.output)
-    };
+    let output = |model: &crate::registry::Resolved| model.rates().map(|price| price.output);
     let mut own_wire: BTreeMap<String, Option<f64>> = BTreeMap::new();
     for model in registry.exact_models() {
         own_wire.insert(model.gateway_model.clone(), output(&model));
@@ -535,7 +532,7 @@ fn subscription_only_lists(root: &Map<String, Value>, expanded: &[Expanded]) -> 
         let provider_id = model.split('/').next().unwrap_or_default();
         expanded
             .iter()
-            .any(|p| p.id == provider_id && p.spec.allow_client_credential && p.credential_missing)
+            .any(|p| p.id == provider_id && p.forwards_caller && p.credential_missing)
     };
     lists_of(root)
         .into_iter()
@@ -611,8 +608,12 @@ fn take_fallback(root: &mut Map<String, Value>) -> Result<Option<BareAliasFallba
 struct Expanded {
     id: String,
     provider_type: ProviderType,
-    spec: &'static TypeSpec,
-    /// Catalog ids, in the order enabled.
+    /// Whether the type forwards the caller's own credential. See
+    /// `TypeSpec::allow_client_credential`.
+    forwards_caller: bool,
+    billing: Billing,
+    /// Catalog ids, in the order enabled. Empty for a custom provider, whose
+    /// models are no catalog's and so own no bare alias.
     models: Vec<CatalogModel>,
     credential_missing: bool,
     document: Value,
@@ -621,6 +622,7 @@ struct Expanded {
 fn known_types() -> String {
     ProviderType::ALL
         .iter()
+        .chain([&ProviderType::Custom])
         .map(|t| t.as_str())
         .collect::<Vec<_>>()
         .join(", ")
@@ -630,6 +632,9 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
     let named_id = provider.get("id").and_then(Value::as_str);
     let label = named_id.unwrap_or("<unnamed>").to_string();
 
+    if provider.get("type").and_then(Value::as_str) == Some(ProviderType::Custom.as_str()) {
+        return expand_custom(provider);
+    }
     let provider_type = match provider.get("type") {
         None => {
             return Err(CompileError::Untyped {
@@ -877,11 +882,422 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
     Ok(Expanded {
         id,
         provider_type,
-        spec,
+        forwards_caller: spec.allow_client_credential,
+        billing: spec.billing,
         models,
         credential_missing,
         document: Value::Object(out),
     })
+}
+
+/// The fields a custom provider takes (docs/custom-providers.md).
+const CUSTOM_FIELDS: [&str; 8] = [
+    "id",
+    "type",
+    "base_url",
+    "credential",
+    "auth_header",
+    "headers",
+    "wires",
+    "models",
+];
+
+/// The fields of one custom model, when written as a mapping.
+const CUSTOM_MODEL_FIELDS: [&str; 6] =
+    ["id", "upstream_id", "wires", "context_1m", "body", "rates"];
+
+/// Headers a custom provider may not fix: the credential's, which belong
+/// sealed in `credential`, and the ones that frame the request itself.
+const UNFIXABLE_HEADERS: [&str; 9] = [
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "x-tuneloop-key",
+];
+
+/// Body fields a custom model may not set: the gateway writes `model` (the
+/// upstream id), and whether to stream is the client's.
+const UNSETTABLE_BODY_FIELDS: [&str; 2] = ["model", "stream"];
+
+/// A custom provider, as the snapshot carries it.
+///
+/// Everything a catalog type would fix is the author's here: the address, the
+/// wires each model is served on, the model names. What it never carries is a
+/// capability: a custom model declares nothing, so no remedy reshapes its
+/// requests and what its gateway refuses, it refuses.
+fn expand_custom(provider: &Map<String, Value>) -> Result<Expanded, CompileError> {
+    let provider_type = ProviderType::Custom;
+    let id = match provider.get("id") {
+        None | Some(Value::Null) => provider_type.as_str().to_string(),
+        Some(Value::String(id)) => id.clone(),
+        Some(_) => {
+            return Err(CompileError::BadField {
+                provider: "<unnamed>".into(),
+                field: "id".into(),
+                problem: "must be a string".into(),
+            })
+        }
+    };
+    let bad = |field: &str, problem: &str| CompileError::BadField {
+        provider: id.clone(),
+        field: field.to_string(),
+        problem: problem.to_string(),
+    };
+    if id.contains('/') {
+        return Err(bad(
+            "id",
+            "must not contain `/`: it is the `<provider>/` half of every model id this serves",
+        ));
+    }
+    for field in provider.keys() {
+        if !CUSTOM_FIELDS.contains(&field.as_str()) {
+            return Err(CompileError::UnknownField {
+                provider: id,
+                field: field.clone(),
+            });
+        }
+    }
+
+    let base_url = match provider.get("base_url") {
+        Some(Value::String(raw)) => {
+            check_base_url(raw).map_err(|problem| bad("base_url", &problem))?
+        }
+        None | Some(Value::Null) => {
+            return Err(bad(
+                "base_url",
+                "is required: the address of the gateway, like https://openrouter.ai/api",
+            ))
+        }
+        Some(_) => return Err(bad("base_url", "must be a string")),
+    };
+
+    let auth_header = match provider.get("auth_header") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            let name = name.trim().to_ascii_lowercase();
+            if !is_header_name(&name) {
+                return Err(bad("auth_header", "must be a header name"));
+            }
+            Some(name)
+        }
+        Some(_) => return Err(bad("auth_header", "must be a header name")),
+    };
+
+    let mut headers = Map::new();
+    match provider.get("headers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(written)) => {
+            for (name, value) in written {
+                let lower = name.trim().to_ascii_lowercase();
+                if !is_header_name(&lower) {
+                    return Err(bad("headers", &format!("`{name}` is not a header name")));
+                }
+                if UNFIXABLE_HEADERS.contains(&lower.as_str())
+                    || auth_header.as_deref() == Some(&lower)
+                {
+                    return Err(bad(
+                        "headers",
+                        &format!(
+                            "may not set `{name}`: a key goes in `credential`, and the request's \
+                             own framing is the gateway's"
+                        ),
+                    ));
+                }
+                let Some(value) = value.as_str().filter(|v| is_header_value(v)) else {
+                    return Err(bad(
+                        "headers",
+                        &format!("`{name}` must be a string of printable characters"),
+                    ));
+                };
+                headers.insert(lower, json!(value));
+            }
+        }
+        Some(_) => {
+            return Err(bad(
+                "headers",
+                "must be a mapping of header names to values",
+            ))
+        }
+    }
+
+    let wires = match provider.get("wires") {
+        Some(value) => parse_wires(value).map_err(|problem| bad("wires", &problem))?,
+        None => {
+            return Err(bad(
+                "wires",
+                "is required: the formats the gateway serves its models over, like \
+                 [anthropic_messages, openai_responses]",
+            ))
+        }
+    };
+
+    let entries = match provider.get("models") {
+        Some(Value::Array(entries)) if !entries.is_empty() => entries,
+        _ => return Err(bad("models", "must list at least one model")),
+    };
+    let mut ids: Vec<String> = Vec::new();
+    let mut models = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let fields = match entry {
+            Value::String(model) => {
+                let mut fields = Map::new();
+                fields.insert("id".into(), json!(model));
+                fields
+            }
+            Value::Object(fields) => fields.clone(),
+            _ => {
+                return Err(bad(
+                    "models",
+                    "entries are a model name, or a mapping with an `id`",
+                ))
+            }
+        };
+        for field in fields.keys() {
+            if !CUSTOM_MODEL_FIELDS.contains(&field.as_str()) {
+                return Err(bad(
+                    "models",
+                    &format!(
+                        "`{field}` is not a field a model takes; it takes {}",
+                        CUSTOM_MODEL_FIELDS.join(", ")
+                    ),
+                ));
+            }
+        }
+        let name = |field: &str| -> Result<Option<String>, CompileError> {
+            match fields.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(name))
+                    if !name.trim().is_empty() && !name.chars().any(char::is_whitespace) =>
+                {
+                    Ok(Some(name.clone()))
+                }
+                Some(_) => Err(bad(
+                    "models",
+                    &format!("a model's `{field}` must be a name with no spaces"),
+                )),
+            }
+        };
+        let Some(model) = name("id")? else {
+            return Err(bad("models", "every model needs an `id`"));
+        };
+        if ids.contains(&model) {
+            return Err(CompileError::DuplicateModel {
+                provider: id,
+                model,
+            });
+        }
+        ids.push(model.clone());
+        let upstream_id = name("upstream_id")?.unwrap_or_else(|| model.clone());
+        let own = match fields.get("wires") {
+            None | Some(Value::Null) => wires.clone(),
+            Some(value) => parse_wires(value)
+                .map_err(|problem| bad("models", &format!("`{model}`'s `wires` {problem}")))?,
+        };
+
+        let mut out = Map::new();
+        out.insert("id".into(), json!(model));
+        out.insert("upstream_id".into(), json!(upstream_id));
+        if own[0] != wires[0] {
+            out.insert("wire".into(), json!(own[0].as_str()));
+        }
+        if own.len() > 1 {
+            let others: Vec<&str> = own[1..].iter().map(|wire| wire.as_str()).collect();
+            out.insert("other_wires".into(), json!(others));
+        }
+        match fields.get("context_1m") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                out.insert("context_1m".into(), json!(true));
+            }
+            Some(_) => {
+                return Err(bad(
+                    "models",
+                    &format!("`{model}`'s `context_1m` must be true or false"),
+                ))
+            }
+        }
+        match fields.get("body") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(body)) => {
+                if let Some(field) = body
+                    .keys()
+                    .find(|field| UNSETTABLE_BODY_FIELDS.contains(&field.as_str()))
+                {
+                    return Err(bad(
+                        "models",
+                        &format!(
+                            "`{model}`'s `body` may not set `{field}`: the gateway sends the \
+                             model as its `upstream_id`, and the client decides whether to stream"
+                        ),
+                    ));
+                }
+                if !body.is_empty() {
+                    out.insert("body".into(), Value::Object(body.clone()));
+                }
+            }
+            Some(_) => {
+                return Err(bad(
+                    "models",
+                    &format!("`{model}`'s `body` must be a mapping of top-level request fields"),
+                ))
+            }
+        }
+        match fields.get("rates") {
+            None | Some(Value::Null) => {}
+            Some(rates) => {
+                let rates = parse_rates(rates)
+                    .map_err(|problem| bad("models", &format!("`{model}`'s `rates` {problem}")))?;
+                out.insert("rates".into(), rates);
+            }
+        }
+        models.push(Value::Object(out));
+    }
+
+    let credential = provider.get("credential").filter(|c| !c.is_null()).cloned();
+    let credential_missing = credential.is_none();
+
+    let mut out = Map::new();
+    out.insert("id".into(), json!(id));
+    out.insert("provider_type".into(), json!(provider_type.as_str()));
+    out.insert("wire".into(), json!(wires[0].as_str()));
+    out.insert("base_url".into(), json!(base_url));
+    // Without a credential the gateway is asked unauthenticated, which a local
+    // LiteLLM with no master key expects. Not `optional`: nothing here wants a
+    // key the author left out.
+    if let Some(credential) = credential {
+        out.insert("credential".into(), credential);
+    }
+    match &auth_header {
+        // Both LiteLLM and OpenRouter take a bearer key on every wire, and
+        // LiteLLM reads an `Authorization` without `Bearer ` as no key at all.
+        None => {
+            out.insert("bearer_auth".into(), json!(true));
+        }
+        Some(name) => {
+            out.insert("auth_header".into(), json!(name));
+        }
+    }
+    if !headers.is_empty() {
+        out.insert("headers".into(), Value::Object(headers));
+    }
+    // A list no price table has, so an unpriced model is unpriced rather than
+    // priced by whatever list its wire would default to under a name that
+    // happens to match.
+    out.insert("price_list".into(), json!(CUSTOM_PRICE_LIST));
+    out.insert("models".into(), Value::Array(models));
+
+    Ok(Expanded {
+        id,
+        provider_type,
+        forwards_caller: false,
+        billing: Billing::Metered,
+        models: Vec::new(),
+        credential_missing,
+        document: Value::Object(out),
+    })
+}
+
+/// The price list a custom provider names: none in `models.json`.
+const CUSTOM_PRICE_LIST: &str = "custom";
+
+/// A custom gateway's address: `http(s)://host[:port][/path]`, trailing slash
+/// removed. A path is the gateway's own root (OpenRouter's `/api`); a query,
+/// a fragment or credentials in the address are refused, since each request's
+/// path is appended to it.
+fn check_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "must be an http:// or https:// address".to_string())?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() {
+        return Err("must name a host".to_string());
+    }
+    if rest.contains(['?', '#', '@']) || rest.chars().any(char::is_whitespace) {
+        return Err(
+            "must be the gateway's address alone, with no query, fragment or credentials"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// A non-empty list of distinct wires, the first the models' own.
+fn parse_wires(value: &Value) -> Result<Vec<crate::config::Wire>, String> {
+    let problem = "must list at least one of anthropic_messages, openai_responses, \
+                   openai_chat_completions, each once";
+    let list: Vec<crate::config::Wire> =
+        serde_json::from_value(value.clone()).map_err(|_| problem.to_string())?;
+    let distinct = list
+        .iter()
+        .enumerate()
+        .all(|(i, wire)| !list[..i].contains(wire));
+    if list.is_empty() || !distinct {
+        return Err(problem.to_string());
+    }
+    Ok(list)
+}
+
+/// Per-million-token USD rates as written, completed into the snapshot's
+/// five. `input` and `output` are required; a cache rate left out is charged
+/// as input, which is what a host that does not discount its cache bills, and
+/// a one-hour write as a five-minute one.
+fn parse_rates(value: &Value) -> Result<Value, String> {
+    let Value::Object(rates) = value else {
+        return Err("must be a mapping of per-million-token rates in USD".to_string());
+    };
+    const KNOWN: [&str; 5] = [
+        "input",
+        "output",
+        "cache_read",
+        "cache_write_5m",
+        "cache_write_1h",
+    ];
+    if let Some(field) = rates.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        return Err(format!("has `{field}`; rates are {}", KNOWN.join(", ")));
+    }
+    let rate = |field: &str| -> Result<Option<f64>, String> {
+        match rates.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .filter(|rate| rate.is_finite() && *rate >= 0.0)
+                .map(Some)
+                .ok_or_else(|| format!("`{field}` must be a number of USD, zero or more")),
+        }
+    };
+    let (Some(input), Some(output)) = (rate("input")?, rate("output")?) else {
+        return Err("needs `input` and `output`".to_string());
+    };
+    let cache_write_5m = rate("cache_write_5m")?.unwrap_or(input);
+    Ok(json!({
+        "input": input,
+        "output": output,
+        "cache_read": rate("cache_read")?.unwrap_or(input),
+        "cache_write_5m": cache_write_5m,
+        "cache_write_1h": rate("cache_write_1h")?.unwrap_or(cache_write_5m),
+    }))
+}
+
+/// RFC 9110's `token`: what a header name may be spelled with.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Visible ASCII, spaces and tabs: a value no header line can be split on.
+fn is_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
 }
 
 /// A catalog model as a `ModelSpec::Mapped` entry. `upstream_id` is always
@@ -978,7 +1394,7 @@ fn alias_table(
                     || match fallback {
                         BareAliasFallback::None => false,
                         BareAliasFallback::SameBilling => {
-                            providers[p].spec.billing == providers[owner].spec.billing
+                            providers[p].billing == providers[owner].billing
                         }
                         BareAliasFallback::Any => true,
                     }
@@ -1668,7 +2084,7 @@ mod tests {
 
     #[test]
     fn an_unknown_type_or_model_is_refused_by_name() {
-        let error = refused("providers:\n  - type: custom\n");
+        let error = refused("providers:\n  - type: anthropic-api\n");
         assert!(matches!(error, CompileError::UnknownType { .. }), "{error}");
         assert!(
             error.to_string().contains("opencode-go"),
@@ -1948,5 +2364,202 @@ mod tests {
                 model.gateway_model
             );
         }
+    }
+
+    const LITELLM: &str = "
+providers:
+  - id: litellm
+    type: custom
+    base_url: http://host.docker.internal:4000/
+    credential: {kind: api_key, key: {nonce: '00', ciphertext: '00'}}
+    headers: {X-LiteLLM-Include-Cost-In-Streaming-Usage: 'true'}
+    wires: [anthropic_messages, openai_responses]
+    models:
+      - claude-opus-4-7
+      - id: opus-bedrock
+        upstream_id: bedrock/us.anthropic.claude-opus-4-7
+        context_1m: true
+        body: {disable_fallbacks: true}
+        rates: {input: 5, output: 25, cache_read: 0.5}
+      - id: glm
+        upstream_id: z-ai/glm-5.3
+        wires: [openai_chat_completions]
+";
+
+    /// docs/custom-providers.md: the author's address, wires and names, a
+    /// bearer key, and nothing the catalog would have declared.
+    #[test]
+    fn a_custom_provider_compiles_to_what_its_author_wrote() {
+        let compiled = compiled(LITELLM);
+        assert_eq!(
+            compiled.document["providers"][0],
+            json!({
+                "id": "litellm",
+                "provider_type": "custom",
+                "wire": "anthropic_messages",
+                "base_url": "http://host.docker.internal:4000",
+                "credential": {"kind": "api_key", "key": {"nonce": "00", "ciphertext": "00"}},
+                "bearer_auth": true,
+                "headers": {"x-litellm-include-cost-in-streaming-usage": "true"},
+                "price_list": "custom",
+                "models": [
+                    {
+                        "id": "claude-opus-4-7",
+                        "upstream_id": "claude-opus-4-7",
+                        "other_wires": ["openai_responses"],
+                    },
+                    {
+                        "id": "opus-bedrock",
+                        "upstream_id": "bedrock/us.anthropic.claude-opus-4-7",
+                        "other_wires": ["openai_responses"],
+                        "context_1m": true,
+                        "body": {"disable_fallbacks": true},
+                        "rates": {
+                            "input": 5.0, "output": 25.0, "cache_read": 0.5,
+                            "cache_write_5m": 5.0, "cache_write_1h": 5.0,
+                        },
+                    },
+                    {
+                        "id": "glm",
+                        "upstream_id": "z-ai/glm-5.3",
+                        "wire": "openai_chat_completions",
+                    },
+                ],
+            })
+        );
+        assert!(
+            compiled.aliases.is_empty(),
+            "a custom model is no catalog's, so its name is reached only namespaced: {:?}",
+            compiled.aliases
+        );
+    }
+
+    /// A gateway serving a model on the caller's wire is relayed on it: a
+    /// Claude Code turn and a Codex turn each reach the endpoint of their own.
+    #[test]
+    fn a_custom_model_is_served_on_each_wire_it_lists_untranslated() {
+        let registry = registry(&compiled(LITELLM));
+        let messages = registry
+            .resolve("litellm/opus-bedrock", Wire::AnthropicMessages)
+            .unwrap();
+        let responses = registry
+            .resolve("litellm/opus-bedrock", Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(
+            (messages.wire, messages.translate),
+            (Wire::AnthropicMessages, None)
+        );
+        assert_eq!(
+            (responses.wire, responses.translate),
+            (Wire::OpenaiResponses, None)
+        );
+        assert_eq!(
+            responses.upstream_model,
+            "bedrock/us.anthropic.claude-opus-4-7"
+        );
+        assert_eq!(responses.base_url, "http://host.docker.internal:4000");
+        assert!(responses.is_custom());
+        assert_eq!(
+            responses.custom.body,
+            Some(
+                json!({"disable_fallbacks": true})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+        );
+        assert_eq!(responses.rates().map(|r| r.output), Some(25.0));
+        assert_eq!(
+            responses.capabilities,
+            crate::capability::Capabilities::default(),
+            "declares nothing"
+        );
+
+        let glm = registry
+            .resolve("litellm/glm", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(glm.wire, Wire::OpenaiChatCompletions);
+        assert!(
+            glm.translate.is_some(),
+            "a wire it does not list is ours to translate"
+        );
+    }
+
+    /// No rates and no price table entry: it publishes, since its gateway
+    /// reports each request's cost, and a same-named list price is not taken
+    /// for it.
+    #[test]
+    fn an_unpriced_custom_model_publishes_unpriced() {
+        let compiled = compiled(LITELLM);
+        let registry = registry(&compiled);
+        let config = Config::from_json(compiled.document.clone()).unwrap();
+        config.check_prices(&registry).expect("publishes");
+        let opus = registry
+            .resolve("litellm/claude-opus-4-7", Wire::AnthropicMessages)
+            .unwrap();
+        assert!(
+            crate::pricing::price_for("anthropic", "claude-opus-4-7").is_some(),
+            "the premise: a list does price this name"
+        );
+        assert_eq!(opus.rates(), None);
+    }
+
+    #[test]
+    fn a_custom_provider_names_its_gateway_and_its_wires() {
+        let without = |field: &str| {
+            let mut document: Value = serde_yaml::from_str(LITELLM).unwrap();
+            document["providers"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            compile(document).expect_err("refused").to_string()
+        };
+        assert!(without("base_url").contains("`base_url` is required"));
+        assert!(without("wires").contains("`wires` is required"));
+        assert!(without("models").contains("at least one model"));
+    }
+
+    #[test]
+    fn a_custom_provider_refuses_what_is_not_its_to_set() {
+        let with = |provider_yaml: &str| {
+            refused(&format!(
+                "providers:\n  - id: g\n    type: custom\n    base_url: https://g.example\n    \
+                 wires: [anthropic_messages]\n{provider_yaml}"
+            ))
+            .to_string()
+        };
+        let key_in_headers = with("    headers: {Authorization: 'Bearer sk-1'}\n    models: [m]\n");
+        assert!(key_in_headers.contains("`credential`"), "{key_in_headers}");
+        let model_in_body = with("    models: [{id: m, body: {model: other}}]\n");
+        assert!(
+            model_in_body.contains("may not set `model`"),
+            "{model_in_body}"
+        );
+        let capability = with("    models: [{id: m, supports_effort: false}]\n");
+        assert!(
+            capability.contains("`supports_effort` is not a field"),
+            "{capability}"
+        );
+        let region = with("    region: us-east-1\n    models: [m]\n");
+        assert!(region.contains("`region` is not a field"), "{region}");
+        let query = refused(
+            "providers:\n  - {id: g, type: custom, base_url: 'https://g.example/?k=1', \
+             wires: [anthropic_messages], models: [m]}",
+        );
+        assert!(query.to_string().contains("no query"), "{query}");
+        let rates = with("    models: [{id: m, rates: {input: 1}}]\n");
+        assert!(rates.contains("needs `input` and `output`"), "{rates}");
+    }
+
+    /// A key sent in a header of its own replaces the bearer one.
+    #[test]
+    fn a_custom_provider_may_send_its_key_in_a_header_of_its_own() {
+        let compiled = compiled(
+            "providers:\n  - {id: g, type: custom, base_url: https://g.example, \
+             auth_header: Ocp-Apim-Subscription-Key, wires: [openai_responses], models: [m]}",
+        );
+        let provider = &compiled.document["providers"][0];
+        assert_eq!(provider["auth_header"], json!("ocp-apim-subscription-key"));
+        assert!(provider.get("bearer_auth").is_none());
     }
 }
