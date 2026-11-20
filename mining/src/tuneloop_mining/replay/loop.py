@@ -8,7 +8,8 @@ requests; with none waiting, a study's comparison (`study/judging.py`). Then
 it moves studies along, from running to judging to done
 (`study.judging.close`). As it starts, it writes the prep and grade versions
 it makes runs at (`study_db.note_versions`), for the control plane to refuse
-configs added to a study whose runs were made at others. A run or comparison waiting on another worker's
+configs added to a study whose runs were made at others, and the grading and
+judging a new study starts from (`study_db.note_defaults`). A run or comparison waiting on another worker's
 harness image build is handed back without spending an attempt, and the pass, which
 did nothing, pauses `WAIT_S` before the next: else it takes the same claim
 again at once, as fast as the database answers.
@@ -28,6 +29,7 @@ from .. import db as mining_db
 from ..sealed import ConfigKey
 from ..study import db as study_db
 from ..study import grade as study_grade
+from ..study import judge as study_judge
 from ..study import judging as study_judging
 from ..study import prep as study_prep
 from ..study import run as study_run
@@ -66,6 +68,7 @@ def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: in
     conn = mining_db.connect(settings.database_url)
     try:
         study_db.note_versions(conn, study_prep.VERSION, study_grade.VERSION)
+        study_db.note_defaults(conn, {"grading": study_grade.defaults(), "judging": study_judge.defaults()})
     finally:
         conn.close()
 

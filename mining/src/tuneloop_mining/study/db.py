@@ -182,8 +182,10 @@ returning 1
 
 # A run per config, in the session's own harness, unless the study isn't
 # forced and some study made one of the session the same way (AL-245): the
-# same identity, simulated user, environment agent and grader, at the prep and
-# grade versions runs are made at now, `ok` and graded. Then the study reads
+# same identity, simulated user, environment agent and grader, graded by the same
+# rubrics (its study's own grading, `grade.defaults` until edited; its judging
+# doesn't matter, its judge re-judges what it reuses), at the prep and grade
+# versions runs are made at now, `ok` and graded. Then the study reads
 # the latest of those, `reused`, fixed from now on. Its id is its (study,
 # session, config), hashed: a second keep of one session queues nothing new.
 _QUEUE_RUNS = """
@@ -207,6 +209,7 @@ select c.org_id, 'srun_' || substr(md5(c.study_id || '/' || %(session)s || '/' |
          and o.settings ->> 'simulator' = st.settings ->> 'simulator'
          and o.settings ->> 'environment' = st.settings ->> 'environment'
          and o.settings ->> 'grader' = st.settings ->> 'grader'
+         and o.settings -> 'rubrics' -> 'grading' is not distinct from st.settings -> 'rubrics' -> 'grading'
        order by r.finished_at desc nulls last, r.created_at desc, r.id
        limit 1
   ) u on true
@@ -832,6 +835,22 @@ def note_versions(conn, prep_version: int, grade_version: int) -> None:
             "on conflict (name) do update set version = excluded.version, written_at = now()",
             (name, version),
         )
+
+
+def note_defaults(conn, rubrics: dict) -> None:
+    """What a new study's settings start from, for the control plane (`mining_defaults`, migration 070):
+    `study_rubrics`, its grading and judging ({grading: `grade.defaults()`, judging: `judge.defaults()`}). A study
+    made before a study kept its own is given these, once: its runs were graded and judged by them."""
+    conn.execute(
+        "insert into mining_defaults (name, value) values ('study_rubrics', %s::jsonb) "
+        "on conflict (name) do update set value = excluded.value, written_at = now()",
+        (json.dumps(rubrics),),
+    )
+    conn.execute(
+        "update studies set settings = settings || jsonb_build_object('rubrics', %s::jsonb) "
+        "where settings -> 'rubrics' is null",
+        (json.dumps(rubrics),),
+    )
 
 
 # ---- judging ----
