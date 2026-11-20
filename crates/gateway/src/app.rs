@@ -128,6 +128,8 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/config/convert", post(convert_config))
         // What calls cost by the price table: an imported session's.
         .route("/internal/price", post(price_calls))
+        // One read from a custom provider's gateway, for its model list.
+        .route("/internal/custom/fetch", post(fetch_custom))
         // The control plane's reads of what mining stored: a frozen task's
         // patch, its recorded calls' inputs and outputs.
         .route("/internal/blobs/{digest}", get(read_blob))
@@ -266,6 +268,152 @@ async fn convert_config(
         )
             .into_response(),
     }
+}
+
+/// One GET from a custom provider's gateway, for the control plane's model
+/// list (docs/custom-providers.md, "Listing models").
+///
+/// Here rather than in the control plane so a custom address is held to one
+/// rule, enforced once: the request goes out on the pool custom providers
+/// use, under the same [`crate::client::CustomReach`]. The address, the auth
+/// header and the fixed headers are checked by compiling them as a custom
+/// provider, so this accepts exactly what publish would.
+///
+/// The key, when there is one, arrives in the clear on this internal call and
+/// goes no further than the request it authenticates. Answers the upstream's
+/// status and its body when that is JSON; a refusal of the address, or no
+/// answer at all, is a `problem`.
+async fn fetch_custom(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    #[derive(serde::Deserialize)]
+    struct Fetch {
+        base_url: String,
+        path: String,
+        #[serde(default)]
+        auth_header: Option<String>,
+        #[serde(default)]
+        headers: Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default)]
+        api_key: Option<String>,
+    }
+    /// The longest model list read, which OpenRouter's is far inside.
+    const LIMIT: usize = 32 * 1024 * 1024;
+
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let asked: Fetch = match serde_json::from_slice(&body) {
+        Ok(asked) => asked,
+        Err(error) => return bad_request(&format!("the request body is not a fetch: {error}")),
+    };
+    let path_ok = asked.path.starts_with('/')
+        && asked
+            .path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.?=&".contains(&b));
+    if !path_ok {
+        return bad_request("`path` must be a path on the gateway, like /v1/models");
+    }
+    let problem = |problem: String| {
+        axum::Json(serde_json::json!({ "status": null, "body": null, "problem": problem }))
+            .into_response()
+    };
+
+    let mut provider = serde_json::json!({
+        "id": "probe",
+        "type": "custom",
+        "base_url": asked.base_url,
+        "wires": ["openai_responses"],
+        "models": ["probe"],
+    });
+    if let Some(name) = &asked.auth_header {
+        provider["auth_header"] = serde_json::json!(name);
+    }
+    if let Some(fixed) = &asked.headers {
+        provider["headers"] = serde_json::Value::Object(fixed.clone());
+    }
+    let compiled =
+        match tuneloop_core::compile::compile(serde_json::json!({ "providers": [provider] })) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                return (
+                    http::StatusCode::UNPROCESSABLE_ENTITY,
+                    axum::Json(serde_json::json!({ "error": error.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+    let resolved = tuneloop_core::Config::from_json(compiled.document)
+        .ok()
+        .and_then(|config| {
+            let providers = config
+                .clone()
+                .resolve(&tuneloop_core::config::structural_opener())
+                .ok()?;
+            config.registry(providers).ok()
+        })
+        .and_then(|registry| registry.resolve("probe/probe", Wire::OpenaiResponses).ok());
+    let Some(mut resolved) = resolved else {
+        return problem("the gateway's address could not be read as a provider".into());
+    };
+    resolved.credential = match asked.api_key.filter(|key| !key.is_empty()) {
+        Some(key) => Credential::ApiKey(key),
+        None => Credential::None,
+    };
+
+    let uri = match Outbound::uri_for(&resolved.base_url, &asked.path) {
+        Ok(uri) => uri,
+        Err(error) => return problem(error.to_string()),
+    };
+    if let Some(refused) = state.client.refuses_custom(&uri) {
+        return problem(refused);
+    }
+    let plan = match &resolved.custom.auth_header {
+        Some(name) => CredentialPlan::ProviderHeader(&resolved.credential, name),
+        None => CredentialPlan::ProviderBearer(&resolved.credential),
+    };
+    let mut outbound = upstream_headers(
+        &HeaderMap::new(),
+        plan,
+        resolved.wire,
+        &resolved.capabilities,
+    );
+    crate::headers::apply_fixed(&mut outbound, &resolved.custom.headers);
+    outbound.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json"),
+    );
+    let mut request = http::Request::builder().method(http::Method::GET).uri(uri);
+    if let Some(slot) = request.headers_mut() {
+        *slot = outbound;
+    }
+    let Ok(request) = request.body(http_body_util::Full::new(Bytes::new())) else {
+        return problem("the request could not be built".into());
+    };
+    let response = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        state.client.request_custom(request),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => return problem(format!("the gateway did not answer: {error}")),
+        Err(_) => return problem("the gateway did not answer within 20 s".into()),
+    };
+    let status = response.status().as_u16();
+    let bytes = match http_body_util::Limited::new(response.into_body(), LIMIT)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => return problem(format!("reading the gateway's answer: {error}")),
+    };
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+    axum::Json(serde_json::json!({
+        "status": status,
+        "problem": parsed.is_none().then(|| "the answer was not JSON".to_string()),
+        "body": parsed,
+    }))
+    .into_response()
 }
 
 /// Every closed set the editing UI has to offer exactly.
@@ -10334,5 +10482,168 @@ providers:
         );
         assert!(seen.lock().unwrap().is_empty(), "nothing went upstream");
         server.abort();
+    }
+
+    // --- /internal/custom/fetch ---------------------------------------------
+
+    async fn fetch_via(
+        reach: crate::client::CustomReach,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let app = router(AppState {
+            orgs: Orgs::default(),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build_with(reach),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+        let request = http::Request::builder()
+            .method(Method::POST)
+            .uri("/internal/custom/fetch")
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Bearer {TEST_VALIDATOR_TOKEN}"),
+            )
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// A stub LiteLLM whose `/model/info` answers only its own key, and
+    /// records the headers it was sent.
+    async fn listing_stub() -> (u16, Seen, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let seen: Seen = Arc::default();
+        let record = seen.clone();
+        let stub = Router::new().route(
+            "/gw/model/info",
+            get(move |headers: HeaderMap| {
+                let record = record.clone();
+                async move {
+                    let authorized = headers
+                        .get("authorization")
+                        .is_some_and(|v| v == "Bearer sk-litellm");
+                    record.lock().unwrap().push((
+                        "/gw/model/info".into(),
+                        headers,
+                        serde_json::Value::Null,
+                    ));
+                    if !authorized {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"error": "no"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({"data": [{"model_name": "gpt-6-luna"}]})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+        (port, seen, server)
+    }
+
+    #[tokio::test]
+    async fn a_custom_gateways_list_is_read_with_its_key_and_headers() {
+        let (port, seen, server) = listing_stub().await;
+        let (status, body) = fetch_via(
+            crate::client::CustomReach::Any,
+            serde_json::json!({
+                "base_url": format!("http://127.0.0.1:{port}/gw"),
+                "path": "/model/info",
+                "api_key": "sk-litellm",
+                "headers": {"x-litellm-include-cost-in-streaming-usage": "true"},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], 200);
+        assert_eq!(body["body"]["data"][0]["model_name"], "gpt-6-luna");
+        assert_eq!(body["problem"], serde_json::Value::Null);
+        assert_eq!(
+            seen.lock().unwrap()[0].1["x-litellm-include-cost-in-streaming-usage"],
+            "true"
+        );
+
+        let (_, unkeyed) = fetch_via(
+            crate::client::CustomReach::Any,
+            serde_json::json!({"base_url": format!("http://127.0.0.1:{port}/gw"), "path": "/model/info"}),
+        )
+        .await;
+        assert_eq!(
+            unkeyed["status"], 401,
+            "the gateway's own refusal, handed back"
+        );
+        server.abort();
+    }
+
+    /// The list call is the same exposure as a request, under the same rule.
+    #[tokio::test]
+    async fn a_hosted_gateway_will_not_list_a_custom_provider_on_a_private_address() {
+        let (port, seen, server) = listing_stub().await;
+        let (status, body) = fetch_via(
+            crate::client::CustomReach::Public,
+            serde_json::json!({
+                "base_url": format!("http://127.0.0.1:{port}/gw"),
+                "path": "/model/info",
+                "api_key": "sk-litellm",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], serde_json::Value::Null);
+        assert!(
+            body["problem"]
+                .as_str()
+                .unwrap()
+                .contains(crate::client::CustomReach::VARIABLE),
+            "{body}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_list_call_is_held_to_what_publish_accepts() {
+        let (status, body) = fetch_via(
+            crate::client::CustomReach::Any,
+            serde_json::json!({"base_url": "ftp://gateway.example", "path": "/v1/models"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body["error"].as_str().unwrap().contains("base_url"),
+            "{body}"
+        );
+
+        let (status, _) = fetch_via(
+            crate::client::CustomReach::Any,
+            serde_json::json!({"base_url": "https://gateway.example", "path": "v1/models"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = fetch_via(
+            crate::client::CustomReach::Any,
+            serde_json::json!({
+                "base_url": "https://gateway.example",
+                "path": "/v1/models",
+                "headers": {"authorization": "Bearer sneaky"},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
 }
