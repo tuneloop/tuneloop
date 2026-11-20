@@ -13,7 +13,7 @@ The steps, in order:
 3. [The load balancer controller and the default StorageClass](#3-the-load-balancer-controller-and-the-default-storageclass)
 4. [The certificate and DNS](#4-the-certificate-and-dns)
 5. [The cluster's overlay, its secrets, and the first deploy](#5-the-clusters-overlay-its-secrets-and-the-first-deploy)
-6. *Optional:* sandboxes in the cluster, instead of Modal *(being written)*
+6. [*Optional:* sandboxes in the cluster, instead of Modal](#6-optional-sandboxes-in-the-cluster)
 
 Sandboxes run on **Modal** after step 5, in each organization's own Modal
 workspace: steps 1–5 are a complete installation. Step 6 adds what it takes
@@ -101,11 +101,15 @@ why each part is as it is.
 
 ```bash
 eksctl create cluster -f deploy/aws/cluster.yaml --dry-run   # checks it, makes nothing
-eksctl create cluster -f deploy/aws/cluster.yaml
+caffeinate -i eksctl create cluster -f deploy/aws/cluster.yaml
 ```
 
 It takes about 20 minutes, and it adds a context for the cluster to
-`~/.kube/config` and switches to it. Then:
+`~/.kube/config` and switches to it. Keep the machine awake and online until
+it ends (`caffeinate -i` keeps a Mac from sleeping): each CloudFormation stack
+goes on in AWS by itself, but eksctl starts the next one, the IAM roles, the
+add-ons and the node groups after the control plane, only once the one before
+is done. Then:
 
 ```bash
 kubectl get nodes -L tuneloop.io/pool     # two system nodes, one studies node
@@ -288,3 +292,113 @@ Signing up is open to anyone who can reach the control plane
 That is a whole installation, with sandboxes on Modal: an organization's
 owner sets up the Sandbox panel on the Session Replay tab with their own
 Modal token.
+
+## 6. Optional: sandboxes in the cluster
+
+Sessions are prepared, replayed and judged in sandboxes. After step 5 those
+run on Modal. This step runs them in the cluster instead, each a pod under
+gVisor in the `tuneloop-sandboxes` namespace, with no network unless a step
+needs one, and their snapshots in this account's ECR
+([../k8s/SANDBOXES.md](../k8s/SANDBOXES.md) says why each piece is as it
+is). Organizations can then pick Kubernetes or Modal.
+
+**NetworkPolicy enforcement.** A sandbox's network is its NetworkPolicies,
+which the VPC CNI enforces only once asked. The default ("standard") mode,
+not strict: strict mode denies every pod in every namespace until a policy
+allows it, CoreDNS and the `tuneloop` pods (which have none) included.
+
+```bash
+aws eks update-addon --cluster-name tuneloop-k8s --region us-east-1 \
+  --addon-name vpc-cni --configuration-values '{"enableNetworkPolicy":"true"}'
+aws eks wait addon-active --cluster-name tuneloop-k8s --region us-east-1 --addon-name vpc-cni
+kubectl get ds aws-node -n kube-system -o yaml | grep -- --enable-network-policy   # =true
+```
+
+**The snapshot repository**, and the mining role's right to push to it.
+Mining and the replay workers append each sandbox's snapshot to the image it
+started from and push it here; the nodes pull from it with their own role,
+which eksctl gave read access to ECR. Tags stay mutable (two copies of one
+base image push the same tag), and no lifecycle rule expires tagged images,
+since a task's snapshot is its benchmark.
+
+```bash
+aws ecr create-repository --repository-name tuneloop-k8s-snapshots --region us-east-1
+aws iam create-policy --policy-name tuneloop-k8s-snapshots --policy-document '{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
+    {"Effect": "Allow",
+     "Action": ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+                "ecr:ListImages", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
+                "ecr:CompleteLayerUpload", "ecr:PutImage"],
+     "Resource": "arn:aws:ecr:us-east-1:762233744949:repository/tuneloop-k8s-snapshots"}
+  ]
+}'
+aws iam attach-role-policy --role-name tuneloop-k8s-mining \
+  --policy-arn arn:aws:iam::762233744949:policy/tuneloop-k8s-snapshots
+```
+
+Our base image is public (`ghcr.io/tuneloop/sandbox`) and is copied into the
+repository anonymously. An organization's own base image in another ECR
+repository needs the first three actions on that one too.
+
+**The gVisor node group**, [`sandboxes-nodegroup.yaml`](sandboxes-nodegroup.yaml):
+one m6i.2xlarge to start, labelled and tainted so that only sandboxes land
+on it, with gVisor installed and registered with containerd before it joins.
+
+```bash
+caffeinate -i eksctl create nodegroup -f deploy/aws/sandboxes-nodegroup.yaml
+kubectl get nodes -L tuneloop.dev/sandboxes
+```
+
+**The cluster's overlay** takes the `sandboxes` component and names the
+repository. In `deploy/clusters/tuneloop-k8s/kustomization.yaml`:
+
+```yaml
+components:
+  - ../../k8s/sandboxes
+```
+
+and two patches, mining's and the replay workers', setting
+`SNAPSHOT_REGISTRY` to
+`762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-k8s-snapshots`.
+The component's egress policy keeps sandboxes out of the VPC, the pods and
+the services, by CIDR: check its values (in
+[`sandboxes.yaml`](../k8s/sandboxes/sandboxes.yaml)) against the cluster's,
+and patch them in the overlay where they differ.
+
+```bash
+aws ec2 describe-vpcs --region us-east-1 --vpc-ids "$VPC" \
+  --query 'Vpcs[].CidrBlockAssociationSet[].CidrBlock'                      # 192.168.0.0/16
+aws eks describe-cluster --name tuneloop-k8s --region us-east-1 \
+  --query cluster.kubernetesNetworkConfig.serviceIpv4Cidr                   # 10.100.0.0/16
+```
+
+Commit it and deploy, as in step 5. The sandbox namespace, its policies and
+mining's RBAC there go in before mining and the replay workers roll.
+
+```bash
+deploy/deploy.sh --cluster tuneloop-k8s
+```
+
+**A pod under gVisor**, to see the runtime work before a session does:
+
+```bash
+kubectl run gvisor-check -n tuneloop-sandboxes --rm -it --restart=Never \
+  --image=public.ecr.aws/docker/library/busybox:stable \
+  --overrides='{"spec":{"runtimeClassName":"gvisor"}}' -- dmesg | head -3
+```
+
+Its first line is gVisor's own (`Starting gVisor...`), not Linux's.
+
+**In the control plane**, an organization's owner picks Kubernetes in the
+Sandbox panel on the Session Replay tab; Modal stays on offer beside it.
+
+**What runs on them so far.** Session preps (a session's checkout and its
+installs, snapshotted) use only what the Kubernetes provider has, so they
+should run on its sandboxes; none has yet. A study's runs and
+judging don't yet: they need the Kubernetes provider to hold a command open
+for the relay, and to mount the harness image, neither built
+(`mining/src/tuneloop_mining/sandbox/kubernetes.py`, `stream` and `start`'s
+`mounts`). Until then an organization on Kubernetes can prepare a study but
+not run it.
