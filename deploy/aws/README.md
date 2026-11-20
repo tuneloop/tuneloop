@@ -308,11 +308,26 @@ not strict: strict mode denies every pod in every namespace until a policy
 allows it, CoreDNS and the `tuneloop` pods (which have none) included.
 
 ```bash
-aws eks update-addon --cluster-name tuneloop-k8s --region us-east-1 \
-  --addon-name vpc-cni --configuration-values '{"enableNetworkPolicy":"true"}'
+ROLE=$(aws eks describe-addon --cluster-name tuneloop-k8s --region us-east-1 \
+         --addon-name vpc-cni --query addon.serviceAccountRoleArn --output text)
+aws eks update-addon --cluster-name tuneloop-k8s --region us-east-1 --addon-name vpc-cni \
+  --service-account-role-arn "$ROLE" --configuration-values '{"enableNetworkPolicy":"true"}'
+kubectl rollout status ds/aws-node -n kube-system
 aws eks wait addon-active --cluster-name tuneloop-k8s --region us-east-1 --addon-name vpc-cni
 kubectl get ds aws-node -n kube-system -o yaml | grep -- --enable-network-policy   # =true
 ```
+
+**Name the add-on's role on the update**, even though it already has one
+(eksctl's, from `cluster.yaml`'s OIDC). Without `--service-account-role-arn`,
+the update on 2026-11-20 rewrote the `aws-node` ServiceAccount without its
+role annotation, though `describe-addon` still listed the role. Each
+`aws-node` pod the rollout made then ran on the node's own role, which can't
+manage network interfaces (`MissingIAMPermissions ... ec2:DescribeNetworkInterfaces`
+in its events); its health check killed it, and the rollout stopped on the
+first node. To recover from that: annotate the ServiceAccount
+(`kubectl annotate sa aws-node -n kube-system eks.amazonaws.com/role-arn=$ROLE`),
+delete the crashing pod, let the rollout end, then run the update above with
+the role, so the add-on keeps the annotation.
 
 **The snapshot repository**, and the mining role's right to push to it.
 Mining and the replay workers append each sandbox's snapshot to the image it
