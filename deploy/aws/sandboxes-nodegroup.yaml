@@ -43,13 +43,18 @@ managedNodeGroups:
     # - A dated release, so every node runs the same gVisor; its checksum is
     #   checked. The tarball holds `runsc`, `containerd-shim-runsc-v1`, and
     #   the `gvisor-bin/` runsc expects beside it.
-    # - The handler goes in containerd's drop-in folder, which the AMI's
-    #   config imports, and which merges maps into the config rather than
-    #   replacing them, so runc stays the default runtime. Version 3, with
-    #   the CRI runtimes under `io.containerd.cri.v1.runtime`, as containerd 2
-    #   reads them; the 1.x key (`io.containerd.grpc.v1.cri`) is ignored there
-    #   without an error. On a node, `containerd config dump | grep -A2 runsc`
-    #   shows whether it took.
+    # - The handler goes in a NodeConfig in /etc/eks/nodeadm.d/. nodeadm boots
+    #   in two phases: the first writes its config from the user data alone,
+    #   then these commands run, then the second starts containerd and the
+    #   kubelet, reading that folder as well
+    #   (`--config-source file:///etc/eks/nodeadm.d/`), and merges the
+    #   NodeConfig's containerd TOML into the config it writes, so runc stays
+    #   the default runtime. containerd's own drop-in folder is no use: the
+    #   AMI's config (version 3, containerd 2.3, checked 2026-11-20) imports
+    #   none. Version 3 keys, with the CRI runtimes under
+    #   `io.containerd.cri.v1.runtime`; the 1.x key (`io.containerd.grpc.v1.cri`)
+    #   is ignored there without an error. On a node,
+    #   `containerd config dump | grep -A2 runsc` shows whether it took.
     preBootstrapCommands:
       - |
         set -euo pipefail
@@ -61,9 +66,13 @@ managedNodeGroups:
         sha512sum -c gvisor.tar.zstd.sha512
         tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
         rm -f gvisor.tar.zstd gvisor.tar.zstd.sha512
-        mkdir -p /etc/containerd/config.d
-        cat > /etc/containerd/config.d/runsc.toml <<'TOML'
-        version = 3
-        [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
-          runtime_type = "io.containerd.runsc.v1"
-        TOML
+        mkdir -p /etc/eks/nodeadm.d
+        cat > /etc/eks/nodeadm.d/runsc.yaml <<'NODECONFIG'
+        apiVersion: node.eks.aws/v1alpha1
+        kind: NodeConfig
+        spec:
+          containerd:
+            config: |
+              [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
+                runtime_type = "io.containerd.runsc.v1"
+        NODECONFIG
