@@ -3,8 +3,11 @@
 What the mining service's Kubernetes provider needs
 (`mining/src/tuneloop_mining/sandbox/kubernetes.py`; design in
 `docs/session-analytics.md`, E5), on top of the service's own setup
-([MINING.md](MINING.md)). The in-cluster objects are in
-[`sandboxes.yaml`](sandboxes.yaml); this is what sits outside it, in order.
+([MINING.md](MINING.md)). The in-cluster objects are the
+[`sandboxes`](sandboxes/kustomization.yaml) component, which a cluster's
+overlay takes ([README.md](README.md), "Overlays"); this is what sits outside
+it, in order. On AWS from nothing, deploy/aws/README.md step 6 runs through
+it.
 
 ## 1. A gVisor node group
 
@@ -74,9 +77,11 @@ every pod in `tuneloop` (which has no policies) lose their network as they
 restart. In the default mode a new pod is open until its policies are
 applied.
 
-Then fill in the placeholders in `sandboxes.yaml`'s `egress-to-internet`
-policy (the VPC, pod and service CIDRs; the VPC defaults to 192.168.0.0/16)
-and apply the file.
+Then check the CIDRs in [`sandboxes/sandboxes.yaml`](sandboxes/sandboxes.yaml)'s
+`egress-to-internet` policy against the cluster's (the VPC, pod and service
+CIDRs; eksctl's VPC defaults to 192.168.0.0/16, and EKS then gives services
+10.100.0.0/16). Where they differ, the cluster's overlay patches them.
+`deploy.sh` applies the component's objects before mining and replay.
 
 ## 3. ECR and IAM
 
@@ -118,9 +123,11 @@ role. A managed node group's role has `AmazonEC2ContainerRegistryPullOnly` (or
 `ReadOnly`) by default; keep it on the gVisor group's role. A repository in
 another account needs a repository policy allowing that role too.
 
-**The mining Deployment** runs as `serviceAccountName: mining`, with
-`SNAPSHOT_REGISTRY=<account>.dkr.ecr.<region>.amazonaws.com/tuneloop-snapshots`.
-The other settings have working defaults; all are listed in
+**Mining and the replay workers** run as `serviceAccountName: mining`. The
+component sets the provider's settings on both and leaves `SNAPSHOT_REGISTRY`
+to the cluster's overlay,
+`<account>.dkr.ecr.<region>.amazonaws.com/tuneloop-snapshots`. The other
+settings have working defaults; all are listed in
 `mining/src/tuneloop_mining/sandbox/__init__.py`.
 
 ## 4. Where sandboxes run

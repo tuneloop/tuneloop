@@ -3,6 +3,8 @@ kind: Service
 metadata:
   name: postgres
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: postgres
 spec:
   clusterIP: None
   selector:
@@ -15,6 +17,8 @@ kind: StatefulSet
 metadata:
   name: postgres
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: postgres
 spec:
   serviceName: postgres
   replicas: 1

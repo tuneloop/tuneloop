@@ -135,25 +135,40 @@ dependency compilation into a real layer that registry cache can carry.
 
 ## Deploy
 
-`deploy/deploy.sh` does all of this with the checks around it. By hand:
+Every deploy names its cluster. Each is an overlay of `deploy/k8s`,
+`deploy/clusters/<name>`, holding its images' registry, hosts, certificates
+and IAM roles, and a `cluster.env` and git-ignored `secrets.yaml` beside it
+([k8s/README.md](k8s/README.md)):
 
 ```bash
-kubectl apply -f deploy/k8s/secrets.yaml     # not in git; see secrets.example.yaml
-kubectl apply -f deploy/k8s/gateway.yaml
+deploy/deploy.sh --cluster tuneloop-router     # the first cluster: Modal sandboxes
+deploy/deploy.sh --cluster tuneloop-k8s        # the second: sandboxes in the cluster
+```
+
+It renders the overlay with each of our images pinned to this commit, and
+applies it one part at a time. By hand, the same for the gateway:
+
+```bash
+kubectl kustomize deploy/clusters/<name> > /tmp/render.yaml   # images at :latest; deploy.sh pins the commit
+kubectl apply -f deploy/clusters/<name>/secrets.yaml           # not in git; see k8s/secrets.example.yaml
+kubectl apply -f /tmp/render.yaml -l tuneloop.dev/part=gateway
 kubectl rollout restart deployment/gateway -n tuneloop
 kubectl rollout status  deployment/gateway -n tuneloop
-
-kubectl apply -f deploy/k8s/control-plane.yaml
-kubectl rollout restart deployment/control-plane -n tuneloop
-kubectl rollout status  deployment/control-plane -n tuneloop
 ```
 
 The restart is required, not hygiene: `secretKeyRef` values are injected at
 container start, so a Secret change never reaches a running pod on its own.
+`deploy.sh` restarts a Deployment when the apply left its pod template as it
+was; a new image rolls it anyway.
 
-Either half alone: `deploy/deploy.sh --only gateway` (the data plane, mining
-and replay included) or `--only control-plane`. `--only mining` rebuilds and
-rolls mining and the replay worker, on the router image already in ECR, and
+The first cluster's Secret was `deploy/k8s/secrets.yaml` before clusters
+had overlays. Move it once, to `deploy/clusters/tuneloop-router/secrets.yaml`;
+until then `deploy.sh` says it is absent and leaves the cluster's Secret as
+it is.
+
+Either half alone: `--only gateway` (the data plane, mining and replay
+included) or `--only control-plane`. `--only mining` rebuilds and rolls mining
+and the replay worker, on the router image this cluster's gateway runs, and
 `--only replay` the replay worker alone. Each is rolled only while idle: a
 busy one keeps its image, and the script ends by saying how to roll it.
 

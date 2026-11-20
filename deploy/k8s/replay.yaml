@@ -31,6 +31,8 @@ kind: Deployment
 metadata:
   name: replay
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: replay
 spec:
   replicas: 2
   selector:
@@ -52,7 +54,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: replay
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
+          image: tuneloop-mining:latest
           # Runs or comparisons at once in this pod: each holds a thread, and
           # a relay into its sandbox, for as long as it runs (hours, for a run).
           # The threads share one Python process, so more at once is more

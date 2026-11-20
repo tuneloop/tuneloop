@@ -1,0 +1,84 @@
+# The second cluster, `tuneloop-k8s` (us-east-1, account 762233744949), set up
+# from nothing by deploy/aws/README.md with sandboxes in the cluster.
+#
+#   deploy/deploy.sh --cluster tuneloop-k8s
+#
+# Its IAM roles are cluster.yaml's (`roleName`), and its two hosts share one
+# ALB (`group.name`) and one certificate, requested in step 4.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../k8s
+images:
+  # deploy.sh pins each to the commit it deploys.
+  - name: tuneloop-router
+    newName: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
+    newTag: latest
+  - name: tuneloop-mining
+    newName: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining
+    newTag: latest
+  - name: tuneloop-control-plane
+    newName: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-control-plane
+    newTag: latest
+patches:
+  # The certificate from step 4 (`echo "$CERT"`), for both hosts.
+  - target: {kind: Ingress, name: gateway}
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: gateway-k8s.tuneloop.io
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
+        value: SET-FROM-STEP-4
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1group.name
+        value: tuneloop
+  - target: {kind: Ingress, name: control-plane}
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: control-k8s.tuneloop.io
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
+        value: SET-FROM-STEP-4
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1group.name
+        value: tuneloop
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: control-plane
+        namespace: tuneloop
+      spec:
+        template:
+          spec:
+            containers:
+              - name: control-plane
+                env:
+                  - name: CONTROL_PLANE_ORIGIN
+                    value: https://control-k8s.tuneloop.io
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: gateway
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-k8s-gateway
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: mining
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-k8s-mining
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: control-plane
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-k8s-control-plane

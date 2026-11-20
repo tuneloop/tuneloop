@@ -3,6 +3,7 @@ kind: Namespace
 metadata:
   name: tuneloop
   labels:
+    tuneloop.dev/part: namespace
     # The AWS Load Balancer Controller then adds a readiness gate to every pod
     # behind an ALB target group (the gateway and the control plane). A new pod
     # isn't Ready until the ALB reports it healthy, so a rollout keeps the old

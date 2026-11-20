@@ -18,6 +18,8 @@ kind: Deployment
 metadata:
   name: sessions
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: sessions
 spec:
   replicas: 1
   selector:
@@ -33,7 +35,7 @@ spec:
       serviceAccountName: gateway
       containers:
         - name: sessions
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          image: tuneloop-router:latest
           command: ["router", "sessions"]
           env:
             - name: DATABASE_URL

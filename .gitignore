@@ -11,3 +11,8 @@ deploy/k8s/secrets.yaml
 .DS_Store
 __pycache__/
 /mirrors
+
+# Each cluster's secrets (deploy/clusters/<name>/secrets.yaml), and what
+# deploy.sh renders from its overlay.
+deploy/clusters/*/secrets.yaml
+deploy/.render/
