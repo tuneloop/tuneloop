@@ -51,6 +51,9 @@ built under AL-212.
 - **Run settings:** the simulated user's, the environment agent's and the
   grader's models, and how many runs go at once. They are the Run models
   dialog's, without effort, which is each config's own.
+- **Grading:** what its grader and judge are told and asked, a copy of the
+  mining service's defaults with any criteria the user edited, fixed once the
+  study is made ("Grading", below).
 - **Its configs:** every combination of the entries' and Everything else's
   candidates, each a routing draft of its own, plus the baseline.
 - **Its runs:** one per kept session and config, the baseline's included.
@@ -153,6 +156,57 @@ or null for the harness's own default. The New study dialog starts both at
 - **Labels carry it:** `… · effort max`, and `Base routing · effort high`.
   The study, session and run pages show it that way, and the run page's
   settings show the effort the run was started with.
+
+## Grading
+
+A study keeps its own grading and judging (`studies.settings.rubrics`), made
+when it is and fixed from then on, wording and weights alike. The user's calls
+(2026-11-20):
+
+- **It starts as the mining service's defaults.** The replay loop writes them
+  to `mining_defaults` (`study_rubrics`, migration 070) as it starts:
+  `{grading: grade.defaults(), judging: judge.defaults()}`. The control
+  plane, whose image holds none of that code, offers them in New study and
+  copies them into the study.
+- **Grading** (`study/grade.py`): the rules every grader is told, the
+  environment question, and the two rubrics, `session` (a session whose own
+  calls changed files) and `session_answer` (one whose calls changed none).
+  Each rubric is `{decisions: {weight}, cap: {criterion, label, value} | null,
+  criteria: [{name, weight, question, na, items, labels: [{label,
+  meaning}]}]}`. A criterion has 2 to 5 labels, best first, each valued by its
+  place, evenly from 1 to 0 to two places (`rubrics.values`): 4 labels are
+  1 / .67 / .33 / 0, as before.
+- **Judging** (`study/judge.py`): the rules every judge is told, and each
+  rubric's criteria, `{name, question}`. They have **no weights**: the judge
+  picks a side for each, then an overall winner, and only that is rated.
+- **The user edits the criteria, never the rules.** In New study's Grading
+  section: each grader rubric's criteria (added, removed, reworded,
+  relabelled, weighted), its decisions' weight and its cap, and the judge's
+  criteria. The rules and the environment question are shown, not edited;
+  whatever is sent for them, the study keeps the defaults'. The checks
+  (`checkRubrics` in `study-rubrics.ts`, shared with the dialog): names in
+  lowercase letters, digits and `_`, none shared, `decisions` not a grader
+  criterion's; a question each; 2 to 5 labels, none shared, none `n_a`;
+  weights 0 or more with one above 0; a cap on a criterion and label the
+  rubric has, from 0 to 1. Edits while there are no defaults are a 409.
+- **Each study's runs are graded by its own** (`run.py` puts its grading on
+  the task's host; `grade.phase`), and scored by the rubric they were asked
+  by, which `grade.json` carries (`score.check_grader`). **Its pairs are
+  judged by its own judging** (`Judged.judging`, `Comparison.judging`).
+- **What it changed is marked** (`changed: {grading, judging}`), for its
+  Grading tab's "Default" or "Changed for this study". A study made before
+  has none, and reads as the default.
+- **Reuse follows the grading, not the judging** ("Reusing runs"). A
+  comparison is reused only under the same judging: `judge.version` hashes
+  the judging's rules and criteria the way it hashed the code's, so the
+  defaults' comparisons are still read.
+- **Studies made before a study kept its own are given the defaults once**
+  (`db.note_defaults`, as the replay loop starts): their runs were graded and
+  judged by them. The grading at `grade.VERSION` 2 is the defaults', checked
+  2026-11-20.
+- **`grade.VERSION` is for what the rubrics don't hold.** A change to the
+  rules or the default criteria makes another copy, which ends reuse by
+  itself.
 
 ## Drafts
 
@@ -760,6 +814,9 @@ match:
   writes new drafts, so the draft id can't be the identity. A config's
   effort follows when it has one, `|effort:<rung>` (AL-270);
 - the studies' simulated user, environment agent and grader;
+- the studies' grading (`settings.rubrics.grading`, compared whole; "Grading").
+  Their judging doesn't count: a study's judge judges the runs it reuses
+  under its own;
 - the prep version and the grade version (`grade.VERSION`) the run was
   claimed at. Every prep or grade bump ends reuse. A grade is made inside the
   run's sandbox, so it can't be redone for another study.
@@ -1026,9 +1083,11 @@ Every query is scoped by organization. Making and cancelling a study need
   - `unready`, a sentence or null: nothing published, no working Mining key,
     no sandbox setup, or no repos;
   - `unreadySignals`, a sentence or null: what routing by signals, or a
-    current-routing baseline, needs besides, a routing and a classifier.
+    current-routing baseline, needs besides, a routing and a classifier;
+  - `defaults.rubrics`: the grading and judging a study starts from
+    (`mining_defaults`), null until the mining service has started.
 - **`POST /api/studies`** takes
-  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings, effort?: {baseline?, candidates?}}`
+  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings, effort?: {baseline?, candidates?}, rubrics?: {grading: {session, session_answer}, judging: {session, session_answer}}}`
   and answers 201 with `{study}`. `base` is the lists a current-routing
   baseline runs; without it, the published routing's. `sessions` is how many
   to pick at random (0 or more), and `chosen` the session ids chosen by hand.
@@ -1113,6 +1172,12 @@ Every query is scoped by organization. Making and cancelling a study need
   - `ModelInput`.
 - **Polling:** pages poll while a study is live, as `DatasetList` did; a
   run's page, while the run is queued or running.
+- **Grading** (`pages/studies/Rubrics.tsx`): New study has a closed Grading
+  section, shown once there are defaults, with Reset to default; it sends
+  `rubrics` only when edited. The study page has Results and Grading tabs
+  (`Seg`); Grading shows the study's copy, read-only, each half marked
+  Default or Changed for this study. The run page takes each label's tone
+  from its study's rubric, best first, before the defaults' list.
 - **What runs and preps say while they run** is in words a new user knows,
   not ours (AL-274). The agent run is never named: "agent run 3" reads as the
   whole session run three times over, so a run says the session's message
