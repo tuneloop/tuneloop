@@ -1,0 +1,20 @@
+# The cluster's default StorageClass (deploy/aws/README.md, step 3): the one
+# Postgres's volume and the mining mirrors' are made from, since neither names
+# a class. EBS gp3 through the EBS CSI driver (cluster.yaml's add-on),
+# encrypted. A volume is made in the zone of the first pod that mounts it,
+# and stays there.
+#
+#   kubectl apply -f deploy/aws/storageclass.yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  encrypted: "true"
