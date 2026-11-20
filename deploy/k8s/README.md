@@ -75,8 +75,8 @@ placeholder, and applies it one part at a time. Each object is labelled
 To see what a deploy would change before it does:
 
 ```bash
-kubectl kustomize deploy/clusters/<name>          # the render, with :latest
-kubectl diff -k deploy/clusters/<name> --context <its context>
+deploy/deploy.sh --cluster <name> --dry-run        # renders deploy/.render/<name>/all.yaml, pinned to HEAD
+kubectl diff -f deploy/.render/<name>/all.yaml --context <its context>
 ```
 
 Left out of the base: [classify-job.yaml](classify-job.yaml), a Job made by

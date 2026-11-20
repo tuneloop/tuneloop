@@ -66,14 +66,19 @@ caught at the first edit.
 
 ```bash
 ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
+COMMIT=$(git rev-parse --short HEAD)
 
 docker buildx build \
   --platform linux/amd64 \
   --cache-from type=registry,ref=${ECR}:buildcache \
   --cache-to   type=registry,ref=${ECR}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true \
-  -t ${ECR}:latest \
+  -t ${ECR}:${COMMIT} \
   --push .
 ```
+
+Images are tagged by commit only. `deploy.sh` stopped pushing `:latest` once
+each cluster had its overlay: two clusters pull from one registry, and a
+moving tag would change what one runs whenever the other deployed.
 
 `image-manifest=true,oci-mediatypes=true` is not optional on ECR — it rejects
 BuildKit's default cache manifest type, and the export fails after the build
@@ -91,7 +96,7 @@ The `docker-container` builder does not put its result in the local image
 store, so a failed `--push` leaves nothing new there. `docker images` may
 still list an image under the ECR tag, but that is an *older* build from
 whenever the `docker` driver last ran, and pushing it ships stale code under
-`:latest` — silently, since the tag looks right.
+that tag — silently, since the tag looks right.
 
 Re-running the build command is the correct retry. Every layer is a cache hit
 and it goes straight to the push. To confirm what you are about to ship,
@@ -149,9 +154,9 @@ It renders the overlay with each of our images pinned to this commit, and
 applies it one part at a time. By hand, the same for the gateway:
 
 ```bash
-kubectl kustomize deploy/clusters/<name> > /tmp/render.yaml   # images at :latest; deploy.sh pins the commit
+deploy/deploy.sh --cluster <name> --dry-run                     # renders deploy/.render/<name>/all.yaml, pinned
 kubectl apply -f deploy/clusters/<name>/secrets.yaml           # not in git; see k8s/secrets.example.yaml
-kubectl apply -f /tmp/render.yaml -l tuneloop.dev/part=gateway
+kubectl apply -f deploy/.render/<name>/all.yaml -l tuneloop.dev/part=gateway
 kubectl rollout restart deployment/gateway -n tuneloop
 kubectl rollout status  deployment/gateway -n tuneloop
 ```
@@ -190,9 +195,13 @@ those labels; run it when you want the distribution. Every turn in the window
 is one classifier call: a day was about 800 calls, roughly $2, in October 2026.
 
 ```bash
-kubectl create -f deploy/k8s/classify-job.yaml
+GATEWAY=$(kubectl get deployment/gateway -n tuneloop -o jsonpath='{.spec.template.spec.containers[0].image}')
+sed "s#image: .*tuneloop-router:.*#image: ${GATEWAY}#" deploy/k8s/classify-job.yaml | kubectl create -f -
 kubectl logs -n tuneloop -f job/<the name it printed>
 ```
+
+The Job runs the router the gateway runs: images are tagged by commit, and
+the file's `:latest` is no longer pushed.
 
 `--hours` widens the window: edit the Job's `command` before creating it. One
 run at a time.

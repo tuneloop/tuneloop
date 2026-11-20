@@ -8,7 +8,7 @@
 #
 #   - an expired ECR token fails at the push, after the whole build has run
 #   - a failed --push leaves an older image in the local store under the same
-#     tag, so a `docker push` retry ships stale code under :latest
+#     tag, so a `docker push` retry ships stale code under that tag
 #   - a migration that does not run leaves the writer inserting against columns
 #     that do not exist, and every insert fails one at a time in a log nobody
 #     is reading (this is the 004 failure; see PLAN.md §1a)
@@ -24,9 +24,11 @@
 #
 # Which cluster is always named: each is an overlay of deploy/k8s,
 # deploy/clusters/<name>, with a cluster.env beside it (deploy/k8s/README.md).
-# Every image of ours is pinned to the commit deployed, so a deploy to one
-# cluster never changes what another runs, as a shared `:latest` would on its
-# next restart.
+# Every image of ours is pushed and deployed as the commit's own tag, and
+# never as `:latest`: a deploy to one cluster must not change what another runs
+# on its next restart, as a shared moving tag would. (A cluster last deployed
+# by the script before overlays still runs `:latest`, so pushing it from here
+# would change that one.)
 #
 # Usage:
 #   deploy/deploy.sh --cluster <name>                    build, push, roll out, verify -- all
@@ -178,9 +180,9 @@ if ! $SKIP_BUILD; then
       | docker login --username AWS --password-stdin "${ECR%%/*}"
   fi
 
-  # Braces around ${ECR} are not style: in zsh `$ECR:latest` applies the `:l`
-  # lowercase modifier and leaves `atest`, silently tagging a repository that
-  # does not exist.
+  # Braces around ${ECR} are not style: in zsh `$ECR:latest` would apply the
+  # `:l` lowercase modifier and leave `atest`, silently tagging a repository
+  # that does not exist.
   #
   # An array rather than backslash continuations. The continuation form is one
   # wrapped line away from disaster: break it inside the --cache-to value and
@@ -193,13 +195,12 @@ if ! $SKIP_BUILD; then
     --platform linux/amd64
     --cache-from "$CACHE_FROM"
     --cache-to "$CACHE_TO"
-    -t "${ECR}:latest"
     -t "${ECR}:${COMMIT}"
     --push .
   )
 
   if do_gateway; then
-    say "build and push ${ECR}:latest"
+    say "build and push ${ECR}:${COMMIT}"
     run docker buildx build "${BUILD_ARGS[@]}"
   fi
 
@@ -212,11 +213,10 @@ if ! $SKIP_BUILD; then
       --platform linux/amd64
       --cache-from "$CP_CACHE_FROM"
       --cache-to "${CP_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
-      -t "${CP_ECR}:latest"
       -t "${CP_ECR}:${COMMIT}"
       --push control-plane
     )
-    say "build and push ${CP_ECR}:latest"
+    say "build and push ${CP_ECR}:${COMMIT}"
     run docker buildx build "${CP_BUILD_ARGS[@]}"
   fi
 
@@ -224,8 +224,8 @@ if ! $SKIP_BUILD; then
     # On the router this run just pushed, so the `router` mining runs is the
     # one whose migrations the gateway applies. `--only mining` builds on the
     # one this cluster's gateway runs instead, since there is no router image
-    # for a commit whose build was skipped. Not :latest: that is the last one
-    # built for any cluster.
+    # for a commit whose build was skipped. Not :latest, which is pushed no
+    # more and was the last one built for any cluster.
     if do_gateway; then
       ROUTER_IMAGE="${ECR}:${COMMIT}"
     else
@@ -239,11 +239,10 @@ if ! $SKIP_BUILD; then
       --build-arg "ROUTER_IMAGE=${ROUTER_IMAGE}"
       --cache-from "$MINING_CACHE_FROM"
       --cache-to "${MINING_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
-      -t "${MINING_ECR}:latest"
       -t "${MINING_ECR}:${COMMIT}"
       --push mining
     )
-    say "build and push ${MINING_ECR}:latest, on ${ROUTER_IMAGE}"
+    say "build and push ${MINING_ECR}:${COMMIT}, on ${ROUTER_IMAGE}"
     run docker buildx build "${MINING_BUILD_ARGS[@]}"
   fi
 

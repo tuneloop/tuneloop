@@ -15,8 +15,8 @@ deployment sets up its own: for Kubernetes sandboxes, add
 aws ecr create-repository --repository-name tuneloop-mining --region <region>
 ```
 
-`deploy.sh` pushes `:latest` and `:<commit>`, and deploys `:<commit>`: each
-cluster runs the commit last deployed to it ([README.md](README.md), "Overlays").
+`deploy.sh` pushes and deploys `:<commit>`, never `:latest`: each cluster runs
+the commit last deployed to it ([README.md](README.md), "Overlays").
 
 ## 2. The service account
 
