@@ -849,6 +849,8 @@ class Judged:
     id: str
     # Its baseline config: rated 1000, the others against it.
     baseline: str
+    # Its own judging (`judge.defaults` until edited), which its comparisons are queued under; None: the defaults.
+    judging: dict | None = None
 
 
 def _judged(conn, rows) -> list[Judged]:
@@ -859,7 +861,10 @@ def _judged(conn, rows) -> list[Judged]:
             "order by position limit 1",
             (org_id, id),
         ).fetchone() or (None,)
-        out.append(Judged(org_id, id, baseline))
+        (judging,) = conn.execute(
+            "select settings -> 'rubrics' -> 'judging' from studies where org_id = %s and id = %s", (org_id, id)
+        ).fetchone()
+        out.append(Judged(org_id, id, baseline, judging))
     return sorted(out, key=lambda j: (j.org_id, j.id))
 
 
@@ -954,6 +959,8 @@ class Comparison:
     side_b: str
     judge_model: str
     attempts: int
+    # The judging of the study that queued it, which its judge version hashes (`judge.version`); None: the defaults.
+    judging: dict | None = None
 
 
 _CLAIM_COMPARISON = (
@@ -982,7 +989,8 @@ update study_comparisons c
        error = null
   from next
  where c.org_id = next.org_id and c.id = next.id
-returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, c.side_b, c.judge_model, c.attempts
+returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, c.side_b, c.judge_model, c.attempts,
+          (select s.settings -> 'rubrics' -> 'judging' from studies s where s.org_id = c.org_id and s.id = c.study_id)
 """
 )
 

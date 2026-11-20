@@ -34,8 +34,9 @@ def captured(conn, rid: str, part: str, cost: float) -> None:
     )
 
 
-def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1", "s2")):
-    """A study done running: its configs' runs of each session, graded unless `ungraded` names them."""
+def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1", "s2"), rubrics=None):
+    """A study done running: its configs' runs of each session, graded unless `ungraded` names them. `rubrics`:
+    the study's own grading and judging, in its settings."""
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by, judges) "
         "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u', %s)",
@@ -48,7 +49,8 @@ def seed(conn, blobs, configs=("std_1-b", "std_1-c", "std_1-d"), sessions=("s1",
     conn.execute("insert into routing_drafts (org_id, id, key_id, routing) values ('o1', 'base1', 'k1', '{}')")
     conn.execute(
         "insert into studies (org_id, id, label, rule, base_draft_id, sessions_wanted, settings, created_by, status) "
-        "values ('o1', 'std_1', 'l', '{}', 'base1', 2, '{\"parallel\": 4}', 'u', 'running')"
+        "values ('o1', 'std_1', 'l', '{}', 'base1', 2, %s, 'u', 'running')",
+        (json.dumps({"parallel": 4} | ({"rubrics": rubrics} if rubrics is not None else {})),),
     )
     for n, c in enumerate(configs):
         conn.execute(
@@ -414,6 +416,42 @@ def test_a_comparison_is_judged_in_the_sessions_snapshot_with_a_worktree_per_pla
     assert "part of its patches did not apply" in detail["patch_notes"]["b"]
 
 
+def test_the_default_judges_prompt_hashes_as_before_so_earlier_comparisons_are_still_read():
+    assert judge.version("session", judge.defaults()) == "s7835b0e0274"
+    assert judge.version("session_answer", judge.defaults()) == "s004de31da2b"
+
+
+def own_judging() -> dict:
+    return {**judge.defaults(), "session": [{"name": "speed", "question": "Which got there in fewer steps?"}]}
+
+
+def test_a_studys_own_judge_criteria_are_what_its_judge_is_asked():
+    md = judge.judge_md(
+        "session",
+        judging=own_judging(),
+        home={"path": HOME, "repo": "acme/app"},
+        reference={"patches": [], "flags": []},
+        sides={"a": {"places": []}, "b": {"places": []}},
+        notes={},
+    )
+    assert "**speed**: Which got there in fewer steps?" in md and "**outcome**" not in md
+    assert list(judge.schema("session", own_judging())["properties"]["criteria"]["properties"]) == ["speed"]
+    assert judge.version("session", own_judging()) != judge.version("session", judge.defaults())
+    assert judge.version("session_answer", own_judging()) == judge.version("session_answer", judge.defaults())
+
+
+def test_a_study_with_its_own_judge_criteria_has_its_pairs_judged_by_them(conn):  # noqa: F811
+    blobs = Blobs()
+    seed(conn, blobs, configs=("std_1-b", "std_1-c"), sessions=("s1",), rubrics={"judging": own_judging()})
+    judging.close(conn)
+    (version,) = conn.execute("select judge_version from study_comparisons").fetchone()
+    assert version == judge.version("session", own_judging()), "a comparison under its own criteria"
+    cmp = db.claim_comparison(conn)
+    assert "ok" in judging.judge_one(SessionJudge().context(conn, blobs), cmp)
+    md = conn.execute("select blobs ->> 'judge' from study_comparisons").fetchone()[0]
+    assert "**speed**: Which got there in fewer steps?" in blobs.get(md).decode()
+
+
 @pytest.mark.parametrize("budget_stop", [False, True])
 def test_a_long_pair_gets_a_larger_budget_and_a_stop_without_a_verdict_stays_an_error(conn, monkeypatch, budget_stop):
     blobs = Blobs()
@@ -530,7 +568,8 @@ def test_a_place_in_another_repo_is_a_worktree_of_that_repo_with_that_repos_base
     assert fetched.startswith(f"git -C {web} fetch -q /tmp/a-bases-1.bundle")
     assert sb.files["/tmp/a-bases-1.bundle"] == b"web's bases"
     md = judge.judge_md(
-        "session", home={"path": HOME, "repo": "acme/app"}, reference={"patches": []}, sides={"a": s}, notes={},
+        "session", judging=judge.defaults(), home={"path": HOME, "repo": "acme/app"}, reference={"patches": []},
+        sides={"a": s}, notes={},
         checkouts=task.sandbox["checkouts"],
     )  # fmt: skip
     assert f"`{HOME}` (acme/app)" in md and f"`{web}` (acme/web)" in md
