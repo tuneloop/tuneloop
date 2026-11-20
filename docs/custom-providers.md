@@ -150,8 +150,11 @@ provider (`resolve_inner`).
 
 The user picks models from the gateway's list rather than naming them:
 
-1. **Address and key.** The control-plane server calls the gateway's model
-   list, with the key the form just received.
+1. **Address and key.** The control plane asks the gateway to read the
+   model list (`/internal/custom/fetch`), so the list call is held to the
+   network rule a request is. The key is the one the form just received, or
+   for a saved provider the one it holds, opened by the control plane for
+   that one call and sent no further than the gateway.
 2. **Tick the models to use**, in a searchable list with "Select all". Nothing
    starts ticked: OpenRouter lists hundreds, every enabled model is written
    into the snapshot by name (there are no globs), and each one shows in the
@@ -226,15 +229,17 @@ know. Both kinds are recorded as `billed` (a spend total sums every billed row,
 and this is spend), with the source in `price_table_version`: `reported` for 1
 and 2, `snapshot` for 3.
 
-Two consumers need prices before a request exists:
+What needs a price before a request exists:
 
 - **Routing ranks by `rates`.** Every model in a routing list needs a rank
   price at publish, and a study's configs are routing drafts, so a custom model
   without `rates` publishes but cannot be a study candidate; the refusal names
   `rates`. The listings carry prices, so the form normally fills them.
-- **A study's cost estimate** prices each candidate from its `rates`.
+- Not a study's cost estimate, which weighs the chosen sessions' own costs
+  (studies.md, "The cost estimate"), not the candidates' prices.
 - **Spend caps** read `requests.cost_usd`, so a request with no cost is
-  invisible to them. The study dialog should say so for such a model.
+  invisible to them. Both presets' gateways report one, so this is a model on
+  "Other" with no `rates`.
 
 ## Network reach
 
@@ -295,14 +300,15 @@ stops the gateway at boot.
   gateway from before this change.
 - **Gateway** (built): the auth header and fixed headers; the body merge; cost
   from the response; the address rules.
-- **Control plane**: storage for the new fields (`org_providers.endpoint` and
-  `org_provider_models.upstream_id` exist since migration 009, for Azure;
-  `endpoint` takes only an origin today) and the preset's name; the custom
-  form with presets, the model list call, the pick list and the typed-name
-  fallback; a custom
-  model's estimate and cap caveat in the study dialog.
-- **Measured once per preset, by hand**: a Claude Code session and a Codex
-  session through each gateway, both wires, cost read back from each.
+- **Control plane**: migration 017 (the custom columns on `org_providers` and
+  `org_provider_models`, kept null on catalog providers), the preset's name,
+  the gateway's `/internal/custom/fetch` for model lists, the custom form with
+  presets, the pick list and the typed-name fallback. Pasting a custom
+  provider in YAML (import) is not supported yet.
+- **Measured once per preset, by hand** (2026-11-20): Claude Code and Codex
+  sessions through OpenRouter and through a local LiteLLM, both wires, cost
+  read back from each. All untranslated, prompt cache read on each second
+  turn, cost the gateway's own.
 
 ## Implementation notes
 

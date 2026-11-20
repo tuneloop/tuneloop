@@ -33,7 +33,11 @@ import {
   credentialLegs,
   credentialKeyVersion,
   credentialSchema,
+  CustomProviderRefused,
+  customListSchema,
   EMPTY_ROWS,
+  listModels,
+  openCredential,
   expectedKindFor,
   importSchema,
   ImportRefused,
@@ -431,7 +435,8 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
     const existing = await findProvider(deps.db, viewer.orgId, id)
     if (!existing) return reply.code(404).send({ error: 'no such provider' })
-    const transport = providerTypeOf(vocab, body.providerType)!.transport
+    // A custom provider is no catalog type, and is reached over HTTP.
+    const transport = providerTypeOf(vocab, body.providerType)?.transport ?? 'http'
     if (existing.credentialKind && !kindFitsTransport(existing.credentialKind, transport)) {
       return reply.code(409).send({
         error:
@@ -445,6 +450,48 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       return reply.code(404).send({ error: 'no such provider' })
     }
     return reply.send({ ok: true })
+  })
+
+  /**
+   * A custom gateway's model list, for the provider form's pick list
+   * (docs/custom-providers.md, "Listing models").
+   *
+   * Read through the gateway, which holds the address to the rule a request
+   * is held to. The key is the one typed into the form, or for a provider
+   * already saved the one it holds, opened here for this one call and sent no
+   * further than the gateway. Nothing is stored.
+   */
+  app.post('/api/providers/custom/models', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(customListSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+
+    let apiKey = body.apiKey || null
+    if (!apiKey && body.providerId) {
+      const rows = await readConfigRows(deps.db, viewer.orgId)
+      const held = rows.providers.find((p) => p.id === body.providerId)
+      if (!held) return reply.code(404).send({ error: 'no such provider' })
+      if (held.credential) {
+        const key = requireConfigKey(reply)
+        if (!key) return
+        const opened = openCredential(key, viewer.orgId, held.credential)
+        apiKey = opened.kind === 'api_key' ? opened.key : null
+      }
+    }
+
+    const headers = body.headers
+    try {
+      const validator = requireValidator()
+      const listing = await listModels(body.preset, (path) =>
+        validator.fetchCustom({ baseUrl: body.baseUrl, path, authHeader: body.authHeader, headers, apiKey }),
+      )
+      return reply.send(listing)
+    } catch (err) {
+      if (err instanceof CustomProviderRefused) return reply.code(422).send({ error: err.message })
+      if (err instanceof ValidatorUnavailable) return reply.code(503).send({ error: err.message })
+      throw err
+    }
   })
 
   // ---- credentials -----------------------------------------------------

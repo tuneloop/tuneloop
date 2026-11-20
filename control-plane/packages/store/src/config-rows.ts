@@ -22,6 +22,8 @@ import type {
   ListModelRow,
   ModelRow,
   ProviderRow,
+  Rates,
+  Wire,
   RoutingRow,
   RuleRow,
 } from '@tuneloop/cp-config'
@@ -34,10 +36,11 @@ const PROVIDER_COLUMNS = `id, provider_key AS "providerKey", provider_type AS "p
                           region, endpoint, credential,
                           credential_key_version AS "credentialKeyVersion",
                           credential_set_at AS "credentialSetAt",
-                          credential_set_by AS "credentialSetBy", position`
+                          credential_set_by AS "credentialSetBy", position,
+                          base_url AS "baseUrl", auth_header AS "authHeader", headers, wires, preset`
 
 const MODEL_COLUMNS = `id, provider_id AS "providerId", model_id AS "modelId",
-                       upstream_id AS "upstreamId", position`
+                       upstream_id AS "upstreamId", position, wires, context_1m AS "context1m", body, rates`
 
 /**
  * Everything one organization's snapshot is compiled from, in a handful of
@@ -72,12 +75,18 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
   return {
     providers: providers.map((p) => ({
       ...p,
-      models: (byProvider.get(p.id) ?? []).map(({ id, modelId, upstreamId, position }) => ({
-        id,
-        modelId,
-        upstreamId,
-        position,
-      })),
+      models: (byProvider.get(p.id) ?? []).map(
+        ({ id, modelId, upstreamId, position, wires, context1m, body, rates }) => ({
+          id,
+          modelId,
+          upstreamId,
+          position,
+          wires,
+          context1m,
+          body,
+          rates,
+        }),
+      ),
     })),
     aliases: await readAliases(db, orgId),
     bareAliasFallback: await readBareAliasFallback(db, orgId),
@@ -192,10 +201,30 @@ export interface ProviderInputRow {
   providerType: string
   region: string | null
   endpoint: string | null
-  /** Catalog ids, in the order enabled. */
+  /** Catalog ids, in the order enabled; a custom provider's own ids. */
   models: string[]
-  /** Catalog id -> this account's name for it, where the type allows one. */
+  /** Model id -> this account's name for it, where the type allows one. */
   upstreamIds: Record<string, string>
+  /** A custom provider's alone (docs/custom-providers.md). */
+  custom: CustomProviderInput | null
+}
+
+/** What a custom provider's author writes, besides its models' ids and names. */
+export interface CustomProviderInput {
+  baseUrl: string
+  authHeader: string | null
+  headers: Record<string, string>
+  wires: Wire[]
+  preset: string | null
+  /** Model id -> what is written on it. A model absent here writes nothing. */
+  models: Record<string, CustomModelInput>
+}
+
+export interface CustomModelInput {
+  wires: Wire[] | null
+  context1m: boolean
+  body: Record<string, unknown> | null
+  rates: Rates | null
 }
 
 /**
@@ -210,15 +239,40 @@ export async function writeModels(
   providerId: string,
   models: string[],
   upstreamIds: Record<string, string> = {},
+  custom: Record<string, CustomModelInput> = {},
 ): Promise<void> {
   await db.run(`DELETE FROM org_provider_models WHERE provider_id = $1`, [providerId])
   for (const [position, modelId] of models.entries()) {
+    const own = custom[modelId]
     await db.run(
-      `INSERT INTO org_provider_models (id, provider_id, model_id, upstream_id, position)
-       VALUES ($1,$2,$3,$4,$5)`,
-      [newConfigId('mdl'), providerId, modelId, upstreamIds[modelId] ?? null, position],
+      `INSERT INTO org_provider_models
+         (id, provider_id, model_id, upstream_id, position, wires, context_1m, body, rates)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [
+        newConfigId('mdl'),
+        providerId,
+        modelId,
+        upstreamIds[modelId] ?? null,
+        position,
+        own?.wires ?? null,
+        own?.context1m ?? false,
+        own?.body ? JSON.stringify(own.body) : null,
+        own?.rates ? JSON.stringify(own.rates) : null,
+      ],
     )
   }
+}
+
+/** The custom columns as one row writes them: null on a catalog provider. */
+function customColumns(input: ProviderInputRow): unknown[] {
+  const c = input.custom
+  return [
+    c?.baseUrl ?? null,
+    c?.authHeader ?? null,
+    c && Object.keys(c.headers).length > 0 ? JSON.stringify(c.headers) : null,
+    c?.wires ?? null,
+    c?.preset ?? null,
+  ]
 }
 
 export async function createProvider(db: DB, orgId: string, input: ProviderInputRow): Promise<string> {
@@ -226,11 +280,22 @@ export async function createProvider(db: DB, orgId: string, input: ProviderInput
   await db.tx(async (tx) => {
     const position = await nextPosition(tx, 'org_providers', 'org_id', orgId)
     await tx.run(
-      `INSERT INTO org_providers (id, org_id, provider_key, provider_type, region, endpoint, position)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [id, orgId, input.providerKey, input.providerType, input.region, input.endpoint, position],
+      `INSERT INTO org_providers
+         (id, org_id, provider_key, provider_type, region, endpoint, position,
+          base_url, auth_header, headers, wires, preset)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [
+        id,
+        orgId,
+        input.providerKey,
+        input.providerType,
+        input.region,
+        input.endpoint,
+        position,
+        ...customColumns(input),
+      ],
     )
-    await writeModels(tx, id, input.models, input.upstreamIds)
+    await writeModels(tx, id, input.models, input.upstreamIds, input.custom?.models)
   })
   return id
 }
@@ -249,12 +314,13 @@ export async function updateProvider(
 ): Promise<boolean> {
   return db.tx(async (tx) => {
     const n = await tx.run(
-      `UPDATE org_providers SET provider_key = $3, provider_type = $4, region = $5, endpoint = $6
+      `UPDATE org_providers SET provider_key = $3, provider_type = $4, region = $5, endpoint = $6,
+              base_url = $7, auth_header = $8, headers = $9, wires = $10, preset = $11
         WHERE org_id = $1 AND id = $2`,
-      [orgId, providerId, input.providerKey, input.providerType, input.region, input.endpoint],
+      [orgId, providerId, input.providerKey, input.providerType, input.region, input.endpoint, ...customColumns(input)],
     )
     if (n === 0) return false
-    await writeModels(tx, providerId, input.models, input.upstreamIds)
+    await writeModels(tx, providerId, input.models, input.upstreamIds, input.custom?.models)
     return true
   })
 }

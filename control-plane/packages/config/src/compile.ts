@@ -21,7 +21,16 @@
  * Pure, and takes no database handle. The store reads the rows; this turns them
  * into a document.
  */
-import type { AliasRow, ConfigRows, ProviderRow, RuleMatchRow, SealedCredential, SignalRow } from './rows'
+import {
+  CUSTOM_PROVIDER_TYPE,
+  type AliasRow,
+  type ConfigRows,
+  type ModelRow,
+  type ProviderRow,
+  type RuleMatchRow,
+  type SealedCredential,
+  type SignalRow,
+} from './rows'
 
 /** The compiled document. Deliberately `unknown`-ish: its shape is Rust's. */
 export type CompiledConfig = Record<string, unknown>
@@ -29,7 +38,37 @@ export type CompiledConfig = Record<string, unknown>
 const byPosition = <T extends { position: number }>(items: T[]): T[] =>
   [...items].sort((a, b) => a.position - b.position)
 
+/**
+ * A custom provider (docs/custom-providers.md): everything a catalog type
+ * would fix is on the row, because its author wrote it. Each model is written
+ * as a mapping only when it says more than its id.
+ */
+function compileCustom(provider: ProviderRow): Record<string, unknown> {
+  const entry: Record<string, unknown> = {
+    id: provider.providerKey,
+    type: CUSTOM_PROVIDER_TYPE,
+    base_url: provider.baseUrl,
+  }
+  if (provider.credential) entry.credential = provider.credential as SealedCredential
+  if (provider.authHeader) entry.auth_header = provider.authHeader
+  if (provider.headers && Object.keys(provider.headers).length > 0) entry.headers = provider.headers
+  entry.wires = provider.wires ?? []
+  entry.models = byPosition(provider.models).map(compileCustomModel)
+  return entry
+}
+
+function compileCustomModel(model: ModelRow): Record<string, unknown> | string {
+  const entry: Record<string, unknown> = { id: model.modelId }
+  if (model.upstreamId) entry.upstream_id = model.upstreamId
+  if (model.wires && model.wires.length > 0) entry.wires = model.wires
+  if (model.context1m) entry.context_1m = true
+  if (model.body && Object.keys(model.body).length > 0) entry.body = model.body
+  if (model.rates) entry.rates = model.rates
+  return Object.keys(entry).length === 1 ? model.modelId : entry
+}
+
 function compileProvider(provider: ProviderRow): Record<string, unknown> {
+  if (provider.providerType === CUSTOM_PROVIDER_TYPE) return compileCustom(provider)
   // `id` is always written, even where it equals the type's name and the
   // compiler would default it: the rows name every provider, and a document
   // that relied on the default would change meaning if the type were renamed.

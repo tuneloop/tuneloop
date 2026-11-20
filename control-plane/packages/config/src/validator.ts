@@ -11,6 +11,7 @@
  * So this file deliberately contains no rules. It is a fetch, a timeout, and a
  * translation of two failure modes into words a person can act on.
  */
+import type { FetchedList } from './custom-providers'
 import { MasterKey } from './sealed'
 
 /** Must match `crates/gateway/src/app.rs`'s `VALIDATOR_TOKEN_LABEL`. */
@@ -181,6 +182,30 @@ export interface Validator {
    * one table and one lookup, so a study's estimate weighs them alike.
    */
   price(calls: PricedCall[]): Promise<Array<number | null>>
+  /**
+   * One GET from a custom provider's gateway, sent by the gateway so the
+   * address is held to the rule a request is (docs/custom-providers.md).
+   * Throws `CustomProviderRefused` for an address, header or auth header
+   * publish would refuse.
+   */
+  fetchCustom(request: CustomFetch): Promise<FetchedList>
+}
+
+/** What `fetchCustom` asks for. `apiKey` goes no further than the request. */
+export interface CustomFetch {
+  baseUrl: string
+  path: string
+  authHeader: string | null
+  headers: Record<string, string>
+  apiKey: string | null
+}
+
+/** A custom provider's address or headers, refused the way publish would. */
+export class CustomProviderRefused extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'CustomProviderRefused'
+  }
 }
 
 /** One call to price: its model, as the transcript names it, and its tokens. */
@@ -241,9 +266,9 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
    * deployment; on the parse endpoint a 400 is a person's YAML, and it carries
    * the line to put a caret on.
    */
-  async function call<T>(path: string, body?: unknown, surfaceBadRequest = false): Promise<T> {
+  async function call<T>(path: string, body?: unknown, surfaceBadRequest = false, timeout = timeoutMs): Promise<T> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const timer = setTimeout(() => controller.abort(), timeout)
     let response: Response
     try {
       response = await doFetch(`${base}${path}`, {
@@ -259,6 +284,11 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
       throw new ValidatorUnavailable(`could not reach the configuration validator at ${base}`, err)
     } finally {
       clearTimeout(timer)
+    }
+
+    if (response.status === 422 && path === '/internal/custom/fetch') {
+      const refusal = (await response.json().catch(() => ({}))) as { error?: string }
+      throw new CustomProviderRefused(refusal.error ?? "the gateway's address was refused")
     }
 
     if (response.status === 422 && surfaceBadRequest) {
@@ -313,6 +343,27 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
         throw new ValidatorUnavailable('the price table answered something this client cannot read')
       }
       return answer.calls.map((c) => (typeof c?.usd === 'number' ? c.usd : null))
+    },
+    async fetchCustom(request) {
+      const answer = await call<{ status?: unknown; body?: unknown; problem?: unknown }>(
+        '/internal/custom/fetch',
+        {
+          base_url: request.baseUrl,
+          path: request.path,
+          auth_header: request.authHeader,
+          headers: request.headers,
+          api_key: request.apiKey,
+        },
+        false,
+        // The gateway waits up to 20 s on the custom gateway, and a long list
+        // (OpenRouter's) takes a moment more to arrive.
+        30_000,
+      )
+      return {
+        status: typeof answer.status === 'number' ? answer.status : null,
+        body: answer.body ?? null,
+        problem: typeof answer.problem === 'string' ? answer.problem : null,
+      }
     },
   }
 }

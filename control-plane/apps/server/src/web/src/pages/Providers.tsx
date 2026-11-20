@@ -32,7 +32,9 @@ import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 import { ConfirmButton } from '@/components/ui/confirm-button'
 import { groupModels } from '@/lib/model-families'
-import { isReady, typeOf } from '@/lib/providers'
+import { CUSTOM_TYPE, isReady, typeOf } from '@/lib/providers'
+import { CustomProviderForm, PRESETS } from '@/pages/CustomProvider'
+import type { CustomPreset } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 export function Providers() {
@@ -334,6 +336,7 @@ function NewProvider({
   // nothing else is shown before it -- and a default would be a choice nobody
   // made.
   const [typeId, setTypeId] = useState<string | null>(null)
+  const [preset, setPreset] = useState<CustomPreset>('litellm')
   const type = typeId ? typeOf(vocabulary, typeId) : undefined
   const [models, setModels] = useState<string[]>([])
   const [names, setNames] = useState<Record<string, string>>({})
@@ -395,11 +398,20 @@ function NewProvider({
       </CardHeader>
       <CardBody className="flex flex-col gap-5">
         {type ? (
-          <ChosenType type={type} onChange={() => setTypeId(null)} />
+          <ChosenType type={type} preset={typeId === CUSTOM_TYPE.id ? preset : null} onChange={() => setTypeId(null)} />
         ) : (
-          <TypePicker types={vocabulary.provider_type} existing={existing} onPick={pickType} />
+          <TypePicker
+            types={vocabulary.provider_type}
+            existing={existing}
+            onPick={pickType}
+            onPickCustom={(chosen) => {
+              setPreset(chosen)
+              setTypeId(CUSTOM_TYPE.id)
+            }}
+          />
         )}
-        {type && typeId && (
+        {typeId === CUSTOM_TYPE.id && <CustomProviderForm preset={preset} existing={existing} onDone={onDone} />}
+        {type && typeId && typeId !== CUSTOM_TYPE.id && (
           <form className="flex flex-col gap-5" onSubmit={submit}>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field
@@ -489,10 +501,12 @@ function TypePicker({
   types,
   existing,
   onPick,
+  onPickCustom,
 }: {
   types: ProviderType[]
   existing: ProviderRow[]
   onPick: (id: string) => void
+  onPickCustom: (preset: CustomPreset) => void
 }) {
   // In the catalog's order, grouped by billing in the order billings first appear.
   const billings = [...new Set(types.map((t) => t.billing))]
@@ -525,18 +539,58 @@ function TypePicker({
           </div>
         </section>
       ))}
+      <section className="flex flex-col gap-2" aria-label="custom">
+        <div className="text-[12px] font-semibold text-muted-fg">Your own gateway</div>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {(Object.keys(PRESETS) as CustomPreset[]).map((preset) => {
+            const added = existing.filter((p) => p.providerType === CUSTOM_TYPE.id && p.preset === preset).length
+            return (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => onPickCustom(preset)}
+                className="flex flex-col items-start gap-1 rounded-control border border-border bg-surface px-3.5 py-3 text-left transition-colors hover:border-primary/50 hover:bg-tint-success/30"
+              >
+                <span className="flex w-full items-center gap-2">
+                  <span className="text-[13px] font-medium">{PRESETS[preset].label}</span>
+                  {added > 0 && <Badge className="ml-auto">{added === 1 ? 'added' : `${added} added`}</Badge>}
+                </span>
+                <span className="text-[12px] text-muted-fg">{PRESETS[preset].facts}</span>
+              </button>
+            )
+          })}
+        </div>
+      </section>
     </div>
   )
 }
 
 /** Step one, done: the type chosen, and the way back to the list. */
-function ChosenType({ type, onChange }: { type: ProviderType; onChange: () => void }) {
+function ChosenType({
+  type,
+  preset,
+  onChange,
+}: {
+  type: ProviderType
+  /** Set for a custom provider, which is told apart by its preset. */
+  preset: CustomPreset | null
+  onChange: () => void
+}) {
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-control border border-border bg-bg/60 px-3.5 py-2.5">
       <span className="text-[12px] font-semibold text-muted-fg">Type</span>
-      <span className="font-mono text-[13px] font-medium">{type.id}</span>
-      <Badge>{type.billing}</Badge>
-      <span className="text-[12px] text-muted-fg">{typeFacts(type)}</span>
+      {preset ? (
+        <>
+          <span className="text-[13px] font-medium">{PRESETS[preset].label}</span>
+          <span className="text-[12px] text-muted-fg">{PRESETS[preset].facts}</span>
+        </>
+      ) : (
+        <>
+          <span className="font-mono text-[13px] font-medium">{type.id}</span>
+          <Badge>{type.billing}</Badge>
+          <span className="text-[12px] text-muted-fg">{typeFacts(type)}</span>
+        </>
+      )}
       <Button type="button" size="sm" variant="ghost" className="ml-auto" onClick={onChange}>
         Change
       </Button>
@@ -562,6 +616,15 @@ function shortDate(iso: string): string {
  */
 function providerMeta(provider: ProviderRow, type: ProviderType | undefined): string {
   const count = provider.models.length === 1 ? '1 model' : `${provider.models.length} models`
+  if (provider.providerType === CUSTOM_TYPE.id) {
+    return [
+      provider.preset ? PRESETS[provider.preset].label : null,
+      provider.baseUrl?.replace(/^https?:\/\//, ''),
+      count,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  }
   return [
     provider.providerKey !== provider.providerType ? provider.providerType : null,
     type ? type.billing.charAt(0).toUpperCase() + type.billing.slice(1) : null,
@@ -581,7 +644,9 @@ function ProviderStatus({ provider, type }: { provider: ProviderRow; type: Provi
       (provider.credentialSetAt ? ` · ${shortDate(provider.credentialSetAt)}` : '')
     : type?.allow_client_credential
       ? "Uses caller's login"
-      : 'Needs a credential'
+      : type?.id === CUSTOM_TYPE.id
+        ? 'No key'
+        : 'Needs a credential'
   return (
     <span
       className={cn(
@@ -655,7 +720,16 @@ function ProviderCard({
         </p>
       )}
 
-      {editing && type ? (
+      {editing && type?.id === CUSTOM_TYPE.id ? (
+        <div className="px-5 pb-5">
+          <CustomProviderForm
+            preset={provider.preset ?? 'other'}
+            provider={provider}
+            existing={[]}
+            onDone={() => setEditing(null)}
+          />
+        </div>
+      ) : editing && type ? (
         <EditProvider
           provider={provider}
           type={type}

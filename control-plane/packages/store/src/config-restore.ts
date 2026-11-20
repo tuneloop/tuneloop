@@ -34,12 +34,13 @@ export async function restoreConfigRows(db: DB, orgId: string, rows: ConfigRows)
     await db.run(
       `INSERT INTO org_providers
          (id, org_id, provider_key, provider_type, region, endpoint, credential,
-          credential_key_version, credential_set_at, credential_set_by, position)
+          credential_key_version, credential_set_at, credential_set_by, position,
+          base_url, auth_header, headers, wires, preset)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
                -- Whoever set it may have left since; the column is set null
                -- when a user goes, and so is this.
                (SELECT id FROM users WHERE id = $10),
-               $11)`,
+               $11, $12, $13, $14, $15, $16)`,
       [
         provider.id,
         orgId,
@@ -52,13 +53,30 @@ export async function restoreConfigRows(db: DB, orgId: string, rows: ConfigRows)
         provider.credentialSetAt,
         provider.credentialSetBy,
         provider.position,
+        // Absent on rows kept before custom providers existed.
+        provider.baseUrl ?? null,
+        provider.authHeader ?? null,
+        provider.headers ? JSON.stringify(provider.headers) : null,
+        provider.wires ?? null,
+        provider.preset ?? null,
       ],
     )
     for (const model of provider.models) {
       await db.run(
-        `INSERT INTO org_provider_models (id, provider_id, model_id, upstream_id, position)
-         VALUES ($1,$2,$3,$4,$5)`,
-        [model.id, provider.id, model.modelId, model.upstreamId, model.position],
+        `INSERT INTO org_provider_models
+           (id, provider_id, model_id, upstream_id, position, wires, context_1m, body, rates)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          model.id,
+          provider.id,
+          model.modelId,
+          model.upstreamId,
+          model.position,
+          model.wires ?? null,
+          model.context1m ?? false,
+          model.body ? JSON.stringify(model.body) : null,
+          model.rates ? JSON.stringify(model.rates) : null,
+        ],
       )
     }
   }
