@@ -50,6 +50,7 @@ import { readSignals } from './config-signals'
 import type { DB } from './db'
 import { githubConnection } from './github'
 import { studySteps, type StudySteps } from './study-steps'
+import { checkRubrics, withEdits, type RubricEdits, type StudyRubrics } from './study-rubrics'
 import { hasImportedRepo } from './repo-bundles'
 import { newStudyConfigId, newStudyId } from './ids'
 import { REBUILT, sessionTitle } from './sessions'
@@ -94,6 +95,11 @@ export interface StudySettings {
   grader: string
   simulator: string
   environment: string
+  /**
+   * What its grader and judge are told and asked (`study-rubrics.ts`), fixed when it was made; left out for a study
+   * made while the mining service had written no defaults, which its replay loop gives them as it starts.
+   */
+  rubrics?: StudyRubrics
 }
 
 export type StudyBaseline = Baseline
@@ -436,7 +442,12 @@ export interface StudyOptions {
   models: string[]
   /** The published routing's lists, which a current-routing baseline runs unless the study gives its own; null when it does not route. */
   base: StudyBase | null
-  defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
+  defaults: {
+    parallel: number
+    support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null
+    /** The grading and judging a study starts from: the mining service's, null until its replay loop has started. */
+    rubrics: StudyRubrics | null
+  }
   /** Sessions in the range a study could pick, and their mean cost. */
   sessions: { pickable: number; meanCostUsd: number | null }
   /** The support agents' and grading's means per study run so far, for that part of the estimate. */
@@ -470,7 +481,9 @@ export interface NewStudy {
   since: Date | null
   until: Date | null
   /** Any left out: the organization's mining model, and its `max_sandboxes`. */
-  settings: Partial<StudySettings>
+  settings: Partial<Omit<StudySettings, 'rubrics'>>
+  /** Its grading and judging criteria as the user edited them; left out, the mining service's defaults. */
+  rubrics?: RubricEdits
   /** The baseline's effort and the candidates' (AL-270); left out, the harness's own. */
   effort?: Partial<StudyEfforts>
   /** Run every config of every session again, reusing no earlier study's run (AL-245). */
@@ -496,6 +509,8 @@ const NO_ROUTING =
 const NO_CLASSIFIER =
   'Your published configuration has no classifier: a study that routes by signals picks the sessions its rule touches by labelling their turns with it.'
 const NO_SETUP = 'Choose how sandboxes run, and the mining model, above the studies before making one.'
+const NO_RUBRICS =
+  'The grading defaults aren’t there yet: they are written when the mining service starts. Make the study with the defaults, or try again once it has started.'
 const NO_MINING_MODEL =
   'Choose the mining model in the sandbox setup above the studies before making one: its runs call models on its key.'
 const NO_REPOS =
@@ -686,11 +701,12 @@ export async function studyOptions(
   until: Date | null,
 ): Promise<StudyOptions> {
   const { why, signalsWhy, setup, routing } = await readiness(db, orgId)
-  const [signals, models, sessions, planning] = await Promise.all([
+  const [signals, models, sessions, planning, rubrics] = await Promise.all([
     publishedSignals(db, orgId),
     miningModels(db, orgId),
     pickable(db, orgId, since, until),
     supportMeans(db, orgId),
+    rubricDefaults(db),
   ])
   const m = setup?.miningModel ?? null
   return {
@@ -700,6 +716,7 @@ export async function studyOptions(
     defaults: {
       parallel: Math.min(setup?.maxSandboxes ?? 4, MAX_PARALLEL),
       support: m ? { grader: m, simulator: m, environment: m } : null,
+      rubrics,
     },
     sessions,
     planning,
@@ -707,6 +724,12 @@ export async function studyOptions(
     unready: why,
     unreadySignals: signalsWhy,
   }
+}
+
+/** The grading and judging a new study starts from, as the mining service's replay loop wrote them; null before. */
+async function rubricDefaults(db: DB): Promise<StudyRubrics | null> {
+  const row = await db.get<{ value: StudyRubrics }>(`SELECT value FROM mining_defaults WHERE name = 'study_rubrics'`)
+  return row?.value ?? null
 }
 
 /** A config's draft validated by the gateway, or why not: `StudyRefused` naming it, 422 or 409. */
@@ -802,6 +825,15 @@ export async function createStudy(
     if (!served.has(settings[role])) {
       throw new StudyRefused(400, `the ${role}'s model is not one this organization serves: ${settings[role]}`)
     }
+  }
+  const rubrics = await rubricDefaults(db)
+  if (input.rubrics) {
+    if (!rubrics) throw new StudyRefused(409, NO_RUBRICS)
+    const why = checkRubrics(input.rubrics)
+    if (why) throw new StudyRefused(400, why)
+    settings.rubrics = withEdits(rubrics, input.rubrics)
+  } else if (rubrics) {
+    settings.rubrics = { ...rubrics, changed: { grading: false, judging: false } }
   }
 
   const routingBaseline = 'routing' in input.baseline

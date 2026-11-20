@@ -5,7 +5,8 @@
  *   and what must be done before one can be made.
  * - `POST /api/studies`: make one, on the published routing or on a `base`
  *   given in its place, or of models alone, over sessions chosen by hand and
- *   as many more as it asks for at random (AL-258). Every config's routing
+ *   as many more as it asks for at random (AL-258), graded and judged by the
+ *   mining service's defaults or by criteria edited from them. Every config's routing
  *   draft is validated by the gateway before anything is written, and a config
  *   of one model has none; a refusal writes nothing (400 for what was asked, a
  *   model the Mining key can't be served among them, 409 for what the
@@ -86,6 +87,31 @@ const ruleSchema = z.object({
 })
 const chosenSchema = z.array(z.string().trim().min(1).max(512)).max(MAX_STUDY_RUNS).default([])
 
+const prose = z.string().max(4000)
+const criterionName = z.string().max(40)
+const gradeRubricSchema = z.object({
+  decisions: z.object({ weight: z.number() }),
+  cap: z.object({ criterion: criterionName, label: criterionName, value: z.number() }).nullable(),
+  criteria: z
+    .array(
+      z.object({
+        name: criterionName,
+        weight: z.number(),
+        question: prose,
+        na: prose.nullable(),
+        items: prose.nullable(),
+        labels: z.array(z.object({ label: criterionName, meaning: prose })).max(10),
+      }),
+    )
+    .max(20),
+})
+const judgeCriteriaSchema = z.array(z.object({ name: criterionName, question: prose })).max(20)
+/** A study's grading and judging criteria as the user edited them (`study-rubrics.ts`); never the rules. */
+const rubricsSchema = z.object({
+  grading: z.object({ session: gradeRubricSchema, session_answer: gradeRubricSchema }),
+  judging: z.object({ session: judgeCriteriaSchema, session_answer: judgeCriteriaSchema }),
+})
+
 const createSchema = z.object({
   label: z.string().trim().min(1).max(200),
   rule: ruleSchema,
@@ -121,6 +147,8 @@ const createSchema = z.object({
     .default({}),
   /** Run every config of every session again, reusing no earlier study's run of it (AL-245). */
   force: z.boolean().default(false),
+  /** Its grading and judging criteria, edited; left out, the mining service's defaults. */
+  rubrics: rubricsSchema.optional(),
 })
 
 const optionsSchema = z.object({ since: instant.optional(), until: instant.optional() })
@@ -166,6 +194,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         since: dateOf(body.since),
         until: dateOf(body.until),
         settings: body.settings,
+        rubrics: body.rubrics,
         effort: { baseline: body.effort.baseline ?? null, candidates: body.effort.candidates ?? null },
         force: body.force,
         createdBy: v.userId,
