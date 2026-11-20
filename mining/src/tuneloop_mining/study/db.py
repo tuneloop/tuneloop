@@ -182,8 +182,10 @@ returning 1
 
 # A run per config, in the session's own harness, unless the study isn't
 # forced and some study made one of the session the same way (AL-245): the
-# same identity, simulated user, environment agent and grader, at the prep and
-# grade versions runs are made at now, `ok` and graded. Then the study reads
+# same identity, simulated user, environment agent and grader, graded by the same
+# rubrics (its study's own grading, `grade.defaults` until edited; its judging
+# doesn't matter, its judge re-judges what it reuses), at the prep and grade
+# versions runs are made at now, `ok` and graded. Then the study reads
 # the latest of those, `reused`, fixed from now on. Its id is its (study,
 # session, config), hashed: a second keep of one session queues nothing new.
 _QUEUE_RUNS = """
@@ -207,6 +209,7 @@ select c.org_id, 'srun_' || substr(md5(c.study_id || '/' || %(session)s || '/' |
          and o.settings ->> 'simulator' = st.settings ->> 'simulator'
          and o.settings ->> 'environment' = st.settings ->> 'environment'
          and o.settings ->> 'grader' = st.settings ->> 'grader'
+         and o.settings -> 'rubrics' -> 'grading' is not distinct from st.settings -> 'rubrics' -> 'grading'
        order by r.finished_at desc nulls last, r.created_at desc, r.id
        limit 1
   ) u on true
@@ -834,6 +837,22 @@ def note_versions(conn, prep_version: int, grade_version: int) -> None:
         )
 
 
+def note_defaults(conn, rubrics: dict) -> None:
+    """What a new study's settings start from, for the control plane (`mining_defaults`, migration 070):
+    `study_rubrics`, its grading and judging ({grading: `grade.defaults()`, judging: `judge.defaults()`}). A study
+    made before a study kept its own is given these, once: its runs were graded and judged by them."""
+    conn.execute(
+        "insert into mining_defaults (name, value) values ('study_rubrics', %s::jsonb) "
+        "on conflict (name) do update set value = excluded.value, written_at = now()",
+        (json.dumps(rubrics),),
+    )
+    conn.execute(
+        "update studies set settings = settings || jsonb_build_object('rubrics', %s::jsonb) "
+        "where settings -> 'rubrics' is null",
+        (json.dumps(rubrics),),
+    )
+
+
 # ---- judging ----
 #
 # A study whose runs have all ended judges every two configs' runs of each session (`judging.py`): the update that
@@ -849,6 +868,8 @@ class Judged:
     id: str
     # Its baseline config: rated 1000, the others against it.
     baseline: str
+    # Its own judging (`judge.defaults` until edited), which its comparisons are queued under; None: the defaults.
+    judging: dict | None = None
 
 
 def _judged(conn, rows) -> list[Judged]:
@@ -859,7 +880,10 @@ def _judged(conn, rows) -> list[Judged]:
             "order by position limit 1",
             (org_id, id),
         ).fetchone() or (None,)
-        out.append(Judged(org_id, id, baseline))
+        (judging,) = conn.execute(
+            "select settings -> 'rubrics' -> 'judging' from studies where org_id = %s and id = %s", (org_id, id)
+        ).fetchone()
+        out.append(Judged(org_id, id, baseline, judging))
     return sorted(out, key=lambda j: (j.org_id, j.id))
 
 
@@ -954,6 +978,8 @@ class Comparison:
     side_b: str
     judge_model: str
     attempts: int
+    # The judging of the study that queued it, which its judge version hashes (`judge.version`); None: the defaults.
+    judging: dict | None = None
 
 
 _CLAIM_COMPARISON = (
@@ -982,7 +1008,8 @@ update study_comparisons c
        error = null
   from next
  where c.org_id = next.org_id and c.id = next.id
-returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, c.side_b, c.judge_model, c.attempts
+returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, c.side_b, c.judge_model, c.attempts,
+          (select s.settings -> 'rubrics' -> 'judging' from studies s where s.org_id = c.org_id and s.id = c.study_id)
 """
 )
 
@@ -1055,11 +1082,12 @@ def release_comparison(conn, cmp: Comparison, why: str) -> None:
 
 
 def judgments(conn, org_id: str, study_id: str) -> list[dict]:
-    """The ok comparisons between two graded runs the study reads, whichever study queued them, each side the
-    study's own config, as `pairwise.ratings` reads them."""
+    """The ok comparisons between two graded runs the study reads, whichever study queued them and under whatever
+    judging, each side the study's own config, as `pairwise.ratings` reads them, with the rubric each was judged
+    by: `judging.rate` keeps those under the study's own judging."""
     rows = conn.execute(
         f"with mine as ({_GRADED_READS}) "
-        "select j.session_id, a.config_id, b.config_id, j.preference, j.judge_version, j.judge_model "
+        "select j.session_id, a.config_id, b.config_id, j.preference, j.judge_version, j.judge_model, j.rubric "
         "from study_comparisons j join mine a on a.id = j.run_a join mine b on b.id = j.run_b "
         "where j.org_id = %(org)s and j.status = 'ok' order by j.session_id, j.id",
         {"org": org_id, "id": study_id},
@@ -1075,8 +1103,9 @@ def judgments(conn, org_id: str, study_id: str) -> list[dict]:
             "answer": {"overall": {"preference": p}},
             "judge_version": v,
             "judge": who,
+            "rubric": rubric,
         }
-        for session, a, b, p, v, who in rows
+        for session, a, b, p, v, who, rubric in rows
     ]
 
 

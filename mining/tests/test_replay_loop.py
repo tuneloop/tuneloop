@@ -25,6 +25,7 @@ def test_a_claim_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatc
     monkeypatch.setattr(loop.mining_db, "connect", lambda url: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(loop, "context", lambda *a: None)
     monkeypatch.setattr(loop.study_db, "note_versions", lambda conn, prep, grade: None)
+    monkeypatch.setattr(loop.study_db, "note_defaults", lambda conn, rubrics: None)
     monkeypatch.setattr(loop.study_db, "claim_run", claim)
     monkeypatch.setattr(
         loop.study_run, "run_one", lambda ctx, c: "study run o r1: waiting (its harness image is being built)"
@@ -48,6 +49,7 @@ def test_the_loop_builds_harness_images_beside_its_runs(monkeypatch):
     conn = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr(loop.mining_db, "connect", lambda url: conn)
     monkeypatch.setattr(loop.study_db, "note_versions", lambda conn, prep, grade: None)
+    monkeypatch.setattr(loop.study_db, "note_defaults", lambda conn, rubrics: None)
     monkeypatch.setattr(loop, "context", lambda *a: SimpleNamespace(provider_of="the organizations' providers"))
     monkeypatch.setattr(loop.study_db, "claim_run", lambda conn, p, g: None)
     monkeypatch.setattr(loop.study_db, "claim_comparison", lambda conn: None)
@@ -65,7 +67,7 @@ def test_the_loop_builds_harness_images_beside_its_runs(monkeypatch):
     assert threads == ["harness-images"]
 
 
-def test_it_writes_the_versions_it_makes_runs_at_as_it_starts(monkeypatch):
+def test_it_writes_the_versions_it_makes_runs_at_and_what_a_study_starts_from_as_it_starts(monkeypatch):
     """AL-286: the control plane refuses configs for a study whose runs were made at older ones."""
     noted = []
 
@@ -76,6 +78,7 @@ def test_it_writes_the_versions_it_makes_runs_at_as_it_starts(monkeypatch):
     monkeypatch.setattr(loop.mining_db, "connect", lambda url: conn)
     monkeypatch.setattr(loop, "context", lambda *a: None)
     monkeypatch.setattr(loop.study_db, "note_versions", lambda conn, prep, grade: noted.append((conn, prep, grade)))
+    monkeypatch.setattr(loop.study_db, "note_defaults", lambda conn, rubrics: noted.append((conn, rubrics)))
     monkeypatch.setattr(loop.study_db, "claim_run", claim)
     monkeypatch.setattr(threading, "excepthook", lambda args: None)
 
@@ -83,4 +86,7 @@ def test_it_writes_the_versions_it_makes_runs_at_as_it_starts(monkeypatch):
     t = threading.Thread(target=loop.run, args=(settings, None, None), kwargs={"parallel": 1}, daemon=True)
     t.start()
     t.join(timeout=10)
-    assert noted == [(conn, loop.study_prep.VERSION, loop.study_grade.VERSION)]
+    assert noted == [
+        (conn, loop.study_prep.VERSION, loop.study_grade.VERSION),
+        (conn, {"grading": loop.study_grade.defaults(), "judging": loop.study_judge.defaults()}),
+    ], "and the grading and judging a new study starts from"

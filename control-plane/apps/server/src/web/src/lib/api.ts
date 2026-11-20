@@ -13,6 +13,7 @@
  */
 
 import type { Choice, StudyBase, StudyEffort, StudyEfforts, StudyEstimate, StudyRule } from './study-rule'
+import type { RubricEdits, StudyRubrics } from './study-rubrics'
 export interface FieldProblem {
   path: string
   message: string
@@ -960,6 +961,8 @@ export interface StudySettings {
   grader: string
   simulator: string
   environment: string
+  /** What its grader and judge are told and asked, fixed when it was made; left out for a study made before. */
+  rubrics?: StudyRubrics
 }
 
 export interface StudyConfig {
@@ -1263,7 +1266,12 @@ export interface StudyOptions {
   models: string[]
   /** The published routing's lists: what the dialog's base starts as. */
   base: StudyBase | null
-  defaults: { parallel: number; support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null }
+  defaults: {
+    parallel: number
+    support: Pick<StudySettings, 'grader' | 'simulator' | 'environment'> | null
+    /** The grading and judging a study starts from; null until the mining service has started. */
+    rubrics: StudyRubrics | null
+  }
   sessions: { pickable: number; meanCostUsd: number | null }
   planning: { gradeUsd: number | null; replayUsd: number | null }
   limits: { configs: number; runs: number }
@@ -1293,7 +1301,9 @@ export interface NewStudy {
   chosen?: string[]
   since?: string
   until?: string
-  settings?: Partial<StudySettings>
+  settings?: Partial<Omit<StudySettings, 'rubrics'>>
+  /** Its grading and judging criteria as edited; left out, the defaults. */
+  rubrics?: RubricEdits
   /** The baseline's effort and every candidate's; null or left out, the harness's own. */
   effort?: Partial<StudyEfforts>
   /** Run every config of every session again, reusing no earlier study's run of it. */

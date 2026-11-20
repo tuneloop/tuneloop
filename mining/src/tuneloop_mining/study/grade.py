@@ -8,7 +8,7 @@ session's own calls changed (`prep.reference`), and its decision list (`decision
 A run that diverged is still graded against the whole reference: what it was not asked for, it still owes. It gets
 /grader:
 
-  GRADE.md          the rules, the session rubric (`rubrics.RUBRICS["session"]`) and each decision to mark
+  GRADE.md          the rules, the session rubric (the study's own, `defaults` until edited) and each decision
   session.txt       the prod session's conversation, turn by turn (`decisions.conversation`)
   decisions.json    the decision list
   reference/        the reference: `patch-<n>.patch` per place, `patches.json` labelling each, `flags.json`
@@ -18,10 +18,15 @@ A run that diverged is still graded against the whole reference: what it was not
   actions.txt       every tool call it made, marked where the environment answered (`grader.trace`)
   outside.json      its calls to outside systems, and what they answered
   written.txt       the files it wrote outside the checkouts
+
+What the grader is told and asked by is its study's grading, fixed when the study was created: the rules, the
+environment question and the two rubrics, as `defaults` gives them or as the user edited them (docs/studies.md,
+"Grading").
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import tempfile
@@ -108,6 +113,21 @@ edit the candidate's files.
 """
 
 
+def defaults() -> dict:
+    """A study's grading before the user edits it: the rules every grader is told, the environment question and
+    each rubric (`rubrics.RUBRICS`). A study keeps its own copy (`studies.settings.rubrics.grading`), made from this
+    when it was created; the control plane reads it from `mining_defaults` (`db.note_defaults`). The rules and the
+    environment question are shown there but not edited."""
+    return copy.deepcopy(
+        {
+            "rules": SESSION_RULES,
+            "environment": {"rules": rubrics.ENVIRONMENT_RULES, "verdicts": rubrics.ENVIRONMENT},
+            "session": rubrics.RUBRICS["session"],
+            "session_answer": rubrics.RUBRICS["session_answer"],
+        }
+    )
+
+
 # The images and files the developer sent (AL-215), where the grader and the judge read them.
 ATTACHED = (
     "- The images and files the developer sent are in `{dir}/`: `session.txt` names each file where the developer "
@@ -137,6 +157,7 @@ def _place(p: dict, by_repo: bool = False) -> str:
 def grade_md(
     name: str,
     *,
+    grading: dict,
     start_dir: str,
     checkouts: list[dict],
     places: list[dict],
@@ -148,10 +169,10 @@ def grade_md(
     attached: bool = False,
     tests_run: bool = True,
 ) -> str:
-    rubric = rubrics.RUBRICS[name]
+    rubric, about = grading[name], rubrics.ABOUT[name]
     by_repo = several_repos(checkouts)
-    out = ["# Grading a replay of a whole session\n\n", SESSION_RULES, "\n## This session\n\n"]
-    out.append(f"- {rubric['task'][0].upper() + rubric['task'][1:]}. {rubric['intro']}\n")
+    out = ["# Grading a replay of a whole session\n\n", grading["rules"], "\n## This session\n\n"]
+    out.append(f"- {about['task'][0].upper() + about['task'][1:]}. {about['intro']}\n")
     out.append(
         f"- The candidate started in `{start_dir}`; the session's checkouts: "
         + ", ".join(f"`{c['path']}` ({c.get('repo') or ''})" for c in checkouts)
@@ -237,7 +258,8 @@ def grade_md(
             )
     else:
         out.append("The session has no decisions to mark: leave `decisions` empty.\n")
-    out.append("\n## Criteria\n")
+    if rubric["criteria"]:
+        out.append("\n## Criteria\n")
     for c in rubric["criteria"]:
         out.append(
             f"\n**{c['name']}**: {c['question']}"
@@ -247,8 +269,8 @@ def grade_md(
         out += [f"- `{lab['label']}`: {lab['meaning']}\n" for lab in c["labels"]]
         if c["na"]:
             out.append(f"- `{rubrics.NA}`: only if {c['na']}\n")
-    out.append("\n## The environment\n\nNot part of the grade. " + rubrics.ENVIRONMENT_RULES + "\n")
-    out += [f"- `{v}`: {m}\n" for v, m in rubrics.ENVIRONMENT.items()]
+    out.append("\n## The environment\n\nNot part of the grade. " + grading["environment"]["rules"] + "\n")
+    out += [f"- `{v}`: {m}\n" for v, m in grading["environment"]["verdicts"].items()]
     out.append(
         "\n## Your answer\n\nReturn the grade as your structured output: each decision's evidence and verdict, each "
         "criterion's evidence and label, `environment`, and `analysis`: 3-4 sentences on what the candidate got "
@@ -280,15 +302,18 @@ def inputs(
     notes: list[str] = (),
     held: set[str] | None = None,
     tests_run: bool = True,
+    grading: dict | None = None,
 ) -> dict[str, str]:
     """{path under /grader: content}. `held`: the blobs of the developer's images and files, which are files in
-    the sandbox (`replay/attachments.py`)."""
+    the sandbox (`replay/attachments.py`). `grading`: the study's own (`defaults` when it has none)."""
+    grading = grading or defaults()
     sent, replies = [r.get("message") or "" for r in runs], [r.get("reply") or "" for r in runs]
     ref_patches = reference.get("patches") or []
     wrote = grader.written(doc, [c["path"] for c in checkouts])
     files = {
         "GRADE.md": grade_md(
             name,
+            grading=grading,
             start_dir=start_dir,
             checkouts=checkouts,
             places=places,
@@ -307,7 +332,9 @@ def inputs(
         "actions.txt": grader.trace(doc, sent, entries, notes),
         "outside.json": json.dumps(grader.outside(entries), indent=1),
         "written.txt": "\n".join(wrote) + "\n" if wrote else "(none)\n",
-        "schema.json": json.dumps(rubrics.schema(name, [d["id"] for d in decisions])),
+        "schema.json": json.dumps(
+            rubrics.schema(grading[name], [d["id"] for d in decisions], grading["environment"]["verdicts"])
+        ),
         "reference/patches.json": json.dumps(
             [{k: v for k, v in p.items() if k != "patch_blob"} for p in ref_patches], indent=1
         ),
@@ -324,10 +351,11 @@ def inputs(
 def phase(g: ToGrade, out: Outcome, put) -> None:
     """The session grader, then the score: the grader's answer composed with the verifier's gates. A grader with no
     answer leaves the run ungraded, never scored 0. What it reads of the session is on its task's host, put there
-    by `run.py`: `study` = {reference, decisions}."""
+    by `run.py`: `study` = {reference, decisions, grading (its study's own; None for the defaults)}."""
     study = g.task.host.get("study") or {}
     reference = study.get("reference") or {"patches": [], "empty": "its prep has no reference", "flags": []}
     decided = study.get("decisions") or []
+    grading = study.get("grading") or defaults()
     name = rubric_of(reference)
     places, patches = places_of(g.files)
     session = json.loads(g.read(sid)) if (sid := (g.task.host.get("session") or {}).get("blob")) else {"events": []}
@@ -355,6 +383,7 @@ def phase(g: ToGrade, out: Outcome, put) -> None:
         notes=g.notes,
         held=attachments.held(g.task),
         tests_run=g.tests_run,
+        grading=grading,
     )
     wrote = grader.written(g.doc, [c["path"] for c in g.task.sandbox.get("checkouts") or []])
     got = grader.ask(g.sb, files, g.model_id, wrote)
@@ -367,7 +396,8 @@ def phase(g: ToGrade, out: Outcome, put) -> None:
     with tempfile.TemporaryDirectory() as d:  # the run's files where the checks read them
         trial = Path(d)
         (trial / "grader").mkdir()
-        (trial / "grader" / "grade.json").write_text(json.dumps(got["grade"]))
+        # scored by the rubric it was asked by (`score.check_grader`)
+        (trial / "grader" / "grade.json").write_text(json.dumps({**got["grade"], "definition": grading[name]}))
         if g.baseline is not None:
             (trial / "baseline.json").write_text(json.dumps(g.baseline))
         for n, blob in g.files.items():

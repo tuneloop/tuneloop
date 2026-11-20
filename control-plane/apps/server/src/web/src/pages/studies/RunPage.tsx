@@ -39,6 +39,13 @@ type Any = Record<string, unknown>
 const obj = (x: unknown): Any => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Any) : {})
 const str = (x: unknown) => (typeof x === 'string' ? x : '')
 
+/** Each criterion's labels, best first, as the run's study graded it (`rubric`); none for a study made before. */
+function labelsOf(r: StudyRunResult, rubric: string): Record<string, string[]> | undefined {
+  const graded = r.settings.rubrics?.grading
+  const by = graded && (rubric === 'session' || rubric === 'session_answer') ? graded[rubric] : null
+  return by ? Object.fromEntries(by.criteria.map((c) => [c.name, c.labels.map((l) => l.label)])) : undefined
+}
+
 export function RunPage({
   id,
   onHome,
@@ -216,7 +223,7 @@ export function RunPage({
             .join(' · ') || undefined
         }
       >
-        <Grade grade={grade} checks={r.checks} decisions={r.decisions} />
+        <Grade grade={grade} checks={r.checks} decisions={r.decisions} labels={labelsOf(r, str(grade.rubric))} />
       </Section>
 
       {r.comparisons.length ? (

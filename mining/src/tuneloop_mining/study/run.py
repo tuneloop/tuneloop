@@ -52,8 +52,9 @@ def run_one(ctx: cell_mod.Context, run: db.Run, runner=cell_mod.run) -> str:
         out = cell_mod.Outcome("error", error="its session's prep is gone")
     else:
         sandbox, host, reference, decisions = made
-        # what the session grader reads of the session beside the halves
-        host = {**host, "study": {"reference": reference, "decisions": decisions}}
+        # what the session grader reads of the session beside the halves, and the study's grading (`grade.phase`)
+        grading = (run.settings.get("rubrics") or {}).get("grading")
+        host = {**host, "study": {"reference": reference, "decisions": decisions, "grading": grading}}
         task = ReplayTask(prep.task_id(run.session_id), sandbox, host)
         # what its pages show while it runs, written at each phase and on a timer (AL-268)
         progress = cell_mod.Progress(lambda p: db.note_progress(ctx.conn, run, p), ctx.clock)

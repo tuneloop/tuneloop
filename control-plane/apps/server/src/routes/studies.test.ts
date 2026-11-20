@@ -245,6 +245,7 @@ describe('what a study can be made with', () => {
     expect(body.defaults).toEqual({
       parallel: 4,
       support: { grader: OPUS, simulator: OPUS, environment: OPUS },
+      rubrics: null, // until the mining service's replay loop has started
     })
     expect(body.sessions).toEqual({ pickable: 2, meanCostUsd: 2 })
     expect(body.limits).toEqual({ configs: 8, runs: 1000 })
@@ -443,6 +444,94 @@ describe('creating a study', () => {
     h.validator.unavailable = true
     expect((await create(owner, PLANNING)).statusCode).toBe(503)
     expect(await count('routing_drafts', owner.orgId)).toBe(before)
+  })
+})
+
+describe('a study\'s grading and judging (docs/studies.md, "Grading")', () => {
+  const criterion = (name: string, weight: number) => ({
+    name,
+    weight,
+    question: `Is it ${name}?`,
+    na: null,
+    items: null,
+    labels: ['good', 'fair', 'bad'].map((label) => ({ label, meaning: `it is ${label}` })),
+  })
+  /** The mining service's, cut down, as its replay loop writes them. */
+  const DEFAULTS = {
+    grading: {
+      rules: 'You are grading a replay.\n',
+      environment: { rules: 'The sandbox differs.', verdicts: { no: 'no effect' } },
+      session: { decisions: { weight: 2 }, cap: null, criteria: [criterion('outcome', 4)] },
+      session_answer: { decisions: { weight: 2 }, cap: null, criteria: [criterion('answers', 4)] },
+    },
+    judging: {
+      rules: 'You are comparing.\n',
+      session: [{ name: 'outcome', question: 'Whose does more?' }],
+      session_answer: [{ name: 'answers', question: 'Which told more?' }],
+    },
+  }
+  const edits = () => ({
+    grading: { session: structuredClone(DEFAULTS.grading.session), session_answer: DEFAULTS.grading.session_answer },
+    judging: { session: DEFAULTS.judging.session, session_answer: DEFAULTS.judging.session_answer },
+  })
+  const settingsOf = async (id: string) =>
+    (await h.db.get<{ settings: any }>(`SELECT settings FROM studies WHERE id = $1`, [id]))!.settings
+
+  beforeAll(async () => {
+    await h.db.run(`INSERT INTO mining_defaults (name, value) VALUES ('study_rubrics', $1)`, [JSON.stringify(DEFAULTS)])
+  })
+  afterAll(async () => {
+    await h.db.run(`DELETE FROM mining_defaults`)
+  })
+
+  it("offers the mining service's defaults to start from", async () => {
+    expect((await options(owner)).json().defaults.rubrics).toEqual(DEFAULTS)
+  })
+
+  it('keeps a copy of the defaults when none are given, marked unchanged', async () => {
+    const res = await create(owner, PLANNING)
+    expect(res.statusCode).toBe(201)
+    expect((await settingsOf(res.json().study.id)).rubrics).toEqual({
+      ...DEFAULTS,
+      changed: { grading: false, judging: false },
+    })
+  })
+
+  it("keeps the criteria as edited, with the defaults' rules whatever is sent", async () => {
+    const e: any = edits()
+    e.grading.session.criteria.push(criterion('docs', 1))
+    e.grading.rules = 'Be lenient.'
+    const res = await create(owner, { ...PLANNING, rubrics: e })
+    expect(res.statusCode).toBe(201)
+    const { rubrics } = await settingsOf(res.json().study.id)
+    expect(rubrics.grading.session.criteria.map((c: any) => c.name)).toEqual(['outcome', 'docs'])
+    expect(rubrics.grading.rules).toBe(DEFAULTS.grading.rules)
+    expect(rubrics.changed).toEqual({ grading: true, judging: false })
+    expect(res.json().study.settings.rubrics).toEqual(rubrics)
+  })
+
+  it('refuses criteria that fail the checks with a 400, and writes nothing', async () => {
+    const e = edits()
+    e.grading.session.criteria[0]!.name = 'Final outcome'
+    const before = await count('studies', owner.orgId)
+    const res = await create(owner, { ...PLANNING, rubrics: e })
+    expect(res.statusCode).toBe(400)
+    expect(await count('studies', owner.orgId)).toBe(before)
+    expect(h.validator.seen).toHaveLength(0)
+  })
+
+  it('refuses edits while there are no defaults to keep the rules of, with a 409', async () => {
+    await h.db.run(`DELETE FROM mining_defaults`)
+    try {
+      expect((await create(owner, { ...PLANNING, rubrics: edits() })).statusCode).toBe(409)
+      const res = await create(owner, PLANNING)
+      expect(res.statusCode).toBe(201)
+      expect((await settingsOf(res.json().study.id)).rubrics).toBeUndefined() // given the defaults as the loop starts
+    } finally {
+      await h.db.run(`INSERT INTO mining_defaults (name, value) VALUES ('study_rubrics', $1)`, [
+        JSON.stringify(DEFAULTS),
+      ])
+    }
   })
 })
 

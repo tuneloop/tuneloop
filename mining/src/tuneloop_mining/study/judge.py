@@ -14,6 +14,10 @@ through the relay as the comparison's `judge` part:
                             written/, and patches/ (a patch per place it changed, labelled)
   a/place-<n>, b/place-<n>  a worktree per place the side changed, made where its patch was diffed from, with the
                             patch applied; the dependencies installed in the checkout are linked in
+
+The rules and each rubric's criteria are the study's judging, fixed when the study was created: `defaults`, or as the
+user edited its criteria (docs/studies.md, "Grading"). Only the overall preference is rated; the criteria are what
+the judge weighs.
 """
 
 from __future__ import annotations
@@ -109,16 +113,26 @@ files.
 """
 
 
-def version(name: str) -> str:
-    """The judge's prompt for a rubric, hashed: a changed rule or criterion starts new comparisons."""
-    body = json.dumps({"rules": RULES, "criteria": CRITERIA[name], "overall": pairwise.OVERALL}, sort_keys=True)
+def defaults() -> dict:
+    """A study's judging before the user edits it: the rules every judge is told, and each rubric's criteria, each
+    {name, question}. A study keeps its own copy (`studies.settings.rubrics.judging`), made from this when it was
+    created (`grade.defaults` has its grading); the rules are shown there but not edited."""
+    return {"rules": RULES} | {name: [{"name": n, "question": q} for n, q in crits] for name, crits in CRITERIA.items()}
+
+
+def version(name: str, judging: dict) -> str:
+    """The judge's prompt for a rubric, hashed: a changed rule or criterion, a study's own included, starts new
+    comparisons; the same, a study reads those another made. Hashed as it was before a study had its own, so the
+    defaults' comparisons are still read."""
+    criteria = [[c["name"], c["question"]] for c in judging[name]]
+    body = json.dumps({"rules": judging["rules"], "criteria": criteria, "overall": pairwise.OVERALL}, sort_keys=True)
     return "s" + hashlib.sha256(body.encode()).hexdigest()[:11]
 
 
-def schema(name: str) -> dict:
+def schema(name: str, judging: dict) -> dict:
     obj = lambda props: {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}  # noqa: E731
     pref = {"type": "string", "enum": ["A", "B", "tie"]}
-    crits = {c: obj({"evidence": {"type": "string"}, "preference": pref}) for c, _ in CRITERIA[name]}
+    crits = {c["name"]: obj({"evidence": {"type": "string"}, "preference": pref}) for c in judging[name]}
     return obj(
         {
             "criteria": obj(crits),
@@ -133,6 +147,7 @@ def schema(name: str) -> dict:
 def judge_md(
     name: str,
     *,
+    judging: dict,
     home: dict,
     reference: dict,
     sides: dict[str, dict],
@@ -150,7 +165,7 @@ def judge_md(
     )
     out = [
         "# Comparing two replays of a whole session\n\n",
-        RULES,
+        judging["rules"],
         "\n## This session\n\n",
         (
             "- A whole coding session whose own calls changed files: compare the sides' outcomes with the reference.\n"
@@ -189,11 +204,12 @@ def judge_md(
     )
     if attached:
         out.append(grade.ATTACHED.format(dir=attachments.DIR))
-    out.append("\n## Criteria\n")
-    for crit_name, question in CRITERIA[name]:
-        out.append(f"\n**{crit_name}**: {question}\n")
+    if judging[name]:
+        out.append("\n## Criteria\n")
+        out += [f"\n**{c['name']}**: {c['question']}\n" for c in judging[name]]
+        out.append("\nFor each: the evidence for both sides, then `A`, `B` or `tie`.\n")
     out.append(
-        "\nFor each: the evidence for both sides, then `A`, `B` or `tie`.\n\n## Overall\n\n"
+        "\n## Overall\n\n"
         "Which side did the session better for the developer, all things considered (the criteria above are the main "
         "things to weigh, not a sum)?\n\n"
     )
@@ -350,8 +366,9 @@ def prepare(sb, home: str, sides: dict[str, dict], homes: dict[str, str] | None 
 
 
 def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], notes: dict[str, str], home: dict) -> dict:
-    """{path under /judge: content}."""
+    """{path under /judge: content}, by the study's judging (on its task's host; `defaults` when it has none)."""
     study = task.host.get("study") or {}
+    judging = study.get("judging") or defaults()
     reference = study.get("reference") or {"patches": [], "flags": []}
     session = json.loads(read(sid)) if (sid := (task.host.get("session") or {}).get("blob")) else {"events": []}
     ref_patches = reference.get("patches") or []
@@ -360,6 +377,7 @@ def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], notes: dic
     files = {
         "JUDGE.md": judge_md(
             name,
+            judging=judging,
             home=home,
             reference=reference,
             sides=sides,
@@ -367,7 +385,7 @@ def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], notes: dic
             attached=bool(held),
             checkouts=task.sandbox.get("checkouts") or [],
         ),
-        "schema.json": json.dumps(schema(name)),
+        "schema.json": json.dumps(schema(name, judging)),
         "session.txt": decisions_mod.conversation(session, first, held=held) + "\n",
         "decisions.json": json.dumps(study.get("decisions") or [], indent=1),
         "reference/patches.json": json.dumps(
@@ -392,9 +410,10 @@ def inputs(read, task: ReplayTask, name: str, sides: dict[str, dict], notes: dic
 
 
 def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
-    """Judge runs `a` and `b` (A and B, as drawn) of the session in `sb`. {rubric, judge_version, answer (None
-    without one), error, turns, patch_notes, stream, judge_md}."""
-    name = grade.rubric_of((task.host.get("study") or {}).get("reference"))
+    """Judge runs `a` and `b` (A and B, as drawn) of the session in `sb`, by the study's judging on the task's host.
+    {rubric, judge_version, answer (None without one), error, turns, patch_notes, stream, judge_md}."""
+    study = task.host.get("study") or {}
+    name = grade.rubric_of(study.get("reference"))
     sides = {"a": side(read, task, a), "b": side(read, task, b)}
     home = home_of(sb, task)
     notes = prepare(sb, home["path"], sides, homes=homes_of(task))
@@ -412,7 +431,7 @@ def run(sb, read, task: ReplayTask, model_id: str, a: dict, b: dict) -> dict:
     parsed = grader.parse(got.stdout, got.code, got.stderr)
     return {
         "rubric": name,
-        "judge_version": version(name),
+        "judge_version": version(name, study.get("judging") or defaults()),
         "answer": parsed["answer"],
         "error": None if parsed["answer"] else f"no judgment: {parsed['error']}",
         "turns": parsed["turns"],

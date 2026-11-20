@@ -40,15 +40,15 @@ def pool(study_id: str) -> str:
     return f"study:{study_id}"
 
 
-def _task(conn, org_id: str, session_id: str) -> ReplayTask | None:
-    """A session's prep as the judge reads it: its halves, with its reference and decisions on the host."""
+def _task(conn, org_id: str, session_id: str, judging: dict | None) -> ReplayTask | None:
+    """A session's prep as the judge reads it: its halves, with its reference and decisions on the host, and the
+    study's judging (None: the defaults)."""
     made = db.prep_of(conn, org_id, session_id, prep.VERSION)
     if made is None:
         return None
     sandbox, host, reference, decisions = made
-    return ReplayTask(
-        prep.task_id(session_id), sandbox, {**host, "study": {"reference": reference, "decisions": decisions}}
-    )
+    study = {"reference": reference, "decisions": decisions, "judging": judging}
+    return ReplayTask(prep.task_id(session_id), sandbox, {**host, "study": study})
 
 
 def queue(conn, st: db.Judged) -> int:
@@ -64,11 +64,11 @@ def queue(conn, st: db.Judged) -> int:
     for session_id, sides in sorted(by_session.items()):
         if len(sides) < 2:
             continue
-        task = _task(conn, st.org_id, session_id)
+        task = _task(conn, st.org_id, session_id, st.judging)
         if task is None:
             continue
         rubric = grade.rubric_of(task.host["study"]["reference"])
-        version = judge.version(rubric)
+        version = judge.version(rubric, st.judging or judge.defaults())
         sides = sorted(sides, key=lambda r: r["model"])
         for i, x in enumerate(sides):
             for y in sides[i + 1 :]:
@@ -93,9 +93,13 @@ def queue(conn, st: db.Judged) -> int:
 
 
 def rate(conn, st: db.Judged, boot: int = BOOT) -> None:
-    """The study's ratings: its comparisons and its runs' own grades, one pool, the baseline at 1000."""
+    """The study's ratings: its comparisons and its runs' own grades, one pool, the baseline at 1000. Only the
+    comparisons judged under its own judging count: a pair another study judged under other criteria, which this
+    one judged again under its own (`queue`), would count twice, once under criteria it doesn't use."""
     panel = panel_of(mining_db.setup(conn, st.org_id))
-    js, runs = db.judgments(conn, st.org_id, st.id), db.graded_runs(conn, st.org_id, st.id)
+    mine = {rubric: judge.version(rubric, st.judging or judge.defaults()) for rubric in judge.CRITERIA}
+    js = [j for j in db.judgments(conn, st.org_id, st.id) if j["judge_version"] == mine.get(j["rubric"])]
+    runs = db.graded_runs(conn, st.org_id, st.id)
     rows = pairwise.rated(js, runs, panel, boot=boot, anchor=st.baseline or pairwise.ANCHOR, scoped=False)
     replay_db.save_ratings(conn, st.org_id, pool(st.id), rows)
 
@@ -162,7 +166,7 @@ def _judge(ctx: cell_mod.Context, cmp: db.Comparison) -> dict:
     setup = mining_db.setup(conn, cmp.org_id)
     if setup is None or not setup.mining_key:
         return {"status": "error", "error": "no sandbox setup, or no mining model chosen"}
-    task = _task(conn, cmp.org_id, cmp.session_id)
+    task = _task(conn, cmp.org_id, cmp.session_id, cmp.judging)
     if task is None:
         return {"status": "error", "error": "its session's prep is gone"}
     snapshot = task.sandbox.get("snapshot") or {}

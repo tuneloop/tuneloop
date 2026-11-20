@@ -48,7 +48,7 @@ def session_marks() -> dict:
     }
 
 
-def seed(conn, blobs, later=LATER, effort=None):  # noqa: F811
+def seed(conn, blobs, later=LATER, effort=None, rubrics=None):  # noqa: F811
     conn.execute(
         "insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
         "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')"
@@ -62,6 +62,8 @@ def seed(conn, blobs, later=LATER, effort=None):  # noqa: F811
         (json.dumps({"model_id": MODEL}),),  # served as the model the cell's harness lists
     )
     settings = {"parallel": 2, "grader": "bedrock/grader", "simulator": "bedrock/sim", "environment": "bedrock/env"}
+    if rubrics is not None:
+        settings["rubrics"] = rubrics
     conn.execute(
         "insert into studies (org_id, id, label, rule, base_draft_id, sessions_wanted, settings, created_by, status) "
         "values ('o1', 'std_1', 'l', '{}', 'cand1', 1, %s, 'u', 'running')",
@@ -269,6 +271,36 @@ def test_a_run_is_graded_against_its_sessions_reference_and_decisions_after_the_
     assert detail["grade"]["rubric"] == "session" and detail["grade"]["reference_items"] == ["D1"]
     assert float(grade_cost) == pytest.approx(0.25), "the grader's spend, apart from the simulated user's"
     assert float(replay_cost) == 0
+
+
+def test_a_run_is_graded_and_scored_by_its_studys_own_grading(conn):  # noqa: F811
+    blobs = Blobs()
+    grading = grade.defaults()
+    grading["rules"] = "Grade it strictly.\n"
+    grading["session"] = {
+        "decisions": {"weight": 0},
+        "cap": None,
+        "criteria": [
+            {"name": "docs", "weight": 1, "question": "Are the docs kept current?", "na": None, "items": None,
+             "labels": [{"label": n, "meaning": n} for n in ("great", "fair", "none")]},
+        ],
+    }  # fmt: skip
+    marks = {
+        "decisions": [{"id": "D1", "evidence": "e", "verdict": "violated"}],
+        "criteria": {"docs": {"evidence": "e", "label": "fair"}},
+        "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False},
+        "analysis": "Half way.",
+    }
+    h = SessionHarness(conn, blobs, grade=marks)
+    study_run.run_one(h.context(), seed(conn, blobs, rubrics={"grading": grading}))
+    (_, _, sb) = h.provider.started[-1]
+    md = sb.files["/grader/GRADE.md"].decode()
+    assert "Grade it strictly." in md and "**docs**: Are the docs kept current?" in md and "**outcome**" not in md
+    asked = json.loads(sb.files["/grader/schema.json"])["properties"]["criteria"]["properties"]
+    assert list(asked) == ["docs"]
+    got, checks = conn.execute("select score, checks from study_runs where id = 'srun_1'").fetchone()
+    assert got == 0.5, "its one criterion's middle label; a violated decision that weighs nothing moves nothing"
+    assert {c["name"] for c in checks} >= {"decisions", "docs"}
 
 
 def test_a_grader_with_no_answer_leaves_the_run_ungraded_not_zero(conn):  # noqa: F811

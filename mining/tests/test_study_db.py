@@ -879,6 +879,21 @@ def test_the_versions_runs_are_made_at_are_written_for_the_control_plane(conn): 
     assert rows == [("study_grade", 3), ("study_prep", 8)]
 
 
+def test_the_default_rubrics_are_written_for_the_control_plane_and_given_to_studies_without_their_own(conn):  # noqa: F811
+    org(conn)
+    study(conn, id="std_1")  # made before a study kept its own
+    study(conn, id="std_2", settings={**SETTINGS, "rubrics": {"grading": {"rules": "mine"}, "judging": {"rules": "j"}}})
+    db.note_defaults(conn, {"grading": {"rules": "g1"}, "judging": {"rules": "j1"}})
+    db.note_defaults(conn, {"grading": {"rules": "g2"}, "judging": {"rules": "j2"}})
+    (value,) = conn.execute("select value from mining_defaults where name = 'study_rubrics'").fetchone()
+    assert value == {"grading": {"rules": "g2"}, "judging": {"rules": "j2"}}, "the latest start's"
+    got = dict(conn.execute("select id, settings from studies").fetchall())
+    assert got["std_1"] == {**SETTINGS, "rubrics": {"grading": {"rules": "g1"}, "judging": {"rules": "j1"}}}, (
+        "given the defaults once, as they were then, and fixed from then on"
+    )
+    assert got["std_2"]["rubrics"]["grading"] == {"rules": "mine"}, "its own kept"
+
+
 # ---- reusing runs (AL-245) ----
 
 
@@ -949,6 +964,7 @@ NOT_THE_SAME_WAY = {
     "another simulated user": ({"settings": {**SETTINGS, "simulator": "s2"}}, None),
     "another environment agent": ({"settings": {**SETTINGS, "environment": "e2"}}, None),
     "another grader": ({"settings": {**SETTINGS, "grader": "g2"}}, None),
+    "another grading rubric": ({"settings": {**SETTINGS, "rubrics": {"grading": {"rules": "strict"}}}}, None),
     "an older prep": ({}, "update study_runs set prep_version = prep_version - 1"),
     "another grade version": ({}, "update study_runs set grade_version = grade_version + 1"),
     "a run claimed before 056": ({}, "update study_runs set prep_version = null, grade_version = null"),
@@ -966,6 +982,18 @@ def test_a_run_made_another_way_is_not_reused(conn, why):  # noqa: F811
         conn.execute(change)
     keeping(conn, "std_2", ["s-1"], **{"baseline_model": "opus", "candidate": "sonnet", **second})
     assert reads(conn, "std_2")[("s-1", "std_2-b")] == ("queued", None)
+
+
+def test_a_run_graded_by_the_same_rubric_is_reused_whatever_the_studys_judging(conn):  # noqa: F811
+    """A study's judge re-judges the runs it reuses (`judge.version`), so its judging never stops a reuse."""
+    org(conn)
+    session(conn, "o1", "s-1")
+    own = lambda judging: {**SETTINGS, "rubrics": {"grading": {"rules": "strict"}, "judging": {"rules": judging}}}  # noqa: E731
+    keeping(conn, "std_1", ["s-1"], baseline_model="opus", candidate="sonnet", settings=own("lenient"))
+    prep_done(conn, "o1", "s-1")
+    first = run_all(conn)
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="sonnet", settings=own("harsh"))
+    assert reads(conn, "std_2")[("s-1", "std_2-b")] == ("reused", first[("std_1", "std_1-b")])
 
 
 def test_the_latest_run_made_the_same_way_is_read_and_a_later_one_moves_no_earlier_study(conn):  # noqa: F811
@@ -1202,6 +1230,7 @@ def test_comparisons_are_claimed_while_the_study_judges_and_kept_once_judged(con
             "answer": {"overall": {"preference": "A_slightly"}},
             "judge_version": "v1",
             "judge": "j",
+            "rubric": "session",
         }
     ]
     assert db.judged(conn, "o1", "std_1") == {(frozenset((cmp.run_a, cmp.run_b)), "v1")}
