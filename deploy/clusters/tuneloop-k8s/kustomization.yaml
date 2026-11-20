@@ -29,7 +29,7 @@ patches:
         value: gateway-k8s.tuneloop.io
       - op: add
         path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
-        value: SET-FROM-STEP-4
+        value: arn:aws:acm:us-east-1:762233744949:certificate/0c88ffb3-53b4-4c5e-a7e1-16545098732c
       - op: add
         path: /metadata/annotations/alb.ingress.kubernetes.io~1group.name
         value: tuneloop
@@ -40,7 +40,7 @@ patches:
         value: control-k8s.tuneloop.io
       - op: add
         path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
-        value: SET-FROM-STEP-4
+        value: arn:aws:acm:us-east-1:762233744949:certificate/0c88ffb3-53b4-4c5e-a7e1-16545098732c
       - op: add
         path: /metadata/annotations/alb.ingress.kubernetes.io~1group.name
         value: tuneloop
