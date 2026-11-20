@@ -143,7 +143,12 @@ built as the agent's is, and becomes the one preps use once it builds.
   tools and versions, and warming a cache moves to the install script, at the
   session's own commit. The provider writes `BASE` into `FROM`, refuses
   `RUN --mount` before building, and puts the end of a failed build's log
-  (`Image.logs`) in its error, which the agent's second round reads.
+  (`Image.logs`) in its error, which the agent's second round reads. An
+  organization's own base image behind a registry Secret is pulled with it
+  (checked on Modal from a private ECR image: "authentication required"
+  without it). Only a build whose one `FROM` is that image gets it: Modal
+  refuses a registry secret with a multi-stage Dockerfile, as the harness
+  image's is.
 - **Kubernetes:** no builder in the cluster. Either a subset (`ARG`, `ENV`,
   `RUN`, `WORKDIR`) run as exec and snapshot, or a BuildKit service. Waits
   with Kubernetes replays, which aren't built (`kubernetes.py`'s `stream`).

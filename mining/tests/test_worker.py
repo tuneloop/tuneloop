@@ -197,6 +197,7 @@ def test_a_modal_setup_pulls_with_the_registry_secret_it_names(conn):  # noqa: F
     )
     provider = worker.provider_for_setup(db.setup(conn, "o1"), ConfigKey.from_hex(KEY_HEX))
     assert provider.name == "modal" and provider.registry_secret == "ecr-pull"
+    assert provider.base_image == "acme.example/base:1", "the image the secret pulls, its builds' too (AL-299)"
 
 
 def test_sessions_start_from_our_published_image_unless_the_deployment_names_its_own(monkeypatch):

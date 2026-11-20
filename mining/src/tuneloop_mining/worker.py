@@ -197,6 +197,7 @@ def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
         modal_token_id=setup.modal_token_id,
         modal_token_secret=secret,
         modal_registry_secret=setup.modal_registry_secret,
+        base_image=setup.base_image,
     )
 
 

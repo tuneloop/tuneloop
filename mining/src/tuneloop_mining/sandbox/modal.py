@@ -30,7 +30,11 @@ A registry image is pulled anonymously, or with `registry_secret` when the
 organization names one: a Secret in its own Modal workspace, whose keys say
 which registry it is for (AWS keys, or a role, for ECR; a service account for
 GCP; a username and password otherwise). Its credentials never leave Modal.
-`check()` makes sure it exists.
+`check()` makes sure it exists. It is for the organization's own base image
+(`base_image`): a build whose one `FROM` is that image pulls it with the
+Secret too (a recipe's, AL-299). Any other build pulls anonymously, a
+multi-stage one always: Modal refuses a registry secret with more than one
+`FROM`.
 
 A stream is a binary exec held open, its stdin written and its stdout read,
 over Modal's own channel to the sandbox: it works under `block_network`.
@@ -96,6 +100,7 @@ class ModalProvider:
         token_secret: str,
         *,
         registry_secret: str | None = None,
+        base_image: str | None = None,
         sdk: Any = None,
         scratch: str = "/tmp",
     ):
@@ -103,6 +108,7 @@ class ModalProvider:
             raise SandboxError("Modal needs the organization's token id and secret")
         self._token = (token_id, token_secret)
         self.registry_secret = registry_secret
+        self.base_image = base_image  # the organization's own, which `registry_secret` pulls
         self._sdk = sdk
         self.scratch = scratch
         self._client = self._app = None
@@ -185,15 +191,28 @@ class ModalProvider:
         sdk = self.sdk
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Dockerfile"
-            path.write_text(from_filled(dockerfile, args))
+            filled = from_filled(dockerfile, args)
+            path.write_text(filled)
             try:
                 image = sdk.Image.from_dockerfile(
-                    str(path), context_dir=str(context or tmp), build_args=args, force_build=not cache
+                    str(path),
+                    context_dir=str(context or tmp),
+                    build_args=args,
+                    force_build=not cache,
+                    registry_secret=self._secret_for(filled),
                 )
                 built = image.build(self.app())
             except sdk.exception.Error as e:
                 raise SandboxError(f"Modal could not build the image: {self._why(e)}") from e
         return Built(built.object_id, "")
+
+    def _secret_for(self, dockerfile: str):
+        """The registry Secret to pull a build's base with: the organization's, when the build's one `FROM` is the
+        image it is for; None otherwise."""
+        froms = [m.group(1) for line in dockerfile.splitlines() if (m := _FROM.match(line))]
+        if not self.registry_secret or not self.base_image or froms != [self.base_image]:
+            return None
+        return self.sdk.Secret.from_name(self.registry_secret, client=self.client())
 
     def _why(self, e: Exception) -> str:
         """A failed build's error line, then the last BUILD_LOG lines of its log; Modal's own error with no log."""

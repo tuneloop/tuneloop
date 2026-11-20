@@ -355,6 +355,22 @@ def test_a_build_writes_its_global_args_into_from_as_modals_builder_fills_none_i
     assert sdk.named("Image.from_dockerfile")[0][1]["build_args"] == {"BASE": "ghcr.io/x/y:2", "V": "1"}
 
 
+def test_a_build_from_the_organizations_own_image_pulls_it_with_its_registry_secret(sdk, tmp_path):
+    """AL-299: the secret pulled `start`'s sandboxes, but a recipe's build from the same private image went without it
+    ("authentication required", checked on Modal). Only a single-stage build from that image gets it: Modal refuses a
+    registry secret on a multi-stage Dockerfile, and the harness image's (multi-stage, from a public image) needs
+    none."""
+    own = "123456789012.dkr.ecr.us-east-1.amazonaws.com/sandbox:1"
+    p = ModalProvider(
+        "ak-id", "as-secret", registry_secret="ecr-pull", base_image=own, sdk=sdk, scratch=str(tmp_path / "s")
+    )
+    p.build("ARG BASE\nFROM ${BASE}\nRUN true\n", args={"BASE": own})
+    p.build("FROM debian:12 AS build\nRUN true\nFROM scratch\nCOPY --from=build /x /\n", args={})
+    p.build("FROM debian:12\nRUN true\n", args={})
+    got = [kw.get("registry_secret") for _, kw in sdk.named("Image.from_dockerfile")]
+    assert got == [FakeSecret(sdk, "ecr-pull"), None, None]
+
+
 def test_a_run_mount_is_refused_as_modals_builder_runs_the_step_without_it(provider, sdk):
     """AL-299: Modal skips `RUN --mount` ("Skipping unsupported RUN OPTIONS") and runs the command as if it had no
     mount, so a step reading a bind mount's files would read nothing. Refused before the build, with why."""
@@ -412,7 +428,12 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     from modal.sandbox.sandbox import SandboxFilesystem
 
     provider = ModalProvider(
-        "ak-id", "as-secret", registry_secret="ecr-pull", sdk=sdk, scratch=str(tmp_path / "scratch")
+        "ak-id",
+        "as-secret",
+        registry_secret="ecr-pull",
+        base_image="acme.example/base:1",
+        sdk=sdk,
+        scratch=str(tmp_path / "scratch"),
     )
     sb = provider.start("debian:12", labels={"a": "b"})
     provider.start("im-abc")
@@ -429,6 +450,7 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     provider.check()
     provider.start("im-session", mounts={"/opt/tuneloop": "im-harness"})
     provider.build("FROM scratch\n", args={"V": "1"})
+    provider.build("FROM acme.example/base:1\n", args={})
     sdk.fail_build, sdk.build_logs["im-bad"] = "im-bad", [["Terminating task due to error: boom"]]
     with pytest.raises(SandboxError):
         provider.build("FROM scratch\n", args={})
