@@ -21,6 +21,7 @@ import { Button } from '@/components/ui/button'
 import { Input, Textarea } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { useMutate } from '@/config-state'
+import { RATE_FIELDS, ratesFrom, ratesText, type RateField } from '@/lib/custom-rates'
 
 interface PresetFields {
   label: string
@@ -76,11 +77,10 @@ const WIRE_LABEL: Record<Wire, string> = {
 }
 const WIRES = Object.keys(WIRE_LABEL) as Wire[]
 
-const RATE_FIELDS = ['input', 'output', 'cache_read', 'cache_write_5m'] as const
-type RateField = (typeof RATE_FIELDS)[number]
-
 /** One chosen model, as the table edits it: rates and body as typed. */
 interface Chosen {
+  /** The row's own, fixed while its fields are edited: React's key. */
+  key: string
   id: string
   upstreamId: string
   rates: Record<RateField, string>
@@ -91,33 +91,12 @@ interface Chosen {
   open: boolean
 }
 
-function ratesText(rates: Rates | null | undefined): Record<RateField, string> {
-  const text = (n: number | undefined) => (n === undefined ? '' : String(n))
-  return {
-    input: text(rates?.input),
-    output: text(rates?.output),
-    cache_read: text(rates?.cache_read),
-    cache_write_5m: text(rates?.cache_write_5m),
-  }
-}
-
-/** Rates as typed, or null when input or output is missing; a bad number is
- * the error to show. */
-function ratesOf(model: Chosen): { rates: Rates | null; problem: string | null } {
-  const numbers: Partial<Record<RateField, number>> = {}
-  for (const field of RATE_FIELDS) {
-    const raw = model.rates[field].trim()
-    if (!raw) continue
-    const n = Number(raw)
-    if (!Number.isFinite(n) || n < 0) return { rates: null, problem: `${model.id}: ${field} must be a number` }
-    numbers[field] = n
-  }
-  if (numbers.input === undefined || numbers.output === undefined) return { rates: null, problem: null }
-  return { rates: { ...numbers, input: numbers.input, output: numbers.output } as Rates, problem: null }
-}
+let rows = 0
+const rowKey = () => `row-${rows++}`
 
 function chosenFrom(listed: ListedModel): Chosen {
   return {
+    key: rowKey(),
     id: listed.id,
     upstreamId: listed.id,
     rates: ratesText(listed.rates),
@@ -177,6 +156,7 @@ export function CustomProviderForm({
   const [headers, setHeaders] = useState(headersText(provider?.headers ?? fields.headers))
   const [chosen, setChosen] = useState<Chosen[]>(
     (provider?.models ?? []).map((m) => ({
+      key: rowKey(),
       id: m.modelId,
       upstreamId: m.upstreamId ?? m.modelId,
       rates: ratesText(m.rates),
@@ -249,7 +229,7 @@ export function CustomProviderForm({
       { wires: Wire[] | null; context1m: boolean; body: Record<string, unknown> | null; rates: Rates | null }
     > = {}
     for (const model of chosen) {
-      const { rates, problem: badRate } = ratesOf(model)
+      const { rates, problem: badRate } = ratesFrom(model.id, model.rates)
       if (badRate) return setProblem(badRate)
       let body: Record<string, unknown> | null = null
       if (model.bodyText.trim()) {
@@ -452,7 +432,9 @@ export function CustomProviderForm({
                 <tr className="border-b border-border">
                   <th className="px-2 py-1.5 font-medium">Model</th>
                   <th className="px-2 py-1.5 font-medium">Sent as</th>
-                  <th className="px-2 py-1.5 font-medium">Price per M tokens (in / out / cache read / cache write)</th>
+                  <th className="px-2 py-1.5 font-medium">
+                    Price per M tokens (in / out / cache read / cache write / 1h cache write)
+                  </th>
                   <th className="px-2 py-1.5 font-medium">1M context</th>
                   <th />
                 </tr>
@@ -460,7 +442,7 @@ export function CustomProviderForm({
               <tbody>
                 {chosen.map((model, index) => (
                   <ChosenRow
-                    key={`${index}-${model.upstreamId}`}
+                    key={model.key}
                     model={model}
                     providerWires={wires}
                     onChange={(change) => edit(index, change)}

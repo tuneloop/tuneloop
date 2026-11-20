@@ -252,6 +252,10 @@ const NOT_EXTRACTABLE: &str = "not_extractable";
 pub struct Classifier {
     client: TransportClient,
     endpoint: Endpoint,
+    /// Whether the model is a custom provider's, whose address is its
+    /// author's: its calls go on the pool held to `CustomReach`, as its
+    /// generation requests do.
+    custom: bool,
     /// The gateway model id, recorded as-is so a re-pointed config shows up as
     /// a change in `classifier_model` rather than being folded into the
     /// upstream name.
@@ -285,6 +289,7 @@ impl Classifier {
             question,
             recheck: Recheck::default(),
             client,
+            custom: resolved.is_custom(),
             price_key: endpoint.price_key(resolved),
             endpoint,
             model_id: model_id.to_string(),
@@ -433,9 +438,13 @@ impl Classifier {
 
     /// One non-streaming call, as [`Endpoint::call`] spelled it.
     async fn invoke(&self, call: classify::Call) -> anyhow::Result<Value> {
-        let mut request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(&call.url);
+        let uri: http::Uri = call.url.parse()?;
+        if self.custom {
+            if let Some(problem) = self.client.refuses_custom(&uri) {
+                anyhow::bail!("the classifier is a custom provider at {problem}");
+            }
+        }
+        let mut request = http::Request::builder().method(http::Method::POST).uri(uri);
         for (name, value) in &call.headers {
             let mut value = http::HeaderValue::from_str(value).map_err(|_| {
                 anyhow::anyhow!("the classifier's `{name}` is not a valid header value")
@@ -447,7 +456,11 @@ impl Classifier {
         }
         let request = request.body(http_body_util::Full::new(bytes::Bytes::from(call.body)))?;
 
-        let response = self.client.request(request).await?;
+        let response = if self.custom {
+            self.client.request_custom(request).await?
+        } else {
+            self.client.request(request).await?
+        };
         let status = response.status();
         let body = {
             use http_body_util::BodyExt;
@@ -768,5 +781,75 @@ mod tests {
         assert_eq!(outcome.status, UPSTREAM);
         assert!(!outcome.timed_out());
         assert!(outcome.cost_usd.is_none());
+    }
+
+    /// A custom provider named as the classifier is held to the address rule
+    /// its generation requests are: on a hosted gateway a private address is
+    /// refused before anything is sent (review on PR #238).
+    #[tokio::test]
+    async fn a_custom_classifier_on_a_private_address_is_refused_before_sending() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        let stub = axum::Router::new().fallback(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let mut custom = bedrock();
+        custom.provider_id = "gw".to_string();
+        custom.provider_type = Some(tuneloop_core::catalog::ProviderType::Custom);
+        custom.transport = Transport::Http;
+        custom.wire = Wire::OpenaiResponses;
+        custom.base_url = format!("http://127.0.0.1:{port}");
+        custom.credential = Credential::ApiKey("sk-gw".to_string());
+        custom.bearer_auth = true;
+        custom.upstream_model = "gpt-6-luna".to_string();
+        let ask = |reach| {
+            Classifier::new(
+                crate::client::build_with(reach),
+                ClassifierKind::Llm,
+                "gw/gpt-6-luna",
+                &custom,
+                Duration::from_secs(5),
+                Question::seed(),
+            )
+            .unwrap()
+        };
+        let turn = serde_json::json!({
+            "messages": [{ "role": "user", "content": "plan the migration" }]
+        });
+
+        let held = ask(crate::client::CustomReach::Public)
+            .classify(Wire::AnthropicMessages, |_| None, &turn)
+            .await;
+        assert_eq!(held.status, UPSTREAM);
+        assert!(
+            held.error
+                .as_deref()
+                .unwrap()
+                .contains(crate::client::CustomReach::VARIABLE),
+            "{:?}",
+            held.error
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing was sent"
+        );
+
+        ask(crate::client::CustomReach::Any)
+            .classify(Wire::AnthropicMessages, |_| None, &turn)
+            .await;
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "lifted, it is asked"
+        );
+        server.abort();
     }
 }
