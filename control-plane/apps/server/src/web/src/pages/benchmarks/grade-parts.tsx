@@ -125,8 +125,8 @@ const ITEM_LABEL: Record<string, string> = {
   wrong: 'wrong',
 }
 
-function tone(label: string, criterion = ''): 'good' | 'mid' | 'bad' | 'none' {
-  const order = LABELS[criterion]
+function tone(label: string, criterion = '', own?: Record<string, string[]>): 'good' | 'mid' | 'bad' | 'none' {
+  const order = own?.[criterion] ?? LABELS[criterion]
   const i = order ? order.indexOf(label) : -1
   if (i >= 0) return i === 0 ? 'good' : i === order!.length - 1 ? 'bad' : 'mid'
   return VERDICT_TONE[label] ?? 'none'
@@ -136,11 +136,14 @@ export function Grade({
   grade,
   checks,
   decisions,
+  labels,
 }: {
   grade: Any
   checks: CellCheck[]
   /** A study run's session's decisions, which its grade marks by id. */
   decisions?: StudyDecision[]
+  /** Each criterion's labels, best first, by the rubric its study graded it with: in place of the defaults'. */
+  labels?: Record<string, string[]>
 }) {
   const answer = obj(grade.answer)
   const gates = checks.filter((c) => !c.informational && c.kind === 'deterministic')
@@ -179,7 +182,11 @@ export function Grade({
                   <tr key={k} className="align-top [&:last-child>td]:border-b-0">
                     <td className={cn(td, 'whitespace-nowrap font-medium')}>{words(k)}</td>
                     <td className={td}>
-                      {label ? <Pill tone={label === 'n_a' ? 'none' : tone(label, k)}>{words(label)}</Pill> : '—'}
+                      {label ? (
+                        <Pill tone={label === 'n_a' ? 'none' : tone(label, k, labels)}>{words(label)}</Pill>
+                      ) : (
+                        '—'
+                      )}
                     </td>
                     <td className={td}>
                       <Prose text={str(obj(v).evidence)} />

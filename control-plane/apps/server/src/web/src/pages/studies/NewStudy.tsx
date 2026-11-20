@@ -45,6 +45,7 @@ import {
   type StudyEntry,
   type StudyRule,
 } from '@/lib/study-rule'
+import { checkRubrics, editsOf, same, type RubricEdits } from '@/lib/study-rubrics'
 import { ModelInput } from '@/components/ModelInput'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
@@ -57,6 +58,7 @@ import { cn } from '@/lib/utils'
 import { money, plural } from '../benchmarks/parts'
 import { SessionRangeField, useSessionRange } from '../benchmarks/session-range'
 import { SessionChooser } from './SessionChooser'
+import { RubricsEditor } from './Rubrics'
 import { EMPTY_ENTRY, EntriesEditor, EstimateTiles, sentence } from './study-form'
 
 type Role = 'simulator' | 'environment' | 'grader'
@@ -130,6 +132,9 @@ export function NewStudy({
   const [parallel, setParallel] = useState('')
   const [support, setSupport] = useState<Record<Role, string>>({ grader: '', simulator: '', environment: '' })
   const [force, setForce] = useState(false)
+  // Its grading and judging criteria, the defaults until edited; null while there are none to start from.
+  const [rubrics, setRubrics] = useState<RubricEdits | null>(null)
+  const [gradingOpen, setGradingOpen] = useState(false)
   const [options, setOptions] = useState<{ key: string; data: StudyOptions } | null>(null)
   const [loadError, setLoadError] = useState<Error | null>(null)
   const [error, setError] = useState<Error | null>(null)
@@ -150,6 +155,7 @@ export function NewStudy({
         setSupport((s) => (s.grader || !o.defaults.support ? s : o.defaults.support))
         setBaselineModel((m) => m || o.models[0] || '')
         setBaseText((b) => b ?? (o.base ? textOf(o.base) : null))
+        setRubrics((r) => r ?? (o.defaults.rubrics ? editsOf(o.defaults.rubrics) : null))
       })
       .catch((e) => on && setLoadError(e as Error))
     return () => {
@@ -220,6 +226,10 @@ export function NewStudy({
         })
       : null
   const parallelN = Math.round(Number(parallel))
+  const defaultRubrics = data?.defaults.rubrics ?? null
+  const rubricsWhy = rubrics ? checkRubrics(rubrics) : null
+  // Sent only when edited: left out, the server keeps the defaults.
+  const edited = rubrics && defaultRubrics && !same(rubrics, editsOf(defaultRubrics)) ? rubrics : null
 
   const why = !name.trim()
     ? 'Name the study.'
@@ -255,7 +265,7 @@ export function NewStudy({
                                 ? `${total * configs} runs: a study runs at most ${data.limits.runs}.`
                                 : !(parallelN >= 1)
                                   ? 'Run at least one at a time.'
-                                  : null
+                                  : rubricsWhy
 
   async function submit() {
     if (why || !checked || 'error' in checked || (baseline === 'routing' && !base)) return
@@ -272,6 +282,7 @@ export function NewStudy({
         chosen: chosen.map((s) => s.id),
         ...sessionRange.range,
         settings: { parallel: parallelN, ...support },
+        ...(edited ? { rubrics: edited } : {}),
         effort: efforts,
         force,
       })
@@ -517,6 +528,41 @@ export function NewStudy({
             </>
           ) : null}
         </div>
+
+        {defaultRubrics && rubrics ? (
+          <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
+            <button
+              type="button"
+              className="flex items-center gap-2 text-left text-[13px] font-medium"
+              aria-expanded={gradingOpen}
+              onClick={() => setGradingOpen((open) => !open)}
+            >
+              <span aria-hidden>{gradingOpen ? '▾' : '▸'}</span>
+              Grading
+            </button>
+            <p className="-mt-2 text-[12px] text-muted-fg">
+              How each run is scored, and how two runs of a session are compared. Starts as the default. Changes apply
+              to this study only and can&rsquo;t be made once it starts. Runs from earlier studies are reused only if
+              they were graded the same way.
+            </p>
+            {gradingOpen ? (
+              <>
+                <div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!edited}
+                    onClick={() => setRubrics(editsOf(defaultRubrics))}
+                  >
+                    Reset to default
+                  </Button>
+                </div>
+                <RubricsEditor value={rubrics} defaults={defaultRubrics} onChange={setRubrics} />
+                {rubricsWhy ? <p className="text-[12.5px] text-danger">{rubricsWhy}</p> : null}
+              </>
+            ) : null}
+          </div>
+        ) : null}
 
         {planned ? (
           <div className="flex flex-col gap-1.5">
