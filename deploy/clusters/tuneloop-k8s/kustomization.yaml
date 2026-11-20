@@ -9,6 +9,9 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../k8s
+# Sandboxes in this cluster, under gVisor (deploy/aws/README.md, step 6).
+components:
+  - ../../k8s/sandboxes
 images:
   # deploy.sh pins each to the commit it deploys.
   - name: tuneloop-router
@@ -82,3 +85,32 @@ patches:
         namespace: tuneloop
         annotations:
           eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-k8s-control-plane
+  # The snapshot repository of step 6, for both that start sandboxes.
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: mining
+        namespace: tuneloop
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mining
+                env:
+                  - name: SNAPSHOT_REGISTRY
+                    value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-k8s-snapshots
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: replay
+        namespace: tuneloop
+      spec:
+        template:
+          spec:
+            containers:
+              - name: replay
+                env:
+                  - name: SNAPSHOT_REGISTRY
+                    value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-k8s-snapshots

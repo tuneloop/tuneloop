@@ -352,16 +352,34 @@ kubectl get nodes -L tuneloop.dev/sandboxes
 ```
 
 **The cluster's overlay** takes the `sandboxes` component and names the
-repository. In `deploy/clusters/tuneloop-k8s/kustomization.yaml`:
+repository, as [`deploy/clusters/tuneloop-k8s`](../clusters/tuneloop-k8s)
+does: under `resources`,
 
 ```yaml
 components:
   - ../../k8s/sandboxes
 ```
 
-and two patches, mining's and the replay workers', setting
-`SNAPSHOT_REGISTRY` to
-`762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-k8s-snapshots`.
+and under `patches`, one for mining and one like it for the replay workers
+(`name: replay` in both places):
+
+```yaml
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: mining
+        namespace: tuneloop
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mining
+                env:
+                  - name: SNAPSHOT_REGISTRY
+                    value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-k8s-snapshots
+```
+
 The component's egress policy keeps sandboxes out of the VPC, the pods and
 the services, by CIDR: check its values (in
 [`sandboxes.yaml`](../k8s/sandboxes/sandboxes.yaml)) against the cluster's,
