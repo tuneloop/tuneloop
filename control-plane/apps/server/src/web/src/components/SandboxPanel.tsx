@@ -20,8 +20,10 @@ import { ApiError, sandbox as sandboxApi, type SandboxProvider, type SandboxSetu
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmButton } from '@/components/ui/confirm-button'
-import { Input, Select } from '@/components/ui/input'
+import { Input } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
+import { MultiSelect } from '@/components/ui/multi-select'
+import { SearchSelect } from '@/components/ui/search-select'
 import { Seg } from '@/components/ui/seg'
 import { countHint, countOnPick } from '@/components/sandbox-count'
 
@@ -238,6 +240,11 @@ function SandboxForm({
   const [busy, setBusy] = useState(false)
 
   const modal = provider === 'modal'
+  /** The models served, after `kept`: those already chosen that no longer are, so they show and can be unpicked. */
+  const served = (kept: string[]) => [
+    ...kept.filter((m) => !miningModels.includes(m)).map((m) => ({ value: m, label: `${m} (no longer served)` })),
+    ...miningModels.map((m) => ({ value: m, label: m })),
+  ]
   function pick(next: SandboxProvider) {
     setMax(countOnPick(max, provider, next, defaultMaxSandboxes))
     setProvider(next)
@@ -387,35 +394,30 @@ function SandboxForm({
             : 'None to pick: publish a configuration with a provider that has a credential of its own.'
         }
       >
-        <Select value={miningModel} onChange={(e) => setMiningModel(e.target.value)} disabled={!miningModels.length}>
-          {miningModel && !miningModels.includes(miningModel) ? (
-            <option value={miningModel}>{miningModel} (no longer served)</option>
-          ) : null}
-          {miningModels.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </Select>
+        <SearchSelect
+          aria-label="Mining model"
+          placeholder="Pick a model"
+          search="Search models"
+          noun="models"
+          options={served(miningModel && !miningModels.includes(miningModel) ? [miningModel] : [])}
+          value={miningModel}
+          onChange={setMiningModel}
+          disabled={!miningModels.length}
+        />
       </Field>
       <Field
         label="Judges"
         error={fieldError('judges')}
         hint="Studies compare two models' work with one judge, drawn per pair from these. A judge favours its own model's work, so a panel of different families is fairer. None picked: the mining model judges."
       >
-        <div className="flex flex-col gap-1">
-          {[...new Set([...judges, ...miningModels])].map((m) => (
-            <label key={m} className="flex items-center gap-2 text-[13px]">
-              <input
-                type="checkbox"
-                checked={judges.includes(m)}
-                onChange={(e) => setJudges((js) => (e.target.checked ? [...js, m] : js.filter((x) => x !== m)))}
-              />
-              <span className="font-mono text-[12.5px]">{m}</span>
-              {!miningModels.includes(m) ? <span className="text-[12px] text-danger">no longer served</span> : null}
-            </label>
-          ))}
-        </div>
+        <MultiSelect
+          all="Mining model judges"
+          noun="models"
+          search="Search models"
+          options={served(judges)}
+          value={judges}
+          onChange={setJudges}
+        />
       </Field>
       {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}
       <div className="flex gap-2">
