@@ -397,7 +397,9 @@ def test_a_pod_no_node_has_room_for_is_unavailable(cluster, ours, base):
     """A full cluster is no failure of the work's: it is handed back to wait for room, its attempt not spent."""
     cluster.phases = ["Pending"]
     cluster.unschedulable = "0/4 nodes are available: 1 Insufficient cpu, 1 Insufficient memory."
-    with pytest.raises(SandboxUnavailable, match="no node had room for it within 30s: 0/4 nodes are available: 1 Insuf"):
+    with pytest.raises(
+        SandboxUnavailable, match="no node had room for it within 30s: 0/4 nodes are available: 1 Insuf"
+    ):
         timed(cluster, ours, 30).start(base)
     assert cluster.pods == {}
 
