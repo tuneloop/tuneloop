@@ -15,9 +15,10 @@ A sandbox is a Pod idling in `sleep infinity`, in the sandbox namespace:
     anyway; the annotation says so outright.
 
 Commands go over the exec stream, under `timeout` (deadline.py). Files go in
-and out as base64 text, and in pieces: each exec moves at most `chunk_size`
-bytes through a file in the pod's scratch dir. One exec per piece bounds
-memory too, as the client keeps everything an exec prints.
+and out whole, over one exec each held open in binary mode (`head -c` in,
+`cat` out), through a file in the pod's scratch dir, and their size is
+checked after. Base64 in pieces, an exec each, took 34 s for 512 MiB out of
+a sandbox; this takes 2.2 s (2026-11-21).
 
 A command held open (`stream`, the replay relay's) is the same exec in binary
 mode, with stdin, driven by one thread of its own (`KubernetesStream`).
@@ -50,7 +51,6 @@ so each exec gets an ApiClient of its own; the control calls share one.
 
 from __future__ import annotations
 
-import base64
 import io
 import os
 import posixpath
@@ -79,7 +79,9 @@ FRAME = 256 << 10  # characters per stdin frame; bytes, for a held-open stream
 PUMP_WAIT = 0.02  # how long a stream's pump waits for output before it looks for more to send
 READ_FRAMES = 64  # frames a stream's pump reads before it looks again: 2 MiB, at the kubelet's 32 KiB a frame
 QUEUED = 512  # frames read and not yet taken; the pump waits for the reader past it: 16 MiB at 32 KiB
-TRANSFER_TIMEOUT = 600  # one piece of a file, in or out
+TRANSFER_TIMEOUT = 600  # one file, in or out
+PIECE = 1 << 20  # bytes of an upload per send
+BACKLOG = 8 << 20  # an upload's bytes sent and not yet written, at most: the rest wait in the caller's
 CAPTURE_TIMEOUT = 3600  # listing and tarring a whole root filesystem
 GRACE = 60  # beyond a command's own deadline, for the stream to close
 WAITING_FAILED = {
@@ -105,14 +107,13 @@ class KubernetesProvider:
         api: Any = None,
         connect: Callable[..., Any] | None = None,  # (pod, argv, stdin, binary=False) -> a WSClient
         scratch: str = SCRATCH,
-        chunk_size: int = 8 << 20,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         start_timeout: int = 900,
     ):
         self.snapshots = snapshots
         self.namespace, self.runtime_class, self.node_selector = namespace, runtime_class, node_selector or {}
-        self.scratch, self.chunk_size, self.start_timeout = scratch, chunk_size, start_timeout
+        self.scratch, self.start_timeout = scratch, start_timeout
         self._api, self._connect = api, connect or self._stream
         self._clock, self._sleep = clock, sleep
 
@@ -375,28 +376,43 @@ class KubernetesSandbox:
         return f"{self._provider.scratch}/{kind}-{secrets.token_hex(8)}"
 
     def _upload(self, path: str, data: bytes) -> None:
-        """`data` into the file at `path`, a piece per exec, then its size
-        checked: a short write must not pass for a whole one."""
-        self._sh('mkdir -p "$(dirname "$1")" && : > "$1"', path)
-        step = self._provider.chunk_size
-        for i in range(0, len(data), step):
-            text = base64.b64encode(data[i : i + step]).decode()
-            # head -c, not EOF: the v4 exec protocol can't close stdin.
-            self._sh('head -c "$1" | base64 -d >> "$2"', str(len(text)), path, stdin=text)
+        """`data` into the file at `path`, then its size checked: a short write must not pass for a whole one.
+        `head -c`, not EOF: the v4 exec protocol can't close stdin."""
+        held = self._pipe('mkdir -p "$(dirname "$1")" && head -c "$2" > "$1"', path, str(len(data)))
+        view = memoryview(data)
+        try:
+            for i in range(0, len(data), PIECE):
+                held.drain(BACKLOG)
+                held.send(view[i : i + PIECE])
+            for _ in held.chunks(timeout=TRANSFER_TIMEOUT + GRACE):
+                pass  # until head has read it all and exited
+        except OSError as e:
+            raise SandboxError(f"writing {path} in pod {self.pod}: {e}") from e
         size = self._sh('wc -c < "$1"', path).strip()
         if size != str(len(data)):
             raise SandboxError(f"wrote {len(data)} bytes to {path} in pod {self.pod}, it has {size}")
 
     def _download(self, path: str, out: BinaryIO) -> None:
         size = int(self._sh('wc -c < "$1"', path).strip())
-        step = self._provider.chunk_size
-        for offset in range(0, size, step):
-            n = min(step, size - offset)
-            text = self._sh('tail -c +"$1" "$3" | head -c "$2" | base64 | tr -d "\\n"', str(offset + 1), str(n), path)
-            data = base64.b64decode(text)
-            if len(data) != n:
-                raise SandboxError(f"read {len(data)} of {n} bytes at {offset} of {path} in pod {self.pod}")
-            out.write(data)
+        got = 0
+        try:
+            for chunk in self._pipe('cat "$1"', path).chunks(timeout=TRANSFER_TIMEOUT + GRACE):
+                out.write(chunk)
+                got += len(chunk)
+        except OSError as e:
+            raise SandboxError(f"reading {path} in pod {self.pod}: {e}") from e
+        if got != size:
+            raise SandboxError(f"read {got} of {size} bytes of {path} in pod {self.pod}")
+
+    def _pipe(self, script: str, *args: str) -> KubernetesStream:
+        """One of the provider's own commands, its arguments passed as $1…, held open in binary mode for a file's
+        bytes. Not one `close` ends: its caller is waiting on it."""
+        argv = [*deadline.argv(script, TRANSFER_TIMEOUT), "tuneloop", *args]
+        try:
+            ws = self._provider._connect(self.pod, argv, True, binary=True)
+        except Exception as e:  # ApiException(status=0) for a failed websocket handshake
+            raise SandboxError(f"exec in pod {self.pod}: {e}") from e
+        return KubernetesStream(ws, f"{script.split()[0]!r} in pod {self.pod}")
 
     def _sh(
         self,
@@ -478,15 +494,30 @@ class KubernetesStream:
         self._error: BaseException | None = None
         self._done, self._aborted = threading.Event(), threading.Event()
         self._ended = threading.Event()  # the pump is gone, its websocket closed
+        self._backlog, self._written = 0, threading.Condition()  # bytes sent and not yet written
         threading.Thread(target=self._pump, name=f"stream {what}", daemon=True).start()
 
     def send(self, data: bytes) -> None:
         if self._done.is_set():
             raise OSError(f"{self._what}: the stream has ended" + (f": {self._error}" if self._error else ""))
+        with self._written:
+            self._backlog += len(data)
         self._out.put(bytes(data))
 
-    def chunks(self) -> Iterator[bytes]:
+    def drain(self, below: int) -> None:
+        """Until fewer than `below` bytes sent are still to be written, or the stream has ended: a sender of
+        gigabytes holds only that much of them here."""
+        with self._written:
+            self._written.wait_for(lambda: self._backlog < below or self._done.is_set())
+
+    def chunks(self, timeout: float | None = None) -> Iterator[bytes]:
+        """What comes back, until the command's output ends. With `timeout`, a stream still going that long after
+        is hung up, and ends with an OSError."""
+        give_up = None if timeout is None else time.monotonic() + timeout
         while True:
+            if give_up is not None and time.monotonic() > give_up:
+                self.abort()
+                raise OSError(f"{self._what}: still going after {timeout}s")
             try:
                 chunk = self._in.get(timeout=1)
             except queue.Empty:
@@ -552,12 +583,17 @@ class KubernetesStream:
                         ws.write_stdin(item[i : i + FRAME])
                         if not self._read(0):  # between frames, so a large send never stops what comes back
                             return
+                    with self._written:
+                        self._backlog -= len(item)
+                        self._written.notify_all()
                 if not self._read(PUMP_WAIT):
                     return
         except Exception as e:  # OSError, WebSocketException: the connection broke under it
             self._error = e
         finally:
             self._done.set()
+            with self._written:
+                self._written.notify_all()
             try:
                 ws.close()
             except Exception:
