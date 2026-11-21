@@ -36,6 +36,9 @@ pub struct Outbound {
     pub uri: Uri,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// A custom provider's request, sent on the pool that holds it to
+    /// `CustomReach`.
+    pub custom: bool,
 }
 
 impl Outbound {
@@ -98,7 +101,11 @@ pub async fn forward(
 
     let request = builder.body(Full::new(outbound.body))?;
     timings.dispatched();
-    let response = client.request(request).await?;
+    let response = if outbound.custom {
+        client.request_custom(request).await?
+    } else {
+        client.request(request).await?
+    };
 
     let (parts, body) = response.into_parts();
     let status = parts.status;

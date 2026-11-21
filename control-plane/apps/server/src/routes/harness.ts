@@ -14,6 +14,8 @@ import {
   type BlobReader,
   ConversionRefused,
   MasterKey,
+  type CustomFetch,
+  type FetchedList,
   type PricedCall,
   SourceParseError,
   ValidatorUnavailable,
@@ -52,6 +54,10 @@ export interface FakeValidator extends Validator {
   prices: Record<string, number>
   /** Every list of calls it was asked to price, newest last. */
   priced: PricedCall[][]
+  /** What a custom gateway answers, by path; a path not here answers 404. */
+  customLists: Record<string, FetchedList>
+  /** Every custom fetch it was asked for, newest last. */
+  fetched: CustomFetch[]
 }
 
 const VOCABULARY: Vocabulary = {
@@ -130,6 +136,8 @@ export function fakeValidator(): FakeValidator {
     conversionNotes: [],
     prices: {},
     priced: [],
+    customLists: {},
+    fetched: [],
     /**
      * An accepting verdict hands back a snapshot, as the real one does: the
      * document it was sent, marked. The real one expands typed providers; this
@@ -197,6 +205,11 @@ export function fakeValidator(): FakeValidator {
         const rate = fake.prices[model]
         return rate === undefined ? null : rate * (u.input + u.output + u.cacheRead + u.cacheCreate5m + u.cacheCreate1h)
       })
+    },
+    async fetchCustom(request) {
+      if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
+      fake.fetched.push(request)
+      return fake.customLists[request.path] ?? { status: 404, body: null, problem: null }
     },
   }
   return fake

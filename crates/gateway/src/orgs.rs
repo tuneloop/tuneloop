@@ -395,7 +395,11 @@ impl Orgs {
         let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for state in guard.values() {
             if let Some(runtime) = state.servable() {
-                for provider in runtime.registry.providers() {
+                // Not a custom provider's: its address is its author's, and
+                // a connection opened at boot is one no request chose.
+                for provider in runtime.registry.providers().iter().filter(|p| {
+                    p.provider_type != Some(tuneloop_core::catalog::ProviderType::Custom)
+                }) {
                     seen.insert(provider.base_url.clone());
                 }
             }

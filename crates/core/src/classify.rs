@@ -1546,6 +1546,13 @@ enum Auth {
     Bearer(String),
     /// Anthropic's own header.
     XApiKey(String),
+    /// A custom provider's key, in the header its author named.
+    Header {
+        name: String,
+        key: String,
+    },
+    /// A custom provider written with no key: a gateway that takes none.
+    None,
     /// SigV4, for Bedrock.
     Aws {
         access_key: String,
@@ -1561,6 +1568,8 @@ impl std::fmt::Debug for Auth {
             Auth::Bearer(_) => "Bearer([REDACTED])",
             Auth::XApiKey(_) => "XApiKey([REDACTED])",
             Auth::Aws { .. } => "Aws([REDACTED])",
+            Auth::Header { .. } => "Header([REDACTED])",
+            Auth::None => "None",
         })
     }
 }
@@ -1586,6 +1595,11 @@ pub struct Endpoint {
     /// a slot for one: a classification is a lookup, not a problem to think
     /// about, and every rung above the floor is latency on a developer's turn.
     lowest_effort: Option<crate::translate::Effort>,
+    /// A custom provider's fixed headers, sent as its requests send them.
+    fixed_headers: std::collections::BTreeMap<String, String>,
+    /// A custom model's fixed body fields -- how a pin is written -- set on
+    /// the call as on its requests.
+    body_fields: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -1687,6 +1701,14 @@ impl Endpoint {
         }
 
         let auth = match (&resolved.credential, resolved.transport) {
+            // A custom provider's key goes where its author said, and a custom
+            // provider with none is a gateway that takes none -- as its
+            // requests go (docs/custom-providers.md).
+            (Credential::ApiKey(key), _) if resolved.custom.auth_header.is_some() => Auth::Header {
+                name: resolved.custom.auth_header.clone().unwrap_or_default(),
+                key: key.clone(),
+            },
+            (Credential::None, _) if resolved.is_custom() => Auth::None,
             (Credential::BedrockBearer(token), _) => Auth::Bearer(token.clone()),
             (
                 Credential::Aws {
@@ -1727,6 +1749,8 @@ impl Endpoint {
             auth,
             upstream_model: resolved.upstream_model.clone(),
             lowest_effort,
+            fixed_headers: resolved.custom.headers.clone(),
+            body_fields: resolved.custom.body.clone(),
         })
     }
 
@@ -1745,13 +1769,22 @@ impl Endpoint {
 
     /// The request for one classification, signed where the provider signs.
     pub fn call(&self, question: &Question, context: &TurnContext, now_secs: u64) -> Call {
-        let body = question.body_for(self, context);
+        let mut body = question.body_for(self, context);
+        if let (Some(fields), Value::Object(object)) = (&self.body_fields, &mut body) {
+            for (name, value) in fields {
+                object.insert(name.clone(), value.clone());
+            }
+        }
         let body = serde_json::to_vec(&body).expect("a JSON value serializes");
-        let mut headers: Vec<(&'static str, String)> =
-            vec![("content-type", "application/json".to_string())];
+        let mut headers: Vec<(String, String)> =
+            vec![("content-type".into(), "application/json".to_string())];
         match &self.auth {
-            Auth::Bearer(token) => headers.push(("authorization", format!("Bearer {token}"))),
-            Auth::XApiKey(key) => headers.push(("x-api-key", key.clone())),
+            Auth::Bearer(token) => {
+                headers.push(("authorization".into(), format!("Bearer {token}")))
+            }
+            Auth::XApiKey(key) => headers.push(("x-api-key".into(), key.clone())),
+            Auth::Header { name, key } => headers.push((name.clone(), key.clone())),
+            Auth::None => {}
             Auth::Aws {
                 access_key,
                 secret_key,
@@ -1777,22 +1810,32 @@ impl Endpoint {
                     &body,
                     now_secs,
                 );
-                headers.push(("x-amz-date", signed.amz_date));
-                headers.push(("x-amz-content-sha256", signed.content_sha256));
+                headers.push(("x-amz-date".into(), signed.amz_date));
+                headers.push(("x-amz-content-sha256".into(), signed.content_sha256));
                 if let Some(token) = signed.session_token {
-                    headers.push(("x-amz-security-token", token));
+                    headers.push(("x-amz-security-token".into(), token));
                 }
-                headers.push(("authorization", signed.authorization));
+                headers.push(("authorization".into(), signed.authorization));
             }
         }
         // A property of the call, not of the key: a bearer host's Messages
         // endpoint is still Anthropic's API.
         if self.protocol == Protocol::Messages {
-            headers.push(("anthropic-version", "2023-06-01".to_string()));
+            headers.push(("anthropic-version".into(), "2023-06-01".to_string()));
+        }
+        // A custom provider's own, over any of the same name, as on its
+        // requests. The compiler has refused one carrying a credential.
+        for (name, value) in &self.fixed_headers {
+            headers.retain(|(present, _)| !present.eq_ignore_ascii_case(name));
+            headers.push((name.clone(), value.clone()));
         }
         Call {
             url: self.url.clone(),
             headers,
+            secret_header: match &self.auth {
+                Auth::Header { name, .. } => Some(name.clone()),
+                _ => None,
+            },
             body,
         }
     }
@@ -1891,8 +1934,11 @@ fn json_in(text: &str) -> Result<Value, ClassifyError> {
 #[derive(Debug, Clone)]
 pub struct Call {
     pub url: String,
-    /// Includes the credential; mark `authorization` and `x-api-key` sensitive.
-    pub headers: Vec<(&'static str, String)>,
+    /// Includes the credential; mark `authorization`, `x-api-key` and
+    /// `secret_header` sensitive.
+    pub headers: Vec<(String, String)>,
+    /// A custom provider's own key header, when its key is in one.
+    pub secret_header: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -2815,6 +2861,8 @@ mod tests {
             auth: Auth::Bearer("k".to_string()),
             upstream_model: "m".to_string(),
             lowest_effort: None,
+            fixed_headers: Default::default(),
+            body_fields: None,
         }
     }
 
@@ -3604,5 +3652,120 @@ mod tests {
         );
         let question = Question::new(&eight, None, None).unwrap();
         assert!(question.max_tokens() > 300, "{}", question.max_tokens());
+    }
+
+    /// A provider as the classifier reaches it, compiled from `provider`
+    /// through the real compiler: what a published snapshot would hold.
+    fn compiled_classifier(provider: Value, model: &str) -> Resolved {
+        let compiled = crate::compile::compile(serde_json::json!({ "providers": [provider] }))
+            .expect("compiles")
+            .document;
+        let config = crate::config::Config::from_json(compiled).unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("sk-held".to_string()))
+            .unwrap();
+        config
+            .registry(providers)
+            .unwrap()
+            .resolve_for_classifier(model)
+            .unwrap()
+    }
+
+    const SEALED: &str = r#"{"kind": "api_key", "key": {"nonce": "00", "ciphertext": "00"}}"#;
+
+    fn header<'a>(call: &'a Call, name: &str) -> Option<&'a str> {
+        call.headers
+            .iter()
+            .find(|(present, _)| present.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// A custom provider's classifier call is sent as its requests are: the
+    /// key in the header its author named, its fixed headers, and its model's
+    /// body fields (review on PR #238).
+    #[test]
+    fn a_custom_classifier_is_called_with_its_providers_own_key_header_headers_and_body() {
+        let resolved = compiled_classifier(
+            serde_json::json!({
+                "id": "gw",
+                "type": "custom",
+                "base_url": "https://gateway.example",
+                "credential": serde_json::from_str::<Value>(SEALED).unwrap(),
+                "auth_header": "x-company-key",
+                "headers": {"x-team": "routing"},
+                "wires": ["openai_responses"],
+                "models": [{
+                    "id": "luna",
+                    "upstream_id": "gpt-6-luna",
+                    "body": {"provider": {"order": ["openai"], "allow_fallbacks": false}},
+                }],
+            }),
+            "gw/luna",
+        );
+        let endpoint = Endpoint::resolve(ClassifierKind::Llm, "gw/luna", &resolved).unwrap();
+        let call = endpoint.call(&Question::seed(), &asked(None, &["plan the cache"]), 0);
+
+        assert_eq!(header(&call, "x-company-key"), Some("sk-held"));
+        assert_eq!(
+            header(&call, "authorization"),
+            None,
+            "the key goes where its author said"
+        );
+        assert_eq!(call.secret_header.as_deref(), Some("x-company-key"));
+        assert_eq!(header(&call, "x-team"), Some("routing"));
+        let body: Value = serde_json::from_slice(&call.body).unwrap();
+        assert_eq!(
+            body["provider"],
+            serde_json::json!({"order": ["openai"], "allow_fallbacks": false})
+        );
+        assert_eq!(
+            body["model"], "gpt-6-luna",
+            "the gateway's own fields are kept"
+        );
+    }
+
+    /// A custom gateway that takes no key (a local LiteLLM with no master key)
+    /// can classify, unauthenticated, as its requests are sent.
+    #[test]
+    fn a_custom_classifier_with_no_key_is_called_without_one() {
+        let resolved = compiled_classifier(
+            serde_json::json!({
+                "id": "gw",
+                "type": "custom",
+                "base_url": "http://localhost:4000",
+                "wires": ["openai_responses"],
+                "models": ["gpt-6-luna"],
+            }),
+            "gw/gpt-6-luna",
+        );
+        let endpoint = Endpoint::resolve(ClassifierKind::Llm, "gw/gpt-6-luna", &resolved).unwrap();
+        let call = endpoint.call(&Question::seed(), &asked(None, &["plan the cache"]), 0);
+        assert_eq!(header(&call, "authorization"), None);
+        assert_eq!(header(&call, "x-api-key"), None);
+    }
+
+    /// A catalog provider's call is what it was: exactly these headers, and
+    /// none named secret.
+    #[test]
+    fn a_catalog_classifiers_call_carries_the_headers_it_always_did() {
+        let resolved = compiled_classifier(
+            serde_json::json!({
+                "type": "anthropic-platform",
+                "credential": serde_json::from_str::<Value>(SEALED).unwrap(),
+                "models": ["claude-haiku-4-5"],
+            }),
+            "anthropic-platform/claude-haiku-4-5",
+        );
+        let endpoint = Endpoint::resolve(
+            ClassifierKind::Llm,
+            "anthropic-platform/claude-haiku-4-5",
+            &resolved,
+        )
+        .unwrap();
+        let call = endpoint.call(&Question::seed(), &asked(None, &["plan the cache"]), 0);
+        let names: Vec<&str> = call.headers.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["content-type", "x-api-key", "anthropic-version"]);
+        assert_eq!(call.secret_header, None);
     }
 }

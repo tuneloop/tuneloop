@@ -34,10 +34,34 @@ export interface ModelRow {
   id: string
   modelId: string
   /** What this account calls the model, on a type whose catalog lets the
-   * customer name it (an Azure deployment). Null is the catalog's own id. */
+   * customer name it (an Azure deployment), and on a custom provider. Null is
+   * the model's own id. */
   upstreamId: string | null
   position: number
+  /** A custom provider's model only (docs/custom-providers.md): in place of
+   * the provider's wires. Null on every catalog model. */
+  wires?: Wire[] | null
+  /** A custom provider's model only: advertised with a `[1m]` suffix. */
+  context1m?: boolean
+  /** A custom provider's model only: top-level fields set on every
+   * generation to it, which is how a pin is written. */
+  body?: Record<string, unknown> | null
+  /** A custom provider's model only: its per-million-token USD rates. */
+  rates?: Rates | null
 }
+
+/** Per-million-token USD rates, as the gateway's compiler takes them. */
+export interface Rates {
+  input: number
+  output: number
+  cache_read?: number
+  cache_write_5m?: number
+  cache_write_1h?: number
+}
+
+/** The one provider type the catalog does not hold: a gateway of the
+ * customer's own, whose address, key and model names are all theirs. */
+export const CUSTOM_PROVIDER_TYPE = 'custom'
 
 export interface ProviderRow {
   id: string
@@ -68,6 +92,18 @@ export interface ProviderRow {
   credentialSetBy: string | null
   position: number
   models: ModelRow[]
+  /** A custom provider's alone (docs/custom-providers.md); null, or empty,
+   * on every catalog provider, and absent on rows kept before custom
+   * providers existed. The gateway's root. */
+  baseUrl?: string | null
+  /** The header its key goes in. Null is `Authorization: Bearer`. */
+  authHeader?: string | null
+  /** Fixed headers sent on every request to it. */
+  headers?: Record<string, string> | null
+  /** The wires its models are served on, the first being each one's own. */
+  wires?: Wire[] | null
+  /** Which form filled it in. The control plane's alone; never compiled. */
+  preset?: string | null
 }
 
 /** A hand-written bare alias. The compiler generates the rest. */

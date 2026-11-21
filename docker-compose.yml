@@ -93,6 +93,10 @@ services:
       ROUTER_BIND: 0.0.0.0:4318
       ROUTER_BLOB_DIR: /data/blobs
       ROUTER_SPOOL_DIR: /data/spool
+      # A custom provider here is usually a gateway on this machine or behind
+      # its VPN (http://host.docker.internal:4000). A hosted gateway leaves
+      # this unset: custom providers then reach public https:// addresses only.
+      ROUTER_CUSTOM_PROVIDERS_PRIVATE: allow
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - blobs:/data/blobs
@@ -169,6 +173,9 @@ services:
       ROUTER_BLOB_DIR: /data/blobs
       ROUTER_MIRROR_DIR: /var/lib/mirrors
       TUNELOOP_GATEWAY_URL: http://gateway:4318
+      # As on the gateway: `router labels` asks a custom provider's classifier
+      # from here, held to the same address rule.
+      ROUTER_CUSTOM_PROVIDERS_PRIVATE: allow
     volumes:
       - blobs:/data/blobs
       - mirrors:/var/lib/mirrors
@@ -194,6 +201,7 @@ services:
       <<: [*database, *config-key]
       ROUTER_BLOB_DIR: /data/blobs
       TUNELOOP_GATEWAY_URL: http://gateway:4318
+      ROUTER_CUSTOM_PROVIDERS_PRIVATE: allow
     volumes:
       - blobs:/data/blobs
       - /var/run/docker.sock:/var/run/docker.sock

@@ -33,6 +33,9 @@ pub enum CredentialPlan<'a> {
     /// The same, with an API key sent as `Authorization: Bearer` whatever the
     /// wire. See `Provider::bearer_auth`.
     ProviderBearer(&'a Credential),
+    /// The same, with an API key sent as itself in the named header. See
+    /// `Provider::auth_header`.
+    ProviderHeader(&'a Credential, &'a str),
     /// Forward the caller's own `Authorization` untouched and attach nothing.
     ///
     /// Only `Authorization` is forwarded. `x-api-key` deliberately is not: a
@@ -134,9 +137,34 @@ pub fn upstream_headers(
             apply_credential(&mut out, credential, wire != Wire::AnthropicMessages)
         }
         CredentialPlan::ProviderBearer(credential) => apply_credential(&mut out, credential, true),
+        CredentialPlan::ProviderHeader(Credential::ApiKey(key), name) => {
+            if let (Ok(name), Ok(mut value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(key),
+            ) {
+                value.set_sensitive(true);
+                out.insert(name, value);
+            }
+        }
+        // Only an API key has a header of its own to go in.
+        CredentialPlan::ProviderHeader(..) => {}
         CredentialPlan::ForwardClient => {}
     }
     out
+}
+
+/// A provider's fixed headers, each over any the client sent by that name.
+/// See `Provider::headers`; the compiler has refused a name that would carry
+/// a credential or frame the request.
+pub fn apply_fixed(out: &mut HeaderMap, fixed: &std::collections::BTreeMap<String, String>) {
+    for (name, value) in fixed {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            out.insert(name, value);
+        }
+    }
 }
 
 /// Give a request translated onto Anthropic's wire the version header its

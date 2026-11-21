@@ -83,7 +83,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("connecting to postgres")?;
 
-    let client = client::build();
+    let reach =
+        client::CustomReach::from_env(std::env::var(client::CustomReach::VARIABLE).ok().as_deref())
+            .map_err(anyhow::Error::msg)?;
+    let client = client::build_with(reach);
     let orgs = orgs::Orgs::default();
     let keys = auth::KeySet::default();
 

@@ -17,6 +17,7 @@
  */
 import { z } from 'zod'
 import type { ProviderTypeEntry, Vocabulary } from './validator'
+import { CUSTOM_PROVIDER_TYPE, type Wire } from './rows'
 
 /** A model id, as a list or an alias names it. Namespaced (`provider/model`)
  * in a configuration with typed providers; the validator says so if not. */
@@ -50,8 +51,54 @@ export function providerTypeOf(vocabulary: Vocabulary, id: string): ProviderType
 /** `us-east-1`, `us-gov-west-1`, `ap-southeast-2`: letters, hyphenated words, a number. */
 const AWS_REGION = /^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$/
 
+/** The wires a custom model may be served on: Rust's closed `Wire` set. */
+const WIRES = ['anthropic_messages', 'openai_responses', 'openai_chat_completions'] as const satisfies readonly Wire[]
+
+/** The forms that fill a custom provider in. The control plane's alone. */
+export const CUSTOM_PRESETS = ['litellm', 'openrouter', 'other'] as const
+
+/** Per-million-token USD rates. `input` and `output` are required; the
+ * gateway's compiler fills a cache rate left out. */
+const ratesSchema = z
+  .object({
+    input: z.number().nonnegative(),
+    output: z.number().nonnegative(),
+    cache_read: z.number().nonnegative().optional(),
+    cache_write_5m: z.number().nonnegative().optional(),
+    cache_write_1h: z.number().nonnegative().optional(),
+  })
+  .strict()
+
+/**
+ * What a custom provider's author writes besides its models' ids and names
+ * (docs/custom-providers.md). Shape only: the address rules, the headers a
+ * key may not hide in and the body fields a model may not set are the
+ * gateway compiler's, judged at publish like everything else.
+ */
+function customSchema() {
+  const wire = z.enum(WIRES)
+  return z.object({
+    baseUrl: z.string().trim().min(1, "the gateway's address is required").max(512),
+    authHeader: z.string().trim().max(128).nullable().default(null),
+    headers: z.record(z.string().trim().min(1).max(128), z.string().max(1024)).default({}),
+    wires: z.array(wire).min(1, 'at least one wire the gateway serves its models on'),
+    preset: z.enum(CUSTOM_PRESETS).nullable().default(null),
+    models: z
+      .record(
+        z.string(),
+        z.object({
+          wires: z.array(wire).min(1).nullable().default(null),
+          context1m: z.boolean().default(false),
+          body: z.record(z.string(), z.unknown()).nullable().default(null),
+          rates: ratesSchema.nullable().default(null),
+        }),
+      )
+      .default({}),
+  })
+}
+
 export function providerSchema(vocabulary: Vocabulary) {
-  const types = vocabulary.provider_type.map((t) => t.id)
+  const types = [...vocabulary.provider_type.map((t) => t.id), CUSTOM_PROVIDER_TYPE]
   return z
     .object({
       providerType: z.enum(types as [string, ...string[]]),
@@ -67,8 +114,20 @@ export function providerSchema(vocabulary: Vocabulary) {
       // Catalog id -> this account's name for it. Only on a type that lets the
       // customer name its models; an empty name is no override.
       upstreamIds: z.record(z.string(), z.string().trim().max(200).regex(/^\S*$/, 'a name with no spaces')).default({}),
+      custom: customSchema().nullable().default(null),
     })
     .superRefine((p, ctx) => {
+      if (p.providerType === CUSTOM_PROVIDER_TYPE) {
+        refineCustom(p, ctx)
+        return
+      }
+      if (p.custom) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `a ${p.providerType} provider's address and wires are fixed`,
+          path: ['custom'],
+        })
+      }
       const type = providerTypeOf(vocabulary, p.providerType)!
       if (type.transport === 'bedrock' && !p.region) {
         ctx.addIssue({ code: 'custom', message: 'a Bedrock provider needs a region', path: ['region'] })
@@ -125,10 +184,70 @@ export function providerSchema(vocabulary: Vocabulary) {
     })
     .transform((p) => ({
       ...p,
-      providerKey: p.providerKey ?? p.providerType,
+      // A custom provider is named for the gateway it reaches when nobody
+      // names it: `litellm`, `openrouter`.
+      providerKey:
+        p.providerKey ??
+        (p.providerType === CUSTOM_PROVIDER_TYPE && p.custom?.preset && p.custom.preset !== 'other'
+          ? p.custom.preset
+          : p.providerType),
       upstreamIds: Object.fromEntries(Object.entries(p.upstreamIds).filter(([, name]) => name)),
     }))
 }
+
+/** A custom provider's checks: what is left once nothing is the catalog's. */
+function refineCustom(
+  p: {
+    region: string | null
+    endpoint: string | null
+    models: string[]
+    upstreamIds: Record<string, string>
+    custom: { models: Record<string, unknown> } | null
+  },
+  ctx: z.RefinementCtx,
+) {
+  if (!p.custom) {
+    ctx.addIssue({
+      code: 'custom',
+      message: "a custom provider needs its gateway's address and wires",
+      path: ['custom'],
+    })
+    return
+  }
+  if (p.region) ctx.addIssue({ code: 'custom', message: 'only a Bedrock provider takes a region', path: ['region'] })
+  if (p.endpoint) {
+    ctx.addIssue({ code: 'custom', message: "a custom provider's address is its base URL", path: ['endpoint'] })
+  }
+  const seen = new Set<string>()
+  p.models.forEach((model, index) => {
+    if (/\s/.test(model)) {
+      ctx.addIssue({ code: 'custom', message: 'a model id has no spaces', path: ['models', index] })
+    }
+    if (seen.has(model)) {
+      ctx.addIssue({ code: 'custom', message: `\`${model}\` is listed twice`, path: ['models', index] })
+    }
+    seen.add(model)
+  })
+  for (const model of [...Object.keys(p.upstreamIds), ...Object.keys(p.custom.models)]) {
+    if (!seen.has(model)) {
+      ctx.addIssue({ code: 'custom', message: `\`${model}\` is described but not listed`, path: ['models'] })
+    }
+  }
+}
+
+/**
+ * A custom gateway's model list, asked for from the provider form: its
+ * address and headers as the form holds them, and a key typed in now or, for
+ * a provider already saved, `providerId` to read the one it holds.
+ */
+export const customListSchema = z.object({
+  preset: z.enum(CUSTOM_PRESETS),
+  baseUrl: z.string().trim().min(1, "the gateway's address is required").max(512),
+  authHeader: z.string().trim().max(128).nullable().default(null),
+  headers: z.record(z.string().trim().min(1).max(128), z.string().max(1024)).default({}),
+  apiKey: z.string().trim().max(4096).nullable().default(null),
+  providerId: z.string().trim().max(64).nullable().default(null),
+})
 
 /** `routing.bare_alias_fallback`, on its own because it is not routing's. */
 export const aliasingSchema = z.object({

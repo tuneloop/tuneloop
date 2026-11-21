@@ -1084,7 +1084,7 @@ async fn run_classifier(
 
     let store = Arc::new(Store::connect(database_url).await?);
     let blob_store = Arc::new(open_blobs(blobs).await?);
-    let client = Arc::new(http::Client::new());
+    let client = Arc::new(http::Client::from_env()?);
 
     let published: Vec<(String, i64)> = store
         .org_pointers()

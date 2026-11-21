@@ -357,3 +357,63 @@ describe('routing', () => {
     expect(edited.classifier).not.toHaveProperty('system_prompt')
   })
 })
+
+describe('a custom provider (docs/custom-providers.md)', () => {
+  const custom = provider({
+    providerKey: 'litellm',
+    providerType: 'custom',
+    baseUrl: 'http://host.docker.internal:4000',
+    authHeader: null,
+    headers: { 'x-litellm-include-cost-in-streaming-usage': 'true' },
+    wires: ['anthropic_messages', 'openai_responses'],
+    preset: 'litellm',
+    models: [
+      model('gpt-6-luna', 0),
+      {
+        id: 'mdl_pinned',
+        modelId: 'opus-bedrock',
+        upstreamId: 'bedrock/us.anthropic.claude-opus-4-7',
+        position: 1,
+        wires: ['anthropic_messages'],
+        context1m: true,
+        body: { disable_fallbacks: true },
+        rates: { input: 5, output: 25, cache_read: 0.5 },
+      },
+    ],
+  })
+
+  it('writes what its author wrote, and a model as its id when it says nothing more', () => {
+    expect(compile(rows({ providers: [custom] })).providers).toEqual([
+      {
+        id: 'litellm',
+        type: 'custom',
+        base_url: 'http://host.docker.internal:4000',
+        headers: { 'x-litellm-include-cost-in-streaming-usage': 'true' },
+        wires: ['anthropic_messages', 'openai_responses'],
+        models: [
+          'gpt-6-luna',
+          {
+            id: 'opus-bedrock',
+            upstream_id: 'bedrock/us.anthropic.claude-opus-4-7',
+            wires: ['anthropic_messages'],
+            context_1m: true,
+            body: { disable_fallbacks: true },
+            rates: { input: 5, output: 25, cache_read: 0.5 },
+          },
+        ],
+      },
+    ])
+  })
+
+  it("never writes the preset, which is the form's alone", () => {
+    expect(JSON.stringify(compile(rows({ providers: [custom] })))).not.toContain('preset')
+  })
+
+  it('writes its key header and its credential when it has them', () => {
+    const credential = { kind: 'api_key', key: { nonce: '00', ciphertext: '00' } } as unknown as SealedCredential
+    const [entry] = compile(rows({ providers: [{ ...custom, authHeader: 'x-litellm-api-key', credential }] }))
+      .providers as Array<Record<string, unknown>>
+    expect(entry!.auth_header).toBe('x-litellm-api-key')
+    expect(entry!.credential).toEqual(credential)
+  })
+})

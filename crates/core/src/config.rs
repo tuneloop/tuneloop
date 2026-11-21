@@ -315,6 +315,9 @@ impl OtherWire {
 /// A model entry: either a bare name or glob (`claude-*`), or a mapping that
 /// renames the model on its way upstream. The rename is what carries a
 /// friendly name onto a Bedrock inference-profile id.
+// `Mapped` dwarfs `Bare`, and boxing it would buy nothing: a spec is read once,
+// when a snapshot loads, and the registry copies what a request needs out of it.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum ModelSpec {
@@ -369,6 +372,20 @@ pub enum ModelSpec {
         /// under its upstream id. See [`PriceRef`].
         #[serde(default)]
         price: Option<PriceRef>,
+        /// Top-level fields set on every request to this model, over the
+        /// client's own -- on the body as sent, translated or not.
+        ///
+        /// A custom provider's (docs/custom-providers.md): how a customer's
+        /// gateway is asked to pin a host or skip its own fallbacks, which no
+        /// client sends. OpenRouter's `provider: {order: [anthropic],
+        /// allow_fallbacks: false}`, LiteLLM's `disable_fallbacks: true`.
+        #[serde(default)]
+        body: Option<serde_json::Map<String, serde_json::Value>>,
+        /// This model's rates, written out, for a model no price list carries:
+        /// a custom provider's, whose prices are whatever its gateway charges.
+        /// Wins over `price`.
+        #[serde(default)]
+        rates: Option<crate::pricing::ModelPrice>,
         /// What this model declines to serve. See [`crate::capability`] for the
         /// polarity: absent is permissive, and only an explicit `false`
         /// restricts, so a model entry without these behaves as it always did.
@@ -436,6 +453,22 @@ impl ModelSpec {
         match self {
             ModelSpec::Bare(_) => None,
             ModelSpec::Mapped { price, .. } => price.as_ref(),
+        }
+    }
+
+    /// Fields set on every request to this model. See `ModelSpec::Mapped`.
+    pub fn body(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { body, .. } => body.as_ref(),
+        }
+    }
+
+    /// Rates written on the model itself. See `ModelSpec::Mapped`.
+    pub fn rates(&self) -> Option<crate::pricing::ModelPrice> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { rates, .. } => *rates,
         }
     }
 
@@ -565,6 +598,24 @@ pub struct Provider {
     /// `ANTHROPIC_API_KEY` (`x-api-key`)."
     #[serde(default)]
     pub bearer_auth: bool,
+
+    /// The header an API key is sent in, as the key alone, in place of
+    /// `Authorization: Bearer` or `x-api-key`.
+    ///
+    /// A custom provider's: a company gateway may sit behind something that
+    /// wants its own header (`Ocp-Apim-Subscription-Key`, LiteLLM's
+    /// `x-litellm-api-key`).
+    #[serde(default)]
+    pub auth_header: Option<String>,
+
+    /// Fixed headers sent on every request to this provider, over any the
+    /// client sent under the same name.
+    ///
+    /// A custom provider's, for switches its gateway reads from a header
+    /// (LiteLLM's `x-litellm-include-cost-in-streaming-usage`). Stored as
+    /// written, unsealed: a secret belongs in `credential`.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
 
     /// Serve the rest of this configuration without this provider's
     /// credential, rather than refusing the whole of it.
@@ -963,6 +1014,10 @@ pub struct ResolvedProvider {
     pub refused_betas: Vec<String>,
     /// See `Provider::bearer_auth`.
     pub bearer_auth: bool,
+    /// See `Provider::auth_header`.
+    pub auth_header: Option<String>,
+    /// See `Provider::headers`.
+    pub headers: std::collections::BTreeMap<String, String>,
     /// Resolved: the provider's own list if it named one, else the wire's.
     pub price_list: String,
     pub billing: Billing,
@@ -1097,6 +1152,8 @@ impl Config {
                 strip_path_prefix: provider.strip_path_prefix,
                 refused_betas: provider.refused_betas,
                 bearer_auth: provider.bearer_auth,
+                auth_header: provider.auth_header,
+                headers: provider.headers,
                 price_list: provider
                     .price_list
                     .unwrap_or_else(|| provider.wire.price_list().to_string()),
@@ -1149,8 +1206,11 @@ impl Config {
             return Ok(());
         }
         for model in registry.exact_models() {
-            let (list, key) = model.price_key();
-            if crate::pricing::price_for(list, key).is_none() {
+            // A custom provider's gateway reports what each request cost, so
+            // its models may publish without rates; one with none is left out
+            // of every routing list for want of a rank (`check_servable`).
+            if model.rates().is_none() && !model.is_custom() {
+                let (list, key) = model.price_key();
                 return Err(ConfigError::MissingPrice {
                     provider: model.provider_id.clone(),
                     model: model.gateway_model.clone(),

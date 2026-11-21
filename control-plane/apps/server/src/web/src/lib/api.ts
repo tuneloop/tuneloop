@@ -244,6 +244,39 @@ export interface ModelRow {
   /** This account's name for the model, where the type lets it name one. */
   upstreamId: string | null
   position: number
+  /** A custom provider's model only (docs/custom-providers.md). */
+  wires?: Wire[] | null
+  context1m?: boolean
+  body?: Record<string, unknown> | null
+  rates?: Rates | null
+}
+
+export type Wire = 'anthropic_messages' | 'openai_responses' | 'openai_chat_completions'
+
+/** Per-million-token USD rates. */
+export interface Rates {
+  input: number
+  output: number
+  cache_read?: number
+  cache_write_5m?: number
+  cache_write_1h?: number
+}
+
+/** The forms that fill a custom provider in. */
+export type CustomPreset = 'litellm' | 'openrouter' | 'other'
+
+/** One model a custom gateway's list offered. */
+export interface ListedModel {
+  id: string
+  note: string | null
+  rates: Rates | null
+  context1m: boolean
+}
+
+export interface ModelListing {
+  models: ListedModel[]
+  source: string | null
+  problems: string[]
 }
 
 export interface ProviderRow {
@@ -265,6 +298,12 @@ export interface ProviderRow {
   credentialSetBy: string | null
   position: number
   models: ModelRow[]
+  /** A custom provider's alone; absent or null on every catalog provider. */
+  baseUrl?: string | null
+  authHeader?: string | null
+  headers?: Record<string, string> | null
+  wires?: Wire[] | null
+  preset?: CustomPreset | null
 }
 
 export interface AliasRow {
@@ -435,6 +474,15 @@ export const config = {
   createProvider: (body: unknown) => api.post<{ id: string }>('/api/providers', body),
   updateProvider: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/providers/${id}`, body),
   deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
+  /** A custom gateway's model list, read through the gateway. */
+  listCustomModels: (body: {
+    preset: CustomPreset
+    baseUrl: string
+    authHeader: string | null
+    headers: Record<string, string>
+    apiKey: string | null
+    providerId: string | null
+  }) => api.post<ModelListing>('/api/providers/custom/models', body),
 
   setCredential: (id: string, body: CredentialBody) =>
     api.post<{ credentialSet: true; credentialKind: CredentialKind }>(`/api/providers/${id}/credential`, body),

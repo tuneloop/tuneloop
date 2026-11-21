@@ -171,7 +171,7 @@ async fn label(
     let config = Config::from_json(snapshot.compiled.clone())
         .map_err(|e| anyhow!("its published configuration does not read: {e}"))?;
     let signals = config.signals();
-    let client = Arc::new(http::Client::new());
+    let client = Arc::new(http::Client::from_env()?);
     let worker = match crate::build_worker(&snapshot, config_key, store, &client, blobs) {
         Ok(Some(worker)) => worker,
         Ok(None) => return refused("the organization publishes no classifier"),
