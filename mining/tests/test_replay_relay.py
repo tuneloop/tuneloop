@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import requests
 
-from tuneloop_mining.replay import frames
+from tuneloop_mining.replay import frames, relay_server
 from tuneloop_mining.replay.relay import PipeStream, Relay, RelayError
 
 KEY = "tl_sk_mining"
@@ -53,6 +53,28 @@ def test_a_frame_too_large_is_refused_not_read():
     reader = frames.Reader(limit=16)
     with pytest.raises(frames.FrameError):
         reader.feed(frames.encode({"t": "req"}, b"x" * 64))
+
+
+class ShortWrites:
+    """A raw stdout as a gVisor sandbox's exec gives it: each write takes at most 32 KiB, and says how much."""
+
+    def __init__(self):
+        self.got = bytearray()
+
+    def write(self, data) -> int:
+        n = min(len(data), 32 << 10)
+        self.got += bytes(data[:n])
+        return n
+
+    def flush(self) -> None:
+        pass
+
+
+def test_a_frame_goes_out_whole_when_stdout_takes_it_in_pieces():
+    out = ShortWrites()
+    body = bytes(range(256)) * 1000  # a request past one write, as a session's history soon is
+    relay_server.Server(out).send({"t": "req", "id": 1, "src": "harness"}, body)
+    assert frames.Reader().feed(bytes(out.got)) == [({"t": "req", "id": 1, "src": "harness"}, body)]
 
 
 @pytest.fixture
