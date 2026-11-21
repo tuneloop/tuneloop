@@ -370,19 +370,55 @@ repository anonymously. An organization's own base image in another ECR
 repository needs the first three actions on that one too.
 
 **The gVisor node group**, [`sandboxes-nodegroup.yaml`](sandboxes-nodegroup.yaml):
-one m6i.2xlarge to start, labelled and tainted so that only sandboxes land
-on it, with gVisor installed and registered with containerd before it joins.
-It holds **three sandboxes** (2 CPU and 8 GiB each; a fourth doesn't fit
-beside the node's own pods), so set the organization's "Sandboxes at once" to
-3, or add a node per three more:
-`eksctl scale nodegroup --cluster tuneloop-k8s --region us-east-1 --name sandboxes --nodes 2`.
+m6i.2xlarge nodes, labelled and tainted so that only sandboxes land on them,
+with gVisor installed and registered with containerd before each joins. It
+starts with no nodes; the cluster autoscaler below adds them. A node holds
+**three sandboxes** (2 CPU and 8 GiB each; a fourth doesn't fit beside the
+node's own pods), and the group's `maxSize` of 2 caps it at six at once.
+Keep the organizations' "Sandboxes at once" within that, or raise `maxSize`.
 A sandbox with no room waits 15 minutes, then is handed back to wait again
 ([../k8s/SANDBOXES.md](../k8s/SANDBOXES.md), "Where sandboxes run").
 
 ```bash
 caffeinate -i eksctl create nodegroup -f deploy/aws/sandboxes-nodegroup.yaml
-kubectl get nodes -L tuneloop.dev/sandboxes
 ```
+
+**The cluster autoscaler**, so the group has nodes only while sandboxes
+need them (an idle m6i.2xlarge is about $0.38 an hour). It sizes this group
+alone: the others hold Postgres and mining's volume. Three parts:
+
+- its IAM role and ServiceAccount, [`autoscaler.yaml`](autoscaler.yaml);
+- three tags on the group's Auto Scaling group: one that makes the group the
+  autoscaler's, and the label and taint a node of it would have, which the
+  autoscaler can't see on a group with no nodes. (It can also read them from
+  EKS, but has misread a zero-node group's taints:
+  [kubernetes/autoscaler#6481](https://github.com/kubernetes/autoscaler/issues/6481).)
+  eksctl's `tags` on a managed group go on the group and its instances, not
+  its Auto Scaling group, so they're set here;
+- the chart, at the cluster's minor version,
+  [`autoscaler-values.yaml`](autoscaler-values.yaml).
+
+```bash
+eksctl create iamserviceaccount -f deploy/aws/autoscaler.yaml --approve
+ASG=$(aws eks describe-nodegroup --cluster-name tuneloop-k8s --region us-east-1 --nodegroup-name sandboxes \
+        --query 'nodegroup.resources.autoScalingGroups[0].name' --output text)
+tag() { echo "ResourceId=$ASG,ResourceType=auto-scaling-group,Key=$1,Value=$2,PropagateAtLaunch=false"; }
+aws autoscaling create-or-update-tags --region us-east-1 --tags \
+  "$(tag tuneloop.dev/autoscaled true)" \
+  "$(tag k8s.io/cluster-autoscaler/node-template/label/tuneloop.dev/sandboxes true)" \
+  "$(tag k8s.io/cluster-autoscaler/node-template/taint/tuneloop.dev/sandboxes true:NoSchedule)"
+helm repo add autoscaler https://kubernetes.github.io/autoscaler && helm repo update autoscaler
+helm install cluster-autoscaler autoscaler/cluster-autoscaler --version 9.60.0 \
+  -n kube-system -f deploy/aws/autoscaler-values.yaml
+kubectl rollout status deployment/cluster-autoscaler -n kube-system
+kubectl logs -n kube-system deployment/cluster-autoscaler | grep -i 'registered\|node group'   # the sandbox group only
+```
+
+A sandbox pod waiting for room then shows `TriggeredScaleUp` in its events
+(`kubectl get events -n tuneloop-sandboxes`), and `kubectl get nodes -L
+tuneloop.dev/sandboxes` the node joining. The autoscaler never removes a node
+a sandbox runs on: sandbox pods have no controller, and say
+`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` as well.
 
 **The cluster's overlay** takes the `sandboxes` component and names the
 repository, as [`deploy/clusters/tuneloop-k8s`](../clusters/tuneloop-k8s)

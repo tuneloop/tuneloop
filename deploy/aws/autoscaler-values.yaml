@@ -1,0 +1,29 @@
+# The cluster autoscaler's chart values (deploy/aws/README.md, step 6):
+#
+#   helm install cluster-autoscaler autoscaler/cluster-autoscaler --version 9.60.0 \
+#     -n kube-system -f deploy/aws/autoscaler-values.yaml
+#
+# It sizes the sandbox node group alone: a sandbox that no node has room for
+# adds a node, up to the group's maxSize, and a node that has run no sandbox
+# for 10 minutes goes. The other groups hold Postgres and mining's volume, and
+# stay as eksctl made them.
+fullnameOverride: cluster-autoscaler
+cloudProvider: aws
+awsRegion: us-east-1
+image:
+  tag: v1.37.0 # the cluster's minor version: it simulates the scheduler, and versions apart differ subtly
+autoDiscovery:
+  clusterName: tuneloop-k8s
+  # A group is the autoscaler's only if its Auto Scaling group has every one
+  # of these tags: EKS puts the first two on every managed group's, step 6 the
+  # third on the sandbox group's alone.
+  tags:
+    - k8s.io/cluster-autoscaler/enabled
+    - k8s.io/cluster-autoscaler/tuneloop-k8s
+    - tuneloop.dev/autoscaled
+rbac:
+  serviceAccount:
+    create: false # autoscaler.yaml's, with its IAM role
+    name: cluster-autoscaler
+extraArgs:
+  scale-down-unneeded-time: 10m # the default, stated: how long a node with no sandbox stays

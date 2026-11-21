@@ -9,10 +9,10 @@
 # Sandboxes run untrusted code and whole dependency installs, kept off the
 # nodes the gateway and Postgres serve from.
 #
-# Sized by the organizations' sandbox caps: each sandbox requests 2 CPU and
-# 8 GiB, so an m6i.2xlarge holds three. Nothing scales it by itself; between
-# studies,
-#   eksctl scale nodegroup --cluster tuneloop-k8s --region us-east-1 --name sandboxes --nodes 0
+# Each sandbox requests 2 CPU and 8 GiB, so an m6i.2xlarge holds three. The
+# cluster autoscaler sizes it (step 6): a node when a sandbox has no room, up
+# to maxSize, and none once no sandbox has run for 10 minutes. maxSize is the
+# most it may cost: two nodes, six sandboxes at once.
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 metadata:
@@ -22,7 +22,7 @@ managedNodeGroups:
   - name: sandboxes
     instanceType: m6i.2xlarge
     amiFamily: AmazonLinux2023
-    desiredCapacity: 1
+    desiredCapacity: 0
     minSize: 0
     maxSize: 2
     # Sandbox images are a session's whole checkout and its dependencies,
