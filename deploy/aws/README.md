@@ -427,6 +427,22 @@ kubectl run gvisor-check -n tuneloop-sandboxes --rm -it --restart=Never \
 
 Its first line is gVisor's own (`Starting gVisor...`), not Linux's.
 
+**What the policies do, as measured on 2026-11-20** (pods under gVisor on
+the sandbox node, our base image, the harness image mounted):
+
+- A pod labelled `none` reaches nothing, and one labelled `egress` reaches
+  the internet and DNS, but not the metadata service or the gateway's,
+  Redis's or Postgres's Services. The harnesses all run from the read-only
+  harness mount.
+- **A new pod is open at first**, until the CNI applies its policies: about
+  1 s under runc and under 3 s under gVisor, probed every few seconds. The
+  first sandbox pods on a newly made node were still open 8 s in. That is
+  the default ("standard") mode's trade: strict mode would close the window,
+  but shuts every pod in the cluster that no policy allows.
+- **A pod's own node is always reachable**, as Kubernetes NetworkPolicy
+  allows by design: the kubelet answered on port 10250. It needs
+  credentials, and sandbox pods have none (no ServiceAccount token).
+
 **In the control plane**, an organization's owner picks Kubernetes in the
 Sandbox panel on the Session Replay tab; Modal stays on offer beside it.
 
