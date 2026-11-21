@@ -271,6 +271,15 @@ deploy/deploy.sh --cluster tuneloop-k8s
 It finds the kubectl context by the cluster's API endpoint, whatever the
 current context is, and names it in every call.
 
+**If the build fails** on a small machine (on a Mac with 8 GB, the router's
+compile under amd64 emulation is killed: `cc` exits 4 in `aws-lc-sys`),
+deploy images already in ECR, built from an earlier commit whose code is the
+same, with this commit's manifests; it skips the tests:
+
+```bash
+deploy/deploy.sh --cluster tuneloop-k8s --images <commit>
+```
+
 **The hosts' records.** The Ingresses now have their ALB, one for both:
 
 ```bash
@@ -363,6 +372,12 @@ repository needs the first three actions on that one too.
 **The gVisor node group**, [`sandboxes-nodegroup.yaml`](sandboxes-nodegroup.yaml):
 one m6i.2xlarge to start, labelled and tainted so that only sandboxes land
 on it, with gVisor installed and registered with containerd before it joins.
+It holds **three sandboxes** (2 CPU and 8 GiB each; a fourth doesn't fit
+beside the node's own pods), so set the organization's "Sandboxes at once" to
+3, or add a node per three more:
+`eksctl scale nodegroup --cluster tuneloop-k8s --region us-east-1 --name sandboxes --nodes 2`.
+A sandbox with no room waits 15 minutes, then is handed back to wait again
+([../k8s/SANDBOXES.md](../k8s/SANDBOXES.md), "Where sandboxes run").
 
 ```bash
 caffeinate -i eksctl create nodegroup -f deploy/aws/sandboxes-nodegroup.yaml

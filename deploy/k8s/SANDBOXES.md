@@ -138,3 +138,13 @@ neighbour must not be the gateway. The RuntimeClass's node selector and the
 taint enforce it both ways. Size the group by the organizations' concurrent
 sandbox caps times `Limits` (2 CPU and 8 GiB each by default, requested and
 limited alike).
+
+A node holds fewer than its size suggests: an m6i.2xlarge (8 vCPU, 32 GiB)
+has 7.9 CPU and 29.8 GiB allocatable, less its own pods (the CNI, kube-proxy,
+the EBS driver: 0.2 CPU), so three sandboxes, not four. Keep the sum of the
+organizations' "Sandboxes at once" (the Sandbox panel; 4 by default for
+Kubernetes) within what the group holds. A sandbox no node has room for stays
+Pending; after `start_timeout` (15 minutes) its pod is deleted and its work
+handed back to wait for room, its attempt not spent. Without a cluster
+autoscaler the group stays at its desired size, so that wait lasts until a
+running sandbox ends.
