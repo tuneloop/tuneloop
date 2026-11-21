@@ -351,6 +351,8 @@ def test_pod_is_isolated_and_limited(cluster, ours, base):
                 "tuneloop.dev/sandbox-network": "none",
                 "app.kubernetes.io/managed-by": "tuneloop-mining",
             },
+            # A node running a sandbox is not the cluster autoscaler's to take away.
+            "annotations": {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false"},
         },
         "spec": {
             "runtimeClassName": "gvisor",

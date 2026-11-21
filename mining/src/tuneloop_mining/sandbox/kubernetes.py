@@ -9,7 +9,10 @@ A sandbox is a Pod idling in `sleep infinity`, in the sandbox namespace:
     even if nobody deletes it;
   - requests and limits both from `Limits`;
   - labelled `tuneloop.dev/sandbox-network: none|egress`, which is what the
-    namespace's NetworkPolicies select on. The label is the network.
+    namespace's NetworkPolicies select on. The label is the network;
+  - annotated `safe-to-evict: "false"`: a cluster autoscaler never takes
+    away a node a sandbox runs on. A pod no controller owns holds its node
+    anyway; the annotation says so outright.
 
 Commands go over the exec stream, under `timeout` (deadline.py). Files go in
 and out as base64 text, and in pieces: each exec moves at most `chunk_size`
@@ -201,6 +204,7 @@ class KubernetesProvider:
                     NETWORK_LABEL: "egress" if network else "none",
                     "app.kubernetes.io/managed-by": "tuneloop-mining",
                 },
+                "annotations": {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false"},
             },
             "spec": spec,
         }
