@@ -23,7 +23,7 @@ from kubernetes.client import ApiException
 
 from test_sandbox_fakes import FakeRegistry, docker_answers, layer_files, push_image, tar_of
 from tuneloop_mining.replay import relay
-from tuneloop_mining.sandbox.base import KIND, Exec, Limits, SandboxError
+from tuneloop_mining.sandbox.base import KIND, Exec, Limits, SandboxError, SandboxUnavailable
 from tuneloop_mining.sandbox.kubernetes import CAPTURE, KubernetesProvider
 from tuneloop_mining.sandbox.registry import Registry, Snapshots
 
@@ -183,6 +183,7 @@ class FakeCluster:
         self.pods, self.deleted, self.execs, self.captures, self.streams = {}, [], [], [], []
         self.phases = ["Pending", "Running"]
         self.waiting = None
+        self.unschedulable = None  # the scheduler's message, for a pod no node has room for
         self.forbidden = False
         self.broken = False
         self.layer_tar, self.gone = tar_of({}), b""
@@ -205,6 +206,10 @@ class FakeCluster:
                     "restartCount": 0,
                     "state": {"waiting": {"reason": self.waiting, "message": "pull access denied"}},
                 }
+            ]
+        if self.unschedulable:
+            status["conditions"] = [
+                {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": self.unschedulable}
             ]
         return client.V1Pod.model_validate({"metadata": {"name": name}, "status": status})
 
@@ -362,24 +367,38 @@ def test_a_pod_that_cannot_start_is_deleted(cluster, ours, base):
     assert cluster.pods == {} and len(cluster.deleted) == 1
 
 
-def test_a_pod_that_never_runs_times_out(cluster, ours, base):
-    cluster.phases = ["Pending"]
+def timed(cluster, ours, start_timeout):
+    """A provider on a clock its sleeps move."""
     now = [0.0]
 
     def sleep(s):
         now[0] += s
 
-    provider = KubernetesProvider(
+    return KubernetesProvider(
         snapshots=Snapshots(f"{ours.host}/snaps", Registry()),
         api=cluster,
         connect=cluster.connect,
         scratch=cluster.scratch,
         sleep=sleep,
         clock=lambda: now[0],
-        start_timeout=30,
+        start_timeout=start_timeout,
     )
-    with pytest.raises(SandboxError, match="not running after 30s"):
-        provider.start(base)
+
+
+def test_a_pod_that_never_runs_times_out(cluster, ours, base):
+    cluster.phases = ["Pending"]
+    with pytest.raises(SandboxError, match="not running after 30s") as e:
+        timed(cluster, ours, 30).start(base)
+    assert not isinstance(e.value, SandboxUnavailable)
+    assert cluster.pods == {}
+
+
+def test_a_pod_no_node_has_room_for_is_unavailable(cluster, ours, base):
+    """A full cluster is no failure of the work's: it is handed back to wait for room, its attempt not spent."""
+    cluster.phases = ["Pending"]
+    cluster.unschedulable = "0/4 nodes are available: 1 Insufficient cpu, 1 Insufficient memory."
+    with pytest.raises(SandboxUnavailable, match="no node had room for it within 30s: 0/4 nodes are available: 1 Insuf"):
+        timed(cluster, ours, 30).start(base)
     assert cluster.pods == {}
 
 

@@ -62,7 +62,7 @@ from importlib import resources
 from typing import Any, BinaryIO
 
 from . import deadline
-from .base import KIND, Exec, Limits, SandboxError
+from .base import KIND, Exec, Limits, SandboxError, SandboxUnavailable
 from .layer import build_layer, parse_listing
 from .registry import Snapshots
 
@@ -250,7 +250,15 @@ class KubernetesProvider:
                 if waiting and waiting.reason in WAITING_FAILED:
                     raise SandboxError(f"pod {name}: {waiting.reason}: {waiting.message}")
             if self._clock() >= give_up:
-                why = "; ".join(f"{c.reason}: {c.message}" for c in status.conditions or [] if c.status != "True")
+                conditions = status.conditions or []
+                for c in conditions:
+                    if c.type == "PodScheduled" and c.status == "False" and c.reason == "Unschedulable":
+                        # The cluster is full (or has no node for sandboxes): nothing the work did. It is handed back
+                        # without spending an attempt, to try again once a sandbox ends or a node is added.
+                        raise SandboxUnavailable(
+                            f"pod {name}: no node had room for it within {self.start_timeout}s: {c.message}"
+                        )
+                why = "; ".join(f"{c.reason}: {c.message}" for c in conditions if c.status != "True")
                 raise SandboxError(f"pod {name} not running after {self.start_timeout}s ({status.phase}) {why}".strip())
             self._sleep(1)
 
