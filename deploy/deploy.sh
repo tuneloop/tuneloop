@@ -178,8 +178,10 @@ printf '   rendered  %s\n' "$RENDERED"
 PENDING=$(ls migrations/*.sql | xargs -n1 basename | sed 's/\.sql$//')
 printf '   migrations in this image: %s\n' "$(echo "$PENDING" | tr '\n' ' ')"
 
-# Not with --images: none of this commit's code ships.
-if ! $DRY_RUN && [ -z "$IMAGES" ]; then
+# The Rust tests, for the router this deploy builds: not with --images, when
+# none of this commit's code ships, nor --only mining, replay or control-plane,
+# which ship no Rust.
+if ! $DRY_RUN && [ -z "$IMAGES" ] && do_gateway; then
   say "tests"
   # `cargo test --workspace` prints one summary per target, and the last of
   # them is the doc-tests run, which has no tests -- so a `tail` of the output
