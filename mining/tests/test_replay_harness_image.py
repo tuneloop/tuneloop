@@ -151,6 +151,16 @@ def test_the_image_says_how_it_is_made_and_when(conn):  # noqa: F811
 
 
 @db_only
+def test_a_kubernetes_organization_pulls_the_published_image(conn):  # noqa: F811
+    """Into its snapshot repository, by digest (`KubernetesProvider.pull`): there's no image builder in the
+    cluster, so this is how it has one."""
+    p = Provider(fail_pull=None)
+    p.name = "kubernetes"
+    assert harness_image.ensure(conn, p, "o1") == ("ok", "sha256:pulled-1")
+    assert p.pulls == [harness_image.published()] and p.builds == []
+
+
+@db_only
 def test_a_modal_organization_builds_without_a_pull(conn):  # noqa: F811
     """Whether Modal mounts an image from a registry is unchecked (AL-288)."""
     p = Provider(fail_pull=None)
@@ -208,16 +218,22 @@ def test_a_study_that_starts_has_its_harness_image_built_before_any_run_needs_it
     conn.execute("update studies set status = 'running' where org_id = 'o4'")
     org(conn, "o5")
     study(conn, "o5")
-    conn.execute("update org_sandbox set provider = 'kubernetes' where org_id = 'o5'")  # can't build one
-    p = Provider()
+    conn.execute("update org_sandbox set provider = 'kubernetes' where org_id = 'o5'")  # pulls it, as Docker does
+    p, k = Provider(), Provider(fail_pull=None)
+    k.name = "kubernetes"
     seen = []
 
     def provider_of(setup):
         seen.append(setup.org_id)
-        return p
+        return k if setup.provider == "kubernetes" else p
 
-    assert harness_image.prebuild(conn, provider_of) == ["harness image o1 docker: ok", "harness image o4 docker: ok"]
-    assert seen == ["o1", "o4"] and [labels["tuneloop.dev/org"] for _, _, labels in p.builds] == ["o1", "o4"]
+    assert harness_image.prebuild(conn, provider_of) == [
+        "harness image o1 docker: ok",
+        "harness image o4 docker: ok",
+        "harness image o5 kubernetes: ok",
+    ]
+    assert seen == ["o1", "o4", "o5"] and [labels["tuneloop.dev/org"] for _, _, labels in p.builds] == ["o1", "o4"]
+    assert k.pulls == [harness_image.published()] and k.builds == []
     assert harness_image.prebuild(conn, provider_of) == [], "built once"
 
 

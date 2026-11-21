@@ -1555,7 +1555,7 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.35" },
     { name = "cryptography", specifier = ">=43" },
     { name = "docker", specifier = ">=7.1" },
-    { name = "kubernetes", specifier = ">=31" },
+    { name = "kubernetes", specifier = ">=37" },
     { name = "modal", specifier = ">=1.5" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "requests", specifier = ">=2.32" },

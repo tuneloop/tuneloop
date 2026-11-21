@@ -51,6 +51,7 @@ export function EntriesEditor({
           <MultiSelect
             all="Pick models"
             noun="models"
+            search="Search models"
             options={models}
             value={entry.candidates}
             onChange={(candidates) => setEntry(i, { ...entry, candidates })}

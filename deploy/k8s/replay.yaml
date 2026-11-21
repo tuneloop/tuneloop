@@ -8,8 +8,8 @@
 # calls come back through a relay over the provider's own exec stream to this
 # pod, which sends them to the gateway on the organization's Mining key and to
 # the cell's environment agent. So this pod needs the gateway's Service and
-# the sandbox provider's API, and the sandbox needs neither. Modal or Docker
-# sandboxes: Kubernetes ones have no stream yet.
+# the sandbox provider's API, and the sandbox needs neither: Modal's, the
+# Docker host's, or this cluster's API server for Kubernetes sandboxes.
 #
 # Built with mining and rolled by deploy.sh after the gateway, whose
 # migration 043 makes its tables and whose model listing carries each model's
