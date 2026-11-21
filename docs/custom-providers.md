@@ -258,13 +258,20 @@ gateway lets a tenant point it at our own network. So, by default:
   it; either refusal is a 403 naming the setting below.
 - A custom address is not prewarmed at boot.
 - The control plane's model-list call is the same exposure and gets the same
-  rule.
+  rule, and so does a custom provider named as the classifier: the gateway's
+  live classifier and the CLI's (`router labels`, `router classify`) send its
+  calls on a pool held to the rule. The rule itself is one module,
+  `tuneloop_core::reach`, which each client's resolver reads.
+- A classifier call is sent as the provider's requests are: its key in its
+  `auth_header`, its fixed `headers`, its model's `body` fields, and no key
+  at all when it has none.
 
 Most company gateways sit behind a VPN the hosted gateway can't reach anyway.
 The local stack can, so `docker-compose.yml` sets
 `ROUTER_CUSTOM_PROVIDERS_PRIVATE=allow` on the gateway, which lifts both rules:
 `http://` and private addresses allowed, e.g.
 `http://host.docker.internal:4000` for a LiteLLM on the developer's machine.
+Compose sets it on `mining` and `replay` too, where `router labels` runs.
 It belongs to the deployment, not to an organization, and any other value
 stops the gateway at boot.
 

@@ -275,7 +275,14 @@ impl<B: BlobStore> Worker<B> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let call = self.endpoint.call(&self.question, context, now);
-        let response = match self.client.post(&call).await {
+        // A custom provider's address is its author's, held to the rule the
+        // gateway holds its requests to.
+        let sent = if self.resolved.is_custom() {
+            self.client.post_custom(&call).await
+        } else {
+            self.client.post(&call).await
+        };
+        let response = match sent {
             Ok(response) => response,
             Err(error) => return Outcome::Upstream(error.to_string()),
         };
@@ -734,6 +741,16 @@ mod tests {
         count: usize,
         answers: Vec<serde_json::Value>,
     ) -> (Arc<Store>, Worker<LocalFs>, Arc<AtomicUsize>) {
+        opened_as_with(opener, count, answers, |_| {}).await
+    }
+
+    /// [`opened_as`], with the classifier's resolution edited first.
+    async fn opened_as_with(
+        opener: serde_json::Value,
+        count: usize,
+        answers: Vec<serde_json::Value>,
+        edit: impl FnOnce(&mut Resolved),
+    ) -> (Arc<Store>, Worker<LocalFs>, Arc<AtomicUsize>) {
         let store = store().await;
         let dir = std::env::temp_dir().join(format!(
             "tuneloop-recheck-{}-{:x}",
@@ -745,12 +762,14 @@ mod tests {
         ));
         let blobs = Arc::new(LocalFs::open(dir).unwrap());
         let (port, calls) = classifier(answers).await;
+        let mut resolution = resolved(port);
+        edit(&mut resolution);
         let worker = Worker::new(
             "org_alpha".to_string(),
             store.clone(),
             blobs.clone(),
             Arc::new(crate::http::Client::new()),
-            resolved(port),
+            resolution,
             classify::ClassifierKind::Llm,
             "anthropic/claude-haiku-4-5".to_string(),
             Question::seed(),
@@ -791,6 +810,31 @@ mod tests {
             .await
             .unwrap()
             .get(0)
+    }
+
+    /// A custom provider named as the classifier is held to the address rule
+    /// here too: `router labels` on a hosted deployment refuses its private
+    /// address before anything is sent (review on PR #238).
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_custom_classifier_on_a_private_address_is_never_asked() {
+        let opener = serde_json::json!({"task_type": "not-enough-data", "complexity": "routine"});
+        let answer = serde_json::json!({"task_type": "coding:review", "complexity": "substantial"});
+        let (store, worker, calls) = opened_as_with(opener, 5, vec![answer], |r| {
+            r.provider_type = Some(tuneloop_core::catalog::ProviderType::Custom);
+        })
+        .await;
+        worker
+            .recheck(
+                &["s1".to_string()],
+                &every_signal(),
+                &Default::default(),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing was sent");
+        assert_eq!(status_of(&store, "c2").await.as_deref(), Some("upstream"));
     }
 
     /// The second continuation is the first re-run, and it resolves the turn:

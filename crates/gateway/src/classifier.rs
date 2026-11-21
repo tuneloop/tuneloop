@@ -449,10 +449,12 @@ impl Classifier {
             let mut value = http::HeaderValue::from_str(value).map_err(|_| {
                 anyhow::anyhow!("the classifier's `{name}` is not a valid header value")
             })?;
-            if matches!(*name, "authorization" | "x-api-key") {
+            if matches!(name.as_str(), "authorization" | "x-api-key")
+                || call.secret_header.as_deref() == Some(name.as_str())
+            {
                 value.set_sensitive(true);
             }
-            request = request.header(*name, value);
+            request = request.header(name.as_str(), value);
         }
         let request = request.body(http_body_util::Full::new(bytes::Bytes::from(call.body)))?;
 
@@ -611,7 +613,7 @@ mod tests {
         let header = |name: &str| {
             call.headers
                 .iter()
-                .find(|(key, _)| *key == name)
+                .find(|(key, _)| key == name)
                 .map(|(_, value)| value.as_str())
         };
         assert_eq!(header("authorization"), Some("Bearer meta-key"));
@@ -668,7 +670,7 @@ mod tests {
         let authorization = call
             .headers
             .iter()
-            .find(|(name, _)| *name == "authorization")
+            .find(|(name, _)| name == "authorization")
             .map(|(_, value)| value.as_str())
             .unwrap();
         assert!(
@@ -679,7 +681,7 @@ mod tests {
             authorization.contains("/bedrock/aws4_request"),
             "{authorization}"
         );
-        assert!(call.headers.iter().any(|(name, _)| *name == "x-amz-date"));
+        assert!(call.headers.iter().any(|(name, _)| name == "x-amz-date"));
     }
 
     /// A body turn detection called a turn start and the extractor found no ask

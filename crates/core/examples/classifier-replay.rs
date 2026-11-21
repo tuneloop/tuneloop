@@ -152,7 +152,10 @@ fn main() {
                     let headers: serde_json::Map<String, Value> = call
                         .headers
                         .iter()
-                        .filter(|(name, _)| !matches!(*name, "authorization" | "x-api-key"))
+                        .filter(|(name, _)| {
+                            !matches!(name.as_str(), "authorization" | "x-api-key")
+                                && call.secret_header.as_deref() != Some(name.as_str())
+                        })
                         .map(|(name, value)| (name.to_string(), json!(value)))
                         .collect();
                     let body: Value = serde_json::from_slice(&call.body).expect("a JSON body");

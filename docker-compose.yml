@@ -173,6 +173,9 @@ services:
       ROUTER_BLOB_DIR: /data/blobs
       ROUTER_MIRROR_DIR: /var/lib/mirrors
       TUNELOOP_GATEWAY_URL: http://gateway:4318
+      # As on the gateway: `router labels` asks a custom provider's classifier
+      # from here, held to the same address rule.
+      ROUTER_CUSTOM_PROVIDERS_PRIVATE: allow
     volumes:
       - blobs:/data/blobs
       - mirrors:/var/lib/mirrors
@@ -198,6 +201,7 @@ services:
       <<: [*database, *config-key]
       ROUTER_BLOB_DIR: /data/blobs
       TUNELOOP_GATEWAY_URL: http://gateway:4318
+      ROUTER_CUSTOM_PROVIDERS_PRIVATE: allow
     volumes:
       - blobs:/data/blobs
       - /var/run/docker.sock:/var/run/docker.sock
