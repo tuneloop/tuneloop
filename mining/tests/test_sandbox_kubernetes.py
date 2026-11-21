@@ -10,7 +10,7 @@ The registry is test_sandbox_fakes' HTTP fake.
 import io
 import json
 import os
-import select
+import socket
 import subprocess
 import sys
 import tarfile
@@ -18,8 +18,11 @@ import threading
 import time
 
 import pytest
+import websocket
 from kubernetes import client
 from kubernetes.client import ApiException
+from kubernetes.stream.ws_client import WSClient
+from websocket import ABNF, WebSocketException
 
 from test_sandbox_fakes import FakeRegistry, docker_answers, layer_files, push_image, tar_of
 from tuneloop_mining.replay import relay
@@ -86,24 +89,124 @@ class FakeWS:
         self.open = False
 
 
-class FakeExecStream:
-    """WSClient in binary mode with stdin, over a real process's pipes: what `stream` holds open. It keeps the
+class FakeExecStream(WSClient):
+    """The client's own WSClient in binary mode with stdin, over a socket pair, with a fake kubelet at the far end
+    (`Kubelet`): what `stream` holds open. Every frame is a real websocket frame, written and read by
+    websocket-client, so what the provider does with the client is what it does against a cluster. It keeps the
     client's copy of everything printed (`_all`, which `capture_all` turns off and `stream()` never passes), and
-    notes the thread of every call."""
-
-    subprotocol = "v5.channel.k8s.io"  # whose CLOSE frame ends stdin
+    notes the thread of every call on the websocket."""
 
     def __init__(self, argv):
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        near, far = socket.socketpair()
+        # Deep buffers, as a network path's are: frames wait for the reader rather than the reader for them.
+        for end in (near, far):
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        self.threads: set[int] = set()
+        self.sent: list[int] = []  # the size of each stdin frame that reached the command
+        self.sock = NearEnd(near, self.threads)
         self.kept = io.BytesIO()
         self._all = self.kept
-        self.channels, self.threads, self.sent = {}, set(), []
-        self.open, self.fail = True, None
-        # What is sent reaches the command as the network carries it: buffered, so a send returns before the
-        # command has read it (a pipe written directly would block the sender on the command's full stdout).
+        self._connected, self._channels, self._closed_channels, self._returncode = True, {}, set(), None
+        self.subprotocol, self.binary, self.newline = "v5.channel.k8s.io", True, b"\n"
+        self.kubelet = Kubelet(argv, far, self.sent)
+
+    def drop(self):
+        """The connection lost, as a network loses it: no close frame."""
+        self.kubelet.hang_up()
+
+
+class NearEnd(websocket.WebSocket):
+    """The client's end of the socket pair, noting the thread of every call."""
+
+    def __init__(self, sock, threads):
+        super().__init__()
+        self.sock, self.connected, self._threads = sock, True, threads
+
+    def send(self, payload, opcode=ABNF.OPCODE_TEXT):
+        self._threads.add(threading.get_ident())
+        return super().send(payload, opcode)
+
+    def recv_data_frame(self, control_frame=False):
+        self._threads.add(threading.get_ident())
+        return super().recv_data_frame(control_frame)
+
+    def close(self, *args, **kwargs):
+        self._threads.add(threading.get_ident())
+        super().close(*args, **kwargs)
+
+
+class Kubelet:
+    """The far end of a FakeExecStream: runs argv on this machine. Its stdout and stderr go back in frames of
+    32 KiB, the kubelet's, as fast as the socket takes them; then its exit status and a close frame. Stdin comes
+    from the frames sent, through a buffer of its own, as the network's: a command blocked on its full stdout
+    doesn't block the sender."""
+
+    CHUNK = 32 << 10
+
+    def __init__(self, argv, sock, sent):
+        self.raw = sock  # websocket-client lets go of its socket once the connection ends
+        self.ws = websocket.WebSocket()
+        self.ws.sock, self.ws.connected = sock, True
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.sent = sent
         self._wire: list = []
         self._wired = threading.Condition()
+        outs = [
+            threading.Thread(target=self._out, args=(c, f), daemon=True)
+            for c, f in ((1, self.proc.stdout), (2, self.proc.stderr))
+        ]
+        for t in outs:
+            t.start()
+        threading.Thread(target=self._exit, args=(outs,), daemon=True).start()
+        threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._feed, daemon=True).start()
+
+    def _send(self, data: bytes) -> None:
+        self.ws.send_frame(ABNF(1, 0, 0, 0, ABNF.OPCODE_BINARY, 0, data))  # unmasked, as a server's are
+
+    def _out(self, channel, pipe):
+        try:
+            while data := os.read(pipe.fileno(), self.CHUNK):
+                self._send(bytes([channel]) + data)
+        except (OSError, WebSocketException):
+            pass  # the connection went
+
+    def _exit(self, outs):
+        for t in outs:
+            t.join()
+        code = self.proc.wait()
+        if code == 0:
+            status = {"status": "Success"}
+        else:
+            status = {"status": "Failure", "details": {"causes": [{"reason": "ExitCode", "message": str(code)}]}}
+        try:
+            self._send(b"\x03" + json.dumps(status).encode())
+            self.ws.send_close()
+        except (OSError, WebSocketException):
+            pass
+
+    def _read(self):
+        try:
+            while True:
+                op, frame = self.ws.recv_data_frame(True)  # answers the client's close frame with its own
+                if op == ABNF.OPCODE_CLOSE:
+                    break
+                channel, data = frame.data[0], frame.data[1:]
+                if channel == 0:
+                    self.sent.append(len(data))
+                    self._put(data)
+                elif channel == 255 and data == b"\x00":  # the v5 protocol's CLOSE of stdin
+                    self._put(None)
+        except (OSError, WebSocketException):
+            pass
+        finally:
+            self.hang_up()
+
+    def _put(self, data):
+        with self._wired:
+            self._wire.append(data)
+            self._wired.notify()
 
     def _feed(self):
         while True:
@@ -120,61 +223,13 @@ class FakeExecStream:
             except (BrokenPipeError, ValueError):
                 return
 
-    def _put(self, data):
-        with self._wired:
-            self._wire.append(data)
-            self._wired.notify()
-
-    def _call(self):
-        self.threads.add(threading.get_ident())
-        if self.fail:
-            raise self.fail
-
-    def write_stdin(self, data):
-        self._call()
-        assert isinstance(data, bytes), "binary mode: bytes go out as binary frames"
-        self.sent.append(len(data))
-        self._put(data)
-
-    def close_channel(self, channel):
-        self._call()
-        assert channel == 0
-        self._put(None)
-
-    def update(self, timeout=0):
-        self._call()
-        pipes = [f for f in (self.proc.stdout, self.proc.stderr) if not f.closed]
-        if not pipes:
-            self.open = False
-            return
-        ready, _, _ = select.select(pipes, [], [], timeout)
-        for f in ready:
-            data = os.read(f.fileno(), 65536)
-            if not data:
-                f.close()
-                continue
-            channel = 1 if f is self.proc.stdout else 2
-            self.channels[channel] = self.channels.get(channel, b"") + data
-            self._all.write(data)
-
-    def is_open(self):
-        self._call()
-        return self.open
-
-    def read_stdout(self, timeout=None):
-        self._call()
-        return self.channels.pop(1, b"")
-
-    def read_stderr(self, timeout=None):
-        self._call()
-        return self.channels.pop(2, b"")
-
-    def close(self):
-        self.threads.add(threading.get_ident())
-        self.open = False
+    def hang_up(self):
         if self.proc.poll() is None:
             self.proc.kill()
-        self.proc.wait()
+        try:
+            self.raw.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 class FakeCluster:
@@ -565,6 +620,34 @@ def test_a_large_send_goes_in_frames_of_a_bounded_size(cluster, ours, base):
     s.close()
 
 
+def test_a_long_fast_output_comes_through_as_fast_as_it_is_read(cluster, ours, base):
+    """A snapshot's tar is gigabytes, sent as fast as the kubelet's 32 KiB frames go. Reading them must cost the
+    same per frame however many came before: 512 MiB out of a sandbox once held the pump for minutes."""
+    sb = make(cluster, ours).start(base)
+    s = sb.stream(["head", "-c", str(128 << 20), "/dev/zero"])
+    got = []
+
+    def read():
+        got.append(sum(len(c) for c in s.chunks()))
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(30)
+    assert got == [128 << 20]
+
+
+def test_a_reader_that_falls_behind_holds_the_command_back(cluster, ours, base, tmp_path):
+    """A replay worker holds a few GiB at most: a snapshot's tar waits in the sandbox for a reader that is behind,
+    not in the worker's memory."""
+    sb = make(cluster, ours).start(base)
+    wrote = tmp_path / "wrote"
+    s = sb.stream(["sh", "-c", f"head -c {64 << 20} /dev/zero && touch {wrote}"])
+    time.sleep(2)
+    assert not wrote.exists(), "the command could write all of it with nobody reading"
+    assert sum(len(c) for c in s.chunks()) == 64 << 20
+    assert wrote.exists()
+
+
 def test_a_stream_drops_its_stderr_and_keeps_no_copy_of_what_it_carried(cluster, ours, base):
     """Hours of a relay's traffic, hundreds of MB, would otherwise sit in the client's buffers: its stderr unread,
     and its copy of everything."""
@@ -576,7 +659,7 @@ def test_a_stream_drops_its_stderr_and_keeps_no_copy_of_what_it_carried(cluster,
     list(s.chunks())
     ws = cluster.streams[0]
     assert ws.kept.getvalue() == b"", "the client's copy of everything is turned off"
-    assert 2 not in ws.channels, "stderr is read away, not kept"
+    assert 2 not in ws._channels, "stderr is read away, not kept"
 
 
 def test_one_thread_drives_the_websocket_whoever_sends(cluster, ours, base):
@@ -598,11 +681,9 @@ def test_one_thread_drives_the_websocket_whoever_sends(cluster, ours, base):
 
 def test_a_broken_stream_is_an_os_error_to_its_reader_and_its_senders(cluster, ours, base):
     """What the relay counts as its stream breaking (`Relay._read`, `_beat`), so the cell says why it ended."""
-    from websocket import WebSocketConnectionClosedException
-
     sb = make(cluster, ours).start(base)
     s = sb.stream(["cat"])
-    cluster.streams[0].fail = WebSocketConnectionClosedException("Connection to remote host was lost.")
+    cluster.streams[0].drop()
     with pytest.raises(OSError, match="lost"):
         list(s.chunks())
     with pytest.raises(OSError):
@@ -615,7 +696,7 @@ def test_closing_the_sandbox_ends_its_streams(cluster, ours, base):
     s = sb.stream(["cat"])
     sb.close()
     assert b"".join(s.chunks()) == b""
-    assert not cluster.streams[0].open
+    assert not cluster.streams[0].is_open()
 
 
 def test_the_relay_works_over_a_kubernetes_stream(cluster, ours, base):

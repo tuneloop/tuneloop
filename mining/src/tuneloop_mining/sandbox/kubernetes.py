@@ -53,6 +53,8 @@ import os
 import posixpath
 import queue
 import secrets
+import select
+import ssl
 import tarfile
 import tempfile
 import threading
@@ -72,6 +74,8 @@ NETWORK_LABEL = "tuneloop.dev/sandbox-network"
 SCRATCH = "/.tuneloop"  # the provider's own files in the pod; capture.sh leaves it out
 FRAME = 256 << 10  # characters per stdin frame; bytes, for a held-open stream
 PUMP_WAIT = 0.02  # how long a stream's pump waits for output before it looks for more to send
+READ_FRAMES = 64  # frames a stream's pump reads before it looks again: 2 MiB, at the kubelet's 32 KiB a frame
+QUEUED = 512  # frames read and not yet taken; the pump waits for the reader past it: 16 MiB at 32 KiB
 TRANSFER_TIMEOUT = 600  # one piece of a file, in or out
 CAPTURE_TIMEOUT = 3600  # listing and tarring a whole root filesystem
 GRACE = 60  # beyond a command's own deadline, for the stream to close
@@ -441,17 +445,6 @@ class KubernetesSandbox:
         return Exec(code, "".join(out), "".join(err))
 
 
-class _Discard:
-    """In place of the client's copy of everything an exec prints (`WSClient._all`), which `stream()` keeps with no
-    way to turn it off: a relay held open for hours would grow it by hundreds of MB."""
-
-    def write(self, data) -> None:
-        pass
-
-    def getvalue(self) -> bytes:
-        return b""
-
-
 _CLOSE, _ABORT = object(), object()
 
 
@@ -460,7 +453,15 @@ class KubernetesStream:
     websocket: the client is built to be driven from one thread, and a TLS connection read in one thread while
     another writes it isn't safe. The relay sends from several threads and reads in another, so `send` queues what
     the pump writes, and `chunks` yields what it read. The pump writes what is queued, then waits up to PUMP_WAIT
-    for output: a write waits at most that long.
+    for output: a write waits at most that long, unless the reader is behind.
+
+    The pump reads the websocket's frames itself, at most READ_FRAMES at a time, not through the client's
+    `update()`: that reads for as long as frames keep coming, adding each to one bytes buffer that it copies whole
+    every time, so a long, fast output held the pump for minutes (512 MiB out of a sandbox, 2026-11-21) while
+    everything sent waited behind it.
+
+    What it read waits for `chunks` in a queue of QUEUED frames; when that is full, the pump waits too, and the
+    command's output waits in the sandbox, not in this process's memory.
 
     stdout comes back; stderr is read and dropped. `close` ends stdin once what was sent before it is written (the
     v5 protocol's CLOSE; on v4 stdin stays open until the pod goes). A connection that breaks ends `chunks`, and
@@ -468,11 +469,11 @@ class KubernetesStream:
 
     def __init__(self, ws, what: str):
         self._ws, self._what = ws, what
-        ws._all = _Discard()
         self._out: queue.SimpleQueue = queue.SimpleQueue()
-        self._in: queue.SimpleQueue = queue.SimpleQueue()
+        self._in: queue.Queue = queue.Queue(QUEUED)
         self._error: BaseException | None = None
-        self._done = threading.Event()
+        self._done, self._aborted = threading.Event(), threading.Event()
+        self._ended = threading.Event()  # the pump is gone, its websocket closed
         threading.Thread(target=self._pump, name=f"stream {what}", daemon=True).start()
 
     def send(self, data: bytes) -> None:
@@ -481,7 +482,15 @@ class KubernetesStream:
         self._out.put(bytes(data))
 
     def chunks(self) -> Iterator[bytes]:
-        while (chunk := self._in.get()) is not None:
+        while True:
+            try:
+                chunk = self._in.get(timeout=1)
+            except queue.Empty:
+                if self._ended.is_set() and self._in.empty():
+                    break  # aborted with nobody reading: the end went unsaid
+                continue
+            if chunk is None:
+                break
             yield chunk
         if self._error is not None:
             raise OSError(f"{self._what}: the stream broke: {self._error}") from self._error
@@ -491,18 +500,40 @@ class KubernetesStream:
 
     def abort(self) -> None:
         """Hang up, whatever is left to send or read."""
+        self._aborted.set()
         self._out.put(_ABORT)
 
-    def _read(self, ws, wait: float) -> None:
-        ws.update(timeout=wait)
-        ws.read_stderr(timeout=0)
-        if out := ws.read_stdout(timeout=0):
-            self._in.put(out)
+    def _deliver(self, item) -> None:
+        """`item` to `chunks`, once the queue has room: or not at all once aborted, as nobody may be reading."""
+        while True:
+            try:
+                self._in.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                if self._aborted.is_set():
+                    return
+
+    def _read(self, wait: float) -> bool:
+        """What has come back, up to READ_FRAMES frames, waiting up to `wait` for the first. False once the server
+        has closed the connection."""
+        from websocket import ABNF
+
+        sock = self._ws.sock
+        for n in range(READ_FRAMES):
+            if not _readable(sock.sock, wait if n == 0 else 0):
+                break
+            op, frame = sock.recv_data_frame(True)
+            if op == ABNF.OPCODE_CLOSE:
+                return False
+            # stdout is channel 1. stderr (2), the exit status (3) and the v5 CLOSE of a channel (255) are dropped.
+            if op in (ABNF.OPCODE_BINARY, ABNF.OPCODE_TEXT) and frame.data[:1] == b"\x01" and len(frame.data) > 1:
+                self._deliver(frame.data[1:])
+        return True
 
     def _pump(self) -> None:
         ws = self._ws
         try:
-            while ws.is_open():
+            while not self._aborted.is_set():
                 while True:
                     try:
                         item = self._out.get_nowait()
@@ -515,9 +546,10 @@ class KubernetesStream:
                         continue
                     for i in range(0, len(item), FRAME):
                         ws.write_stdin(item[i : i + FRAME])
-                        self._read(ws, 0)  # between frames, so a large send never stops what comes back
-                self._read(ws, PUMP_WAIT)
-            self._read(ws, 0)
+                        if not self._read(0):  # between frames, so a large send never stops what comes back
+                            return
+                if not self._read(PUMP_WAIT):
+                    return
         except Exception as e:  # OSError, WebSocketException: the connection broke under it
             self._error = e
         finally:
@@ -526,4 +558,15 @@ class KubernetesStream:
                 ws.close()
             except Exception:
                 pass
-            self._in.put(None)
+            self._deliver(None)
+            self._ended.set()
+
+
+def _readable(sock, wait: float) -> bool:
+    """Whether a frame is there to read within `wait`: on the socket, or decrypted already, where poll can't see it
+    (TLS decrypts a whole record at a time, and one record can hold the start of the next frame)."""
+    if isinstance(sock, ssl.SSLSocket) and sock.pending():
+        return True
+    poll = select.poll()  # not select(): a worker with many sandboxes can hold descriptors past 1024
+    poll.register(sock, select.POLLIN)
+    return bool(poll.poll(wait * 1000))
