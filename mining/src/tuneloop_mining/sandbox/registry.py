@@ -209,7 +209,9 @@ class Registry:
                         "Content-Range": f"{offset}-{offset + len(chunk) - 1}",
                     },
                 )
-                _expect(r, 202, f"uploading to {host}/{repo}")
+                # 202 Accepted, as the distribution spec says; ECR answers 201 Created, with the same Location and
+                # Range, and the upload goes on (seen 2026-11-20).
+                _expect(r, (202, 201), f"uploading to {host}/{repo}")
                 location = self._location(host, r)
                 offset += len(chunk)
             body = b""
@@ -327,8 +329,8 @@ def _boto3_ecr(region: str):
     return boto3.client("ecr", region_name=region)
 
 
-def _expect(r: requests.Response, status: int, what: str) -> None:
-    if r.status_code != status:
+def _expect(r: requests.Response, status: int | tuple[int, ...], what: str) -> None:
+    if r.status_code not in (status if isinstance(status, tuple) else (status,)):
         raise SandboxError(f"{what}: HTTP {r.status_code} {r.text[:300]}".strip())
 
 
