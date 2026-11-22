@@ -411,12 +411,16 @@ helm repo add autoscaler https://kubernetes.github.io/autoscaler && helm repo up
 helm install cluster-autoscaler autoscaler/cluster-autoscaler --version 9.60.0 \
   -n kube-system -f deploy/aws/autoscaler-values.yaml
 kubectl rollout status deployment/cluster-autoscaler -n kube-system
-kubectl logs -n kube-system deployment/cluster-autoscaler | grep -i 'registered\|node group'   # the sandbox group only
+kubectl logs -n kube-system deployment/cluster-autoscaler | grep 'Registering ASG'   # eks-sandboxes-…, and no other
 ```
 
 A sandbox pod waiting for room then shows `TriggeredScaleUp` in its events
 (`kubectl get events -n tuneloop-sandboxes`), and `kubectl get nodes -L
-tuneloop.dev/sandboxes` the node joining. The autoscaler never removes a node
+tuneloop.dev/sandboxes` the node joining. Measured on 2026-11-21, with no
+sandbox node: the autoscaler asked for one 11 s after the pod was made, the
+new node took the pod at 68 s, and the sandbox ran at 76 s (its 470 MB base
+image pulled in 8 s). The idle node had gone 11½ minutes after the
+autoscaler started: 10 minutes unneeded, once it had looked. The autoscaler never removes a node
 a sandbox runs on: sandbox pods have no controller, and say
 `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` as well.
 

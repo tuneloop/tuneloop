@@ -147,6 +147,7 @@ Kubernetes) within what the group holds. A sandbox no node has room for stays
 Pending; after `start_timeout` (15 minutes) its pod is deleted and its work
 handed back to wait for room, its attempt not spent. A cluster autoscaler
 (AWS: [../aws/README.md](../aws/README.md), step 6) adds a node for it, up to
-the group's maximum, and takes a node away once no sandbox has run on it for
+the group's maximum (on EKS a sandbox ran 76 s after it was asked for, from
+no nodes), and takes a node away once no sandbox has run on it for
 10 minutes, so the group costs nothing between studies. Without one, the group
 stays at its size, and the wait lasts until a running sandbox ends.
