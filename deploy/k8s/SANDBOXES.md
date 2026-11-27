@@ -129,5 +129,7 @@ On the gVisor node group, never the gateway's. Only those nodes have runsc;
 sandboxes run untrusted code and whole dependency installs, and their noisy
 neighbour must not be the gateway. The RuntimeClass's node selector and the
 taint enforce it both ways. Size the group by the organizations' concurrent
-sandbox caps times `Limits` (2 CPU and 8 GiB each by default, requested and
-limited alike).
+sandbox caps times `Limits` (2 CPU and 8 GiB each by default). That is what
+a sandbox requests, and its memory limit. Its CPU limit is twice the request
+(`SANDBOX_CPU_BURST`), so a busy sandbox takes the cores its neighbours
+leave idle, and still gets its own when they are all busy.
