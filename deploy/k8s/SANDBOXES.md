@@ -169,7 +169,11 @@ its request, and was throttled in 31–57% of the scheduler's periods; its
 judgments peaked at up to 7.2 GiB of their 8. The nodes never used more than 4.0 of their 7.9 CPU
 meanwhile. That is why the CPU limit is now twice the request: the request
 decides how many sandboxes fit on a node, the limit how fast a busy one
-goes. Memory can't come down without risking the heaviest. A sandbox started in
+goes. gVisor gives a sandbox as many CPUs as its limit: on an idle node,
+4 busy processes went 3.6–3.9 times as fast as one with a 4-CPU limit, and
+1.9 times with 2. More busy processes than that slow it down at either limit
+(6 went 2.5 and 1.3 times as fast). Memory can't come down without risking
+the heaviest. A sandbox started in
 2–27 s on a node with room, and 45–110 s when a node had to be added. Under
 gVisor a pod's memory is the sentry's memory file: read its working set, not
 its RSS, which stays near zero.
