@@ -8,7 +8,8 @@
 # Built and rolled by deploy.sh, after the gateway, and only while it holds
 # no claims. Its one-time setup (the image's repository, the `mining`
 # ServiceAccount with S3 access) is in MINING.md; Kubernetes sandboxes need
-# SANDBOXES.md and sandboxes.yaml on top. On Modal, neither.
+# SANDBOXES.md and the sandboxes component (deploy/k8s/sandboxes) on top. On
+# Modal, neither.
 #
 # One replica, running `--parallel` claims at once, within each
 # organization's cap. Its claims would let more run (a study or a session
@@ -24,11 +25,25 @@
 #
 # No init container: its tables are the gateway's migrations (033, 034), run
 # by the gateway's init container.
+---
+# Mining's and the replay workers' account (replay.yaml). The cluster's overlay
+# annotates it with its IAM role (IRSA): S3 on the blob bucket, and with
+# sandboxes in the cluster, the snapshot repository.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mining
+  namespace: tuneloop
+  labels:
+    tuneloop.dev/part: accounts
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: mining-mirrors
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: mining
 spec:
   # The cluster's default class, as postgres's: an EBS volume, which ties the
   # pod to its zone's nodes. Bare partial clones take a few MB a repo, but
@@ -43,6 +58,8 @@ kind: Deployment
 metadata:
   name: mining
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: mining
 spec:
   replicas: 1
   # The old pod stops before the new one starts. Rolling, a new pod on
@@ -69,7 +86,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: mining
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
+          image: tuneloop-mining:latest
           args: ["snapshot", "--parallel", "8"]
           env:
             - name: DATABASE_URL
@@ -103,13 +120,8 @@ spec:
             # No SANDBOX_BASE_IMAGE: sessions start from ours, public
             # (ghcr.io/tuneloop/sandbox), when an organization names none. A
             # deployment naming another sets it here and on the control plane.
-            # The in-cluster provider (sandbox/__init__.py).
-            - name: SNAPSHOT_REGISTRY
-              value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-snapshots
-            - name: SANDBOX_NAMESPACE
-              value: tuneloop-sandboxes
-            - name: SANDBOX_RUNTIME_CLASS
-              value: gvisor
+            # With sandboxes in the cluster, the sandboxes component adds the
+            # in-cluster provider's settings (deploy/k8s/sandboxes).
           # The repo mirrors (`mirror.py`), kept when the pod is replaced:
           # on an emptyDir, every deploy cloned every repo again and lost the
           # record of deleted branches (`mirror.SEEN`). Synced in the

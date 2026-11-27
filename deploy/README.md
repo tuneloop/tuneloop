@@ -66,14 +66,19 @@ caught at the first edit.
 
 ```bash
 ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
+COMMIT=$(git rev-parse --short HEAD)
 
 docker buildx build \
   --platform linux/amd64 \
   --cache-from type=registry,ref=${ECR}:buildcache \
   --cache-to   type=registry,ref=${ECR}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true \
-  -t ${ECR}:latest \
+  -t ${ECR}:${COMMIT} \
   --push .
 ```
+
+Images are tagged by commit only. `deploy.sh` stopped pushing `:latest` once
+each cluster had its overlay: two clusters pull from one registry, and a
+moving tag would change what one runs whenever the other deployed.
 
 `image-manifest=true,oci-mediatypes=true` is not optional on ECR — it rejects
 BuildKit's default cache manifest type, and the export fails after the build
@@ -91,7 +96,7 @@ The `docker-container` builder does not put its result in the local image
 store, so a failed `--push` leaves nothing new there. `docker images` may
 still list an image under the ECR tag, but that is an *older* build from
 whenever the `docker` driver last ran, and pushing it ships stale code under
-`:latest` — silently, since the tag looks right.
+that tag — silently, since the tag looks right.
 
 Re-running the build command is the correct retry. Every layer is a cache hit
 and it goes straight to the push. To confirm what you are about to ship,
@@ -135,25 +140,40 @@ dependency compilation into a real layer that registry cache can carry.
 
 ## Deploy
 
-`deploy/deploy.sh` does all of this with the checks around it. By hand:
+Every deploy names its cluster. Each is an overlay of `deploy/k8s`,
+`deploy/clusters/<name>`, holding its images' registry, hosts, certificates
+and IAM roles, and a `cluster.env` and git-ignored `secrets.yaml` beside it
+([k8s/README.md](k8s/README.md)):
 
 ```bash
-kubectl apply -f deploy/k8s/secrets.yaml     # not in git; see secrets.example.yaml
-kubectl apply -f deploy/k8s/gateway.yaml
+deploy/deploy.sh --cluster tuneloop-router     # the first cluster: Modal sandboxes
+deploy/deploy.sh --cluster tuneloop-k8s        # the second: sandboxes in the cluster
+```
+
+It renders the overlay with each of our images pinned to this commit, and
+applies it one part at a time. By hand, the same for the gateway:
+
+```bash
+deploy/deploy.sh --cluster <name> --dry-run                     # renders deploy/.render/<name>/all.yaml, pinned
+kubectl apply -f deploy/clusters/<name>/secrets.yaml           # not in git; see k8s/secrets.example.yaml
+kubectl apply -f deploy/.render/<name>/all.yaml -l tuneloop.dev/part=gateway
 kubectl rollout restart deployment/gateway -n tuneloop
 kubectl rollout status  deployment/gateway -n tuneloop
-
-kubectl apply -f deploy/k8s/control-plane.yaml
-kubectl rollout restart deployment/control-plane -n tuneloop
-kubectl rollout status  deployment/control-plane -n tuneloop
 ```
 
 The restart is required, not hygiene: `secretKeyRef` values are injected at
 container start, so a Secret change never reaches a running pod on its own.
+`deploy.sh` restarts a Deployment when the apply left its pod template as it
+was; a new image rolls it anyway.
 
-Either half alone: `deploy/deploy.sh --only gateway` (the data plane, mining
-and replay included) or `--only control-plane`. `--only mining` rebuilds and
-rolls mining and the replay worker, on the router image already in ECR, and
+The first cluster's Secret was `deploy/k8s/secrets.yaml` before clusters
+had overlays. Move it once, to `deploy/clusters/tuneloop-router/secrets.yaml`;
+until then `deploy.sh` says it is absent and leaves the cluster's Secret as
+it is.
+
+Either half alone: `--only gateway` (the data plane, mining and replay
+included) or `--only control-plane`. `--only mining` rebuilds and rolls mining
+and the replay worker, on the router image this cluster's gateway runs, and
 `--only replay` the replay worker alone. Each is rolled only while idle: a
 busy one keeps its image, and the script ends by saying how to roll it.
 
@@ -175,9 +195,13 @@ those labels; run it when you want the distribution. Every turn in the window
 is one classifier call: a day was about 800 calls, roughly $2, in October 2026.
 
 ```bash
-kubectl create -f deploy/k8s/classify-job.yaml
+GATEWAY=$(kubectl get deployment/gateway -n tuneloop -o jsonpath='{.spec.template.spec.containers[0].image}')
+sed "s#image: .*tuneloop-router:.*#image: ${GATEWAY}#" deploy/k8s/classify-job.yaml | kubectl create -f -
 kubectl logs -n tuneloop -f job/<the name it printed>
 ```
+
+The Job runs the router the gateway runs: images are tagged by commit, and
+the file's `:latest` is no longer pushed.
 
 `--hours` widens the window: edit the Job's `command` before creating it. One
 run at a time.

@@ -1,0 +1,116 @@
+# The cluster, from nothing (deploy/aws/README.md, step 2):
+#
+#   eksctl create cluster -f deploy/aws/cluster.yaml
+#
+# For another installation, change the name, region, zones, the account in the
+# policy ARNs, and the role names (IAM role names are per account, so a second
+# cluster in one account needs its own).
+#
+# What it makes, through CloudFormation stacks named `eksctl-<cluster>-*`:
+#   - a VPC of its own, a public and a private subnet in each zone;
+#   - the control plane, its API reachable from the internet (kubectl) and from
+#     inside the VPC (pods and nodes, without leaving it);
+#   - the IAM roles pods use, through IRSA (the cluster's OIDC provider);
+#   - the add-ons, and two node groups.
+#
+# The sandbox node group, for running replays in this cluster rather than on
+# Modal, is a step of its own: sandboxes-nodegroup.yaml.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: tuneloop-k8s
+  region: us-east-1
+  version: "1.37"
+
+# Two zones, as EKS requires. The studies group is in one of them, the zone of
+# the mining service's EBS volume.
+availabilityZones: ["us-east-1a", "us-east-1b"]
+
+vpc:
+  cidr: 192.168.0.0/16
+  clusterEndpoints:
+    publicAccess: true
+    # Pods reach the API server inside the VPC. The replay workers' sandbox
+    # traffic is all exec streams to it, gigabytes for a session's snapshot.
+    privateAccess: true
+  # The nodes sit in the public subnets, as the first cluster's do: they reach
+  # the internet (npm, crates, ghcr) through the internet gateway, and nothing
+  # reaches them, as their security group lets in only the cluster. With no
+  # node in the private subnets, a NAT gateway (about $33 a month, plus $0.045
+  # a GB) would carry nothing.
+  nat:
+    gateway: Disable
+
+iam:
+  withOIDC: true
+  serviceAccounts:
+    # Made with its role and annotated here; the controller's Helm chart then
+    # uses it as it is (step 3).
+    - metadata:
+        name: aws-load-balancer-controller
+        namespace: kube-system
+      roleName: tuneloop-k8s-lb-controller
+      wellKnownPolicies:
+        awsLoadBalancerController: true
+    # Roles only: the ServiceAccounts are the manifests' (deploy/k8s), and the
+    # cluster's overlay annotates each with its role (deploy/clusters/<name>).
+    # Each reads and writes the blob bucket (step 1's policy).
+    - metadata:
+        name: gateway
+        namespace: tuneloop
+      roleName: tuneloop-k8s-gateway
+      roleOnly: true
+      attachPolicyARNs:
+        - arn:aws:iam::762233744949:policy/tuneloop-k8s-blobs
+    - metadata:
+        name: mining
+        namespace: tuneloop
+      roleName: tuneloop-k8s-mining
+      roleOnly: true
+      attachPolicyARNs:
+        - arn:aws:iam::762233744949:policy/tuneloop-k8s-blobs
+    - metadata:
+        name: control-plane
+        namespace: tuneloop
+      roleName: tuneloop-k8s-control-plane
+      roleOnly: true
+      attachPolicyARNs:
+        - arn:aws:iam::762233744949:policy/tuneloop-k8s-blobs
+
+addons:
+  - name: vpc-cni
+  - name: coredns
+  - name: kube-proxy
+  # Postgres's and the mining mirrors' volumes. Step 3 adds the default
+  # StorageClass they are made from.
+  - name: aws-ebs-csi-driver
+    wellKnownPolicies:
+      ebsCSIController: true
+  - name: metrics-server
+
+managedNodeGroups:
+  # The gateway, control plane, Postgres, Redis, the sessions worker, and the
+  # add-ons' own pods.
+  - name: system
+    instanceType: t3.medium
+    amiFamily: AmazonLinux2023
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 3
+  # Mining and the replay workers: a study's load is hours of CPU, kept off
+  # the nodes the gateway and Postgres serve from. Its taint keeps everything
+  # else off, and both Deployments ask for it. One zone: mining's mirrors are
+  # an EBS volume, which attaches only in its own zone.
+  - name: studies
+    instanceType: m6i.xlarge
+    amiFamily: AmazonLinux2023
+    availabilityZones: ["us-east-1b"]
+    desiredCapacity: 1
+    minSize: 1
+    maxSize: 2
+    labels:
+      tuneloop.io/pool: studies
+    taints:
+      - key: tuneloop.io/pool
+        value: studies
+        effect: NoSchedule

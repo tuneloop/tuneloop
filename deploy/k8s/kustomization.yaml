@@ -1,0 +1,24 @@
+# The stack, as every cluster runs it (deploy/k8s/README.md). Nothing here
+# names a cluster: images are bare names, hosts are example.com, and no
+# ServiceAccount names an IAM role. A cluster's overlay, deploy/clusters/<name>,
+# fills those in, and deploy/deploy.sh renders it with each image pinned to
+# the commit it deploys.
+#
+# Every object carries `tuneloop.dev/part`, which deploy.sh applies one part
+# at a time, in order: namespace, accounts, sandboxes (when the overlay has
+# them), postgres (only when it doesn't exist), redis, gateway, sessions,
+# mining, replay, control-plane.
+#
+# Not here: secrets.yaml (each cluster's own, not in git), classify-job.yaml
+# (a Job made by hand, `kubectl create`), studies-nodegroup.yaml (eksctl's).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - redis.yaml
+  - gateway.yaml
+  - sessions.yaml
+  - mining.yaml
+  - replay.yaml
+  - control-plane.yaml

@@ -1,0 +1,78 @@
+# The gVisor node group, where sandboxes run when they run in this cluster
+# rather than on Modal (deploy/aws/README.md, step 6; what it is for in
+# deploy/k8s/SANDBOXES.md):
+#
+#   eksctl create nodegroup -f deploy/aws/sandboxes-nodegroup.yaml
+#
+# Only sandbox pods land here: the `gvisor` RuntimeClass (deploy/k8s/sandboxes)
+# selects the label and tolerates the taint, and nothing else tolerates it.
+# Sandboxes run untrusted code and whole dependency installs, kept off the
+# nodes the gateway and Postgres serve from.
+#
+# Each sandbox requests 2 CPU and 8 GiB, so an m6i.2xlarge holds three. The
+# cluster autoscaler sizes it (step 6): a node when a sandbox has no room, up
+# to maxSize, and none once no sandbox has run for 10 minutes. maxSize is the
+# most it may cost: two nodes, six sandboxes at once.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: tuneloop-k8s
+  region: us-east-1
+managedNodeGroups:
+  - name: sandboxes
+    instanceType: m6i.2xlarge
+    amiFamily: AmazonLinux2023
+    desiredCapacity: 0
+    minSize: 0
+    maxSize: 2
+    # Sandbox images are a session's whole checkout and its dependencies,
+    # gigabytes each, cached on the node by containerd.
+    volumeSize: 120
+    # A sandbox can't reach the instance metadata service, and so the node's
+    # IAM role, even if its NetworkPolicy failed to apply.
+    disablePodIMDS: true
+    labels:
+      tuneloop.dev/sandboxes: "true"
+    taints:
+      - key: tuneloop.dev/sandboxes
+        value: "true"
+        effect: NoSchedule
+    # Before the node joins: gVisor's runtime, and its containerd handler,
+    # `runsc`, which the RuntimeClass names.
+    #
+    # - A dated release, so every node runs the same gVisor; its checksum is
+    #   checked. The tarball holds `runsc`, `containerd-shim-runsc-v1`, and
+    #   the `gvisor-bin/` runsc expects beside it.
+    # - The handler goes in a NodeConfig in /etc/eks/nodeadm.d/. nodeadm boots
+    #   in two phases: the first writes its config from the user data alone,
+    #   then these commands run, then the second starts containerd and the
+    #   kubelet, reading that folder as well
+    #   (`--config-source file:///etc/eks/nodeadm.d/`), and merges the
+    #   NodeConfig's containerd TOML into the config it writes, so runc stays
+    #   the default runtime. containerd's own drop-in folder is no use: the
+    #   AMI's config (version 3, containerd 2.3, checked 2026-11-20) imports
+    #   none. Version 3 keys, with the CRI runtimes under
+    #   `io.containerd.cri.v1.runtime`; the 1.x key (`io.containerd.grpc.v1.cri`)
+    #   is ignored there without an error. On a node,
+    #   `containerd config dump | grep -A2 runsc` shows whether it took.
+    preBootstrapCommands:
+      - |
+        set -euo pipefail
+        GVISOR=20261116.0
+        URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR}/$(uname -m)"
+        dnf install -y zstd
+        cd /tmp
+        curl -fsSL -O "$URL/gvisor.tar.zstd" -O "$URL/gvisor.tar.zstd.sha512"
+        sha512sum -c gvisor.tar.zstd.sha512
+        tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+        rm -f gvisor.tar.zstd gvisor.tar.zstd.sha512
+        mkdir -p /etc/eks/nodeadm.d
+        cat > /etc/eks/nodeadm.d/runsc.yaml <<'NODECONFIG'
+        apiVersion: node.eks.aws/v1alpha1
+        kind: NodeConfig
+        spec:
+          containerd:
+            config: |
+              [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
+                runtime_type = "io.containerd.runsc.v1"
+        NODECONFIG

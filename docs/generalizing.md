@@ -273,7 +273,7 @@ verification, and the classifier's text limits as a mirror (they live only in
 | Clocks: commit time is still a filter (a commit at most `SKEW` after the read it explains; the landing window), and calls are split into before the task and the task by timestamp alone. Enterprise's fallback for imported sessions whose turns share one timestamp is gone, so such a session puts every call in the task. | `plan.py`; `snapshot.py`; `session.py` | quality | Prefer transcript evidence; record clock skew per session |
 | The blob store falls back to a local folder in the pod (bug 6). | `deploy/k8s/mining.yaml`; `blobs.py` | bug | Require the bucket |
 | *(new)* The object store is S3 or a local folder, in mining and in the gateway. There is no GCS or Azure backend. | `blobs.py`; `crates/core/src/blob.rs` | blocks other clouds' storage | A blob backend per cloud |
-| *(new)* The deploy files hard-code one AWS account's ECR, an ACM certificate, the region, the profile and the kube context. | `deploy/k8s/*.yaml`; `deploy/deploy.sh` | blocks someone else's deploy | Values from the environment |
+| *(new)* The deploy files hard-code one AWS account's ECR, an ACM certificate, the region, the profile and the kube context. Fixed: `deploy/k8s` is a base naming no cluster, each cluster an overlay (`deploy/clusters/<name>`), and `deploy.sh --cluster` (deploy/aws/README.md sets one up from nothing). Still AWS-only: ECR, the ALB Ingresses, IRSA. | `deploy/k8s/*.yaml`; `deploy/deploy.sh` | blocks another cloud's deploy | An overlay per cloud |
 
 No longer applies:
 

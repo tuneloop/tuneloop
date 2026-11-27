@@ -1,0 +1,81 @@
+# The first cluster, `tuneloop-router` (us-east-1, account 762233744949):
+# Modal sandboxes only. Its values were in deploy/k8s itself before that
+# became a base for any cluster.
+#
+#   deploy/deploy.sh --cluster tuneloop-router
+#
+# Built by hand from 2026-09-09, before deploy/aws/README.md existed: eksctl
+# made the cluster and the IRSA roles below, `studies-nodegroup.yaml` its
+# studies pool (deploy/k8s/MINING.md).
+#
+# Each Ingress has an ALB of its own (no `group.name`), and each host a
+# certificate of its own, both on purpose: the control plane's was added
+# after the gateway's, and sharing an ALB then would have recreated the
+# gateway's, with a new DNS name. The DNS records, the validation CNAMEs among
+# them, are at GoDaddy.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../k8s
+images:
+  # deploy.sh pins each to the commit it deploys; `latest` is what a render by
+  # hand (`kubectl diff -k`) shows.
+  - name: tuneloop-router
+    newName: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
+    newTag: latest
+  - name: tuneloop-mining
+    newName: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining
+    newTag: latest
+  - name: tuneloop-control-plane
+    newName: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-control-plane
+    newTag: latest
+patches:
+  - target: {kind: Ingress, name: gateway}
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: gateway-int.tuneloop.io
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
+        value: arn:aws:acm:us-east-1:762233744949:certificate/41b8a902-3b44-4682-8655-4a70684ee9f2
+  - target: {kind: Ingress, name: control-plane}
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: control-int.tuneloop.io
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
+        value: arn:aws:acm:us-east-1:762233744949:certificate/bb06a3f8-46b6-4f5b-b221-74aa201e5998
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: control-plane
+        namespace: tuneloop
+      spec:
+        template:
+          spec:
+            containers:
+              - name: control-plane
+                env:
+                  - name: CONTROL_PLANE_ORIGIN
+                    value: https://control-int.tuneloop.io
+  # The roles eksctl made (`eksctl create iamserviceaccount`), which annotated
+  # the accounts themselves; stated here so that applying the manifests keeps
+  # them. The control plane's has none yet.
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: gateway
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/eksctl-tuneloop-router-addon-iamserviceaccoun-Role1-Wx1nMgSv7lIy
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: mining
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-mining

@@ -1,4 +1,4 @@
-"""deploy/k8s/sandboxes.yaml agrees with the provider: the names it uses,
+"""deploy/k8s/sandboxes/sandboxes.yaml agrees with the provider: the names it uses,
 the label its NetworkPolicies select on, and the RBAC its calls need. Each
 object is validated against the client's models, which refuse unknown
 fields, so a misspelt key fails here rather than being dropped."""
@@ -11,7 +11,10 @@ from kubernetes import client
 
 from tuneloop_mining.sandbox.kubernetes import NETWORK_LABEL, KubernetesProvider
 
-MANIFESTS = Path(__file__).resolve().parents[2] / "deploy" / "k8s" / "sandboxes.yaml"
+DEPLOY = Path(__file__).resolve().parents[2] / "deploy" / "k8s"
+MANIFESTS = DEPLOY / "sandboxes" / "sandboxes.yaml"
+# The account the RoleBinding names is the base's, since mining has it with or without sandboxes in the cluster.
+ACCOUNTS = DEPLOY / "mining.yaml"
 MODELS = {
     "Namespace": client.V1Namespace,
     "RuntimeClass": client.V1RuntimeClass,
@@ -25,6 +28,7 @@ MODELS = {
 @pytest.fixture(scope="module")
 def objects():
     docs = [d for d in yaml.safe_load_all(MANIFESTS.read_text()) if d]
+    docs += [d for d in yaml.safe_load_all(ACCOUNTS.read_text()) if d and d["kind"] == "ServiceAccount"]
     for d in docs:
         MODELS[d["kind"]].model_validate(d)
     return {(d["kind"], d["metadata"]["name"]): d for d in docs}
