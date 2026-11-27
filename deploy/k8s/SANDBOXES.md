@@ -3,8 +3,11 @@
 What the mining service's Kubernetes provider needs
 (`mining/src/tuneloop_mining/sandbox/kubernetes.py`; design in
 `docs/session-analytics.md`, E5), on top of the service's own setup
-([MINING.md](MINING.md)). The in-cluster objects are in
-[`sandboxes.yaml`](sandboxes.yaml); this is what sits outside it, in order.
+([MINING.md](MINING.md)). The in-cluster objects are the
+[`sandboxes`](sandboxes/kustomization.yaml) component, which a cluster's
+overlay takes ([README.md](README.md), "Overlays"); this is what sits outside
+it, in order. On AWS from nothing, deploy/aws/README.md step 6 runs through
+it.
 
 ## 1. A gVisor node group
 
@@ -74,9 +77,11 @@ every pod in `tuneloop` (which has no policies) lose their network as they
 restart. In the default mode a new pod is open until its policies are
 applied.
 
-Then fill in the placeholders in `sandboxes.yaml`'s `egress-to-internet`
-policy (the VPC, pod and service CIDRs; the VPC defaults to 192.168.0.0/16)
-and apply the file.
+Then check the CIDRs in [`sandboxes/sandboxes.yaml`](sandboxes/sandboxes.yaml)'s
+`egress-to-internet` policy against the cluster's (the VPC, pod and service
+CIDRs; eksctl's VPC defaults to 192.168.0.0/16, and EKS then gives services
+10.100.0.0/16). Where they differ, the cluster's overlay patches them.
+`deploy.sh` applies the component's objects before mining and replay.
 
 ## 3. ECR and IAM
 
@@ -118,9 +123,11 @@ role. A managed node group's role has `AmazonEC2ContainerRegistryPullOnly` (or
 `ReadOnly`) by default; keep it on the gVisor group's role. A repository in
 another account needs a repository policy allowing that role too.
 
-**The mining Deployment** runs as `serviceAccountName: mining`, with
-`SNAPSHOT_REGISTRY=<account>.dkr.ecr.<region>.amazonaws.com/tuneloop-snapshots`.
-The other settings have working defaults; all are listed in
+**Mining and the replay workers** run as `serviceAccountName: mining`. The
+component sets the provider's settings on both and leaves `SNAPSHOT_REGISTRY`
+to the cluster's overlay,
+`<account>.dkr.ecr.<region>.amazonaws.com/tuneloop-snapshots`. The other
+settings have working defaults; all are listed in
 `mining/src/tuneloop_mining/sandbox/__init__.py`.
 
 ## 4. Where sandboxes run
@@ -129,5 +136,44 @@ On the gVisor node group, never the gateway's. Only those nodes have runsc;
 sandboxes run untrusted code and whole dependency installs, and their noisy
 neighbour must not be the gateway. The RuntimeClass's node selector and the
 taint enforce it both ways. Size the group by the organizations' concurrent
-sandbox caps times `Limits` (2 CPU and 8 GiB each by default, requested and
-limited alike).
+sandbox caps times `Limits` (2 CPU and 8 GiB each by default). That is what
+a sandbox requests, and its memory limit. Its CPU limit is twice the request
+(`SANDBOX_CPU_BURST`), so a busy sandbox takes the cores its neighbours
+leave idle, and still gets its own when they are all busy.
+
+A node holds fewer than its size suggests: an m6i.2xlarge (8 vCPU, 32 GiB)
+has 7.9 CPU and 29.8 GiB allocatable, less its own pods (the CNI, kube-proxy,
+the EBS driver: 0.2 CPU), so three sandboxes, not four. Keep the sum of the
+organizations' "Sandboxes at once" (the Sandbox panel; 4 by default for
+Kubernetes) within what the group holds. A sandbox no node has room for stays
+Pending; after `start_timeout` (15 minutes) its pod is deleted and its work
+handed back to wait for room, its attempt not spent. A cluster autoscaler
+(AWS: [../aws/README.md](../aws/README.md), step 6) adds a node for it, up to
+the group's maximum (on EKS a sandbox ran 76 s after it was asked for, from
+no nodes), and takes a node away once no sandbox has run on it for
+10 minutes, so the group costs nothing between studies. Without one, the group
+stays at its size, and the wait lasts until a running sandbox ends.
+
+**What a sandbox uses**, measured over one study on EKS (3 sessions and 4
+configs: 12 runs and 18 judgments; the kubelets' figures every 10 s):
+
+| | runs | judgments |
+|---|---|---|
+| CPU, the median sandbox's average | 0.3 | 0.2 |
+| memory, the median sandbox's peak | 1.4 GiB | 0.7 GiB |
+| memory, the highest peak | 4.9 GiB | 7.2 GiB |
+
+The session decides, not the model: in the one that builds and tests, every
+run and every judgment reached its 2 CPU, at the time its limit as well as
+its request, and was throttled in 31–57% of the scheduler's periods; its
+judgments peaked at up to 7.2 GiB of their 8. The nodes never used more than 4.0 of their 7.9 CPU
+meanwhile. That is why the CPU limit is now twice the request: the request
+decides how many sandboxes fit on a node, the limit how fast a busy one
+goes. gVisor gives a sandbox as many CPUs as its limit: on an idle node,
+4 busy processes went 3.6–3.9 times as fast as one with a 4-CPU limit, and
+1.9 times with 2. More busy processes than that slow it down at either limit
+(6 went 2.5 and 1.3 times as fast). Memory can't come down without risking
+the heaviest. A sandbox started in
+2–27 s on a node with room, and 45–110 s when a node had to be added. Under
+gVisor a pod's memory is the sentry's memory file: read its working set, not
+its RSS, which stays near zero.

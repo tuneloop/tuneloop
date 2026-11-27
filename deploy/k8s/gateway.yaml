@@ -3,6 +3,8 @@ kind: Deployment
 metadata:
   name: gateway
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: gateway
 spec:
   replicas: 1
   selector:
@@ -24,7 +26,7 @@ spec:
       terminationGracePeriodSeconds: 720
       initContainers:
         - name: migrate
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          image: tuneloop-router:latest
           command: ["router", "migrate"]
           env:
             - name: DATABASE_URL
@@ -34,7 +36,7 @@ spec:
                   key: DATABASE_URL
       containers:
         - name: gateway
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          image: tuneloop-router:latest
           ports:
             - containerPort: 4318
           lifecycle:
@@ -130,6 +132,8 @@ kind: Service
 metadata:
   name: gateway
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: gateway
 spec:
   type: ClusterIP
   selector:
@@ -138,17 +142,20 @@ spec:
     - port: 4318
       targetPort: 4318
 ---
-# Replace CERTIFICATE_ARN with the ACM ARN from step 1.
+# The cluster's overlay (deploy/clusters/<name>) sets the host and its ACM
+# certificate (`alb.ingress.kubernetes.io/certificate-arn`), as the control
+# plane's (control-plane.yaml).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: gateway
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: gateway
   annotations:
     alb.ingress.kubernetes.io/scheme: internet-facing
     alb.ingress.kubernetes.io/target-type: ip
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
-    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:762233744949:certificate/41b8a902-3b44-4682-8655-4a70684ee9f2
     alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
     # Bedrock and OpenAI-compatible streams may have long silent gaps while a
     # model generates. The gateway now emits Anthropic SSE pings every 15s of
@@ -178,7 +185,7 @@ metadata:
 spec:
   ingressClassName: alb
   rules:
-    - host: gateway-int.tuneloop.io
+    - host: gateway.example.com
       http:
         paths:
           - path: /
@@ -194,7 +201,9 @@ kind: ServiceAccount
 metadata:
   name: gateway
   namespace: tuneloop
-  # For IRSA: annotate with the IAM role ARN that grants S3 access.
-  # annotations:
-  #   eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-gateway
+  labels:
+    tuneloop.dev/part: accounts
+  # For IRSA, the cluster's overlay annotates it with the IAM role that
+  # reads and writes the blob bucket. The sessions worker and `router
+  # classify` run as it too.
 

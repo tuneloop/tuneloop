@@ -36,6 +36,7 @@ def test_kubernetes_defaults():
     p = provider_for("kubernetes", environ={"SNAPSHOT_REGISTRY": f"{ECR}/tuneloop-snapshots"})
     assert isinstance(p, KubernetesProvider) and p.name == "kubernetes"
     assert (p.namespace, p.runtime_class, p.node_selector) == ("tuneloop-sandboxes", "gvisor", {})
+    assert p.cpu_burst == 2.0
     assert (p.snapshots.host, p.snapshots.repo) == (ECR, "tuneloop-snapshots")
 
 
@@ -47,11 +48,13 @@ def test_kubernetes_settings():
             "SANDBOX_NAMESPACE": "sbx",
             "SANDBOX_RUNTIME_CLASS": "",
             "SANDBOX_NODE_SELECTOR": "pool=gvisor, zone=a",
+            "SANDBOX_CPU_BURST": "1.5",
             "REGISTRY_USERNAME": "u",
             "REGISTRY_PASSWORD": "p",
         },
     )
     assert (p.namespace, p.runtime_class, p.node_selector) == ("sbx", "", {"pool": "gvisor", "zone": "a"})
+    assert p.cpu_burst == 1.5
     assert (p.snapshots.host, p.snapshots.repo) == ("registry.example.com:5000", "team/snaps")
     # The credentials are for the snapshot registry's host and no other.
     assert p.snapshots.registry._credentials == {"registry.example.com:5000": ("u", "p")}
@@ -62,6 +65,10 @@ def test_kubernetes_needs_a_registry_and_a_readable_selector():
         provider_for("kubernetes", environ={})
     with pytest.raises(SandboxError, match="SANDBOX_NODE_SELECTOR"):
         provider_for("kubernetes", environ={"SNAPSHOT_REGISTRY": f"{ECR}/s", "SANDBOX_NODE_SELECTOR": "pool"})
+    # A limit below the request is one Kubernetes refuses.
+    for burst in ("0.5", "two"):
+        with pytest.raises(SandboxError, match="SANDBOX_CPU_BURST"):
+            provider_for("kubernetes", environ={"SNAPSHOT_REGISTRY": f"{ECR}/s", "SANDBOX_CPU_BURST": burst})
 
 
 def test_docker_contacts_nothing():

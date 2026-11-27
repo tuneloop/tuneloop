@@ -21,6 +21,8 @@ kind: Service
 metadata:
   name: redis
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: redis
 spec:
   clusterIP: None
   selector:
@@ -33,6 +35,8 @@ kind: Deployment
 metadata:
   name: redis
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: redis
 spec:
   replicas: 1
   selector:

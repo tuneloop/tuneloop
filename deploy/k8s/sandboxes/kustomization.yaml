@@ -1,0 +1,72 @@
+# Sandboxes in the cluster (the Kubernetes provider), for a cluster set up for
+# them: deploy/k8s/SANDBOXES.md, and deploy/aws/README.md step 6 on AWS. A
+# cluster's overlay takes it with
+#
+#   components:
+#     - ../../k8s/sandboxes
+#
+# and sets SNAPSHOT_REGISTRY to its snapshot repository (deploy.sh refuses
+# to deploy the placeholder). Without it, sandboxes run on Modal only.
+#
+# It adds the sandbox namespace, its RuntimeClass, NetworkPolicies and RBAC
+# (sandboxes.yaml); the provider's settings on mining and the replay workers,
+# both of which start sandboxes; and `kubernetes` to the providers the control
+# plane offers an organization, besides Modal.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - sandboxes.yaml
+patches:
+  # The provider's settings (mining/src/tuneloop_mining/sandbox/__init__.py).
+  # The namespace and RuntimeClass are sandboxes.yaml's; the RuntimeClass puts
+  # the pods on the gVisor nodes, so no node selector is needed.
+  - target: {kind: Deployment, name: mining}
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: mining
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mining
+                env:
+                  - name: SNAPSHOT_REGISTRY
+                    value: SET-IN-OVERLAY
+                  - name: SANDBOX_NAMESPACE
+                    value: tuneloop-sandboxes
+                  - name: SANDBOX_RUNTIME_CLASS
+                    value: gvisor
+  - target: {kind: Deployment, name: replay}
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: replay
+      spec:
+        template:
+          spec:
+            containers:
+              - name: replay
+                env:
+                  - name: SNAPSHOT_REGISTRY
+                    value: SET-IN-OVERLAY
+                  - name: SANDBOX_NAMESPACE
+                    value: tuneloop-sandboxes
+                  - name: SANDBOX_RUNTIME_CLASS
+                    value: gvisor
+  - target: {kind: Deployment, name: control-plane}
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: control-plane
+      spec:
+        template:
+          spec:
+            containers:
+              - name: control-plane
+                env:
+                  - name: SANDBOX_PROVIDERS
+                    value: kubernetes

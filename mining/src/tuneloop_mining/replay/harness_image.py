@@ -29,8 +29,9 @@ from . import db, harness
 DOCKERFILE = Path(__file__).with_name("harness.Dockerfile")
 NODE_VERSION = "24.22.3"  # the harnesses' own; an LTS line every one of them supports
 MOUNT = "/opt/tuneloop"
-BUILDS = ("docker", "modal")  # the providers that build and mount one; Kubernetes runs no replays yet
-PULLS = ("docker",)  # those that pull the published one first
+MOUNTS = ("docker", "kubernetes", "modal")  # the providers whose sandboxes mount one: every organization's studies
+PULLS = ("docker", "kubernetes")  # of those, the ones that pull the published one first (Kubernetes only pulls)
+BUILDS = ("docker", "modal")  # the ones that can build an image: the recipe agent's repo images too (`recipe_job`)
 REPOSITORY = "ghcr.io/tuneloop/harness"
 # Where npm put them before (`npm install -g`), so every command that names one, a harness's or the grader's,
 # finds it on any PATH a sandbox's image sets. `-f`: a base image that has one of its own (a dev image with Claude
@@ -96,7 +97,7 @@ def prebuild(conn, provider_of) -> list[str]:
     (`db.images_wanted`), one organization after another: a line for each. One whose provider won't open is said,
     and the next built."""
     b, out = bundle(), []
-    for org_id in db.images_wanted(conn, b, BUILDS):
+    for org_id in db.images_wanted(conn, b, MOUNTS):
         try:
             provider = provider_of(mining_db.setup(conn, org_id))
         except SandboxError as e:

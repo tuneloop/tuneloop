@@ -15,7 +15,8 @@ deployment sets up its own: for Kubernetes sandboxes, add
 aws ecr create-repository --repository-name tuneloop-mining --region <region>
 ```
 
-`deploy.sh` pushes `:latest` and `:<commit>`; `mining.yaml` runs `:latest`.
+`deploy.sh` pushes and deploys `:<commit>`, never `:latest`: each cluster runs
+the commit last deployed to it ([README.md](README.md), "Overlays").
 
 ## 2. The service account
 
@@ -31,10 +32,13 @@ eksctl create iamserviceaccount --cluster <cluster> --region <region> \
   --approve
 ```
 
-This creates the ServiceAccount with its role annotation. Don't apply
-`sandboxes.yaml` for Modal: it is the Kubernetes provider's (a namespace, a
-RuntimeClass, NetworkPolicies and RBAC), and its own `mining` ServiceAccount
-has no role annotation.
+This creates the ServiceAccount with its role annotation, which the
+cluster's overlay states too (`deploy/clusters/<name>`): the manifests make
+the `mining` ServiceAccount (`mining.yaml`), and an apply without the
+annotation would leave a new cluster's without its role. On a new cluster,
+`--role-only` makes just the role (deploy/aws/cluster.yaml does). For Modal,
+leave out the [`sandboxes`](sandboxes) component: it is the Kubernetes
+provider's (a namespace, a RuntimeClass, NetworkPolicies and RBAC).
 
 The pod reads `DATABASE_URL`, `TUNELOOP_CONFIG_KEY` and `BLOB_S3_BUCKET` from
 `tuneloop-secrets`, as the gateway does.
@@ -127,11 +131,11 @@ session's prep), so the script first asks the running pod
 the script ends by saying so. Roll it once it's idle:
 
 ```bash
-deploy/deploy.sh --only mining --skip-build
+deploy/deploy.sh --cluster <name> --only mining --skip-build
 ```
 
-`--only mining` alone rebuilds the mining image on the router image already in
-ECR (`:latest`), for a change to `mining/` only.
+`--only mining` alone rebuilds the mining image on the router image the
+cluster's gateway runs, for a change to `mining/` only.
 
 ## Replay
 
@@ -142,11 +146,11 @@ the other configs on the same sessions and rated. It is the mining image in a
 Deployment of its own, with the same ServiceAccount, so it needs nothing
 beyond sections 1, 2 and 5:
 
-- **Sandboxes on Modal** (or Docker). A run's sandbox has no network: the
-  harness's calls come back over the provider's exec stream to the worker,
-  which sends them to the gateway on the organization's Mining key. Kubernetes
-  sandboxes have no such stream yet, so an organization on them can't run
-  studies.
+- **Sandboxes on Modal, Kubernetes or Docker.** A run's sandbox has no
+  network: the harness's calls come back over the provider's exec stream to
+  the worker, which sends them to the gateway on the organization's Mining
+  key. On Kubernetes that stream is the exec websocket, through the API
+  server.
 - **The worker reaches the gateway's Service and Modal's API.** Nothing has to
   reach the sandbox, and the sandbox reaches nothing.
 - **The models**, picked per study from those the organization's published
@@ -161,8 +165,9 @@ beyond sections 1, 2 and 5:
 The harnesses are one image per organization and harness bundle
 (`replay/harness.Dockerfile`, docs/sandbox-images.md), built by the
 organization's provider when one of its studies starts, on a thread of the
-replay worker's own, and mounted read-only into every run's sandbox. Kubernetes sandboxes can't mount or build it yet, as
-they run no replays.
+replay worker's own, and mounted read-only into every run's sandbox. On
+Kubernetes, which builds no images, the published one is copied into the
+snapshot repository and mounted as an image volume.
 
 `deploy.sh` rolls the worker after the gateway, whose migrations make its
 tables and whose model listing carries each model's window, and only while it
@@ -171,7 +176,7 @@ mining. A busy one keeps its image (a run goes for hours, and a restart loses
 what it spent); roll it once it's idle:
 
 ```bash
-deploy/deploy.sh --only replay --skip-build
+deploy/deploy.sh --cluster <name> --only replay --skip-build
 ```
 
 ## The first studies

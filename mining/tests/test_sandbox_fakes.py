@@ -52,6 +52,8 @@ class FakeRegistry:
     uploads: dict[str, bytearray] = field(default_factory=dict)
     log: list[tuple[str, str]] = field(default_factory=list)
     tokens: dict[str, str] = field(default_factory=dict)
+    # What a chunk's PATCH answers: 202 Accepted, as the distribution spec says; ECR answers 201 (seen 2026-11-20).
+    patch_status: int = 202
 
     def __post_init__(self) -> None:
         registry = self
@@ -207,7 +209,7 @@ class FakeRegistry:
             data += body
             return self._reply(
                 h,
-                202,
+                self.patch_status,
                 b"",
                 headers={
                     "Location": f"/v2/{repo}/blobs/uploads/{upload}?_state={len(data)}",

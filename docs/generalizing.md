@@ -36,8 +36,6 @@ What blocks another organization:
 - **GitHub only.** Repos come from one GitHub App installation per organization.
   Remotes parse only as github.com URLs, and the checkout's remote is always
   github.com. GitLab, Bitbucket and Azure DevOps repos can't be mirrored at all.
-- **Replay on Kubernetes sandboxes.** `sandbox/kubernetes.py` `stream` raises,
-  so an organization on Kubernetes can mine but not replay.
 - **Bun repos.** `bun.lockb` maps to `bun install` and the image has no bun, and
   a text `bun.lock` falls through to `npm install`. The snapshot is made without
   dependencies, so the repo's tests can't run.
@@ -147,7 +145,7 @@ No longer applies:
 |---|---|---|---|
 | The grader and the pairwise judge are always Claude Code (`claude -p` in the sandbox), at effort `high`. The grader's $5 and the judge's $8–$32 (scaled by evidence size) are `--max-budget-usd`, priced by Claude Code's own table or its fallback for unknown ids, which can differ from gateway spend. | `replay/grader.py` `EFFORT`, `BUDGET`; `replay/pairwise.py` `budget`; `replay/cell.py` | quality | A spend cap from the gateway's `requests.cost_usd` |
 | *(new)* Harness versions are pinned in code for every organization. Every layer installs all four harnesses from the public npm registry, so one failed install fails the layer for all of them. They run on whatever Node major the repo asked for. | `replay/harness.py` `CLAUDE_CODE_VERSION`, `CODEX_VERSION`, `OPENCODE_VERSION`, `PI_VERSION`; `replay/layer.py` | quality | Versions as configuration; a layer per harness |
-| Kubernetes has no stream. | `sandbox/kubernetes.py` `stream` | blocks replay on Kubernetes | The exec websocket held open with stdin |
+| Kubernetes's stream is the exec websocket through the API server: every model call's history goes through the cluster's control plane, on a connection held open for hours, and the relay doesn't reconnect. Unmeasured. | `sandbox/kubernetes.py` `KubernetesStream` | quality | The sandbox dialling the worker over the pod network, with the same frames |
 | A task replays only on the provider it was frozen on, so switching provider means freezing again. | `replay/cell.py` | quality | Snapshots rebuilt on another provider from the same recipe |
 | The outside-program lists are now one `reach.py`, but `hook.py` keeps its own script-extension list and a copy of the environment agent's path regex. | `replay/hook.py` `CODE_FILE`; `replay/env_agent.py` | quality | One list |
 | MCP stand-ins offer the recorded names with an open schema. The capture holds each request's real `tools` array, but nothing reads it. | `replay/mcp_stub.py` `tools`; `replay/task.py` | quality for MCP-heavy teams | Freeze the recorded schemas |
@@ -275,7 +273,7 @@ verification, and the classifier's text limits as a mirror (they live only in
 | Clocks: commit time is still a filter (a commit at most `SKEW` after the read it explains; the landing window), and calls are split into before the task and the task by timestamp alone. Enterprise's fallback for imported sessions whose turns share one timestamp is gone, so such a session puts every call in the task. | `plan.py`; `snapshot.py`; `session.py` | quality | Prefer transcript evidence; record clock skew per session |
 | The blob store falls back to a local folder in the pod (bug 6). | `deploy/k8s/mining.yaml`; `blobs.py` | bug | Require the bucket |
 | *(new)* The object store is S3 or a local folder, in mining and in the gateway. There is no GCS or Azure backend. | `blobs.py`; `crates/core/src/blob.rs` | blocks other clouds' storage | A blob backend per cloud |
-| *(new)* The deploy files hard-code one AWS account's ECR, an ACM certificate, the region, the profile and the kube context. | `deploy/k8s/*.yaml`; `deploy/deploy.sh` | blocks someone else's deploy | Values from the environment |
+| *(new)* The deploy files hard-code one AWS account's ECR, an ACM certificate, the region, the profile and the kube context. Fixed: `deploy/k8s` is a base naming no cluster, each cluster an overlay (`deploy/clusters/<name>`), and `deploy.sh --cluster` (deploy/aws/README.md sets one up from nothing). Still AWS-only: ECR, the ALB Ingresses, IRSA. | `deploy/k8s/*.yaml`; `deploy/deploy.sh` | blocks another cloud's deploy | An overlay per cloud |
 
 No longer applies:
 

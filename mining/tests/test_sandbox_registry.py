@@ -95,6 +95,21 @@ def test_copies_oci_in_chunks(registries):
     assert len(ours.calls("PATCH")) > 1
 
 
+def test_a_registry_that_answers_each_chunk_201_is_uploaded_to_as_well(registries):
+    """ECR answers a chunk's PATCH with 201 Created, its Location and Range, where the spec says 202 Accepted; the
+    upload goes on (checked against ECR, 2026-11-20). A snapshot of any size is chunked, so this is every push."""
+    public = registries()
+    ours = registries()
+    ours.repos.add("snaps")
+    ours.patch_status = 201
+    big = {"blob": b"".join(hashlib.sha256(bytes([i])).digest() for i in range(200))}
+    _, amd64 = push_index(public, "base", "1", big, oci=True)
+    pinned = Snapshots(f"{ours.host}/snaps", Registry(chunk_size=1000)).ensure(f"{public.host}/base:1")
+    _, manifest = ours.manifest("snaps", pinned.split("@")[1])
+    assert layer_files(ours.blob("snaps", manifest["layers"][0]["digest"]))["blob"] == big["blob"]
+    assert len(ours.calls("PATCH")) > 1
+
+
 def test_an_image_already_there_is_only_pinned(registries):
     ours = registries()
     digest = push_image(ours, "snaps", "base", FILES)

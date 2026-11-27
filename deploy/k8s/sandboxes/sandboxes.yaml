@@ -19,6 +19,8 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: tuneloop-sandboxes
+  labels:
+    tuneloop.dev/part: sandboxes
 ---
 # Pods naming this class land only on nodes labelled for it, and tolerate
 # the taint that keeps everything else off those nodes.
@@ -26,6 +28,8 @@ apiVersion: node.k8s.io/v1
 kind: RuntimeClass
 metadata:
   name: gvisor
+  labels:
+    tuneloop.dev/part: sandboxes
 handler: runsc
 scheduling:
   nodeSelector:
@@ -40,6 +44,8 @@ kind: NetworkPolicy
 metadata:
   name: deny-all
   namespace: tuneloop-sandboxes
+  labels:
+    tuneloop.dev/part: sandboxes
 spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
@@ -49,6 +55,8 @@ kind: NetworkPolicy
 metadata:
   name: egress-to-internet
   namespace: tuneloop-sandboxes
+  labels:
+    tuneloop.dev/part: sandboxes
 spec:
   podSelector:
     matchLabels:
@@ -83,21 +91,16 @@ spec:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
 ---
-# The mining service. For IRSA, annotate with the role that may push to and
-# pull from the snapshot repository (SANDBOXES.md, "ECR and IAM").
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: mining
-  namespace: tuneloop
-  # annotations:
-  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/tuneloop-mining
----
+# What the mining service and the replay workers do to sandbox pods, as the
+# `mining` ServiceAccount (mining.yaml). Its IAM role also pushes to and pulls
+# from the snapshot repository (SANDBOXES.md, "ECR and IAM").
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: mining-sandboxes
   namespace: tuneloop-sandboxes
+  labels:
+    tuneloop.dev/part: sandboxes
 rules:
   - apiGroups: [""]
     resources: [pods]
@@ -116,6 +119,8 @@ kind: RoleBinding
 metadata:
   name: mining-sandboxes
   namespace: tuneloop-sandboxes
+  labels:
+    tuneloop.dev/part: sandboxes
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

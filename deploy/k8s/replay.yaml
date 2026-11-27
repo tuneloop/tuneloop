@@ -8,8 +8,8 @@
 # calls come back through a relay over the provider's own exec stream to this
 # pod, which sends them to the gateway on the organization's Mining key and to
 # the cell's environment agent. So this pod needs the gateway's Service and
-# the sandbox provider's API, and the sandbox needs neither. Modal or Docker
-# sandboxes: Kubernetes ones have no stream yet.
+# the sandbox provider's API, and the sandbox needs neither: Modal's, the
+# Docker host's, or this cluster's API server for Kubernetes sandboxes.
 #
 # Built with mining and rolled by deploy.sh after the gateway, whose
 # migration 043 makes its tables and whose model listing carries each model's
@@ -31,6 +31,8 @@ kind: Deployment
 metadata:
   name: replay
   namespace: tuneloop
+  labels:
+    tuneloop.dev/part: replay
 spec:
   replicas: 2
   selector:
@@ -52,7 +54,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: replay
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
+          image: tuneloop-mining:latest
           # Runs or comparisons at once in this pod: each holds a thread, and
           # a relay into its sandbox, for as long as it runs (hours, for a run).
           # The threads share one Python process, so more at once is more

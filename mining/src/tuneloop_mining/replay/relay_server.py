@@ -64,10 +64,14 @@ class Server:
     # -- to the worker -----------------------------------------------------------
 
     def send(self, header: dict, body: bytes = b"") -> None:
-        data = frames.encode(header, body)
+        data = memoryview(frames.encode(header, body))
         with self._lock:
             try:
-                self._out.write(data)
+                # stdout is raw (`python3 -u`): a write may take only part of what it is given, and says how much. A
+                # gVisor sandbox's exec takes 64 KiB at most, often 32: what isn't written again is lost, and the
+                # worker reads the frames after it out of step.
+                while data:
+                    data = data[self._out.write(data) :]
                 self._out.flush()
             except (BrokenPipeError, ValueError, OSError):
                 self.loop.call_soon_threadsafe(self.closed.set)

@@ -244,9 +244,11 @@ worker (mining service)                                  sandbox: the task's har
   cell. It says `ready` once both ports listen.
   - On Modal that is `Sandbox.exec(..., text=False)`, whose stdin the worker
     writes (`write`, `drain`) and whose stdout it reads as a stream. On Docker
-    it is an attached exec on a socket of its own; on Kubernetes it would be
-    the exec websocket the provider already uses (not built while that path
-    is shelved).
+    it is an attached exec on a socket of its own; on Kubernetes it is the
+    exec websocket the provider already uses, in binary mode with stdin,
+    which one thread of its own reads and writes (`KubernetesStream`: the
+    client is built for one thread, and a TLS connection isn't safe to read
+    and write from two).
   - The connection is the worker's own, outward, to the provider's API.
     Nothing connects into the network the gateway is in, and the sandbox needs
     no network for it.
