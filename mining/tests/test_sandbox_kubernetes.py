@@ -370,15 +370,23 @@ def test_pod_is_isolated_and_limited(cluster, ours, base):
                     "command": ["sleep", "infinity"],
                     "workingDir": "/",
                     "securityContext": {"runAsUser": 0, "runAsGroup": 0},
+                    # CPU may burst to twice the request on a node's idle cores; memory is held to its request.
                     "resources": {
                         "requests": {"cpu": "1500m", "memory": "2048Mi"},
-                        "limits": {"cpu": "1500m", "memory": "2048Mi"},
+                        "limits": {"cpu": "3000m", "memory": "2048Mi"},
                     },
                 }
             ],
         },
     }
     sb.close()
+
+
+def test_cpu_burst_sets_the_cpu_limit(cluster, ours, base):
+    make(cluster, ours, cpu_burst=1.0).start(base, limits=Limits(cpu=2, memory_mb=8192, timeout_s=900))
+    _, pod = pod_dict(cluster)
+    resources = pod["spec"]["containers"][0]["resources"]
+    assert resources["requests"] == resources["limits"] == {"cpu": "2000m", "memory": "8192Mi"}
 
 
 def test_network_and_optional_scheduling(cluster, ours, base):

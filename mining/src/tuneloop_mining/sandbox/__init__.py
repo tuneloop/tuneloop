@@ -17,6 +17,9 @@ Settings, from the environment:
                            on a development cluster.
     SANDBOX_NODE_SELECTOR  `key=value[,key=value…]`, to keep them on the gVisor
                            node group. Default none.
+    SANDBOX_CPU_BURST      How many times its CPU request a sandbox may use when
+                           its node has cores idle. Default 2; 1 holds it to its
+                           request.
     REGISTRY_USERNAME      Credentials for SNAPSHOT_REGISTRY's host when it is
     REGISTRY_PASSWORD      not ECR, sent to that host only. An ECR host signs in
                            with the AWS credentials boto3 finds (in the cluster,
@@ -97,9 +100,17 @@ def _kubernetes(env: Mapping[str, str]) -> Provider:
             raise SandboxError(f"SANDBOX_NODE_SELECTOR should be key=value[,key=value…], not {pair!r}")
         selector[key.strip()] = value.strip()
 
+    try:
+        burst = float(env.get("SANDBOX_CPU_BURST") or 2)
+    except ValueError:
+        burst = 0.0
+    if not burst >= 1:  # a limit below the request is one Kubernetes refuses
+        raise SandboxError(f"SANDBOX_CPU_BURST should be a number of at least 1, not {env['SANDBOX_CPU_BURST']!r}")
+
     return KubernetesProvider(
         snapshots=Snapshots(target, registry),
         namespace=env.get("SANDBOX_NAMESPACE") or "tuneloop-sandboxes",
         runtime_class=env.get("SANDBOX_RUNTIME_CLASS", "gvisor"),
         node_selector=selector,
+        cpu_burst=burst,
     )

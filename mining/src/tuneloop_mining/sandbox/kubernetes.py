@@ -7,7 +7,12 @@ A sandbox is a Pod idling in `sleep infinity`, in the sandbox namespace:
   - no service-account token, no service links, `restartPolicy: Never`, and
     `activeDeadlineSeconds` from the limits, so it is gone after its time
     even if nobody deletes it;
-  - requests and limits both from `Limits`;
+  - requests from `Limits`, and its limits too but for CPU's, which is
+    `cpu_burst` times the request: a busy sandbox goes on into the cores
+    its node has idle, and still gets its request's worth when every
+    sandbox there is busy, while how many fit on a node is unchanged.
+    Memory has no such give (a sandbox over its limit is killed), so its
+    limit is its request;
   - labelled `tuneloop.dev/sandbox-network: none|egress`, which is what the
     namespace's NetworkPolicies select on. The label is the network;
   - annotated `safe-to-evict: "false"`: a cluster autoscaler never takes
@@ -109,8 +114,10 @@ class KubernetesProvider:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         start_timeout: int = 900,
+        cpu_burst: float = 2.0,
     ):
         self.snapshots = snapshots
+        self.cpu_burst = cpu_burst
         self.namespace, self.runtime_class, self.node_selector = namespace, runtime_class, node_selector or {}
         self.scratch, self.chunk_size, self.start_timeout = scratch, chunk_size, start_timeout
         self._api, self._connect = api, connect or self._stream
@@ -159,7 +166,8 @@ class KubernetesProvider:
         labels: dict[str, str] | None,
         mounts: dict[str, str] | None = None,
     ) -> dict:
-        resources_ = {"cpu": f"{round(limits.cpu * 1000)}m", "memory": f"{limits.memory_mb}Mi"}
+        requests = {"cpu": f"{round(limits.cpu * 1000)}m", "memory": f"{limits.memory_mb}Mi"}
+        limits_ = {"cpu": f"{round(limits.cpu * self.cpu_burst * 1000)}m", "memory": f"{limits.memory_mb}Mi"}
         volumes = [
             {"name": f"mount-{i}", "image": {"reference": ref, "pullPolicy": "IfNotPresent"}}
             for i, ref in enumerate((mounts or {}).values())
@@ -187,7 +195,7 @@ class KubernetesProvider:
                     "command": ["sleep", "infinity"],
                     "workingDir": "/",
                     "securityContext": {"runAsUser": 0, "runAsGroup": 0},
-                    "resources": {"requests": dict(resources_), "limits": dict(resources_)},
+                    "resources": {"requests": requests, "limits": limits_},
                     **({"volumeMounts": volume_mounts} if volume_mounts else {}),
                 }
             ],
