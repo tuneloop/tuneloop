@@ -151,3 +151,22 @@ the group's maximum (on EKS a sandbox ran 76 s after it was asked for, from
 no nodes), and takes a node away once no sandbox has run on it for
 10 minutes, so the group costs nothing between studies. Without one, the group
 stays at its size, and the wait lasts until a running sandbox ends.
+
+**What a sandbox uses**, measured over one study on EKS (3 sessions and 4
+configs: 12 runs and 18 judgments; the kubelets' figures every 10 s):
+
+| | runs | judgments |
+|---|---|---|
+| CPU, the median sandbox's average | 0.3 | 0.2 |
+| memory, the median sandbox's peak | 1.4 GiB | 0.7 GiB |
+| memory, the highest peak | 4.9 GiB | 7.2 GiB |
+
+The session decides, not the model: in the one that builds and tests, every
+run and every judgment reached its 2 CPU and was throttled in 31–57% of the
+scheduler's periods, and its judgments peaked at up to 7.2 GiB of their 8. The nodes never used
+more than 4.0 of their 7.9 CPU meanwhile. So the CPU request decides how
+many sandboxes fit on a node, and the CPU limit how fast a busy one goes;
+memory can't come down without risking the heaviest. A sandbox started in
+2–27 s on a node with room, and 45–110 s when a node had to be added. Under
+gVisor a pod's memory is the sentry's memory file: read its working set, not
+its RSS, which stays near zero.

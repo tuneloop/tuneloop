@@ -501,11 +501,11 @@ the sandbox node, our base image, the harness image mounted):
 **In the control plane**, an organization's owner picks Kubernetes in the
 Sandbox panel on the Session Replay tab; Modal stays on offer beside it.
 
-**What runs on them so far.** Session preps (a session's checkout and its
-installs, snapshotted) use only what the Kubernetes provider has, so they
-should run on its sandboxes; none has yet. A study's runs and
-judging don't yet: they need the Kubernetes provider to hold a command open
-for the relay, and to mount the harness image, neither built
-(`mining/src/tuneloop_mining/sandbox/kubernetes.py`, `stream` and `start`'s
-`mounts`). Until then an organization on Kubernetes can prepare a study but
-not run it.
+**What has run on them.** A whole study, on 2026-11-26: 3 sessions and 4
+configs. Its preps, its 12 runs (every one finished and graded) and its 18
+judgments all ran in gVisor sandboxes, 4 at once, on a group that grew from no
+nodes to two and back. A run took 6–38 minutes; a judgment 4–8 minutes with a
+GPT judge and 9–30 with a Gemini one. From picking its sessions to its ratings,
+the study took 2 h 07 min. Repo images aren't built on Kubernetes yet, so every
+prep installs its repo by the rules. What the sandboxes used is in
+[../k8s/SANDBOXES.md](../k8s/SANDBOXES.md), "Where sandboxes run".
