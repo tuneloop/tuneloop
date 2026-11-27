@@ -1,0 +1,46 @@
+# The cluster autoscaler's IAM role and ServiceAccount (deploy/aws/README.md,
+# step 6), for the sandbox node group:
+#
+#   eksctl create iamserviceaccount -f deploy/aws/autoscaler.yaml --approve
+#
+# The policy is the autoscaler's own recommended one (its AWS README), written
+# out rather than eksctl's `autoScaler` well-known policy, whose actions eksctl
+# doesn't list: `eks:DescribeNodegroup` is what lets it scale a managed group
+# up from no nodes. It may read every group, and resize only those tagged
+# `tuneloop.dev/autoscaled` (step 6 tags the sandbox group's).
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: tuneloop-k8s
+  region: us-east-1
+iam:
+  withOIDC: true
+  serviceAccounts:
+    - metadata:
+        name: cluster-autoscaler
+        namespace: kube-system
+      roleName: tuneloop-k8s-cluster-autoscaler
+      attachPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - autoscaling:DescribeAutoScalingGroups
+              - autoscaling:DescribeAutoScalingInstances
+              - autoscaling:DescribeLaunchConfigurations
+              - autoscaling:DescribeScalingActivities
+              - autoscaling:DescribeTags
+              - ec2:DescribeImages
+              - ec2:DescribeInstanceTypes
+              - ec2:DescribeLaunchTemplateVersions
+              - ec2:GetInstanceTypesFromInstanceRequirements
+              - eks:DescribeNodegroup
+            Resource: "*"
+          - Effect: Allow
+            Action:
+              - autoscaling:SetDesiredCapacity
+              - autoscaling:TerminateInstanceInAutoScalingGroup
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/tuneloop.dev/autoscaled: "true"

@@ -10,7 +10,11 @@ import yaml
 from kubernetes import client
 
 MANIFEST = Path(__file__).resolve().parents[2] / "deploy" / "k8s" / "mining.yaml"
-MODELS = {"Deployment": client.V1Deployment, "PersistentVolumeClaim": client.V1PersistentVolumeClaim}
+MODELS = {
+    "Deployment": client.V1Deployment,
+    "PersistentVolumeClaim": client.V1PersistentVolumeClaim,
+    "ServiceAccount": client.V1ServiceAccount,
+}
 
 
 @pytest.fixture(scope="module")

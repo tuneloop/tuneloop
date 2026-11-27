@@ -145,6 +145,8 @@ class Kubelet:
     CHUNK = 32 << 10
 
     def __init__(self, argv, sock, sent):
+        if argv[:3] == ["timeout", "-s", "KILL"]:
+            argv = argv[4:]  # no GNU timeout on macOS; nothing here runs long
         self.raw = sock  # websocket-client lets go of its socket once the connection ends
         self.ws = websocket.WebSocket()
         self.ws.sock, self.ws.connected = sock, True
@@ -506,16 +508,14 @@ def test_a_broken_stream_is_a_sandbox_error(cluster, ours, base):
         sb.exec("true", timeout=5)
 
 
-def test_files_go_in_and_out_in_chunks(cluster, ours, base, tmp_path):
-    sb = make(cluster, ours, chunk_size=1000).start(base)
+def test_files_go_in_and_out(cluster, ours, base, tmp_path):
+    sb = make(cluster, ours).start(base)
     root = tmp_path / "root"
     data = bytes(range(256)) * 12
 
-    before = len(cluster.execs)
     sb.put(f"{root}/a dir/b.bin", data, mode=0o600)
     assert (root / "a dir" / "b.bin").read_bytes() == data
     assert oct((root / "a dir" / "b.bin").stat().st_mode & 0o777) == oct(0o600)
-    assert len(cluster.execs) - before >= 4  # three chunks, then unpack
 
     sb.put_tar(f"{root}/repo", tar_of({"sub": None, "sub/x.py": b"x = 1\n", "big": data}))
     assert (root / "repo" / "sub" / "x.py").read_bytes() == b"x = 1\n"
@@ -527,8 +527,32 @@ def test_files_go_in_and_out_in_chunks(cluster, ours, base, tmp_path):
     assert os.listdir(cluster.scratch) == []
 
 
+def test_a_file_moves_over_one_exec_whatever_its_size(cluster, ours, base, tmp_path):
+    """A repo's checkout or a snapshot's tar can be gigabytes. In base64 pieces, an exec each, 512 MiB took 34 s
+    out of a sandbox; over one binary exec, 2.2 s (2026-11-21)."""
+    sb = make(cluster, ours).start(base)
+    root = tmp_path / "root"
+    large = os.urandom(20 << 20)
+
+    def execs(move):
+        before = len(cluster.execs)
+        got = move()
+        return len(cluster.execs) - before, got
+
+    assert execs(lambda: sb.put(f"{root}/small/f", b"x"))[0] == execs(lambda: sb.put(f"{root}/large/f", large))[0]
+    assert (root / "large" / "f").read_bytes() == large
+
+    (small_n, _), (large_n, tar) = (
+        execs(lambda: sb.get_tar(f"{root}/small")),
+        execs(lambda: sb.get_tar(f"{root}/large")),
+    )
+    assert small_n == large_n
+    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+        assert t.extractfile("./f").read() == large
+
+
 def test_snapshot_appends_what_the_capture_found(cluster, ours, base):
-    sb = make(cluster, ours, chunk_size=1000).start(base, labels=MAKES_AN_IMAGE)
+    sb = make(cluster, ours).start(base, labels=MAKES_AN_IMAGE)
     cluster.layer_tar = tar_of({"srv/repo": None, "srv/repo/a.py": b"print(1)\n" * 300})
     cluster.gone = b"etc/os-release\0"
 
