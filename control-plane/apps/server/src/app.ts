@@ -30,6 +30,7 @@ import { MAX_UPLOAD_BYTES, registerIngestRoutes } from './routes/ingest'
 import { registerImportClientRoutes } from './routes/import-client'
 import { loadImportClient, type ImportClient } from './import-client'
 import { registerInviteRoutes } from './routes/invites'
+import { registerJiraRoutes } from './routes/jira'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
@@ -67,6 +68,8 @@ export interface AppDeps {
   maxRepoBundleBytes?: number
   /** GitHub's API, for connecting an organization's App. A fake in tests. */
   github?: GithubClient
+  /** Jira's transport, for Settings' connection check. A fake in tests. */
+  jiraFetch?: typeof fetch
   /**
    * The sandbox providers this deployment offers for session replay, from
    * `SANDBOX_PROVIDERS`; none when absent. Modal is offered on top.
@@ -138,6 +141,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     configKey: deps.configKey ?? null,
     github: deps.github ?? githubClient(),
     publicOrigin,
+  })
+  registerJiraRoutes(app, {
+    db: deps.db,
+    configKey: deps.configKey ?? null,
+    ...(deps.jiraFetch ? { fetchImpl: deps.jiraFetch } : {}),
   })
   registerConfigRoutes(app, {
     db: deps.db,

@@ -26,5 +26,6 @@ create table if not exists org_jira (
 -- What a person's commits are matched to them by, in place of their sign-in
 -- email: an email, or a GitHub username (which also matches GitHub's noreply
 -- addresses and the login GitHub resolves for a commit). Null: the sign-in
--- email. Stored trimmed and lowercased: both are compared without case.
+-- email. A value with an `@` is an email, stored as typed and trimmed;
+-- anything else is a username, stored without a leading `@`.
 alter table users add column if not exists commit_identity text;

@@ -32,6 +32,7 @@ import {
   githubConnection,
   githubLinkOf,
   githubLinkOut,
+  githubPullsStatus,
   githubRepos,
   githubSetupOf,
   installUrl,
@@ -95,9 +96,17 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
     return { userId: v.id, orgId: v.orgId, role: v.role }
   }
 
-  /** What Settings shows: the App, and a setup link still out. Never a secret or a token. */
+  /**
+   * What Settings shows: the App, a setup link still out, and when the PR poll
+   * last read the organization's PRs (docs/artifacts.md §4). Never a secret or
+   * a token.
+   */
   async function shown(orgId: string) {
-    return { github: await githubConnection(deps.db, orgId), link: await githubLinkOut(deps.db, orgId) }
+    return {
+      github: await githubConnection(deps.db, orgId),
+      link: await githubLinkOut(deps.db, orgId),
+      pulls: await githubPullsStatus(deps.db, orgId),
+    }
   }
 
   app.get('/api/github', async (request, reply) => {
