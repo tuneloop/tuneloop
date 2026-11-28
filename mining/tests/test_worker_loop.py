@@ -15,14 +15,20 @@ class Stop(BaseException):  # not an Exception: the recipe agent's loop says tho
     pass
 
 
-def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch):
+def waiting_loop(monkeypatch, prep=None, reference=None):
+    """`worker.run`'s loop with every claim but one empty: that one's job handed back to wait each time. (the claims
+    it made, the sleeps it took)"""
     claims, sleeps = [], []
 
-    def claim(conn, version):
-        claims.append(1)
-        if len(claims) > CAP:
-            raise Stop
-        return "prep"
+    def claim(job):
+        def take(conn, version):
+            if job is not None:
+                claims.append(1)
+            if len(claims) > CAP:
+                raise Stop
+            return job
+
+        return take
 
     def sleep(s):
         sleeps.append(s)
@@ -32,11 +38,13 @@ def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch
     monkeypatch.setattr(worker.db, "connect", lambda url: None)
     monkeypatch.setattr(worker, "check_setups", lambda conn, key, settings: None)
     monkeypatch.setattr(worker.study_db, "claim_study", lambda conn: None)
-    monkeypatch.setattr(worker.study_db, "claim_prep", claim)
+    monkeypatch.setattr(worker.study_db, "claim_prep", claim(prep))
     monkeypatch.setattr(
         worker, "prep_one", lambda *a: "session prep o1 s1: waiting (another worker is making its session's snapshot)"
     )
     monkeypatch.setattr(worker.study_db, "claim_title", lambda conn: None)
+    monkeypatch.setattr(worker.references, "claim", claim(reference))
+    monkeypatch.setattr(worker, "reference_one", lambda *a: "session reference o1 s2: waiting (SandboxUnavailable)")
     monkeypatch.setattr(worker.GitHub, "keep_synced", lambda self: None)
     monkeypatch.setattr(worker.recipe_job, "thread", lambda *a: SimpleNamespace(start=lambda: None))
     monkeypatch.setattr(worker.time, "sleep", sleep)
@@ -44,7 +52,19 @@ def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch
 
     settings = worker.Settings(database_url="postgres://", gateway_url="http://gateway")
     worker.run(settings, None, None, parallel=1, label=lambda *a: None)
+    return claims, sleeps
+
+
+def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch):
+    claims, sleeps = waiting_loop(monkeypatch, prep="prep")
     assert len(claims) == 3, f"the loop took the waiting prep back {len(claims)} times without a pause"
+    assert sleeps == [worker.WAIT_S] * 3
+
+
+def test_a_reference_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch):
+    """A session's reference whose snapshot another worker is making, or whose provider didn't answer."""
+    claims, sleeps = waiting_loop(monkeypatch, reference="reference")
+    assert len(claims) == 3, f"the loop took the waiting reference back {len(claims)} times without a pause"
     assert sleeps == [worker.WAIT_S] * 3
 
 

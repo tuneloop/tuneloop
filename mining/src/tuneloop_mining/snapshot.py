@@ -587,20 +587,21 @@ def reference_lines(plan: dict, ran: dict, patches: list[dict]) -> list[dict]:
                 taken[key] += 1
                 repo = p.get("repo") or plan.get("repo")
                 side = "added" if x[0] == "+" else "removed"
+                copy = ((repo or "").lower(), path, side, x[1:])  # as the rows are keyed: owner and name lowercased
                 rows.append(
                     {
                         "repo": repo,
                         "path": path,
                         "side": side,
                         "line_hash": x[1:],
-                        "nth": copies[(repo, path, side, x[1:])],
+                        "nth": copies[copy],
                         "branch": p.get("branch"),
                         "step": st["n"] if st else None,
                         "call_id": st.get("call") if st else None,
                         "ts": f"{st['time']}+00:00" if st and st.get("time") else None,
                     }
                 )
-                copies[(repo, path, side, x[1:])] += 1
+                copies[copy] += 1
     return rows
 
 
