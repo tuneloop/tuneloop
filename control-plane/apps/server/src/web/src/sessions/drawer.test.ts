@@ -3,8 +3,8 @@
  * how a reply's thinking sits among its tool calls and messages.
  */
 import { describe, expect, it } from 'vitest'
-import type { SubagentInfo, TranscriptTool, TranscriptTurn } from '@/lib/api'
-import { transcriptBlocks, type Item } from './drawer'
+import type { SessionArtifact, SubagentInfo, TranscriptTool, TranscriptTurn } from '@/lib/api'
+import { artifactChipsHtml, transcriptBlocks, type Item } from './drawer'
 
 const prompt = (text: string): TranscriptTurn => ({ role: 'user', sidechain: false, text, tools: [] })
 const reply = (text: string, tools: TranscriptTool[] = [], thinking?: string): TranscriptTurn => ({
@@ -81,5 +81,52 @@ describe('thinking', () => {
     const spawn: TranscriptTool = { name: 'Agent', action: 'task_spawn', ok: true, agentId: 'a1' }
     const out = html([reply('', [spawn, ...calls('Read')], 'Hand the survey to a subagent.')], [{ agentId: 'a1' }])
     inOrder(out, ['Hand the survey to a subagent.', 'Spawned subagent', 'Tool calls · 1', '>Read<'])
+  })
+})
+
+describe("the Summary's PRs and tickets", () => {
+  const art = (o: Partial<SessionArtifact> & { id: string }): SessionArtifact => ({
+    kind: o.id.startsWith('pr:') ? 'pr' : 'ticket',
+    title: null,
+    ident: o.id.split(/[:]/).pop() ?? null,
+    status: null,
+    repo: null,
+    externalId: null,
+    role: 'contributed',
+    source: 'derived',
+    artifactSource: null,
+    parentArtifactId: null,
+    issuetype: null,
+    storyPoints: null,
+    confidence: null,
+    ...o,
+  })
+
+  it('lists the PRs, then the tickets with each under its parent, each linking out', () => {
+    const out = artifactChipsHtml([
+      art({ id: 'jira:AL-5', parentArtifactId: 'jira:AL-2' }),
+      art({ id: 'jira:AL-2' }),
+      art({ id: 'pr:o/r:4', repo: 'o/r', externalId: 'https://github.com/o/r/pull/4', confidence: 0.6 }),
+      art({ id: 'jira:AL-9', parentArtifactId: 'jira:AL-404' }),
+    ])
+    inOrder(out, [
+      'data-id="pr:o/r:4"',
+      'data-id="jira:AL-2"',
+      'class="tix-indent" style="width:14px"',
+      'data-id="jira:AL-5"',
+      'data-id="jira:AL-9"',
+    ])
+    expect(out).toContain('href="https://github.com/o/r/pull/4"')
+    expect(out).toContain('60% AI')
+    // A parent the session never touched isn't drawn: AL-9 is a root.
+    expect(out.match(/tix-indent/g)).toHaveLength(1)
+  })
+
+  it('caps a long list behind a button that shows the rest', () => {
+    const prs = Array.from({ length: 10 }, (_, i) => art({ id: `pr:o/r:${i + 1}` }))
+    const out = artifactChipsHtml(prs)
+    expect(out.indexOf('chip-rest')).toBeGreaterThan(out.indexOf('data-id="pr:o/r:8"'))
+    expect(out.indexOf('chip-rest')).toBeLessThan(out.indexOf('data-id="pr:o/r:9"'))
+    expect(out).toContain('data-n="10"')
   })
 })
