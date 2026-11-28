@@ -15,9 +15,10 @@ import {
   type BlobReader,
   type Validator,
 } from '@tuneloop/cp-config'
-import { openDb } from '@tuneloop/cp-store'
+import { githubClient, openDb } from '@tuneloop/cp-store'
 import { buildApp } from './app'
 import { loadServerConfig } from './config'
+import { startGithubPoll } from './github-poll'
 import { startImportLoop } from './import-loop'
 
 const config = loadServerConfig()
@@ -73,12 +74,17 @@ const app = await buildApp({
 // Uploaded sessions into documents (docs/local-session-import.md), beside the API.
 const imports = startImportLoop(db, app.log, { pricer: validator })
 
+// GitHub's PRs into the PR record (docs/artifacts.md §4). It mints tokens from
+// each organization's sealed App key, so it needs the key to run at all.
+const githubPoll = configKey ? startGithubPoll(db, configKey, githubClient(), app.log) : null
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     app.log.info(`${signal} -- closing`)
     void app
       .close()
       .then(() => imports.stop())
+      .then(() => githubPoll?.stop())
       .then(() => db.close())
       .then(() => process.exit(0))
   })

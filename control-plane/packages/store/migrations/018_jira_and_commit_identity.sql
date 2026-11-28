@@ -14,7 +14,11 @@ create table if not exists org_jira (
     api_token       jsonb       not null,
     set_by          text        references users (id) on delete set null,
     set_at          timestamptz not null default now(),
-    -- The poll's last pass: when, and what went wrong if it did.
+    -- When the poll's latest pass started: its claim, so two control planes
+    -- don't both poll one site, and its schedule (due again an interval later).
+    claimed_at      timestamptz,
+    -- When the last pass that succeeded started (the next pass re-reads what
+    -- changed since), and what went wrong with the latest pass, if anything.
     polled_at       timestamptz,
     poll_error      text
 );
@@ -22,5 +26,5 @@ create table if not exists org_jira (
 -- What a person's commits are matched to them by, in place of their sign-in
 -- email: an email, or a GitHub username (which also matches GitHub's noreply
 -- addresses and the login GitHub resolves for a commit). Null: the sign-in
--- email.
+-- email. Stored trimmed and lowercased: both are compared without case.
 alter table users add column if not exists commit_identity text;
