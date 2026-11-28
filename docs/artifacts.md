@@ -1,0 +1,487 @@
+# Artifacts: PRs, tickets and what they cost
+
+The plan of record for linking sessions to the PRs and Jira tickets they
+worked on, the Artifacts tab, and cost per artifact: E4 in
+[session-analytics.md](session-analytics.md), less its webhooks, with E6's line
+matching brought forward onto the session replay's reference. Decided in the
+discussion of 2026-11-28.
+
+Status (2026-11-28): planned. Nothing is built.
+
+Paths below that start `packages/` or `apps/` are in
+`~/projects/tuneloop-enterprise`.
+
+## 1. What this is
+
+- Every session is linked to the PRs and Jira tickets it worked on. Each PR
+  and ticket is charged with the spend of the blocks of sessions that
+  produced it.
+- The Artifacts tab lists PRs and tickets with their sessions and cost, and
+  the headline numbers: cost per merged PR, and cost per done ticket.
+- **Ported from enterprise:**
+  - its block partition (`packages/core/src/core/blocks.ts`);
+  - its PR links from tool calls (`processors/github-pr.ts`,
+    `processors/outcomes-git.ts`);
+  - its content-match attribution (`apps/worker/src/pr-attribution.ts`,
+    `packages/store/src/pr-attribution.ts`, design in
+    `docs/plans/pr-attribution.md`);
+  - its cost queries (`artifactList` and `costPerArtifact` in
+    `packages/store/src/store.ts`).
+  - The numbers are computed exactly as enterprise computes them. Its code
+    is ported, not re-derived.
+- **Ours, not enterprise's:**
+  - What a session changed comes from its replay's reference
+    ([studies.md](studies.md), "The session's reference"), not from the
+    inputs of its edit tools. That counts shell edits, worktrees and other
+    repos.
+  - GitHub and Jira are polled. Neither sends us webhooks.
+
+## 2. Decisions
+
+All made on 2026-11-28.
+
+### Integrations
+
+- **No webhooks, from GitHub or from Jira.**
+  - A deployment may sit in a VPC, and either would need inbound access to
+    it. Both are polled instead, outbound.
+  - What that costs is one poll interval's lag on a PR's or a ticket's
+    state, and nothing else:
+    - enterprise's Jira webhook only updated tickets it already held, and
+      never created one;
+    - enterprise also fetched a PR's state when it analysed a session.
+  - So this work brings no events to queue either (session-analytics.md,
+    open decision 8). Work is rows claimed with a lease, as everywhere else.
+- **The GitHub App we already register is enough.** It has `contents: read`,
+  `metadata: read` and `pull_requests: read`. No new permission and no
+  webhook.
+- **Jira Cloud first, one site per organization.**
+  - A service account's email and API token, sealed under the organization
+    as provider credentials are.
+  - Data Center comes later. The client is written so that it is an auth
+    header and an API path away.
+- **No Linear.**
+
+### Links
+
+- **PR links come from tool calls and from content match,** as in enterprise.
+  - Tool calls: `gh pr create`, `merge` and `review`, and the GitHub MCP
+    pull-request tools.
+  - Reading a PR (`gh pr view`, a pasted link) is not a link. Enterprise
+    left reads to its LLM step, which is not ported (§11).
+- **Content match keeps enterprise's committer scoping.**
+  - A PR's candidates are the sessions of its author and committers.
+  - Without it, a session's lines would be tried against far too many PRs.
+  - Our own PRs are nearly all one person's, so precision without scoping
+    could not be measured on them anyway.
+  - A committer is matched to a user by the session owner's sign-in email. A
+    profile field overrides it (§6).
+- **Tickets, for now, come only from explicit mentions in PRs and commits:**
+  - a key in a PR's title, head branch or commit messages;
+  - a key in a session's own commit messages or `gh pr create --title`.
+  - Enterprise's other ticket evidence and its LLM layers follow next (§11).
+- **No links added or removed by hand yet.**
+- **PRs in repos the App can't reach are dropped.** That covers open source,
+  personal repos and other organizations' repos.
+
+### Cost
+
+- **A PR's or ticket's cost is enterprise's:**
+  - the distinct model calls in the blocks charged to it, summed;
+  - for a ticket, over its subtree.
+  - Its production blocks and the blocks that reviewed it count alike.
+- **A model call's cost is what the gateway recorded** (`requests.cost_usd`).
+  - Imported sessions count, at the cost the import estimated for them.
+    Their share is marked as estimated.
+  - Synthetic sessions are left out (`sessions.synthetic`), as E4 already
+    says.
+- **A side call goes to the block that was running when it was made.**
+- **When two sources charge the same block, enterprise's ranking decides.**
+  - Content match beats an explicit review, which beats the tool-call fill.
+  - A tie goes to the lower PR number.
+  - The rule is applied in one place (§3), not by each writer.
+- **No unconverted-spend view yet.**
+
+### Who sees what
+
+- **Owners and admins see every artifact.**
+- **A member sees the artifacts their own sessions link to,** costed from
+  those sessions alone.
+  - Enterprise's tab is unscoped. This follows our Sessions tab instead.
+  - An owner's or admin's numbers are enterprise's exactly. A member's are
+    their slice of them.
+
+### References
+
+- **Every session gets a reference,** not only one a study keeps.
+  - Filtering on edit-tool calls would miss sessions that edited only
+    through the shell.
+  - The only sessions skipped are those with no shell, program or edit call
+    at all, since they cannot change a file.
+  - On connecting GitHub, references go back 30 days.
+  - A session that resumes gets a new reference once it is idle again, since
+    a reference covers the whole session.
+- **A reference-only prep is the session snapshot and the replay.**
+  Classifying calls, the draft and the decision list are not needed for a
+  patch, so no mining-model calls are made and no mining model need be
+  chosen.
+- **References use only idle sandbox capacity.** A study's preps and runs
+  never wait behind them.
+- **A session without a reference gets tool-call links only.** This covers no
+  sandbox provider, a repo the mirror doesn't hold, or a failed prep. An
+  edit-tool fallback is added only if such sessions turn out to be many.
+
+## 3. Blocks and cost (control plane)
+
+A new loop in the control plane, `analysis-loop.ts` beside the import loop.
+It runs there because the ported code is TypeScript.
+
+- **What it claims.**
+  - A session whose analysis is behind its rebuild, or behind
+    `ANALYSIS_VERSION`, claimed under a lease as `router sessions` claims
+    one.
+  - Synthetic sessions are skipped.
+- **Usage rows: one per model call in the session.** This is enterprise's
+  `usage_facts`.
+  - A captured session's rows are its `requests`. Their costs then sum to
+    `sessions.cost_usd`, which is the invariant enterprise relies on: blocks
+    partition every dollar.
+  - An imported session has no requests. Its rows are its document's replies,
+    at their estimated cost.
+- **Blocks: `core/blocks.ts`, ported whole.**
+  - `deterministicBlocks` and `boundaryKind`. That includes the
+    ticket-create and ticket-transition boundaries (`ticketBoundaryKind`
+    from `jira-ticket.ts`), so porting the rest of the ticket evidence later
+    doesn't move block numbers.
+  - `blockMembership`.
+  - A real user turn is decided by the rule the Sessions drawer already
+    uses.
+  - A subagent's calls roll up to the block of the call that spawned it
+    (the document's `subagents[].toolUseId`).
+  - A request the document doesn't place (a side call, a reply the client
+    dropped, one never answered) goes to the main thread's block running at
+    its time.
+- **Tables, gateway ledger, all with `org_id`:** `usage_facts`, `blocks`,
+  `block_usage`, `block_tool` (each call's block) and `artifacts`, plus:
+  - `session_artifacts` and `block_artifacts`, whose rows carry their
+    producer and source;
+  - `pr_ticket` (a PR's tickets, §7).
+  - In the gateway ledger because both the control plane and the mining
+    service write them, as `sessions` is.
+  - An artifact's id is unique per organization: `pr:owner/repo:N`,
+    `jira:KEY`.
+- **PR links from tool calls: `parsePrRefs` and `outcomes-git`, ported
+  exactly.**
+  - A create or merge is a `created` link (explicit). A `gh pr review` or
+    MCP review is a `reviewed` link, with its verdict.
+  - Blocks are backward-filled to the next create or merge (`contributed`)
+    or review (`reviewed`). Blocks after the session's last PR event are
+    charged to no PR.
+- **One reconcile rule.**
+  - Both writers insert their own block rows, each deleting only its own.
+  - A view picks each block's PR by enterprise's ranks: content match 4,
+    explicit review 3, tool-call fill 1; ties to the lower PR number. This
+    is `packages/store/src/block-reconcile.ts`'s rule, written once in SQL.
+  - Enterprise's rank 2, its LLM's reviews, has no producer here.
+  - Every cost query reads through the view.
+- **Ticket keys from the session's own commits.**
+  - Ported from `parseKeySightings` in `jira-ticket.ts`:
+    - the commit-message forms: `-m`, `-F -` with a heredoc the commit owns,
+      and `printf | git commit`;
+    - `gh pr create --title`;
+    - `ISSUE_KEY_SCAN` and `LOOKALIKE_PROJECTS`.
+  - Each is a `contributed` link (derived, confidence 0.4), as enterprise
+    writes a sighting. Being a link, not a block charge, it adds no cost
+    (§7).
+
+## 4. GitHub: the PR record (control plane)
+
+- **A poll per organization with an installation,** every 10 minutes, tuned
+  by a setting.
+  - The repos come from `GET /installation/repositories`.
+  - Each repo's PRs come from `GET /repos/{o}/{r}/pulls?state=all&sort=updated&direction=desc`,
+    paged back to the last poll. The first poll goes back 30 days.
+- **`pull_requests`: enterprise's 014, with `org_id`.**
+  - State is open, merged or closed, merged meaning closed with `merged_at`
+    set.
+  - Also kept: draft, author login, head and base branch, and opened,
+    merged and closed times.
+  - `updated_at` guards against an older page overwriting a newer one.
+- **More for a PR that is an artifact:**
+  - `GET /pulls/{n}`, for additions and deletions, which give its
+    complexity pill;
+  - `GET /pulls/{n}/commits`, for its commit messages (ticket keys, §7) and
+    its committers (§6).
+- **The `artifacts` row is kept current from it,** as enterprise's
+  `applyPrWebhookUpdate` kept it from the webhook.
+- **Settings shows when the poll last ran.**
+
+## 5. What a session changed: a reference for every session (mining service)
+
+### Each line's step
+
+- **The driver already writes each checkout's tree after every step.**
+  - `Trees.changed` (`mining/src/tuneloop_mining/driver.py`) uses a scratch
+    index (`git add -A`, `write-tree`) and then
+    `diff-tree --name-status` from the previous tree.
+  - The same diff with `-p --unified=0` gives each step's set of line edits:
+    side (added or removed), repo, repo-relative path, and a hash of the
+    normalized line.
+- **File-tool steps get a diff of their own.**
+  - Today an Edit, Write or patch step's change is taken into the diff
+    before the next shell command and discarded.
+  - `trees.changed()` is run after those steps too.
+  - The tree diff is used rather than the call's `new_string`, since a misfit
+    edit lands differently from how it was written.
+- **Steps that only move content git already holds are not candidates:**
+  checkout and switch, stash, reset, restore, merge, rebase, pull,
+  cherry-pick, and the driver's own moves and worktree removals.
+  - Their diffs are still taken, so the next step's diff starts from the
+    right content.
+  - So a line git moved (a cherry-pick, a stash pop, a rebase) points to the
+    step that first wrote it, on whatever branch.
+- **At the end, each line of each patch gets the latest such step** with the
+  same side, repo, path and hash.
+  - Lines are keyed by repo, not by checkout, so a line written in a
+    worktree and cherry-picked elsewhere still matches.
+  - Copies are counted. Two copies of `return err` written by two steps go
+    one to each, newest first.
+  - A line with no such step has no step. It still counts toward AI%, but
+    charges no block.
+- **Normalization is enterprise's** (`meaningful()` in
+  `packages/core/src/attribution/authored-lines.ts`): whitespace collapsed,
+  and blank and bracket-only lines dropped.
+  - `GENERATED_FILES` and the generated-code patterns are excluded.
+  - A PR's lines are hashed the same way.
+- **A formatter's step** (`cargo fmt`, `prettier --write`) owns the lines it
+  rewrote. That is usually the block of the edits it reformatted.
+
+### The reference-only prep
+
+- **The session snapshot, then the reference** (`study/prep.py`'s
+  `reference`), as a study's prep makes them, with nothing else.
+  - The gitignored files the session read whole, which the replay lays in
+    first (AL-235), are read from the document's own reads. Today
+    `prep_one` takes them from the draft.
+- **Claimed under a lease.**
+  - Newest session first.
+  - Only when the organization's sandbox cap has room and no study prep or
+    run is waiting.
+- **Its own version, `REFERENCE_VERSION`,** separate from the prep's.
+  - Today a reference is keyed by its study prep's version, so any prep
+    change would remake every session's reference.
+  - A study's prep reuses a current reference instead of making one.
+- **Stored in two tables.**
+  - `session_references`: the patches, flags and summary as
+    `session_prep.reference` keeps them, the step log, what rebuild it was
+    made from, and the claim's state.
+  - `session_reference_lines`: one row per patch line, with its repo,
+    repo-relative path, side, line hash, and its step's call id and time.
+    This is enterprise's `session_authored_lines`, filled from the reference.
+- **Flags are kept and never drop a reference.** A misfit or diverged step
+  under-credits: its lines won't match a PR exactly.
+
+## 6. Content match (mining service)
+
+`apps/worker/src/pr-attribution.ts` and `packages/store/src/pr-attribution.ts`,
+ported, with `session_reference_lines` in place of `session_authored_lines`.
+It runs in the mining service, which holds both the references and the
+mirror.
+
+- **When a PR is due:**
+  - when it newly merges;
+  - when a merged PR, within 30 days, has a candidate whose reference
+    changed since the PR was matched;
+  - when `ATTRIBUTION_VERSION` changes.
+- **Candidates:** the sessions of the PR's resolved author and committers
+  that have a reference in its repo.
+- **The PR's side comes from the mirror,** not the App API: the three-dot
+  diff of its head against its base, with the base's blobs. The mirror
+  already fetches `refs/pull/*`.
+- **The rules are enterprise's, unchanged:**
+  - only lines new against the base count, matched exactly;
+  - a line's step must come before the merge;
+  - each line goes to one session: the PR author's first, then the earliest
+    edit, then the session id;
+  - a session needs 3 assigned lines (`MIN_MATCHED`), pruned and reassigned
+    until stable;
+  - an inferred link needs a 10% share (`CONF_THRESHOLD`), while a session
+    linked by a tool call keeps any share.
+  - One difference: a line's time is that of the step that last wrote it,
+    where enterprise's index took the first.
+- **What it writes:**
+  - `pr_attribution_lines` and `pr_attributions`, which give the PR's AI%;
+  - a session link, `edited`, derived, with the session's share as its
+    confidence;
+  - block rows by enterprise's cluster rule (`attributeBlocks`). Each
+    session's matched blocks are split into runs wherever the gap between
+    them exceeds max(2, ⌈total blocks × 0.1⌉). The run with the most matched
+    blocks wins (the earliest on ties), and its whole span is charged, at
+    rank 4.
+
+### Committer → user
+
+Enterprise tries four things in order: a GitHub login, a git identity, the
+sign-in email, and the login in a GitHub noreply address. It filled the first
+two from a settings field and from its upload hook. We have neither, so:
+
+- **By default, a commit's author email is matched to the sign-in email of
+  the user who owns the session.**
+- **A profile field overrides it:** the email or GitHub username the user
+  commits under, used in place of the sign-in email.
+  - A username also matches GitHub's noreply addresses
+    (`12345+login@users.noreply.github.com`) and the login GitHub resolves
+    for a commit.
+- **A committer nobody resolves adds no candidates.** That under-claims,
+  as enterprise does. Someone who commits under a personal email gets no
+  content-match credit until they set the field.
+
+## 7. Jira (control plane)
+
+- **Settings → Jira:** the site URL, the service account's email and API
+  token, and a connection check.
+  - `org_jira` goes in the control-plane ledger beside the credentials,
+    since only the control plane reads it.
+  - Settings shows when the poll last ran.
+- **The client is `packages/core/src/jira/gateway.ts`, ported:**
+  - Basic auth;
+  - `issuesByKeys` through `/rest/api/3/search/jql`, 100 keys at a time,
+    and `issue()`;
+  - a 404 recorded in `jira_missing_keys` and checked again after 30 days;
+  - one retry on a 429.
+  - Also ported: `parseJiraIssue`, `normalizeJiraState` with
+    `NEGATIVE_OUTCOMES`, and the climb to parents and epics
+    (`jira/ancestors.ts`, up to 5 rungs).
+- **Fetch and poll.**
+  - A key is fetched when it is first linked.
+  - Every 10 minutes, linked tickets updated since the last poll are read
+    again (`key in (…) AND updated >= …`).
+  - As enterprise's authoritative path allows, status may move backwards,
+    and a reopen clears `completed_at`.
+  - A key Jira doesn't know is dropped, as enterprise drops a sighted key
+    that 404s.
+- **A ticket is a `jira:KEY` artifact** with its parent as
+  `parent_artifact_id`.
+- **A PR's ticket, for now.** It is the key in the PR's title, else in its
+  head branch, else the key its commit messages name most.
+  - This is a first-version simplification, not a rule. It keeps
+    enterprise's rule of at most one ticket per block without deciding yet
+    how a PR's blocks are shared among several tickets.
+  - A PR can fix several tickets, so `pr_ticket` holds any number of
+    tickets per PR, and nothing downstream assumes one. The follow-on that
+    names them all (§11) decides the sharing.
+- **A ticket's block rows are its PRs' block rows,** from every session.
+  - Ticket cost is then enterprise's ticket query, unchanged: the subtree's
+    distinct model calls.
+  - What changes when the LLM layer is ported is where those rows come from,
+    not the query.
+- **A ticket named only in a session's commits** is linked to that session
+  but charged nothing. Enterprise's Tickets view lists it as "not measured"
+  and hides such tickets by default.
+
+## 8. The Artifacts tab
+
+Enterprise's `apps/server/src/client/artifacts.ts` and `ticket-table.ts`,
+rewritten in the control plane's React app. The server queries are ported
+from `artifactList` and `costPerArtifact`.
+
+- **PRs:**
+  - columns for the pull request (repo and number, title, complexity pill,
+    AI%), status, sessions, cost, created and merged;
+  - search and sort;
+  - "Sessions →" opens the Sessions tab filtered to the sessions with blocks
+    charged to the PR, each with its own cost, as enterprise's drill-in
+    does.
+- **Tickets:**
+  - the epic → story → subtask tree;
+  - columns for the ticket (key, title, issue type), status, sessions, cost,
+    points and created;
+  - tickets not measured hidden by default, with a toggle;
+  - drill-in over the subtree.
+- **The headline numbers, for the chosen window:**
+  - cost per merged PR (`costPerArtifact('pr')`): the merged PRs with a
+    session link, and the distinct model calls charged to them;
+  - cost per done ticket (`costPerArtifact('ticket')`): done tickets at
+    every level.
+- **The session drawer** shows its PRs and tickets as chips, without
+  enterprise's add and remove buttons.
+- **Scoping is §2's** "who sees what".
+- **The UI wording is agreed as a table** before the PR that adds the tab.
+
+## 9. Order of work
+
+Each step is a PR, except the first.
+
+1. **Measure on a prod sample** (approved 2026-11-28).
+   - Make references for about 30 sessions from the last 30 days, each of
+     which created a PR in a repo the App reaches, using the existing
+     snapshot and reference steps without the rest of the prep.
+   - Record per session: time and sandbox cost, failures and flags, and how
+     much of its explicitly linked PR's lines its reference holds.
+   - Scripts and results go in `.claude/experiments/artifacts/`.
+2. **The analysis loop, without network calls** (control plane):
+   - usage rows;
+   - blocks;
+   - tool-call PR links and the reconcile view;
+   - ticket keys from commits.
+3. **The GitHub poll** (control plane).
+4. **The PRs view, its headline number, the drawer's chips and the
+   drill-in** (control plane).
+5. **Per-step lines and line provenance in the driver; references for every
+   session; a study's prep reusing them** (mining service).
+6. **The profile field, then content match and AI%** (control plane, then
+   mining service).
+7. **Jira:**
+   - the connection, the client and the poll;
+   - PR tickets and ticket block rows;
+   - the Tickets view and its headline number.
+8. **Parity against the enterprise prod dump.**
+
+Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
+
+## 10. Exit
+
+- **A session that runs `gh pr create`** shows that PR on the PRs view
+  within the idle timeout plus one analysis pass, charged with the blocks up
+  to the create.
+- **A PR merged on GitHub** reads merged within one poll interval.
+- **A session whose edits were all made by `python3 - <<EOF` scripts,** and
+  whose developer opened its PR by hand, is linked to that PR by content
+  match. The PR's AI% counts those lines.
+  - Enterprise's index would credit nobody: that is the red→green pair.
+- **In a session that edited only through Edit,** every line of its
+  reference points to the Edit call whose `new_string` holds it.
+- **Each captured session's usage rows sum to `sessions.cost_usd`.**
+- **Enterprise's own tests pass, ported:**
+  - for `artifactList` and `costPerArtifact`: `review-cost`,
+    `artifact-drill-in`, `ticket-cost-*` and `cost-breakdown`'s
+    per-artifact cases;
+  - for attribution: `pr-attribution`.
+- **A ticket named in a merged PR's title** is on the Tickets view with that
+  PR's cost, and its epic's row includes it.
+- **Isolation:** a second organization sees none of it. A member sees only
+  the artifacts their sessions link to, costed from those sessions alone.
+- **Parity:** for sessions in both the enterprise prod dump and gateway
+  capture, tool-call PR links agree. Each difference is listed and
+  explained.
+
+## 11. Next, not in this plan
+
+- **The rest of enterprise's ticket evidence** (`jira-ticket.ts` in full):
+  - Jira MCP and `acli` creates, transitions, edits and reads;
+  - the session's branch as a sighting.
+- **Enterprise's LLM layers** (`enrich-session`):
+  - ticket runs, which charge blocks to tickets with no PR;
+  - review inference from PR reads;
+  - the owner's open tickets;
+  - PR complexity, work type and autonomy.
+- **Several tickets per PR.** Every key a PR names becomes a ticket of
+  that PR, and its blocks are shared among them by a rule decided then.
+- **Links added and removed by hand.**
+- **Unconverted spend.**
+- **Jira Data Center.**
+
+## 12. Open
+
+- **What a reference costs per session,** which step 1 measures. It decides
+  whether references for every session stay on the default sandbox cap.

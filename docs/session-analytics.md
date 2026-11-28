@@ -23,9 +23,12 @@ Status (2026-11-28):
   Claude Code, Codex, pi and opencode sessions, and the repos they ran in,
   uploaded once into a deployment, so a first study can run before anything
   has been captured (§2).
-- **Not started:** E1 (deferred, §5); E3's analysis; the rest of E4
-  (webhooks, PR and ticket records, Jira, the Artifacts tab, cost per
-  artifact); E6.
+- **Planned (2026-11-28), not started:** the rest of E4 (PR and ticket
+  records, Jira, the Artifacts tab, cost per artifact), polled rather than
+  sent by webhooks, with E6's line matching brought forward onto the session
+  replay's reference: [artifacts.md](artifacts.md).
+- **Not started:** E1 (deferred, §5); E3's analysis, besides the block
+  partition artifacts.md ports; E6's ledger readers (churn, defect rate).
 - **Not recorded as met:** E2's coverage and parity exits, and E5's exit.
   E7's exit and next steps went with E7.
 
@@ -70,8 +73,10 @@ Here, the gateway already sees every model call. So:
 - **Identity is the gateway key.** Every key belongs to one user. No header
   carries an email.
 - **No job queue until there is an event to queue.** Session analysis runs from
-  a worker that sweeps for idle sessions. The queue is chosen at E4, when
-  webhooks bring the first real events (open decision 8).
+  a worker that sweeps for idle sessions. The queue was to be chosen at E4,
+  when webhooks brought the first real events (open decision 8). E4 polls
+  GitHub and Jira instead (decided 2026-11-28, [artifacts.md](artifacts.md)),
+  so it brings none.
 - **Task Replay v2 was ported, then removed on 2026-11-17 in favour of
   studies (E7). Bench (one task per merged PR) was never ported.**
 - **Not ported:** skills, instructions and CLAUDE.md snapshots, tool health
@@ -448,6 +453,19 @@ unchanged.
 Status (2026-11-28): only the App and the repo mirror are built (below,
 "Started first, for mining"). The rest is not started.
 
+**Planned again (2026-11-28) in [artifacts.md](artifacts.md),** which
+supersedes the plan below wherever they differ:
+- **No webhooks.** GitHub and Jira are both polled, since a deployment may
+  sit in a VPC with no inbound access. So there is no `webhook_deliveries`,
+  and no webhook added to the App.
+- **Content match comes forward from E6,** run on the session replay's
+  reference rather than on edit-tool inputs. The cost number is published
+  with it. That is the change "inferred links will change it", below,
+  waited for.
+- **Tickets, for now, come only from keys in PRs and commits.** The rest of
+  `jira-ticket` and enterprise's LLM layers follow.
+- **The cost queries are enterprise's, ported exactly.**
+
 - **Port the GitHub App and its pieces:**
   - the webhook route and `pull_requests`/`webhook_deliveries`;
   - installation tokens;
@@ -633,6 +651,13 @@ rules.
     fitting is recorded.
 
 ### E6 — Line attribution, churn, defect rate
+
+**Re-planned (2026-11-28).** The `pr-attribution` job and its ledger move to
+E4 ([artifacts.md](artifacts.md) §5–6). There, a session's lines come from
+its replay's reference, which counts shell edits, so E6a and E6b become one
+step. A line's repo and repo-relative path come with the reference, so they
+no longer wait on `session_context`. What remains here is churn and defect
+rate, read from that ledger. The plan below stood until then.
 
 - **E6a: port it as it is.**
   - `authored-lines` (edit-tool inputs only), the `pr-attribution` job, the
@@ -930,8 +955,10 @@ Still open on 2026-11-28: 2, 3, 6, 7 and 8.
 8. **A job queue, at E4.** GitHub and Jira webhooks are the first real events,
    and Task Replay runs need concurrency limits and timeouts. Neither forced
    it: the webhooks aren't built, and study runs and the import's uploads
-   are rows claimed with a lease, the runs capped by the sandbox limit. What
-   was found when this was deferred (2026-10-26):
+   are rows claimed with a lease, the runs capped by the sandbox limit. On
+   2026-11-28 E4 chose polling over webhooks ([artifacts.md](artifacts.md)),
+   so E4 forces no queue either. This stays open for whatever first brings
+   real events. What was found when this was deferred (2026-10-26):
    - **Redis** exists, but only for the gateway's prefix and pin tables. It is
      set up as a throwaway cache (no snapshots, no append-only file, no
      volume) and is optional: with `REDIS_URL` unset, a single gateway keeps
