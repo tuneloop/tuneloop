@@ -146,7 +146,8 @@ end)"""
 
 # A merged PR is due: never attributed (or only tried), attributed at an older version, or merged within FRESH_DAYS
 # with a reference made since by a candidate (a committer's session with lines in its repo) or by a session it
-# credits, whose lines may have gone. Newest merge first. A row with a lease that holds, or with its attempts spent,
+# credits, whose lines may have gone, or with a session it credits analysed again since: the control plane's
+# analysis writes the blocks a line's call is in, and can move them without a new reference. Newest merge first. A row with a lease that holds, or with its attempts spent,
 # is left alone.
 _CLAIM = (
     """
@@ -185,7 +186,15 @@ with due as (
                         and exists (select 1 from pr_attribution_lines p
                                      where p.org_id = pr.org_id and p.repo_owner = pr.repo_owner
                                        and p.repo_name = pr.repo_name and p.number = pr.number
-                                       and p.session_id = r.session_id)))))))
+                                       and p.session_id = r.session_id))
+              or exists (
+                     select 1
+                       from session_analysis sa
+                      where sa.org_id = pr.org_id and sa.analyzed_at > a.computed_at
+                        and exists (select 1 from pr_attribution_lines p
+                                     where p.org_id = pr.org_id and p.repo_owner = pr.repo_owner
+                                       and p.repo_name = pr.repo_name and p.number = pr.number
+                                       and p.session_id = sa.session_id)))))))
      order by pr.merged_at desc nulls last, pr.org_id, pr.repo_owner, pr.repo_name, pr.number
      limit 1
 )

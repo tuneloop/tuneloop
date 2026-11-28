@@ -292,6 +292,26 @@ def test_a_credited_sessions_newer_reference_makes_the_pr_due_even_with_no_lines
     assert claim(ledger).number == 7
 
 
+def test_a_credited_session_analysed_again_makes_the_pr_due_and_one_analysed_before_does_not(ledger):
+    """The PR's block rows are the session's blocks, which the control plane's analysis writes. A re-analysis (or a
+    first one, after the attribution ran) can move them without a new reference, so the PR is matched again."""
+    user(ledger, "u1", "octo@acme.com")
+    session(ledger, "s1", "u1")
+    pull(ledger, 7)
+    computed(ledger, 7, at=NOW - timedelta(hours=1))
+    ledger.execute(
+        "insert into pr_attribution_lines (org_id, repo_owner, repo_name, number, path, line_hash, side, session_id) "
+        "values ('o1', 'acme', 'widgets', 7, 'src/a.ts', 'h', 'added', 's1')"
+    )
+    ledger.execute(
+        "insert into session_analysis (org_id, session_id, version, analyzed_at) values ('o1', 's1', 1, %s)",
+        (NOW - timedelta(hours=2),),
+    )
+    assert claim(ledger) is None
+    ledger.execute("update session_analysis set analyzed_at = %s where session_id = 's1'", (NOW,))
+    assert claim(ledger).number == 7
+
+
 def test_a_failure_spends_an_attempt_and_is_tried_again_once_its_lease_lapses_until_the_attempts_run_out(ledger):
     pull(ledger)
     for n in range(1, pdb.ATTEMPTS + 1):
