@@ -377,7 +377,7 @@ def line_edits(root, a, b):
     --unified=0`, no renames, as `changed` names its files), each as content match keys it (`diff_lines`)."""
     got = subprocess.run(
         ["git", "-C", root, "-c", "core.quotePath=false", "diff-tree", "-r", "-p", "--unified=0", "--no-renames",
-         "--no-color", "--no-ext-diff", a, b],
+         "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", a, b],
         capture_output=True,
     )  # fmt: skip
     return diff_lines(got.stdout.decode("utf-8", "replace"))

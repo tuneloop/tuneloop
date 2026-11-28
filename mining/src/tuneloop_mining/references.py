@@ -15,7 +15,8 @@ for them (`db.in_flight` leaves them out), and one a restart stopped holds its s
 A session is due when it has no reference, when its document changed since (`sessions.content_hash`), or under an
 older `REFERENCE_VERSION`. One that can't have one (its start places in no mirrored repo, its organization has no
 sandbox setup, none of its calls can change a file) is `skipped`, saying why, and tried again when its document
-changes, or once its organization's sandbox setup is saved after the skip.
+changes, or once its organization can reach more than it could: its sandbox setup saved, its GitHub App installed (a
+connection reaches back `DAYS`), or a repo import taken, after the skip.
 """
 
 from __future__ import annotations
@@ -45,8 +46,8 @@ class Job:
 
 
 # The newest session whose reference is due (`r` its row, if it has one): none yet, its document changed since, an
-# older version, a failure with attempts left, a claim whose worker is gone, or a skip from before the organization's
-# sandbox setup was saved (`o`). Never one whose claim holds. Of an organization with a sandbox setup, only while it
+# older version, a failure with attempts left, a claim whose worker is gone, or a skip from before the organization
+# saved its sandbox setup (`o`), installed its GitHub App or had a repo import taken. Never one whose claim holds. Of an organization with a sandbox setup, only while it
 # has a sandbox to spare that none of its studies waits for (`spare`, once per organization). The claims are taken one
 # at a time (`db.claiming`), so the insert's own guard is only against a reference a study's prep kept meanwhile
 # (`keep`).
@@ -75,7 +76,10 @@ next as (
             or r.content_hash is distinct from s.content_hash
             or r.version < %(version)s
             or (r.status in ('failed', 'running') and r.attempts < %(cap)s)
-            or (r.status = 'skipped' and o.updated_at > r.finished_at))
+            or (r.status = 'skipped'
+                and (o.updated_at > r.finished_at
+                     or exists (select 1 from org_github g where g.org_id = s.org_id and g.installed_at > r.finished_at)
+                     or exists (select 1 from repo_bundles b where b.org_id = s.org_id and b.taken_at > r.finished_at))))
        and not coalesce(r.status = 'running' and r.claimed_at > now() - make_interval(secs => %(reference_lease)s),
                         false)
        and (o.org_id is null or s.org_id in (select org_id from spare))

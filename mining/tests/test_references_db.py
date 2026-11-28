@@ -80,17 +80,34 @@ def test_a_failed_reference_is_tried_again_up_to_its_attempts_and_a_lapsed_claim
     assert claimed(conn) == ("s1", 1), "a new document starts again"
 
 
-def test_a_skipped_session_is_tried_again_once_its_document_changes_or_its_sandbox_setup_is_saved(conn):  # noqa: F811
+@pytest.mark.parametrize("then", ["its sandbox setup saved", "its GitHub App installed", "a repo import taken"])
+def test_a_skipped_session_is_tried_again_once_its_organization_can_reach_more(conn, then):  # noqa: F811
+    """A session skipped for no sandbox setup, or a start no mirror held, is tried again when its document changes,
+    and once its organization saves its sandbox setup, installs its GitHub App or imports a repo after the skip:
+    connecting GitHub reaches back 30 days (docs/artifacts.md §2)."""
     org(conn)
     rebuilt(conn, "s1")
     job = references.claim(conn, VERSION)
-    assert references.skip(conn, job, "its start places in no mirrored repo")
+    assert references.skip(conn, job, "no mirrored repo holds /Users/b/router")
     assert conn.execute("select status, why from session_references").fetchone() == (
         "skipped",
-        "its start places in no mirrored repo",
+        "no mirrored repo holds /Users/b/router",
     )
     assert claimed(conn) is None
-    conn.execute("update org_sandbox set updated_at = now() + interval '1 second'")
+    later = "now() + interval '1 second'"
+    if then == "its sandbox setup saved":
+        conn.execute(f"update org_sandbox set updated_at = {later}")
+    elif then == "its GitHub App installed":
+        conn.execute(
+            "insert into org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, "
+            f"client_secret, installation_id, installed_at, created_by) values ('o1', 1, 'a', 'c', 'acme', "
+            f"'Organization', '{{}}', '{{}}', 9, {later}, 'u')"
+        )
+    else:
+        conn.execute(
+            "insert into repo_bundles (org_id, id, user_id, key_id, machine_id, repo, refs, taken_at) "
+            f"values ('o1', 'b1', 'u', 'k', 'm', 'acme/router', '{{}}', {later})"
+        )
     assert claimed(conn) == ("s1", 1)
 
 
