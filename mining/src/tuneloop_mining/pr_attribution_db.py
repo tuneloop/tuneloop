@@ -159,7 +159,7 @@ with due as (
        and a.number = pr.number
      where pr.state = 'merged'
        and (a.org_id is null or (
-            a.attempts < %(cap)s
+            (a.attempts < %(cap)s or a.version < %(version)s)
         and (a.claimed_at is null or a.claimed_at <= now() - make_interval(secs => %(lease)s))
         and (a.computed_at is null or a.version < %(version)s
              or (pr.merged_at > now() - make_interval(days => %(fresh)s) and (
@@ -187,22 +187,24 @@ with due as (
                                      where p.org_id = pr.org_id and p.repo_owner = pr.repo_owner
                                        and p.repo_name = pr.repo_name and p.number = pr.number
                                        and p.session_id = r.session_id))
-              or exists (
+              ))
+             or exists (
                      select 1
                        from session_analysis sa
                       where sa.org_id = pr.org_id and sa.analyzed_at > a.computed_at
                         and exists (select 1 from pr_attribution_lines p
                                      where p.org_id = pr.org_id and p.repo_owner = pr.repo_owner
                                        and p.repo_name = pr.repo_name and p.number = pr.number
-                                       and p.session_id = sa.session_id)))))))
+                                       and p.session_id = sa.session_id)))))
      order by pr.merged_at desc nulls last, pr.org_id, pr.repo_owner, pr.repo_name, pr.number
      limit 1
 )
 insert into pr_attributions (org_id, repo_owner, repo_name, number, version, claimed_at, attempts)
 select org_id, repo_owner, repo_name, number, 0, now(), 1 from due
 on conflict (org_id, repo_owner, repo_name, number) do update
-    set claimed_at = now(), attempts = pr_attributions.attempts + 1
-    where pr_attributions.attempts < %(cap)s
+    set claimed_at = now(),
+        attempts = case when pr_attributions.attempts >= %(cap)s then 1 else pr_attributions.attempts + 1 end
+    where (pr_attributions.attempts < %(cap)s or pr_attributions.version < %(version)s)
       and (pr_attributions.claimed_at is null
            or pr_attributions.claimed_at <= now() - make_interval(secs => %(lease)s))
 returning org_id, repo_owner, repo_name, number, attempts, claimed_at
@@ -224,12 +226,16 @@ def _claimed(job: Job) -> tuple:
 _MINE = "org_id = %s and repo_owner = %s and repo_name = %s and number = %s and attempts = %s and claimed_at = %s"
 
 
-def fail(conn, job: Job, error: str, spend: bool = True) -> None:
+def fail(conn, job: Job, error: str, *, version: int, spend: bool = True, cap: int = ATTEMPTS) -> None:
     """What went wrong, kept. The claim is left to lapse, and the PR is tried again after it; `spend=False` gives the
-    attempt back (the mirror hasn't fetched the PR yet, which a later sync does). What an earlier run wrote stands."""
+    attempt back (the mirror hasn't fetched the PR yet, which a later sync does). What an earlier run wrote stands.
+    The last attempt records `version` as the one that gave up, as the analysis loop's giving up does: a later
+    version then tries the PR again, with its attempts afresh."""
     conn.execute(
-        f"update pr_attributions set error = %s, attempts = attempts - %s where {_MINE}",
-        (error[:1000], 0 if spend else 1, *_claimed(job)),
+        "update pr_attributions set error = %s, attempts = attempts - %s, "
+        "version = case when attempts - %s >= %s then %s::integer else version end "
+        f"where {_MINE}",
+        (error[:1000], 0 if spend else 1, 0 if spend else 1, cap, version, *_claimed(job)),
     )
 
 

@@ -71,11 +71,11 @@ def attribute_one(conn, job: db.Job, mirrors_of: Callable[[str], Mirrors]) -> st
     try:
         return f"{name}: {attribute(conn, job, mirrors_of(job.org_id))}"
     except MirrorLacksPR as e:
-        db.fail(conn, job, str(e), spend=False)
+        db.fail(conn, job, str(e), spend=False, version=ATTRIBUTION_VERSION)
         return f"{name}: waiting ({e})"
     except Exception as e:  # one PR's failure is said and kept, not the end of the others
         why = f"{type(e).__name__}: {e}"[:500]
-        db.fail(conn, job, why)
+        db.fail(conn, job, why, version=ATTRIBUTION_VERSION)
         return f"{name}: failed ({why})"
 
 

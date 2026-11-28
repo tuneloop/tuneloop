@@ -294,10 +294,11 @@ def test_a_credited_sessions_newer_reference_makes_the_pr_due_even_with_no_lines
 
 def test_a_credited_session_analysed_again_makes_the_pr_due_and_one_analysed_before_does_not(ledger):
     """The PR's block rows are the session's blocks, which the control plane's analysis writes. A re-analysis (or a
-    first one, after the attribution ran) can move them without a new reference, so the PR is matched again."""
+    first one, after the attribution ran) can move them without a new reference, so the PR is matched again,
+    however long ago it merged: its cost would otherwise be read off blocks that are now other work."""
     user(ledger, "u1", "octo@acme.com")
     session(ledger, "s1", "u1")
-    pull(ledger, 7)
+    pull(ledger, 7, merged=NOW - timedelta(days=40))
     computed(ledger, 7, at=NOW - timedelta(hours=1))
     ledger.execute(
         "insert into pr_attribution_lines (org_id, repo_owner, repo_name, number, path, line_hash, side, session_id) "
@@ -317,11 +318,23 @@ def test_a_failure_spends_an_attempt_and_is_tried_again_once_its_lease_lapses_un
     for n in range(1, pdb.ATTEMPTS + 1):
         job = claim(ledger)
         assert job.attempts == n
-        pdb.fail(ledger, job, "it broke")
+        pdb.fail(ledger, job, "it broke", version=pa.ATTRIBUTION_VERSION)
         assert claim(ledger) is None, "a failure waits out its lease"
         lapse(ledger)
     assert claim(ledger) is None
     assert rollup(ledger)["error"] == "it broke"
+
+
+def test_a_pr_that_used_up_its_attempts_is_tried_again_with_fresh_ones_under_a_new_version(ledger):
+    """A fix that ships with a new ATTRIBUTION_VERSION reaches a PR the old code gave up on, as the analysis loop's
+    giving up does: what gave up is this version, not the PR for good."""
+    pull(ledger)
+    for _ in range(pdb.ATTEMPTS):
+        pdb.fail(ledger, claim(ledger), "it broke", version=pa.ATTRIBUTION_VERSION)
+        lapse(ledger)
+    assert claim(ledger) is None
+    job = pdb.claim(ledger, pa.ATTRIBUTION_VERSION + 1)
+    assert job is not None and job.attempts == 1
 
 
 def test_waiting_for_the_mirror_spends_no_attempt(ledger):
@@ -329,7 +342,7 @@ def test_waiting_for_the_mirror_spends_no_attempt(ledger):
     for _ in range(pdb.ATTEMPTS + 1):
         job = claim(ledger)
         assert job.attempts == 1
-        pdb.fail(ledger, job, "the mirror lacks it", spend=False)
+        pdb.fail(ledger, job, "the mirror lacks it", spend=False, version=pa.ATTRIBUTION_VERSION)
         assert claim(ledger) is None
         lapse(ledger)
     assert rollup(ledger)["error"] == "the mirror lacks it"
