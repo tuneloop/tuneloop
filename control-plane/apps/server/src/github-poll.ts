@@ -82,7 +82,7 @@ function shown(error: unknown, log: FastifyBaseLogger, what: string): string {
   const message = error instanceof Error ? error.message : String(error)
   if (message.startsWith('GitHub ')) return message
   log.error({ error: message }, `github poll: ${what} failed`)
-  return 'Something went wrong reading pull requests from GitHub. It is tried again on the next pass.'
+  return 'Something went wrong reading pull requests from GitHub. It will be tried again in a few minutes.'
 }
 
 function upsertOf(repo: { repoOwner: string; repoName: string }, pr: GithubPull): PullRequestUpsert {
