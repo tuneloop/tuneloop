@@ -8,9 +8,9 @@
  */
 
 /** PROJECT-123, whole value. */
-const ISSUE_KEY = /^[A-Z][A-Z0-9]+-\d+$/
+export const ISSUE_KEY = /^[A-Z][A-Z0-9]+-\d+$/
 /** PROJECT-123, anywhere. Case-sensitive: `feat/proj-123` names no key. */
-const ISSUE_KEY_SCAN = /\b([A-Z][A-Z0-9]+-\d+)\b/g
+export const ISSUE_KEY_SCAN = /\b([A-Z][A-Z0-9]+-\d+)\b/g
 
 /**
  * Prefixes that match a key's shape but never name a Jira project: the

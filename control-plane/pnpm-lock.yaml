@@ -53,6 +53,9 @@ importers:
       '@fastify/static':
         specifier: ^8.0.4
         version: 8.3.0
+      '@tuneloop/cp-analysis':
+        specifier: workspace:*
+        version: link:../../packages/analysis
       '@tuneloop/cp-config':
         specifier: workspace:*
         version: link:../../packages/config
@@ -117,6 +120,12 @@ importers:
       vite:
         specifier: ^6.0.7
         version: 6.4.3(@types/node@22.20.3)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.23.13)
+
+  packages/analysis:
+    dependencies:
+      '@tuneloop/cp-store':
+        specifier: workspace:*
+        version: link:../store
 
   packages/config:
     dependencies:
