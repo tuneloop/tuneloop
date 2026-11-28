@@ -16,6 +16,10 @@ the studies' (docs/studies.md), each pass in turn:
             reference, replayed from the snapshot; and its decision list
   title     a kept session titled (`title_one`), for every page that shows it
 
+Beside them, and needing neither a sandbox nor the mining model, a merged PR's attribution
+(`pr_attribution.attribute_one`, docs/artifacts.md §6): its lines, read from the organization's mirror, matched to
+the references of its committers' sessions.
+
 A prep waiting on another worker's session snapshot is handed back without
 spending an attempt, and a pass that did nothing else pauses `WAIT_S` before
 the next, as the replay worker's does: else it takes the same prep again at
@@ -41,7 +45,20 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import db, github, image, labels, outside, recipe, recipe_job, sandbox, snapshot, titles
+from . import (
+    db,
+    github,
+    image,
+    labels,
+    outside,
+    pr_attribution,
+    pr_attribution_db,
+    recipe,
+    recipe_job,
+    sandbox,
+    snapshot,
+    titles,
+)
 from .blobs import Blobs
 from .draft import draft
 from .llm import Model, ModelError
@@ -578,7 +595,12 @@ def run(
             titling = study_db.claim_title(conn) if settings.gateway_url else None
             if titling is not None:
                 print(title_one(conn, titling, settings, key), flush=True)
-            if st is None and (prepping is None or waited) and titling is None:
+            # Content match (docs/artifacts.md §6): a merged PR's lines against its committers' references.
+            attributing = pr_attribution_db.claim(conn, pr_attribution.ATTRIBUTION_VERSION)
+            if attributing is not None:
+                mirrors_of = lambda org: Mirrors(settings.mirror_dir, org, github.token(org))
+                print(pr_attribution.attribute_one(conn, attributing, mirrors_of), flush=True)
+            if st is None and (prepping is None or waited) and titling is None and attributing is None:
                 if once:
                     return
                 time.sleep(min(interval, WAIT_S) if waited else interval)
