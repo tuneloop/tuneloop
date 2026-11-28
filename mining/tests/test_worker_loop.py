@@ -37,6 +37,7 @@ def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch
         worker, "prep_one", lambda *a: "session prep o1 s1: waiting (another worker is making its session's snapshot)"
     )
     monkeypatch.setattr(worker.study_db, "claim_title", lambda conn: None)
+    monkeypatch.setattr(worker.pr_attribution_db, "claim", lambda conn, version: None)
     monkeypatch.setattr(worker.GitHub, "keep_synced", lambda self: None)
     monkeypatch.setattr(worker.recipe_job, "thread", lambda *a: SimpleNamespace(start=lambda: None))
     monkeypatch.setattr(worker.time, "sleep", sleep)
@@ -46,6 +47,36 @@ def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch
     worker.run(settings, None, None, parallel=1, label=lambda *a: None)
     assert len(claims) == 3, f"the loop took the waiting prep back {len(claims)} times without a pause"
     assert sleeps == [worker.WAIT_S] * 3
+
+
+def test_a_merged_pr_is_attributed_beside_the_studies_claims_with_no_mining_model(monkeypatch):
+    """Content match (docs/artifacts.md §6) asks no model and starts no sandbox, so it runs with no gateway: each PR
+    claimed is attributed against its organization's mirrors, with the token git fetches with, and the loop pauses
+    once there is none to claim."""
+    jobs = iter([SimpleNamespace(org_id="o1"), None])
+    done, sleeps = [], []
+
+    def sleep(s):
+        sleeps.append(s)
+        raise Stop
+
+    monkeypatch.setattr(worker.db, "connect", lambda url: None)
+    monkeypatch.setattr(worker, "check_setups", lambda conn, key, settings: None)
+    monkeypatch.setattr(worker.study_db, "claim_study", lambda conn: None)
+    monkeypatch.setattr(worker.pr_attribution_db, "claim", lambda conn, version: next(jobs))
+    monkeypatch.setattr(
+        worker.pr_attribution,
+        "attribute_one",
+        lambda conn, job, mirrors_of: done.append(mirrors_of(job.org_id)) or "pr attribution o1 acme/widgets#7: ok",
+    )
+    monkeypatch.setattr(worker.GitHub, "token", lambda self, org: f"token for {org}")
+    monkeypatch.setattr(worker.GitHub, "keep_synced", lambda self: None)
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+
+    worker.run(worker.Settings(database_url="postgres://", mirror_dir="/m"), None, None, label=lambda *a: None)
+    assert [(str(m.root), m.org, m.token) for m in done] == [("/m", "o1", "token for o1")]
+    assert sleeps == [30.0]
 
 
 def test_a_recipe_request_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch):
