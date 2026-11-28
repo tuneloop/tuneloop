@@ -12,18 +12,16 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { MasterKey } from '@tuneloop/cp-config'
+import { canEditConfig, looksLikeEmail, type DB } from '@tuneloop/cp-store'
 import {
-  canEditConfig,
   disconnectJira,
   jiraConfigOf,
   jiraConnection,
   jiraProblem,
-  JiraRestGateway,
-  looksLikeEmail,
   normalizeJiraSite,
   saveJira,
-  type DB,
-} from '@tuneloop/cp-store'
+} from '@tuneloop/cp-store/jira'
+import { JiraRestGateway } from '@tuneloop/cp-store/jira-gateway'
 import { viewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 

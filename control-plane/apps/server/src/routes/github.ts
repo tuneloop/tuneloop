@@ -32,7 +32,6 @@ import {
   githubConnection,
   githubLinkOf,
   githubLinkOut,
-  githubPullsStatus,
   githubRepos,
   githubSetupOf,
   installUrl,
@@ -48,6 +47,7 @@ import {
   type GithubClient,
   type GithubLink,
 } from '@tuneloop/cp-store'
+import { githubPullsStatus } from '@tuneloop/cp-store/pull-requests'
 import { viewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 

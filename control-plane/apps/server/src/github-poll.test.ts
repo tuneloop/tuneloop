@@ -7,13 +7,8 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { MasterKey } from '@tuneloop/cp-config'
-import {
-  githubPullsStatus,
-  saveGithubApp,
-  saveGithubInstallation,
-  type GithubPull,
-  type PrCommit,
-} from '@tuneloop/cp-store'
+import { saveGithubApp, saveGithubInstallation, type GithubPull } from '@tuneloop/cp-store'
+import { githubPullsStatus, type PrCommit } from '@tuneloop/cp-store/pull-requests'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
 import { pollGithubDue, type GithubPollClient } from './github-poll'
 

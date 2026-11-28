@@ -24,23 +24,22 @@
  */
 import type { FastifyBaseLogger } from 'fastify'
 import type { MasterKey } from '@tuneloop/cp-config'
+import type { DB } from '@tuneloop/cp-store'
 import {
   applyTicketSnapshot,
   claimJiraPolls,
-  climbAncestors,
   dropTicket,
   finishJiraPoll,
   jiraConfigOf,
   jiraProblem,
-  JiraRestGateway,
   missingKeys,
-  parentKeyOf,
   recordMissingKey,
   ticketKeys,
-  type DB,
   type JiraClaim,
-  type ParsedIssue,
-} from '@tuneloop/cp-store'
+} from '@tuneloop/cp-store/jira'
+import { climbAncestors, parentKeyOf } from '@tuneloop/cp-store/jira-ancestors'
+import { JiraRestGateway } from '@tuneloop/cp-store/jira-gateway'
+import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 
 export interface JiraPollOptions {
   /** How long after a pass began an organization is due again. */
@@ -128,9 +127,13 @@ export async function pollJiraOrg(
     }
 
     // 2. Read before: only what changed since the last pass that succeeded.
-    const since = claim.lastPolledAt
-      ? `updated >= "-${Math.max(1, Math.ceil((claim.startedAt.getTime() - new Date(claim.lastPolledAt).getTime()) / 60_000)) + REREAD_MARGIN_MINUTES}m"`
-      : undefined
+    // Relative minutes rather than a date, since JQL reads a date in the
+    // account's own time zone. Before any pass succeeded, everything.
+    let since: string | undefined
+    if (claim.lastPolledAt) {
+      const elapsed = claim.startedAt.getTime() - new Date(claim.lastPolledAt).getTime()
+      since = `updated >= "-${Math.max(1, Math.ceil(elapsed / 60_000)) + REREAD_MARGIN_MINUTES}m"`
+    }
     for (const issue of (await jira.issuesByKeys(read, since)).values()) await apply(issue)
 
     // 3. Parents and epics, from every issue written this pass, each given a

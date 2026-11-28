@@ -7,7 +7,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { MasterKey } from '@tuneloop/cp-config'
-import { saveJira } from '@tuneloop/cp-store'
+import { saveJira } from '@tuneloop/cp-store/jira'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
 import { pollJiraDue } from './jira-poll'
 

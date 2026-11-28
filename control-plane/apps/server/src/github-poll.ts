@@ -27,11 +27,17 @@ import type { FastifyBaseLogger } from 'fastify'
 import type { MasterKey } from '@tuneloop/cp-config'
 import {
   appJwt,
+  GITHUB_PAGE_SIZE,
+  githubAppKey,
+  type DB,
+  type GithubClient,
+  type GithubPull,
+  type GithubPulls,
+} from '@tuneloop/cp-store'
+import {
   claimGithubPolls,
   finishGithubPoll,
   finishRepoPoll,
-  GITHUB_PAGE_SIZE,
-  githubAppKey,
   githubReposOf,
   prsDueForDetails,
   recomputePrTickets,
@@ -39,15 +45,11 @@ import {
   savePrDetails,
   syncPrArtifacts,
   upsertPullRequest,
-  type DB,
-  type GithubClient,
-  type GithubPull,
-  type GithubPulls,
   type PolledRepo,
   type PrCommit,
   type PrRef,
   type PullRequestUpsert,
-} from '@tuneloop/cp-store'
+} from '@tuneloop/cp-store/pull-requests'
 
 /** What the poll asks GitHub. A fake in tests. */
 export type GithubPollClient = Pick<GithubClient, 'installationToken' | 'repositories'> & GithubPulls

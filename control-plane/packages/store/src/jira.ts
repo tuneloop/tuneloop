@@ -163,7 +163,10 @@ export function jiraProblem(error: unknown): string | null {
   }
   if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'))
     return 'Jira took too long to answer. It will be tried again shortly.'
-  if (error instanceof TypeError) return 'Jira could not be reached. Check the site URL.'
+  // fetch's own failure (no such host, refused, TLS): a TypeError with this
+  // message. Any other TypeError is a bug, and is not Jira's to explain.
+  if (error instanceof TypeError && error.message === 'fetch failed')
+    return 'Jira could not be reached. Check the site URL.'
   return null
 }
 
