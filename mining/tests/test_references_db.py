@@ -193,6 +193,7 @@ def test_a_studys_prep_uses_a_current_reference_and_keeps_its_own_unless_a_claim
     assert references.current(conn, "o1", "s1") == {**made, "steps_blob": "steps"}
     assert claimed(conn) is None, "current: no replay of its own"
     assert references.current(conn, "o1", "s1", version=references.REFERENCE_VERSION + 1) is None
+    assert references.current(conn, "o1", "s1", prep_version=VERSION + 1) is None, "made under another prep"
     conn.execute("update sessions set content_hash = 'h2'")
     assert references.current(conn, "o1", "s1") is None, "made from another document"
     job = references.claim(conn, VERSION)

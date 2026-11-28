@@ -315,6 +315,11 @@ create table if not exists session_references (
     org_id       text        not null,
     session_id   text        not null,
     version      integer     not null,
+    -- The study prep's version it was made under (`study/prep.py` VERSION):
+    -- a study's prep reuses it only at its own, so a prep that changed how a
+    -- reference is made never takes an older one. The reference loop goes by
+    -- `version` alone, so a prep change doesn't remake every session's.
+    prep_version integer,
     -- `sessions.content_hash` of the document it was made from.
     content_hash text,
     status       text        not null check (status in ('running', 'ok', 'failed', 'skipped')),

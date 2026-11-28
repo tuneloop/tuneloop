@@ -132,15 +132,22 @@ def _mine(job: Job) -> tuple:
     return (job.org_id, job.session_id, job.attempts, job.content_hash)
 
 
+def _prep_version() -> int:
+    """The study prep's version a reference is made under now (imported here: the prep's module is the worker's)."""
+    from .study import prep as study_prep
+
+    return study_prep.VERSION
+
+
 def finish(conn, job: Job, reference: dict, steps_blob: str | None, lines: list[dict]) -> bool:
     """The reference made: `reference` as `session_prep.reference` keeps it (patches, empty, flags, summary), the
     step log's blob, and its lines (`snapshot.reference_lines`) in place of the last ones. False when the claim is no
     longer this worker's."""
     with conn.transaction():
         row = conn.execute(
-            f"update session_references set status = 'ok', reference = %s, steps_blob = %s, why = null, error = null, "
-            f"claimed_at = null, finished_at = now() where {_MINE} returning 1",
-            (json.dumps(reference), steps_blob, *_mine(job)),
+            f"update session_references set status = 'ok', reference = %s, steps_blob = %s, prep_version = %s, "
+            f"why = null, error = null, claimed_at = null, finished_at = now() where {_MINE} returning 1",
+            (json.dumps(reference), steps_blob, _prep_version(), *_mine(job)),
         ).fetchone()
         if row is None:
             return False
@@ -188,16 +195,18 @@ def release(conn, job: Job, why: str) -> None:
     )
 
 
-def current(conn, org_id: str, session_id: str, version: int = REFERENCE_VERSION) -> dict | None:
+def current(
+    conn, org_id: str, session_id: str, version: int = REFERENCE_VERSION, prep_version: int | None = None
+) -> dict | None:
     """The session's reference as `session_prep.reference` keeps it (with its `steps_blob`), if one was made at this
-    version from the document the session has now; None otherwise. What a study's prep uses instead of a replay of
-    its own."""
+    version, under this study prep's version (the current one unless given), from the document the session has now;
+    None otherwise. What a study's prep uses instead of a replay of its own."""
     row = conn.execute(
         "select r.reference, r.steps_blob from session_references r join sessions s "
         "on s.org_id = r.org_id and s.session_id = r.session_id "
         "where r.org_id = %s and r.session_id = %s and r.status = 'ok' and r.version = %s "
-        "and r.content_hash = s.content_hash",
-        (org_id, session_id, version),
+        "and r.prep_version = %s and r.content_hash = s.content_hash",
+        (org_id, session_id, version, _prep_version() if prep_version is None else prep_version),
     ).fetchone()
     return {**row[0], "steps_blob": row[1]} if row and row[0] is not None else None
 
@@ -218,16 +227,26 @@ def keep(
         return False
     with conn.transaction():
         row = conn.execute(
-            "insert into session_references (org_id, session_id, version, content_hash, status, reference, "
-            "steps_blob, finished_at) values (%s, %s, %s, %s, 'ok', %s, %s, now()) "
+            "insert into session_references (org_id, session_id, version, prep_version, content_hash, status, "
+            "reference, steps_blob, finished_at) values (%s, %s, %s, %s, %s, 'ok', %s, %s, now()) "
             "on conflict (org_id, session_id) do update set version = excluded.version, "
+            "prep_version = excluded.prep_version, "
             "content_hash = excluded.content_hash, status = 'ok', reference = excluded.reference, "
             "steps_blob = excluded.steps_blob, why = null, error = null, attempts = 0, claimed_at = null, "
             "finished_at = now() "
             "where session_references.status <> 'running' "
             "or session_references.claimed_at <= now() - make_interval(secs => %s) "
             "returning 1",
-            (org_id, session_id, version, content_hash, json.dumps(reference), steps_blob, db.LEASE_REFERENCE_S),
+            (
+                org_id,
+                session_id,
+                version,
+                _prep_version(),
+                content_hash,
+                json.dumps(reference),
+                steps_blob,
+                db.LEASE_REFERENCE_S,
+            ),
         ).fetchone()
         if row is None:
             return False
