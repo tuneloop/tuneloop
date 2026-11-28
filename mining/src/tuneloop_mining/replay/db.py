@@ -25,7 +25,9 @@ IMAGE_LEASE_S = 3 * 3600
 MAX_ATTEMPTS = 2  # a run whose worker died this often is an error
 IMAGE_ATTEMPTS = 3
 PREP_LEASE_S = 4 * 3600  # a session's prep, mining's (`tuneloop_mining.db.LEASE_PREP_S`)
-REFERENCE_LEASE_S = 4 * 3600  # a session's reference, mining's (`tuneloop_mining.db.LEASE_REFERENCE_S`)
+REFERENCE_LEASE_S = (
+    15 * 60
+)  # a session's reference, renewed as it goes: mining's (`tuneloop_mining.db.LEASE_REFERENCE_S`)
 # A study's session run (docs/studies.md): renewed after every agent run, of at most `cell.SESSION_LIMITS`' two hours,
 # and long enough for the test stages around them.
 STUDY_RUN_LEASE_S = 4 * 3600

@@ -145,7 +145,7 @@ def test_a_running_reference_counts_against_a_studys_sandboxes(conn):  # noqa: F
     assert study_db.claim_prep(conn, VERSION) is None
     prep_done(conn, "o1", "s-1")
     assert study_db.claim_run(conn, VERSION, GRADE) is None
-    assert mining_db.in_flight(conn)["session references"] == 1
+    assert "session references" not in mining_db.in_flight(conn), "a deploy never waits on one: its lease is short"
     conn.execute("update session_references set status = 'ok'")
     assert study_db.claim_run(conn, VERSION, GRADE) is not None
 
@@ -183,3 +183,20 @@ def test_a_studys_prep_uses_a_current_reference_and_keeps_its_own_unless_a_claim
     assert conn.execute("select count(*) from session_reference_lines").fetchone()[0] == 1
     assert references.keep(conn, "o1", "s9", None, made, "x", []) is False, "no rebuilt document to name"
     done(conn, job)
+
+
+def test_a_reference_is_held_while_its_worker_renews_it_and_taken_over_soon_after_it_stops(conn):  # noqa: F811
+    """References run whenever a sandbox is spare, so a deploy can't wait for none to be running (`busy`): a worker
+    renews its claim as it goes, and one that stopped holds its sandbox slot for a short lease only."""
+    org(conn)
+    rebuilt(conn, "s1")
+    job = references.claim(conn, VERSION)
+    lapsed = (
+        f"update session_references set claimed_at = now() - make_interval(secs => {mining_db.LEASE_REFERENCE_S + 1})"
+    )
+    conn.execute(lapsed)
+    assert references.renew(conn, job)
+    assert claimed(conn) is None, "renewed: still its worker's"
+    conn.execute(lapsed)
+    assert claimed(conn) == ("s1", 2), "its worker stopped: taken over"
+    assert not references.renew(conn, job), "and the one that stopped no longer holds it"

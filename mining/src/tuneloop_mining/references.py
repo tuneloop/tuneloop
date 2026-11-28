@@ -8,7 +8,9 @@ calls are classified, no draft or decision list is made, so no mining model is a
 
 Claimed with a lease, as every sandbox's work is, but only on capacity a study isn't waiting for: while the
 organization runs fewer sandboxes than its cap (`db._SANDBOXES`, which counts running references too) and none of its
-studies has a prep, a run or a comparison waiting for one (`study.db.WAITING`). Newest session first.
+studies has a prep, a run or a comparison waiting for one (`study.db.WAITING`). Newest session first. The lease is
+short and renewed as the work goes (`renew`), since references run whenever a sandbox is spare: a deploy doesn't wait
+for them (`db.in_flight` leaves them out), and one a restart stopped holds its slot only until its lease lapses.
 
 A session is due when it has no reference, when its document changed since (`sessions.content_hash`), or under an
 older `REFERENCE_VERSION`. One that can't have one (its start places in no mirrored repo, its organization has no
@@ -28,6 +30,7 @@ from .study import db as study_db
 # 1: the first.
 REFERENCE_VERSION = 1
 ATTEMPTS = 3
+RENEW_S = 60.0  # how often a running reference's claim is renewed, well inside its lease (`db.LEASE_REFERENCE_S`)
 DAYS = 30  # how far back a session's start is for it to get a reference (docs/artifacts.md §2)
 
 
@@ -43,14 +46,25 @@ class Job:
 
 # The newest session whose reference is due (`r` its row, if it has one): none yet, its document changed since, an
 # older version, a failure with attempts left, a claim whose worker is gone, or a skip from before the organization's
-# sandbox setup was saved (`o`). Never one whose claim holds. The claims are taken one at a time (`db.claiming`), so
-# the insert's own guard is only against a reference a study's prep kept meanwhile (`keep`).
+# sandbox setup was saved (`o`). Never one whose claim holds. Of an organization with a sandbox setup, only while it
+# has a sandbox to spare that none of its studies waits for (`spare`, once per organization). The claims are taken one
+# at a time (`db.claiming`), so the insert's own guard is only against a reference a study's prep kept meanwhile
+# (`keep`).
 _CLAIM = (
     """
-with next as (
+with spare as (
+    select o.org_id
+      from org_sandbox o
+      cross join lateral (select o.org_id) as d(org_id)
+     where """
+    + db._SANDBOXES
+    + """ < o.max_sandboxes and not """
+    + study_db.WAITING
+    + """
+),
+next as (
     select s.org_id, s.session_id, s.content_hash
       from sessions s
-      cross join lateral (select s.org_id) as d(org_id)
       left join org_sandbox o on o.org_id = s.org_id
       left join session_references r on r.org_id = s.org_id and r.session_id = s.session_id
      where s.synthetic is null
@@ -64,12 +78,7 @@ with next as (
             or (r.status = 'skipped' and o.updated_at > r.finished_at))
        and not coalesce(r.status = 'running' and r.claimed_at > now() - make_interval(secs => %(reference_lease)s),
                         false)
-       and (o.org_id is null
-            or ("""
-    + db._SANDBOXES
-    + """ < o.max_sandboxes and not """
-    + study_db.WAITING
-    + """))
+       and (o.org_id is null or s.org_id in (select org_id from spare))
      order by s.started_at desc, s.session_id
      limit 1
 )
@@ -159,6 +168,12 @@ def _end(conn, job: Job, status: str, why: str | None = None, error: str | None 
     return True
 
 
+def renew(conn, job: Job) -> bool:
+    """Hold the claim a while longer (`RENEW_S`); False when it is no longer this worker's."""
+    row = conn.execute(f"update session_references set claimed_at = now() where {_MINE} returning 1", _mine(job))
+    return row.fetchone() is not None
+
+
 def release(conn, job: Job, why: str) -> None:
     """Hand the claim back without spending an attempt: the provider didn't answer (AL-291), or another worker is
     making the session's snapshot."""
@@ -235,6 +250,14 @@ def _replace_lines(conn, org_id: str, session_id: str, lines: list[dict]) -> Non
             "nth, branch, step, call_id, ts) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             rows,
         )
+
+
+def content_hash(conn, org_id: str, session_id: str) -> str | None:
+    """The session's document's hash as its last rebuild wrote it: what a reference is made from."""
+    row = conn.execute(
+        "select content_hash from sessions where org_id = %s and session_id = %s", (org_id, session_id)
+    ).fetchone()
+    return row[0] if row else None
 
 
 def changes_files(doc: Document) -> bool:
