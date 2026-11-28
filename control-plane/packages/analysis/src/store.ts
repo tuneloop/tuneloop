@@ -43,8 +43,8 @@ export interface ClaimedAnalysis {
  */
 export async function claimAnalyses(db: DB, claim: AnalysisClaim): Promise<ClaimedAnalysis[]> {
   return db.all<ClaimedAnalysis>(
-    `INSERT INTO session_analysis AS a (org_id, session_id, version, claimed_at)
-     SELECT s.org_id, s.session_id, 0, date_trunc('milliseconds', clock_timestamp())
+    `INSERT INTO session_analysis AS a (org_id, session_id, version, claimed_at, claimed_hash)
+     SELECT s.org_id, s.session_id, 0, date_trunc('milliseconds', clock_timestamp()), s.content_hash
        FROM sessions s
        LEFT JOIN session_analysis x ON x.org_id = s.org_id AND x.session_id = s.session_id
       WHERE s.content_hash IS NOT NULL
@@ -53,7 +53,7 @@ export async function claimAnalyses(db: DB, claim: AnalysisClaim): Promise<Claim
         AND (x.claimed_at IS NULL OR x.claimed_at < now() - $2::double precision * interval '1 second')
       ORDER BY s.last_request_at DESC, s.org_id, s.session_id
       LIMIT $3
-     ON CONFLICT (org_id, session_id) DO UPDATE SET claimed_at = excluded.claimed_at
+     ON CONFLICT (org_id, session_id) DO UPDATE SET claimed_at = excluded.claimed_at, claimed_hash = excluded.claimed_hash
       WHERE (a.claimed_at IS NULL OR a.claimed_at < now() - $2::double precision * interval '1 second')
         AND EXISTS (SELECT 1 FROM sessions s
                      WHERE s.org_id = a.org_id AND s.session_id = a.session_id
@@ -340,10 +340,9 @@ export async function failAnalysis(
     `UPDATE session_analysis a
         SET attempts = CASE WHEN a.attempts + 1 >= $5 THEN 0 ELSE a.attempts + 1 END,
             version = CASE WHEN a.attempts + 1 >= $5 THEN $4 ELSE a.version END,
-            content_hash = CASE WHEN a.attempts + 1 >= $5
-                                THEN (SELECT s.content_hash FROM sessions s
-                                       WHERE s.org_id = a.org_id AND s.session_id = a.session_id)
-                                ELSE a.content_hash END,
+            -- The document claimed, not the session's latest: one the rebuild
+            -- wrote since was never tried, and stays due.
+            content_hash = CASE WHEN a.attempts + 1 >= $5 THEN a.claimed_hash ELSE a.content_hash END,
             analyzed_at = CASE WHEN a.attempts + 1 >= $5 THEN now() ELSE a.analyzed_at END,
             error = $6, claimed_at = NULL
       WHERE a.org_id = $1 AND a.session_id = $2 AND a.claimed_at = $3`,

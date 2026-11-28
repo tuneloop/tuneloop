@@ -132,6 +132,15 @@ describe('claimAnalyses', () => {
 })
 
 describe('failAnalysis', () => {
+  // Given up on, it is the document that was claimed that is done with: one the rebuild wrote meanwhile is still due.
+  it('gives up on the document it claimed, not one written since', async () => {
+    await session('s')
+    const [c] = await claim()
+    await t.db.run(`UPDATE sessions SET content_hash = 'h2'`)
+    await failAnalysis(t.db, c!, { version: 1, error: 'boom', maxAttempts: 1 })
+    expect((await claim()).map((x) => x.sessionId)).toEqual(['s'])
+  })
+
   it('releases the claim with its error, and gives up on the document after the last attempt', async () => {
     await session('s')
     for (let attempt = 1; attempt <= 2; attempt++) {

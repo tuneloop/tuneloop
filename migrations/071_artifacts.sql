@@ -29,6 +29,9 @@ create table if not exists session_analysis (
     -- `sessions.content_hash` of the document analysed.
     content_hash text,
     claimed_at   timestamptz,
+    -- `sessions.content_hash` when it was claimed: what a claim gives up on
+    -- after its last attempt, so a document written meanwhile stays due.
+    claimed_hash text,
     attempts     integer     not null default 0,
     error        text,
     analyzed_at  timestamptz,
