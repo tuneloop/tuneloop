@@ -225,6 +225,9 @@ export function fakeValidator(): FakeValidator {
  */
 export const TEST_CONFIG_KEY = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'
 
+/** Jira for a test that didn't bring one: every call refused, never the network. */
+const noJira = (async () => new Response('{}', { status: 599 })) as typeof fetch
+
 export interface Harness {
   app: FastifyInstance
   db: TestDb['db']
@@ -238,6 +241,8 @@ export async function createHarness(
     validator?: FakeValidator | null
     configKey?: MasterKey | null
     github?: GithubClient
+    /** Jira's transport, for the connection check; none when absent, so no test reaches a real site. */
+    jiraFetch?: typeof fetch
     /** What the deployment offers for sandboxes; none when absent, as with `SANDBOX_PROVIDERS` unset. */
     sandboxProviders?: DeploymentSandboxProvider[]
     /** The deployment's base image; ours when absent, as with `SANDBOX_BASE_IMAGE` unset. */
@@ -270,6 +275,7 @@ export async function createHarness(
     logLevel: 'silent',
     importClient: options.importClient ?? null,
     ...(options.github ? { github: options.github } : {}),
+    jiraFetch: options.jiraFetch ?? noJira,
     ...(options.sandboxProviders ? { sandboxProviders: options.sandboxProviders } : {}),
     ...(options.defaultBaseImage ? { defaultBaseImage: options.defaultBaseImage } : {}),
     ...(options.blobs ? { blobs: options.blobs } : {}),

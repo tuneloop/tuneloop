@@ -178,6 +178,11 @@ export const account = {
   rename: (name: string) => api.post<{ ok: true }>('/api/account/name', { name }),
   password: (currentPassword: string, newPassword: string) =>
     api.post<{ ok: true }>('/api/account/password', { currentPassword, newPassword }),
+  /** The email or GitHub username your commits are matched by; null for your sign-in email. */
+  commitIdentity: () => api.get<{ commitIdentity: string | null }>('/api/account/commit-identity'),
+  /** Set it; empty clears it. */
+  setCommitIdentity: (commitIdentity: string) =>
+    api.post<{ commitIdentity: string | null }>('/api/account/commit-identity', { commitIdentity }),
 }
 
 // ---- configuration -----------------------------------------------------
@@ -936,10 +941,17 @@ export interface GithubLinkOut {
   expiresAt: string
 }
 
+/** When the PR poll last read the organization's pull requests, and what went wrong, if anything. */
+export interface GithubPullsStatus {
+  polledAt: string | null
+  error: string | null
+}
+
 /** What Settings shows of GitHub. */
 export interface GithubShown {
   github: GithubConnection | null
   link: GithubLinkOut | null
+  pulls: GithubPullsStatus
 }
 
 export const github = {
@@ -963,6 +975,29 @@ export const github = {
   setup: (githubOrg: string | null) =>
     api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/setup', { githubOrg }),
   disconnect: () => api.post<{ disconnected: boolean }>('/api/github/disconnect'),
+}
+
+// ---- Jira -------------------------------------------------------------------
+
+/** The organization's Jira site, as Settings shows it. Its API token is never sent back. */
+export interface JiraConnection {
+  siteUrl: string
+  email: string
+  setAt: string
+  setBy: string | null
+  /** When tickets were last updated from Jira. */
+  polledAt: string | null
+  pollError: string | null
+}
+
+export const jira = {
+  get: () => api.get<{ jira: JiraConnection | null }>('/api/jira'),
+  /** Connect, or replace the connection: all three each time. */
+  set: (input: { siteUrl: string; email: string; apiToken: string }) =>
+    api.post<{ jira: JiraConnection | null }>('/api/jira', input),
+  /** Sign in to Jira with what is kept, and say who as. */
+  check: () => api.post<{ ok: true; account: string | null }>('/api/jira/check'),
+  disconnect: () => api.post<{ disconnected: boolean }>('/api/jira/disconnect'),
 }
 
 // ---- Sandboxes --------------------------------------------------------------

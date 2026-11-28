@@ -272,9 +272,20 @@ create table if not exists github_repos (
     repo_name  text        not null,
     -- The newest `updated_at` applied from this repo's PR list.
     cursor     timestamptz,
+    -- When its PR list was last read through, and what went wrong with the
+    -- latest read, if anything.
     polled_at  timestamptz,
     error      text,
     primary key (org_id, repo_owner, repo_name)
+);
+
+-- The poll's claim on an organization: when its latest pass started, so two
+-- control planes don't both poll it (due again an interval later), and what
+-- went wrong with the organization as a whole (its token, its repo list).
+create table if not exists github_polls (
+    org_id     text        primary key,
+    claimed_at timestamptz,
+    error      text
 );
 
 -- ---------------------------------------------------------------------------

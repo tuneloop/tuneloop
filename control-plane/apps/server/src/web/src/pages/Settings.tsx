@@ -5,14 +5,18 @@
  * when there is none, because that is precisely what the gateway answers 503
  * for -- and somebody looking at a gateway refusing their key needs this
  * screen to tell them why in the same words.
+ *
+ * Your account includes the email or GitHub username your commits are made
+ * under, which pull requests are matched to you by (docs/artifacts.md §6).
  */
-import { useState, type FormEvent } from 'react'
-import { account, org as orgApi } from '@/lib/api'
+import { useEffect, useState, type FormEvent } from 'react'
+import { account, ApiError, org as orgApi } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { GithubPanel } from '@/components/GithubPanel'
+import { JiraPanel } from '@/components/JiraPanel'
 import { Members } from '@/pages/Members'
 import { useSession } from '@/session'
 
@@ -105,8 +109,9 @@ export function Settings() {
         </CardBody>
       </Card>
 
-      {/* The organization, its GitHub, then the people in it, then you. */}
+      {/* The organization, its GitHub and Jira, then the people in it, then you. */}
       {me.user.role !== 'member' ? <GithubPanel /> : null}
+      {me.user.role !== 'member' ? <JiraPanel /> : null}
       <Members />
 
       <Card>
@@ -132,6 +137,8 @@ export function Settings() {
               Save
             </Button>
           </form>
+
+          <CommitIdentity signInEmail={me.user.email} />
 
           <form
             className="flex flex-col gap-4 border-t border-border pt-6"
@@ -164,5 +171,75 @@ export function Settings() {
         </CardBody>
       </Card>
     </div>
+  )
+}
+
+/**
+ * The email or GitHub username your commits are made under. Pull requests are
+ * matched to you by their commits' email, which is your sign-in email unless
+ * this says otherwise. Your own only: nobody else sets it for you.
+ */
+function CommitIdentity({ signInEmail }: { signInEmail: string }) {
+  const [value, setValue] = useState<string | null | undefined>(undefined)
+  const [error, setError] = useState<Error | null>(null)
+  const [note, setNote] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    account
+      .commitIdentity()
+      .then((res) => setValue(res.commitIdentity))
+      .catch((e) => setError(e as Error))
+  }, [])
+
+  async function save(typed: string) {
+    setBusy(true)
+    setError(null)
+    setNote(null)
+    try {
+      const res = await account.setCommitIdentity(typed)
+      setValue(res.commitIdentity)
+      setNote(
+        res.commitIdentity
+          ? `Saved. Pull requests are matched to you by ${res.commitIdentity}.`
+          : 'Cleared. Pull requests are matched to you by your sign-in email.',
+      )
+    } catch (e) {
+      setError(e as Error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form
+      className="flex flex-col gap-2 border-t border-border pt-6"
+      onSubmit={(event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault()
+        void save(String(new FormData(event.currentTarget).get('commitIdentity') ?? ''))
+      }}
+    >
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
+        <div className="flex-1">
+          <Field
+            label="Commit email or GitHub username"
+            hint={`Pull requests are matched to you by the email on their commits. That is your sign-in email, ${signInEmail}, unless you commit under another email or want to use your GitHub username. Leave it empty to use your sign-in email.`}
+            error={error instanceof ApiError ? (error.field('commitIdentity') ?? error.message) : error?.message}
+          >
+            <Input
+              key={value ?? ''}
+              name="commitIdentity"
+              defaultValue={value ?? ''}
+              placeholder={signInEmail}
+              disabled={value === undefined}
+            />
+          </Field>
+        </div>
+        <Button type="submit" variant="outline" disabled={busy || value === undefined}>
+          Save
+        </Button>
+      </div>
+      {note ? <p className="text-xs text-muted-fg">{note}</p> : null}
+    </form>
   )
 }

@@ -308,7 +308,7 @@ describe('finding the installation without its redirect', () => {
   it('there is nothing to check before an App is registered', async () => {
     const res = await check(owner)
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({ github: null, link: null })
+    expect(res.json()).toEqual({ github: null, link: null, pulls: { polledAt: null, error: null } })
   })
 })
 
@@ -556,11 +556,11 @@ describe('who may', () => {
   it('another organization sees none, and cannot install or disconnect ours', async () => {
     const state = new URL((await start(owner)).json().action).searchParams.get('state')!
     await created(owner, 'good-code', state)
-    expect(await connection(rival)).toEqual({ github: null, link: null })
+    expect(await connection(rival)).toEqual({ github: null, link: null, pulls: { polledAt: null, error: null } })
     expect((await installed(rival, REAL_INSTALLATION)).headers.location).toBe('/settings?github=not-connected')
     await as(h.app, rival, { method: 'POST', url: '/api/github/disconnect' })
     expect((await connection(owner)).github).not.toBeNull()
-    expect((await check(rival)).json()).toEqual({ github: null, link: null })
+    expect((await check(rival)).json()).toEqual({ github: null, link: null, pulls: { polledAt: null, error: null } })
     expect((await repos(rival)).statusCode).toBe(409)
   })
 
@@ -576,6 +576,35 @@ describe('who may', () => {
     await created(owner, 'good-code', state)
     const res = await as(h.app, admin, { method: 'POST', url: '/api/github/disconnect' })
     expect(res.statusCode).toBe(200)
-    expect(await connection(owner)).toEqual({ github: null, link: null })
+    expect(await connection(owner)).toEqual({ github: null, link: null, pulls: { polledAt: null, error: null } })
+  })
+})
+
+describe('what the PR poll last did', () => {
+  beforeEach(async () => {
+    await h.db.run(`DELETE FROM github_repos`)
+    await h.db.run(`DELETE FROM github_polls`)
+  })
+
+  it('is shown with the App: when PRs were last read, and a repo’s error', async () => {
+    expect((await connection(owner)).pulls).toEqual({ polledAt: null, error: null })
+    await h.db.run(
+      `INSERT INTO github_repos (org_id, repo_owner, repo_name, polled_at, error) VALUES
+         ($1, 'acme', 'a', '2026-11-28T10:00:00Z', NULL),
+         ($1, 'acme', 'b', '2026-11-28T09:00:00Z', 'GitHub refused to list the pull requests of acme/b (403)'),
+         ($2, 'rival', 'c', '2026-11-28T11:00:00Z', 'theirs')`,
+      [owner.orgId, rival.orgId],
+    )
+    expect((await connection(admin)).pulls).toEqual({
+      polledAt: '2026-11-28T10:00:00.000Z',
+      error: 'GitHub refused to list the pull requests of acme/b (403)',
+    })
+    // The organization's own error, from its token or its repo list, comes first.
+    await h.db.run(
+      `INSERT INTO github_polls (org_id, error) VALUES ($1, 'GitHub refused an installation token (401)')`,
+      [owner.orgId],
+    )
+    expect((await connection(owner)).pulls.error).toBe('GitHub refused an installation token (401)')
+    expect((await connection(rival)).pulls).toEqual({ polledAt: '2026-11-28T11:00:00.000Z', error: 'theirs' })
   })
 })
