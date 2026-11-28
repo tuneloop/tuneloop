@@ -135,6 +135,12 @@ pub struct AssistantMessage {
     pub abandoned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The captured request this is the reply to (`requests.id`): what ties
+    /// a reply's cost to the block it is in (docs/artifacts.md §3). Absent on
+    /// a message that was not served here, such as one a client sent as
+    /// history that capture never saw answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub blocks: Vec<ContentBlock>,
     pub usage: TokenUsage,
     /// What the gateway recorded this turn costing. `model.ts` reserves this

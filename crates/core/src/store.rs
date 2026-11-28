@@ -295,6 +295,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "070_mining_defaults",
         include_str!("../../../migrations/070_mining_defaults.sql"),
     ),
+    (
+        "071_artifacts",
+        include_str!("../../../migrations/071_artifacts.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the

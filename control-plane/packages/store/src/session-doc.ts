@@ -52,7 +52,15 @@ export type SessionEvent =
       /** The captured request that first carried it (`requests.id`): the gateway's own. */
       requestId?: string
     })
-  | (BaseEvent & { kind: 'assistant'; model?: string; blocks: ContentBlock[]; usage: TokenUsage; costUsd?: number })
+  | (BaseEvent & {
+      kind: 'assistant'
+      model?: string
+      blocks: ContentBlock[]
+      usage: TokenUsage
+      costUsd?: number
+      /** The captured request this replies to (`requests.id`); absent on a reply capture never saw served, and on documents rebuilt before parse version 9. */
+      requestId?: string
+    })
   | (BaseEvent & { kind: 'system'; subtype?: string; text?: string })
 
 export type CanonicalAction =
