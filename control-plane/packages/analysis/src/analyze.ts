@@ -141,11 +141,15 @@ export function analyzeSession(doc: SessionDoc, usage: SessionUsage): SessionAna
       const k = row.requestId === null ? row.idx : (placed.get(row.requestId) ?? orphan++)
       blockUsage.push({ usageIdx: row.idx, blockIdx: membership.usage[k]! })
     })
+    // A Codex exec program's own id goes in too, at its first call's block: a reference replays a program it can't
+    // unpack as one step named by that id (mining's plan.py), and its lines reach their block through it.
     const seen = new Set<string>()
     session.toolCalls.forEach((tc, i) => {
-      if (seen.has(tc.id)) return
-      seen.add(tc.id)
-      blockTool.push({ callId: tc.id, blockIdx: membership.tool[i]! })
+      for (const id of [tc.id, tc.parentId]) {
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        blockTool.push({ callId: id, blockIdx: membership.tool[i]! })
+      }
     })
   }
 

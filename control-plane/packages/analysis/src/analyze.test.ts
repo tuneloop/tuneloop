@@ -144,8 +144,11 @@ describe('a captured session', () => {
       ],
     )
     const out = analyzeSession(codex, { kind: 'captured', requests: [] })
+    // The program itself too: a reference replays a program it can't unpack as one step named by the program's id
+    // (mining's plan.py), and its lines reach their block through this row.
     expect(out.blockTool).toEqual([
       { callId: 'outer:0', blockIdx: 0 },
+      { callId: 'outer', blockIdx: 0 },
       { callId: 'outer:1', blockIdx: 0 },
       { callId: 'other', blockIdx: 1 },
     ])
