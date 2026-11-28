@@ -397,6 +397,34 @@ def captured(
     return out
 
 
+def start_reads(
+    doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], untracked: Callable[[str], bool]
+) -> list[dict]:
+    """The session's own reads of the files it found in a checkout that git lacks there (`start_files`: a gitignored
+    handoff, AL-235), as a run's recordings hold them (`replay.task.recordings`), for what a reference lays in whole
+    (`stand_ins.whole_of`) without a draft: the calls the draft takes, read by the rules alone, in the window
+    `captured` plays a read back in, redacted as `freeze` keeps a recorded call."""
+    span = doc.span(cand.agent_id, cand.first_request_id, cand.last_request_id, openings)
+    calls = [(None, False, c) for c in span.before] + [(None, True, c) for c in span.task]
+    by_id = {c.id: c for c in doc.calls}
+    out = []
+    for f in captured(calls, {}, {}, snap, None, untracked):
+        if f.kind != "outside-files" or f.write or f.withheld or (call := by_id.get(f.tool_id)) is None:
+            continue
+        shell = call.action == "shell"
+        raw = command_of(call) if shell else call.input if isinstance(call.input, str) else json.dumps(call.input)
+        out.append(
+            {
+                "kind": f.kind,
+                "error": call.is_error,
+                "shell": shell,
+                "input": rules.redact(raw),
+                "output": rules.redact(call.result or ""),
+            }
+        )
+    return out
+
+
 def programs_of(call: Call, programs: dict[str, str] | None = None) -> list[str]:
     """The outside programs a shell call ran: each of its simple commands, its command substitutions' too, whose
     program the rules say reached outside the sandbox (`reach.NETWORK_BINARIES`, and `programs`, the

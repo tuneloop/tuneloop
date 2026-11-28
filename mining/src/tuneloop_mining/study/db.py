@@ -414,6 +414,20 @@ class PrepJob:
     attempts: int
 
 
+# A kept session whose prep its claim takes, but for the sandbox cap (`x` its study_sessions row, `s` its study):
+# `_CLAIM_PREP`'s, and what a session's reference waits behind (`WAITING`).
+_PREP_DUE = (
+    """x.kept and s.status in ('selecting', 'running')
+       and (x.repo is null or (s.status = 'running' and not """
+    + recipe.BUSY
+    + """))
+       and not exists (select 1 from session_prep p
+                        where p.org_id = x.org_id and p.session_id = x.session_id and p.version = %(prep_version)s
+                          and (p.status = 'ok' or p.attempts >= %(prep_cap)s
+                               or (p.status = 'running'
+                                   and p.claimed_at > now() - make_interval(secs => %(prep_lease)s))))"""
+)
+
 _CLAIM_PREP = (
     """
 with next as (
@@ -422,14 +436,9 @@ with next as (
       join studies s on s.org_id = x.org_id and s.id = x.study_id
       join org_sandbox o on o.org_id = x.org_id
       cross join lateral (select x.org_id) as d(org_id)
-     where x.kept and s.status in ('selecting', 'running')
-       and (x.repo is null or (s.status = 'running' and not """
-    + recipe.BUSY
-    + """))
-       and not exists (select 1 from session_prep p
-                        where p.org_id = x.org_id and p.session_id = x.session_id and p.version = %(version)s
-                          and (p.status = 'ok' or p.attempts >= %(cap)s
-                               or (p.status = 'running' and p.claimed_at > now() - make_interval(secs => %(lease)s))))
+     where """
+    + _PREP_DUE
+    + """
        and """
     + mining_db._SANDBOXES
     + """ < o.max_sandboxes
@@ -449,6 +458,10 @@ returning org_id, session_id, version, attempts
 )
 
 
+def _prep_due(version: int, lease_s: float = mining_db.LEASE_PREP_S, cap: int = PREP_ATTEMPTS) -> dict:
+    return {"prep_version": version, "prep_lease": lease_s, "prep_cap": cap}
+
+
 def claim_prep(conn, version: int, lease_s: float = mining_db.LEASE_PREP_S, cap: int = PREP_ATTEMPTS) -> PrepJob | None:
     """A kept session of a live study whose prep at this version is queued,
     or has no row (kept before 053), claimed: one prep for every study that
@@ -460,7 +473,7 @@ def claim_prep(conn, version: int, lease_s: float = mining_db.LEASE_PREP_S, cap:
     with mining_db.claiming(conn):
         row = conn.execute(
             _CLAIM_PREP,
-            {"version": version, "lease": lease_s, "cap": cap},
+            {"version": version, "lease": lease_s, "cap": cap, **_prep_due(version, lease_s, cap)},
         ).fetchone()
     return PrepJob(*row) if row else None
 
@@ -622,6 +635,19 @@ class Run:
     effort: str | None = None
 
 
+# A run its claim takes, but for the sandbox cap (`c` its study_runs row, `s` its study): `_CLAIM_RUN`'s, and what a
+# session's reference waits behind (`WAITING`). One its study's parallel setting holds back waits on the study, not
+# on a sandbox.
+_RUN_DUE = """s.status in ('selecting', 'running')
+       and (c.status = 'queued'
+            or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(study_lease)s)))
+       and c.attempts < %(run_cap)s
+       and exists (select 1 from session_prep p where p.org_id = c.org_id and p.session_id = c.session_id
+                     and p.version = %(prep_version)s and p.status = 'ok')
+       and (select count(*) from study_runs x where x.org_id = c.org_id and x.study_id = c.study_id
+              and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(study_lease)s))
+           < coalesce((s.settings ->> 'parallel')::int, 1)"""
+
 _CLAIM_RUN = (
     """
 with next as (
@@ -629,18 +655,12 @@ with next as (
       from study_runs c
       join studies s on s.org_id = c.org_id and s.id = c.study_id
       join org_sandbox o on o.org_id = c.org_id
-     where s.status in ('selecting', 'running')
-       and (c.status = 'queued'
-            or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(study_lease)s)))
-       and c.attempts < %(cap)s
-       and exists (select 1 from session_prep p where p.org_id = c.org_id and p.session_id = c.session_id
-                     and p.version = %(version)s and p.status = 'ok')
+     where """
+    + _RUN_DUE
+    + """
        and """
     + replay_db._SANDBOXES
     + """ < o.max_sandboxes
-       and (select count(*) from study_runs x where x.org_id = c.org_id and x.study_id = c.study_id
-              and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(study_lease)s))
-           < coalesce((s.settings ->> 'parallel')::int, 1)
      order by s.created_at, c.created_at, c.id
      limit 1
      for update of c skip locked
@@ -664,7 +684,8 @@ def claim_run(conn, version: int, grade_version: int, cap: int = RUN_ATTEMPTS) -
     keep must match to reuse it."""
     with mining_db.claiming(conn):
         row = conn.execute(
-            _CLAIM_RUN, {**replay_db._LEASES, "version": version, "grade": grade_version, "cap": cap}
+            _CLAIM_RUN,
+            {**replay_db._LEASES, "version": version, "grade": grade_version, "prep_version": version, "run_cap": cap},
         ).fetchone()
     if not row:
         return None
@@ -982,6 +1003,15 @@ class Comparison:
     judging: dict | None = None
 
 
+# A comparison its claim takes, but for the sandbox cap (`c` its study_comparisons row, `s` its study): as `_RUN_DUE`.
+_COMPARISON_DUE = """s.status = 'judging'
+       and (c.status = 'queued'
+            or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(judge_lease)s)))
+       and c.attempts < %(run_cap)s
+       and (select count(*) from study_comparisons x where x.org_id = c.org_id and x.study_id = c.study_id
+              and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(judge_lease)s))
+           < coalesce((s.settings ->> 'parallel')::int, 1)"""
+
 _CLAIM_COMPARISON = (
     """
 with next as (
@@ -989,16 +1019,12 @@ with next as (
       from study_comparisons c
       join studies s on s.org_id = c.org_id and s.id = c.study_id
       join org_sandbox o on o.org_id = c.org_id
-     where s.status = 'judging'
-       and (c.status = 'queued'
-            or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(judge_lease)s)))
-       and c.attempts < %(cap)s
+     where """
+    + _COMPARISON_DUE
+    + """
        and """
     + replay_db._SANDBOXES
     + """ < o.max_sandboxes
-       and (select count(*) from study_comparisons x where x.org_id = c.org_id and x.study_id = c.study_id
-              and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(judge_lease)s))
-           < coalesce((s.settings ->> 'parallel')::int, 1)
      order by s.created_at, c.created_at, c.id
      limit 1
      for update of c skip locked
@@ -1018,8 +1044,32 @@ def claim_comparison(conn, cap: int = RUN_ATTEMPTS) -> Comparison | None:
     """The next comparison to judge, of a judging study, claimed while the organization runs fewer sandboxes than
     its cap and the study fewer comparisons than its parallel setting; None when there is none."""
     with mining_db.claiming(conn):
-        row = conn.execute(_CLAIM_COMPARISON, {**replay_db._LEASES, "cap": cap}).fetchone()
+        row = conn.execute(_CLAIM_COMPARISON, {**replay_db._LEASES, "run_cap": cap}).fetchone()
     return Comparison(*row) if row else None
+
+
+# Whether a study of the organization `d` has a sandbox's work waiting: a prep, a run or a comparison its claim would
+# take but for the sandbox cap. A session's reference (`references.claim`) takes only capacity nothing here waits
+# for, so a study never waits behind one. Its parameters: `waiting_params`.
+WAITING = (
+    """(exists (select 1 from study_sessions x join studies s on s.org_id = x.org_id and s.id = x.study_id
+                 where x.org_id = d.org_id and """
+    + _PREP_DUE
+    + """)
+   or exists (select 1 from study_runs c join studies s on s.org_id = c.org_id and s.id = c.study_id
+               where c.org_id = d.org_id and """
+    + _RUN_DUE
+    + """)
+   or exists (select 1 from study_comparisons c join studies s on s.org_id = c.org_id and s.id = c.study_id
+               where c.org_id = d.org_id and """
+    + _COMPARISON_DUE
+    + """))"""
+)
+
+
+def waiting_params(prep_version: int) -> dict:
+    """What `WAITING` reads, at the prep version the claims take preps and runs at."""
+    return {**replay_db._LEASES, **_prep_due(prep_version), "run_cap": RUN_ATTEMPTS}
 
 
 def renew_comparison(conn, cmp: Comparison) -> bool:

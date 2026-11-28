@@ -1184,10 +1184,10 @@ def build_plan(
                 elsewhere.append({"turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "why": body["why"]})
             if not program and c.action == "shell" and (shows := shown_refs(command_of(c), c.result, ctx.repo)):
                 body["shows"] = shows  # whatever became of the step: what its output says is evidence still
-            out.append(
-                {"n": first + i, "turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "time": when(c.ts)}
-                | body
-            )
+            # the document's call it replays, which the control plane keys a block by (`block_tool`): a program's,
+            # the exec it runs whole
+            call = {"n": first + i, "turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "time": when(c.ts)}
+            out.append(call | {"call": program or c.id} | body)
         return out
 
     skipped, listed = [], set()

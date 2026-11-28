@@ -15,6 +15,9 @@ the studies' (docs/studies.md), each pass in turn:
             thread; its
             reference, replayed from the snapshot; and its decision list
   title     a kept session titled (`title_one`), for every page that shows it
+  reference any recent session's reference (`reference_one`, `references.py`): its
+            session snapshot and its replay alone, on sandbox capacity no
+            study waits for, which content match reads (docs/artifacts.md §5)
 
 Beside them, and needing neither a sandbox nor the mining model, a merged PR's attribution
 (`pr_attribution.attribute_one`, docs/artifacts.md §6): its lines, read from the organization's mirror, matched to
@@ -55,22 +58,23 @@ from . import (
     pr_attribution_db,
     recipe,
     recipe_job,
+    references,
     sandbox,
     snapshot,
     titles,
 )
 from .blobs import Blobs
-from .draft import draft
+from .draft import Candidate, draft, start_reads
 from .llm import Model, ModelError
 from .mirror import Mirrors
 from .plan import anchored
+from .replay import cell as cell_mod
 from .replay import stand_ins
-from .replay import task as replay_task
 from .replay.loop import WAIT_S, WAITING
 from .sandbox import SandboxUnavailable
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
-from .start import StartError, home_of, others, resolve
+from .start import Checkout, Others, StartError, home_of, others, resolve
 from .study import db as study_db
 from .study import decisions as study_decisions
 from .study import pick as study_pick
@@ -314,6 +318,158 @@ def turn_counter(conn) -> study_pick.Count:
     return count
 
 
+@dataclass
+class Placed:
+    """A session placed for its replay: its document, the requests that open a turn, its whole main thread, when it
+    started, and its checkouts (the start's, and its other repos' at the commits its reads fit)."""
+
+    raw: dict
+    doc: Document
+    openings: set[str]
+    cand: Candidate
+    started: float | None
+    start: Checkout
+    elsewhere: Others
+
+
+def placed(conn, org_id: str, session_id: str, raw: dict, settings: Settings, github) -> Placed:
+    """Where the session's replay starts, against the organization's mirrors, synced first. Raises `SpanError` (no
+    turns) or `StartError` (no mirrored repo holds its start)."""
+    doc = Document(raw)
+    # Only what the developer sent opens a turn, for every part of the prep: a background task's event the
+    # gateway read as a turn would be an empty message in the script, and the end of a span.
+    openings = doc.asks(_openings(conn, org_id, doc))
+    cand = study_prep.candidate(doc, openings, session_id)
+    started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None)
+    github.sync(org_id)
+    mirrors = Mirrors(settings.mirror_dir, org_id, github.token(org_id))
+    start = resolve(doc, mirrors, started)
+    # The session's other repos, each a checkout of its own (AL-223), where the session's reads of it fit: the
+    # snapshot, the reference and every run start each one there.
+    elsewhere = others(doc, start, mirrors, started)
+    span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
+    elsewhere = replace(elsewhere, checkouts=anchored(doc, span, start, elsewhere.checkouts))
+    return Placed(raw, doc, openings, cand, started, start, elsewhere)
+
+
+def snapshot_key(conn, org_id: str, setup: db.Setup, settings: Settings, p: Placed) -> tuple[str, dict, dict, str]:
+    """(the image the session snapshot starts from, the install scripts it runs, the start repo's tips when the
+    session started, its key): the start repo's own image and script, from its sandbox recipe (AL-289), when one is
+    built, else the setup's image. The session's other repos install by the rules."""
+    base = (setup.base_image if setup else None) or settings.base_image
+    made_from = recipe.current(conn, org_id, p.start.repo, setup.provider, base)
+    scripts = {p.start.repo: made_from.install} if made_from else {}
+    base = made_from.image_ref if made_from else base
+    tips = image.tips_at(p.start.mirror, p.started)
+    return base, scripts, tips, _session_key(setup, base, p.start, tips, p.elsewhere.checkouts, p.started, scripts)
+
+
+def make_reference(p: Placed, snap, provider, ref: str, tips: dict, blobs: Blobs, org_id: str) -> dict:
+    """The session's reference (`study_prep.reference`), its lines (`lines`) beside it, replayed from the session
+    snapshot `ref`. The gitignored files the session read whole are laid in first (AL-235), from its own reads
+    (`draft.start_reads`), so a reference made without a draft starts as one made with it."""
+    untracked = study_prep.untracked_of(p.start, p.elsewhere.checkouts, p.elsewhere.made)
+    recorded = start_reads(p.doc, p.cand, snap, p.openings, untracked)
+    files = stand_ins.whole_of(recorded, sorted(snap.checkouts), home_of(snap.root))
+    return study_prep.reference(
+        p.doc,
+        p.cand,
+        p.openings,
+        p.start,
+        provider,
+        ref,
+        have=[p.start.commit, *tips.values()],
+        blobs=blobs,
+        labels={"tuneloop.dev/org": org_id},
+        others=p.elsewhere,
+        files=files,
+    )
+
+
+def reference_one(
+    conn,
+    job: references.Job,
+    settings: Settings,
+    github,
+    blobs: Blobs,
+    key: ConfigKey | None,
+    provider_of=provider_for_setup,
+) -> str:
+    """A session's reference for content match (docs/artifacts.md §5): its session snapshot, made or shared as a
+    study's prep makes it, then the replay of its whole main thread (`make_reference`), and nothing else of a prep,
+    so no mining model is asked. A session that can't have one is skipped, saying why: its organization has no
+    sandbox setup, none of its calls can change a file, it has no turns, or no mirrored repo holds its start. A
+    provider that doesn't answer, or a snapshot another worker is making, hands the claim back unspent. A log line."""
+    name = f"session reference {job.org_id} {job.session_id}"
+
+    def skip(why: str) -> str:
+        references.skip(conn, job, why)
+        return f"{name}: skipped ({why})"
+
+    def fail(why: str) -> str:
+        references.fail(conn, job, why)
+        return f"{name}: failed ({why[:200]})"
+
+    def wait(why: str) -> str:
+        references.release(conn, job, why)
+        return f"{name}{WAITING}{why})"
+
+    def renew() -> None:
+        try:
+            references.renew(conn, job)
+        except Exception as e:  # the next renewal tries again, well inside the lease
+            print(f"{name}: claim not renewed: {type(e).__name__}: {e}"[:300], flush=True)
+
+    def make() -> str:
+        try:
+            setup = db.setup(conn, job.org_id)
+            if setup is None:
+                return skip("its organization has no sandbox setup")
+            raw = db.document(conn, job.org_id, job.session_id)
+            if raw is None:
+                return skip("the session's document is gone")
+            if not references.changes_files(Document(raw)):
+                return skip("none of its calls is a shell command, a program or a file edit, so it changed no file")
+            p = placed(conn, job.org_id, job.session_id, raw, settings, github)
+        except (SpanError, StartError) as e:
+            return skip(str(e))
+        except Exception as e:  # one session's failure is reported, not the end of the others
+            return fail(f"{type(e).__name__}: {e}")
+        try:
+            provider = provider_of(setup, key)
+            base, scripts, tips, session_key = snapshot_key(conn, job.org_id, setup, settings, p)
+            try:
+                made, ref = _session_snapshot(
+                    conn, job.org_id, job.session_id, setup.provider, provider, base, p.start, p.started,
+                    session_key, p.elsewhere.checkouts, scripts,
+                )  # fmt: skip
+            except SandboxUnavailable as e:
+                return wait(f"{type(e).__name__}: {e}")
+            except Exception as e:
+                return fail(f"its session's snapshot could not be made: {type(e).__name__}: {e}")
+            if made == "waiting":
+                return wait("another worker is making its session's snapshot")
+            if made == "failed":
+                return fail(f"its session's snapshot could not be made: {'; '.join(ref)}")
+            snap = study_prep.snapshot_of(p.doc, session_key, p.start.repo, p.start.path, p.elsewhere.checkouts)
+            made_ref = make_reference(p, snap, provider, ref, tips, blobs, job.org_id)
+        except snapshot.RunError as e:
+            return fail(f"its replay did not finish: {e}")
+        except SpanError as e:  # its plan can't be replayed: so it stays until the session changes
+            return skip(str(e))
+        except SandboxUnavailable as e:
+            return wait(f"{type(e).__name__}: {e}")
+        except Exception as e:
+            return fail(f"{type(e).__name__}: {e}")
+        lines, steps_blob = made_ref.pop("lines"), made_ref.pop("steps_blob")
+        if not references.finish(conn, job, made_ref, steps_blob, lines):
+            return f"{name}: lost its claim"
+        return f"{name}: ok ({len(made_ref['patches'])} patches, {len(lines)} lines)"
+
+    with cell_mod.beating(renew, references.RENEW_S):  # its claim held while it works (`db.LEASE_REFERENCE_S`)
+        return make()
+
+
 def prep_one(
     conn,
     job: study_db.PrepJob,
@@ -326,9 +482,10 @@ def prep_one(
 ) -> str:
     """A study's kept session prepped (`study/prep.py`): its session snapshot,
     then `draft.draft` over its whole main thread against it, kept as the
-    halves its runs read, then its reference, replayed from the snapshot, and
-    its decision list. A replay that doesn't finish, or a mining model that
-    gives no list, fails the prep, to be tried again. A log line, after one
+    halves its runs read, then its reference (the session's own when one is
+    current, `references.current`; else replayed from the snapshot and kept as
+    the session's), and its decision list. A replay that doesn't finish, or a
+    mining model that gives no list, fails the prep, to be tried again. A log line, after one
     as each step finishes; the step it is on written for its study's page as
     it goes (`study_prep.Steps`)."""
     steps = study_prep.Steps(
@@ -353,23 +510,14 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
 
     steps.step("snapshot")
     try:
+        # What the session's reference is made from, read before its document: if it changes meanwhile, the
+        # reference kept says the older, and is made again (`references.keep`).
+        content_hash = references.content_hash(conn, job.org_id, job.session_id)
         raw = db.document(conn, job.org_id, job.session_id)
         if raw is None:
             return fail("the session's document is gone")
-        doc = Document(raw)
-        # Only what the developer sent opens a turn, for every part of the prep: a background task's event the
-        # gateway read as a turn would be an empty message in the script, and the end of a span.
-        openings = doc.asks(_openings(conn, job.org_id, doc))
-        cand = study_prep.candidate(doc, openings, job.session_id)
-        started = unix(raw.get("startedAt")) or (doc.calls[0].ts if doc.calls else None)
-        github.sync(job.org_id)
-        mirrors = Mirrors(settings.mirror_dir, job.org_id, github.token(job.org_id))
-        start = resolve(doc, mirrors, started)
-        # The session's other repos, each a checkout of its own (AL-223), where the session's reads of it fit: the
-        # snapshot, the reference and every run start each one there.
-        elsewhere = others(doc, start, mirrors, started)
-        span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
-        elsewhere = replace(elsewhere, checkouts=anchored(doc, span, start, elsewhere.checkouts))
+        p = placed(conn, job.org_id, job.session_id, raw, settings, github)
+        doc, openings, cand, started, start, elsewhere = p.doc, p.openings, p.cand, p.started, p.start, p.elsewhere
     except (SpanError, StartError) as e:
         return fail(str(e))
     except Exception as e:  # one session's failure is reported, not the end of the others
@@ -378,15 +526,8 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
     try:
         setup = db.setup(conn, job.org_id)
         provider = provider_of(setup, key)
-        base = (setup.base_image if setup else None) or settings.base_image
-        # The start repo's own image and install script, from its sandbox recipe (AL-289), when one is built: the prep
-        # was claimed once its study's first step ended (`study_db.claim_prep`). The session's other repos install by
-        # the rules.
-        made_from = recipe.current(conn, job.org_id, start.repo, setup.provider, base)
-        scripts = {start.repo: made_from.install} if made_from else {}
-        base = made_from.image_ref if made_from else base
-        tips = image.tips_at(start.mirror, started)
-        session_key = _session_key(setup, base, start, tips, elsewhere.checkouts, started, scripts)
+        # The prep was claimed once its study's first step ended (`study_db.claim_prep`): its repo's recipe is built.
+        base, scripts, tips, session_key = snapshot_key(conn, job.org_id, setup, settings, p)
         try:
             made, ref = _session_snapshot(
                 conn,
@@ -446,24 +587,15 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         body_of = lambda rid: db.request_body(conn, job.org_id, rid, blobs)  # noqa: E731
         study_prep.attachments(doc, sandbox, host, body_of, blobs)
         study_prep.instructions(sandbox, host, body_of, blobs)
-        # The gitignored files the session read whole, which every run lays in (`stand_ins.make`): its start too.
-        found_whole = stand_ins.whole(
-            replay_task.ReplayTask(study_prep.task_id(job.session_id), sandbox, host), blobs.get, home_of(snap.root)
-        )
         steps.step("reference")
-        reference = study_prep.reference(
-            doc,
-            cand,
-            openings,
-            start,
-            provider,
-            ref,
-            have=[start.commit, *tips.values()],
-            blobs=blobs,
-            labels={"tuneloop.dev/org": job.org_id},
-            others=elsewhere,
-            files=found_whole,
-        )
+        # The session's own reference when one is current (docs/artifacts.md §5); else made here, and kept as the
+        # session's, so it isn't replayed again for content match.
+        reference = references.current(conn, job.org_id, job.session_id)
+        if reference is None:
+            reference = make_reference(p, snap, provider, ref, tips, blobs, job.org_id)
+            lines = reference.pop("lines")
+            kept = {k: v for k, v in reference.items() if k != "steps_blob"}
+            references.keep(conn, job.org_id, job.session_id, content_hash, kept, reference["steps_blob"], lines)
         steps.step("decisions")
         decided = study_decisions.extract(model, raw, cand.first_request_id)
     except snapshot.RunError as e:
@@ -598,12 +730,20 @@ def run(
             # Content match (docs/artifacts.md §6): a merged PR's lines against its committers' references.
             attributing = pr_attribution_db.claim(conn, pr_attribution.ATTRIBUTION_VERSION)
             if attributing is not None:
-                mirrors_of = lambda org: Mirrors(settings.mirror_dir, org, github.token(org))
+                mirrors_of = lambda org: Mirrors(settings.mirror_dir, org, github.token(org))  # noqa: E731
                 print(pr_attribution.attribute_one(conn, attributing, mirrors_of), flush=True)
-            if st is None and (prepping is None or waited) and titling is None and attributing is None:
+            # Any recent session's reference, on what sandboxes no study waits for: no mining model needed.
+            referencing = references.claim(conn, study_prep.VERSION)
+            held = False  # handed back: its session's snapshot is another worker's, or the provider didn't answer
+            if referencing is not None:
+                line = reference_one(conn, referencing, settings, github, blobs, key)
+                print(line, flush=True)
+                held = WAITING in line
+            idle = st is None and (prepping is None or waited) and titling is None and attributing is None
+            if idle and (referencing is None or held):
                 if once:
                     return
-                time.sleep(min(interval, WAIT_S) if waited else interval)
+                time.sleep(min(interval, WAIT_S) if waited or held else interval)
 
     threads = [threading.Thread(target=loop, daemon=True) for _ in range(parallel)]
     for t in threads:
