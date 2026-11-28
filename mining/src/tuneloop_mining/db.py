@@ -31,14 +31,18 @@ LEASE_STUDY_S = 30 * 60
 LEASE_PREP_S = LEASE_S
 # A session's title: one call to the mining model.
 LEASE_TITLE_S = 10 * 60
+# A session's reference (`references.py`): its session snapshot, then its replay.
+LEASE_REFERENCE_S = LEASE_S
 
 # The sandboxes an organization has running: sessions being prepped for a
-# study, and replay's harness image builds, study runs and their comparisons, while
+# study, sessions' references, and replay's harness image builds, study runs and their comparisons, while
 # their leases hold (replay's leases are `replay.db`'s, written here to keep
 # one cap).
-_SANDBOXES = """(
+_SANDBOXES = f"""(
     (select count(*) from session_prep p where p.org_id = d.org_id and p.status = 'running'
        and p.claimed_at > now() - make_interval(secs => %(lease)s))
+  + (select count(*) from session_references r where r.org_id = d.org_id and r.status = 'running'
+       and r.claimed_at > now() - make_interval(secs => {LEASE_REFERENCE_S}))
   + (select count(*) from harness_images i where i.org_id = d.org_id and i.status = 'running'
        and i.claimed_at > now() - interval '1 hour')
   + (select count(*) from study_runs y where y.org_id = d.org_id and y.status = 'running'
@@ -291,6 +295,7 @@ _IN_FLIGHT = [
     ("session snapshots", "tr_session_snapshots", LEASE_S, "running"),
     ("study picks", "studies", LEASE_STUDY_S, "selecting"),
     ("session preps", "session_prep", LEASE_PREP_S, "running"),
+    ("session references", "session_references", LEASE_REFERENCE_S, "running"),
 ]
 
 
