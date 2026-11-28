@@ -445,8 +445,11 @@ export async function artifactList(
        FROM artifacts a
        LEFT JOIN session_artifacts sa ON sa.org_id = a.org_id AND sa.artifact_id = a.id
        LEFT JOIN pull_requests pr ON pr.org_id = a.org_id AND pr.artifact_id = a.id
+       -- Only a finished attribution: content match writes the row when it
+       -- claims the PR (computed_at null) and its totals when the run succeeds.
        LEFT JOIN pr_attributions pa ON pa.org_id = pr.org_id AND pa.repo_owner = pr.repo_owner
                                    AND pa.repo_name = pr.repo_name AND pa.number = pr.number
+                                   AND pa.computed_at IS NOT NULL
       WHERE a.org_id = $1 AND a.kind = ${p.bind(kind)} ${range} AND ${scoped} AND ${reachableRepo('a')}
       -- The primary key, so every other a.* column is functionally dependent.
       GROUP BY a.org_id, a.id

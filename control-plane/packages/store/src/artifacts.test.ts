@@ -447,18 +447,30 @@ describe('the PR list', () => {
     const attributed = await w.pr(1)
     const linked = await w.pr(2)
     const reviewedOnly = await w.pr(3)
+    const claimed = await w.pr(4)
     await w.link('s', attributed, 'edited', { producer: 'pr-attribution', source: 'derived', confidence: 0.9 })
     await t.db.run(
-      `INSERT INTO pr_attributions (org_id, repo_owner, repo_name, number, version, added_total, added_ai, removed_total, removed_ai)
-       VALUES ($1, 'o', 'r', 1, 1, 30, 20, 10, 5)`,
+      `INSERT INTO pr_attributions (org_id, repo_owner, repo_name, number, version, computed_at,
+                                    added_total, added_ai, removed_total, removed_ai)
+       VALUES ($1, 'o', 'r', 1, 1, now(), 30, 20, 10, 5)`,
       [w.org],
     )
     await w.link('s', linked, 'edited', { producer: 'pr-attribution', source: 'derived', confidence: 0.35 })
     await w.link('s', reviewedOnly, 'reviewed', { confidence: 0.8 })
+    // Content match's claim on a PR is a row before it is a result: until
+    // `computed_at` is set its totals are nobody's, and the link's share stands.
+    await w.link('s', claimed, 'edited', { producer: 'pr-attribution', source: 'derived', confidence: 0.2 })
+    await t.db.run(
+      `INSERT INTO pr_attributions (org_id, repo_owner, repo_name, number, version, claimed_at,
+                                    added_total, added_ai, removed_total, removed_ai)
+       VALUES ($1, 'o', 'r', 4, 0, now(), 10, 10, 0, 0)`,
+      [w.org],
+    )
     const ai = Object.fromEntries((await list(w.org, 'pr')).map((r) => [r.id, r.aiPct]))
     expect(ai[attributed]).toBeCloseTo(25 / 40)
     expect(ai[linked]).toBeCloseTo(0.35)
     expect(ai[reviewedOnly]).toBeNull()
+    expect(ai[claimed]).toBeCloseTo(0.2)
   })
 
   it("flags a cost that includes an imported session's estimated rows", async () => {
