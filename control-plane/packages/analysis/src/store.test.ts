@@ -122,6 +122,9 @@ describe('claimAnalyses', () => {
     await session('s')
     const [first] = await claim()
     await t.db.run(`UPDATE session_analysis SET claimed_at = now() - interval '11 minutes'`)
+    // A claim is known by its time to the millisecond, and nothing else takes one back this fast: a lease lapses
+    // after minutes. Without the wait both can fall in one millisecond, and the first then reads as the second.
+    await new Promise((resolve) => setTimeout(resolve, 5))
     const [second] = await claim()
     expect(await finish(first!)).toBe(false)
     expect(await finish(second!)).toBe(true)
