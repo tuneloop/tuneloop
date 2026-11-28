@@ -6,7 +6,19 @@ worked on, the Artifacts tab, and cost per artifact: E4 in
 matching brought forward onto the session replay's reference. Decided in the
 discussion of 2026-11-28.
 
-Status (2026-11-28): planned. Nothing is built.
+Status (2026-11-28): built, not yet deployed. Every piece in §3–8 is in, with
+these changes from the plan as first written:
+- **Each assistant reply names the request it answers** (`requestId`, parse
+  version 9), so a request's cost lands in its reply's block exactly. The bump
+  rebuilds every session once.
+- **One reconcile rule, in a view** (`block_artifacts_resolved`, migration
+  071). Ticket block rows are derived there from PR block rows and
+  `pr_ticket`, never stored.
+- **The polls claim organizations as rows** (`github_polls`;
+  `org_jira.claimed_at`), so two control planes never poll one site at once.
+- **Step 1 was measured from prod's existing references** rather than by
+  making new ones (§12). Step 8, parity, waits on copying the overlapping
+  sessions' documents, which needs the user to run it.
 
 Paths below that start `packages/` or `apps/` are in
 `~/projects/tuneloop-enterprise`.
@@ -483,5 +495,12 @@ Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
 
 ## 12. Open
 
-- **What a reference costs per session,** which step 1 measures. It decides
-  whether references for every session stay on the default sandbox cap.
+- **What a reference costs per session.** Step 1 (2026-11-28) read prod's 93
+  study references in place: the replay took 55 s at the median, 18 minutes at
+  p90 and an hour at most (350 s mean), on top of a session snapshot of about
+  45 s that sessions starting at the same place share. 63 of the 93 raised no
+  flag, and 63 of the 71 that GitHub could check hold at least 90% of what
+  their branches changed. At the mean, prod's 181 sessions a month would take
+  about 18 sandbox hours. Modal's price per sandbox hour is not yet known, and
+  it decides whether references for every session stay on the default
+  sandbox cap.

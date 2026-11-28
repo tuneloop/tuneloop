@@ -23,7 +23,7 @@ Status (2026-11-28):
   Claude Code, Codex, pi and opencode sessions, and the repos they ran in,
   uploaded once into a deployment, so a first study can run before anything
   has been captured (§2).
-- **Planned (2026-11-28), not started:** the rest of E4 (PR and ticket
+- **Built (2026-11-28), not yet deployed:** the rest of E4 (PR and ticket
   records, Jira, the Artifacts tab, cost per artifact), polled rather than
   sent by webhooks, with E6's line matching brought forward onto the session
   replay's reference: [artifacts.md](artifacts.md).
