@@ -16,7 +16,14 @@
 import { hasPrompt } from '@tuneloop/cp-store/session-doc'
 import type { UserMessage } from './model'
 
+/**
+ * Claude Code's background-task event as an imported transcript records it.
+ * On the wire it is a bare `<system-reminder>`, which `hasPrompt` already
+ * strips (crates/core/src/turn.rs, `BackgroundEvent`).
+ */
+const TASK_NOTIFICATION = /^\s*<task-notification>/
+
 /** True when a "user" event is a genuine human prompt (not injected machinery). */
 export function isRealUserEvent(ev: UserMessage): boolean {
-  return hasPrompt(ev)
+  return hasPrompt(ev) && !TASK_NOTIFICATION.test(ev.text)
 }
