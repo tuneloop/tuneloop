@@ -5,7 +5,7 @@
  * parents and epics are climbed to. The writes follow enterprise's snapshot
  * path: status may move backwards, and a reopen clears `completed_at`.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MasterKey } from '@tuneloop/cp-config'
 import { saveJira } from '@tuneloop/cp-store/jira'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
@@ -63,6 +63,10 @@ function fakeJira() {
     refuse: new Map<string, number>(),
     /** A status every search answers with. */
     searchRefused: null as number | null,
+    /** Validate as Jira does by default: a search naming a key no issue has answers 400 whole. */
+    strict: false,
+    /** Run on every single GET: a test's way of making one slow. */
+    onGet: null as (() => void) | null,
     jql: [] as string[],
     gets: [] as string[],
     auth: [] as string[],
@@ -74,6 +78,12 @@ function fakeJira() {
         fake.jql.push(jql)
         if (fake.searchRefused) return new Response('{}', { status: fake.searchRefused })
         const keys = /key in \(([^)]*)\)/.exec(jql)![1]!.split(',')
+        if (fake.strict && keys.some((k) => !fake.issues.has(k))) {
+          return Response.json(
+            { errorMessages: ["An issue with key 'X' does not exist for field 'key'."] },
+            { status: 400 },
+          )
+        }
         const since = /updated >= "-(\d+)m"/.exec(jql)
         const floor = since ? Date.now() - Number(since[1]) * 60_000 : -Infinity
         const issues = keys.flatMap((k) => {
@@ -86,6 +96,7 @@ function fakeJira() {
       if (m) {
         const k = decodeURIComponent(m[1]!)
         fake.gets.push(k)
+        fake.onGet?.()
         const refused = fake.refuse.get(k)
         if (refused) return new Response('{}', { status: refused })
         const s = fake.issues.get(k)
@@ -267,6 +278,52 @@ describe('a ticket already read', () => {
     await later()
     await poll(jira)
     expect(await ticket('AL-1')).toMatchObject({ status: 'in_progress', completed_at: null })
+  })
+
+  // Jira validates `key in (...)` strictly by default: one key naming no issue (a typo, a project that never existed
+  // or was removed) refuses the whole search, which would stop every pass for the organization.
+  it('survives a key Jira refuses the whole search for, which is dropped while the rest are read', async () => {
+    const jira = fakeJira()
+    jira.strict = true
+    jira.issues.set('AL-1', { summary: 'One' })
+    jira.issues.set('AL-2', { summary: 'Two' })
+    for (const k of ['AL-1', 'NOPE-9', 'AL-2']) await linked(ORG, k)
+    await poll(jira)
+    expect(await ticket('AL-1')).toMatchObject({ title: 'One' })
+    expect(await ticket('AL-2')).toMatchObject({ title: 'Two' })
+    expect(await ticket('NOPE-9')).toBeUndefined()
+    expect(await t.db.get(`SELECT key FROM jira_missing_keys WHERE org_id = $1`, [ORG])).toEqual({ key: 'NOPE-9' })
+    expect(await t.db.get(`SELECT poll_error FROM org_jira WHERE org_id = $1`, [ORG])).toEqual({ poll_error: null })
+
+    // Later Jira loses AL-1 (its project removed): the re-read is refused whole too, and the rest still re-read.
+    jira.issues.delete('AL-1')
+    jira.issues.set('AL-2', { summary: 'Two, renamed', updated: minutesAgo(0) })
+    await later()
+    await poll(jira)
+    expect(await ticket('AL-1')).toBeUndefined()
+    expect(await ticket('AL-2')).toMatchObject({ title: 'Two, renamed' })
+  })
+
+  // The window is relative to when the query runs, and reading unread tickets first can take minutes.
+  it('re-reads back to the last good pass however long reading new tickets took first', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', { updated: minutesAgo(90) })
+    await linked(ORG, 'AL-1')
+    await poll(jira)
+    // The last good pass began 10 minutes ago; AL-1 was closed a minute after it.
+    await t.db.run(`UPDATE org_jira SET polled_at = now() - interval '10 minutes'`)
+    jira.issues.set('AL-1', { category: 'done', status: 'Done', resolution: 'Done', updated: minutesAgo(9) })
+    // A new ticket Jira's search doesn't find is asked about alone, and that takes 8 minutes.
+    await linked(ORG, 'SLOW-1')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      jira.onGet = () => vi.setSystemTime(Date.now() + 8 * 60_000)
+      await later()
+      await poll(jira)
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(await ticket('AL-1')).toMatchObject({ status: 'done' })
   })
 
   it('never takes an older snapshot over a newer one', async () => {

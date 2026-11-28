@@ -38,7 +38,7 @@ import {
   type JiraClaim,
 } from '@tuneloop/cp-store/jira'
 import { climbAncestors, parentKeyOf } from '@tuneloop/cp-store/jira-ancestors'
-import { JiraRestGateway } from '@tuneloop/cp-store/jira-gateway'
+import { JiraApiError, JiraRestGateway } from '@tuneloop/cp-store/jira-gateway'
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 
 export interface JiraPollOptions {
@@ -59,6 +59,32 @@ const DEFAULTS = { intervalMs: 10 * 60_000, tickMs: 60_000 }
  * gap between our clock and Jira's, and an edit that landed as that pass read.
  */
 const REREAD_MARGIN_MINUTES = 5
+
+/**
+ * `issuesByKeys`, with a search Jira refuses halved until the keys it refused
+ * are found. Jira validates `key in (...)` strictly: one key naming no issue (a
+ * typo, a project that never existed or was removed) answers 400 for the whole
+ * search, which would stop every pass for the organization. The keys isolated
+ * are handed back to be asked about one by one, where a 404 drops them.
+ * Enterprise asked every key of a failed batch alone; halving asks Jira far
+ * less for one bad key among many.
+ */
+async function issuesIsolatingRefused(
+  jira: JiraRestGateway,
+  keys: string[],
+  and?: string,
+): Promise<{ found: Map<string, ParsedIssue>; refused: string[] }> {
+  try {
+    return { found: await jira.issuesByKeys(keys, and), refused: [] }
+  } catch (error) {
+    if (!(error instanceof JiraApiError) || error.status !== 400) throw error
+    if (keys.length <= 1) return { found: new Map(), refused: keys }
+    const half = Math.ceil(keys.length / 2)
+    const a = await issuesIsolatingRefused(jira, keys.slice(0, half), and)
+    const b = await issuesIsolatingRefused(jira, keys.slice(half), and)
+    return { found: new Map([...a.found, ...b.found]), refused: [...a.refused, ...b.refused] }
+  }
+}
 
 /** One pass: claim the organizations that are due and poll each. The ids claimed. */
 export async function pollJiraDue(
@@ -101,14 +127,8 @@ export async function pollJiraOrg(
     // 1. Never read.
     const known = await missingKeys(db, orgId, unread)
     for (const k of unread) if (known.has(k)) await dropTicket(db, orgId, k)
-    const askable = unread.filter((k) => !known.has(k))
-    const found = await jira.issuesByKeys(askable)
-    for (const k of askable) {
-      const issue = found.get(k)
-      if (issue) {
-        await apply(issue)
-        continue
-      }
+    /** One key on its own: written, kept when Jira won't say, or dropped when Jira doesn't know it. */
+    const alone = async (k: string) => {
       let single: ParsedIssue | null
       try {
         single = await jira.issue(k)
@@ -116,25 +136,35 @@ export async function pollJiraOrg(
         // 401/403 (it exists, and we can't see it) or 429/5xx (we couldn't
         // tell): keep the ticket, and a later pass asks again.
         log.debug({ org: orgId, key: k, error: String(error) }, 'jira poll: kept a ticket Jira would not show')
-        continue
+        return
       }
       if (!single) {
         await recordMissingKey(db, orgId, k)
         await dropTicket(db, orgId, k)
-        continue
+        return
       }
       await apply(single)
+    }
+    const askable = unread.filter((k) => !known.has(k))
+    const { found } = await issuesIsolatingRefused(jira, askable)
+    for (const k of askable) {
+      const issue = found.get(k)
+      if (issue) await apply(issue)
+      else await alone(k)
     }
 
     // 2. Read before: only what changed since the last pass that succeeded.
     // Relative minutes rather than a date, since JQL reads a date in the
-    // account's own time zone. Before any pass succeeded, everything.
+    // account's own time zone: counted from now, when the query runs, since
+    // step 1 can take minutes. Before any pass succeeded, everything.
     let since: string | undefined
     if (claim.lastPolledAt) {
-      const elapsed = claim.startedAt.getTime() - new Date(claim.lastPolledAt).getTime()
+      const elapsed = Date.now() - new Date(claim.lastPolledAt).getTime()
       since = `updated >= "-${Math.max(1, Math.ceil(elapsed / 60_000)) + REREAD_MARGIN_MINUTES}m"`
     }
-    for (const issue of (await jira.issuesByKeys(read, since)).values()) await apply(issue)
+    const reread = await issuesIsolatingRefused(jira, read, since)
+    for (const issue of reread.found.values()) await apply(issue)
+    for (const k of reread.refused) await alone(k)
 
     // 3. Parents and epics, from every issue written this pass, each given a
     // row. An issue written this pass is fresh already, so the climb stops there.
