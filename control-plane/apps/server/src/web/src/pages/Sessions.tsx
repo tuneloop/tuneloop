@@ -18,6 +18,10 @@
  * The URL carries the filters and the open session, as enterprise's does:
  * changing a filter replaces the history entry, opening a session pushes one,
  * so Back closes the drawer.
+ *
+ * The Artifacts page's "Sessions →" lands here filtered to one PR or ticket
+ * (`artifact`, by id), over all time, as enterprise's drill-in does; the
+ * filter shows as a chip, with its label, until it is cleared.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
@@ -33,46 +37,41 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
-import { Seg } from '@/components/ui/seg'
+import { WindowPicker } from '@/components/WindowPicker'
 import { useSession } from '@/session'
+import { readWin, windowRange, type TimeWindow, type Win } from '@/lib/time-window'
 import { cn } from '@/lib/utils'
 import { renderSession } from '@/sessions/drawer'
 import '@/sessions/sessions.css'
 
-type Win = '7' | '14' | '30' | '90' | 'all' | 'custom'
-const WINDOWS: ReadonlyArray<{ value: Win; label: string }> = [
-  { value: '7', label: '7d' },
-  { value: '14', label: '14d' },
-  { value: '30', label: '30d' },
-  { value: '90', label: '90d' },
-  { value: 'all', label: 'All' },
-  { value: 'custom', label: 'Custom' },
-]
 const DEFAULT_WIN: Win = '30'
-const DAY_MS = 24 * 60 * 60 * 1000
 
-interface Filters {
-  win: Win
-  /** A custom window's days, `yyyy-mm-dd`, local time. */
-  from: string
-  to: string
+interface Filters extends TimeWindow {
   q: string
   /** `me`, a user id, or empty for everyone. */
   user: string
   /** Sessions that aren't developer work as well. */
   synthetic: boolean
+  /** The Artifacts page's drill-in: a PR's or ticket's id, or empty. */
+  artifact: string
+  /** What the drill-in's chip shows for it: `o/r #12`, `AL-7`. */
+  artifactLabel: string
+  /** With `artifact`: anything under it in the ticket tree too. */
+  subtree: boolean
 }
 
 function readFilters(): Filters {
   const p = new URLSearchParams(window.location.search)
-  const win = (p.get('win') as Win) || (p.get('from') || p.get('to') ? 'custom' : DEFAULT_WIN)
   return {
-    win: WINDOWS.some((w) => w.value === win) ? win : DEFAULT_WIN,
+    win: readWin(p.get('win'), Boolean(p.get('from') || p.get('to')), DEFAULT_WIN),
     from: p.get('from') ?? '',
     to: p.get('to') ?? '',
     q: p.get('q') ?? '',
     user: p.get('user') ?? '',
     synthetic: p.get('synthetic') === '1',
+    artifact: p.get('artifact') ?? '',
+    artifactLabel: p.get('artifactLabel') ?? '',
+    subtree: p.get('subtree') === '1',
   }
 }
 
@@ -87,6 +86,11 @@ function urlFor(f: Filters, session: string | null): string {
   if (f.q) p.set('q', f.q)
   if (f.user) p.set('user', f.user)
   if (f.synthetic) p.set('synthetic', '1')
+  if (f.artifact) {
+    p.set('artifact', f.artifact)
+    if (f.artifactLabel) p.set('artifactLabel', f.artifactLabel)
+    if (f.subtree) p.set('subtree', '1')
+  }
   if (session) p.set('session', session)
   const qs = p.toString()
   return window.location.pathname + (qs ? `?${qs}` : '')
@@ -94,20 +98,14 @@ function urlFor(f: Filters, session: string | null): string {
 
 /** The API's query: presets count back from now, a custom range is whole local days. */
 function queryFor(f: Filters): SessionQuery {
-  const q: SessionQuery = {
+  return {
+    ...windowRange(f),
     q: f.q.trim() || undefined,
     user: f.user || undefined,
     synthetic: f.synthetic ? '1' : undefined,
+    artifact_id: f.artifact || undefined,
+    artifact_subtree: f.artifact && f.subtree ? '1' : undefined,
   }
-  if (f.win === 'custom') {
-    if (f.from) q.from = new Date(`${f.from}T00:00:00`).toISOString()
-    if (f.to) q.to = new Date(`${f.to}T23:59:59.999`).toISOString()
-  } else if (f.win !== 'all') {
-    const now = Date.now()
-    q.from = new Date(now - Number(f.win) * DAY_MS).toISOString()
-    q.to = new Date(now).toISOString()
-  }
-  return q
 }
 
 function clipLine(s: string | null | undefined, n: number): string {
@@ -213,25 +211,7 @@ export function Sessions() {
     <div className={cn('flex flex-col gap-4', loading && rows ? 'opacity-60' : '')}>
       <h2 className="font-heading text-[19px] font-semibold">Sessions</h2>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Time</span>
-        <Seg options={WINDOWS} value={filters.win} onChange={(win) => update({ win })} />
-        {filters.win === 'custom' ? (
-          <span className="flex items-center gap-1.5 text-[13px] text-muted-fg">
-            <Input
-              type="date"
-              className="w-[150px]"
-              value={filters.from}
-              onChange={(e) => update({ from: e.target.value })}
-            />
-            →
-            <Input
-              type="date"
-              className="w-[150px]"
-              value={filters.to}
-              onChange={(e) => update({ to: e.target.value })}
-            />
-          </span>
-        ) : null}
+        <WindowPicker value={filters} onChange={update} />
         <Input
           className="ml-auto w-[260px]"
           placeholder="search titles and prompts"
@@ -252,6 +232,25 @@ export function Sessions() {
           </Select>
         ) : null}
       </div>
+
+      {filters.artifact ? (
+        <div className="flex items-center gap-2 text-[13px]">
+          {/* Enterprise's filter chip for a drill-in. */}
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-primary bg-tint-success px-2.5 py-0.5 text-[12px] text-primary">
+            <span className="text-muted-fg">{filters.subtree ? 'Worked on (incl. sub-items)' : 'Worked on'}</span>
+            <span className="font-semibold">{filters.artifactLabel || filters.artifact}</span>
+            <button
+              type="button"
+              className="ml-0.5 text-muted-fg hover:text-primary"
+              aria-label="Clear"
+              title="Clear"
+              onClick={() => update({ artifact: '', artifactLabel: '', subtree: false })}
+            >
+              ×
+            </button>
+          </span>
+        </div>
+      ) : null}
 
       {error ? <Alert>{error.message}</Alert> : null}
       {!rows ? (

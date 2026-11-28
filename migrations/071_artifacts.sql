@@ -136,6 +136,10 @@ create table if not exists session_artifacts (
     source      text,
     confidence  double precision,
     producer    text             not null,
+    -- An explicit review's verdict, on its `reviewed` link: approved |
+    -- changes_requested | commented. Enterprise kept it as an outcome
+    -- (`pr_approved`, `pr_changes_requested`); there is no outcomes table here.
+    verdict     text,
     primary key (org_id, session_id, artifact_id, role, producer)
 );
 create index if not exists session_artifacts_artifact on session_artifacts (org_id, artifact_id);

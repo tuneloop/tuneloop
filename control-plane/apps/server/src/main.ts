@@ -19,6 +19,7 @@ import { githubClient, openDb } from '@tuneloop/cp-store'
 import { buildApp } from './app'
 import { loadServerConfig } from './config'
 import { startGithubPoll } from './github-poll'
+import { startAnalysisLoop } from './analysis-loop'
 import { startImportLoop } from './import-loop'
 import { startJiraPoll } from './jira-poll'
 
@@ -74,6 +75,9 @@ const app = await buildApp({
 
 // Uploaded sessions into documents (docs/local-session-import.md), beside the API.
 const imports = startImportLoop(db, app.log, { pricer: validator })
+// Each rebuilt session's usage rows, blocks and PR links (docs/artifacts.md §3). It prices an imported session's
+// replies as the import did, so it takes the same gateway.
+const analysis = startAnalysisLoop(db, app.log, { pricer: validator })
 
 // GitHub's PRs into the PR record (docs/artifacts.md §4). It mints tokens from
 // each organization's sealed App key, so it needs the key to run at all.
@@ -86,9 +90,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     app.log.info(`${signal} -- closing`)
     void app
       .close()
-      .then(() => imports.stop())
-      .then(() => githubPoll?.stop())
-      .then(() => jiraPoll?.stop())
+      .then(() => Promise.all([imports.stop(), analysis.stop(), githubPoll?.stop(), jiraPoll?.stop()]))
       .then(() => db.close())
       .then(() => process.exit(0))
   })

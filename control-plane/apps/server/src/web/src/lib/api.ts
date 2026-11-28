@@ -750,6 +750,8 @@ export interface SessionDetail {
   transcript: { turns: TranscriptTurn[]; subagents: SubagentInfo[] }
   /** How many distinct files the session changed: the Files tab's count. */
   files: number
+  /** Its PRs and tickets, each by its strongest link: the drawer's chips. */
+  artifacts: SessionArtifact[]
 }
 
 export interface FileEdit {
@@ -773,6 +775,10 @@ export interface SessionQuery {
   imported?: '1'
   /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
   synthetic?: '1'
+  /** The Artifacts page's drill-in: the sessions with work charged to this PR or ticket, by its id. */
+  artifact_id?: string
+  /** `1`: with `artifact_id`, to it or anything under it in the ticket tree. */
+  artifact_subtree?: '1'
 }
 
 export const sessions = {
@@ -787,6 +793,82 @@ export const sessions = {
   },
   get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
+}
+
+// ---- Artifacts --------------------------------------------------------------
+// The server's `packages/store/src/artifacts.ts`.
+
+export type ArtifactKind = 'pr' | 'ticket'
+
+export interface ArtifactRow {
+  /** `pr:owner/repo:N` or `jira:KEY`. */
+  id: string
+  kind: ArtifactKind
+  title: string | null
+  /** A PR's number, a ticket's key. */
+  ident: string | null
+  /** A PR's `owner/name`. */
+  repo: string | null
+  status: string | null
+  source: string | null
+  /** A PR's URL, a ticket's browse URL. */
+  externalId: string | null
+  createdAt: string | null
+  completedAt: string | null
+  parentId: string | null
+  /** A PR's changed lines. */
+  complexity: number | null
+  complexityBasis: string | null
+  /** Share of the PR's change a session wrote, 0..1. */
+  aiPct: number | null
+  sessions: number
+  /** 0 when not measured. */
+  costUsd: number
+  costMeasured: boolean
+  /** Some of the cost is an imported session's estimate. */
+  costEstimated: boolean
+  storyPoints: number | null
+  issueType: string | null
+  parentKey: string | null
+}
+
+export interface ArtifactSummary {
+  count: number
+  /** Null when nothing counts. */
+  costPerUnit: number | null
+  estimated: boolean
+}
+
+export interface SessionArtifact {
+  id: string
+  kind: ArtifactKind
+  title: string | null
+  ident: string | null
+  status: string | null
+  repo: string | null
+  externalId: string | null
+  role: string
+  source: string | null
+  artifactSource: string | null
+  parentArtifactId: string | null
+  issuetype: string | null
+  storyPoints: number | null
+  /** This session's share of the PR's change, 0..1. */
+  confidence: number | null
+}
+
+function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }): string {
+  const params = new URLSearchParams({ kind })
+  if (window.from) params.set('from', window.from)
+  if (window.to) params.set('to', window.to)
+  return params.toString()
+}
+
+export const artifacts = {
+  list: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
+    api.get<{ artifacts: ArtifactRow[] }>(`/api/artifacts?${artifactQuery(kind, window)}`),
+  summary: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
+    api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window)}`),
 }
 
 // ---- Replay -----------------------------------------------------------------
