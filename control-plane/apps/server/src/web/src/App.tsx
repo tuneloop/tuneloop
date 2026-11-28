@@ -12,6 +12,7 @@
  */
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
+import { Artifacts } from '@/pages/Artifacts'
 import { Keys } from '@/pages/Keys'
 import { Gateway } from '@/pages/Gateway'
 import { Import } from '@/pages/Import'
@@ -32,6 +33,8 @@ const TABS = [
   { path: '/gateway', label: 'Gateway' },
   { path: '/usage', label: 'Usage' },
   { path: '/sessions', label: 'Sessions' },
+  // The PRs and tickets sessions worked on, and what each cost (docs/artifacts.md §8).
+  { path: '/artifacts', label: 'Artifacts' },
   // Sessions from a developer's machine, for a deployment the gateway hasn't seen them through.
   { path: '/import', label: 'Import' },
   // Studies (docs/studies.md): a rule's candidates run over whole sessions.
@@ -139,6 +142,8 @@ export function App() {
           <Usage />
         ) : tab === '/sessions' ? (
           <Sessions />
+        ) : tab === '/artifacts' ? (
+          <Artifacts />
         ) : tab === '/import' ? (
           <Import canStudy={me.user.role !== 'member'} />
         ) : tab === '/session-replay' ? (

@@ -9,11 +9,14 @@
  * once and hands this module the element to fill.
  *
  * Left out, because nothing here has the data: the block filter ("View by"),
- * the summary's facets, intent, decisions and artifact chips, sharing, and the
- * cross-session error walk. Added: the rebuild's marks, as a divider where a
- * thread's history was rewound, compacted or broken.
+ * the summary's facets, intent and decisions, sharing, and the cross-session
+ * error walk. The summary's PR and ticket chips are here, without
+ * enterprise's buttons to add and remove links. Added: the rebuild's marks,
+ * as a divider where a thread's history was rewound, compacted or broken.
  */
-import type { FileEdit, SessionDetail, SubagentInfo, TranscriptTool, TranscriptTurn } from '@/lib/api'
+import type { FileEdit, SessionArtifact, SessionDetail, SubagentInfo, TranscriptTool, TranscriptTurn } from '@/lib/api'
+// Relative, not `@/`: the unit tests import this module without the app's aliases.
+import { drawerTicketTree, TICKET_STATUS_LABELS } from '../lib/ticket-table'
 import { esc, renderMd } from './markdown'
 
 export interface DrawerOptions {
@@ -48,6 +51,70 @@ function usd(n: number | null | undefined): string {
 
 function dayOf(s: string | null | undefined): string {
   return s ? String(s).slice(0, 10) : ''
+}
+
+// ---- The Summary's PRs and tickets --------------------------------------------
+
+/** The first `cap` chips, and the rest behind "show all N ›" (enterprise's `chipList`). */
+function chipList<T>(items: T[], cap: number, render: (item: T) => string): string {
+  if (!items.length) return ''
+  const head = items.slice(0, cap).map(render).join('')
+  if (items.length <= cap) return head
+  const rest = '<span class="chip-rest">' + items.slice(cap).map(render).join('') + '</span>'
+  const more =
+    '<button class="chip-more" type="button" data-n="' + items.length + '">show all ' + items.length + ' ›</button>'
+  return head + rest + more
+}
+
+/**
+ * A chip. Enterprise's focused the transcript on the artifact's blocks, a
+ * filter this drawer doesn't have; this one opens the PR or the ticket.
+ */
+function artifactChip(a: SessionArtifact, inner: string): string {
+  const id = ' data-id="' + esc(a.id) + '"'
+  return a.externalId
+    ? '<a class="tag click" href="' + esc(a.externalId) + '" target="_blank" rel="noopener"' + id + '>' + inner + '</a>'
+    : '<span class="tag"' + id + '>' + inner + '</span>'
+}
+
+/**
+ * The Summary's Pull requests and Tickets sections (enterprise's
+ * `openDetail`). Tickets nest parent before child, each on a line of its own
+ * so the indent reads as a tree.
+ */
+export function artifactChipsHtml(arts: SessionArtifact[]): string {
+  const prs = arts.filter((x) => x.kind === 'pr')
+  let h = '<div class="sect-h">Pull requests (' + prs.length + ')</div>'
+  h += chipList(prs, 8, (p) => {
+    const label =
+      (p.repo ? esc(p.repo) + ' ' : '') + '#' + esc(p.ident || '') + (p.status ? ' (' + esc(p.status) + ')' : '')
+    // Content match's share of the PR, as a quiet suffix.
+    const ai =
+      p.confidence != null
+        ? '<span class="ai-note" title="This session’s exclusive share of the PR’s change"> · ' +
+          Math.round(p.confidence * 100) +
+          '% AI</span>'
+        : ''
+    return artifactChip(p, label + ai)
+  })
+  // Copies: the tree writes each one's depth.
+  const tix = drawerTicketTree(
+    arts.filter((x) => x.kind === 'ticket').map((x): SessionArtifact & { _depth?: number } => ({ ...x })),
+  )
+  h += '<div class="sect-h">Tickets (' + tix.length + ')</div>'
+  h += chipList(tix, 8, (t) => {
+    const pad = t._depth ? '<span class="tix-indent" style="width:' + t._depth * 14 + 'px"></span>' : ''
+    const status = t.status ? TICKET_STATUS_LABELS[t.status] || t.status : ''
+    const label = esc(t.ident || '') + (t.title ? ' — ' + esc(t.title) : '') + (status ? ' (' + esc(status) + ')' : '')
+    // Jira's own type label, verbatim, and its estimate when there is one.
+    const itype = t.issuetype ? '<span class="ai-note"> · ' + esc(t.issuetype) + '</span>' : ''
+    const pts =
+      typeof t.storyPoints === 'number'
+        ? '<span class="ai-note" title="Story-point estimate in Jira"> · ' + esc(String(t.storyPoints)) + ' pts</span>'
+        : ''
+    return '<span class="tix-row">' + pad + artifactChip(t, label + itype + pts) + '</span>'
+  })
+  return h
 }
 
 /** Restart a flash animation, so a repeated jump to one anchor flashes again. */
@@ -786,6 +853,7 @@ export function renderSession(opts: DrawerOptions): () => void {
     (t.cacheCreate5m + t.cacheCreate1h).toLocaleString() +
     ' cache write</span>'
   sum += '</div>'
+  sum += artifactChipsHtml(d.artifacts ?? [])
 
   const blocks = transcriptBlocks(d.transcript.subagents)
   const subMeta = blocks.subMeta
@@ -1077,6 +1145,12 @@ export function renderSession(opts: DrawerOptions): () => void {
   const closeBtn = $('[data-close]')
   if (closeBtn) closeBtn.onclick = () => opts.onClose()
   for (const b of $$('.dtab')) b.onclick = () => showTab(b.getAttribute('data-dtab') || 'transcript')
+  // The Summary's capped chip lists.
+  for (const b of $$('.chip-more'))
+    b.onclick = () => {
+      const open = b.previousElementSibling?.classList.toggle('on')
+      b.textContent = open ? 'show fewer ‹' : 'show all ' + b.getAttribute('data-n') + ' ›'
+    }
   const txPane = $('[data-pane="transcript"]')
   if (txPane) wireBlocks(txPane, () => refreshSearch())
   for (const b of $$('.tx-mark-jump')) b.onclick = () => jumpToTurn(Number(b.getAttribute('data-k')))

@@ -19,6 +19,7 @@
  * is scoped by organization as well as by id, as `keys.ts`'s are.
  */
 import { gunzipSync } from 'node:zlib'
+import { artifactSubtreeSql } from './artifacts'
 import type { DB } from './db'
 import { HARNESSES } from './replay'
 import {
@@ -72,6 +73,13 @@ export interface SessionListOptions {
   imported?: boolean
   /** Sessions that aren't developer work as well (`sessions.synthetic`), which are left out otherwise. */
   synthetic?: boolean
+  /**
+   * The Artifacts tab's drill-in: the sessions with blocks charged to this
+   * artifact (`block_artifacts_resolved`), by its id.
+   */
+  artifactId?: string
+  /** With `artifactId`: to it or to anything under it in the ticket tree. */
+  artifactSubtree?: boolean
   limit?: number
   /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
   before?: { startedAt: Date; id: string }
@@ -166,6 +174,19 @@ export async function listSessions(
   if (options.q) {
     const q = bind(literal(options.q))
     where.push(`(${sessionTitle('s')} ILIKE '%' || ${q} || '%' OR s.first_prompt ILIKE '%' || ${q} || '%')`)
+  }
+  if (options.artifactId) {
+    // Enterprise's drill-in (store.ts `sessionList`, `artifactId`): one
+    // artifact by its id, never a substring of its key (`AL-1` would match
+    // AL-10 and AL-100), and "worked on" read from charged blocks, the rows
+    // its Cost column sums, so the list and the money are one population. A
+    // session that only named the artifact is not listed: a link is a
+    // mention, not work. Each session keeps its own whole cost.
+    const id = bind(options.artifactId)
+    const ids = options.artifactSubtree ? artifactSubtreeSql('s.org_id', id) : id
+    where.push(`EXISTS (SELECT 1 FROM block_artifacts_resolved ba3
+                         WHERE ba3.org_id = s.org_id AND ba3.session_id = s.session_id
+                           AND ba3.artifact_id IN (${ids}))`)
   }
   if (options.before) {
     where.push(`(s.started_at, s.session_id) < (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)
