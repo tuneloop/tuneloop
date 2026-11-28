@@ -25,6 +25,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from .driver import diff_lines
+from .reach import binaries, substitutions
 from .sandbox.base import KIND, Exec, Limits, Provider
 from .shims import SHIMS
 
@@ -72,6 +74,7 @@ def _driver_plan(plan: dict, phase: str, cwd: str, task_checkout: str | None = N
 def _setup(box) -> None:
     box.exec("mkdir -p /rerun/shims /rerun/out", timeout=60)
     box.put("/rerun/driver.py", (HERE / "driver.py").read_bytes())
+    box.put("/rerun/lines.py", (HERE / "lines.py").read_bytes())  # what the driver keys a changed line by
     for name, body in SHIMS.items():
         box.put(f"/rerun/shims/{name}", body.encode(), mode=0o755)
     box.exec("chmod +x /rerun/shims/*", timeout=60)
@@ -497,6 +500,108 @@ def _session_reference(ran: dict, done: dict, recs: list[dict], evidence_of) -> 
         else:
             empty = "the session's calls write no files"
     return {"patches": patches, "empty": empty}
+
+
+# --- each line's step (docs/artifacts.md §5) -------------------------------------------------------------------------
+
+# The git commands that only move what git already holds into or out of the tree: a branch switched to, work stashed
+# or popped, a reset, a file restored, another branch's commits merged, rebased onto, pulled (the planner makes a pull
+# the fast-forward its output showed, a merge) or cherry-picked, a commit reverted, mailed patches applied. Their
+# diffs are taken, so the next step's starts from the right content, but a line they bring in or take out is never
+# theirs: it stays the step's that wrote it, on whatever branch. A line with one anywhere in it (a subshell, a `$(…)`)
+# counts whole, so `git checkout -b x && sed -i …` loses the sed's lines rather than claim a branch's. Not here: `git
+# apply` (a patch file holds what no commit does: the session may have written it) and `git mv` (a move the session
+# made), which author; nor `git worktree add`, whose new checkout starts at its commit, diffed from there.
+MOVES_CONTENT = {
+    "checkout", "switch", "stash", "reset", "restore", "merge", "rebase", "pull", "cherry-pick", "revert", "am",
+}  # fmt: skip
+# git's own options before its subcommand that take a value of their own (`git -C dir checkout`)
+_GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+_MOVES_IN_PROGRAM = re.compile(r"\bgit\s+(?:-[Cc]\s+\S+\s+)*(?:" + "|".join(sorted(MOVES_CONTENT)) + r")\b")
+# The steps that write what they write: a file tool, a command, a Codex program. A read that put a file back, a
+# worktree entered or left, and the driver's own moves of a checkout only move content.
+_AUTHORS = {"edit", "write", "patch", "shell", "program"}
+
+
+def _git_sub(segment: str) -> str | None:
+    """The subcommand of a `git …` command segment (`reach.binaries`), past git's own options."""
+    words = segment.split()
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in _GIT_VALUED else 1
+    return words[i] if i < len(words) else None
+
+
+def authoring(step: dict) -> bool:
+    """Whether a plan's step can be the one that wrote a line (`reference_lines`): an edit, a write, a patch, a command
+    or a program, unless it runs a git command that only moves what git holds (`MOVES_CONTENT`). A program is read
+    as its source's text, since its commands are computed."""
+    kind = step.get("kind")
+    if kind not in _AUTHORS:
+        return False
+    if kind == "program":
+        return not _MOVES_IN_PROGRAM.search(step.get("source") or "")
+    if kind == "shell":
+        command = step.get("command") or ""
+        for text in (command, *substitutions(command)):
+            if any(b == "git" and _git_sub(seg) in MOVES_CONTENT for b, seg in binaries(text)):
+                return False
+    return True
+
+
+def reference_lines(plan: dict, ran: dict, patches: list[dict]) -> list[dict]:
+    """Each changed line of a whole session's reference, with the step that last wrote it: what
+    `session_reference_lines` keeps. `patches` are the reference's (`_session_reference`), each with its text
+    (`patch`), repo and branch.
+
+    Every line of every patch, added or removed, keyed as content match keys a PR's (`driver.diff_lines`: its side,
+    path and hash, a generated file left out), goes to the latest step of the replay's own (phase task) whose own diff
+    (the driver's `lines`) wrote it: the same side, path and hash in the same repo, in any of its checkouts, so a line
+    written in a worktree and cherry-picked elsewhere is still that step's. Only an authoring step can be it
+    (`authoring`). Copies are counted: the copies of one line in one patch's file go to the steps that wrote one,
+    newest first, and a copy no such step is left for has none. Each patch draws on every step, so a line two
+    branches hold (a cherry-pick) is the same step's in each.
+
+    Rows {repo, path, side, line_hash, nth, branch, step, call_id, ts}: `nth` counts the line's copies over the
+    repo's patches, from 0; the step's call (the document's call id) and time are the plan's."""
+    steps = {st["n"]: st for st in plan.get("task") or []}
+    done = json.loads(ran["task"].get("task.json") or b"{}")
+    repos = done.get("repos") or {}
+    written: dict[tuple, list] = {}  # (repo, side, path, hash) -> the steps that wrote it, a copy each, oldest first
+    for r in _records(ran)[0]:
+        st = steps.get(r["n"]) if r.get("in_task") else None
+        if not st or not r.get("lines") or not authoring(st):
+            continue
+        for root, files in r["lines"].items():
+            for path, hashes in files.items():
+                for x in hashes:
+                    written.setdefault((repos.get(root), x[0], path, x[1:]), []).append(st)
+    rows, copies = [], Counter()
+    for p in patches:
+        taken = Counter()  # in this patch: how many copies of each line went to a step so far
+        for path, hashes in diff_lines(p.get("patch") or "").items():
+            for x in hashes:
+                key = (p.get("repo"), x[0], path, x[1:])
+                by = written.get(key, [])
+                st = by[-1 - taken[key]] if taken[key] < len(by) else None
+                taken[key] += 1
+                repo = p.get("repo") or plan.get("repo")
+                side = "added" if x[0] == "+" else "removed"
+                rows.append(
+                    {
+                        "repo": repo,
+                        "path": path,
+                        "side": side,
+                        "line_hash": x[1:],
+                        "nth": copies[(repo, path, side, x[1:])],
+                        "branch": p.get("branch"),
+                        "step": st["n"] if st else None,
+                        "call_id": st.get("call") if st else None,
+                        "ts": f"{st['time']}+00:00" if st and st.get("time") else None,
+                    }
+                )
+                copies[(repo, path, side, x[1:])] += 1
+    return rows
 
 
 def verdict(plan: dict, ran: dict, task_type: str | None, evidence_of=None, coverage_of=None) -> dict:

@@ -24,7 +24,13 @@ sandbox. It runs only with a plan, which only the host puts there. For tests, TU
 
 Reads /rerun/plan.json, and puts /rerun/shims (the host writes them: shims.py) first on every command's PATH; writes
 /rerun/out/: log-<phase>.jsonl (a header line, then a line per step), and before.json, state.json and state/ (phase
-before) or task.json, reference.patch and patch-<n>.patch (phase task).
+before) or task.json, reference.patch and patch-<n>.patch (phase task). Standard library only, but for lines.py beside
+it (/rerun/lines.py: how content match keys a line).
+
+Each step that can change files is diffed on its own once it is taken (`Trees.changed`): its record names the files it
+changed in each checkout (`changed`) and, for a step that may write (an edit, a write, a patch, a command, a program),
+each line it added or removed (`lines`: {checkout: {path: ["+<hash>" | "-<hash>", …]}}, `line_edits`), which the host
+reads to say which step last wrote each line of the reference (`snapshot.reference_lines`).
 
 Worktrees are found, not planned: after every step that can make one (EnterWorktree, any command) each checkout's
 `git worktree list` names the new ones, which become checkouts from then on. before.json says which checkout the
@@ -77,7 +83,8 @@ there for the host and the logs.
 
 Every step has kind; n (its place in the session's calls; a step the planner adds may carry a string, "move-<n>");
 turn; agent (recorded: "main", a subagent's id, or "harness" / "snapshot" for a step the planner adds); tool (the
-recorded tool's name); time (when it ran, "YYYY-MM-DD HH:MM:SS" UTC, or null; a shell step runs at it); and, optional,
+recorded tool's name); time (when it ran, "YYYY-MM-DD HH:MM:SS" UTC, or null; a shell step runs at it); call
+(recorded: the document's call it replays, a program's exec; none on a step the planner adds); and, optional,
 redacted. Per kind:
 
   edit           path; old, new, replace_all (Edit) or edits: [{old, new, replace_all}] (MultiEdit); original
@@ -122,6 +129,7 @@ redacted. Per kind:
   skip           why: not taken (an outside system, a background command, a credential read, a check)
 """
 
+import codecs
 import json
 import os
 import re
@@ -132,6 +140,11 @@ import subprocess
 import sys
 import threading
 import time
+
+try:  # in the package: the host, and tests
+    from . import lines as lines_mod
+except ImportError:  # `python3 /rerun/driver.py`: beside it, where snapshot._setup puts it
+    import lines as lines_mod
 
 WORK = os.environ.get("TUNELOOP_DRIVER_ROOT") or "/rerun"  # the driver's own files (patches it carries); tests move it
 PLAN = os.path.join(WORK, "plan.json")
@@ -145,6 +158,7 @@ ASIDE = os.path.join(WORK, "aside")  # repos the session made, set aside while t
 PUSHED = os.path.join(WORK, "pushed")  # the phase's offline pushes: a line per branch pushed (`pushed_as`)
 MAX_FILE = 2_000_000  # bytes: a larger file of the starting state stays in the image only
 CLIP = 2000
+LINES_MAX = 20_000  # a step's lines kept, over its checkouts: past this (a build that writes a bundle), cut
 REDACT = None  # the planner's pattern for key-like strings (plan["redact"])
 ZSH_OPTIONS = "nonomatch noextendedglob nobareglobqual"  # a plan's harness that names none of its own
 FAKETIME_LIB = next(
@@ -295,6 +309,10 @@ class Trees:
                     # first made stands, since the new one's HEAD reflog starts where the old one ended.
                     self.made.setdefault(path, made_at(path))
                     self.repo_of[path] = root
+                    # Its first tree is diffed from the commit it was made at (this time): what the step that made it
+                    # wrote there is that step's, as in any checkout.
+                    at = made_at(path)
+                    self.last[path] = git(path, "rev-parse", f"{at}^{{tree}}").stdout.strip() if at else None
 
     def at(self, root):
         """Where to run git for checkout `root`: itself, or, once it is gone, the repo it was a worktree of."""
@@ -324,8 +342,9 @@ class Trees:
         git(root, "add", "-A", "--", ".", *(f":(exclude,literal){r}" for r in inside), env=env)
         return git(root, "write-tree", env=env).stdout.strip()
 
-    def changed(self):
-        """{checkout: [status and path, …]} since the last call."""
+    def changed(self, lines=None):
+        """{checkout: [status and path, …]} since the last call. `lines`, a dict, takes each checkout's line edits
+        from the same diff ({checkout: {path: [±hash, …]}}, `line_edits`)."""
         out = {}
         for root in self.roots:
             if not os.path.isdir(root):
@@ -337,6 +356,8 @@ class Trees:
                     "\n"
                 )[:200]
                 out[root] = [x.replace("\t", " ") for x in out[root] if x]
+                if lines is not None and (edits := line_edits(root, before, now)):
+                    lines[root] = edits
             self.last[root] = now
         return out
 
@@ -349,6 +370,69 @@ class Trees:
             }
             for root in self.roots
         }
+
+
+def line_edits(root, a, b):
+    """{path: ["+<hash>" | "-<hash>", …]}: the lines the diff from tree `a` to tree `b` adds and removes (`-p
+    --unified=0`, no renames, as `changed` names its files), each as content match keys it (`diff_lines`)."""
+    got = subprocess.run(
+        ["git", "-C", root, "-c", "core.quotePath=false", "diff-tree", "-r", "-p", "--unified=0", "--no-renames",
+         "--no-color", "--no-ext-diff", a, b],
+        capture_output=True,
+    )  # fmt: skip
+    return diff_lines(got.stdout.decode("utf-8", "replace"))
+
+
+def _diff_name(raw):
+    """The repo-relative path a diff's `--- a/x` or `+++ b/x` names (git quotes a name beyond plain characters, and
+    ends one with a space in a tab); None for /dev/null."""
+    raw = raw.rstrip("\t")
+    if raw.startswith('"') and raw.endswith('"') and len(raw) > 1:
+        raw = codecs.escape_decode(raw[1:-1].encode())[0].decode("utf-8", "replace")
+    return raw[2:] if raw[:2] in ("a/", "b/") else None
+
+
+def diff_lines(text):
+    """{path: ["+<hash>" | "-<hash>", …]} of a diff (a step's, or a reference's patch), in its order: each changed
+    line normalized and hashed (`lines.normalize`, `lines.line_hash`), one that means nothing alone (blank, a brace)
+    left out, and a generated file (a lockfile) left out whole (`lines.is_generated`), as content match keys a PR's."""
+    out, path, header = {}, None, False  # `---`/`+++` name files only before a diff's first hunk
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            path, header = None, True
+        elif header and line.startswith("--- "):
+            path = _diff_name(line[4:])
+        elif header and line.startswith("+++ "):
+            path = _diff_name(line[4:]) or path
+        elif line.startswith("@@"):
+            header = False
+        elif not header and path and line[:1] in ("+", "-") and not lines_mod.is_generated(path):
+            if n := lines_mod.normalize(line[1:]):
+                out.setdefault(path, []).append(line[0] + lines_mod.line_hash(n))
+    return out
+
+
+def took(rec, trees):
+    """The step's own diff, on its record: the files it changed (`changed`) and the lines (`lines`), at most
+    LINES_MAX of them (`lines_cut`: how many more there were)."""
+    lines = {}
+    if changed := trees.changed(lines):
+        rec["changed"] = changed
+    kept, cut = 0, 0
+    for root in list(lines):
+        for path in list(lines[root]):
+            room = max(LINES_MAX - kept, 0)
+            cut += max(len(lines[root][path]) - room, 0)
+            lines[root][path] = lines[root][path][:room]
+            kept += len(lines[root][path])
+            if not lines[root][path]:
+                del lines[root][path]
+        if not lines[root]:
+            del lines[root]
+    if lines:
+        rec["lines"] = lines
+    if cut:
+        rec["lines_cut"] = cut
 
 
 # --- file edits -----------------------------------------------------------------------------
@@ -368,8 +452,9 @@ def apply_hunks(content, hunks):
     return "\n".join(lines)
 
 
-def edit(step):
-    """Edit / MultiEdit. (status, why)."""
+def edit(step, put_back=lambda: None):
+    """Edit / MultiEdit. (status, why). A file unlike the recorded original is put back first, and `put_back` called
+    then: what that changed is not the edit's own."""
     path, why, status = step["path"], "", "ok"
     content = read(path)
     original = step.get("original")
@@ -384,6 +469,8 @@ def edit(step):
             else "the file was missing; the edit recorded its original",
         )
         content = original
+        write(path, content)
+        put_back()
     edits = step.get("edits") or [
         {"old": step.get("old"), "new": step.get("new"), "replace_all": step.get("replace_all")}
     ]
@@ -1105,13 +1192,17 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                     write(step["path"], step["content"])
                     status, why = "ok", ""
                 else:
-                    status, why = edit(step) if kind == "edit" else patch(step)
+                    # a file put back to the edit's recorded original first: its diff is taken then, and is nobody's
+                    status, why = edit(step, put_back=trees.changed) if kind == "edit" else patch(step)
                 rec.update(status=status, why=why, path=step.get("path"))
+                took(rec, trees)  # its own diff, not folded into the next command's
                 if step.get("path") and not inside(plan, step["path"], trees):
                     outside.append(step["path"])
             elif kind == "read":
                 status, why = check_read(step, may_reset=inside(plan, step["path"], trees))
                 rec.update(status=status, why=why, path=step["path"])
+                if status == "resynced":
+                    trees.changed()  # the file put back as the read showed it: no step's lines
             elif kind == "worktree":
                 status, why = worktree(step, state)
                 trees.discover()
@@ -1139,9 +1230,7 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 status, why, rc, output, secs = shell(step, state, faketime)
                 rec.update(status=status, why=why, rc=rc, secs=secs, cwd=state["cwd"])
                 trees.discover()  # a `git worktree add` of the command's own
-                changed = trees.changed()
-                if changed:
-                    rec["changed"] = changed
+                took(rec, trees)
                 if step.get("expect_tree"):
                     rec.update(check_commit(step, state, trees.roots, heads))
                 if status != "ok":
@@ -1156,8 +1245,7 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 status, why, calls = program(step, state, faketime)
                 rec.update(status=status, why=why, calls=calls, cwd=state["cwd"])
                 trees.discover()
-                if changed := trees.changed():
-                    rec["changed"] = changed
+                took(rec, trees)
                 if status != "ok":
                     rec["source"] = clip(step["source"], 1500)
             else:
@@ -1294,6 +1382,7 @@ def main():
             "end": end,
             "other_checkouts_changed": others,
             "patches": patches,
+            "repos": repos_of(trees, plan, end),
         },
         open(os.path.join(OUT, "task.json"), "w"),
         indent=1,
@@ -1356,6 +1445,14 @@ def write_patches(trees, start, heads, there, plan):
             {k: f[k] for k in ("repo", "checkout", "branch", "pushed", "from", "base", "files")} | {"file": name}
         )
     return out
+
+
+def repos_of(trees, plan, checkouts):
+    """{checkout: the repo (`owner/name`) it is of}, for each of `checkouts`: the plan's checkout that shares its git
+    dir, as `write_patches` labels a patch, so the host can key each step's lines (`lines`) by repo as it keys a
+    patch's. A worktree removed since is named by the git dir it had when it was last followed."""
+    names = {trees.repo(c["path"]): c.get("repo") for c in plan["checkouts"] if os.path.isdir(c["path"])}
+    return {root: names.get(trees.repos.get(root) or trees.repo(trees.at(root))) for root in checkouts}
 
 
 def pushed_as():
