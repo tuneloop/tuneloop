@@ -267,6 +267,18 @@ create table if not exists pr_commits (
     primary key (org_id, repo_owner, repo_name, number, sha)
 );
 
+-- A PR a session named that GitHub answered 404 for (a mis-read number, a
+-- deleted PR): not asked about again for 30 days, as `jira_missing_keys`
+-- does for tickets, so such ids never take the details reads real PRs need.
+create table if not exists github_missing_prs (
+    org_id     text        not null,
+    repo_owner text        not null,
+    repo_name  text        not null,
+    number     integer     not null,
+    checked_at timestamptz not null default now(),
+    primary key (org_id, repo_owner, repo_name, number)
+);
+
 -- The repos an organization's installation reaches, and how far each has
 -- been polled. A PR in a repo not listed here is not shown.
 create table if not exists github_repos (

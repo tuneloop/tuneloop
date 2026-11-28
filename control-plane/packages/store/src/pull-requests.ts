@@ -202,6 +202,9 @@ export async function prsDueForDetails(db: DB, orgId: string, limit: number): Pr
          FROM artifacts a
         WHERE a.org_id = $1 AND a.kind = 'pr' AND a.id ~ '^pr:[^/]+/[^:]+:[0-9]{1,9}$'
           AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.org_id = a.org_id AND p.artifact_id = a.id)
+     ), missing AS (
+       SELECT repo_owner, repo_name, number, checked_at FROM github_missing_prs
+        WHERE org_id = $1 AND checked_at > now() - make_interval(days => $4)
      ), due AS (
        SELECT p.repo_owner, p.repo_name, p.number,
               EXISTS (SELECT 1 FROM artifacts a WHERE a.org_id = p.org_id AND a.id = p.artifact_id) AS artifact,
@@ -211,15 +214,33 @@ export async function prsDueForDetails(db: DB, orgId: string, limit: number): Pr
           AND (p.details_at IS NULL OR p.updated_at > p.details_at)
           AND (EXISTS (SELECT 1 FROM artifacts a WHERE a.org_id = p.org_id AND a.id = p.artifact_id)
                OR p.merged_at > now() - make_interval(days => $3))
+          -- One GitHub said it has no PR for since it was last listed.
+          AND NOT EXISTS (SELECT 1 FROM missing m
+                           WHERE m.repo_owner = p.repo_owner AND m.repo_name = p.repo_name AND m.number = p.number
+                             AND (p.updated_at IS NULL OR m.checked_at >= p.updated_at))
        UNION ALL
        SELECT u.repo_owner, u.repo_name, u.number, true, NULL FROM unrecorded u
+        WHERE NOT EXISTS (SELECT 1 FROM missing m
+                           WHERE m.repo_owner = u.repo_owner AND m.repo_name = u.repo_name AND m.number = u.number)
      )
      SELECT d.repo_owner AS "repoOwner", d.repo_name AS "repoName", d.number
        FROM due d
        JOIN github_repos r ON r.org_id = $1 AND r.repo_owner = d.repo_owner AND r.repo_name = d.repo_name
       ORDER BY d.artifact DESC, d.updated_at DESC NULLS FIRST, d.repo_owner, d.repo_name, d.number
       LIMIT $2`,
-    [orgId, limit, RECENT_MERGE_DAYS],
+    [orgId, limit, RECENT_MERGE_DAYS, MISSING_RECHECK_DAYS],
+  )
+}
+
+/** How long a PR GitHub answered 404 for is left alone. */
+const MISSING_RECHECK_DAYS = 30
+
+/** A PR GitHub answered 404 for: not asked about again for a while. */
+export async function recordMissingPr(db: DB, orgId: string, pr: PrRef): Promise<void> {
+  await db.run(
+    `INSERT INTO github_missing_prs (org_id, repo_owner, repo_name, number) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (org_id, repo_owner, repo_name, number) DO UPDATE SET checked_at = now()`,
+    [orgId, pr.repoOwner, pr.repoName, pr.number],
   )
 }
 
@@ -399,7 +420,7 @@ export async function finishRepoPoll(
   db: DB,
   orgId: string,
   repo: { repoOwner: string; repoName: string },
-  outcome: { newest: string | null } | { error: string },
+  outcome: { newest: string | null; note?: string } | { error: string },
 ): Promise<void> {
   if ('error' in outcome) {
     await db.run(`UPDATE github_repos SET error = $4 WHERE org_id = $1 AND repo_owner = $2 AND repo_name = $3`, [
@@ -411,9 +432,9 @@ export async function finishRepoPoll(
     return
   }
   await db.run(
-    `UPDATE github_repos SET cursor = GREATEST(cursor, $4::timestamptz), polled_at = now(), error = NULL
+    `UPDATE github_repos SET cursor = GREATEST(cursor, $4::timestamptz), polled_at = now(), error = $5
       WHERE org_id = $1 AND repo_owner = $2 AND repo_name = $3`,
-    [orgId, repo.repoOwner, repo.repoName, outcome.newest],
+    [orgId, repo.repoOwner, repo.repoName, outcome.newest, outcome.note ?? null],
   )
 }
 

@@ -113,6 +113,7 @@ beforeEach(async () => {
     'pr_commits',
     'artifacts',
     'pr_ticket',
+    'github_missing_prs',
   ]) {
     await t.db.run(`DELETE FROM ${table}`)
   }
@@ -161,6 +162,19 @@ describe('the PR list', () => {
     await poll(github)
     expect(github.calls.filter((c) => c.startsWith('list'))).toEqual(['list acme/widgets 1'])
     expect(await count(`SELECT count(*) AS n FROM pull_requests`)).toBe(121)
+  })
+
+  // Past the page limit the older PRs in the window are not read, which Settings says rather than hide.
+  it('says when the page limit left older pull requests unread', async () => {
+    const github = fakeGithub([
+      { fullName: 'Acme/Widgets', pulls: Array.from({ length: 150 }, (_, i) => pull(i + 1, hoursAgo(i + 1))) },
+    ])
+    await pollGithubDue(t.db, KEY, github, SILENT, { maxPages: 1 })
+    const repo = await t.db.get<{ error: string | null; cursor: Date | null }>(
+      `SELECT error, cursor FROM github_repos WHERE repo_name = 'widgets'`,
+    )
+    expect(repo!.cursor).not.toBeNull()
+    expect(repo!.error).toMatch(/older/)
   })
 
   it('records merged and closed as GitHub says them', async () => {
@@ -371,6 +385,19 @@ describe('a PR’s details', () => {
       read: true,
     })
     expect(await t.db.get(`SELECT title FROM artifacts WHERE id = 'pr:acme/widgets:9'`)).toEqual({ title: 'Old one' })
+  })
+
+  // A PR id a session named that GitHub has no PR for (a mis-read number, a deleted PR) would otherwise be asked about
+  // every pass, ahead of real PRs, and enough of them would take every details read.
+  it('asks about a linked PR GitHub has no record of once, not every pass', async () => {
+    const github = fakeGithub([{ fullName: 'Acme/Widgets', pulls: [] }])
+    await linked('pr:acme/widgets:404')
+    await poll(github)
+    expect(github.calls).toContain('pull acme/widgets#404')
+    github.calls.length = 0
+    await later()
+    await poll(github)
+    expect(github.calls.filter((c) => c.startsWith('pull '))).toEqual([])
   })
 
   it('leaves a linked PR in a repo the installation doesn’t reach alone', async () => {

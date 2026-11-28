@@ -38,6 +38,7 @@ import {
   claimGithubPolls,
   finishGithubPoll,
   finishRepoPoll,
+  recordMissingPr,
   githubReposOf,
   prsDueForDetails,
   recomputePrTickets,
@@ -150,8 +151,13 @@ export async function pollGithubOrg(
     const touched: PrRef[] = []
     for (const repo of await githubReposOf(db, orgId)) {
       try {
-        const newest = await pollRepo(db, github, token, orgId, repo, o.maxPages, touched)
-        await finishRepoPoll(db, orgId, repo, { newest })
+        const { newest, cut } = await pollRepo(db, github, token, orgId, repo, o.maxPages, touched)
+        // The cursor still moves on, or the same pages would be read every pass and the older ones never: those
+        // are left out, and Settings says so.
+        const note = cut
+          ? `Only the ${o.maxPages * GITHUB_PAGE_SIZE} most recently updated pull requests of ${repo.repoOwner}/${repo.repoName} were read; older ones were left out.`
+          : undefined
+        await finishRepoPoll(db, orgId, repo, { newest, ...(note ? { note } : {}) })
       } catch (e) {
         await finishRepoPoll(db, orgId, repo, { error: shown(e, log, `${repo.repoOwner}/${repo.repoName}`) })
       }
@@ -190,7 +196,7 @@ async function pollRepo(
   repo: PolledRepo,
   maxPages: number,
   touched: PrRef[],
-): Promise<string | null> {
+): Promise<{ newest: string | null; cut: boolean }> {
   const floor = repo.cursor ? new Date(repo.cursor).getTime() : Date.now() - FIRST_POLL_DAYS * DAY_MS
   let newest: string | null = null
   for (let page = 1; page <= maxPages; page++) {
@@ -206,9 +212,9 @@ async function pollRepo(
       touched.push({ repoOwner: repo.repoOwner, repoName: repo.repoName, number: pr.number })
       if (Number.isFinite(at) && (newest === null || at > Date.parse(newest))) newest = pr.updatedAt
     }
-    if (reached || pulls.length < GITHUB_PAGE_SIZE) break
+    if (reached || pulls.length < GITHUB_PAGE_SIZE) return { newest, cut: false }
   }
-  return newest
+  return { newest, cut: true }
 }
 
 /** A PR's size and commits. False when GitHub has no PR by that number. */
@@ -220,7 +226,10 @@ async function readDetails(
   pr: PrRef,
 ): Promise<boolean> {
   const full = await github.pull(token, pr.repoOwner, pr.repoName, pr.number)
-  if (!full) return false
+  if (!full) {
+    await recordMissingPr(db, orgId, pr)
+    return false
+  }
   await upsertPullRequest(db, orgId, upsertOf(pr, full))
   const commits: PrCommit[] = []
   for (let page = 1; page <= COMMIT_PAGES; page++) {
