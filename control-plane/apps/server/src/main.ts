@@ -20,6 +20,7 @@ import { buildApp } from './app'
 import { loadServerConfig } from './config'
 import { startGithubPoll } from './github-poll'
 import { startImportLoop } from './import-loop'
+import { startJiraPoll } from './jira-poll'
 
 const config = loadServerConfig()
 const db = openDb(config.databaseUrl)
@@ -77,6 +78,8 @@ const imports = startImportLoop(db, app.log, { pricer: validator })
 // GitHub's PRs into the PR record (docs/artifacts.md §4). It mints tokens from
 // each organization's sealed App key, so it needs the key to run at all.
 const githubPoll = configKey ? startGithubPoll(db, configKey, githubClient(), app.log) : null
+// Jira's tickets into their artifacts (§7), with each organization's sealed token.
+const jiraPoll = configKey ? startJiraPoll(db, configKey, app.log) : null
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
@@ -85,6 +88,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
       .close()
       .then(() => imports.stop())
       .then(() => githubPoll?.stop())
+      .then(() => jiraPoll?.stop())
       .then(() => db.close())
       .then(() => process.exit(0))
   })

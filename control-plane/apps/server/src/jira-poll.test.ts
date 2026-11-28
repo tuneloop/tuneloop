@@ -1,0 +1,338 @@
+/**
+ * The Jira poll (docs/artifacts.md §7), against a fake Jira behind `fetch`: a
+ * ticket first linked is read whole, one already read is read again only when
+ * Jira changed it, a key Jira doesn't know is dropped with its links, and
+ * parents and epics are climbed to. The writes follow enterprise's snapshot
+ * path: status may move backwards, and a reopen clears `completed_at`.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { MasterKey } from '@tuneloop/cp-config'
+import { saveJira } from '@tuneloop/cp-store'
+import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
+import { pollJiraDue } from './jira-poll'
+
+const SILENT = { info() {}, warn() {}, error() {}, debug() {} } as never
+const KEY = MasterKey.fromHex('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f')
+const SITE = 'https://acme.atlassian.net'
+const ORG = 'org_jira_a'
+const OTHER = 'org_jira_b'
+
+const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString()
+
+interface IssueSpec {
+  category?: 'new' | 'indeterminate' | 'done'
+  status?: string
+  resolution?: string
+  resolved?: string
+  updated?: string
+  created?: string
+  parent?: string
+  type?: string
+  summary?: string
+  assignee?: string
+  points?: number
+}
+
+/** An issue as Jira Cloud's REST API returns it. */
+function issueBody(key: string, s: IssueSpec) {
+  return {
+    id: '1',
+    key,
+    fields: {
+      summary: s.summary ?? `${key} summary`,
+      status: { name: s.status ?? 'To Do', statusCategory: { key: s.category ?? 'new' } },
+      resolution: s.resolution ? { name: s.resolution } : null,
+      resolutiondate: s.resolved ?? null,
+      issuetype: { name: s.type ?? 'Story' },
+      assignee: s.assignee ? { accountId: 'acc', displayName: s.assignee } : null,
+      parent: s.parent
+        ? { key: s.parent, fields: { summary: `${s.parent} summary`, issuetype: { name: 'Epic' } } }
+        : undefined,
+      updated: s.updated ?? minutesAgo(60),
+      created: s.created ?? '2026-11-01T00:00:00.000+0000',
+      ...(s.points !== undefined ? { customfield_10016: s.points } : {}),
+    },
+  }
+}
+
+/** Jira, as far as the poll sees it: JQL `key in (...)`, optionally `AND updated >= "-Nm"`, and single issues. */
+function fakeJira() {
+  const fake = {
+    issues: new Map<string, IssueSpec>(),
+    /** A status the single GET answers with for a key, in place of the issue. */
+    refuse: new Map<string, number>(),
+    /** A status every search answers with. */
+    searchRefused: null as number | null,
+    jql: [] as string[],
+    gets: [] as string[],
+    auth: [] as string[],
+    impl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input))
+      fake.auth.push(String((init?.headers as Record<string, string>)?.authorization))
+      if (url.pathname === '/rest/api/3/search/jql') {
+        const jql = url.searchParams.get('jql')!
+        fake.jql.push(jql)
+        if (fake.searchRefused) return new Response('{}', { status: fake.searchRefused })
+        const keys = /key in \(([^)]*)\)/.exec(jql)![1]!.split(',')
+        const since = /updated >= "-(\d+)m"/.exec(jql)
+        const floor = since ? Date.now() - Number(since[1]) * 60_000 : -Infinity
+        const issues = keys.flatMap((k) => {
+          const s = fake.issues.get(k)
+          return s && Date.parse(s.updated ?? minutesAgo(60)) >= floor ? [issueBody(k, s)] : []
+        })
+        return Response.json({ issues, isLast: true })
+      }
+      const m = /^\/rest\/api\/3\/issue\/([^/]+)$/.exec(url.pathname)
+      if (m) {
+        const k = decodeURIComponent(m[1]!)
+        fake.gets.push(k)
+        const refused = fake.refuse.get(k)
+        if (refused) return new Response('{}', { status: refused })
+        const s = fake.issues.get(k)
+        return s ? Response.json(issueBody(k, s)) : new Response('{"errorMessages":["no such issue"]}', { status: 404 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch,
+  }
+  return fake
+}
+
+let t: TestDb
+
+beforeAll(async () => {
+  t = await createTestDb()
+  for (const [id, slug] of [
+    [ORG, 'jira-a'],
+    [OTHER, 'jira-b'],
+  ]) {
+    await t.db.run(`INSERT INTO organizations (id, name, slug) VALUES ($1, $1, $2)`, [id, slug])
+  }
+})
+afterAll(async () => {
+  await t.close()
+})
+beforeEach(async () => {
+  for (const table of ['org_jira', 'artifacts', 'session_artifacts', 'pr_ticket', 'jira_missing_keys']) {
+    await t.db.run(`DELETE FROM ${table}`)
+  }
+  await saveJira(t.db, KEY, ORG, { siteUrl: SITE, email: 'bot@acme.io', apiToken: 'secret-token' }, null)
+})
+
+const poll = (jira: ReturnType<typeof fakeJira>) =>
+  pollJiraDue(t.db, KEY, SILENT, { fetchImpl: jira.impl, sleep: async () => {} })
+/** Make every organization due again, as the interval passing would. */
+const later = () => t.db.run(`UPDATE org_jira SET claimed_at = claimed_at - interval '1 hour'`)
+
+async function linked(orgId: string, key: string) {
+  await t.db.run(
+    `INSERT INTO artifacts (org_id, id, kind, ident, source, producer) VALUES ($1, $2, 'ticket', $3, 'jira', 'pr-ticket')`,
+    [orgId, `jira:${key}`, key],
+  )
+}
+const ticket = (key: string, orgId = ORG) =>
+  t.db.get<{
+    status: string | null
+    title: string | null
+    owner: string | null
+    complexity: number | null
+    complexity_basis: string | null
+    external_id: string | null
+    parent_artifact_id: string | null
+    completed_at: Date | null
+    created_at: Date | null
+    details: Record<string, unknown> | null
+  }>(
+    `SELECT status, title, owner, complexity, complexity_basis, external_id, parent_artifact_id, completed_at,
+            created_at, details
+       FROM artifacts WHERE org_id = $1 AND id = $2`,
+    [orgId, `jira:${key}`],
+  )
+
+describe('a ticket first linked', () => {
+  it('is read whole: status, assignee, points, its parent and its browse link', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', {
+      category: 'indeterminate',
+      status: 'In Progress',
+      assignee: 'Dana',
+      points: 3,
+      parent: 'AL-10',
+      summary: 'Fix the retry',
+    })
+    jira.issues.set('AL-10', { type: 'Epic' })
+    await linked(ORG, 'AL-1')
+    expect(await poll(jira)).toEqual([ORG])
+
+    const t1 = await ticket('AL-1')
+    expect(t1).toMatchObject({
+      status: 'in_progress',
+      title: 'Fix the retry',
+      owner: 'Dana',
+      complexity: 3,
+      complexity_basis: 'story_points',
+      external_id: `${SITE}/browse/AL-1`,
+      parent_artifact_id: 'jira:AL-10',
+      completed_at: null,
+    })
+    expect(new Date(t1!.created_at!).toISOString()).toBe('2026-11-01T00:00:00.000Z')
+    expect(t1!.details).toMatchObject({ issue_key: 'AL-1', issuetype: 'Story', assignee_display_name: 'Dana' })
+    expect(typeof t1!.details!.source_updated_at).toBe('string')
+    // Basic auth, with the token opened from its seal.
+    expect(jira.auth[0]).toBe(`Basic ${Buffer.from('bot@acme.io:secret-token').toString('base64')}`)
+  })
+
+  it('climbs to its parent and its epic, giving each a row', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', { type: 'Subtask', parent: 'AL-10' })
+    jira.issues.set('AL-10', { type: 'Story', parent: 'AL-100' })
+    jira.issues.set('AL-100', { type: 'Epic', category: 'done', resolved: '2026-11-20T00:00:00.000+0000' })
+    await linked(ORG, 'AL-1')
+    await poll(jira)
+    expect(await ticket('AL-10')).toMatchObject({ parent_artifact_id: 'jira:AL-100', title: 'AL-10 summary' })
+    const epic = await ticket('AL-100')
+    expect(epic).toMatchObject({ status: 'done', parent_artifact_id: null })
+    expect(epic!.details).toMatchObject({ issuetype: 'Epic' })
+    expect(new Date(epic!.completed_at!).toISOString()).toBe('2026-11-20T00:00:00.000Z')
+  })
+
+  it('is dropped with its links when Jira doesn’t know the key', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', {})
+    await linked(ORG, 'AL-1')
+    await linked(ORG, 'AL-404')
+    await t.db.run(
+      `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, producer)
+       VALUES ($1, 's1', 'jira:AL-404', 'contributed', 'derived', 'outcomes-ticket')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO pr_ticket (org_id, pr_id, ticket_id, source) VALUES ($1, 'pr:a/b:1', 'jira:AL-404', 'title')`,
+      [ORG],
+    )
+    await poll(jira)
+    // The batch left it out, so one GET asked why, and Jira said 404.
+    expect(jira.gets).toEqual(['AL-404'])
+    expect(await ticket('AL-404')).toBeUndefined()
+    expect(await t.db.all(`SELECT 1 FROM session_artifacts WHERE artifact_id = 'jira:AL-404'`)).toEqual([])
+    expect(await t.db.all(`SELECT 1 FROM pr_ticket WHERE ticket_id = 'jira:AL-404'`)).toEqual([])
+    expect(await t.db.all(`SELECT org_id, key FROM jira_missing_keys`)).toEqual([{ org_id: ORG, key: 'AL-404' }])
+    expect(await ticket('AL-1')).toBeDefined()
+  })
+
+  it('is kept when Jira won’t show it, which is not the same as not knowing it', async () => {
+    const jira = fakeJira()
+    jira.refuse.set('AL-5', 403)
+    await linked(ORG, 'AL-5')
+    await poll(jira)
+    expect(await ticket('AL-5')).toMatchObject({ status: null })
+    expect(await t.db.all(`SELECT key FROM jira_missing_keys`)).toEqual([])
+  })
+
+  it('is dropped without asking when Jira said 404 for it within 30 days', async () => {
+    const jira = fakeJira()
+    await t.db.run(`INSERT INTO jira_missing_keys (org_id, key) VALUES ($1, 'AL-9')`, [ORG])
+    await linked(ORG, 'AL-9')
+    await poll(jira)
+    expect(jira.jql).toEqual([])
+    expect(jira.gets).toEqual([])
+    expect(await ticket('AL-9')).toBeUndefined()
+  })
+})
+
+describe('a ticket already read', () => {
+  it('is read again only when Jira changed it, and a reopen clears completed_at', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', {
+      category: 'done',
+      status: 'Done',
+      resolution: 'Done',
+      resolved: minutesAgo(90),
+      updated: minutesAgo(90),
+    })
+    await linked(ORG, 'AL-1')
+    await poll(jira)
+    expect(await ticket('AL-1')).toMatchObject({ status: 'done' })
+    expect((await ticket('AL-1'))!.completed_at).not.toBeNull()
+
+    // Re-read with a window back to the last pass, plus a margin.
+    jira.jql.length = 0
+    await later()
+    await poll(jira)
+    expect(jira.jql).toHaveLength(1)
+    expect(jira.jql[0]).toMatch(/^key in \(AL-1\) AND updated >= "-\d+m"$/)
+    expect(await ticket('AL-1')).toMatchObject({ status: 'done' })
+
+    // Reopened in Jira: status moves backwards and completed_at is cleared.
+    jira.issues.set('AL-1', { category: 'indeterminate', status: 'In Progress', updated: minutesAgo(0) })
+    await later()
+    await poll(jira)
+    expect(await ticket('AL-1')).toMatchObject({ status: 'in_progress', completed_at: null })
+  })
+
+  it('never takes an older snapshot over a newer one', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', { category: 'indeterminate', updated: minutesAgo(5) })
+    await linked(ORG, 'AL-1')
+    await poll(jira)
+    await t.db.run(
+      `UPDATE artifacts SET details = details || jsonb_build_object('source_updated_at', $1::text) WHERE id = 'jira:AL-1'`,
+      [new Date(Date.now() + 3_600_000).toISOString()],
+    )
+    jira.issues.set('AL-1', { category: 'done', updated: minutesAgo(1) })
+    await later()
+    await poll(jira)
+    expect(await ticket('AL-1')).toMatchObject({ status: 'in_progress' })
+  })
+
+  it('sets no completed_at for a ticket closed without shipping', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', { category: 'done', status: 'Wont do', resolution: 'Done', resolved: minutesAgo(5) })
+    await linked(ORG, 'AL-1')
+    await poll(jira)
+    expect(await ticket('AL-1')).toMatchObject({ status: 'wont_do', completed_at: null })
+  })
+})
+
+describe('the poll', () => {
+  it('is not due again within the interval, and polls nobody without a connection', async () => {
+    const jira = fakeJira()
+    expect(await poll(jira)).toEqual([ORG])
+    expect(await poll(jira)).toEqual([])
+    await t.db.run(`DELETE FROM org_jira`)
+    await later()
+    expect(await poll(jira)).toEqual([])
+  })
+
+  it('records when it last read Jira, and what went wrong without moving that time', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', {})
+    await linked(ORG, 'AL-1')
+    await poll(jira)
+    const first = await t.db.get<{ polled_at: Date; poll_error: string | null }>(
+      `SELECT polled_at, poll_error FROM org_jira WHERE org_id = $1`,
+      [ORG],
+    )
+    expect(first!.poll_error).toBeNull()
+    expect(first!.polled_at).not.toBeNull()
+
+    jira.searchRefused = 401
+    await later()
+    await poll(jira)
+    const second = await t.db.get<{ polled_at: Date; poll_error: string | null }>(
+      `SELECT polled_at, poll_error FROM org_jira WHERE org_id = $1`,
+      [ORG],
+    )
+    expect(second!.poll_error).toBe('Jira refused the email and API token (401). Check them, or make a new token.')
+    expect(new Date(second!.polled_at).getTime()).toBe(new Date(first!.polled_at).getTime())
+  })
+
+  it('reads one organization’s tickets with its own site, and leaves another’s alone', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-1', { summary: 'ours' })
+    await linked(ORG, 'AL-1')
+    await linked(OTHER, 'AL-1')
+    await poll(jira)
+    expect(await ticket('AL-1')).toMatchObject({ title: 'ours' })
+    expect(await ticket('AL-1', OTHER)).toMatchObject({ title: null, details: null })
+  })
+})
