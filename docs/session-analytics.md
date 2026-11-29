@@ -7,10 +7,12 @@ one-time import of a developer's existing sessions is the one other way in
 `~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
 document is the plan of record.
 
-Status (2026-11-28):
-- **Built:** E0; E2; E3's Sessions tab, without the analysis; E4's GitHub App
-  and repo mirror, ahead of the rest of E4; E5's driver and sandboxes (the
-  `mining/` service), on Modal, Docker and Kubernetes.
+Status (2026-11-29):
+- **Built:** E0; E2; E3's Sessions tab, with the block partition but without
+  the rest of the analysis; E4 (merged 2026-11-29, PR #245,
+  [artifacts.md](artifacts.md)); E5's driver and sandboxes (the `mining/`
+  service), on Modal, Docker and Kubernetes; E6's line matching, as part of
+  E4.
 - **Built, then removed (2026-11-17):** E7, with the Benchmarks tab, datasets
   ([dataset-builder.md](dataset-builder.md)) and task replay runs. Studies
   ([studies.md](studies.md), the Session Replay tab) replay whole sessions
@@ -23,12 +25,16 @@ Status (2026-11-28):
   Claude Code, Codex, pi and opencode sessions, and the repos they ran in,
   uploaded once into a deployment, so a first study can run before anything
   has been captured (§2).
-- **Built (2026-11-28), not yet deployed:** the rest of E4 (PR and ticket
-  records, Jira, the Artifacts tab, cost per artifact), polled rather than
-  sent by webhooks, with E6's line matching brought forward onto the session
-  replay's reference: [artifacts.md](artifacts.md).
-- **Not started:** E1 (deferred, §5); E3's analysis, besides the block
-  partition artifacts.md ports; E6's ledger readers (churn, defect rate).
+- **E4, in short:**
+  - PR and ticket links, the Artifacts tab and cost per artifact, polled
+    rather than sent by webhooks.
+  - Content match, on a reference made for every recent session.
+  - Being deployed to `tuneloop-router` on 2026-11-29. Its exits aren't yet
+    recorded as met (E4 below).
+  - Follow-ups: AL-307 to AL-313.
+- **Not started:** E1 (deferred, §5); E3's analysis beyond the block
+  partition (segments, outcomes, enrichment); E6's ledger readers (churn,
+  defect rate).
 - **Not recorded as met:** E2's coverage and parity exits, and E5's exit.
   E7's exit and next steps went with E7.
 
@@ -93,7 +99,7 @@ Here, the gateway already sees every model call. So:
 | UI | React 19 + Vite (`control-plane/apps/server/src/web`) | Vanilla TS single-page app (`apps/server/src/client`) |
 | Jobs | No queue: workers claim rows with a lease (`router sessions`, the mining service, the control plane's import loop); `router classify` is a one-off Job | `pg-boss` in Postgres (`apps/worker`) |
 | Tenancy | Multi-org: `org_id` on users, keys and requests | **Single-tenant: no `org_id` in any migration** |
-| Migrations | Gateway ledger `migrations/` (001–070 on 2026-11-28); control-plane ledger `packages/store/migrations` (001–017) | `packages/store/migrations` (001–045) |
+| Migrations | Gateway ledger `migrations/` (001–071 on 2026-11-29); control-plane ledger `packages/store/migrations` (001–018) | `packages/store/migrations` (001–045) |
 
 Three consequences shape every milestone:
 
@@ -114,8 +120,13 @@ Three consequences shape every milestone:
    The control-plane ledger holds sign-in, invites, providers, credentials,
    signals, routing and the import's uploads (`session_uploads`, 016). The
    import loop runs in the control plane but writes the gateway ledger's
-   `sessions` and `session_blobs`, as it writes `routing_drafts`. Artifact
-   and attribution tables don't exist yet.
+   `sessions` and `session_blobs`, as it writes `routing_drafts`.
+   - Artifact, block and attribution tables are in the gateway ledger (071),
+     because both the control plane and the mining service write them.
+   - The control plane writes the session side and the PR and ticket records;
+     the mining service writes references and content match.
+   - Only Jira's connection (`org_jira`) and the commit identity are in the
+     control-plane ledger (018), because only the control plane reads them.
 
 ## 4. Milestones
 
@@ -411,8 +422,14 @@ unchanged.
   by the router's own classifier (open decision 5).
 - **Rewrite the session list and viewer in the control plane's React app.**
   Scope them by org, then by team and person.
-- **Status (2026-10-27, unchanged on 2026-11-28): the tab is built without
-  the analysis, and the analysis is not started.**
+- **Status (2026-10-27): the tab is built without the analysis.**
+  - **Since 2026-11-29 (E4):** enterprise's block partition is ported.
+    - The control plane's analysis loop writes each session's usage rows,
+      blocks and links (`session_analysis`, `usage_facts`, `blocks`; see
+      [artifacts.md](artifacts.md) §3).
+    - The drawer shows the session's PRs and tickets as chips.
+    - The rest of the analysis (segments, outcomes, enrichment) is not
+      started.
   - **List:** Session (named by the first prompt, which the rebuild records by
     enterprise's `firstUserPrompt` rule), Owner (the session's key's user),
     Date and Cost; the time window, a search of the first prompt, and a person
@@ -437,10 +454,12 @@ unchanged.
   - **Who sees what:** owners and admins every session; a member only those
     run on their own keys. Others' sessions are a 404. Enterprise's teams,
     shares and access requests are not ported.
-  - **Not yet, all needing the analysis:** blocks and the "View by" filter,
-    the Outcomes, Complexity and Work type columns and facets, intent,
-    decisions, artifact chips, and per-turn served model and cost (the
-    document carries them; enterprise's viewer does not show them).
+  - **Not yet, all needing the analysis:**
+    - blocks in the viewer and the "View by" filter;
+    - the Outcomes, Complexity and Work type columns and facets;
+    - intent and decisions;
+    - per-turn served model and cost (the document carries them; enterprise's
+      viewer does not show them).
 - **Exit:**
   - A session run through the gateway appears in the list within the idle
     timeout plus one analysis run.
@@ -450,11 +469,29 @@ unchanged.
 
 ### E4 — GitHub, Jira, the Artifacts tab, cost per artifact
 
-Status (2026-11-28): only the App and the repo mirror are built (below,
-"Started first, for mining"). The rest is not started.
+**Built (merged 2026-11-29, PR #245) as [artifacts.md](artifacts.md) plans
+it,** which supersedes the plan below wherever they differ. Being deployed
+to `tuneloop-router` the same day.
 
-**Planned again (2026-11-28) in [artifacts.md](artifacts.md),** which
-supersedes the plan below wherever they differ:
+- **What it is:**
+  - The control plane's analysis loop: blocks, usage rows, PR links from tool
+    calls, and ticket keys in a session's commits.
+  - Its GitHub and Jira polls, Settings → Jira, and a commit-identity field.
+  - The Artifacts tab: PRs and tickets, cost per merged PR and per closed
+    Jira item.
+  - The mining service's references for every recent session, which give way
+    to studies, with each line's step.
+  - Content match: enterprise's PR attribution, run on those references.
+- **Follow-ups:**
+  - AL-307: ticket links from Jira MCP and `acli` calls, and branch names.
+  - AL-308: enterprise's LLM layers.
+  - AL-309: several tickets per PR.
+  - AL-310: links added and removed by hand.
+  - AL-311: unconverted spend.
+  - AL-312: Jira Data Center.
+  - AL-313: a background-task notification is never a user turn.
+
+How it differs from the plan below:
 - **No webhooks.** GitHub and Jira are both polled, since a deployment may
   sit in a VPC with no inbound access. So there is no `webhook_deliveries`,
   and no webhook added to the App.
@@ -484,11 +521,15 @@ supersedes the plan below wherever they differ:
   ticket linkage, cost per artifact and E6's line attribution skip a session
   marked `sessions.synthetic`, since a replay's spend charged to a PR is wrong.
   Spend and usage still count it.
-- **Exit:**
+- **Exit** (as artifacts.md §10 revises it; not recorded as met on
+  2026-11-29):
   - A session that runs `gh pr create` shows that PR in Artifacts, charged
     with that session's block spend.
-  - A PR merged on GitHub lands a `pull_requests` row through the webhook.
-  - A ticket key mentioned through the Jira tools links the ticket.
+  - A PR merged on GitHub lands a `pull_requests` row through the poll,
+    within one poll interval.
+  - A ticket key mentioned through the Jira tools links the ticket: deferred
+    to AL-307. For now, a ticket a merged PR's title names is on the Tickets
+    view with that PR's cost.
 - **Started first, for mining (decided 2026-10-28): the App and a repo
   mirror.** Resolving a task's starting commit and drafting it both need git
   history, so these come ahead of the rest of E4. Webhooks, PR and ticket
@@ -649,11 +690,21 @@ rules.
     edits in its task snapshots.
   - Not recorded as met (2026-11-28). In particular, no rate of later reads
     fitting is recorded.
+- **Since 2026-11-29 (E4, [artifacts.md](artifacts.md) §5):** the driver
+  records the lines each step changed, so each line of a reference names the
+  step that wrote it.
+  - The mining service makes a reference for every recent session with a
+    shell or edit call, not only a study's.
+  - It does this only for an organization with its GitHub App installed, and
+    only on spare sandbox capacity.
+  - A running reference gives way to a study waiting for its sandbox.
+  - A study's prep reuses a current reference.
 
 ### E6 — Line attribution, churn, defect rate
 
-**Re-planned (2026-11-28).** The `pr-attribution` job and its ledger move to
-E4 ([artifacts.md](artifacts.md) §5–6). There, a session's lines come from
+**Re-planned (2026-11-28), and its matching built in E4 (2026-11-29).** The
+`pr-attribution` job and its ledger moved to E4 ([artifacts.md](artifacts.md)
+§5–6). There, a session's lines come from
 its replay's reference, which counts shell edits, so E6a and E6b become one
 step. A line's repo and repo-relative path come with the reference, so they
 no longer wait on `session_context`. What remains here is churn and defect
@@ -895,6 +946,9 @@ E0 → E2 → E3 → E1 → E4 → E5 → E6a → E6b → E7.
   (AL-230).
 - E6a needs E4's PR events and E1's repo facts.
 - E6b and E7 need E5.
+- E4 landed on 2026-11-29 with E6's line matching (E6a and E6b as one step)
+  and without E1: a session's reference gives each line's repo and path, and
+  committers match by the sign-in email or a commit identity.
 
 ## 6. What each agent sends today
 
@@ -918,7 +972,7 @@ Notes:
 
 ## 7. Open decisions
 
-Still open on 2026-11-28: 2, 3, 6, 7 and 8.
+Still open on 2026-11-29: 2, 3, 6, 7 and 8.
 
 1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
    complete `Session` (E2).
