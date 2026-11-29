@@ -151,6 +151,80 @@ describe('parsePrRefs', () => {
     expect(cm[0]).toMatchObject({ id: 'pr:o/r:9', kind: 'review', verdict: 'commented' })
   })
 
+  // Ours, beyond enterprise: a merge named by number, or merging the branch's own PR, prints `owner/repo#N` and no URL.
+  it('detects a merge named by number and --repo, from what gh prints', () => {
+    const refs = parsePrRefs(
+      sess([
+        tc('shell', {
+          target: { command: 'gh pr merge 7 --repo acme/widgets --squash' },
+          result: {
+            ok: true,
+            isError: false,
+            raw: '✓ Squashed and merged pull request acme/widgets#7 (Fix the retry)\n',
+          },
+        }),
+      ]),
+    )
+    expect(refs).toEqual([expect.objectContaining({ id: 'pr:acme/widgets:7', kind: 'merge' })])
+  })
+
+  it("detects a merge of the branch's own PR from what gh prints", () => {
+    const refs = parsePrRefs(
+      sess([
+        tc('shell', {
+          target: { command: 'gh pr merge --squash --delete-branch' },
+          result: { ok: true, isError: false, raw: '✓ Merged pull request acme/widgets#7 (Fix the retry)\n' },
+        }),
+      ]),
+    )
+    expect(refs).toEqual([expect.objectContaining({ id: 'pr:acme/widgets:7', kind: 'merge' })])
+  })
+
+  it('detects an MCP merge by the PR its input names, whose reply has no URL', () => {
+    const refs = parsePrRefs(
+      sess([
+        tc('mcp_call', {
+          name: 'mcp__github__merge_pull_request',
+          input: { owner: 'acme', repo: 'widgets', pullNumber: 7, merge_method: 'squash' },
+          result: {
+            ok: true,
+            isError: false,
+            raw: { sha: 'abc', merged: true, message: 'Pull Request successfully merged' },
+          },
+        }),
+      ]),
+    )
+    expect(refs).toEqual([expect.objectContaining({ id: 'pr:acme/widgets:7', kind: 'merge' })])
+  })
+
+  // Ours: the target is read from the command's words, so quoting it keeps it, and a URL in --body is not it.
+  it('keeps a quoted review target', () => {
+    const refs = parsePrRefs(
+      sess([tc('shell', { target: { command: 'gh pr review "https://github.com/acme/widgets/pull/7" --approve' } })]),
+    )
+    expect(refs).toEqual([expect.objectContaining({ id: 'pr:acme/widgets:7', kind: 'review', verdict: 'approved' })])
+  })
+
+  it('takes the review target, not a PR its body names', () => {
+    const refs = parsePrRefs(
+      sess([
+        tc('shell', {
+          target: {
+            command: 'gh pr review --body "same as https://github.com/acme/other/pull/3" 7 -R acme/widgets --comment',
+          },
+        }),
+      ]),
+    )
+    expect(refs).toEqual([expect.objectContaining({ id: 'pr:acme/widgets:7', kind: 'review', verdict: 'commented' })])
+  })
+
+  it('still ignores a gh command that is only quoted text', () => {
+    const refs = parsePrRefs(
+      sess([tc('shell', { target: { command: 'echo "gh pr merge 7 --repo acme/widgets" >> notes.md' } })]),
+    )
+    expect(refs).toEqual([])
+  })
+
   it('treats `gh pr diff` as a read, not a review (verb split)', () => {
     const refs = parsePrRefs(sess([tc('shell', { target: { command: 'gh pr diff 7 --repo o/r' } })]))
     expect(refs[0]).toMatchObject({ id: 'pr:o/r:7', kind: 'read' })

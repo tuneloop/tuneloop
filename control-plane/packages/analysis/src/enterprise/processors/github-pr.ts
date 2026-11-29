@@ -61,6 +61,45 @@ const READ_VERB = /\bgh\s+pr\s+(?:view|diff|checkout|comment|edit|ready|close|re
 // Pull the PR number out of a gh command: `gh pr diff 21 ...` / `gh pr review #21`.
 const PR_NUM = /\bgh\s+pr\s+(?:view|diff|checkout|comment|review|edit|ready|close|reopen|status)\s+#?(\d+)\b/
 const REPO_FLAG = /--repo[=\s]+([^\s/]+)\/([^\s]+)/
+// Ours: what `gh pr merge` prints once a PR is merged ("✓ Squashed and merged pull request acme/widgets#7 (title)"),
+// which names the PR by owner/repo#N and no URL. An auto-merge being set up ("will be automatically merged") isn't it.
+const MERGED_LINE = /\bmerged pull request ([\w.-]+)\/([\w.-]+)#(\d+)\b/i
+// `gh pr` flags that take a value, so the word after one is not the target.
+const VALUE_FLAGS = new Set([
+  '-R',
+  '--repo',
+  '-b',
+  '--body',
+  '-F',
+  '--body-file',
+  '-t',
+  '--subject',
+  '--title',
+  '-T',
+  '-A',
+  '--author-email',
+  '--match-head-commit',
+  '--json',
+  '-q',
+  '--jq',
+  '--template',
+  '-B',
+  '--base',
+  '-H',
+  '--head',
+  '-a',
+  '--assignee',
+  '-l',
+  '--label',
+  '-m',
+  '--milestone',
+  '-p',
+  '--project',
+  '-r',
+  '--reviewer',
+  '--recover',
+])
+const OPERATOR = /^(?:&&|\|\||;|\||&|\n)$/
 
 /** Read the review verdict off a `gh pr review` command's flags. */
 function reviewVerdict(exec: string): PrVerdict {
@@ -124,8 +163,22 @@ export function parsePrRefs(session: Session): PrRef[] {
     }
     return false
   }
-  // Identity from a `gh pr <verb> <num> ... --repo o/r` command (URL or num+repo).
-  const fromShell = (exec: string, kind: PrRefKind, toolIndex: number, verdict?: PrVerdict): boolean => {
+  // Identity from a `gh pr <verb> <num> ... --repo o/r` command (URL or num+repo). Ours first: the invocation's own
+  // words (`ghPrTarget`), which keep a quoted target and never take a URL in --body for it; then enterprise's patterns
+  // over the skeleton.
+  const fromShell = (
+    exec: string,
+    kind: PrRefKind,
+    toolIndex: number,
+    verdict?: PrVerdict,
+    command?: string,
+    verb?: string,
+  ): boolean => {
+    const named = command && verb ? ghPrTarget(command, verb) : null
+    if (named) {
+      pushRef(named.owner, named.repo, named.num, kind, toolIndex, named.url, verdict)
+      return true
+    }
     const url = matchPrUrl(exec)
     if (url) {
       const m = PR_URL.exec(url)
@@ -148,17 +201,25 @@ export function parsePrRefs(session: Session): PrRef[] {
       // Match against the executable skeleton so a PR command quoted inside a
       // heredoc/string literal (fixtures, doc text) isn't counted.
       const exec = stripInertRegions(t.target.command)
+      const command = t.target.command
       if (CREATE_VERB.test(exec) || MERGE_VERB.test(exec)) {
         const kind: PrRefKind = MERGE_VERB.test(exec) ? 'merge' : 'create'
         // gh prints the new PR's URL to stdout on create; merge is often given it.
-        addUrl(kind, i, t.result.raw, exec)
+        if (addUrl(kind, i, t.result.raw, exec)) return
+        if (kind !== 'merge') return
+        // Ours: a merge named by number and --repo, or a quoted URL; else the line gh prints once it merged,
+        // which names the PR (a merge of the branch's own PR names it nowhere else).
+        if (fromShell(exec, kind, i, undefined, command, 'merge')) return
+        const merged = MERGED_LINE.exec(resultText(t.result.raw))
+        if (merged) pushRef(merged[1]!, merged[2]!, merged[3]!, kind, i)
       } else if (REVIEW_VERB.test(exec)) {
         // Explicit posted review (Layer 1) — identity + verdict from the command.
-        fromShell(exec, 'review', i, reviewVerdict(exec))
+        fromShell(exec, 'review', i, reviewVerdict(exec), command, 'review')
       } else if (READ_VERB.test(exec)) {
         // Identity must come from the command itself (URL, or num + --repo) — we do
         // NOT scan result output for a read, to avoid incidental-URL false positives.
-        fromShell(exec, 'read', i)
+        const verb = /\bgh\s+pr\s+(\w+)/.exec(exec)?.[1]
+        fromShell(exec, 'read', i, undefined, command, verb)
       }
     } else if (t.action === 'mcp_call' && /pull_request/i.test(t.name)) {
       if (/review/i.test(t.name)) {
@@ -173,7 +234,10 @@ export function parsePrRefs(session: Session): PrRef[] {
         }
       } else if (/(?:create|merge|update)/i.test(t.name)) {
         const kind: PrRefKind = /merge/i.test(t.name) ? 'merge' : 'create'
-        addUrl(kind, i, t.result.raw, t.input)
+        if (addUrl(kind, i, t.result.raw, t.input)) return
+        // Ours: a merge (or an update) names its PR in its input, and its reply ({sha, merged, message}) has no URL.
+        const ref = /(?:merge|update)/i.test(t.name) ? resolveMcpInput(t.input) : null
+        if (ref) refs.push({ ...ref, kind, toolIndex: i })
       } else {
         // get / read / diff / files / comments — the PR is named in the tool input.
         const ref = resolveMcpInput(t.input)
@@ -230,6 +294,98 @@ function matchPrUrl(raw: unknown): string | null {
 }
 
 /** Resolve a structured MCP pull-request input ({owner, repo, pull_number}) to a ref identity. */
+/** A tool result as text, for the line `gh pr merge` prints. */
+function resultText(raw: unknown): string {
+  if (raw == null) return ''
+  if (typeof raw === 'string') return raw
+  return JSON.stringify(raw)
+}
+
+/**
+ * Ours: a command's shell words, quotes resolved, with each operator (`&&`, `||`, `;`, `|`, `&`, a newline) a word
+ * of its own. Enough of the shell to read one invocation's arguments, not a parser: no expansions, and a heredoc
+ * body a non-interpreter reads is taken out first (`commandText`), as `stripInertRegions` takes it out.
+ */
+function shellWords(cmd: string): string[] {
+  const words: string[] = []
+  let word: string | null = null
+  const push = () => {
+    if (word !== null) words.push(word)
+    word = null
+  }
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i]!
+    if (c === "'") {
+      const end = cmd.indexOf("'", i + 1)
+      word = (word ?? '') + cmd.slice(i + 1, end === -1 ? cmd.length : end)
+      i = end === -1 ? cmd.length : end
+    } else if (c === '"') {
+      let j = i + 1
+      let text = ''
+      for (; j < cmd.length && cmd[j] !== '"'; j++) {
+        if (cmd[j] === '\\' && j + 1 < cmd.length) j++
+        text += cmd[j]
+      }
+      word = (word ?? '') + text
+      i = j
+    } else if (c === '\\' && i + 1 < cmd.length) {
+      word = (word ?? '') + cmd[++i]
+    } else if (c === '\n' || c === ';') {
+      push()
+      words.push(c === '\n' ? '\n' : ';')
+    } else if (c === '&' || c === '|') {
+      push()
+      const two = cmd[i + 1] === c
+      words.push(two ? c + c : c)
+      if (two) i++
+    } else if (/\s/.test(c)) {
+      push()
+    } else {
+      word = (word ?? '') + c
+    }
+  }
+  push()
+  return words
+}
+
+/**
+ * Ours: the PR a `gh pr <verb>` invocation names, read from its words: its first argument that is neither a flag nor
+ * a flag's value (a URL, or a number with `--repo`/`-R`). Null when it names none we can resolve (a branch, or a
+ * number with no repo). Every invocation of the verb is read; the first that names one wins.
+ */
+function ghPrTarget(cmd: string, verb: string): { owner: string; repo: string; num: string; url?: string } | null {
+  const words = shellWords(commandText(cmd, (owner) => HEREDOC_INTERPRETER.test(owner)))
+  for (let i = 0; i + 2 < words.length; i++) {
+    if (words[i] !== 'gh' || words[i + 1] !== 'pr' || words[i + 2] !== verb) continue
+    let target: string | null = null
+    let repo: string | null = null
+    for (let j = i + 3; j < words.length && !OPERATOR.test(words[j]!); j++) {
+      const w = words[j]!
+      const eq = w.match(/^(--[\w-]+)=(.*)$/)
+      if (eq) {
+        if (eq[1] === '--repo') repo = eq[2]!
+        continue
+      }
+      if (VALUE_FLAGS.has(w)) {
+        if (w === '-R' || w === '--repo') repo = words[j + 1] ?? null
+        j++
+        continue
+      }
+      if (w.startsWith('-')) continue
+      target ??= w
+    }
+    if (!target) continue
+    const url = PR_URL.exec(target)
+    if (url?.[1] && url[2] && url[3]) return { owner: url[1], repo: url[2], num: url[3], url: url[0] }
+    const num = /^#?(\d+)$/.exec(target)?.[1]
+    const parts = repo?.replace(/^https?:\/\/[^/]+\//, '').split('/')
+    if (num && parts && parts.length >= 2 && parts[parts.length - 2] && parts[parts.length - 1]) {
+      return { owner: parts[parts.length - 2]!, repo: parts[parts.length - 1]!, num }
+    }
+  }
+  return null
+}
+
 function resolveMcpInput(input: unknown): Omit<PrRef, 'kind' | 'toolIndex'> | null {
   if (!input || typeof input !== 'object') return null
   const o = input as Record<string, unknown>
