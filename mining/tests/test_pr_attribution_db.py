@@ -116,13 +116,14 @@ def pull(
     opened=None,
     state="merged",
     commits=(("octocat", "octo@acme.com"),),
+    commits_read=NOW - timedelta(hours=3),
 ):
     """A PR as the control plane's poll records it, with its commits as (author login, author email): each committed
-    through GitHub's web flow, which is no one's."""
+    through GitHub's web flow, which is no one's. `commits_read` is when the poll read them; None, not yet."""
     c.execute(
         "insert into pull_requests (org_id, repo_owner, repo_name, number, artifact_id, title, state, author_login, "
-        "html_url, head_ref, base_ref, head_sha, merge_commit_sha, opened_at, merged_at, closed_at) "
-        "values ('o1', 'acme', 'widgets', %s, %s, %s, %s, %s, %s, 'feature', 'main', %s, %s, %s, %s, %s)",
+        "html_url, head_ref, base_ref, head_sha, merge_commit_sha, opened_at, merged_at, closed_at, commits_read_at) "
+        "values ('o1', 'acme', 'widgets', %s, %s, %s, %s, %s, %s, 'feature', 'main', %s, %s, %s, %s, %s, %s)",
         (
             number,
             f"pr:acme/widgets:{number}",
@@ -135,6 +136,7 @@ def pull(
             opened or (merged or NOW) - timedelta(days=2),
             merged if state == "merged" else None,
             merged if state != "open" else None,
+            commits_read,
         ),
     )
     for i, (login, email) in enumerate(commits):
@@ -251,7 +253,8 @@ def test_a_newer_reference_makes_no_pr_due_that_it_could_not_be_a_candidate_for(
 def test_only_a_merge_within_30_days_is_due_for_a_newer_reference(ledger):
     user(ledger, "u1", "octo@acme.com")
     session(ledger, "s1", "u1")
-    pull(ledger, 7, merged=NOW - timedelta(days=pdb.FRESH_DAYS + 1))
+    long_ago = NOW - timedelta(days=pdb.FRESH_DAYS + 1)
+    pull(ledger, 7, merged=long_ago, commits_read=long_ago)
     computed(ledger, 7, at=NOW - timedelta(days=pdb.FRESH_DAYS))
     reference(ledger, "s1", ["const a = 1"])
     assert claim(ledger) is None
@@ -310,6 +313,33 @@ def test_a_credited_session_analysed_again_makes_the_pr_due_and_one_analysed_bef
     )
     assert claim(ledger) is None
     ledger.execute("update session_analysis set analyzed_at = %s where session_id = 's1'", (NOW,))
+    assert claim(ledger).number == 7
+
+
+def test_a_merged_pr_waits_for_its_commits_and_reading_them_again_makes_it_due(ledger):
+    """Its committers come from its commits, which the poll reads after it lists the PR (and perhaps a pass later):
+    matched before they arrive, nobody resolves and the PR reads 0% AI, so it waits. Commits read after a match
+    (new pushes, or the first read) make the PR due again."""
+    pull(ledger, 7, commits_read=None)
+    assert claim(ledger) is None, "its commits aren't read yet"
+    ledger.execute("update pull_requests set commits_read_at = now() where number = 7")
+    assert claim(ledger).number == 7
+
+    pull(ledger, 8)
+    computed(ledger, 8, at=NOW - timedelta(hours=1))
+    assert claim(ledger) is None
+    ledger.execute("update pull_requests set commits_read_at = now() where number = 8")
+    assert claim(ledger).number == 8
+
+
+def test_a_person_setting_the_identity_they_commit_under_makes_their_prs_due(ledger):
+    """Commits under a personal email credit nobody until the person says it's theirs; their PRs are matched again
+    then, however long ago they merged."""
+    user(ledger, "u1", "octo@acme.com")
+    pull(ledger, 7, commits=(("octocat", "octo@home.example"),), merged=NOW - timedelta(days=40))
+    computed(ledger, 7, at=NOW - timedelta(hours=1))
+    assert claim(ledger) is None
+    ledger.execute("update users set commit_identity = 'octo@home.example', commit_identity_at = now() where id = 'u1'")
     assert claim(ledger).number == 7
 
 

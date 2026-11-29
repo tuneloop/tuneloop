@@ -158,6 +158,8 @@ with due as (
         on a.org_id = pr.org_id and a.repo_owner = pr.repo_owner and a.repo_name = pr.repo_name
        and a.number = pr.number
      where pr.state = 'merged'
+       -- Its committers come from its commits: matched before the poll reads them, nobody would resolve.
+       and pr.commits_read_at is not null
        and (a.org_id is null or (
             (a.attempts < %(cap)s or a.version < %(version)s)
         and (a.claimed_at is null or a.claimed_at <= now() - make_interval(secs => %(lease)s))
@@ -188,6 +190,22 @@ with due as (
                                        and p.repo_name = pr.repo_name and p.number = pr.number
                                        and p.session_id = r.session_id))
               ))
+             -- Its commits read again since (new pushes), or a person's commit identity set since who now
+             -- resolves to one of its committers, or whom it credited before.
+             or pr.commits_read_at > a.computed_at
+             or exists (
+                     select 1
+                       from users u
+                      where u.org_id = pr.org_id and u.commit_identity_at > a.computed_at
+                        and (exists (select 1 from ("""
+    + _COMMITTERS
+    + """) m where """
+    + _COMMITS_AS
+    + """)
+                             or exists (select 1 from pr_attribution_lines p
+                                         where p.org_id = pr.org_id and p.repo_owner = pr.repo_owner
+                                           and p.repo_name = pr.repo_name and p.number = pr.number
+                                           and p.user_id = u.id)))
              or exists (
                      select 1
                        from session_analysis sa

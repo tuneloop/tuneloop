@@ -29,3 +29,6 @@ create table if not exists org_jira (
 -- email. A value with an `@` is an email, stored as typed and trimmed;
 -- anything else is a username, stored without a leading `@`.
 alter table users add column if not exists commit_identity text;
+-- When it was last set or cleared: content match matches that person's PRs
+-- again then, since commits under an email nobody claimed credited no one.
+alter table users add column if not exists commit_identity_at timestamptz;

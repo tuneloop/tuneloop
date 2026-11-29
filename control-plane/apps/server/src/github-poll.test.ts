@@ -380,10 +380,12 @@ describe('a PR’s details', () => {
     await linked('pr:acme/widgets:9')
     await poll(github)
     expect(github.calls).toContain('pull acme/widgets#9')
-    expect(await t.db.get(`SELECT title, details_at IS NOT NULL AS read FROM pull_requests WHERE number = 9`)).toEqual({
-      title: 'Old one',
-      read: true,
-    })
+    expect(
+      await t.db.get(
+        `SELECT title, details_at IS NOT NULL AS read, commits_read_at > now() - interval '1 minute' AS commits_read
+           FROM pull_requests WHERE number = 9`,
+      ),
+    ).toEqual({ title: 'Old one', read: true, commits_read: true })
     expect(await t.db.get(`SELECT title FROM artifacts WHERE id = 'pr:acme/widgets:9'`)).toEqual({ title: 'Old one' })
   })
 

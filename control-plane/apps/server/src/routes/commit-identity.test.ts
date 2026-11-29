@@ -34,7 +34,7 @@ afterAll(async () => {
 })
 
 beforeEach(async () => {
-  await h.db.run(`UPDATE users SET commit_identity = NULL`)
+  await h.db.run(`UPDATE users SET commit_identity = NULL, commit_identity_at = NULL`)
 })
 
 describe('setting it', () => {
@@ -60,6 +60,20 @@ describe('setting it', () => {
     const res = await set(member, { commitIdentity: '  Dana.Dev+work@Personal.example  ' })
     expect(res.json()).toEqual({ commitIdentity: 'Dana.Dev+work@Personal.example' })
     expect((await get(member)).json()).toEqual({ commitIdentity: 'Dana.Dev+work@Personal.example' })
+  })
+
+  // Content match matches the person's PRs again from this time, whether it was set or cleared.
+  it('records when it was set or cleared', async () => {
+    const at = async () =>
+      (await h.db.get<{ at: Date | null }>(`SELECT commit_identity_at AS at FROM users WHERE id = $1`, [
+        member.userId,
+      ]))!.at
+    expect(await at()).toBeNull()
+    await set(member, { commitIdentity: 'octocat' })
+    const first = await at()
+    expect(first).not.toBeNull()
+    await set(member, { commitIdentity: '' })
+    expect((await at())!.getTime()).toBeGreaterThanOrEqual(first!.getTime())
   })
 
   it('is cleared by an empty value', async () => {

@@ -245,6 +245,10 @@ create table if not exists pull_requests (
     -- When `GET /pulls/{n}` and its commits were last read (for a PR that is
     -- an artifact, or one content match is asked about).
     details_at       timestamptz,
+    -- When the poll last read the PR's commits, by our clock (`details_at` is
+    -- GitHub's). Content match waits for it, since a PR's committers come from
+    -- its commits, and matches the PR again when it moves on.
+    commits_read_at  timestamptz,
     primary key (org_id, repo_owner, repo_name, number)
 );
 create unique index if not exists pull_requests_artifact on pull_requests (org_id, artifact_id);

@@ -176,7 +176,8 @@ export async function savePrDetails(
       )
     }
     await tx.run(
-      `UPDATE pull_requests SET details_at = COALESCE($5::timestamptz, now())
+      // `commits_read_at` by our clock: content match waits for it, and matches the PR again when it moves on.
+      `UPDATE pull_requests SET details_at = COALESCE($5::timestamptz, now()), commits_read_at = now()
         WHERE org_id = $1 AND repo_owner = $2 AND repo_name = $3 AND number = $4`,
       [orgId, owner, name, pr.number, readAt],
     )

@@ -215,10 +215,18 @@ export async function commitIdentityOf(db: DB, orgId: string, userId: string): P
   return row?.commitIdentity ?? null
 }
 
-/** Set it, as `parseCommitIdentity` gave it; null clears it. */
+/**
+ * Set it, as `parseCommitIdentity` gave it; null clears it. When, too: content
+ * match (mining's `pr_attribution_db`) matches the person's PRs again from then,
+ * since commits under an email nobody claimed credited no one.
+ */
 export async function setCommitIdentity(db: DB, orgId: string, userId: string, value: string | null): Promise<boolean> {
   return (
-    (await db.run(`UPDATE users SET commit_identity = $1 WHERE id = $2 AND org_id = $3`, [value, userId, orgId])) > 0
+    (await db.run(`UPDATE users SET commit_identity = $1, commit_identity_at = now() WHERE id = $2 AND org_id = $3`, [
+      value,
+      userId,
+      orgId,
+    ])) > 0
   )
 }
 
