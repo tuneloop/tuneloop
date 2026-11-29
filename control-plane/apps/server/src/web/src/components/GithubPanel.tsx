@@ -12,9 +12,19 @@
  * and on Check again: GitHub's redirect goes to whoever installed it, and with
  * no webhook nothing here hears of an uninstall or a reinstall (a new id).
  * Repos are listed only once that is done, so never for an id gone stale.
+ *
+ * Once installed, it also says when pull requests were last read from GitHub,
+ * which the PR poll does every few minutes (docs/artifacts.md §4), and what went
+ * wrong with the last read, if anything.
  */
 import { useEffect, useRef, useState } from 'react'
-import { github as githubApi, type GithubConnection, type GithubLinkOut, type GithubRepo } from '@/lib/api'
+import {
+  github as githubApi,
+  type GithubConnection,
+  type GithubLinkOut,
+  type GithubPullsStatus,
+  type GithubRepo,
+} from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -53,6 +63,7 @@ export function postManifest(action: string, manifest: Record<string, unknown>):
 export function GithubPanel() {
   const [connection, setConnection] = useState<GithubConnection | null | undefined>(undefined)
   const [linkOut, setLinkOut] = useState<GithubLinkOut | null>(null)
+  const [pulls, setPulls] = useState<GithubPullsStatus | null>(null)
   const [githubOrg, setGithubOrg] = useState('')
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
@@ -70,6 +81,7 @@ export function GithubPanel() {
       const shown = await githubApi.check()
       setConnection(shown.github)
       setLinkOut(shown.link)
+      setPulls(shown.pulls)
     } catch (e) {
       setError(e as Error)
     } finally {
@@ -85,6 +97,7 @@ export function GithubPanel() {
       .then((res) => {
         setConnection(res.github)
         setLinkOut(res.link)
+        setPulls(res.pulls)
         // Installed, uninstalled or reinstalled since, by someone else.
         if (res.github) void check()
       })
@@ -156,6 +169,7 @@ export function GithubPanel() {
                 Disconnect
               </Button>
             </div>
+            {connection.installed && pulls ? <PullsStatus pulls={pulls} /> : null}
             {connection.installed ? (
               checked ? (
                 <RepoList key={round} onCheck={() => void check()} checking={checking} />
@@ -275,6 +289,23 @@ function SetupLink({ out, onChange }: { out: GithubLinkOut | null; onChange: (ou
           </Button>
         ) : null}
       </div>
+    </div>
+  )
+}
+
+const when = (iso: string) =>
+  new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+
+/** When pull requests were last read from GitHub, and what went wrong, if anything. */
+function PullsStatus({ pulls }: { pulls: GithubPullsStatus }) {
+  return (
+    <div className="flex flex-col gap-2 text-[13px] text-muted-fg">
+      <p>
+        {pulls.polledAt
+          ? `Pull requests last updated from GitHub ${when(pulls.polledAt)}. This happens every few minutes.`
+          : 'Pull requests haven’t been read from GitHub yet. This happens within a few minutes of installing the App.'}
+      </p>
+      {pulls.error ? <Alert>Some pull requests couldn’t be updated: {pulls.error}</Alert> : null}
     </div>
   )
 }

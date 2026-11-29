@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from tuneloop_mining import driver
+from tuneloop_mining.lines import line_hash, normalize
 from tuneloop_mining.shims import SHIMS
 
 
@@ -841,6 +842,7 @@ def drive(root, the_plan):
     shutil.rmtree(root)  # the host clears its files before the snapshot, and puts them back for the next phase
     root.mkdir()
     shutil.copyfile(driver.__file__, root / "driver.py")  # the standard library only: it runs outside the package
+    shutil.copyfile(Path(driver.__file__).with_name("lines.py"), root / "lines.py")  # but for lines.py beside it
     (root / "plan.json").write_text(json.dumps(the_plan))
     r = subprocess.run([sys.executable, str(root / "driver.py")], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
@@ -1541,3 +1543,88 @@ def test_each_step_logs_what_it_moved_in_git_beside_what_it_changed_and_how_long
     assert read["secs"] >= 0.2
     assert deleted["refs_moved"] == {str(app): [f"feat deleted at {two}", "HEAD feat -> main"]}
     assert detached["refs_moved"] == {str(app): [f"HEAD main -> {three[:9]}"]}
+
+
+# --- each step's lines (docs/artifacts.md §5) ---------------------------------------------------
+
+
+def hashed(*added_or_removed):
+    """Lines as a step's record names them: "+text" or "-text", each normalized and hashed as content match keys it."""
+    return [x[0] + line_hash(normalize(x[1:])) for x in added_or_removed]
+
+
+def test_each_step_logs_the_lines_it_added_and_removed_and_a_file_tools_step_has_a_diff_of_its_own(drv, tmp_path):
+    """A step's line edits come from the same tree diff as the files it changed (`changed`): each line added or
+    removed in each file, normalized and hashed (`lines.py`), by checkout. A lockfile, and a line that means nothing
+    alone (blank, a brace), are left out. An Edit's change is its own step's, not the next command's: the tree diff,
+    not the call's text, since a misfit edit lands differently from how it was written."""
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "def f():\n    return 1\n", "Cargo.lock": "x\n"})
+    recs, _ = run(
+        drv,
+        [
+            {
+                "kind": "edit",
+                "tool": "Edit",
+                "path": str(app / "a.py"),
+                "old": "    return 1",
+                "new": "    return  2\n}",
+            },
+            {"kind": "write", "tool": "Write", "path": str(app / "c.py"), "content": "c = 1\n"},
+            sh("printf 'y\\n' >> Cargo.lock && printf 'def g():\\n\\n    pass\\n' > b.py"),
+            sh("git status --short"),
+        ],
+        app,
+        checkouts=[checkout(app)],
+    )
+    assert [r["status"] for r in recs] == ["ok"] * 4, recs
+    edited, wrote, ran, read = recs
+    assert edited["changed"] == {str(app): ["M a.py"]}
+    assert edited["lines"] == {str(app): {"a.py": hashed("-return 1", "+return 2")}}
+    assert wrote["lines"] == {str(app): {"c.py": hashed("+c = 1")}}
+    assert ran["changed"] == {str(app): ["M Cargo.lock", "A b.py"]}, "the Write's c.py is not the command's"
+    assert ran["lines"] == {str(app): {"b.py": hashed("+def g():", "+pass")}}
+    assert "lines" not in read and "changed" not in read
+
+
+def test_an_edit_that_puts_its_recorded_original_back_first_keeps_only_its_own_change(drv, tmp_path):
+    """An edit that recorded the whole file before it (Claude Code's originalFile) puts the file back first when
+    the replay's differs (`resynced`): the developer may have changed it by hand meanwhile. What putting it back
+    changed is no part of the edit's lines."""
+    app = tmp_path / "app"
+    make_repo(app, {"a.py": "x = 1\n"})
+    recs, _ = run(
+        drv,
+        [
+            {
+                "kind": "edit",
+                "tool": "Edit",
+                "path": str(app / "a.py"),
+                "old": "x = 1",
+                "new": "x = 2",
+                "original": "x = 1\nby_hand = 1\n",
+            }
+        ],
+        app,
+        checkouts=[checkout(app)],
+    )
+    (edited,) = recs
+    assert edited["status"] == "resynced", edited
+    assert (app / "a.py").read_text() == "x = 2\nby_hand = 1\n"
+    assert edited["lines"] == {str(app): {"a.py": hashed("-x = 1", "+x = 2")}}
+
+
+def test_a_worktree_made_and_written_in_one_command_has_what_it_wrote_on_that_step(drv, tmp_path):
+    """Found after the command, a worktree's first tree is diffed from the commit it was made at, so what the command
+    wrote there is the command's lines, as any checkout's would be."""
+    app, wt = tmp_path / "app", tmp_path / "app-new"
+    make_repo(app, {"a.py": "x = 1\n"})
+    recs, _ = run(
+        drv,
+        [sh(f"git worktree add -q -b new {wt} && cd {wt} && printf 'y = 1\\n' > b.py"), sh("printf 'y = 2\\n' > b.py")],
+        app,
+        checkouts=[checkout(app)],
+    )
+    made, wrote = recs
+    assert made["lines"] == {str(wt): {"b.py": hashed("+y = 1")}}
+    assert wrote["lines"] == {str(wt): {"b.py": hashed("-y = 1", "+y = 2")}}

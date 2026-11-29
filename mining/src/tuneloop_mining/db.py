@@ -31,14 +31,20 @@ LEASE_STUDY_S = 30 * 60
 LEASE_PREP_S = LEASE_S
 # A session's title: one call to the mining model.
 LEASE_TITLE_S = 10 * 60
+# A session's reference (`references.py`): its session snapshot, then its replay, renewed every
+# `references.RENEW_S` as it goes. Short, since references run whenever a sandbox is spare: a deploy can't wait for
+# none to be running, so `busy` leaves them out, and one a restart stopped holds its sandbox slot no longer than this.
+LEASE_REFERENCE_S = 15 * 60
 
 # The sandboxes an organization has running: sessions being prepped for a
-# study, and replay's harness image builds, study runs and their comparisons, while
+# study, sessions' references, and replay's harness image builds, study runs and their comparisons, while
 # their leases hold (replay's leases are `replay.db`'s, written here to keep
 # one cap).
-_SANDBOXES = """(
+_SANDBOXES = f"""(
     (select count(*) from session_prep p where p.org_id = d.org_id and p.status = 'running'
        and p.claimed_at > now() - make_interval(secs => %(lease)s))
+  + (select count(*) from session_references r where r.org_id = d.org_id and r.status = 'running'
+       and r.claimed_at > now() - make_interval(secs => {LEASE_REFERENCE_S}))
   + (select count(*) from harness_images i where i.org_id = d.org_id and i.status = 'running'
        and i.claimed_at > now() - interval '1 hour')
   + (select count(*) from study_runs y where y.org_id = d.org_id and y.status = 'running'
@@ -291,7 +297,7 @@ _IN_FLIGHT = [
     ("session snapshots", "tr_session_snapshots", LEASE_S, "running"),
     ("study picks", "studies", LEASE_STUDY_S, "selecting"),
     ("session preps", "session_prep", LEASE_PREP_S, "running"),
-]
+]  # not a session's reference: one runs whenever a sandbox is spare, and its lease is short (`LEASE_REFERENCE_S`)
 
 
 def in_flight(conn: psycopg.Connection) -> dict[str, int]:

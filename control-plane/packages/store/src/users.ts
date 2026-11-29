@@ -182,6 +182,54 @@ export async function setName(db: DB, orgId: string, userId: string, name: strin
   return (await db.run(`UPDATE users SET name = $1 WHERE id = $2 AND org_id = $3`, [name, userId, orgId])) > 0
 }
 
+/** A GitHub username: letters, digits and single hyphens, not at either end, at most 39. */
+const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/
+
+/**
+ * The identity a person commits under, as typed, in the shape its readers take
+ * (docs/artifacts.md §6): a value with an `@` is an email, kept as typed and
+ * trimmed; anything else is a GitHub username, kept without a leading `@`; blank
+ * is unset, which means the sign-in email. `value` null: blank. `error`: neither
+ * shape.
+ */
+export function parseCommitIdentity(raw: string | null): { value: string | null } | { error: string } {
+  const typed = (raw ?? '').trim()
+  if (!typed) return { value: null }
+  const login = typed.startsWith('@') ? typed.slice(1) : typed
+  if (!login.includes('@')) {
+    return GITHUB_LOGIN.test(login)
+      ? { value: login }
+      : { error: 'A GitHub username has only letters, numbers and single hyphens, up to 39 of them.' }
+  }
+  return looksLikeEmail(typed) && typed.length <= 320 && !typed.startsWith('@')
+    ? { value: typed }
+    : { error: 'Enter an email address, or a GitHub username.' }
+}
+
+/** The identity a person commits under; null when they commit under their sign-in email. */
+export async function commitIdentityOf(db: DB, orgId: string, userId: string): Promise<string | null> {
+  const row = await db.get<{ commitIdentity: string | null }>(
+    `SELECT commit_identity AS "commitIdentity" FROM users WHERE id = $1 AND org_id = $2`,
+    [userId, orgId],
+  )
+  return row?.commitIdentity ?? null
+}
+
+/**
+ * Set it, as `parseCommitIdentity` gave it; null clears it. When, too: content
+ * match (mining's `pr_attribution_db`) matches the person's PRs again from then,
+ * since commits under an email nobody claimed credited no one.
+ */
+export async function setCommitIdentity(db: DB, orgId: string, userId: string, value: string | null): Promise<boolean> {
+  return (
+    (await db.run(`UPDATE users SET commit_identity = $1, commit_identity_at = now() WHERE id = $2 AND org_id = $3`, [
+      value,
+      userId,
+      orgId,
+    ])) > 0
+  )
+}
+
 /**
  * Change a member's role, scoped to the org. Returns false for a user this org
  * does not have -- which is the same answer as "no such user", deliberately:

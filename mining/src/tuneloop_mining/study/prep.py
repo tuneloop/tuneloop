@@ -227,6 +227,7 @@ def reference(
     labels: dict[str, str] | None = None,
     others: Others | None = None,
     files: dict[str, str] | None = None,
+    started=None,
 ) -> dict:
     """The session's reference, as its prep keeps it: every call of its main
     thread replayed in order from the session snapshot (`build_plan` with
@@ -244,9 +245,11 @@ def reference(
     patches are checked against its own mirror; a folder the session
     ran git in that no mirror holds is flagged `unmirrored_repo`. `files`
     ({path: text}) are the files in a checkout that git lacks which the
-    session read whole (`stand_ins.whole`): the replay starts with them, as
-    every run does (AL-235). Raises `snapshot.RunError` when the run doesn't
-    finish."""
+    session read whole (`stand_ins.whole_of`): the replay starts with them, as
+    every run does (AL-235). Also `lines`, each changed line of the patches
+    with the step that wrote it (`snapshot.reference_lines`), which the
+    session's reference keeps in rows of their own, not with the rest.
+    Raises `snapshot.RunError` when the run doesn't finish."""
     others = others or Others([], [])
     span = doc.span("main", cand.first_request_id, cand.last_request_id, openings)
     plan = build_plan(doc, span, start, skip=True, reference=True, others=others.checkouts)
@@ -255,7 +258,7 @@ def reference(
     if files:
         plan["files"] = dict(files)
     pack = image.needs_pack(start.mirror, plan["needs"], have=have)
-    ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False)
+    ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False, started=started)
     ended = max((t for st in plan["task"] if (t := unix_of(st.get("time")))), default=None)
     mirrors: dict[str, Mirror] = {o.repo: o.mirror for o in others.checkouts}
     mirrors[start.repo] = start.mirror
@@ -294,6 +297,7 @@ def reference(
         "summary": {**v["summary"], "seconds": ran["seconds"]},
         # Every step's record, a JSON line each (`snapshot.step_log`, AL-282)
         "steps_blob": blobs.put("".join(json.dumps(s) + "\n" for s in snapshot.step_log(plan, ran)).encode()),
+        "lines": snapshot.reference_lines(plan, ran, r["patches"]),
     }
 
 

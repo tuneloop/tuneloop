@@ -133,7 +133,15 @@ def _text(s: file_reads.Seen) -> str | None:
 
 def whole(task: task_mod.ReplayTask, read, home: str | None) -> dict[str, str]:
     """{path: text} of each file in a checkout that the recordings show whole (AL-235)."""
-    return {p: text for p, s in _inside(task, read, home).items() if (text := _text(s)) is not None}
+    return whole_of(task_mod.recordings(read, task), _checkouts(task), home)
+
+
+def whole_of(recorded: list[dict], checkouts: list[str], home: str | None) -> dict[str, str]:
+    """{path: text} of each file in one of `checkouts` that `recorded` (calls as `task.recordings` gives them) shows
+    whole: a run's, or, for a reference made without a draft, the session's own reads (`draft.start_reads`)."""
+    roots = [c.rstrip("/") for c in checkouts]
+    seen = file_reads.seen(recorded, home)
+    return {p: text for p, s in seen.items() if _root(p, roots) and (text := _text(s)) is not None}
 
 
 def _excluded(root: str, rel: str) -> str:

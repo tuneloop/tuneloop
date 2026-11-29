@@ -1280,3 +1280,52 @@
 .tl-sx .tool-badge.rp-env-related {
   color: var(--amber);
 }
+
+/* The Summary's PR and ticket chips: enterprise's `.tag`, `.ai-note` and
+ * `.chip-rest` / `.chip-more`. Ours: a ticket chip on a line of its own, so
+ * the tree's indent reads. */
+.tl-sx .tag {
+  display: inline-block;
+  background: var(--track);
+  color: var(--muted);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  margin: 1px 3px 1px 0;
+}
+.tl-sx .tag.click {
+  cursor: pointer;
+  text-decoration: none;
+}
+.tl-sx .tag.click:hover {
+  background: #dfe9e0;
+  color: var(--emerald);
+}
+.tl-sx .ai-note {
+  color: var(--emerald);
+  font-weight: 600;
+}
+.tl-sx .chip-rest {
+  display: none;
+}
+.tl-sx .chip-rest.on {
+  display: inline;
+}
+.tl-sx .chip-more {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 1px 4px;
+  margin-left: 2px;
+}
+.tl-sx .chip-more:hover {
+  color: var(--emerald);
+}
+.tl-sx .tix-row {
+  display: block;
+}
+.tl-sx .tix-indent {
+  display: inline-block;
+}

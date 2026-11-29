@@ -178,6 +178,11 @@ export const account = {
   rename: (name: string) => api.post<{ ok: true }>('/api/account/name', { name }),
   password: (currentPassword: string, newPassword: string) =>
     api.post<{ ok: true }>('/api/account/password', { currentPassword, newPassword }),
+  /** The email or GitHub username your commits are matched by; null for your sign-in email. */
+  commitIdentity: () => api.get<{ commitIdentity: string | null }>('/api/account/commit-identity'),
+  /** Set it; empty clears it. */
+  setCommitIdentity: (commitIdentity: string) =>
+    api.post<{ commitIdentity: string | null }>('/api/account/commit-identity', { commitIdentity }),
 }
 
 // ---- configuration -----------------------------------------------------
@@ -745,6 +750,8 @@ export interface SessionDetail {
   transcript: { turns: TranscriptTurn[]; subagents: SubagentInfo[] }
   /** How many distinct files the session changed: the Files tab's count. */
   files: number
+  /** Its PRs and tickets, each by its strongest link: the drawer's chips. */
+  artifacts: SessionArtifact[]
 }
 
 export interface FileEdit {
@@ -768,6 +775,10 @@ export interface SessionQuery {
   imported?: '1'
   /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
   synthetic?: '1'
+  /** The Artifacts page's drill-in: the sessions with work charged to this PR or ticket, by its id. */
+  artifact_id?: string
+  /** `1`: with `artifact_id`, to it or anything under it in the ticket tree. */
+  artifact_subtree?: '1'
 }
 
 export const sessions = {
@@ -782,6 +793,82 @@ export const sessions = {
   },
   get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
+}
+
+// ---- Artifacts --------------------------------------------------------------
+// The server's `packages/store/src/artifacts.ts`.
+
+export type ArtifactKind = 'pr' | 'ticket'
+
+export interface ArtifactRow {
+  /** `pr:owner/repo:N` or `jira:KEY`. */
+  id: string
+  kind: ArtifactKind
+  title: string | null
+  /** A PR's number, a ticket's key. */
+  ident: string | null
+  /** A PR's `owner/name`. */
+  repo: string | null
+  status: string | null
+  source: string | null
+  /** A PR's URL, a ticket's browse URL. */
+  externalId: string | null
+  createdAt: string | null
+  completedAt: string | null
+  parentId: string | null
+  /** A PR's changed lines. */
+  complexity: number | null
+  complexityBasis: string | null
+  /** Share of the PR's change a session wrote, 0..1. */
+  aiPct: number | null
+  sessions: number
+  /** 0 when not measured. */
+  costUsd: number
+  costMeasured: boolean
+  /** Some of the cost is an imported session's estimate. */
+  costEstimated: boolean
+  storyPoints: number | null
+  issueType: string | null
+  parentKey: string | null
+}
+
+export interface ArtifactSummary {
+  count: number
+  /** Null when nothing counts. */
+  costPerUnit: number | null
+  estimated: boolean
+}
+
+export interface SessionArtifact {
+  id: string
+  kind: ArtifactKind
+  title: string | null
+  ident: string | null
+  status: string | null
+  repo: string | null
+  externalId: string | null
+  role: string
+  source: string | null
+  artifactSource: string | null
+  parentArtifactId: string | null
+  issuetype: string | null
+  storyPoints: number | null
+  /** This session's share of the PR's change, 0..1. */
+  confidence: number | null
+}
+
+function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }): string {
+  const params = new URLSearchParams({ kind })
+  if (window.from) params.set('from', window.from)
+  if (window.to) params.set('to', window.to)
+  return params.toString()
+}
+
+export const artifacts = {
+  list: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
+    api.get<{ artifacts: ArtifactRow[]; githubConnected: boolean }>(`/api/artifacts?${artifactQuery(kind, window)}`),
+  summary: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
+    api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window)}`),
 }
 
 // ---- Replay -----------------------------------------------------------------
@@ -854,10 +941,17 @@ export interface GithubLinkOut {
   expiresAt: string
 }
 
+/** When the PR poll last read the organization's pull requests, and what went wrong, if anything. */
+export interface GithubPullsStatus {
+  polledAt: string | null
+  error: string | null
+}
+
 /** What Settings shows of GitHub. */
 export interface GithubShown {
   github: GithubConnection | null
   link: GithubLinkOut | null
+  pulls: GithubPullsStatus
 }
 
 export const github = {
@@ -881,6 +975,29 @@ export const github = {
   setup: (githubOrg: string | null) =>
     api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/setup', { githubOrg }),
   disconnect: () => api.post<{ disconnected: boolean }>('/api/github/disconnect'),
+}
+
+// ---- Jira -------------------------------------------------------------------
+
+/** The organization's Jira site, as Settings shows it. Its API token is never sent back. */
+export interface JiraConnection {
+  siteUrl: string
+  email: string
+  setAt: string
+  setBy: string | null
+  /** When tickets were last updated from Jira. */
+  polledAt: string | null
+  pollError: string | null
+}
+
+export const jira = {
+  get: () => api.get<{ jira: JiraConnection | null }>('/api/jira'),
+  /** Connect, or replace the connection: all three each time. */
+  set: (input: { siteUrl: string; email: string; apiToken: string }) =>
+    api.post<{ jira: JiraConnection | null }>('/api/jira', input),
+  /** Sign in to Jira with what is kept, and say who as. */
+  check: () => api.post<{ ok: true; account: string | null }>('/api/jira/check'),
+  disconnect: () => api.post<{ disconnected: boolean }>('/api/jira/disconnect'),
 }
 
 // ---- Sandboxes --------------------------------------------------------------

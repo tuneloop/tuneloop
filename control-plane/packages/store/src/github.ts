@@ -14,6 +14,7 @@ import { MasterKey, type Sealed } from '@tuneloop/cp-config'
 import type { DB } from './db'
 import { newSecret } from './ids'
 import { hashToken } from './invites'
+import type { PrCommit } from './pull-requests'
 
 /** github.com. Settings, for GitHub Enterprise Server later. */
 export const GITHUB_WEB = 'https://github.com'
@@ -84,6 +85,108 @@ export interface GithubClient {
 /** Pages of repos read for Settings, at GitHub's 100 a page. Beyond this the list says how many it left out. */
 const REPO_PAGES = 20
 
+/** GitHub's largest page, which the PR poll reads at. */
+export const GITHUB_PAGE_SIZE = 100
+
+/** A pull request as GitHub lists it, or returns it alone (docs/artifacts.md §4). */
+export interface GithubPull {
+  number: number
+  title: string | null
+  /** GitHub's own: a merged PR reads `closed` here, with `mergedAt` set. */
+  state: 'open' | 'closed'
+  draft: boolean
+  authorLogin: string | null
+  htmlUrl: string | null
+  headRef: string | null
+  headSha: string | null
+  baseRef: string | null
+  mergeCommitSha: string | null
+  createdAt: string | null
+  updatedAt: string | null
+  closedAt: string | null
+  mergedAt: string | null
+  /** Only `GET /pulls/{n}` carries these. */
+  additions?: number | null
+  deletions?: number | null
+  changedFiles?: number | null
+}
+
+/** The reads the PR poll makes with an installation token, behind an interface so tests use a fake. */
+export interface GithubPulls {
+  /** One page of a repo's PRs, open and closed, most recently updated first. */
+  pullsPage(token: string, owner: string, repo: string, page: number): Promise<GithubPull[]>
+  /** One PR, with its size; null when the repo has none by that number. */
+  pull(token: string, owner: string, repo: string, number: number): Promise<GithubPull | null>
+  /** One page of a PR's commits, oldest first. GitHub lists at most 250. */
+  pullCommitsPage(token: string, owner: string, repo: string, number: number, page: number): Promise<PrCommit[]>
+}
+
+/** A PR as the API returns it, in the fields the poll keeps. */
+interface RawPull {
+  number: number
+  title?: string | null
+  state?: string
+  draft?: boolean
+  user?: { login?: string } | null
+  html_url?: string | null
+  head?: { ref?: string; sha?: string } | null
+  base?: { ref?: string } | null
+  merge_commit_sha?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+  closed_at?: string | null
+  merged_at?: string | null
+  additions?: number
+  deletions?: number
+  changed_files?: number
+}
+
+function pullOf(raw: RawPull): GithubPull {
+  return {
+    number: raw.number,
+    title: raw.title ?? null,
+    state: raw.state === 'open' ? 'open' : 'closed',
+    draft: raw.draft ?? false,
+    authorLogin: raw.user?.login ?? null,
+    htmlUrl: raw.html_url ?? null,
+    headRef: raw.head?.ref ?? null,
+    headSha: raw.head?.sha ?? null,
+    baseRef: raw.base?.ref ?? null,
+    mergeCommitSha: raw.merge_commit_sha ?? null,
+    createdAt: raw.created_at ?? null,
+    updatedAt: raw.updated_at ?? null,
+    closedAt: raw.closed_at ?? null,
+    mergedAt: raw.merged_at ?? null,
+    ...(typeof raw.additions === 'number' ? { additions: raw.additions } : {}),
+    ...(typeof raw.deletions === 'number' ? { deletions: raw.deletions } : {}),
+    ...(typeof raw.changed_files === 'number' ? { changedFiles: raw.changed_files } : {}),
+  }
+}
+
+/** A commit as `GET /pulls/{n}/commits` returns it. */
+interface RawCommit {
+  sha: string
+  commit?: {
+    message?: string
+    author?: { email?: string; date?: string } | null
+    committer?: { email?: string } | null
+  }
+  author?: { login?: string } | null
+  committer?: { login?: string } | null
+}
+
+function commitOf(raw: RawCommit): PrCommit {
+  return {
+    sha: raw.sha,
+    authorEmail: raw.commit?.author?.email ?? null,
+    authorLogin: raw.author?.login ?? null,
+    committerEmail: raw.commit?.committer?.email ?? null,
+    committerLogin: raw.committer?.login ?? null,
+    message: raw.commit?.message ?? null,
+    authoredAt: raw.commit?.author?.date ?? null,
+  }
+}
+
 /**
  * The manifest for a new App: private, read-only, and no events. No webhook
  * either: GitHub refuses a hook URL it cannot reach, localhost included, even
@@ -132,14 +235,55 @@ export function appJwt(clientId: string, pem: string, nowS = Math.floor(Date.now
 }
 
 /** github.com's API, through `fetch`. */
-export function githubClient(api = GITHUB_API): GithubClient {
+export function githubClient(api = GITHUB_API): GithubClient & GithubPulls {
   const headers = (bearer?: string) => ({
     accept: 'application/vnd.github+json',
     'x-github-api-version': API_VERSION,
     'user-agent': 'tuneloop-control-plane',
     ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
   })
+  /**
+   * A GET with an installation token; null on 404 when `absent` allows it.
+   * Its errors are shown in Settings, so they say what was refused, in words.
+   */
+  async function read<T>(path: string, token: string, refused: string, absent = false): Promise<T | null> {
+    let res: Response
+    try {
+      res = await fetch(`${api}${path}`, { headers: headers(token), signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) })
+    } catch {
+      throw new Error('GitHub could not be reached')
+    }
+    if (absent && res.status === 404) return null
+    if (!res.ok) throw new Error(`GitHub refused to ${refused} (${res.status})`)
+    return (await res.json()) as T
+  }
+  const repoPath = (owner: string, repo: string) => `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
   return {
+    async pullsPage(token, owner, repo, page) {
+      const raw = await read<RawPull[]>(
+        `${repoPath(owner, repo)}/pulls?state=all&sort=updated&direction=desc&per_page=${GITHUB_PAGE_SIZE}&page=${page}`,
+        token,
+        `list the pull requests of ${owner}/${repo}`,
+      )
+      return (raw ?? []).map(pullOf)
+    },
+    async pull(token, owner, repo, number) {
+      const raw = await read<RawPull>(
+        `${repoPath(owner, repo)}/pulls/${number}`,
+        token,
+        `read pull request ${owner}/${repo}#${number}`,
+        true,
+      )
+      return raw ? pullOf(raw) : null
+    },
+    async pullCommitsPage(token, owner, repo, number, page) {
+      const raw = await read<RawCommit[]>(
+        `${repoPath(owner, repo)}/pulls/${number}/commits?per_page=${GITHUB_PAGE_SIZE}&page=${page}`,
+        token,
+        `list the commits of ${owner}/${repo}#${number}`,
+      )
+      return (raw ?? []).map(commitOf)
+    },
     async convertManifest(code) {
       const res = await fetch(`${api}/app-manifests/${encodeURIComponent(code)}/conversions`, {
         method: 'POST',

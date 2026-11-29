@@ -482,7 +482,17 @@ whole command (`snapshot.step_log`): its seconds, the files it changed
 (`changed`), the branches it made, moved or deleted and where it left HEAD
 (`refs_moved`), and the shell's folder after it (`cwd`). It is kept so that
 where a reference's time goes, and which commands change nothing, can be
-measured later; nothing reads it yet.
+measured later. Since 2026-11-28 each step's record also holds the lines it
+changed (`lines`, hashed), from which each line of the patches gets the step
+that wrote it ([artifacts.md](artifacts.md) §5).
+
+**Every session's reference, and a study's reuse of it** (2026-11-28,
+[artifacts.md](artifacts.md) §5). The mining service now makes the same
+reference for every recent session, not only the ones a study keeps, on
+sandboxes no study is waiting for (`session_references`). A study's prep uses
+a current one (the same `REFERENCE_VERSION` and document) instead of replaying
+the session again, and a reference a prep makes itself is kept as the
+session's too.
 
 **Gates are flags, never drops.** Every kept session is run. Each condition
 that drops a task is recorded as a flag `{kind, why, …}`, with what it found:

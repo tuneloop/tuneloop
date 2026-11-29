@@ -960,6 +960,7 @@ fn event_of(
                 agent_id,
                 abandoned: false,
                 model: served.and_then(|s| s.model.clone()),
+                request_id: served.map(|_| placed.request_id.clone()),
                 blocks,
                 usage: served.map(|s| s.usage).unwrap_or_default(),
                 cost_usd: served.and_then(|s| s.cost_usd),
@@ -1327,6 +1328,35 @@ mod tests {
             })
             .nth(n)
             .expect("a user message")
+    }
+
+    #[test]
+    fn a_reply_names_the_request_it_answers() {
+        let asked = json!({"role": "user", "content": "fix the typo"});
+        // A reply the client sends back as history that capture never saw served.
+        let earlier =
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Earlier."}]});
+        let answered =
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Looking."}]});
+        let again = json!({"role": "user", "content": "and the other one"});
+        let turns = vec![
+            turn(
+                0,
+                json!([earlier, asked]),
+                &reply(json!([{"type": "text", "text": "Looking."}])),
+            ),
+            turn(
+                2_000,
+                json!([earlier, asked, answered, again]),
+                &streamed("Done."),
+            ),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+
+        let ids: Vec<_> = (0..3)
+            .map(|n| assistant(&session, n).request_id.as_deref())
+            .collect();
+        assert_eq!(ids, [None, Some("r0"), Some("r2000")]);
     }
 
     #[test]
@@ -2780,6 +2810,7 @@ mod tests {
                 agent_id: None,
                 abandoned: false,
                 model: None,
+                request_id: None,
                 blocks: vec![ContentBlock::Text { text: text.into() }],
                 usage: TokenUsage::default(),
                 cost_usd: None,

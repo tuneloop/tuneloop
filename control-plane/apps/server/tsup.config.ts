@@ -11,7 +11,13 @@ export default defineConfig([
     external: ['argon2', 'pg'],
     // The workspace packages are TypeScript sources with no build step of their
     // own, so they have to be pulled in rather than resolved at runtime.
-    noExternal: ['@tuneloop/cp-store', '@tuneloop/cp-config', '@tuneloop/cp-import', '@tuneloop/cp-import-client'],
+    noExternal: [
+      '@tuneloop/cp-store',
+      '@tuneloop/cp-config',
+      '@tuneloop/cp-import',
+      '@tuneloop/cp-import-client',
+      '@tuneloop/cp-analysis',
+    ],
     clean: false,
     sourcemap: true,
     // tsup strips `node:` by default, and `node:sqlite` (the import's OpenCode

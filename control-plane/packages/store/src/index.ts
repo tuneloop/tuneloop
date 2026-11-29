@@ -1,3 +1,4 @@
+export * from './artifacts'
 export * from './auth'
 export * from './config-import'
 export * from './config-restore'

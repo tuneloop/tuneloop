@@ -6,6 +6,10 @@
  * session the viewer may not open is a 404, exactly as one that does not
  * exist, so a member cannot learn which sessions a colleague has by trying
  * ids -- the member and key routes answer the same way.
+ *
+ * The Artifacts tab's "Sessions →" is this list filtered to one artifact
+ * (`artifact_id`), inside the same visibility: a member drilling into a PR
+ * sees only their own sessions on it.
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
@@ -14,6 +18,7 @@ import {
   fileChanges,
   listSessions,
   loadSession,
+  sessionArtifacts,
   viewOf,
   type DB,
   type Viewer,
@@ -43,6 +48,10 @@ const listSchema = z
     imported: z.enum(['0', '1']).optional(),
     /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
     synthetic: z.enum(['0', '1']).optional(),
+    /** The Artifacts tab's "Sessions →": the sessions with blocks charged to this artifact, by its id. */
+    artifact_id: z.string().min(1).max(512).optional(),
+    /** `1`: with `artifact_id`, to it or anything under it in the ticket tree. */
+    artifact_subtree: z.enum(['0', '1']).optional(),
     limit: z.coerce.number().int().min(1).max(200).default(50),
     beforeAt: z.string().datetime({ offset: true }).optional(),
     beforeId: z.string().max(512).optional(),
@@ -65,6 +74,8 @@ const listSchema = z
       runnable: q.runnable === '1',
       imported: q.imported === '1',
       synthetic: q.synthetic === '1',
+      artifactId: q.artifact_id,
+      artifactSubtree: q.artifact_subtree === '1',
       limit: q.limit,
       before: q.beforeAt && q.beforeId ? { startedAt: new Date(q.beforeAt), id: q.beforeId } : undefined,
     }
@@ -103,6 +114,8 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
       runnable: query.runnable,
       imported: query.imported,
       synthetic: query.synthetic,
+      artifactId: query.artifactId,
+      artifactSubtree: query.artifactSubtree,
       limit: query.limit,
       before: query.before,
     })
@@ -116,9 +129,15 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
   })
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
-    const loaded = await openable(policyViewer(request), request.params.id)
+    const viewer = policyViewer(request)
+    const loaded = await openable(viewer, request.params.id)
     if (!loaded) return reply.code(404).send({ error: 'no such session' })
-    return reply.send({ session: loaded.summary, ...viewOf(loaded.doc) })
+    return reply.send({
+      session: loaded.summary,
+      ...viewOf(loaded.doc),
+      // Its PRs and tickets, for the drawer's chips.
+      artifacts: await sessionArtifacts(deps.db, viewer.orgId, loaded.summary.id),
+    })
   })
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id/files', async (request, reply) => {

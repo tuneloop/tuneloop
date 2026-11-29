@@ -52,7 +52,15 @@ export type SessionEvent =
       /** The captured request that first carried it (`requests.id`): the gateway's own. */
       requestId?: string
     })
-  | (BaseEvent & { kind: 'assistant'; model?: string; blocks: ContentBlock[]; usage: TokenUsage; costUsd?: number })
+  | (BaseEvent & {
+      kind: 'assistant'
+      model?: string
+      blocks: ContentBlock[]
+      usage: TokenUsage
+      costUsd?: number
+      /** The captured request this replies to (`requests.id`); absent on a reply capture never saw served, and on documents rebuilt before parse version 9. */
+      requestId?: string
+    })
   | (BaseEvent & { kind: 'system'; subtype?: string; text?: string })
 
 export type CanonicalAction =
@@ -400,9 +408,10 @@ const SYNTHETIC_USER_RE =
 /**
  * Whether one of a user message's text blocks is the developer's. Each is
  * judged on its own: Claude Code sends its own blocks (a command's echo, a
- * caveat) in one message with what was typed.
+ * caveat) in one message with what was typed. The analysis loop's blocks open
+ * at the same messages (`packages/analysis`, `isRealUserEvent`).
  */
-function hasPrompt(ev: Extract<SessionEvent, { kind: 'user' }>): boolean {
+export function hasPrompt(ev: Extract<SessionEvent, { kind: 'user' }>): boolean {
   const texts = ev.blocks.flatMap((b) => (b.type === 'text' ? [b.text] : []))
   return (texts.length ? texts : [ev.text])
     .map((t) => t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim())

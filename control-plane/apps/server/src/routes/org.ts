@@ -10,6 +10,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import {
   canManageOrg,
+  commitIdentityOf,
   deleteUserAuthSessions,
   createAuthSession,
   findOrg,
@@ -17,7 +18,9 @@ import {
   hashPassword,
   MAX_PASSWORD,
   MIN_PASSWORD,
+  parseCommitIdentity,
   renameOrg,
+  setCommitIdentity,
   setName,
   setPassword,
   tooLongToHash,
@@ -34,6 +37,7 @@ export interface OrgDeps {
 }
 
 const NameBody = z.object({ name: z.string().trim().min(1, 'a name is required').max(120) })
+const CommitIdentityBody = z.object({ commitIdentity: z.string().max(400).nullable() })
 const PasswordBody = z.object({
   currentPassword: z.string(),
   newPassword: z
@@ -79,6 +83,29 @@ export function registerOrgRoutes(app: FastifyInstance, deps: OrgDeps): void {
     if (!body) return
     await setName(deps.db, viewer.orgId, viewer.id, body.name)
     return reply.send({ ok: true })
+  })
+
+  /**
+   * The identity you commit under (docs/artifacts.md §6): an email or a GitHub
+   * username, matched to the commits of pull requests in place of your sign-in
+   * email. Your own only: there is no route that takes another person's id, and
+   * owners and admins don't set it for anyone else for now.
+   */
+  app.get('/api/account/commit-identity', async (request, reply) => {
+    const viewer = viewerOf(request)
+    return reply.send({ commitIdentity: await commitIdentityOf(deps.db, viewer.orgId, viewer.id) })
+  })
+
+  app.post('/api/account/commit-identity', async (request, reply) => {
+    const viewer = viewerOf(request)
+    const body = parseOr400(CommitIdentityBody, request.body, reply)
+    if (!body) return
+    const parsed = parseCommitIdentity(body.commitIdentity)
+    if ('error' in parsed) {
+      return reply.code(400).send({ error: parsed.error, fields: [{ path: 'commitIdentity', message: parsed.error }] })
+    }
+    await setCommitIdentity(deps.db, viewer.orgId, viewer.id, parsed.value)
+    return reply.send({ commitIdentity: parsed.value })
   })
 
   /**
