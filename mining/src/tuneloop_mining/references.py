@@ -6,6 +6,10 @@ The reference is the one a study's prep makes (`study/prep.py`'s `reference`), a
 calls are classified, no draft or decision list is made, so no mining model is asked. The orchestration is
 `worker.reference_one`, beside `prep_one`, since it needs the worker's mirrors and sandbox provider.
 
+Made only for an organization with its GitHub App installed: content match, which reads them, needs the App's pull
+requests, and without it a reference would spend a sandbox (in local onboarding, often the laptop's only one) for
+nothing but a study's prep, which makes its own.
+
 Claimed with a lease, as every sandbox's work is, but only on capacity a study isn't waiting for: while the
 organization runs fewer sandboxes than its cap (`db._SANDBOXES`, which counts running references too) and none of its
 studies has a prep, a run or a comparison waiting for one (`study.db.WAITING`). Newest session first. The lease is
@@ -87,6 +91,9 @@ next as (
        and s.content_hash is not null
        and s.started_at > now() - make_interval(days => %(days)s)
        and coalesce(s.n_tool_calls, 0) > 0
+       -- Content match is what reads a reference, and it needs the App's pull requests: an organization without
+       -- it installed gets none. Its sessions are made once it is (they have no row, so they are due).
+       and exists (select 1 from org_github g where g.org_id = s.org_id and g.installation_id is not null)
        and (r.session_id is null
             or r.content_hash is distinct from s.content_hash
             or r.version < %(version)s

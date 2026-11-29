@@ -52,6 +52,7 @@ import {
 } from '@/lib/ticket-table'
 import { readWin, windowRange, type TimeWindow, type Win } from '@/lib/time-window'
 import { navigate } from '@/router'
+import { Button } from '@/components/ui/button'
 import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
 
@@ -135,6 +136,8 @@ export function Artifacts() {
   const isMember = me?.user.role === 'member'
   const [view, setView] = useState<View>(readView)
   const [rows, setRows] = useState<ArtifactRow[] | null>(null)
+  // Whether the organization's GitHub App is installed: without it the PRs view is empty, and says why.
+  const [githubConnected, setGithubConnected] = useState<boolean | null>(null)
   const [summary, setSummary] = useState<ArtifactSummary | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
@@ -151,6 +154,7 @@ export function Artifacts() {
       .then(([list, head]) => {
         if (!live) return
         setRows(list.artifacts)
+        setGithubConnected(list.githubConnected)
         setSummary(head)
       })
       .catch((err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
@@ -225,6 +229,8 @@ export function Artifacts() {
               dir={view.dir}
               onSort={sortBy}
               windowed={windowed}
+              githubConnected={githubConnected}
+              canConnect={!isMember}
             />
           ) : (
             <TicketTable
@@ -338,7 +344,17 @@ function SessionsButton({ onClick }: { onClick: () => void }) {
 
 // ---- Pull requests ------------------------------------------------------------
 
-function PrTable({ rows, q, onSearch, sort, dir, onSort, windowed }: TableProps) {
+function PrTable({
+  rows,
+  q,
+  onSearch,
+  sort,
+  dir,
+  onSort,
+  windowed,
+  githubConnected,
+  canConnect,
+}: TableProps & { githubConnected: boolean | null; canConnect: boolean }) {
   const shown = useMemo(
     () =>
       prSort(
@@ -348,6 +364,22 @@ function PrTable({ rows, q, onSearch, sort, dir, onSort, windowed }: TableProps)
       ),
     [rows, q, sort, dir],
   )
+  if (!rows.length && githubConnected === false) {
+    // Pull requests come from GitHub: without the App there are none to show, however many sessions made them.
+    return canConnect ? (
+      <div className="flex flex-col items-center gap-3 py-6 text-center text-sm text-muted-fg">
+        <p>
+          Connect GitHub in Settings to see the pull requests your sessions opened, merged and reviewed, and what each
+          one cost.
+        </p>
+        <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
+          Connect GitHub
+        </Button>
+      </div>
+    ) : (
+      <Empty>Pull requests show here once an owner or admin connects GitHub in Settings.</Empty>
+    )
+  }
   if (!rows.length) {
     return (
       <Empty>

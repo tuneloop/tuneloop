@@ -866,7 +866,7 @@ function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string 
 
 export const artifacts = {
   list: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
-    api.get<{ artifacts: ArtifactRow[] }>(`/api/artifacts?${artifactQuery(kind, window)}`),
+    api.get<{ artifacts: ArtifactRow[]; githubConnected: boolean }>(`/api/artifacts?${artifactQuery(kind, window)}`),
   summary: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
     api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window)}`),
 }

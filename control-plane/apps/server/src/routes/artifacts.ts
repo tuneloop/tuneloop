@@ -14,7 +14,14 @@
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { artifactList, artifactScope, costPerArtifact, type DB, type Viewer } from '@tuneloop/cp-store'
+import {
+  artifactList,
+  artifactScope,
+  costPerArtifact,
+  githubConnection,
+  type DB,
+  type Viewer,
+} from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 
@@ -55,7 +62,10 @@ export function registerArtifactRoutes(app: FastifyInstance, deps: ArtifactDeps)
       to: query.to,
       scope: artifactScope(viewer),
     })
-    return reply.send({ artifacts })
+    // Without the App installed there are no PR records, and every PR is in a repo it doesn't reach, so the PRs view
+    // is empty: the page says why.
+    const github = await githubConnection(deps.db, viewer.orgId)
+    return reply.send({ artifacts, githubConnected: github?.installed ?? false })
   })
 
   app.get('/api/artifacts/summary', async (request, reply) => {

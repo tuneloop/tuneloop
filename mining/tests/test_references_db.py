@@ -12,6 +12,22 @@ from tuneloop_mining.study import db as study_db
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 
+def installed(c, org_id="o1"):
+    """The organization's GitHub App, installed: a reference is made only where content match can read it."""
+    c.execute(
+        "insert into org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, "
+        "client_secret, installation_id, installed_at, created_by) values (%s, 1, 'a', 'c', 'acme', 'Organization', "
+        "'{}', '{}', 9, now() - interval '1 day', 'u') on conflict (org_id) do nothing",
+        (org_id,),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _github_installed(conn):  # noqa: F811
+    for org_id in ("o1", "o2"):
+        installed(conn, org_id)
+
+
 def rebuilt(c, id, days=1, content="h1", synthetic=None, calls=3, org_id="o1"):
     """A session the gateway rebuilt (`content_hash`), started `days` ago, with `calls` tool calls."""
     c.execute(
@@ -98,16 +114,29 @@ def test_a_skipped_session_is_tried_again_once_its_organization_can_reach_more(c
     if then == "its sandbox setup saved":
         conn.execute(f"update org_sandbox set updated_at = {later}")
     elif then == "its GitHub App installed":
-        conn.execute(
-            "insert into org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, "
-            f"client_secret, installation_id, installed_at, created_by) values ('o1', 1, 'a', 'c', 'acme', "
-            f"'Organization', '{{}}', '{{}}', 9, {later}, 'u')"
-        )
+        conn.execute(f"update org_github set installed_at = {later}")
     else:
         conn.execute(
             "insert into repo_bundles (org_id, id, user_id, key_id, machine_id, repo, refs, taken_at) "
             f"values ('o1', 'b1', 'u', 'k', 'm', 'acme/router', '{{}}', {later})"
         )
+    assert claimed(conn) == ("s1", 1)
+
+
+def test_no_reference_is_made_for_an_organization_without_its_github_app(conn):  # noqa: F811
+    """Content match is what reads references, and it needs the App's pull requests: with none, a reference would
+    spend a sandbox (often the laptop's only one, in local onboarding) on nothing but a study that happened to pick
+    the same session, which makes its own. Its sessions are made once the App is installed, back 30 days."""
+    org(conn)
+    conn.execute("delete from org_github")
+    rebuilt(conn, "s1")
+    assert claimed(conn) is None
+    conn.execute(
+        "insert into org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, "
+        "client_secret, created_by) values ('o1', 1, 'a', 'c', 'acme', 'Organization', '{}', '{}', 'u')"
+    )
+    assert claimed(conn) is None, "registered, not yet installed"
+    conn.execute("update org_github set installation_id = 9, installed_at = now()")
     assert claimed(conn) == ("s1", 1)
 
 

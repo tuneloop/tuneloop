@@ -136,7 +136,11 @@ All made on 2026-11-28.
 
 ### References
 
-- **Every session gets a reference,** not only one a study keeps.
+- **Every session gets a reference,** not only one a study keeps, once the
+  organization has its GitHub App installed. Content match, which reads
+  references, needs the App's pull requests; without it a reference would
+  spend a sandbox (in local onboarding, often the laptop's only one) for
+  nothing but a study's prep, which makes its own (2026-11-29).
   - Filtering on edit-tool calls would miss sessions that edited only
     through the shell.
   - The only sessions skipped are those with no shell, program or edit call
@@ -439,6 +443,9 @@ from `artifactList` and `costPerArtifact`.
     every level.
 - **The session drawer** shows its PRs and tickets as chips, without
   enterprise's add and remove buttons.
+- **Without the GitHub App** the PRs view is empty, since every PR is in a
+  repo it doesn't reach, and it says so: owners and admins are offered
+  "Connect GitHub", members told an owner or admin can.
 - **Scoping is §2's** "who sees what".
 - **The UI wording is agreed as a table** before the PR that adds the tab.
 

@@ -23,6 +23,22 @@ from tuneloop_mining.study import prep
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
 
+def installed(c, org_id="o1"):
+    """The organization's GitHub App, installed: a reference is made only where content match can read it."""
+    c.execute(
+        "insert into org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, "
+        "client_secret, installation_id, installed_at, created_by) values (%s, 1, 'a', 'c', 'acme', 'Organization', "
+        "'{}', '{}', 9, now() - interval '1 day', 'u') on conflict (org_id) do nothing",
+        (org_id,),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _github_installed(conn):  # noqa: F811
+    for org_id in ("o1", "o2"):
+        installed(conn, org_id)
+
+
 def h(text):
     return line_hash(normalize(text))
 

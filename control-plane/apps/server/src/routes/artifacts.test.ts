@@ -83,6 +83,13 @@ async function pr(orgId: string, number: number, title: string) {
     `INSERT INTO github_repos (org_id, repo_owner, repo_name) VALUES ($1, 'o', 'r') ON CONFLICT DO NOTHING`,
     [orgId],
   )
+  // A repo the App reaches comes with the App, installed.
+  await h.db.run(
+    `INSERT INTO org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, client_secret,
+                             installation_id, installed_at, created_by)
+     VALUES ($1, 1, 'a', 'c', 'o', 'Organization', '{}', '{}', 9, now(), 'u') ON CONFLICT DO NOTHING`,
+    [orgId],
+  )
   return id
 }
 
@@ -203,6 +210,23 @@ describe('the PRs view', () => {
     expect(
       (await get(owner, '/api/artifacts?kind=pr&from=2026-06-02T00:00:00.000Z&to=2026-06-01T00:00:00.000Z')).status,
     ).toBe(400)
+  })
+})
+
+// The PRs view is empty without the App: its PR records come from GitHub, and a PR in a repo it doesn't reach is
+// hidden. The list says whether the App is there, so the page can say why it's empty.
+describe('without the GitHub App', () => {
+  it('says the App is installed, and says so per organization', async () => {
+    expect((await get(owner, '/api/artifacts?kind=pr')).body.githubConnected).toBe(true)
+    const none = await signup(h.app, { email: 'owner@no-github.test', orgName: 'No GitHub Co' })
+    expect((await get(none, '/api/artifacts?kind=pr')).body).toEqual({ artifacts: [], githubConnected: false })
+    await h.db.run(
+      `INSERT INTO org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, client_secret,
+                               created_by)
+       VALUES ($1, 2, 'b', 'c', 'acme', 'Organization', '{}', '{}', 'u')`,
+      [none.orgId],
+    )
+    expect((await get(none, '/api/artifacts?kind=pr')).body.githubConnected).toBe(false)
   })
 })
 
