@@ -17,8 +17,19 @@ these changes from the plan as first written:
 - **The polls claim organizations as rows** (`github_polls`;
   `org_jira.claimed_at`), so two control planes never poll one site at once.
 - **Step 1 was measured from prod's existing references** rather than by
-  making new ones (§12). Step 8, parity, waits on copying the overlapping
-  sessions' documents, which needs the user to run it.
+  making new ones (§12).
+- **Step 8, parity (2026-11-29), for tool-call PR links:**
+  - 66 sessions are in both the enterprise prod dump and prod capture. For
+    those, the analysis loop's links were set against enterprise's
+    `outcomes-git` links.
+  - 22 agree, and the analysis loop has none that enterprise lacks.
+  - Enterprise has 17 more. All come from sessions that began in July to
+    September: capture began on 2026-09-21, and what it holds of each is a
+    later resumption under the same session id, so the `gh pr create` was
+    never captured. One captured create had been refused by the harness, so
+    no PR came of it.
+  - Content match was not compared: that needs references for those sessions.
+  - The dump also holds 96 links from a `demo-boost` producer, left out.
 
 Paths below that start `packages/` or `apps/` are in
 `~/projects/tuneloop-enterprise`.
