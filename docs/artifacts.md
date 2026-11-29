@@ -32,7 +32,8 @@ these changes from the plan as first written:
   - The dump also holds 96 links from a `demo-boost` producer, left out.
 
 Paths below that start `packages/` or `apps/` are in
-`~/projects/tuneloop-enterprise`.
+`~/projects/tuneloop-enterprise`. How an organization connects GitHub and Jira
+is in [deploy/INTEGRATIONS.md](../deploy/INTEGRATIONS.md).
 
 ## 1. What this is
 

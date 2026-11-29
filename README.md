@@ -237,6 +237,10 @@ organization either — `orgs_serving` counts every organization in the database
 
 #### Optional
 
+- **GitHub and Jira** — for the Artifacts tab (pull requests, tickets and what
+  they cost) and Session Replay's repo history:
+  [deploy/INTEGRATIONS.md](deploy/INTEGRATIONS.md).
+
 - **Classifier worker** — fills `task_type` on captured turns, one worker per
   organization: `cargo run -p tuneloop-cli -- classify` (`--once` for a single
   batch).
