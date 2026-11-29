@@ -359,6 +359,15 @@ export async function applyTicketSnapshot(
     if (issue.updatedAt) details.source_updated_at = issue.updatedAt
 
     const parentKey = typeof issue.details.parent_key === 'string' ? issue.details.parent_key : null
+    // The issue's own read is the authority on its parent (every read asks for
+    // the `parent` field): with none, it has left its epic, and the parent the
+    // merge above would carry over from the last read goes, so its spend stops
+    // rolling up there. Enterprise's merge kept the old one.
+    if (!parentKey) {
+      delete details.parent_key
+      delete details.parent_issuetype
+      delete details.parent_summary
+    }
     const parentId = parentKey && parentKey !== key ? ticketId(parentKey) : null
     const points = typeof issue.details.story_points === 'number' ? issue.details.story_points : null
 
@@ -373,7 +382,7 @@ export async function applyTicketSnapshot(
               complexity_basis = COALESCE($8::text, complexity_basis),
               created_at = COALESCE($9::timestamptz, created_at),
               ident = COALESCE($10::text, ident),
-              parent_artifact_id = COALESCE($11::text, parent_artifact_id),
+              parent_artifact_id = $11::text,
               external_id = COALESCE($12::text, external_id),
               source = 'jira',
               details = $13,

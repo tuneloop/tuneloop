@@ -326,6 +326,24 @@ describe('a ticket already read', () => {
     expect(await ticket('AL-1')).toMatchObject({ status: 'done' })
   })
 
+  // Jira's own issue is the authority on its parent: one taken out of its epic leaves it, and its spend stops rolling
+  // up there.
+  it('leaves its old parent when Jira says it has none', async () => {
+    const jira = fakeJira()
+    jira.issues.set('AL-5', { parent: 'AL-1', updated: minutesAgo(90) })
+    jira.issues.set('AL-1', { type: 'Epic', updated: minutesAgo(90) })
+    await linked(ORG, 'AL-5')
+    await poll(jira)
+    expect(await ticket('AL-5')).toMatchObject({ parent_artifact_id: 'jira:AL-1' })
+
+    jira.issues.set('AL-5', { updated: minutesAgo(0) })
+    await later()
+    await poll(jira)
+    const now = (await ticket('AL-5'))!
+    expect(now.parent_artifact_id).toBeNull()
+    expect(now.details).not.toHaveProperty('parent_key')
+  })
+
   it('never takes an older snapshot over a newer one', async () => {
     const jira = fakeJira()
     jira.issues.set('AL-1', { category: 'indeterminate', updated: minutesAgo(5) })
