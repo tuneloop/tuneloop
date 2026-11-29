@@ -129,6 +129,52 @@ def test_a_reference_takes_only_a_sandbox_the_organization_has_spare(conn):  # n
     assert claimed(conn) is None, "so the next waits"
 
 
+def test_a_running_reference_gives_way_only_to_a_study_waiting_at_the_cap(conn):  # noqa: F811
+    """A reference holds its sandbox until it is done: one a study now waits for is what gives way, so a study waits
+    at most a renewal for the sandbox. Below the cap, the study's prep takes a spare one, and nothing gives way."""
+    ready(conn, cap=1, settings={**SETTINGS, "parallel": 1})  # s-1 kept: its prep is queued
+    assert not references.gives_way(conn, "o1", VERSION), "no reference running"
+    conn.execute(
+        "insert into session_references (org_id, session_id, version, status, claimed_at, attempts) "
+        "values ('o1', 's1', 1, 'running', now(), 1)"
+    )
+    assert references.gives_way(conn, "o1", VERSION), "it holds the only sandbox the prep waits for"
+    conn.execute("update org_sandbox set max_sandboxes = 2")
+    assert not references.gives_way(conn, "o1", VERSION), "the prep has a sandbox to spare"
+    conn.execute("update org_sandbox set max_sandboxes = 1")
+    prep_done(conn, "o1", "s-1")
+    conn.execute("update study_runs set status = 'ok'")
+    assert not references.gives_way(conn, "o1", VERSION), "nothing of the study waits"
+
+
+@pytest.mark.parametrize("table", ["sandbox_recipes", "recipe_requests"])
+def test_on_docker_no_reference_starts_while_a_repo_image_is_worked_out_or_built(conn, table):  # noqa: F811
+    """Docker's sandboxes and its image builds share one machine, often a laptop: a study's repo image (its recipe
+    worked out, then built) runs outside the cap, so a reference waits for it rather than share the machine. On
+    Modal or Kubernetes the build runs elsewhere, and references go on."""
+    org(conn, cap=4)
+    rebuilt(conn, "s1")
+    if table == "sandbox_recipes":
+        conn.execute(
+            "insert into sandbox_recipes (org_id, repo, version, dockerfile, install, read_at, written_by, provider, "
+            "base_image, status, claimed_at) values ('o1', 'acme/router', 1, 'FROM base:1', 'true', 'c0', 'agent', "
+            "'docker', 'base:1', 'running', now())"
+        )
+    else:
+        conn.execute("insert into recipe_requests (org_id, reason, status) values ('o1', 'study', 'queued')")
+    assert claimed(conn) is None, "on Docker it waits"
+    conn.execute(f"update {table} set created_at = now() - interval '2 hours'")
+    if table == "sandbox_recipes":
+        conn.execute("update sandbox_recipes set claimed_at = now() - interval '2 hours'")
+    assert claimed(conn) is not None, "a build left an hour behind holds nothing up"
+    conn.execute("delete from session_references")
+    conn.execute(f"update {table} set created_at = now()")
+    if table == "sandbox_recipes":
+        conn.execute("update sandbox_recipes set claimed_at = now()")
+    conn.execute("update org_sandbox set provider = 'kubernetes'")
+    assert claimed(conn) is not None, "on a cluster it goes on"
+
+
 def test_a_reference_waits_while_a_study_has_a_prep_a_run_or_a_comparison_waiting_for_a_sandbox(conn):  # noqa: F811
     st = ready(conn, cap=4, settings={**SETTINGS, "parallel": 1})  # s-1 kept: its prep is queued
     rebuilt(conn, "s1")

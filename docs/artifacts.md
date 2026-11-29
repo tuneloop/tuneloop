@@ -148,8 +148,19 @@ All made on 2026-11-28.
   Classifying calls, the draft and the decision list are not needed for a
   patch, so no mining-model calls are made and no mining model need be
   chosen.
-- **References use only idle sandbox capacity.** A study's preps and runs
-  never wait behind them.
+- **References use only idle sandbox capacity, and give way to studies.**
+  - A reference starts only while the organization has a sandbox to spare
+    and no study is waiting for one.
+  - One already running stops for a study that comes to wait for its
+    sandbox: at its next claim renewal (every minute) its sandbox is closed
+    under the replay, and the claim goes back unspent, to be made later.
+    The session snapshot it was building is let finish, for the study's
+    prep to reuse.
+  - On Docker, no reference starts while a study's repo image is being
+    worked out or built, since those builds share the one machine and run
+    outside the cap.
+  - Added 2026-11-29, so that local onboarding's first study is never held
+    up behind references.
 - **A session without a reference gets tool-call links only.** This covers no
   sandbox provider, a repo the mirror doesn't hold, or a failed prep. An
   edit-tool fallback is added only if such sessions turn out to be many.

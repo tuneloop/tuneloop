@@ -227,6 +227,7 @@ def reference(
     labels: dict[str, str] | None = None,
     others: Others | None = None,
     files: dict[str, str] | None = None,
+    started=None,
 ) -> dict:
     """The session's reference, as its prep keeps it: every call of its main
     thread replayed in order from the session snapshot (`build_plan` with
@@ -257,7 +258,7 @@ def reference(
     if files:
         plan["files"] = dict(files)
     pack = image.needs_pack(start.mirror, plan["needs"], have=have)
-    ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False)
+    ran = snapshot.run(provider, session_ref, plan, pack, labels=labels, task_image=False, started=started)
     ended = max((t for st in plan["task"] if (t := unix_of(st.get("time")))), default=None)
     mirrors: dict[str, Mirror] = {o.repo: o.mirror for o in others.checkouts}
     mirrors[start.repo] = start.mirror

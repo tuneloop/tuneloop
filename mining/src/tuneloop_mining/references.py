@@ -32,6 +32,19 @@ from .study import db as study_db
 REFERENCE_VERSION = 1
 ATTEMPTS = 3
 RENEW_S = 60.0  # how often a running reference's claim is renewed, well inside its lease (`db.LEASE_REFERENCE_S`)
+
+# A study's repo image being worked out (its recipe) or built, queued or under way within the hour: on Docker it shares
+# the one machine with the sandboxes, often a laptop, outside their cap (AL-292), so no reference starts beside it.
+# Elsewhere it runs on Modal or the cluster. A row left an hour behind (a worker that died) holds nothing up.
+_BUILDING_ON_DOCKER = """(o.provider = 'docker' and (
+    exists (select 1 from sandbox_recipes b
+             where b.org_id = o.org_id
+               and ((b.status = 'queued' and b.created_at > now() - interval '1 hour')
+                    or (b.status = 'running' and b.claimed_at > now() - interval '1 hour')))
+ or exists (select 1 from recipe_requests q
+             where q.org_id = o.org_id
+               and ((q.status = 'queued' and q.created_at > now() - interval '1 hour')
+                    or (q.status = 'running' and q.claimed_at > now() - interval '1 hour')))))"""
 DAYS = 30  # how far back a session's start is for it to get a reference (docs/artifacts.md §2)
 
 
@@ -61,6 +74,8 @@ with spare as (
     + db._SANDBOXES
     + """ < o.max_sandboxes and not """
     + study_db.WAITING
+    + """ and not """
+    + _BUILDING_ON_DOCKER
     + """
 ),
 next as (
@@ -126,6 +141,34 @@ def claim(conn, prep_version: int, version: int = REFERENCE_VERSION, cap: int = 
 _MINE = (
     "org_id = %s and session_id = %s and status = 'running' and attempts = %s and content_hash is not distinct from %s"
 )
+
+
+_GIVES_WAY = (
+    """select """
+    + db._SANDBOXES
+    + """ >= o.max_sandboxes and """
+    + study_db.WAITING
+    + """
+  from org_sandbox o cross join lateral (select o.org_id) as d(org_id)
+ where o.org_id = %(org_id)s"""
+)
+
+
+def gives_way(conn, org_id: str, prep_version: int) -> bool:
+    """Whether a running reference of the organization's should stop, to be made later: one of its studies has a
+    prep, a run or a comparison waiting for a sandbox (`study.db.WAITING`), and none is spare, since references,
+    this one among them, hold them all (`db._SANDBOXES`). Asked as the reference renews its claim, so a study waits
+    at most a renewal (`RENEW_S`) for a sandbox a reference holds. Below the cap the study takes a spare one."""
+    row = conn.execute(
+        _GIVES_WAY,
+        {
+            **study_db.waiting_params(prep_version),
+            "org_id": org_id,
+            "lease": db.LEASE_PREP_S,
+            "reference_lease": db.LEASE_REFERENCE_S,
+        },
+    ).fetchone()
+    return bool(row and row[0])
 
 
 def _mine(job: Job) -> tuple:

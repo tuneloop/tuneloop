@@ -105,16 +105,21 @@ def run(
     timeout: int = 3 * 3600,
     labels: dict[str, str] | None = None,
     task_image: bool = True,
+    started=None,
 ) -> dict:
     """Both phases in one sandbox, the snapshot between them. With no
     `task_image` (a whole session, whose image is its session snapshot) there
-    is no snapshot, and `ref` is None."""
+    is no snapshot, and `ref` is None. `started` is handed the sandbox once it
+    runs, so that another thread may close it under the replay: a session's
+    reference giving way to a study (`worker.reference_one`)."""
     t0 = time.time()
     env = {"HOME": plan["user_home"]} if plan.get("user_home") else None
     if task_image:
         labels = {**(labels or {}), KIND: "task-snapshot"}
     box = provider.start(session_ref, network=False, limits=Limits(timeout_s=timeout), labels=labels)
     try:
+        if started is not None:
+            started(box)
         _setup(box)
         if pack:
             box.put("/rerun/needs.pack", pack)

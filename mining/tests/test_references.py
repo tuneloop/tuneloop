@@ -4,6 +4,7 @@ one. Real Postgres and git; a scripted sandbox, and no mining model."""
 
 import gzip
 import json
+import threading
 
 import pytest
 
@@ -15,7 +16,7 @@ from test_worker import KEY_HEX, GitHub, document, mirrors, requested  # noqa: F
 from tuneloop_mining import references, worker
 from tuneloop_mining.blobs import LocalBlobs
 from tuneloop_mining.lines import line_hash, normalize
-from tuneloop_mining.sandbox.base import Recorded, SandboxUnavailable
+from tuneloop_mining.sandbox.base import Exec, Recorded, SandboxUnavailable
 from tuneloop_mining.sealed import ConfigKey
 from tuneloop_mining.study import prep
 
@@ -93,6 +94,51 @@ def kept_lines(conn):  # noqa: F811
         "select repo_owner, repo_name, path, side, line_hash, nth, branch, step, call_id, ts is not null "
         "from session_reference_lines order by side, nth"
     ).fetchall()
+
+
+class Stalled(ScriptedDriver):
+    """A replay whose task runs until its sandbox is closed under it, as a container removed mid-command ends."""
+
+    def __init__(self, phases):
+        super().__init__(phases)
+        self.running, self.gone = threading.Event(), threading.Event()
+
+    def exec(self, command, *, timeout, env=None):
+        if "driver.py" in command and self.plans and self.plans[-1].get("phase") == "task":
+            self.running.set()
+            assert self.gone.wait(10), "the sandbox was never closed"
+            return Exec(137, "", "killed")
+        return super().exec(command, timeout=timeout, env=env)
+
+    def close(self):
+        super().close()
+        self.gone.set()
+
+
+def test_a_running_reference_gives_way_to_a_study_waiting_for_its_sandbox(conn, mirrors, tmp_path, monkeypatch):  # noqa: F811
+    """At a renewal of its claim, a reference a study now waits for (`references.gives_way`) stops its replay, its
+    sandbox closed under it, and hands the claim back unspent: the study waits a renewal, not a whole replay."""
+    root, commit = mirrors
+    a_session(conn, talked(commit))
+    stalled = Stalled(replayed().phases)
+    monkeypatch.setattr(references, "RENEW_S", 0.05)
+    monkeypatch.setattr(references, "gives_way", lambda conn, org_id, prep_version: stalled.running.is_set())
+    line = reference_one(conn, root, tmp_path, replay=stalled)
+    assert worker.WAITING in line and "study" in line, line
+    assert stalled.closed
+    status, attempts = conn.execute("select status, attempts from session_references").fetchone()
+    assert (status, attempts) == ("failed", 0), "handed back, no attempt spent"
+
+
+def test_a_reference_a_study_waits_for_before_its_replay_starts_none(conn, mirrors, tmp_path, monkeypatch):  # noqa: F811
+    """One a study came to wait for while its session snapshot was built gives way before the replay starts."""
+    root, commit = mirrors
+    a_session(conn, talked(commit))
+    replay = replayed()
+    monkeypatch.setattr(references, "gives_way", lambda conn, org_id, prep_version: True)
+    line = reference_one(conn, root, tmp_path, replay=replay)
+    assert worker.WAITING in line and "study" in line, line
+    assert replay.plans == [], "no replay"
 
 
 def test_a_sessions_reference_is_its_snapshot_and_replay_with_each_line_on_the_call_that_wrote_it(

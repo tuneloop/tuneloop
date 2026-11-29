@@ -364,7 +364,7 @@ def snapshot_key(conn, org_id: str, setup: db.Setup, settings: Settings, p: Plac
     return base, scripts, tips, _session_key(setup, base, p.start, tips, p.elsewhere.checkouts, p.started, scripts)
 
 
-def make_reference(p: Placed, snap, provider, ref: str, tips: dict, blobs: Blobs, org_id: str) -> dict:
+def make_reference(p: Placed, snap, provider, ref: str, tips: dict, blobs: Blobs, org_id: str, started=None) -> dict:
     """The session's reference (`study_prep.reference`), its lines (`lines`) beside it, replayed from the session
     snapshot `ref`. The gitignored files the session read whole are laid in first (AL-235), from its own reads
     (`draft.start_reads`), so a reference made without a draft starts as one made with it."""
@@ -383,7 +383,12 @@ def make_reference(p: Placed, snap, provider, ref: str, tips: dict, blobs: Blobs
         labels={"tuneloop.dev/org": org_id},
         others=p.elsewhere,
         files=files,
+        started=started,
     )
+
+
+# Why a reference was handed back to give way to a study.
+GAVE_WAY = "a study is waiting for its sandbox"
 
 
 def reference_one(
@@ -414,9 +419,23 @@ def reference_one(
         references.release(conn, job, why)
         return f"{name}{WAITING}{why})"
 
+    # The replay's sandbox, once it runs, and whether a study came to wait for it: then the sandbox is closed under
+    # the replay, which stops, and the claim goes back unspent, to be made later (`references.gives_way`).
+    held: dict = {}
+    gave_way = threading.Event()
+
+    def started(box) -> None:
+        held["box"] = box
+        if gave_way.is_set():  # it came to wait as this one started
+            box.close()
+
     def renew() -> None:
         try:
             references.renew(conn, job)
+            if not gave_way.is_set() and references.gives_way(conn, job.org_id, study_prep.VERSION):
+                gave_way.set()
+                if (box := held.get("box")) is not None:
+                    box.close()
         except Exception as e:  # the next renewal tries again, well inside the lease
             print(f"{name}: claim not renewed: {type(e).__name__}: {e}"[:300], flush=True)
 
@@ -452,7 +471,15 @@ def reference_one(
             if made == "failed":
                 return fail(f"its session's snapshot could not be made: {'; '.join(ref)}")
             snap = study_prep.snapshot_of(p.doc, session_key, p.start.repo, p.start.path, p.elsewhere.checkouts)
-            made_ref = make_reference(p, snap, provider, ref, tips, blobs, job.org_id)
+            # A study came to wait for the sandbox while the snapshot was made: the snapshot stays, for its prep.
+            if gave_way.is_set() or references.gives_way(conn, job.org_id, study_prep.VERSION):
+                return wait(GAVE_WAY)
+            try:
+                made_ref = make_reference(p, snap, provider, ref, tips, blobs, job.org_id, started=started)
+            except Exception:
+                if gave_way.is_set():  # its sandbox closed under it, for a study
+                    return wait(GAVE_WAY)
+                raise
         except snapshot.RunError as e:
             return fail(f"its replay did not finish: {e}")
         except SpanError as e:  # its plan can't be replayed: so it stays until the session changes
