@@ -47,8 +47,9 @@ is in [deploy/INTEGRATIONS.md](../deploy/INTEGRATIONS.md).
 - Every session is linked to the PRs and Jira tickets it worked on. Each PR
   and ticket is charged with the spend of the blocks of sessions that
   produced it.
-- The Artifacts tab lists PRs and tickets with their sessions and cost, and
-  the headline numbers: cost per merged PR, and cost per done ticket.
+- The Artifacts tab lists PRs and tickets with their sessions and cost. The
+  headline numbers, cost per merged PR and cost per done ticket, are computed
+  (`/api/artifacts/summary`) for a metrics view of their own, to come.
 - **Ported from enterprise:**
   - its block partition (`packages/core/src/core/blocks.ts`);
   - its PR links from tool calls (`processors/github-pr.ts`,
@@ -466,7 +467,10 @@ from `artifactList` and `costPerArtifact`.
     points and created;
   - tickets not measured hidden by default, with a toggle;
   - drill-in over the subtree.
-- **The headline numbers, for the chosen window:**
+- **The tab lists the last 14 days by default** (merged or closed in them);
+  **All** lists open ones too.
+- **The headline numbers, for the chosen window** (taken off the tab on
+  2026-12-01, for a metrics view of their own; the query and route stay):
   - cost per merged PR (`costPerArtifact('pr')`): the merged PRs with a
     session link, and the distinct model calls charged to them;
   - cost per done ticket (`costPerArtifact('ticket')`): done tickets at

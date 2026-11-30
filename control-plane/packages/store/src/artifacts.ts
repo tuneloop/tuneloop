@@ -173,7 +173,12 @@ function scopeCostPopulation(scope: ArtifactScope, p: Params, artifactAlias = 'a
  * wrote a link; here a ticket's charges come from its PRs through the view
  * and write none, so a member's money on a ticket is reached only this way.
  */
-function artifactReach(scope: ArtifactScope, p: Params, artifactAlias = 'a'): string {
+function artifactReach(
+  scope: ArtifactScope,
+  p: Params,
+  artifactAlias = 'a',
+  resolved = 'block_artifacts_resolved',
+): string {
   if (!scope.userId) return NO_CONSTRAINT
   const user = p.bind(scope.userId)
   const mine = (alias: string) =>
@@ -182,7 +187,7 @@ function artifactReach(scope: ArtifactScope, p: Params, artifactAlias = 'a'): st
   return `(EXISTS (SELECT 1 FROM session_artifacts sau ${mine('sau')}
                     WHERE sau.org_id = ${artifactAlias}.org_id AND sau.artifact_id = ${artifactAlias}.id
                       AND ku.user_id = ${user})
-           OR EXISTS (SELECT 1 FROM block_artifacts_resolved bau ${mine('bau')}
+           OR EXISTS (SELECT 1 FROM ${resolved} bau ${mine('bau')}
                        WHERE bau.org_id = ${artifactAlias}.org_id AND bau.artifact_id = ${artifactAlias}.id
                          AND ku.user_id = ${user}))`
 }
@@ -195,10 +200,10 @@ function artifactReach(scope: ArtifactScope, p: Params, artifactAlias = 'a'): st
  * ticket tree lists; it moves no money and no count, so the headline keeps
  * `artifactReach`.
  */
-function withSubtreeReach(scope: ArtifactScope, p: Params, artifactAlias: string): string {
-  const own = artifactReach(scope, p, artifactAlias)
+function withSubtreeReach(scope: ArtifactScope, p: Params, artifactAlias: string, resolved?: string): string {
+  const own = artifactReach(scope, p, artifactAlias, resolved)
   if (own === NO_CONSTRAINT) return own
-  const inner = artifactReach(scope, p, 'd')
+  const inner = artifactReach(scope, p, 'd', resolved)
   return `((${own}) OR EXISTS (
             SELECT 1 FROM artifacts d
              WHERE d.org_id = ${artifactAlias}.org_id
@@ -379,52 +384,70 @@ export async function artifactList(
   const scope = opts.scope ?? ORG_SCOPE
   const p = new Params(orgId)
   const ticketTree = kind === 'ticket'
-  // In the tree, an ancestor of something worked on belongs in the list even
-  // with no sessions of its own, or its whole subtree reparents itself to the
-  // top level. Recursive, because the chain can have two unworked links.
-  const treeParents = ticketTree
-    ? `WITH RECURSIVE tree_parents(id) AS (
+  // Every row's numbers in one pass, not a subquery per row: each read of
+  // `block_artifacts_resolved` evaluates its whole ranking, so a correlated
+  // read per row made the list quadratic (11 s for 200 PRs, 189 s for 120
+  // tickets, on 2026-11-30). `res` is the view read once, `subtree` each
+  // listed row's descendants (itself, for a PR), `charged` the blocks charged
+  // anywhere in that subtree, and `cost` and `work` their sums.
+  const ctes: string[] = [
+    `res AS MATERIALIZED (
+       SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1
+     )`,
+  ]
+  if (ticketTree) {
+    // In the tree, an ancestor of something worked on belongs in the list even
+    // with no sessions of its own, or its whole subtree reparents itself to the
+    // top level. Recursive, because the chain can have two unworked links.
+    ctes.push(`tree_parents(id) AS (
          SELECT c.parent_artifact_id FROM artifacts c
           WHERE c.org_id = $1 AND c.parent_artifact_id IS NOT NULL
             AND EXISTS (SELECT 1 FROM session_artifacts sa WHERE sa.org_id = c.org_id AND sa.artifact_id = c.id)
          UNION
          SELECT p.parent_artifact_id FROM artifacts p JOIN tree_parents t ON t.id = p.id
           WHERE p.org_id = $1 AND p.parent_artifact_id IS NOT NULL
-       )`
-    : ''
-  const ancestorHaving = ticketTree ? `OR a.id IN (SELECT id FROM tree_parents)` : ''
-  // On the tree, a row's numbers are its subtree's: `sessions` counts the
-  // population the drill-in selects, over the same walk the cost sums, so
-  // count, cost and list are one rule. Correlated subqueries, since each needs
-  // its own descent from `a.id` and both must survive GROUP BY.
-  const subtreeIds = subtreeOf('a.org_id', 'a.id')
-  const sessionsExpr = ticketTree
-    ? `(SELECT COUNT(DISTINCT ba2.session_id) FROM block_artifacts_resolved ba2
-         WHERE ba2.org_id = a.org_id AND ba2.artifact_id IN (${subtreeIds}))`
-    : `COUNT(DISTINCT sa.session_id)`
-  const costArtifactIds = ticketTree ? `IN (${subtreeIds})` : `= a.id`
-  // The list admits the population the numbers count: blocks and links come
-  // from different writers, so "charged but not linked" is reachable (a
-  // ticket's charges always are), and absent is worse than present.
-  const workHaving = ticketTree
-    ? `OR EXISTS (SELECT 1 FROM block_artifacts_resolved ba4
-                   WHERE ba4.org_id = a.org_id AND ba4.artifact_id IN (${subtreeIds}))`
-    : ''
-  const scoped = ticketTree ? withSubtreeReach(scope, p, 'a') : artifactReach(scope, p)
+       )`)
+    // On the tree, a row's numbers are its subtree's: `sessions` counts the
+    // population the drill-in selects, over the same walk the cost sums, so
+    // count, cost and list are one rule. A `UNION`, so a parent cycle ends.
+    ctes.push(`subtree(root, id) AS (
+         SELECT t.id, t.id FROM artifacts t WHERE t.org_id = $1 AND t.kind = 'ticket'
+         UNION
+         SELECT st.root, c.id FROM artifacts c JOIN subtree st ON c.parent_artifact_id = st.id WHERE c.org_id = $1
+       )`)
+    ctes.push(`charged AS (
+         SELECT r.org_id, st.root, r.session_id, r.block_idx FROM res r JOIN subtree st ON st.id = r.artifact_id
+       )`)
+  } else {
+    ctes.push(`charged AS (SELECT r.org_id, r.artifact_id AS root, r.session_id, r.block_idx FROM res r)`)
+  }
   // Whose money the cost column sums. Under a scope that paid nothing into a
   // listed row, the SUM is over no rows, NULL, "not measured": the row stays
   // listed and reports no spend of yours, rather than vanishing or claiming $0.
-  const scopedCost = scopeCostPredicate(scope, p)
-  const costScopeFilter = scopedCost === NO_CONSTRAINT ? '' : `AND ${scopedCost}`
+  // Not coalesced: that NULL is what tells "measured as zero" from "never
+  // measured". DISTINCT, so a usage row two blocks of a subtree reach counts once.
+  ctes.push(`cost AS (
+       SELECT d.root, SUM(d.cost_usd) AS cost_usd, bool_or(d.estimated) AS estimated
+         FROM (SELECT DISTINCT ch.root, u.session_id, u.idx, u.cost_usd, u.estimated
+                 FROM charged ch
+                 JOIN block_usage bu ON bu.org_id = ch.org_id AND bu.session_id = ch.session_id
+                                    AND bu.block_idx = ch.block_idx
+                 JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+                WHERE ${scopeCostPredicate(scope, p, 'ch')}) d
+        GROUP BY d.root
+     )`)
+  ctes.push(`work AS (SELECT root, COUNT(DISTINCT session_id) AS sessions FROM charged GROUP BY root)`)
+  const ancestorHaving = ticketTree ? `OR a.id IN (SELECT id FROM tree_parents)` : ''
+  // A ticket's sessions are its subtree's charged sessions; a PR's, its links.
+  const sessionsExpr = ticketTree ? `COALESCE(w.sessions, 0)` : `COUNT(DISTINCT sa.session_id)`
+  // The list admits the population the numbers count: blocks and links come
+  // from different writers, so "charged but not linked" is reachable (a
+  // ticket's charges always are), and absent is worse than present.
+  const workHaving = ticketTree ? `OR w.sessions IS NOT NULL` : ''
+  const scoped = ticketTree ? withSubtreeReach(scope, p, 'a', 'res') : artifactReach(scope, p, 'a', 'res')
   const range = completionWindow(opts, p)
-  const costRows = (select: string) =>
-    `SELECT ${select}
-       FROM block_artifacts_resolved ba
-       JOIN block_usage bu ON bu.org_id = ba.org_id AND bu.session_id = ba.session_id AND bu.block_idx = ba.block_idx
-       JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
-      WHERE ba.org_id = a.org_id AND ba.artifact_id ${costArtifactIds} ${costScopeFilter}`
   const rows = await db.all<ListRow>(
-    `${treeParents}
+    `WITH RECURSIVE ${ctes.join(',\n     ')}
      SELECT a.id, a.kind, a.title, a.ident, a.repo, a.status, a.source, a.details,
             a.external_id AS "externalId", a.created_at AS "createdAt", a.completed_at AS "completedAt",
             a.parent_artifact_id AS "parentId", a.complexity, a.complexity_basis AS "complexityBasis",
@@ -438,10 +461,8 @@ export async function artifactList(
               MAX(CASE WHEN sa.producer = 'pr-attribution' THEN sa.confidence END)
             ) AS "aiPct",
             ${sessionsExpr} AS sessions,
-            -- Not coalesced: SUM over no rows is NULL, and that NULL is what
-            -- tells "measured as zero" from "never measured".
-            (SELECT SUM(cost_usd) FROM (${costRows('DISTINCT u.session_id, u.idx AS uidx, u.cost_usd')}) blk) AS "costUsd",
-            (SELECT bool_or(u.estimated) FROM (${costRows('u.estimated')}) u) AS "costEstimated"
+            c.cost_usd AS "costUsd",
+            c.estimated AS "costEstimated"
        FROM artifacts a
        LEFT JOIN session_artifacts sa ON sa.org_id = a.org_id AND sa.artifact_id = a.id
        LEFT JOIN pull_requests pr ON pr.org_id = a.org_id AND pr.artifact_id = a.id
@@ -450,9 +471,12 @@ export async function artifactList(
        LEFT JOIN pr_attributions pa ON pa.org_id = pr.org_id AND pa.repo_owner = pr.repo_owner
                                    AND pa.repo_name = pr.repo_name AND pa.number = pr.number
                                    AND pa.computed_at IS NOT NULL
+       LEFT JOIN cost c ON c.root = a.id
+       LEFT JOIN work w ON w.root = a.id
       WHERE a.org_id = $1 AND a.kind = ${p.bind(kind)} ${range} AND ${scoped} AND ${reachableRepo('a')}
-      -- The primary key, so every other a.* column is functionally dependent.
-      GROUP BY a.org_id, a.id
+      -- The primary key, so every other a.* column is functionally dependent;
+      -- cost and work have one row per artifact.
+      GROUP BY a.org_id, a.id, c.cost_usd, c.estimated, w.sessions
      HAVING (COUNT(DISTINCT sa.session_id) > 0 OR COALESCE(a.source, '') = 'user' ${ancestorHaving} ${workHaving})
       ORDER BY COALESCE(a.created_at, a.completed_at) DESC NULLS LAST, "costUsd" DESC NULLS LAST, a.id`,
     p.values,

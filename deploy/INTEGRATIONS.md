@@ -129,8 +129,7 @@ Tickets come from your sessions and pull requests, not from a Jira sync:
 
 Without Jira connected, those tickets show with their key only, and their cost
 where a pull request names them. Connecting Jira gives them their titles,
-statuses, story points, assignees and epics, and gives the Artifacts tab its
-**Cost per closed Jira item**.
+statuses, story points, assignees and epics.
 
 Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.
 
