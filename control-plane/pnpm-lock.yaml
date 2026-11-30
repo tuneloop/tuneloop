@@ -141,6 +141,9 @@ importers:
 
   packages/import:
     dependencies:
+      '@tuneloop/cp-store':
+        specifier: workspace:*
+        version: link:../store
       acorn:
         specifier: ^8.17.0
         version: 8.18.0

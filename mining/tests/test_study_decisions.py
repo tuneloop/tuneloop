@@ -69,6 +69,24 @@ def test_the_conversation_numbers_the_developers_turns_and_keeps_their_answers_a
     ], "from the session's first turn; other tool calls, thinking and subagents' steps are left out"
 
 
+def test_a_background_tasks_event_in_an_imported_transcript_is_no_turn_of_the_developers():
+    # Claude Code's transcript records it as a <task-notification>; on the wire it is a reminder. Nobody typed it.
+    note = '<task-notification>\n<task-id>b1</task-id>\n<summary>Background command "make" completed</summary>\n</task-notification>'
+    session = {"events": [
+        {"kind": "user", "requestId": "r1", "text": "run make in the background"},
+        {"kind": "assistant", "blocks": [{"type": "text", "text": "Started."}]},
+        {"kind": "user", "text": note, "blocks": [{"type": "text", "text": note}]},
+        {"kind": "assistant", "blocks": [{"type": "text", "text": "make passed."}]},
+        {"kind": "user", "requestId": "r2", "text": "ship it"},
+    ], "toolCalls": []}  # fmt: skip
+    assert decisions.conversation(session, "r1").split("\n\n") == [
+        "[turn 1] USER: run make in the background",
+        "AGENT: Started.",
+        "AGENT: make passed.",
+        "[turn 2] USER: ship it",
+    ]
+
+
 def test_a_long_agent_reply_is_cut_in_the_middle_for_the_extraction_and_kept_whole_for_the_grader():
     long = {"events": [{"kind": "user", "requestId": "r1", "text": "go"}, {"kind": "assistant", "blocks": [
         {"type": "text", "text": "a" * 5000 + "THE END"}]}]}  # fmt: skip

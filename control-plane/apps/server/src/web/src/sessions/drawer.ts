@@ -34,6 +34,7 @@ const MARK_LABEL: Record<string, string> = {
   compact_boundary: 'Compacted · what follows continues from a summary',
   history_break: 'History restarted',
   history_gap: 'Earlier history was not captured',
+  background_task: 'Notification',
 }
 
 // ---- Helpers ----------------------------------------------------------------
@@ -670,7 +671,9 @@ export function transcriptBlocks(subagents: SubagentInfo[], badge?: (tool: Trans
             : 'the start'
         return '<div class="tx-mark">Rewound to ' + to + ' · what follows continues from there</div>'
       }
-      return '<div class="tx-mark">' + esc(MARK_LABEL[tt.mark ?? ''] ?? tt.mark ?? '') + '</div>'
+      // A background task's mark says what it reported.
+      const label = MARK_LABEL[tt.mark ?? ''] ?? tt.mark ?? ''
+      return '<div class="tx-mark">' + esc(tt.text ? label + ' · ' + clipLine(tt.text, 200) : label) + '</div>'
     }
     for (const { gi: i, t: tt } of items) {
       const off = Boolean(tt.abandoned)

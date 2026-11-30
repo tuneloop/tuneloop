@@ -59,6 +59,11 @@ describe('the first prompt', () => {
       'why does it say [Request interrupted by user]?',
     )
   })
+
+  it("is never a background task's event, which the transcript records as a <task-notification>", () => {
+    const note = '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>'
+    expect(firstPrompt([said(note), said('fix it')])).toBe('fix it')
+  })
 })
 
 describe('the summary', () => {

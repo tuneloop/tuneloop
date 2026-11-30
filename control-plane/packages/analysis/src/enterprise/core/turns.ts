@@ -9,21 +9,14 @@
  * the wire, which carries no `isMeta`, so the rule is the one the Sessions
  * drawer already uses (`hasPrompt` in `session-doc.ts`): the same expression
  * held to the start of each text block, judged block by block, plus Claude
- * Code's "Tool loaded." and image notes. A prompt typed in one message with a
- * command's echo is still the developer's there, where enterprise's
- * whole-text test would have dropped it.
+ * Code's "Tool loaded.", image notes and background-task events. A prompt
+ * typed in one message with a command's echo is still the developer's there,
+ * where enterprise's whole-text test would have dropped it.
  */
 import { hasPrompt } from '@tuneloop/cp-store/session-doc'
 import type { UserMessage } from './model'
 
-/**
- * Claude Code's background-task event as an imported transcript records it.
- * On the wire it is a bare `<system-reminder>`, which `hasPrompt` already
- * strips (crates/core/src/turn.rs, `BackgroundEvent`).
- */
-const TASK_NOTIFICATION = /^\s*<task-notification>/
-
 /** True when a "user" event is a genuine human prompt (not injected machinery). */
 export function isRealUserEvent(ev: UserMessage): boolean {
-  return hasPrompt(ev) && !TASK_NOTIFICATION.test(ev.text)
+  return hasPrompt(ev)
 }

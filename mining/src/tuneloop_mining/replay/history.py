@@ -22,10 +22,12 @@ from ..session import attachments, strip_reminders, unwrap_mid_turn
 # opens the message: a text-history replay's first message quotes the whole earlier session, slash commands and
 # rejected calls included, and is still the message the cell sent. "Tool loaded." is Claude Code's whole text
 # beside a ToolSearch result; "[Image: original WxH, displayed at WxH. …]" its note beside a Read of an image.
+# A <task-notification> is a background task's event as Claude Code's transcript, so an imported session, records
+# it; the wire carries the same event as a reminder (crates/core/src/turn.rs, `BackgroundEvent`).
 _SYNTHETIC = re.compile(
     r"^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted"
     r"|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$"
-    r"|^\[Image: original \d+x\d+, displayed at \d+x\d+\.",
+    r"|^\[Image: original \d+x\d+, displayed at \d+x\d+\.|^<task-notification>",
     re.I,
 )
 
@@ -131,20 +133,16 @@ def _user_items(e: dict, turn: int, real: bool) -> list[dict]:
                     out.append({"kind": "note", "head": "its output", "text": said, "turn": turn, "clip": True})
             elif e.get("isMeta") and text.startswith("Base directory for this skill:"):
                 out.append({"kind": "note", "head": "skill instructions loaded", "text": text, "turn": turn})
+            elif text.startswith("<task-notification>"):
+                out.append({"kind": "note", "head": "notification", "text": text, "turn": turn, "clip": True})
             continue
         if not real:
             continue
         text = unwrap_mid_turn(text)  # what was typed mid-turn, without Claude Code's sentences
         if text.startswith("This session is being continued from a previous conversation"):
             out.append({"kind": "note", "head": "summary of the earlier conversation", "text": text, "turn": turn})
-        elif text.startswith(("<task-notification>", "<bash-input>", "<bash-stdout>", "<bash-stderr>")):
-            head = (
-                "notification"
-                if text.startswith("<task-notification>")
-                else "the user ran in the shell"
-                if text.startswith("<bash-input>")
-                else "shell output"
-            )
+        elif text.startswith(("<bash-input>", "<bash-stdout>", "<bash-stderr>")):
+            head = "the user ran in the shell" if text.startswith("<bash-input>") else "shell output"
             out.append(
                 {
                     "kind": "note",

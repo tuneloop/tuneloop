@@ -132,7 +132,7 @@ export interface TranscriptTurn {
    */
   thinking?: string
   tools: TranscriptTool[]
-  /** On a `system` turn: where the history was rewound, compacted or broken. */
+  /** On a `system` turn: where the history was rewound, compacted or broken, or a background task reported (`background_task`, its report the text). */
   mark?: string
   /**
    * On a `history_branch` mark: the turn the new branch continues from, as a
@@ -367,10 +367,25 @@ function buildTranscriptCore(session: SessionDoc): {
       if (thoughts.length) turn.thinking = clip(thoughts.join('\n\n'), 20000)
       emit(turn)
     } else if (ev.kind === 'user') {
-      const text = ev.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim()
+      const text = ev.text.replace(REMINDER, ' ').trim()
       if (!text) return
+      const prompt = hasPrompt(ev)
+      const reported = prompt ? null : backgroundTask(text)
+      if (reported !== null) {
+        // Nobody typed it: a mark in its thread, saying what the task reported.
+        turns.push({
+          role: 'system',
+          ts: ev.ts,
+          sidechain: ev.isSidechain,
+          agentId: ev.agentId,
+          text: clip(reported, 2000),
+          tools: [],
+          mark: 'background_task',
+        })
+        return
+      }
       // Only a real prompt is the intent an edit links back to.
-      if (hasPrompt(ev)) lastUserIdx = turns.length
+      if (prompt) lastUserIdx = turns.length
       const turn: TranscriptTurn = {
         role: 'user',
         ts: ev.ts,
@@ -397,25 +412,46 @@ function buildTranscriptCore(session: SessionDoc): {
   }
 }
 
-// Claude Code's own "user" messages: slash-command echoes and output, the
-// local-command caveat, skill preambles, interrupts, refused tools.
-// Enterprise's SYNTHETIC_USER_RE (core/turns.ts), with every marker held to the
-// start: a prompt that quotes one is still the developer's. "Tool loaded." is
-// Claude Code's whole text beside a ToolSearch result.
+const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/gi
+
+// The harness's own "user" messages: Claude Code's slash-command echoes and
+// output, the local-command caveat, skill preambles, interrupts, refused tools;
+// Codex's <environment_context>. Enterprise's SYNTHETIC_USER_RE
+// (core/turns.ts), with every marker held to the start: a prompt that quotes
+// one is still the developer's. "Tool loaded." is Claude Code's whole text
+// beside a ToolSearch result. A <task-notification> is a background task's
+// event as Claude Code's transcript, and so an imported session, records it;
+// the wire carries the same event as a reminder (crates/core/src/turn.rs,
+// `BackgroundEvent`).
 const SYNTHETIC_USER_RE =
-  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\./i
+  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\.|^<task-notification>/i
+
+/**
+ * Whether a text block of a user message is the developer's: something is left
+ * once the harness's reminders are out, and the harness did not write that
+ * either. The one rule every reader of a document judges a prompt by: the
+ * drawer, the analysis loop's blocks (`isRealUserEvent`), and the import's
+ * turns and first prompt (`@tuneloop/cp-import`).
+ */
+export function isPromptText(text: string): boolean {
+  const t = text.replace(REMINDER, ' ').trim()
+  return t !== '' && !SYNTHETIC_USER_RE.test(t)
+}
 
 /**
  * Whether one of a user message's text blocks is the developer's. Each is
  * judged on its own: Claude Code sends its own blocks (a command's echo, a
- * caveat) in one message with what was typed. The analysis loop's blocks open
- * at the same messages (`packages/analysis`, `isRealUserEvent`).
+ * caveat) in one message with what was typed.
  */
 export function hasPrompt(ev: Extract<SessionEvent, { kind: 'user' }>): boolean {
   const texts = ev.blocks.flatMap((b) => (b.type === 'text' ? [b.text] : []))
-  return (texts.length ? texts : [ev.text])
-    .map((t) => t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim())
-    .some((t) => t !== '' && !SYNTHETIC_USER_RE.test(t))
+  return (texts.length ? texts : [ev.text]).some(isPromptText)
+}
+
+/** What a background task's event reported (its `<summary>`, '' without one); null when `text` is not one. */
+function backgroundTask(text: string): string | null {
+  if (!text.startsWith('<task-notification>')) return null
+  return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() ?? ''
 }
 
 /** A tool's output as text, unwrapping a file read's content. */
