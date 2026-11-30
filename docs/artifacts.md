@@ -24,10 +24,17 @@ these changes from the plan as first written:
     `outcomes-git` links.
   - 22 agree, and the analysis loop has none that enterprise lacks.
   - Enterprise has 17 more. All come from sessions that began in July to
-    September: capture began on 2026-09-21, and what it holds of each is a
-    later resumption under the same session id, so the `gh pr create` was
-    never captured. One captured create had been refused by the harness, so
-    no PR came of it.
+    September.
+  - **Corrected 2026-11-30:** what capture holds of those sessions isn't a
+    later resumption, as first written, but enterprise's task replays of
+    them, run through the gateway on 9–22 October under the same ids and not
+    marked synthetic.
+    - A replay re-runs a transcript's calls, so its links match enterprise's
+      only where it reached the same `gh pr create`. The 22 that agree say
+      less about capture than they seemed to.
+    - The same replays make 6 of prod's 196 `created` links point at PRs
+      opened months before, and charge replay spend to them.
+    - 2026-11-04's decision not to mark past replays synthetic stands for now.
   - Content match was not compared: that needs references for those sessions.
   - The dump also holds 96 links from a `demo-boost` producer, left out.
 
