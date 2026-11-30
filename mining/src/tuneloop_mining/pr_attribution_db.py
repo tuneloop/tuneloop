@@ -51,7 +51,7 @@ class PullRequest:
     html_url: str | None = None
     base_ref: str | None = None
     head_sha: str | None = None
-    merge_commit_sha: str | None = None
+    base_sha: str | None = None
     opened_at: datetime | None = None
     merged_at: datetime | None = None
 
@@ -260,7 +260,7 @@ def fail(conn, job: Job, error: str, *, version: int, spend: bool = True, cap: i
 def pull_request(conn, job: Job) -> PullRequest | None:
     row = conn.execute(
         "select org_id, repo_owner, repo_name, number, artifact_id, title, state, author_login, html_url, base_ref, "
-        "head_sha, merge_commit_sha, opened_at, merged_at from pull_requests "
+        "head_sha, base_sha, opened_at, merged_at from pull_requests "
         "where org_id = %s and repo_owner = %s and repo_name = %s and number = %s",
         (job.org_id, job.repo_owner, job.repo_name, job.number),
     ).fetchone()

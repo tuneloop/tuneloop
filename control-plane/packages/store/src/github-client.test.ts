@@ -1,6 +1,6 @@
 /**
  * The GitHub client's pull request reads, against a local stand-in for the
- * API: the version they ask for, and the merge commit they read.
+ * API: the version they ask for, and the base commit they read.
  */
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -19,8 +19,7 @@ const PULL = {
   user: { login: 'octocat' },
   html_url: 'https://github.com/acme/widgets/pull/245',
   head: { ref: 'artifacts', sha: 'h'.repeat(40) },
-  base: { ref: 'main' },
-  merge_commit_sha: 'm'.repeat(40),
+  base: { ref: 'main', sha: 'b'.repeat(40) },
   created_at: '2026-11-28T06:11:30Z',
   updated_at: '2026-11-29T02:20:31Z',
   closed_at: '2026-11-29T02:13:48Z',
@@ -41,15 +40,14 @@ afterAll(async () => {
 })
 
 describe('pull request reads', () => {
-  // GitHub's 2026-03-10 version leaves merge_commit_sha out of a pull request (checked 2026-11-30 with an App's
-  // installation token); content match needs it to know what a merged PR changed.
-  it('ask for the API version that still names a merged PR’s merge commit, and read it', async () => {
+  // Content match diffs a merged PR's head against its merge base with this commit, as enterprise does.
+  it('read a PR’s base commit, under the one API version the client is written against', async () => {
     asked.length = 0
     const github = githubClient(base)
     const [listed] = await github.pullsPage('t', 'acme', 'widgets', 1)
     const one = await github.pull('t', 'acme', 'widgets', 245)
-    expect(listed!.mergeCommitSha).toBe('m'.repeat(40))
-    expect(one!.mergeCommitSha).toBe('m'.repeat(40))
-    expect(asked.map((a) => a.headers['x-github-api-version'])).toEqual(['2022-11-28', '2022-11-28'])
+    expect(listed!.baseSha).toBe('b'.repeat(40))
+    expect(one!.baseSha).toBe('b'.repeat(40))
+    expect(asked.map((a) => a.headers['x-github-api-version'])).toEqual(['2026-03-10', '2026-03-10'])
   })
 })

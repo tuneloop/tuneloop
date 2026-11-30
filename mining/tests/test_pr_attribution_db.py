@@ -111,7 +111,7 @@ def pull(
     *,
     author="octocat",
     head=None,
-    merge=None,
+    base_sha=None,
     merged=MERGED,
     opened=None,
     state="merged",
@@ -122,7 +122,7 @@ def pull(
     through GitHub's web flow, which is no one's. `commits_read` is when the poll read them; None, not yet."""
     c.execute(
         "insert into pull_requests (org_id, repo_owner, repo_name, number, artifact_id, title, state, author_login, "
-        "html_url, head_ref, base_ref, head_sha, merge_commit_sha, opened_at, merged_at, closed_at, commits_read_at) "
+        "html_url, head_ref, base_ref, head_sha, base_sha, opened_at, merged_at, closed_at, commits_read_at) "
         "values ('o1', 'acme', 'widgets', %s, %s, %s, %s, %s, %s, 'feature', 'main', %s, %s, %s, %s, %s, %s)",
         (
             number,
@@ -132,7 +132,7 @@ def pull(
             author,
             f"https://github.com/acme/widgets/pull/{number}",
             head,
-            merge,
+            base_sha,
             opened or (merged or NOW) - timedelta(days=2),
             merged if state == "merged" else None,
             merged if state != "open" else None,
@@ -534,7 +534,7 @@ def test_another_producers_rows_are_never_touched(ledger):
 
 
 def test_the_pr_artifact_is_made_from_its_record_when_a_session_is_credited(ledger):
-    pull(ledger, head="h" * 40, merge="m" * 40)
+    pull(ledger, head="h" * 40, base_sha="b" * 40)
     job = claim(ledger)
     pr = pdb.pull_request(ledger, job)
     assert pdb.save(ledger, job, pr, pa.ATTRIBUTION_VERSION, [], False, [pdb.Share("s1", "u1", 1.0, True, [])])

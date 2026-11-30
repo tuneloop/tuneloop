@@ -218,17 +218,18 @@ class Repo:
 
     def merged(self, base, head, *, number=7, renames=()):
         """A PR from `feature` onto `main`, merged with a merge commit: `base` is main's files, `head` what the PR
-        leaves them as; each (old, new) of `renames` moved first. Returns (head, merge commit)."""
+        leaves them as; each (old, new) of `renames` moved first. Returns (head, base commit): main's tip as the PR
+        merged, which GitHub records as its `base.sha`."""
         self.commit({"README.md": ["widgets"], **base}, MERGED - timedelta(days=3))
         git(self.dir, "checkout", "-q", "-b", "feature")
         for old, new in renames:
             git(self.dir, "mv", old, new)
         tip = self.commit(head, MERGED - timedelta(days=1))
         git(self.dir, "checkout", "-q", "main")
+        onto = git(self.dir, "rev-parse", "HEAD")
         git(self.dir, "merge", "-q", "--no-ff", "-m", "Merge feature", "feature", when=MERGED)
-        merge = git(self.dir, "rev-parse", "HEAD")
         self.publish({number: tip})
-        return tip, merge
+        return tip, onto
 
 
 @pytest.fixture
@@ -270,9 +271,9 @@ def ai(c, number=7):
 
 
 def merged_pr(c, repo, base, head, *, number=7, author="octocat", commits=(("octocat", "octo@acme.com"),), **kw):
-    tip, merge = repo.merged(base, head, number=number, **kw)
-    pull(c, number, author=author, head=tip, merge=merge, commits=commits)
-    return tip, merge
+    tip, onto = repo.merged(base, head, number=number, **kw)
+    pull(c, number, author=author, head=tip, base_sha=onto, commits=commits)
+    return tip, onto
 
 
 @db_test
@@ -376,13 +377,13 @@ def test_base_containment_reads_a_renamed_files_base_under_its_old_name(ledger, 
 
 
 @db_test
-def test_a_pr_with_no_merge_commit_recorded_reads_its_base_branch_and_is_marked_degraded(ledger, repo):
+def test_a_pr_with_no_base_commit_recorded_reads_its_base_branch_as_it_opened_and_is_marked_degraded(ledger, repo):
     user(ledger, "u1", "octo@acme.com")
     session(ledger, "s1", "u1")
     reference(ledger, "s1", FOUR_LINES)
     base = ["const moved = 42"]
     tip, _ = repo.merged({"src/a.ts": base}, {"src/a.ts": [*base, "const moved = 42", *FOUR_LINES]})
-    pull(ledger, head=tip, merge=None)
+    pull(ledger, head=tip, base_sha=None)
     attribute(ledger, repo)
     assert ai(ledger) == {"added_total": 4, "added_ai": 4, "removed_total": 0, "removed_ai": 0, "degraded": True}
 
@@ -398,10 +399,34 @@ def test_a_squash_merge_reads_the_same_lines_as_its_pr(ledger, repo):
     tip = repo.commit({"src/a.ts": FOUR_LINES}, MERGED - timedelta(days=1))
     git(repo.dir, "checkout", "-q", "main")
     repo.commit({"NEWS.md": ["main moved on"]}, MERGED - timedelta(hours=12))
+    onto = git(repo.dir, "rev-parse", "HEAD")
     git(repo.dir, "merge", "-q", "--squash", "feature")
-    squash = repo.commit({}, MERGED, "Squashed")
+    repo.commit({}, MERGED, "Squashed")
     repo.publish({7: tip})
-    pull(ledger, head=tip, merge=squash)
+    pull(ledger, head=tip, base_sha=onto)
+    attribute(ledger, repo)
+    assert ai(ledger) == {"added_total": 4, "added_ai": 4, "removed_total": 0, "removed_ai": 0, "degraded": False}
+
+
+@db_test
+def test_a_branch_that_took_main_in_after_opening_counts_none_of_mains_lines(ledger, repo):
+    """Main gained a file after the PR opened, and the branch merged main in. Diffed from its base commit (GitHub's
+    `base.sha`), the PR is its own four lines; from the base branch as it stood at opening, main's would count too."""
+    user(ledger, "u1", "octo@acme.com")
+    session(ledger, "s1", "u1")
+    reference(ledger, "s1", FOUR_LINES)
+    repo.commit({"README.md": ["widgets"]}, MERGED - timedelta(days=3))
+    git(repo.dir, "checkout", "-q", "-b", "feature")
+    repo.commit({"src/a.ts": FOUR_LINES}, MERGED - timedelta(days=2))
+    git(repo.dir, "checkout", "-q", "main")
+    onto = repo.commit({"src/b.ts": ["const b = 1", "const c = 2", "const d = 3"]}, MERGED - timedelta(hours=36))
+    git(repo.dir, "checkout", "-q", "feature")
+    git(repo.dir, "merge", "-q", "--no-ff", "-m", "Take main in", "main", when=MERGED - timedelta(days=1))
+    tip = git(repo.dir, "rev-parse", "HEAD")
+    git(repo.dir, "checkout", "-q", "main")
+    git(repo.dir, "merge", "-q", "--no-ff", "-m", "Merge feature", "feature", when=MERGED)
+    repo.publish({7: tip})
+    pull(ledger, head=tip, base_sha=onto, opened=MERGED - timedelta(days=2))
     attribute(ledger, repo)
     assert ai(ledger) == {"added_total": 4, "added_ai": 4, "removed_total": 0, "removed_ai": 0, "degraded": False}
 
@@ -558,8 +583,8 @@ def test_a_pr_the_mirror_lacks_fails_clearly_writes_nothing_and_is_tried_again_l
     user(ledger, "u1", "octo@acme.com")
     session(ledger, "s1", "u1")
     reference(ledger, "s1", FOUR_LINES)
-    tip, merge = repo.merged({}, {"src/a.ts": FOUR_LINES})
-    pull(ledger, head="f" * 40, merge=merge)
+    tip, onto = repo.merged({}, {"src/a.ts": FOUR_LINES})
+    pull(ledger, head="f" * 40, base_sha=onto)
     line = attribute(ledger, repo)
     assert "the mirror of acme/widgets lacks" in line
     r = rollup(ledger)
@@ -575,16 +600,16 @@ def test_a_pr_the_mirror_lacks_fails_clearly_writes_nothing_and_is_tried_again_l
 
 
 @db_test
-def test_a_merge_commit_the_mirror_lacks_waits_for_the_next_sync(ledger, repo):
+def test_a_base_commit_the_mirror_lacks_waits_for_the_next_sync(ledger, repo):
     tip, _ = repo.merged({}, {"src/a.ts": FOUR_LINES})
-    pull(ledger, head=tip, merge="e" * 40)
-    assert "lacks its merge commit" in attribute(ledger, repo)
+    pull(ledger, head=tip, base_sha="e" * 40)
+    assert "lacks its base commit" in attribute(ledger, repo)
     assert rollup(ledger)["computed_at"] is None
 
 
 @db_test
 def test_a_repo_with_no_mirror_waits_for_one(ledger, repo):
-    pull(ledger, head="f" * 40, merge="e" * 40)
+    pull(ledger, head="f" * 40, base_sha="e" * 40)
     assert "no mirror of acme/widgets" in attribute(ledger, repo)
 
 

@@ -23,17 +23,6 @@ export const GITHUB_API = 'https://api.github.com'
 /** The API version requests are written against. */
 const API_VERSION = '2026-03-10'
 
-/**
- * The version pull request reads ask for. 2026-03-10 leaves `merge_commit_sha`
- * out of a pull request (checked 2026-11-30 with an App's installation token),
- * and content match needs it: a merged PR's change is the diff from its merge
- * commit's first parent (mining's `pr_attribution`). GitHub supports a version
- * for at least 24 months after its successor, so this one into 2028; before
- * then the merge commit has to come from elsewhere, such as the PR's `merged`
- * event.
- */
-const PULLS_API_VERSION = '2022-11-28'
-
 /** How long a GitHub call may take: a hung one should fail, not hold its request open. */
 const GITHUB_TIMEOUT_MS = 10_000
 
@@ -111,7 +100,8 @@ export interface GithubPull {
   headRef: string | null
   headSha: string | null
   baseRef: string | null
-  mergeCommitSha: string | null
+  /** The base branch's tip as GitHub last compared the PR, and as it merged: content match diffs from it. */
+  baseSha: string | null
   createdAt: string | null
   updatedAt: string | null
   closedAt: string | null
@@ -141,8 +131,7 @@ interface RawPull {
   user?: { login?: string } | null
   html_url?: string | null
   head?: { ref?: string; sha?: string } | null
-  base?: { ref?: string } | null
-  merge_commit_sha?: string | null
+  base?: { ref?: string; sha?: string } | null
   created_at?: string | null
   updated_at?: string | null
   closed_at?: string | null
@@ -163,7 +152,7 @@ function pullOf(raw: RawPull): GithubPull {
     headRef: raw.head?.ref ?? null,
     headSha: raw.head?.sha ?? null,
     baseRef: raw.base?.ref ?? null,
-    mergeCommitSha: raw.merge_commit_sha ?? null,
+    baseSha: raw.base?.sha ?? null,
     createdAt: raw.created_at ?? null,
     updatedAt: raw.updated_at ?? null,
     closedAt: raw.closed_at ?? null,
@@ -247,9 +236,9 @@ export function appJwt(clientId: string, pem: string, nowS = Math.floor(Date.now
 
 /** github.com's API, through `fetch`. */
 export function githubClient(api = GITHUB_API): GithubClient & GithubPulls {
-  const headers = (bearer?: string, version = API_VERSION) => ({
+  const headers = (bearer?: string) => ({
     accept: 'application/vnd.github+json',
-    'x-github-api-version': version,
+    'x-github-api-version': API_VERSION,
     'user-agent': 'tuneloop-control-plane',
     ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
   })
@@ -260,10 +249,7 @@ export function githubClient(api = GITHUB_API): GithubClient & GithubPulls {
   async function read<T>(path: string, token: string, refused: string, absent = false): Promise<T | null> {
     let res: Response
     try {
-      res = await fetch(`${api}${path}`, {
-        headers: headers(token, PULLS_API_VERSION),
-        signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
-      })
+      res = await fetch(`${api}${path}`, { headers: headers(token), signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) })
     } catch {
       throw new Error('GitHub could not be reached')
     }

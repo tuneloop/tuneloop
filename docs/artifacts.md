@@ -341,8 +341,14 @@ mirror.
 - **Candidates:** the sessions of the PR's resolved author and committers
   that have a reference in its repo.
 - **The PR's side comes from the mirror,** not the App API: the three-dot
-  diff of its head against its base, with the base's blobs. The mirror
-  already fetches `refs/pull/*`.
+  diff of its head against its base, with the base's blobs.
+  - The mirror already fetches `refs/pull/*`. It reads every base blob in
+    one call and follows renames, where enterprise fetches each file's base
+    from the API and degrades a renamed one; and GitHub refuses the diff of
+    a very large PR, which the mirror doesn't.
+  - The base is the PR's `base.sha` as GitHub records it, as enterprise's
+    is: the base branch's tip as the PR merged. With none recorded, it is
+    the base branch as the PR opened, and the result is marked degraded.
 - **The rules are enterprise's, unchanged:**
   - only lines new against the base count, matched exactly;
   - a line's step must come before the merge;

@@ -173,10 +173,9 @@ def pr_side(mirrors: Mirrors, pr: db.PullRequest) -> tuple[list[DiffFile], bool,
     into, with renames followed and each pre-image blob named in full. Returns (files, degraded, its base's blob
     contents by sha).
 
-    The base it merged into is its merge commit's first parent: a merge's, a squash's and a rebase's alike, since
-    each is made on top of the base branch. With no merge commit recorded, or one that is the head itself (a
-    fast-forward, whose base the head's own commits now are), it is the base branch as it stood when the PR opened,
-    and the result is marked degraded: what the base gained since and the PR's branch merged in reads as the PR's."""
+    The base it merged into is the base commit GitHub records for it (`base.sha`: the base branch's tip as the PR
+    merged), as enterprise's is. With none recorded, it is the base branch as it stood when the PR opened, and the
+    result is marked degraded: what the base gained since and the PR's branch merged in reads as the PR's."""
     repo = f"{pr.repo_owner}/{pr.repo_name}"
     mirror = mirrors.named(repo)
     if mirror is None:
@@ -186,18 +185,15 @@ def pr_side(mirrors: Mirrors, pr: db.PullRequest) -> tuple[list[DiffFile], bool,
     if head is None:
         what = f"its head {pr.head_sha[:12]}" if pr.head_sha else pull_head
         raise MirrorLacksPR(f"the mirror of {repo} lacks {what}: the next sync fetches it")
-    merge = mirror.full_sha(pr.merge_commit_sha) if pr.merge_commit_sha else None
-    if pr.merge_commit_sha and merge is None:
-        raise MirrorLacksPR(
-            f"the mirror of {repo} lacks its merge commit {pr.merge_commit_sha[:12]}: the next sync fetches it"
-        )
-    onto = mirror.full_sha(f"{merge}^1") if merge and merge != head else None
+    onto = mirror.full_sha(pr.base_sha) if pr.base_sha else None
+    if pr.base_sha and onto is None:
+        raise MirrorLacksPR(f"the mirror of {repo} lacks its base commit {pr.base_sha[:12]}: the next sync fetches it")
     degraded = onto is None
     opened = pr.opened_at or pr.merged_at
     if onto is None and pr.base_ref and opened:
         onto = mirrors.tip_at(mirror, pr.base_ref, opened.timestamp())
     if onto is None:
-        raise AttributionError(f"the mirror of {repo} has neither its merge commit nor its base branch to diff against")
+        raise AttributionError(f"the mirror of {repo} has neither its base commit nor its base branch to diff against")
     base = mirror.git("merge-base", head, onto).strip()
     if not base:
         raise AttributionError(f"{head[:12]} and {onto[:12]} have no merge base in the mirror of {repo}")
