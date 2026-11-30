@@ -62,7 +62,7 @@ jobs:
       packages: read
     outputs:
       router: ${{ steps.plan.outputs.router }}
-      mining: ${{ steps.plan.outputs.mining }}
+      on_router: ${{ steps.plan.outputs.on_router }}
       rest: ${{ steps.plan.outputs.rest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,11 +106,12 @@ jobs:
     with:
       image: ${{ toJSON(matrix.image) }}
 
-  # On the router of the same version, published by the job before or already.
-  mining:
+  # Mining and the control plane, each with the router's binary: on the router
+  # of the same version, published by the job before or already.
+  on-router:
     needs: [plan, router]
     if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.mining != '[]'
+      ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.on_router != '[]'
       && (needs.router.result == 'success' || needs.router.result == 'skipped') }}
     permissions:
       contents: read
@@ -118,7 +119,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(needs.plan.outputs.mining) }}
+        image: ${{ fromJSON(needs.plan.outputs.on_router) }}
     uses: ./.github/workflows/image.yml
     with:
       image: ${{ toJSON(matrix.image) }}

@@ -149,7 +149,13 @@ spec:
               # other. Unrelated to the gateway's 512Mi, which is a limit worth
               # respecting for a different reason -- see `deploy/README.md` on
               # never running the CLI inside the gateway pod.
-              memory: 1Gi
+              #
+              # Since docs/artifacts.md §13 this pod does run the CLI: the idle
+              # pass starts `router labels` for one session at a time, and the
+              # child shares this cgroup. The 256Mi above the old 1Gi is for it.
+              # It reads the blob store with the ServiceAccount's S3 access, as
+              # an import's repos are written.
+              memory: 1280Mi
           securityContext:
             allowPrivilegeEscalation: false
             # Nothing here writes to disk: sessions, configuration and

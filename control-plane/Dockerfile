@@ -26,6 +26,15 @@
 # module looking for `dist/client/index.html` and serves API-only with a
 # warning when it is missing -- which would deploy as "the control plane is up
 # and every page is a 404".
+#
+# **The `router` binary rides along**, from the gateway's image, as it does in
+# the mining service's: the idle pass labels each session's turns with its
+# organization's classifier through `router labels` (docs/artifacts.md §13),
+# which is Rust and stays in one place. Built with
+#
+#   docker build --build-arg ROUTER_IMAGE=<the router's image> -t tuneloop-control-plane control-plane/
+ARG ROUTER_IMAGE=tuneloop-router:latest
+FROM ${ROUTER_IMAGE} AS router
 
 # The manifests, shared by both install stages. Copied before the sources so a
 # source-only change does not re-resolve the dependency graph, and listed one
@@ -76,6 +85,11 @@ RUN --mount=type=cache,target=/pnpm-store,sharing=locked \
 
 FROM node:22-bookworm-slim
 WORKDIR /app
+# `router labels` speaks TLS to Postgres, S3 and the classifier's provider.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=router /usr/local/bin/router /usr/local/bin/router
 
 # node_modules and the manifests from the production install; the built output
 # from the builder. pnpm's layout is a symlink farm into `node_modules/.pnpm`

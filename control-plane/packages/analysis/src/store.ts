@@ -18,6 +18,7 @@ import { gunzipSync } from 'node:zlib'
 import type { DB } from '@tuneloop/cp-store'
 import type { SessionDoc } from '@tuneloop/cp-store/session-doc'
 import { PRODUCERS, type CapturedRequest, type SessionAnalysis } from './analyze'
+import type { ArtifactInput } from './enterprise/store/types'
 
 export interface AnalysisClaim {
   /** `ANALYSIS_VERSION`: a session analysed under an older one is due. */
@@ -206,7 +207,7 @@ export async function finishAnalysis(
     // Shared rows, taken in one order by every session's analysis, so two
     // analyses writing the same PRs or tickets at once queue rather than deadlock.
     const byId = <T extends { id: string }>(rows: T[]) => [...rows].sort((x, y) => (x.id < y.id ? -1 : 1))
-    await upsertPrs(tx, orgId, byId(a.prs))
+    await upsertPrs(tx, orgId, byId(a.prs), PRODUCERS.git)
     // A ticket row for a key no writer has yet. The Jira poll fills it in.
     const tickets = byId(a.tickets)
     await tx.run(
@@ -254,9 +255,11 @@ export async function finishAnalysis(
  * instead. Merged in by enterprise's upsert (`persistResult` in
  * `packages/store/src/store.ts`): a column takes the new value only when there
  * is one, so a field another writer filled is never blanked; `status` moves only
- * up its rank (`STATUS_RANK`), and `completed_at` is set once.
+ * up its rank (`STATUS_RANK`), and `completed_at` is set once. Rows are taken in
+ * the order given: a caller passes them sorted by id, so two writers queue
+ * rather than deadlock.
  */
-async function upsertPrs(tx: DB, orgId: string, prs: SessionAnalysis['prs']): Promise<void> {
+export async function upsertPrs(tx: DB, orgId: string, prs: ArtifactInput[], producer: string): Promise<void> {
   if (!prs.length) return
   await tx.run(
     `INSERT INTO artifacts AS a (org_id, id, kind, repo, ident, external_id, source, title, owner,
@@ -305,7 +308,7 @@ async function upsertPrs(tx: DB, orgId: string, prs: SessionAnalysis['prs']): Pr
       prs.map((p) => p.externalId ?? null),
       prs.map((p) => p.source ?? null),
       prs.map((p) => p.status ?? null),
-      PRODUCERS.git,
+      producer,
     ],
   )
 }

@@ -4,8 +4,9 @@ doesn't have yet. A tag is never pushed twice.
 
   python3 scripts/images.py plan
 
-prints `router=`, `mining=` and `rest=` lines (for $GITHUB_OUTPUT), each a JSON list of the images to build, and
-says on stderr what it found. Mining is built after the router, since its image copies the router's `router`.
+prints `router=`, `on_router=` and `rest=` lines (for $GITHUB_OUTPUT), each a JSON list of the images to build,
+and says on stderr what it found. The mining and control-plane images are built after the router (`on_router`),
+since each copies the router's `router` binary.
 
 The pins:
 
@@ -194,19 +195,23 @@ def plan() -> dict[str, list[dict]]:
     sandbox_digest = instructions(SANDBOX_DOCKERFILE)
     wanted = {
         "router": [image("router", router_ref, ".", "Dockerfile")],
-        "mining": [
+        "on_router": [
             image(
                 "mining",
                 f"{REGISTRY}/{OWNER}/mining:{v}",
                 "mining",
                 "mining/Dockerfile",
                 args={"ROUTER_IMAGE": router_ref},
-            )
+            ),
+            image(
+                "control-plane",
+                f"{REGISTRY}/{OWNER}/control-plane:{v}",
+                "control-plane",
+                "control-plane/Dockerfile",
+                args={"ROUTER_IMAGE": router_ref},
+            ),
         ],
         "rest": [
-            image(
-                "control-plane", f"{REGISTRY}/{OWNER}/control-plane:{v}", "control-plane", "control-plane/Dockerfile"
-            ),
             image(
                 "sandbox",
                 sandbox,
