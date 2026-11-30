@@ -100,7 +100,7 @@ function upsertOf(repo: { repoOwner: string; repoName: string }, pr: GithubPull)
     headRef: pr.headRef,
     baseRef: pr.baseRef,
     headSha: pr.headSha,
-    mergeCommitSha: pr.mergeCommitSha,
+    baseSha: pr.baseSha,
     additions: pr.additions ?? null,
     deletions: pr.deletions ?? null,
     changedFiles: pr.changedFiles ?? null,

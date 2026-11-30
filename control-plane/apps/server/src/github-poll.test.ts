@@ -35,7 +35,7 @@ function pull(number: number, updatedAt: string, over: Partial<GithubPull> = {})
     headRef: `feat/${number}`,
     headSha: `head${number}`,
     baseRef: 'main',
-    mergeCommitSha: null,
+    baseSha: null,
     createdAt: updatedAt,
     updatedAt,
     closedAt: null,
@@ -274,6 +274,32 @@ describe('a PR’s details', () => {
       [ORG, id],
     )
   }
+
+  // Before the poll recorded a PR's base commit, every merged PR was recorded without it, and content match needs
+  // it: such a PR's details are read again, once, though the list's cursor is long past it.
+  it('reads again a merged PR recorded without its base commit, until it has one', async () => {
+    const merged = hoursAgo(48)
+    const github = fakeGithub([
+      {
+        fullName: 'Acme/Widgets',
+        pulls: [pull(9, merged, { state: 'closed', mergedAt: merged, closedAt: merged, baseSha: 'b'.repeat(40) })],
+      },
+    ])
+    await poll(github)
+    await t.db.run(`UPDATE pull_requests SET base_sha = NULL WHERE number = 9`)
+    await t.db.run(`UPDATE github_repos SET cursor = now()`)
+    github.calls.length = 0
+    await later()
+    await poll(github)
+    expect(github.calls.filter((c) => c.startsWith('pull '))).toEqual(['pull acme/widgets#9'])
+    expect(await t.db.get(`SELECT base_sha FROM pull_requests WHERE number = 9`)).toEqual({
+      base_sha: 'b'.repeat(40),
+    })
+    github.calls.length = 0
+    await later()
+    await poll(github)
+    expect(github.calls.filter((c) => c.startsWith('pull '))).toEqual([])
+  })
 
   it('reads a linked PR’s size and commits once, and again when it changes', async () => {
     const github = fakeGithub([

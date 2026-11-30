@@ -24,10 +24,17 @@ these changes from the plan as first written:
     `outcomes-git` links.
   - 22 agree, and the analysis loop has none that enterprise lacks.
   - Enterprise has 17 more. All come from sessions that began in July to
-    September: capture began on 2026-09-21, and what it holds of each is a
-    later resumption under the same session id, so the `gh pr create` was
-    never captured. One captured create had been refused by the harness, so
-    no PR came of it.
+    September.
+  - **Corrected 2026-11-30:** what capture holds of those sessions isn't a
+    later resumption, as first written, but enterprise's task replays of
+    them, run through the gateway on 9–22 October under the same ids and not
+    marked synthetic.
+    - A replay re-runs a transcript's calls, so its links match enterprise's
+      only where it reached the same `gh pr create`. The 22 that agree say
+      less about capture than they seemed to.
+    - The same replays make 6 of prod's 196 `created` links point at PRs
+      opened months before, and charge replay spend to them.
+    - 2026-11-04's decision not to mark past replays synthetic stands for now.
   - Content match was not compared: that needs references for those sessions.
   - The dump also holds 96 links from a `demo-boost` producer, left out.
 
@@ -335,8 +342,14 @@ mirror.
 - **Candidates:** the sessions of the PR's resolved author and committers
   that have a reference in its repo.
 - **The PR's side comes from the mirror,** not the App API: the three-dot
-  diff of its head against its base, with the base's blobs. The mirror
-  already fetches `refs/pull/*`.
+  diff of its head against its base, with the base's blobs.
+  - The mirror already fetches `refs/pull/*`. It reads every base blob in
+    one call and follows renames, where enterprise fetches each file's base
+    from the API and degrades a renamed one; and GitHub refuses the diff of
+    a very large PR, which the mirror doesn't.
+  - The base is the PR's `base.sha` as GitHub records it, as enterprise's
+    is: the base branch's tip as the PR merged. With none recorded, it is
+    the base branch as the PR opened, and the result is marked degraded.
 - **The rules are enterprise's, unchanged:**
   - only lines new against the base count, matched exactly;
   - a line's step must come before the merge;

@@ -38,7 +38,7 @@ export interface PullRequestUpsert extends PrRef {
   headRef?: string | null
   baseRef?: string | null
   headSha?: string | null
-  mergeCommitSha?: string | null
+  baseSha?: string | null
   /** Only `GET /pulls/{n}` carries these three. */
   additions?: number | null
   deletions?: number | null
@@ -66,7 +66,7 @@ export async function upsertPullRequest(db: DB, orgId: string, pr: PullRequestUp
   await db.run(
     `INSERT INTO pull_requests (
        org_id, repo_owner, repo_name, number, artifact_id, title, state, draft,
-       author_login, html_url, head_ref, base_ref, head_sha, merge_commit_sha,
+       author_login, html_url, head_ref, base_ref, head_sha, base_sha,
        additions, deletions, changed_files, opened_at, merged_at, closed_at, updated_at
      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
      ON CONFLICT (org_id, repo_owner, repo_name, number) DO UPDATE SET
@@ -80,7 +80,7 @@ export async function upsertPullRequest(db: DB, orgId: string, pr: PullRequestUp
        ${mutable('head_ref')},
        ${mutable('base_ref')},
        ${mutable('head_sha')},
-       ${mutable('merge_commit_sha')},
+       ${mutable('base_sha')},
        ${mutable('additions')},
        ${mutable('deletions')},
        ${mutable('changed_files')},
@@ -109,7 +109,7 @@ export async function upsertPullRequest(db: DB, orgId: string, pr: PullRequestUp
       pr.headRef ?? null,
       pr.baseRef ?? null,
       pr.headSha ?? null,
-      pr.mergeCommitSha ?? null,
+      pr.baseSha ?? null,
       pr.additions ?? null,
       pr.deletions ?? null,
       pr.changedFiles ?? null,
@@ -212,7 +212,10 @@ export async function prsDueForDetails(db: DB, orgId: string, limit: number): Pr
               p.updated_at
          FROM pull_requests p
         WHERE p.org_id = $1
-          AND (p.details_at IS NULL OR p.updated_at > p.details_at)
+          -- Or merged with no base commit recorded, as every PR was before the poll kept it: content match
+          -- diffs from it.
+          AND (p.details_at IS NULL OR p.updated_at > p.details_at
+               OR (p.state = 'merged' AND p.base_sha IS NULL))
           AND (EXISTS (SELECT 1 FROM artifacts a WHERE a.org_id = p.org_id AND a.id = p.artifact_id)
                OR p.merged_at > now() - make_interval(days => $3))
           -- One GitHub said it has no PR for since it was last listed.

@@ -100,7 +100,8 @@ export interface GithubPull {
   headRef: string | null
   headSha: string | null
   baseRef: string | null
-  mergeCommitSha: string | null
+  /** The base branch's tip as GitHub last compared the PR, and as it merged: content match diffs from it. */
+  baseSha: string | null
   createdAt: string | null
   updatedAt: string | null
   closedAt: string | null
@@ -130,8 +131,7 @@ interface RawPull {
   user?: { login?: string } | null
   html_url?: string | null
   head?: { ref?: string; sha?: string } | null
-  base?: { ref?: string } | null
-  merge_commit_sha?: string | null
+  base?: { ref?: string; sha?: string } | null
   created_at?: string | null
   updated_at?: string | null
   closed_at?: string | null
@@ -152,7 +152,7 @@ function pullOf(raw: RawPull): GithubPull {
     headRef: raw.head?.ref ?? null,
     headSha: raw.head?.sha ?? null,
     baseRef: raw.base?.ref ?? null,
-    mergeCommitSha: raw.merge_commit_sha ?? null,
+    baseSha: raw.base?.sha ?? null,
     createdAt: raw.created_at ?? null,
     updatedAt: raw.updated_at ?? null,
     closedAt: raw.closed_at ?? null,
