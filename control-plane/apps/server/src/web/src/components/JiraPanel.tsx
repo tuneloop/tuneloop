@@ -176,7 +176,7 @@ export function JiraPanel() {
               <a className="text-primary hover:underline" href={TOKENS_URL} target="_blank" rel="noopener">
                 API tokens page
               </a>
-              .
+              . A token with scopes needs <code>read:jira-work</code> and <code>read:jira-user</code>.
             </p>
             <div className="flex gap-2">
               <Button type="submit" disabled={busy}>

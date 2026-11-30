@@ -249,11 +249,8 @@ describe('a captured session', () => {
       `INSERT INTO artifacts (org_id, id, kind, ident, source, title, status, producer)
        VALUES ('org_a', 'jira:AL-8', 'ticket', 'AL-8', 'jira', 'Retry uploads', 'in_progress', 'jira-poll')`,
     )
-    // Jira said it doesn't know AL-9 two days ago, and AL-10 forty days ago: only AL-9 is still dropped.
-    await t.db.run(
-      `INSERT INTO jira_missing_keys (org_id, key, checked_at)
-       VALUES ('org_a', 'AL-9', now() - interval '2 days'), ('org_a', 'AL-10', now() - interval '40 days')`,
-    )
+    // Jira wouldn't show AL-9 just now: a 404 is no reason to leave it out, so it is linked as any other key.
+    await t.db.run(`INSERT INTO jira_missing_keys (org_id, key, checked_at) VALUES ('org_a', 'AL-9', now())`)
     await analyzeAll()
 
     expect(
@@ -286,6 +283,7 @@ describe('a captured session', () => {
       { id: 'jira:AL-10', kind: 'ticket', ident: 'AL-10', source: 'jira', title: null, status: null },
       { id: 'jira:AL-7', kind: 'ticket', ident: 'AL-7', source: 'jira', title: null, status: null },
       { id: 'jira:AL-8', kind: 'ticket', ident: 'AL-8', source: 'jira', title: 'Retry uploads', status: 'in_progress' },
+      { id: 'jira:AL-9', kind: 'ticket', ident: 'AL-9', source: 'jira', title: null, status: null },
     ])
     expect(
       await rows(
@@ -301,7 +299,7 @@ describe('a captured session', () => {
         producer: 'outcomes-git',
         verdict: null,
       },
-      ...['jira:AL-10', 'jira:AL-7', 'jira:AL-8'].map((id) => ({
+      ...['jira:AL-10', 'jira:AL-7', 'jira:AL-8', 'jira:AL-9'].map((id) => ({
         artifact_id: id,
         role: 'contributed',
         source: 'derived',

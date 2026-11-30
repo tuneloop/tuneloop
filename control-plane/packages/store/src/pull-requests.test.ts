@@ -195,10 +195,17 @@ describe('choosePrTicket', () => {
     ).toEqual({ key: 'AL-2', source: 'commits' })
   })
 
-  it('passes over a key Jira said it doesn’t know', () => {
+  it('passes over a key Jira won’t show for one it will', () => {
     expect(choosePrTicket({ title: 'AL-9: typo', headRef: 'AL-4-fix', commitMessages: [] }, new Set(['AL-9']))).toEqual(
       { key: 'AL-4', source: 'branch' },
     )
+  })
+
+  it('keeps a key Jira won’t show when the PR names no other, as it would without Jira', () => {
+    expect(choosePrTicket({ title: 'AL-9: typo', headRef: 'fix', commitMessages: [] }, new Set(['AL-9']))).toEqual({
+      key: 'AL-9',
+      source: 'title',
+    })
   })
 
   it('finds no key in lowercase branches or lookalikes, as enterprise does', () => {
@@ -240,13 +247,13 @@ describe('recomputePrTickets', () => {
     expect(await tickets()).toEqual([{ ticket_id: 'jira:AL-5', source: 'commits' }])
   })
 
-  it('skips a key Jira answered 404 for within 30 days, but not one checked longer ago', async () => {
+  it('prefers another key to one Jira answered 404 for within the day, but not to one checked longer ago', async () => {
     await detailed('AL-9: x', 'AL-4-y', [])
     await t.db.run(`INSERT INTO jira_missing_keys (org_id, key, checked_at) VALUES ($1, 'AL-9', now())`, [ORG])
     await recomputePrTickets(t.db, ORG, [base])
     expect(await tickets()).toEqual([{ ticket_id: 'jira:AL-4', source: 'branch' }])
 
-    await t.db.run(`UPDATE jira_missing_keys SET checked_at = now() - interval '31 days' WHERE org_id = $1`, [ORG])
+    await t.db.run(`UPDATE jira_missing_keys SET checked_at = now() - interval '25 hours' WHERE org_id = $1`, [ORG])
     await recomputePrTickets(t.db, ORG, [base])
     expect(await tickets()).toEqual([{ ticket_id: 'jira:AL-9', source: 'title' }])
   })

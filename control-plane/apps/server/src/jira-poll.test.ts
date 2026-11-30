@@ -1,9 +1,11 @@
 /**
- * The Jira poll (docs/artifacts.md §7), against a fake Jira behind `fetch`: a
+ * The Jira poll (docs/artifacts.md §7), against a fake Jira behind `fetch`: it
+ * signs in first, through the site or Atlassian's API as the token needs; a
  * ticket first linked is read whole, one already read is read again only when
- * Jira changed it, a key Jira doesn't know is dropped with its links, and
- * parents and epics are climbed to. The writes follow enterprise's snapshot
- * path: status may move backwards, and a reopen clears `completed_at`.
+ * Jira changed it, a key Jira won't show keeps its links and is asked about
+ * again a day later, and parents and epics are climbed to. The writes follow
+ * enterprise's snapshot path: status may move backwards, and a reopen clears
+ * `completed_at`.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MasterKey } from '@tuneloop/cp-config'
@@ -16,6 +18,8 @@ const KEY = MasterKey.fromHex('000102030405060708090a0b0c0d0e0f10111213141516171
 const SITE = 'https://acme.atlassian.net'
 const ORG = 'org_jira_a'
 const OTHER = 'org_jira_b'
+const CLOUD_ID = 'cloud-acme'
+const SCOPE_MESSAGE = 'The API token is missing a scope. It needs read:jira-work and read:jira-user.'
 
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString()
 
@@ -55,9 +59,21 @@ function issueBody(key: string, s: IssueSpec) {
   }
 }
 
-/** Jira, as far as the poll sees it: JQL `key in (...)`, optionally `AND updated >= "-Nm"`, and single issues. */
+/**
+ * Jira, as far as the poll sees it: who the token signs in as, JQL `key in (...)`, optionally
+ * `AND updated >= "-Nm"`, and single issues, at the site and through Atlassian's API
+ * (`api.atlassian.com/ex/jira/<cloudId>`).
+ */
 function fakeJira() {
   const fake = {
+    /**
+     * The token, as Jira takes it (seen 2026-11-30): the site signs in only a token without scopes, and Atlassian's
+     * API only one with. Where a token isn't taken, sign-in answers 401 but everything else answers as to no one: a
+     * search finds nothing, and every issue "does not exist".
+     */
+    token: 'classic' as 'classic' | 'scoped' | 'scoped-without-user' | 'refused',
+    /** The host of each call after the site's tenant lookup. */
+    hosts: [] as string[],
     issues: new Map<string, IssueSpec>(),
     /** A status the single GET answers with for a key, in place of the issue. */
     refuse: new Map<string, number>(),
@@ -72,10 +88,29 @@ function fakeJira() {
     auth: [] as string[],
     impl: (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input))
+      const api = url.host === 'api.atlassian.com'
+      let path = url.pathname
+      if (api) {
+        const m = /^\/ex\/jira\/([^/]+)(\/.*)$/.exec(path)
+        if (!m || m[1] !== CLOUD_ID) return new Response('{}', { status: 404 })
+        path = m[2]!
+      } else if (path === '/_edge/tenant_info') {
+        return Response.json({ cloudId: CLOUD_ID })
+      }
+      fake.hosts.push(url.host)
       fake.auth.push(String((init?.headers as Record<string, string>)?.authorization))
-      if (url.pathname === '/rest/api/3/search/jql') {
+      const taken = fake.token !== 'refused' && (api ? fake.token !== 'classic' : fake.token === 'classic')
+      if (path === '/rest/api/3/myself') {
+        if (!taken) return Response.json({ errorMessages: ['Client must be authenticated'] }, { status: 401 })
+        if (fake.token === 'scoped-without-user') {
+          return Response.json({ code: 401, message: 'Unauthorized; scope does not match' }, { status: 401 })
+        }
+        return Response.json({ accountId: 'acc-bot', displayName: 'Acme Bot' })
+      }
+      if (path === '/rest/api/3/search/jql') {
         const jql = url.searchParams.get('jql')!
         fake.jql.push(jql)
+        if (!taken) return Response.json({ issues: [], isLast: true })
         if (fake.searchRefused) return new Response('{}', { status: fake.searchRefused })
         const keys = /key in \(([^)]*)\)/.exec(jql)![1]!.split(',')
         if (fake.strict && keys.some((k) => !fake.issues.has(k))) {
@@ -92,11 +127,15 @@ function fakeJira() {
         })
         return Response.json({ issues, isLast: true })
       }
-      const m = /^\/rest\/api\/3\/issue\/([^/]+)$/.exec(url.pathname)
+      const m = /^\/rest\/api\/3\/issue\/([^/]+)$/.exec(path)
       if (m) {
         const k = decodeURIComponent(m[1]!)
         fake.gets.push(k)
         fake.onGet?.()
+        if (!taken)
+          return new Response('{"errorMessages":["Issue does not exist or you do not have permission"]}', {
+            status: 404,
+          })
         const refused = fake.refuse.get(k)
         if (refused) return new Response('{}', { status: refused })
         const s = fake.issues.get(k)
@@ -206,7 +245,9 @@ describe('a ticket first linked', () => {
     expect(new Date(epic!.completed_at!).toISOString()).toBe('2026-11-20T00:00:00.000Z')
   })
 
-  it('is dropped with its links when Jira doesn’t know the key', async () => {
+  // Jira answers 404 alike for a key it doesn't know and one this account can't see, so a 404 is no reason to drop
+  // anything: the ticket stays as it would without Jira, its key alone.
+  it('keeps its links when Jira won’t show the key, and is asked about again a day later', async () => {
     const jira = fakeJira()
     jira.issues.set('AL-1', {})
     await linked(ORG, 'AL-1')
@@ -223,11 +264,26 @@ describe('a ticket first linked', () => {
     await poll(jira)
     // The batch left it out, so one GET asked why, and Jira said 404.
     expect(jira.gets).toEqual(['AL-404'])
-    expect(await ticket('AL-404')).toBeUndefined()
-    expect(await t.db.all(`SELECT 1 FROM session_artifacts WHERE artifact_id = 'jira:AL-404'`)).toEqual([])
-    expect(await t.db.all(`SELECT 1 FROM pr_ticket WHERE ticket_id = 'jira:AL-404'`)).toEqual([])
+    expect(await ticket('AL-404')).toMatchObject({ status: null, title: null })
+    expect(await t.db.all(`SELECT 1 FROM session_artifacts WHERE artifact_id = 'jira:AL-404'`)).toHaveLength(1)
+    expect(await t.db.all(`SELECT 1 FROM pr_ticket WHERE ticket_id = 'jira:AL-404'`)).toHaveLength(1)
     expect(await t.db.all(`SELECT org_id, key FROM jira_missing_keys`)).toEqual([{ org_id: ORG, key: 'AL-404' }])
-    expect(await ticket('AL-1')).toBeDefined()
+    expect(await ticket('AL-1')).toMatchObject({ title: 'AL-1 summary' })
+
+    // Within the day it isn't asked about again.
+    jira.gets.length = 0
+    jira.jql.length = 0
+    await later()
+    await poll(jira)
+    expect(jira.gets).toEqual([])
+    expect(jira.jql.some((q) => q.includes('AL-404'))).toBe(false)
+
+    // A day on, the account has been let see it.
+    jira.issues.set('AL-404', { summary: 'Found' })
+    await t.db.run(`UPDATE jira_missing_keys SET checked_at = checked_at - interval '25 hours'`)
+    await later()
+    await poll(jira)
+    expect(await ticket('AL-404')).toMatchObject({ title: 'Found' })
   })
 
   it('is kept when Jira won’t show it, which is not the same as not knowing it', async () => {
@@ -237,16 +293,6 @@ describe('a ticket first linked', () => {
     await poll(jira)
     expect(await ticket('AL-5')).toMatchObject({ status: null })
     expect(await t.db.all(`SELECT key FROM jira_missing_keys`)).toEqual([])
-  })
-
-  it('is dropped without asking when Jira said 404 for it within 30 days', async () => {
-    const jira = fakeJira()
-    await t.db.run(`INSERT INTO jira_missing_keys (org_id, key) VALUES ($1, 'AL-9')`, [ORG])
-    await linked(ORG, 'AL-9')
-    await poll(jira)
-    expect(jira.jql).toEqual([])
-    expect(jira.gets).toEqual([])
-    expect(await ticket('AL-9')).toBeUndefined()
   })
 })
 
@@ -282,7 +328,7 @@ describe('a ticket already read', () => {
 
   // Jira validates `key in (...)` strictly by default: one key naming no issue (a typo, a project that never existed
   // or was removed) refuses the whole search, which would stop every pass for the organization.
-  it('survives a key Jira refuses the whole search for, which is dropped while the rest are read', async () => {
+  it('survives a key Jira refuses the whole search for, which is kept unread while the rest are read', async () => {
     const jira = fakeJira()
     jira.strict = true
     jira.issues.set('AL-1', { summary: 'One' })
@@ -291,16 +337,17 @@ describe('a ticket already read', () => {
     await poll(jira)
     expect(await ticket('AL-1')).toMatchObject({ title: 'One' })
     expect(await ticket('AL-2')).toMatchObject({ title: 'Two' })
-    expect(await ticket('NOPE-9')).toBeUndefined()
+    expect(await ticket('NOPE-9')).toMatchObject({ status: null, title: null })
     expect(await t.db.get(`SELECT key FROM jira_missing_keys WHERE org_id = $1`, [ORG])).toEqual({ key: 'NOPE-9' })
     expect(await t.db.get(`SELECT poll_error FROM org_jira WHERE org_id = $1`, [ORG])).toEqual({ poll_error: null })
 
     // Later Jira loses AL-1 (its project removed): the re-read is refused whole too, and the rest still re-read.
+    // AL-1 keeps what was last read of it.
     jira.issues.delete('AL-1')
     jira.issues.set('AL-2', { summary: 'Two, renamed', updated: minutesAgo(0) })
     await later()
     await poll(jira)
-    expect(await ticket('AL-1')).toBeUndefined()
+    expect(await ticket('AL-1')).toMatchObject({ title: 'One' })
     expect(await ticket('AL-2')).toMatchObject({ title: 'Two, renamed' })
   })
 
@@ -365,6 +412,59 @@ describe('a ticket already read', () => {
     await linked(ORG, 'AL-1')
     await poll(jira)
     expect(await ticket('AL-1')).toMatchObject({ status: 'wont_do', completed_at: null })
+  })
+})
+
+describe('signing in', () => {
+  async function withLinks() {
+    await linked(ORG, 'AL-1')
+    await t.db.run(
+      `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, producer)
+       VALUES ($1, 's1', 'jira:AL-1', 'contributed', 'derived', 'outcomes-ticket')`,
+      [ORG],
+    )
+  }
+  const pollError = async () =>
+    (await t.db.get<{ poll_error: string | null }>(`SELECT poll_error FROM org_jira WHERE org_id = $1`, [ORG]))!
+      .poll_error
+
+  // On 2026-11-30 a token the site wouldn't take had every issue answer 404, and the poll dropped every ticket.
+  it('comes first: a token Jira refuses records why, and nothing is asked or changed', async () => {
+    const jira = fakeJira()
+    jira.token = 'refused'
+    jira.issues.set('AL-1', {})
+    await withLinks()
+    await poll(jira)
+    expect(await pollError()).toBe('Jira refused the email and API token (401). Check them, or make a new token.')
+    expect(jira.jql).toEqual([])
+    expect(jira.gets).toEqual([])
+    expect(await ticket('AL-1')).toBeDefined()
+    expect(await t.db.all(`SELECT 1 FROM session_artifacts WHERE artifact_id = 'jira:AL-1'`)).toHaveLength(1)
+    expect(await t.db.all(`SELECT key FROM jira_missing_keys`)).toEqual([])
+  })
+
+  it('goes through Atlassian’s API with a token the site won’t take, as a token with scopes is', async () => {
+    const jira = fakeJira()
+    jira.token = 'scoped'
+    jira.issues.set('AL-1', { summary: 'Through the API' })
+    await withLinks()
+    await poll(jira)
+    expect(await pollError()).toBeNull()
+    expect(await ticket('AL-1')).toMatchObject({ title: 'Through the API' })
+    // The site's sign-in is tried first; everything after goes through the API.
+    expect(jira.hosts[0]).toBe('acme.atlassian.net')
+    expect(new Set(jira.hosts.slice(1))).toEqual(new Set(['api.atlassian.com']))
+  })
+
+  it('says which scopes a token needs when it lacks one', async () => {
+    const jira = fakeJira()
+    jira.token = 'scoped-without-user'
+    jira.issues.set('AL-1', {})
+    await withLinks()
+    await poll(jira)
+    expect(await pollError()).toBe(SCOPE_MESSAGE)
+    expect(jira.gets).toEqual([])
+    expect(await ticket('AL-1')).toBeDefined()
   })
 })
 

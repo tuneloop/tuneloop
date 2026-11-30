@@ -144,11 +144,17 @@ Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.
   - A service account is best, so the connection keeps working when people
     leave.
   - Read access is enough: tuneloop never writes to Jira.
+- **Outbound HTTPS to `api.atlassian.com`** as well, if the token has scopes.
+  Atlassian takes a token with scopes only through its API, not at your site.
 
 ### Steps
 
 1. Sign in to Atlassian as that account and create an API token at
-   <https://id.atlassian.com/manage-profile/security/api-tokens>.
+   <https://id.atlassian.com/manage-profile/security/api-tokens>. Either kind
+   works:
+   - **Create API token with scopes** (a service account's token must have
+     them): choose Jira, and the scopes `read:jira-work` and `read:jira-user`;
+   - **Create API token**, without scopes.
 2. In tuneloop, open **Settings → Jira** and fill in:
    - **Jira site:** `your-team.atlassian.net`;
    - **Email:** the email of the Atlassian account the token belongs to;
@@ -164,9 +170,10 @@ Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.
   - Their parents and epics are read too, so the Tickets view becomes a tree.
 - **Every 10 minutes after that,** tickets Jira changed are read again. A
   ticket reopened in Jira reopens here, and one moved out of its epic leaves it.
-- **A key Jira doesn't know is dropped,** with its links, and not asked about
-  again for 30 days. That covers a typo, a lookalike such as `UTF-8`, or another
-  tracker's key.
+- **A key Jira won't show stays,** with its links, showing its key alone as it
+  would without Jira. It is asked about again a day later. That covers a typo,
+  a lookalike such as `UTF-8`, another tracker's key, and a ticket in a project
+  the account can't browse.
 - **No session needs reprocessing.** Their ticket keys were already found.
 
 ### Changing or disconnecting
@@ -179,8 +186,11 @@ Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.
 
 The panel shows the last error from reading Jira, for example:
 
-- **"Jira refused the email and API token (401)":** the token was revoked or
-  mistyped, or the email isn't the token's account. Make a new token.
+- **"Jira refused the email and API token (401)":** the token was revoked,
+  expired or mistyped, or the email isn't the token's account. Make a new
+  token.
+- **"The API token is missing a scope":** a token with scopes needs both
+  `read:jira-work` and `read:jira-user`. Make a new one with both.
 - **"Jira refused this account (403)":** the account can't browse the projects
   your tickets are in.
 - **"No Jira site answered at this address (404)":** check the site.

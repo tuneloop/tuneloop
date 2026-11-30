@@ -1,6 +1,7 @@
 /**
- * An organization's Jira: its connection, the poll's claim, the 404 cache, and
- * its tickets' authoritative snapshot (docs/artifacts.md §7).
+ * An organization's Jira: its connection, the poll's claim, the keys Jira
+ * wouldn't show lately, and its tickets' authoritative snapshot
+ * (docs/artifacts.md §7).
  *
  * The connection is `org_jira` (control-plane ledger, migration 018): one Jira
  * Cloud site, a service account's email, and its API token sealed under the
@@ -19,12 +20,13 @@ import { COMPLETED_STATES, type ParsedIssue } from './jira-issue'
 import { ticketId } from './ticket-keys'
 
 /**
- * How long a recorded Jira 404 keeps a key from being asked about or linked:
- * enterprise's `MISSING_KEY_RECHECK_MS`. Long, because the case it exists for is a
- * typo that will never resolve, and not forever, because `PROJ-1116` can be a
- * real ticket next quarter.
+ * How long a key Jira answered 404 for goes unasked, and loses to another key
+ * when choosing a PR's ticket. Enterprise held one for 30 days and dropped it
+ * with its links meanwhile; but Jira answers 404 alike for a key it doesn't know
+ * and one this account can't see, so nothing is dropped here, and a day lets an
+ * account newly given access read the ticket by the next day.
  */
-export const MISSING_KEY_RECHECK_DAYS = 30
+export const MISSING_KEY_RECHECK_DAYS = 1
 
 /**
  * `producer` on a row the poll wrote, as enterprise stamps its authoritative
@@ -153,6 +155,8 @@ export async function disconnectJira(db: DB, orgId: string): Promise<boolean> {
  */
 export function jiraProblem(error: unknown): string | null {
   if (error instanceof JiraApiError) {
+    if (error.reason === 'missing_scope')
+      return 'The API token is missing a scope. It needs read:jira-work and read:jira-user.'
     if (error.status === 401) return 'Jira refused the email and API token (401). Check them, or make a new token.'
     if (error.status === 403)
       return 'Jira refused this account (403). Check that it can browse the projects your tickets are in.'
@@ -229,8 +233,9 @@ export async function ticketKeys(db: DB, orgId: string): Promise<{ unread: strin
 }
 
 /**
- * Which of `keys` Jira told this organization, within the re-check window, that
- * it does not know. Enterprise's `Store.missingKeys`, per organization.
+ * Which of `keys` Jira answered 404 for, for this organization, within the
+ * re-check window: not asked about again until it passes. Enterprise's
+ * `Store.missingKeys`, per organization.
  */
 export async function missingKeys(db: DB, orgId: string, keys: string[]): Promise<Set<string>> {
   if (keys.length === 0) return new Set()
@@ -242,27 +247,13 @@ export async function missingKeys(db: DB, orgId: string, keys: string[]): Promis
   return new Set(rows.map((r) => r.key))
 }
 
-/** Record a definitive 404; the re-check window restarts. Enterprise's `recordMissingKey`. */
+/** Record a 404; the re-check window restarts. Enterprise's `recordMissingKey`. */
 export async function recordMissingKey(db: DB, orgId: string, key: string): Promise<void> {
   await db.run(
     `INSERT INTO jira_missing_keys (org_id, key, checked_at) VALUES ($1, $2, now())
      ON CONFLICT (org_id, key) DO UPDATE SET checked_at = excluded.checked_at`,
     [orgId, key],
   )
-}
-
-/**
- * Drop a ticket Jira doesn't know, as enterprise drops a sighted key that 404s:
- * its row, its session links and its PR links. Nothing else names it: its block
- * rows are derived from `pr_ticket` (`block_artifacts_resolved`).
- */
-export async function dropTicket(db: DB, orgId: string, key: string): Promise<void> {
-  const id = ticketId(key)
-  await db.tx(async (tx) => {
-    await tx.run(`DELETE FROM artifacts WHERE org_id = $1 AND id = $2 AND kind = 'ticket'`, [orgId, id])
-    await tx.run(`DELETE FROM session_artifacts WHERE org_id = $1 AND artifact_id = $2`, [orgId, id])
-    await tx.run(`DELETE FROM pr_ticket WHERE org_id = $1 AND ticket_id = $2`, [orgId, id])
-  })
 }
 
 /** What a snapshot did: moved the row, was older than it, or found no row. */

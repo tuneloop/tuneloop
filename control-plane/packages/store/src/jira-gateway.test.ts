@@ -1,7 +1,8 @@
 /**
  * Ported from enterprise's `packages/core/src/jira/gateway.test.ts`, less
  * `jiraFromSettings` (enterprise's settings blob; here the config is the
- * organization's `org_jira` row), plus `myself()`, which Settings' check calls.
+ * organization's `org_jira` row), plus `myself()`. `signIn()`, which finds
+ * where a token is taken, is tested with the poll and Settings' check.
  */
 import { describe, expect, it } from 'vitest'
 import { JiraRestGateway, jiraBrowseUrl, jiraSiteUrl } from './jira-gateway'
