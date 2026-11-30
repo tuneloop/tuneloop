@@ -1,18 +1,15 @@
 /**
- * Artifacts: the pull requests and Jira tickets sessions worked on, what each
- * cost, and the headline cost per merged PR and per closed ticket
- * (docs/artifacts.md §8).
+ * Artifacts: the pull requests and Jira tickets sessions worked on, and what
+ * each cost (docs/artifacts.md §8). The cost per merged PR and per closed
+ * ticket (`/api/artifacts/summary`) is for a metrics view of its own, not this.
  *
  * tuneloop-enterprise's Artifacts tab (apps/server/src/client/artifacts.ts,
  * its PRs and Tickets sub-tabs) in this app's React, with the Tickets view's
  * logic in `lib/ticket-table.ts` and the PRs view's in `lib/pr-table.ts`.
- * Search and sort are the client's, as there. Added: the headline number
- * above each table, which enterprise showed on its dashboard, over the window
- * chosen here.
+ * Search and sort are the client's, as there.
  *
  * The window is on when each artifact was completed (a PR merged, a ticket
- * closed), the headline's basis, so a windowed table lists the population the
- * headline is computed over. All, the default, lists open ones too.
+ * closed). The last 14 days by default; All lists open ones too.
  *
  * Members and owners see the same page; the server scopes it. A member sees
  * the artifacts their own sessions worked on, costed from those sessions.
@@ -21,17 +18,10 @@
  * enterprise's does, replacing the history entry as they change.
  */
 import { useEffect, useMemo, useState } from 'react'
-import {
-  ApiError,
-  artifacts as artifactsApi,
-  type ArtifactKind,
-  type ArtifactRow,
-  type ArtifactSummary,
-} from '@/lib/api'
+import { ApiError, artifacts as artifactsApi, type ArtifactKind, type ArtifactRow } from '@/lib/api'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
-import { Tile, TileGrid } from '@/components/ui/tile'
 import { WindowPicker } from '@/components/WindowPicker'
 import { complexityBucket, COMPLEXITY_LABELS, defaultDir, PR_COLS, prMatches, prSort } from '@/lib/pr-table'
 import {
@@ -60,8 +50,8 @@ const KINDS: ReadonlyArray<{ value: ArtifactKind; label: string }> = [
   { value: 'pr', label: 'Pull requests' },
   { value: 'ticket', label: 'Tickets' },
 ]
-/** All, so a PR just opened is on the page: the window keeps only what was completed in it. */
-const DEFAULT_WIN: Win = 'all'
+/** The last 14 days: what was merged or closed lately. All lists open ones too. */
+const DEFAULT_WIN: Win = '14'
 /** Roots and their children open; a story's subtasks start folded (enterprise's `TICKET_EXPAND_THROUGH`). */
 const TICKET_EXPAND_THROUGH = 1
 
@@ -101,10 +91,6 @@ function urlFor(v: View): string {
   return window.location.pathname + (qs ? `?${qs}` : '')
 }
 
-function usd(n: number | null | undefined): string {
-  return '$' + (Number(n) || 0).toFixed(2)
-}
-
 function dayOf(s: string | null | undefined): string {
   return s ? s.slice(0, 10) : '—'
 }
@@ -138,24 +124,23 @@ export function Artifacts() {
   const [rows, setRows] = useState<ArtifactRow[] | null>(null)
   // Whether the organization's GitHub App is installed: without it the PRs view is empty, and says why.
   const [githubConnected, setGithubConnected] = useState<boolean | null>(null)
-  const [summary, setSummary] = useState<ArtifactSummary | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
 
-  // The rows and the headline, for this view's kind and window. Search and
-  // sort are the client's, so they don't refetch.
+  // The rows, for this view's kind and window. Search and sort are the
+  // client's, so they don't refetch.
   const { kind, win, from, to } = view
   useEffect(() => {
     let live = true
     setLoading(true)
     setError(null)
     const range = windowRange({ win, from, to })
-    Promise.all([artifactsApi.list(kind, range), artifactsApi.summary(kind, range)])
-      .then(([list, head]) => {
+    artifactsApi
+      .list(kind, range)
+      .then((list) => {
         if (!live) return
         setRows(list.artifacts)
         setGithubConnected(list.githubConnected)
-        setSummary(head)
       })
       .catch((err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
       .finally(() => live && setLoading(false))
@@ -177,7 +162,6 @@ export function Artifacts() {
     if (next === view.kind) return
     // Each view starts with a fresh search and sort, as enterprise's sub-tabs do.
     setRows(null)
-    setSummary(null)
     update({ kind: next, q: '', sort: 'created', dir: 'desc' })
   }
 
@@ -201,10 +185,6 @@ export function Artifacts() {
           The pull requests and tickets your sessions worked on, costed from your sessions alone.
         </p>
       ) : null}
-
-      <TileGrid>
-        <Headline kind={view.kind} summary={summary} />
-      </TileGrid>
 
       {error ? <Alert>{error.message}</Alert> : null}
       {!rows ? (
@@ -246,24 +226,6 @@ export function Artifacts() {
         </>
       )}
     </div>
-  )
-}
-
-/** The headline: cost per merged PR, or per closed Jira item, over the window. */
-function Headline({ kind, summary }: { kind: ArtifactKind; summary: ArtifactSummary | null }) {
-  const count = summary?.count ?? 0
-  // Enterprise's wording: every level of a ticket tree counts as a unit, so
-  // this is spend per closed Jira item, not per delivered increment.
-  const sub =
-    kind === 'pr'
-      ? `${count} ${count === 1 ? 'PR' : 'PRs'} merged`
-      : `${count} ${count === 1 ? 'item' : 'items'} closed`
-  return (
-    <Tile
-      label={kind === 'pr' ? 'Cost per merged PR' : 'Cost per closed Jira item'}
-      value={summary?.costPerUnit != null ? usd(summary.costPerUnit) : '—'}
-      sub={summary ? (summary.estimated ? `${sub} · includes estimated cost` : sub) : '…'}
-    />
   )
 }
 
