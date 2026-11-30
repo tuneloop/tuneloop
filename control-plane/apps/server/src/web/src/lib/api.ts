@@ -727,7 +727,7 @@ export interface TranscriptTurn {
   /** An assistant turn's thinking, where the recording has its text. */
   thinking?: string
   tools: TranscriptTool[]
-  /** On a `system` turn: where the history was rewound, compacted or broken. */
+  /** On a `system` turn: where the history was rewound, compacted or broken, or a background task reported (`background_task`, its report the text). */
   mark?: string
   /** On a `history_branch` mark: the turn the new branch continues from (global index; -1 for the start). */
   fork?: number

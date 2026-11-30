@@ -105,6 +105,21 @@ class TextHistory(unittest.TestCase):
         self.assertIn("[user]\nand switch to opus for this\n\n[the user ran /model opus]", text)
         self.assertNotIn("local-command-caveat", text)
 
+    def test_a_background_tasks_event_is_a_note_and_no_turn_of_the_developers(self):
+        # An imported Claude Code transcript records the event as a <task-notification>; the wire carries it as a
+        # reminder (crates/core/src/turn.rs, `BackgroundEvent`). Nobody typed it, so it opens no turn.
+        note = (
+            '<task-notification>\n<task-id>b1</task-id>\n<summary>Background command "make" completed</summary>\n'
+            "</task-notification>"
+        )
+        event = {"kind": "user", "text": note, "blocks": [{"type": "text", "text": note}]}
+        self.assertFalse(history.is_real_user_event(event))
+        text, _ = history.text_history(
+            {"events": [_user("run make in the background"), _agent({"type": "text", "text": "Started."}), event]},
+            budget=100_000,
+        )
+        self.assertTrue(text.endswith(f"[you]\nStarted.\n\n[notification]\n{note}"))
+
     def test_a_message_typed_mid_turn_reads_as_the_developer_typed_it(self):
         wrapped = (
             "The user sent a new message while you were working:\nbranch off from main please\n\nThis is how Claude "

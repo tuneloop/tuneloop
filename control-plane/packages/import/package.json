@@ -10,6 +10,7 @@
     "./*": "./src/*.ts"
   },
   "dependencies": {
+    "@tuneloop/cp-store": "workspace:*",
     "acorn": "^8.17.0"
   }
 }

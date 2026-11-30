@@ -10,6 +10,7 @@
  * (`markOpeners`), which is what the readers key turns on (`requestId`, `turnKind`). The import names no request:
  * nothing the readers read needs one, and a transcript holds none.
  */
+import { isPromptText } from '@tuneloop/cp-store/session-doc'
 import { codex, type Rollout } from './codex'
 import type { OcDb } from './enterprise/adapters/opencode/db'
 import { opencode } from './opencode'
@@ -37,24 +38,15 @@ export function stripReminders(text: string): string {
     .trim()
 }
 
-/** Claude Code's own text inside a message that is otherwise the developer's: `turn.rs`'s `is_synthetic`. */
-const SYNTHETIC =
-  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\./i
-
-/** A background task's event as the transcript writes it. The wire carries it as a reminder, which `turn.rs`
- * strips, so it is no more what the developer said than the reminder is. */
-const TASK_NOTIFICATION = '<task-notification>'
-
 /**
- * Whether the developer sent a message: `turn.rs`'s reading of what opens a turn, on one message. Text that is left
- * once the harness's reminders and its own blocks are out, an image or a file, or the result that approves a plan.
- * Not a compaction's summary, which Claude Code writes and flags (`isCompactSummary`).
+ * Whether the developer sent a message: `turn.rs`'s reading of what opens a turn, on one message. Text the harness
+ * did not write (`isPromptText`, the rule every reader of a document shares), an image or a file, or the result
+ * that approves a plan. Not a compaction's summary, which Claude Code writes and flags (`isCompactSummary`).
  */
 function sentByDeveloper(e: UserMessage, lines: Lines, names: Map<string, string>): boolean {
   const line = e.uuid ? lines.get(e.uuid) : undefined
   if (line?.isCompactSummary) return false
-  const said = e.blocks.flatMap((b) => (b.type === 'text' ? [stripReminders(b.text)] : []))
-  if (said.some((t) => t && !SYNTHETIC.test(t) && !t.startsWith(TASK_NOTIFICATION))) return true
+  if (e.blocks.some((b) => b.type === 'text' && isPromptText(b.text))) return true
   // The adapter keeps no image block, so the line says.
   const content = line?.message?.content
   if (Array.isArray(content) && content.some((b) => b?.type === 'image' || b?.type === 'document')) return true

@@ -281,6 +281,27 @@ describe('turns', () => {
       ['system', 'compact_boundary', 'agent-1'],
     ])
   })
+
+  // An imported Claude Code transcript records a background task's event as a <task-notification>; the wire
+  // carries it as a reminder (crates/core/src/turn.rs, `BackgroundEvent`). Nobody typed it.
+  it("a background task's event is a mark saying what it reported, not a prompt", () => {
+    const note =
+      '<task-notification>\n<task-id>b7q2xk</task-id>\n<status>completed</status>\n<summary>Background command "cargo test" completed (exit code 0)</summary>\n</task-notification>'
+    const t = buildTranscript(
+      doc([
+        user('run the tests in the background', 0),
+        assistant([{ type: 'text', text: 'Started.' }], 1),
+        user(note, 2),
+        assistant([{ type: 'text', text: 'They pass.' }], 3),
+      ]),
+    )
+    expect(t.turns.map((x) => [x.role, x.mark ?? null, x.text])).toEqual([
+      ['user', null, 'run the tests in the background'],
+      ['assistant', null, 'Started.'],
+      ['system', 'background_task', 'Background command "cargo test" completed (exit code 0)'],
+      ['assistant', null, 'They pass.'],
+    ])
+  })
 })
 
 describe('rewinds', () => {
@@ -492,6 +513,22 @@ describe('edits', () => {
           user('bump x', 0),
           assistant([{ type: 'tool_use', id: 'ts', name: 'ToolSearch', input: {} }], 1),
           loaded,
+          assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 3),
+        ],
+        [edit],
+      ),
+    )
+    expect(edits.map((e) => e.userTurn)).toEqual([0])
+  })
+
+  it("an edit after a background task's event links back to the prompt, not to the event", () => {
+    const note = '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>'
+    const edits = fileChanges(
+      doc(
+        [
+          user('bump x once the build is done', 0),
+          assistant([{ type: 'text', text: 'Waiting on the build.' }], 1),
+          user(note, 2),
           assistant([{ type: 'tool_use', id: 'tu_e', name: 'Edit', input: edit.input }], 3),
         ],
         [edit],
