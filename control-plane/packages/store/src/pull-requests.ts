@@ -212,7 +212,10 @@ export async function prsDueForDetails(db: DB, orgId: string, limit: number): Pr
               p.updated_at
          FROM pull_requests p
         WHERE p.org_id = $1
-          AND (p.details_at IS NULL OR p.updated_at > p.details_at)
+          -- Or merged with no merge commit recorded: read under 2026-03-10, which leaves it out (github.ts,
+          -- PULLS_API_VERSION). Content match needs it, and reading the PR again under 2022-11-28 gives it.
+          AND (p.details_at IS NULL OR p.updated_at > p.details_at
+               OR (p.state = 'merged' AND p.merge_commit_sha IS NULL))
           AND (EXISTS (SELECT 1 FROM artifacts a WHERE a.org_id = p.org_id AND a.id = p.artifact_id)
                OR p.merged_at > now() - make_interval(days => $3))
           -- One GitHub said it has no PR for since it was last listed.

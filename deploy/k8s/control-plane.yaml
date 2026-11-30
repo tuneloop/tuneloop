@@ -122,6 +122,11 @@ spec:
               value: blobs
             - name: LOG_LEVEL
               value: info
+            # V8's heap held under the container's limit, so the analysis
+            # loop's documents (a long session's is hundreds of MB parsed)
+            # are collected before the kernel kills the pod for them.
+            - name: NODE_OPTIONS
+              value: --max-old-space-size=768
           readinessProbe:
             httpGet:
               path: /api/health
@@ -135,13 +140,16 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 128Mi
+              memory: 256Mi
             limits:
-              # Node plus Fastify plus a pg pool. Generous on purpose and
-              # unrelated to the gateway's 512Mi, which is a limit worth
+              # Node plus Fastify plus a pg pool, and since docs/artifacts.md
+              # the analysis loop, which parses each session's document whole:
+              # 512Mi was OOM-killed on 2026-11-30 working through prod's
+              # backlog, a 12 MB and a 39 MB (gzipped) document one after the
+              # other. Unrelated to the gateway's 512Mi, which is a limit worth
               # respecting for a different reason -- see `deploy/README.md` on
               # never running the CLI inside the gateway pod.
-              memory: 512Mi
+              memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
             # Nothing here writes to disk: sessions, configuration and

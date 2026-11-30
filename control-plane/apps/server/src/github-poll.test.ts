@@ -275,6 +275,34 @@ describe('a PR’s details', () => {
     )
   }
 
+  // Before the poll asked for 2022-11-28, every merged PR was recorded without its merge commit, which content match
+  // needs: such a PR's details are read again, once, though the list's cursor is long past it.
+  it('reads again a merged PR recorded without its merge commit, until it has one', async () => {
+    const merged = hoursAgo(48)
+    const github = fakeGithub([
+      {
+        fullName: 'Acme/Widgets',
+        pulls: [
+          pull(9, merged, { state: 'closed', mergedAt: merged, closedAt: merged, mergeCommitSha: 'm'.repeat(40) }),
+        ],
+      },
+    ])
+    await poll(github)
+    await t.db.run(`UPDATE pull_requests SET merge_commit_sha = NULL WHERE number = 9`)
+    await t.db.run(`UPDATE github_repos SET cursor = now()`)
+    github.calls.length = 0
+    await later()
+    await poll(github)
+    expect(github.calls.filter((c) => c.startsWith('pull '))).toEqual(['pull acme/widgets#9'])
+    expect(await t.db.get(`SELECT merge_commit_sha FROM pull_requests WHERE number = 9`)).toEqual({
+      merge_commit_sha: 'm'.repeat(40),
+    })
+    github.calls.length = 0
+    await later()
+    await poll(github)
+    expect(github.calls.filter((c) => c.startsWith('pull '))).toEqual([])
+  })
+
   it('reads a linked PR’s size and commits once, and again when it changes', async () => {
     const github = fakeGithub([
       {

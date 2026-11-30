@@ -754,18 +754,30 @@ def run(
             titling = study_db.claim_title(conn) if settings.gateway_url else None
             if titling is not None:
                 print(title_one(conn, titling, settings, key), flush=True)
-            # Content match (docs/artifacts.md §6): a merged PR's lines against its committers' references.
-            attributing = pr_attribution_db.claim(conn, pr_attribution.ATTRIBUTION_VERSION)
-            if attributing is not None:
-                mirrors_of = lambda org: Mirrors(settings.mirror_dir, org, github.token(org))  # noqa: E731
-                print(pr_attribution.attribute_one(conn, attributing, mirrors_of), flush=True)
+            # Content match and references (docs/artifacts.md §5–6) are beside a study's work, never in its way:
+            # one that fails (a column the control plane's migrations haven't added yet, as when mining rolls
+            # before them) is said and the loop goes on, where it would end the thread and, with every thread,
+            # the service.
+            # Content match: a merged PR's lines against its committers' references.
+            attributing = None
+            try:
+                attributing = pr_attribution_db.claim(conn, pr_attribution.ATTRIBUTION_VERSION)
+                if attributing is not None:
+                    mirrors_of = lambda org: Mirrors(settings.mirror_dir, org, github.token(org))  # noqa: E731
+                    print(pr_attribution.attribute_one(conn, attributing, mirrors_of), flush=True)
+            except Exception as e:
+                print(f"pr attribution: the pass failed: {type(e).__name__}: {e}"[:500], flush=True)
             # Any recent session's reference, on what sandboxes no study waits for: no mining model needed.
-            referencing = references.claim(conn, study_prep.VERSION)
+            referencing = None
             held = False  # handed back: its session's snapshot is another worker's, or the provider didn't answer
-            if referencing is not None:
-                line = reference_one(conn, referencing, settings, github, blobs, key)
-                print(line, flush=True)
-                held = WAITING in line
+            try:
+                referencing = references.claim(conn, study_prep.VERSION)
+                if referencing is not None:
+                    line = reference_one(conn, referencing, settings, github, blobs, key)
+                    print(line, flush=True)
+                    held = WAITING in line
+            except Exception as e:
+                print(f"session reference: the pass failed: {type(e).__name__}: {e}"[:500], flush=True)
             idle = st is None and (prepping is None or waited) and titling is None and attributing is None
             if idle and (referencing is None or held):
                 if once:

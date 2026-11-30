@@ -93,6 +93,36 @@ def test_a_merged_pr_is_attributed_beside_the_studies_claims_with_no_mining_mode
     assert sleeps == [30.0]
 
 
+@pytest.mark.parametrize("failing", ["pr_attribution_db", "references"])
+def test_a_content_match_or_reference_claim_that_fails_is_said_and_the_loop_goes_on(monkeypatch, capsys, failing):
+    """These two are beside a study's work, never in its way: one failing (a column the control plane's migrations
+    haven't added yet, as when mining rolls before them) is printed, and the loop reaches its pause, rather than its
+    thread dying and, with every thread, the whole service. A study's own claims are as they were."""
+    sleeps, errors = [], []
+
+    def sleep(s):
+        sleeps.append(s)
+        raise Stop
+
+    def broken(conn, version):
+        raise RuntimeError("column u.commit_identity does not exist")
+
+    monkeypatch.setattr(worker.db, "connect", lambda url: None)
+    monkeypatch.setattr(worker, "check_setups", lambda conn, key, settings: None)
+    monkeypatch.setattr(worker.study_db, "claim_study", lambda conn: None)
+    monkeypatch.setattr(worker.pr_attribution_db, "claim", lambda conn, version: None)
+    monkeypatch.setattr(worker.references, "claim", lambda conn, version: None)
+    monkeypatch.setattr(getattr(worker, failing), "claim", broken)
+    monkeypatch.setattr(worker.GitHub, "keep_synced", lambda self: None)
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    monkeypatch.setattr(threading, "excepthook", lambda args: errors.append(args.exc_type))
+
+    worker.run(worker.Settings(database_url="postgres://", mirror_dir="/m"), None, None, label=lambda *a: None)
+    assert errors == [Stop], "only the test's own stop ends the loop"
+    assert sleeps, "the loop reached its pause"
+    assert "commit_identity does not exist" in capsys.readouterr().out
+
+
 def test_a_reference_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch):
     """A session's reference whose snapshot another worker is making, or whose provider didn't answer."""
     claims, sleeps = waiting_loop(monkeypatch, reference="reference")
