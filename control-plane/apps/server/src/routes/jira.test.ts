@@ -2,8 +2,9 @@
  * Settings → Jira: connecting an organization's Jira Cloud site with a service
  * account's email and API token (docs/artifacts.md §7).
  *
- * Jira is a fake behind `fetch`, answering `GET /rest/api/3/myself` for the one
- * token it knows. What is checked is ours: the token is sealed and never comes
+ * Jira is a fake behind `fetch`, answering `GET /rest/api/3/myself` for the
+ * tokens it knows: one without scopes at the site, and ones with scopes through
+ * Atlassian's API, as Jira takes them. What is checked is ours: the token is sealed and never comes
  * back, the site is normalized to a Jira Cloud origin, only owners and admins
  * reach any of it, and one organization's connection is invisible to another.
  */
@@ -11,6 +12,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 const TOKEN = 'ATATT3xFfGF0-good-token'
+/** Tokens with scopes, which only Atlassian's API takes: one with both scopes, and one with `read:jira-work` alone. */
+const SCOPED = 'ATATT3xFfGF0-scoped-token'
+const WORK_ONLY = 'ATATT3xFfGF0-work-only-token'
+const API = 'https://api.atlassian.com/ex/jira/cloud-acme'
 
 /** Jira, as the check sees it. */
 function fakeJira() {
@@ -22,12 +27,21 @@ function fakeJira() {
       const authorization = String((init?.headers as Record<string, string>)?.authorization ?? '')
       fake.calls.push({ url, authorization })
       if (fake.down) throw new TypeError('fetch failed')
+      if (url === 'https://acme.atlassian.net/_edge/tenant_info') return Response.json({ cloudId: 'cloud-acme' })
       if (!url.endsWith('/rest/api/3/myself')) return new Response('{}', { status: 404 })
       const [email, token] = Buffer.from(authorization.replace(/^Basic /, ''), 'base64')
         .toString()
         .split(':')
+      const me = Response.json({ accountId: '712020:bot', displayName: `Bot (${email})`, active: true })
+      if (url.startsWith(`${API}/`)) {
+        if (token === SCOPED) return me
+        if (token === WORK_ONLY) {
+          return Response.json({ code: 401, message: 'Unauthorized; scope does not match' }, { status: 401 })
+        }
+        return new Response('Unauthorized', { status: 401 })
+      }
       if (token !== TOKEN) return new Response('Unauthorized', { status: 401 })
-      return Response.json({ accountId: '712020:bot', displayName: `Bot (${email})`, active: true })
+      return me
     }) as typeof fetch,
   }
   return fake
@@ -166,6 +180,26 @@ describe('checking', () => {
     const unreachable = await check(owner)
     expect(unreachable.statusCode).toBe(502)
     expect(unreachable.json().error).toBe('Jira could not be reached. Check the site URL.')
+  })
+
+  it('signs in through Atlassian’s API with a token with scopes, which the site won’t take', async () => {
+    await set(owner, { ...good, apiToken: SCOPED })
+    const res = await check(owner)
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ ok: true, account: 'Bot (bot@acme.io)' })
+    // The site's cloud id is asked for without the token.
+    expect(jira.calls.map((c) => [c.url, c.authorization !== ''])).toEqual([
+      ['https://acme.atlassian.net/rest/api/3/myself', true],
+      ['https://acme.atlassian.net/_edge/tenant_info', false],
+      [`${API}/rest/api/3/myself`, true],
+    ])
+  })
+
+  it('says which scopes a token needs when it lacks one', async () => {
+    await set(owner, { ...good, apiToken: WORK_ONLY })
+    const res = await check(owner)
+    expect(res.statusCode).toBe(502)
+    expect(res.json().error).toBe('The API token is missing a scope. It needs read:jira-work and read:jira-user.')
   })
 
   it('has nothing to check before Jira is connected', async () => {

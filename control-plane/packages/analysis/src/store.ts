@@ -213,17 +213,13 @@ export async function finishAnalysis(
       `INSERT INTO artifacts (org_id, id, kind, ident, source, producer)
        SELECT $1, t.id, 'ticket', t.key, 'jira', $4
          FROM unnest($2::text[], $3::text[]) AS t(id, key)
-        WHERE ${KNOWN_KEY}
        ON CONFLICT (org_id, id) DO NOTHING`,
       [orgId, tickets.map((t) => t.id), tickets.map((t) => t.key), PRODUCERS.ticket],
     )
     await tx.run(
       `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, confidence, producer, verdict)
        SELECT $1, $2, l.* FROM unnest($3::text[], $4::text[], $5::text[], $6::float8[], $7::text[], $8::text[])
-                         AS l(artifact_id, role, source, confidence, producer, verdict)
-        WHERE l.producer <> $9
-           OR EXISTS (SELECT 1 FROM unnest($10::text[], $11::text[]) AS t(id, key)
-                       WHERE t.id = l.artifact_id AND ${KNOWN_KEY})`,
+                         AS l(artifact_id, role, source, confidence, producer, verdict)`,
       [
         ...key,
         a.links.map((l) => l.artifactId),
@@ -232,9 +228,6 @@ export async function finishAnalysis(
         a.links.map((l) => l.confidence ?? null),
         a.links.map((l) => l.producer),
         a.links.map((l) => l.verdict ?? null),
-        PRODUCERS.ticket,
-        a.tickets.map((t) => t.id),
-        a.tickets.map((t) => t.key),
       ],
     )
     await tx.run(
@@ -254,14 +247,6 @@ export async function finishAnalysis(
     return true
   })
 }
-
-/**
- * A key Jira has not said it doesn't know: enterprise drops a sighted key that
- * 404s, and `jira_missing_keys` holds those for 30 days before asking again.
- * Reads `t.key` and the organization as `$1`.
- */
-const KNOWN_KEY = `NOT EXISTS (SELECT 1 FROM jira_missing_keys m
-                    WHERE m.org_id = $1 AND m.key = t.key AND m.checked_at > now() - interval '30 days')`
 
 /**
  * Each PR's row, filled from `pull_requests` where the poll has one: what

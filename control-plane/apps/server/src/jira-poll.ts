@@ -6,12 +6,16 @@
  *
  * A pass over an organization:
  *
+ * 0. **Sign in** (`signIn`), at the site or, for a token with scopes, through
+ *    Atlassian's API. A token Jira won't take stops the pass here, its reason
+ *    recorded, before anything is read: such a token reads every issue as one
+ *    that "does not exist".
  * 1. **Tickets never read** (a PR's ticket, a key a session's commits name):
  *    fetched in batches of 100. A key the batch leaves out gets one `GET` to
- *    learn why, since a batch can't tell a key Jira doesn't know from one this
- *    account can't see; only a definitive 404 drops it, with its links, and
- *    records it so it isn't asked about for 30 days. A key already recorded is
- *    dropped without asking. This is enterprise's `fetchDetails`.
+ *    learn why. A 404 is recorded so the key isn't asked about for a day, and
+ *    the ticket is kept, its key alone, as it would be without Jira: Jira
+ *    answers 404 alike for a key it doesn't know and one this account can't
+ *    see. Enterprise's `fetchDetails` dropped it with its links.
  * 2. **Tickets read before:** read again only if Jira changed them since the
  *    last pass that succeeded, with a margin (`key in (…) AND updated >= …`).
  * 3. **Their parents and epics,** climbed to (`climbAncestors`), each given a row.
@@ -28,7 +32,6 @@ import type { DB } from '@tuneloop/cp-store'
 import {
   applyTicketSnapshot,
   claimJiraPolls,
-  dropTicket,
   finishJiraPoll,
   jiraConfigOf,
   jiraProblem,
@@ -115,6 +118,8 @@ export async function pollJiraOrg(
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       ...(options.sleep ? { sleep: options.sleep } : {}),
     })
+    // 0. Sign in: a token Jira won't take throws here, and the pass records why.
+    await jira.signIn()
     /** Every issue written this pass, by key: the climb's seeds and its stop. */
     const applied = new Map<string, ParsedIssue>()
     const apply = async (issue: ParsedIssue, insert = false) => {
@@ -124,10 +129,9 @@ export async function pollJiraOrg(
     }
     const { unread, read } = await ticketKeys(db, orgId)
 
-    // 1. Never read.
+    // 1. Never read, but for keys Jira answered 404 for within the day.
     const known = await missingKeys(db, orgId, unread)
-    for (const k of unread) if (known.has(k)) await dropTicket(db, orgId, k)
-    /** One key on its own: written, kept when Jira won't say, or dropped when Jira doesn't know it. */
+    /** One key on its own: written, or kept as it is when Jira won't show it, a 404 recorded. */
     const alone = async (k: string) => {
       let single: ParsedIssue | null
       try {
@@ -140,7 +144,6 @@ export async function pollJiraOrg(
       }
       if (!single) {
         await recordMissingKey(db, orgId, k)
-        await dropTicket(db, orgId, k)
         return
       }
       await apply(single)

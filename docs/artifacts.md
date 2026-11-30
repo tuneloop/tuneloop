@@ -392,6 +392,11 @@ two from a settings field and from its upload hook. We have neither, so:
 
 - **Settings → Jira:** the site URL, the service account's email and API
   token, and a connection check.
+  - The token may have scopes or not. One without signs in at the site. One
+    with scopes, which a service account's must have, works only through
+    Atlassian's API (`api.atlassian.com/ex/jira/<cloudId>`), and needs
+    `read:jira-work` and `read:jira-user`. The site's public tenant lookup
+    (`/_edge/tenant_info`) gives the cloud id.
   - `org_jira` goes in the control-plane ledger beside the credentials,
     since only the control plane reads it.
   - Settings shows when the poll last ran.
@@ -399,19 +404,30 @@ two from a settings field and from its upload hook. We have neither, so:
   - Basic auth;
   - `issuesByKeys` through `/rest/api/3/search/jql`, 100 keys at a time,
     and `issue()`;
-  - a 404 recorded in `jira_missing_keys` and checked again after 30 days;
+  - a 404 recorded in `jira_missing_keys` and asked about again after a day
+    (enterprise: 30);
   - one retry on a 429.
   - Also ported: `parseJiraIssue`, `normalizeJiraState` with
     `NEGATIVE_OUTCOMES`, and the climb to parents and epics
     (`jira/ancestors.ts`, up to 5 rungs).
 - **Fetch and poll.**
+  - Each pass signs in first: at the site, then, on a 401, through Atlassian's
+    API. A token neither takes stops the pass with its reason, before anything
+    is read.
+    - Added after 2026-11-30, when a token with scopes saved against the site
+      had every issue answer 404, and the poll dropped all 107 tickets of one
+      organization, with their links.
   - A key is fetched when it is first linked.
   - Every 10 minutes, linked tickets updated since the last poll are read
     again (`key in (…) AND updated >= …`).
   - As enterprise's authoritative path allows, status may move backwards,
     and a reopen clears `completed_at`.
-  - A key Jira doesn't know is dropped, as enterprise drops a sighted key
-    that 404s.
+  - A key Jira won't show is kept, its key alone, as without Jira. Jira
+    answers 404 alike for a key it doesn't know and one this account can't
+    see, so a 404 is no reason to drop anything. Enterprise dropped such a
+    key with its links.
+    - Choosing a PR's ticket, a key Jira answered 404 for within the day loses
+      to any other the PR names.
 - **A ticket is a `jira:KEY` artifact** with its parent as
   `parent_artifact_id`.
 - **A PR's ticket, for now.** It is the key in the PR's title, else in its

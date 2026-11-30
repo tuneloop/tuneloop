@@ -11,8 +11,10 @@
  * tell "definitely absent" (null) from "could not tell" (a throw) and keep a
  * ticket in the second case.
  *
- * Two additions: `myself()`, for the connection check, and an extra JQL clause
- * on `issuesByKeys`, for the poll's re-read of what changed since its last pass.
+ * Additions: `signIn()`, for the connection check and the start of each poll
+ * pass, which also finds where the token is taken (the site, or Atlassian's API
+ * for a token with scopes); and an extra JQL clause on `issuesByKeys`, for the
+ * poll's re-read of what changed since its last pass.
  * Left behind: `issueText` and `adfToText` (prose for enterprise's LLM steps,
  * not ported) and `jiraFromSettings` (enterprise's settings blob; the config
  * here is the organization's `org_jira` row).
@@ -75,6 +77,16 @@ export function jiraBrowseUrl(siteUrl: string | null | undefined, key: string | 
   return `${base}/browse/${issueKey}`
 }
 
+/**
+ * Atlassian's API, which a token with scopes must be sent through: `/ex/jira/<cloudId>` in place of the site
+ * (https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/). The site
+ * itself takes only a token without scopes.
+ */
+export const ATLASSIAN_API = 'https://api.atlassian.com'
+
+/** What Jira says when a token with scopes lacks the one a call needs. */
+const SCOPE_MISMATCH = /scope does not match/i
+
 /** Jira's own cap. Clamped here so the short-page loop termination stays correct. */
 const MAX_PAGE_SIZE = 100
 const DEFAULT_PAGE_SIZE = 50
@@ -111,6 +123,8 @@ export class JiraRestGateway implements JiraGateway {
   private fetchImpl: typeof fetch
   private sleep: (ms: number) => Promise<void>
   private authHeader: string
+  /** Where calls go: the site, until `signIn()` finds the token is taken only through Atlassian's API. */
+  private base: string
 
   constructor(
     private cfg: JiraConfig,
@@ -119,6 +133,7 @@ export class JiraRestGateway implements JiraGateway {
     this.fetchImpl = opts?.fetchImpl ?? fetch
     this.sleep = opts?.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
     this.authHeader = `Basic ${Buffer.from(`${cfg.apiEmail}:${cfg.apiToken}`).toString('base64')}`
+    this.base = cfg.siteUrl
   }
 
   /**
@@ -127,7 +142,7 @@ export class JiraRestGateway implements JiraGateway {
    */
   private async json<T>(path: string): Promise<T | null> {
     for (let attempt = 0; ; attempt++) {
-      const res = await this.fetchImpl(`${this.cfg.siteUrl}${path}`, {
+      const res = await this.fetchImpl(`${this.base}${path}`, {
         headers: {
           accept: 'application/json',
           'user-agent': 'tuneloop',
@@ -141,7 +156,9 @@ export class JiraRestGateway implements JiraGateway {
         continue
       }
       if (!res.ok) {
-        throw new JiraApiError(`Jira ${path}: ${res.status} ${(await res.text()).slice(0, 200)}`, res.status)
+        const text = (await res.text()).slice(0, 200)
+        const reason = res.status === 401 && SCOPE_MISMATCH.test(text) ? 'missing_scope' : undefined
+        throw new JiraApiError(`Jira ${path}: ${res.status} ${text}`, res.status, reason)
       }
       return (await res.json()) as T
     }
@@ -208,7 +225,49 @@ export class JiraRestGateway implements JiraGateway {
     return out
   }
 
-  /** Who the email and token sign in as: Settings' connection check. */
+  /**
+   * Sign in, and say who as: Settings' connection check, and the first call of every poll pass, so that a token
+   * Jira won't take stops the pass before anything is read. A token without scopes signs in at the site. One with
+   * scopes the site answers 401, and every other call as it would answer no one (each issue "does not exist"), so
+   * on a 401 the token is tried through Atlassian's API, at the cloud id the site's tenant lookup names; where it
+   * signs in, every later call goes. Throws the site's refusal when the API refuses the token too, or the API's
+   * when it says a scope is missing.
+   */
+  async signIn(): Promise<{ accountId: string | null; displayName: string | null }> {
+    this.base = this.cfg.siteUrl
+    try {
+      return await this.myself()
+    } catch (atSite) {
+      if (!(atSite instanceof JiraApiError) || atSite.status !== 401) throw atSite
+      const cloudId = await this.cloudId()
+      if (!cloudId) throw atSite
+      this.base = `${ATLASSIAN_API}/ex/jira/${encodeURIComponent(cloudId)}`
+      try {
+        return await this.myself()
+      } catch (viaApi) {
+        this.base = this.cfg.siteUrl
+        if (viaApi instanceof JiraApiError && viaApi.reason === 'missing_scope') throw viaApi
+        throw atSite
+      }
+    }
+  }
+
+  /** The site's cloud id, from its public tenant lookup (no token sent); null when the site doesn't say. */
+  private async cloudId(): Promise<string | null> {
+    try {
+      const res = await this.fetchImpl(`${this.cfg.siteUrl}/_edge/tenant_info`, {
+        headers: { accept: 'application/json', 'user-agent': 'tuneloop' },
+        signal: AbortSignal.timeout(JIRA_TIMEOUT_MS),
+      })
+      if (!res.ok) return null
+      const body = (await res.json()) as { cloudId?: unknown }
+      return typeof body.cloudId === 'string' && body.cloudId ? body.cloudId : null
+    } catch {
+      return null
+    }
+  }
+
+  /** Who the email and token sign in as, wherever calls go now. */
   async myself(): Promise<{ accountId: string | null; displayName: string | null }> {
     const body = await this.json<{ accountId?: unknown; displayName?: unknown }>('/rest/api/3/myself')
     // A 404 here is not an answer about an issue: it is no Jira at this address.
@@ -220,12 +279,13 @@ export class JiraRestGateway implements JiraGateway {
   }
 }
 
-/** A Jira response we could neither use nor call absent. Carries the status so
- *  callers can keep a ticket on 401/403/5xx and only drop it on a real 404. */
+/** A Jira response we could neither use nor call absent, with its status, and why when Jira said: a token with
+ *  scopes that lacks the one a call needs. */
 export class JiraApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly reason?: 'missing_scope',
   ) {
     super(message)
     this.name = 'JiraApiError'

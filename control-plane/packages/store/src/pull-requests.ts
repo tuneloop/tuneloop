@@ -291,13 +291,21 @@ export type PrTicketSource = 'title' | 'branch' | 'commits'
 /**
  * A PR's ticket (docs/artifacts.md §7): the key in its title, else in its head
  * branch, else the key its commit messages name most, the first seen winning a
- * tie. A commit counts once however often its message repeats a key. Keys Jira
- * said it doesn't know are passed over.
+ * tie. A commit counts once however often its message repeats a key. A key Jira
+ * answered 404 for lately loses to any other; with no other, it is the PR's
+ * ticket all the same, as it would be without Jira.
  *
  * One ticket is this version's simplification, not a rule: `pr_ticket` holds any
  * number, and nothing downstream assumes one (§11 names them all).
  */
 export function choosePrTicket(
+  pr: { title: string | null; headRef: string | null; commitMessages: readonly (string | null)[] },
+  missing: ReadonlySet<string>,
+): { key: string; source: PrTicketSource } | null {
+  return (missing.size ? chooseAmong(pr, missing) : null) ?? chooseAmong(pr, new Set())
+}
+
+function chooseAmong(
   pr: { title: string | null; headRef: string | null; commitMessages: readonly (string | null)[] },
   missing: ReadonlySet<string>,
 ): { key: string; source: PrTicketSource } | null {

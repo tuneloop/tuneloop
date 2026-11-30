@@ -77,7 +77,7 @@ export function registerJiraRoutes(app: FastifyInstance, deps: JiraDeps): void {
     const config = await jiraConfigOf(deps.db, deps.configKey, v.orgId)
     if (!config) return reply.code(409).send({ error: 'Jira is not connected' })
     try {
-      const me = await new JiraRestGateway(config, deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}).myself()
+      const me = await new JiraRestGateway(config, deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}).signIn()
       return reply.send({ ok: true, account: me.displayName })
     } catch (error) {
       const problem = jiraProblem(error)
