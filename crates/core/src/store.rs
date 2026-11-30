@@ -303,6 +303,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "072_pr_base_sha",
         include_str!("../../../migrations/072_pr_base_sha.sql"),
     ),
+    (
+        "073_imported_classifications",
+        include_str!("../../../migrations/073_imported_classifications.sql"),
+    ),
+    (
+        "074_session_enrichment",
+        include_str!("../../../migrations/074_session_enrichment.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -358,6 +366,19 @@ pub const RECORD_EVIDENCE: &str = "insert into classifications (
      prompt_system, prompt_user, response,
      input_tokens, output_tokens, cost_usd, took_ms
  ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
+
+/// [`RECORD_EVIDENCE`] for a turn of an imported session, which has no
+/// `requests` row to write back to: the answer is recorded here alone, under
+/// the organization and the session, since the turn's id is the harness's and
+/// need not be unique beyond its session (073).
+///
+/// Parameters as [`RECORD_EVIDENCE`], then `$14` the organization and `$15`
+/// the session.
+pub const RECORD_IMPORTED_EVIDENCE: &str = "insert into classifications (
+     request_id, model, signals, fingerprint, status, error,
+     prompt_system, prompt_user, response,
+     input_tokens, output_tokens, cost_usd, took_ms, org_id, session_id
+ ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -502,8 +523,13 @@ pub struct ClaimedTurn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredTurn {
     /// The request that opened it: a developer's ask, or a subagent's spawn.
+    /// For an imported session, the id its document names the turn by.
     pub opener: String,
-    /// What this question answered on the opener, with its header signals.
+    /// `user` for a developer's ask on the main thread, `subagent` for a
+    /// subagent's spawn.
+    pub kind: String,
+    /// What the question it was read under answered on the opener (any
+    /// question, under [`Answers::Any`]), with its header signals.
     pub labels: Option<crate::signal::Labels>,
     /// Its continuations on its own lineage, in order.
     pub continuations: Vec<StoredContinuation>,
@@ -589,8 +615,32 @@ pub enum ClassifyScope<'a> {
     /// Those received since then: the occasional run over recent traffic.
     Since(std::time::SystemTime),
     /// Those of these sessions, however old: what task mining labels before
-    /// it segments them.
-    Sessions(&'a [String]),
+    /// it segments them. With `main_thread`, the developer's own turns alone
+    /// (`turn_kind = 'user'`), no subagent's.
+    Sessions {
+        ids: &'a [String],
+        main_thread: bool,
+    },
+}
+
+/// Which answers a turn's label is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answers<'a> {
+    /// One question's, by its fingerprint: what a run asking it labels with.
+    Under(&'a str),
+    /// Whichever question's is latest: what a run that keeps every answer
+    /// already given labels with (`router labels --keep-answers`).
+    Any,
+}
+
+impl Answers<'_> {
+    /// The fingerprint a statement binds: `null` for any question's.
+    fn fingerprint(&self) -> Option<&str> {
+        match self {
+            Answers::Under(fingerprint) => Some(fingerprint),
+            Answers::Any => None,
+        }
+    }
 }
 
 /// A session a worker has claimed (`Store::claim_sessions`).
@@ -918,7 +968,8 @@ impl Store {
     /// captured, and with no worker draining it continuously that is most of
     /// the table, so a run says what it means to pay for: a window, or the
     /// sessions a dataset picked. Rows outside it are left null rather than
-    /// marked, so a wider run can still reach them.
+    /// marked, so a wider run can still reach them. Over sessions' main
+    /// threads alone, a subagent's turn is outside it too.
     pub async fn claim_for_classification(
         &self,
         org_id: &str,
@@ -947,10 +998,13 @@ impl Store {
                     .query(&claim("q.received_at >= $3"), &[&org_id, &limit, &since])
                     .await
             }
-            ClassifyScope::Sessions(sessions) => {
-                let bound = format!("q.session_id = any($3) and {}", part_of_its_session("q"));
+            ClassifyScope::Sessions { ids, main_thread } => {
+                let mut bound = format!("q.session_id = any($3) and {}", part_of_its_session("q"));
+                if main_thread {
+                    bound.push_str(" and q.turn_kind = 'user'");
+                }
                 self.client
-                    .query(&claim(&bound), &[&org_id, &limit, &sessions])
+                    .query(&claim(&bound), &[&org_id, &limit, &ids])
                     .await
             }
         }
@@ -970,13 +1024,21 @@ impl Store {
     /// `fingerprint`, ok or not, it is not offered again, so a run ends. Two
     /// runs at once may each ask about the same turn; that costs a call and
     /// writes a second row of evidence, nothing more.
+    ///
+    /// With `main_thread`, the developer's own turns alone, as the claim.
     pub async fn answered_under_another_question(
         &self,
         org_id: &str,
         sessions: &[String],
+        main_thread: bool,
         fingerprint: &str,
         limit: i64,
     ) -> Result<Vec<ClaimedTurn>, StoreError> {
+        let kinds = if main_thread {
+            "('user')"
+        } else {
+            "('user', 'subagent')"
+        };
         let rows = self
             .client
             .query(
@@ -986,7 +1048,7 @@ impl Store {
                       where r.org_id = $1
                         and r.session_id = any($2)
                         and {}
-                        and r.turn_kind in ('user', 'subagent')
+                        and r.turn_kind in {kinds}
                         and r.classifier_status is not null
                         and r.classifier_status <> 'running'
                         and r.classifier_fingerprint is distinct from $3
@@ -1008,22 +1070,27 @@ impl Store {
     ///
     /// The question's answers are the row's own when it was answered under
     /// `fingerprint`, which is what routing saw, and otherwise the latest
-    /// answer recorded as evidence under it. Beside them go the values of the
-    /// `headers` signals, read off the request: a fact about it, which holds
-    /// whichever question was asked, and which evidence (the classifier's
-    /// answer alone) does not carry. A turn with none of these has no label
-    /// (`None`).
+    /// answer recorded as evidence under it. Under [`Answers::Any`], the
+    /// same with any question's answer counting. Beside them go the values of
+    /// the `headers` signals, read off the request: a fact about it, which
+    /// holds whichever question was asked, and which evidence (the
+    /// classifier's answer alone) does not carry. A turn with none of these
+    /// has no label (`None`).
+    ///
+    /// With `main_thread`, the developer's own turns alone: no subagent's.
     pub async fn turn_labels(
         &self,
         org_id: &str,
         session_id: &str,
-        fingerprint: &str,
+        answers: Answers<'_>,
+        main_thread: bool,
         headers: &[String],
     ) -> Result<std::collections::BTreeMap<String, Option<crate::signal::Labels>>, StoreError> {
         Ok(self
-            .labelled_turns(org_id, session_id, fingerprint, headers)
+            .labelled_turns(org_id, session_id, answers, headers)
             .await?
             .into_iter()
+            .filter(|turn| !main_thread || turn.kind == "user")
             .map(|turn| {
                 let label = turn.label();
                 (turn.opener, label)
@@ -1032,20 +1099,39 @@ impl Store {
     }
 
     /// A session's turns as stored: each request that opened one, with its
-    /// labels under `fingerprint` (and its `headers` signals), and the
+    /// labels under `answers` (and its `headers` signals), and the
     /// continuations that followed it on its own lineage, in order.
     ///
     /// What [`Store::turn_labels`] folds, and what the re-run pass of `router
     /// labels` walks: a turn short of data is classified again on its
     /// continuations, and a continuation this question already answered -- a
     /// live re-run, or an earlier pass -- is not asked again.
+    ///
+    /// **An imported session's** turns are the ones its document declares
+    /// ([`crate::session::imported::openers`]), by the ids it names them by,
+    /// with their answers ([`Store::imported_answers`]). It has no requests
+    /// and so no continuations, and no header was recorded for it.
     pub async fn labelled_turns(
         &self,
         org_id: &str,
         session_id: &str,
-        fingerprint: &str,
+        answers: Answers<'_>,
         headers: &[String],
     ) -> Result<Vec<StoredTurn>, StoreError> {
+        if let Some(events) = self.imported_document(org_id, session_id).await? {
+            let mut answered = self.imported_answers(org_id, session_id, answers).await?;
+            return Ok(crate::session::imported::openers(&events)
+                .into_iter()
+                .map(|opener| StoredTurn {
+                    labels: answered.remove(&opener.request_id),
+                    opener: opener.request_id,
+                    kind: opener.kind,
+                    continuations: Vec::new(),
+                })
+                .collect());
+        }
+        // Null for any question's answer, which every `$3` below lets through.
+        let fingerprint = answers.fingerprint();
         let rows = self
             .client
             .query(
@@ -1054,11 +1140,12 @@ impl Store {
                             r.record -> 'request_headers',
                             nullif(
                                 coalesce(
-                                    case when r.classifier_fingerprint = $3
+                                    case when ($3::text is null or r.classifier_fingerprint = $3)
                                               and r.classifier_status = 'ok'
                                          then r.signals end,
                                     (select c.signals from classifications c
-                                      where c.request_id = r.id and c.fingerprint = $3
+                                      where c.request_id = r.id
+                                        and ($3::text is null or c.fingerprint = $3)
                                         and c.status = 'ok'
                                       order by c.created_at desc, c.id desc
                                       limit 1),
@@ -1075,11 +1162,12 @@ impl Store {
                                                         where h.key = any($4)),
                                                       '{{}}'::jsonb) end,
                                 '{{}}'::jsonb),
-                            (r.classifier_fingerprint = $3
+                            (($3::text is null or r.classifier_fingerprint = $3)
                                  and r.classifier_status is not null
                                  and r.classifier_status <> 'running')
                              or exists (select 1 from classifications c
-                                         where c.request_id = r.id and c.fingerprint = $3)
+                                         where c.request_id = r.id
+                                           and ($3::text is null or c.fingerprint = $3))
                        from requests r
                       where r.org_id = $1
                         and r.session_id = $2
@@ -1133,6 +1221,7 @@ impl Store {
             open.insert(lineage, turns.len());
             turns.push(StoredTurn {
                 opener: id,
+                kind: kind.unwrap_or_default(),
                 labels,
                 continuations: Vec::new(),
             });
@@ -1185,6 +1274,89 @@ impl Store {
             .await
             .map(drop)
             .map_err(StoreError::Query)
+    }
+
+    /// [`Store::lock_classifier`] if no other run holds it, without waiting:
+    /// `false` when one does. For a caller that would rather come back later
+    /// than sit behind a study's labelling (`router labels --no-wait`).
+    pub async fn try_lock_classifier(&self, org_id: &str) -> Result<bool, StoreError> {
+        self.client
+            .query_one(
+                "select pg_try_advisory_lock(hashtextextended('tuneloop.classifier:' || $1, 0))",
+                &[&org_id],
+            )
+            .await
+            .map(|row| row.get(0))
+            .map_err(StoreError::Query)
+    }
+
+    /// An imported session's document, as its events: `None` for a session
+    /// the gateway captured, or one the organization doesn't have.
+    ///
+    /// Imported is `cost_source = 'import'`: once the gateway captures the
+    /// session too, the rebuild replaces the document and the session is
+    /// read from its requests.
+    pub async fn imported_document(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> Result<Option<Vec<crate::session::model::Event>>, StoreError> {
+        let row = self
+            .client
+            .query_opt(
+                "select b.gz from sessions s
+                   join session_blobs b using (org_id, session_id)
+                  where s.org_id = $1 and s.session_id = $2 and s.cost_source = 'import'",
+                &[&org_id, &session_id],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        crate::session::imported::events_of(row.get(0))
+            .map(Some)
+            .map_err(|source| StoreError::Document {
+                id: session_id.to_string(),
+                source,
+            })
+    }
+
+    /// The latest answer recorded on each turn of an imported session, by
+    /// the id its document names the turn by: `ok` answers only, under
+    /// `answers`'s question or any.
+    ///
+    /// Scoped by the organization and the session the rows name (073),
+    /// because the ids are the harness's and need not be unique beyond it.
+    pub async fn imported_answers(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        answers: Answers<'_>,
+    ) -> Result<std::collections::BTreeMap<String, crate::signal::Labels>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "select distinct on (c.request_id) c.request_id, c.signals
+                   from classifications c
+                  where c.org_id = $1 and c.session_id = $2 and c.status = 'ok'
+                    and c.signals is not null
+                    and ($3::text is null or c.fingerprint = $3)
+                  order by c.request_id, c.created_at desc, c.id desc",
+                &[&org_id, &session_id, &answers.fingerprint()],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        rows.iter()
+            .map(|row| {
+                let id: String = row.get(0);
+                let signals: serde_json::Value = row.get(1);
+                match serde_json::from_value(signals) {
+                    Ok(labels) => Ok((id, labels)),
+                    Err(source) => Err(StoreError::Labels { id, source }),
+                }
+            })
+            .collect()
     }
 
     // ---- gateway keys ----
@@ -3150,7 +3322,14 @@ mod postgres_backed {
         let sessions = ["s1".to_string()];
 
         let mut claimed = ids(store
-            .claim_for_classification("org_test", ClassifyScope::Sessions(&sessions), 20)
+            .claim_for_classification(
+                "org_test",
+                ClassifyScope::Sessions {
+                    ids: &sessions,
+                    main_thread: false,
+                },
+                20,
+            )
             .await
             .expect("claiming"));
         claimed.sort();
@@ -3162,7 +3341,7 @@ mod postgres_backed {
             answered(&store, id, "ok", Some("fp_before"), Some(plan.clone())).await;
         }
         let offered = store
-            .answered_under_another_question("org_test", &sessions, "fp_now", 20)
+            .answered_under_another_question("org_test", &sessions, false, "fp_now", 20)
             .await
             .expect("selecting");
         assert_eq!(ids(offered), ["r1", "r2"]);
@@ -3171,7 +3350,7 @@ mod postgres_backed {
             evidence(&store, id, "fp_now", "ok", Some(plan.clone())).await;
         }
         let labels = store
-            .turn_labels("org_test", "s1", "fp_now", &[])
+            .turn_labels("org_test", "s1", Answers::Under("fp_now"), false, &[])
             .await
             .expect("reading labels");
         assert_eq!(labels.keys().collect::<Vec<_>>(), ["r1", "r2"]);
@@ -3731,7 +3910,14 @@ mod postgres_backed {
 
         let sessions = ["s1".to_string()];
         let claimed = store
-            .claim_for_classification("org_alpha", ClassifyScope::Sessions(&sessions), 20)
+            .claim_for_classification(
+                "org_alpha",
+                ClassifyScope::Sessions {
+                    ids: &sessions,
+                    main_thread: false,
+                },
+                20,
+            )
             .await
             .expect("claiming");
         // An update returns its rows in no particular order.
@@ -3799,7 +3985,7 @@ mod postgres_backed {
 
         let sessions = ["s1".to_string()];
         let offered = store
-            .answered_under_another_question("org_alpha", &sessions, "fp_now", 20)
+            .answered_under_another_question("org_alpha", &sessions, false, "fp_now", 20)
             .await
             .expect("selecting");
         assert_eq!(ids(offered), ["stale", "timed_out"]);
@@ -3848,7 +4034,7 @@ mod postgres_backed {
         // Asked once under this question, answered or not, so a run ends.
         evidence(&store, "timed_out", "fp_now", "upstream", None).await;
         assert!(store
-            .answered_under_another_question("org_alpha", &sessions, "fp_now", 20)
+            .answered_under_another_question("org_alpha", &sessions, false, "fp_now", 20)
             .await
             .expect("selecting")
             .is_empty());
@@ -3917,7 +4103,7 @@ mod postgres_backed {
             .unwrap();
 
         let labels = store
-            .turn_labels("org_alpha", "s1", "fp_now", &[])
+            .turn_labels("org_alpha", "s1", Answers::Under("fp_now"), false, &[])
             .await
             .expect("reading labels");
         // `tool_loop` is a continuation, so it is no turn of its own. But this
@@ -4023,7 +4209,7 @@ mod postgres_backed {
         .await;
 
         let labels = store
-            .turn_labels("org_alpha", "s1", "fp_now", &[])
+            .turn_labels("org_alpha", "s1", Answers::Under("fp_now"), false, &[])
             .await
             .unwrap();
         let task = |id: &str| {
@@ -4046,7 +4232,7 @@ mod postgres_backed {
         // What the worker re-runs from: each turn's continuations in order,
         // with whether this question has already asked about them.
         let turns = store
-            .labelled_turns("org_alpha", "s1", "fp_now", &[])
+            .labelled_turns("org_alpha", "s1", Answers::Under("fp_now"), &[])
             .await
             .unwrap();
         let pointer = turns.iter().find(|t| t.opener == "pointer").unwrap();
@@ -4112,7 +4298,7 @@ mod postgres_backed {
 
         let headers = ["repo".to_string()];
         let labels = store
-            .turn_labels("org_alpha", "s1", "fp_now", &headers)
+            .turn_labels("org_alpha", "s1", Answers::Under("fp_now"), false, &headers)
             .await
             .unwrap();
         let pointer = labels["pointer"].as_ref().expect("labelled");
@@ -4123,7 +4309,7 @@ mod postgres_backed {
         assert_eq!(pointer.get("repo").map(String::as_str), Some("acme/api"));
 
         let turns = store
-            .labelled_turns("org_alpha", "s1", "fp_now", &headers)
+            .labelled_turns("org_alpha", "s1", Answers::Under("fp_now"), &headers)
             .await
             .unwrap();
         let c2 = &turns[0].continuations[1];
@@ -4187,7 +4373,13 @@ mod postgres_backed {
         answered(&store, "current", "ok", Some("fp_now"), Some(now)).await;
         answered(&store, "unanswered", "timeout", None, None).await;
         let got = store
-            .turn_labels("org_alpha", "s1", "fp_now", &["repo".to_string()])
+            .turn_labels(
+                "org_alpha",
+                "s1",
+                Answers::Under("fp_now"),
+                false,
+                &["repo".to_string()],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -4225,13 +4417,382 @@ mod postgres_backed {
         )
         .await;
         let got = store
-            .turn_labels("org_alpha", "s2", "fp_now", &["task_type".to_string()])
+            .turn_labels(
+                "org_alpha",
+                "s2",
+                Answers::Under("fp_now"),
+                false,
+                &["task_type".to_string()],
+            )
             .await
             .unwrap();
         assert_eq!(
             got["typed_by_header"],
             read(&[("task_type", "coding:plan"), ("complexity", "routine")])
         );
+    }
+
+    /// A session the control plane imported into `org_id`, its document
+    /// holding `events`, gzipped as `session_blobs` keeps it.
+    async fn imported_with(store: &Store, org_id: &str, session: &str, events: serde_json::Value) {
+        use std::io::Write;
+        let document = serde_json::json!({
+            "id": format!("claude-code:{session}"), "sessionId": session,
+            "source": "claude-code", "events": events,
+        });
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(document.to_string().as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        store
+            .client
+            .execute(
+                "insert into sessions (org_id, session_id, source, first_request_at,
+                                       last_request_at, cost_source)
+                 values ($1, $2, 'claude-code', now() - interval '2 hours',
+                         now() - interval '1 hour', 'import')",
+                &[&org_id, &session],
+            )
+            .await
+            .expect("an imported session");
+        store
+            .client
+            .execute(
+                "insert into session_blobs (org_id, session_id, gz) values ($1, $2, $3)",
+                &[&org_id, &session, &gz],
+            )
+            .await
+            .expect("its document");
+    }
+
+    /// A message the developer sent, opening turn `id` of `kind`.
+    fn opening(id: &str, kind: &str, agent: Option<&str>) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "kind": "user", "isSidechain": agent.is_some(), "requestId": id,
+            "turnKind": kind, "text": id, "blocks": [{"type": "text", "text": id}],
+        });
+        if let Some(agent) = agent {
+            message["agentId"] = serde_json::json!(agent);
+        }
+        message
+    }
+
+    /// An answer on an imported turn, recorded the way `router labels`
+    /// records one; with no organization or session, a captured turn's.
+    async fn imported_evidence(
+        store: &Store,
+        scope: (Option<&str>, Option<&str>),
+        id: &str,
+        fingerprint: &str,
+        status: &str,
+        signals: Option<serde_json::Value>,
+    ) {
+        let (text, number, cost) = (None::<String>, None::<i64>, None::<f64>);
+        store
+            .client
+            .execute(
+                RECORD_IMPORTED_EVIDENCE,
+                &[
+                    &id,
+                    &"haiku",
+                    &signals,
+                    &fingerprint,
+                    &status,
+                    &text,
+                    &text,
+                    &text,
+                    &None::<serde_json::Value>,
+                    &number,
+                    &number,
+                    &cost,
+                    &number,
+                    &scope.0,
+                    &scope.1,
+                ],
+            )
+            .await
+            .expect("recording evidence");
+    }
+
+    /// An imported session's turns are the ones its document declares, by
+    /// their opening ids, each labelled with the latest answer recorded for
+    /// it in this organization's session alone: the ids are the harness's,
+    /// so the same one in another session, another organization, or on a
+    /// captured turn is another turn. An imported turn has no continuations
+    /// to re-run on.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_imported_sessions_turns_are_its_documents_with_their_own_answers() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_test").await;
+        org(&store, "org_other").await;
+        let reply = serde_json::json!({
+            "kind": "assistant", "isSidechain": false, "blocks": [],
+            "usage": {"input": 0, "output": 0, "cacheCreate5m": 0, "cacheCreate1h": 0, "cacheRead": 0},
+        });
+        imported_with(
+            &store,
+            "org_test",
+            "s_imp",
+            serde_json::json!([
+                opening("u1", "user", None),
+                opening("u1", "user", None),
+                reply,
+                opening("b1", "subagent", Some("a1")),
+                opening("u2", "user", None),
+            ]),
+        )
+        .await;
+        let label = |task_type: &str| serde_json::json!({ "task_type": task_type });
+        let ours = (Some("org_test"), Some("s_imp"));
+        imported_evidence(
+            &store,
+            ours,
+            "u1",
+            "fp_now",
+            "ok",
+            Some(label("coding:plan")),
+        )
+        .await;
+        imported_evidence(
+            &store,
+            ours,
+            "u1",
+            "fp_now",
+            "ok",
+            Some(label("coding:debug")),
+        )
+        .await;
+        imported_evidence(
+            &store,
+            ours,
+            "b1",
+            "fp_before",
+            "ok",
+            Some(label("coding:explore")),
+        )
+        .await;
+        imported_evidence(&store, ours, "u2", "fp_now", "parse", None).await;
+        for scope in [
+            (Some("org_other"), Some("s_imp")),
+            (Some("org_test"), Some("s_other")),
+            (None, None),
+        ] {
+            imported_evidence(&store, scope, "u2", "fp_now", "ok", Some(label("other"))).await;
+        }
+
+        let turns = store
+            .labelled_turns("org_test", "s_imp", Answers::Under("fp_now"), &[])
+            .await
+            .unwrap();
+        let read = |task_type: Option<&str>| {
+            task_type
+                .map(|t| crate::signal::Labels::from([("task_type".to_string(), t.to_string())]))
+        };
+        assert_eq!(
+            turns
+                .iter()
+                .map(|t| (t.opener.as_str(), t.kind.as_str(), t.labels.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("u1", "user", read(Some("coding:debug"))),
+                ("b1", "subagent", None),
+                ("u2", "user", None),
+            ]
+        );
+        assert!(turns.iter().all(|t| t.continuations.is_empty()));
+
+        // Under any question, the subagent's earlier answer is its label.
+        let any = store
+            .turn_labels("org_test", "s_imp", Answers::Any, false, &[])
+            .await
+            .unwrap();
+        assert_eq!(any["b1"], read(Some("coding:explore")));
+        assert_eq!(any["u2"], None);
+        let main_thread = store
+            .turn_labels("org_test", "s_imp", Answers::Any, true, &[])
+            .await
+            .unwrap();
+        assert_eq!(main_thread.keys().collect::<Vec<_>>(), ["u1", "u2"]);
+        assert_eq!(
+            store
+                .imported_answers("org_test", "s_imp", Answers::Any)
+                .await
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["b1", "u1"]
+        );
+        assert!(store
+            .imported_document("org_test", "s_other")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A captured session is read from its rows, as before, even with an
+    /// imported session of the same id in another organization.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_captured_session_is_not_read_as_imported() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        queued_in(&store, "r1", "org_alpha", "s1", 100).await;
+        imported_with(
+            &store,
+            "org_other",
+            "s1",
+            serde_json::json!([opening("u1", "user", None)]),
+        )
+        .await;
+        assert!(store
+            .imported_document("org_alpha", "s1")
+            .await
+            .unwrap()
+            .is_none());
+        let turns = store
+            .turn_labels("org_alpha", "s1", Answers::Under("fp_now"), false, &[])
+            .await
+            .unwrap();
+        assert_eq!(turns.keys().collect::<Vec<_>>(), ["r1"]);
+        let imported = store
+            .imported_document("org_other", "s1")
+            .await
+            .unwrap()
+            .expect("its document");
+        assert_eq!(imported.len(), 1);
+    }
+
+    /// `--keep-answers` asks nothing a question already answered, so a turn
+    /// is labelled with its latest answer under any question: its row's own
+    /// when the row was answered, else its latest answer recorded as
+    /// evidence. Under this question alone, neither reads as answered.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn under_any_question_a_turns_label_is_its_latest_answer() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        let label = |task_type: &str| serde_json::json!({ "task_type": task_type });
+        for (id, age) in [("routed", 300), ("asked_offline", 200), ("failed", 100)] {
+            queued_in(&store, id, "org_alpha", "s1", age).await;
+        }
+        answered(
+            &store,
+            "routed",
+            "ok",
+            Some("fp_before"),
+            Some(label("coding:plan")),
+        )
+        .await;
+        answered(&store, "asked_offline", "upstream", Some("fp_before"), None).await;
+        evidence(
+            &store,
+            "asked_offline",
+            "fp_other",
+            "ok",
+            Some(label("coding:debug")),
+        )
+        .await;
+        answered(&store, "failed", "parse", Some("fp_before"), None).await;
+
+        let read = |task_type: Option<&str>| {
+            task_type
+                .map(|t| crate::signal::Labels::from([("task_type".to_string(), t.to_string())]))
+        };
+        let any = store
+            .turn_labels("org_alpha", "s1", Answers::Any, false, &[])
+            .await
+            .unwrap();
+        assert_eq!(any["routed"], read(Some("coding:plan")));
+        assert_eq!(any["asked_offline"], read(Some("coding:debug")));
+        assert_eq!(any["failed"], None);
+        let now = store
+            .turn_labels("org_alpha", "s1", Answers::Under("fp_now"), false, &[])
+            .await
+            .unwrap();
+        assert!(now.values().all(Option::is_none));
+    }
+
+    /// `--main-thread` reaches the developer's own turns alone: a subagent's
+    /// is neither claimed nor offered to be asked again.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_main_thread_run_reaches_no_subagents_turn() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        queued_in(&store, "ask", "org_alpha", "s1", 200).await;
+        queued_in(&store, "spawn", "org_alpha", "s1", 100).await;
+        store
+            .client
+            .execute(
+                "update requests set turn_kind = 'subagent' where id = 'spawn'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let sessions = ["s1".to_string()];
+        let claimed = store
+            .claim_for_classification(
+                "org_alpha",
+                ClassifyScope::Sessions {
+                    ids: &sessions,
+                    main_thread: true,
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(claimed), ["ask"]);
+        assert_eq!(status_of(&store, "spawn").await, None);
+
+        for id in ["ask", "spawn"] {
+            answered(
+                &store,
+                id,
+                "ok",
+                Some("fp_before"),
+                Some(serde_json::json!({})),
+            )
+            .await;
+        }
+        let offered = store
+            .answered_under_another_question("org_alpha", &sessions, true, "fp_now", 20)
+            .await
+            .unwrap();
+        assert_eq!(ids(offered), ["ask"]);
+        let read = store
+            .turn_labels("org_alpha", "s1", Answers::Any, true, &[])
+            .await
+            .unwrap();
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["ask"]);
+    }
+
+    /// `--no-wait`: a run that finds the organization's classifier held says
+    /// so at once rather than waiting behind it, and takes it once it's free.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_held_classifier_is_not_waited_for() {
+        let (store, schema) = migrated().await;
+        let url = std::env::var("TUNELOOP_TEST_DATABASE_URL").unwrap();
+        let other = Store::connect(&url).await.unwrap();
+        // Database-wide, unlike the schema: an organization no other test names.
+        let org_id = format!("org_alpha_{schema}");
+
+        store.lock_classifier(&org_id).await.unwrap();
+        let tried = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            other.try_lock_classifier(&org_id),
+        )
+        .await
+        .expect("answers at once");
+        assert!(!tried.unwrap(), "the first run holds it");
+
+        store.unlock_classifier(&org_id).await.unwrap();
+        assert!(other.try_lock_classifier(&org_id).await.unwrap());
+        assert!(
+            !store.try_lock_classifier(&org_id).await.unwrap(),
+            "now the second does"
+        );
+        other.unlock_classifier(&org_id).await.unwrap();
     }
 
     /// The distribution the typed columns answered, and the one `signals`

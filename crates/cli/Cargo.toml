@@ -24,3 +24,7 @@ hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", 
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "webpki-roots", "ring", "tls12"] }
 tower-service = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
+
+[dev-dependencies]
+# Test fixtures: an imported session's document, gzipped as `session_blobs` keeps it.
+flate2 = "1.1.10"

@@ -35,7 +35,8 @@
 //! question (the org has republished its signals since) or under none (a live
 //! timeout) is asked again. Its row keeps what routing was told, and the new
 //! answer is recorded in `classifications` alone (`Store::turn_labels` reads
-//! both).
+//! both). An imported session's turns have no rows at all, so theirs are
+//! recorded there alone too ([`Worker::label_imported`]).
 //!
 //! **One worker per organization.** The model that answers a classification is
 //! the one that organization published, reached on the credential it sealed, and
@@ -55,8 +56,9 @@ use tuneloop_core::classify::{self, Question};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
+use tuneloop_core::session::imported;
 use tuneloop_core::signal::{Labels, NOT_ENOUGH_DATA};
-use tuneloop_core::store::{ClaimedTurn, ClassifyScope, Store};
+use tuneloop_core::store::{Answers, ClaimedTurn, ClassifyScope, Store};
 
 /// Rows claimed per pass. Small, because a smaller batch means an interrupted
 /// run leaves less claimed and unfinished.
@@ -111,6 +113,49 @@ impl Outcome {
             _ => None,
         }
     }
+
+    /// What every write of an outcome records beside its status.
+    fn columns(&self) -> Columns {
+        match self {
+            Outcome::Ok {
+                labels,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                took,
+            } => Columns {
+                signals: Some(serde_json::json!(labels)),
+                input_tokens: Some(*input_tokens as i64),
+                output_tokens: Some(*output_tokens as i64),
+                cost_usd: *cost_usd,
+                ms: Some(took.as_millis() as i64),
+            },
+            _ => Columns::default(),
+        }
+    }
+}
+
+/// An outcome's answer and what asking cost, as the statements bind them:
+/// all `None` on a failure.
+#[derive(Default)]
+struct Columns {
+    signals: Option<serde_json::Value>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cost_usd: Option<f64>,
+    ms: Option<i64>,
+}
+
+/// What a run over named sessions asks (`router labels --main-thread
+/// --keep-answers`). The default asks what a run always did.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Asking {
+    /// The developer's own turns alone: a subagent's is neither asked about
+    /// nor read back.
+    pub main_thread: bool,
+    /// No turn any question already answered is asked again, and each turn
+    /// is read back with its latest answer under any question.
+    pub keep_answers: bool,
 }
 
 #[derive(Debug, Default)]
@@ -119,6 +164,16 @@ pub struct Pass {
     pub labelled: usize,
     pub failed: usize,
     pub cost_usd: f64,
+}
+
+impl Pass {
+    /// Another pass's counts and spend, added to these.
+    pub fn add(&mut self, other: &Pass) {
+        self.claimed += other.claimed;
+        self.labelled += other.labelled;
+        self.failed += other.failed;
+        self.cost_usd += other.cost_usd;
+    }
 }
 
 pub struct Worker<B: BlobStore> {
@@ -351,22 +406,13 @@ impl<B: BlobStore> Worker<B> {
         outcome: &Outcome,
         evidence: &Evidence,
     ) -> Result<()> {
-        let (signals, input, output, cost, ms) = match outcome {
-            Outcome::Ok {
-                labels,
-                input_tokens,
-                output_tokens,
-                cost_usd,
-                took,
-            } => (
-                Some(serde_json::json!(labels)),
-                Some(*input_tokens as i64),
-                Some(*output_tokens as i64),
-                *cost_usd,
-                Some(took.as_millis() as i64),
-            ),
-            _ => (None, None, None, None, None),
-        };
+        let Columns {
+            signals,
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: cost,
+            ms,
+        } = outcome.columns();
         // Which question was asked, on success and failure alike: a `parse`
         // failure under an edited prompt is a fact about that prompt.
         let fingerprint = self.question.fingerprint();
@@ -418,6 +464,50 @@ impl<B: BlobStore> Worker<B> {
         Ok(())
     }
 
+    /// An imported turn's answer, recorded as evidence alone: there is no
+    /// row to write back to. Under the organization and the session, since
+    /// the turn's id is the harness's (073).
+    async fn record_imported(
+        &self,
+        session: &str,
+        id: &str,
+        outcome: &Outcome,
+        evidence: &Evidence,
+    ) -> Result<()> {
+        let Columns {
+            signals,
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: cost,
+            ms,
+        } = outcome.columns();
+        self.store
+            .client()
+            .execute(
+                tuneloop_core::store::RECORD_IMPORTED_EVIDENCE,
+                &[
+                    &id,
+                    &self.model_id.as_str(),
+                    &signals,
+                    &self.question.fingerprint(),
+                    &outcome.status(),
+                    &outcome.error(),
+                    &evidence.prompt_system,
+                    &evidence.prompt_user,
+                    &evidence.response,
+                    &input,
+                    &output,
+                    &cost,
+                    &ms,
+                    &self.org_id.as_str(),
+                    &session,
+                ],
+            )
+            .await
+            .with_context(|| format!("recording the evidence for {session}'s {id}"))?;
+        Ok(())
+    }
+
     /// Classify the turns of these sessions that came back short of data
     /// again, on their continuations, with live routing's procedure
     /// (docs/classifier-not-enough-data.md §5).
@@ -433,23 +523,35 @@ impl<B: BlobStore> Worker<B> {
     /// signal (`labels::reruns`), where live routing asks again only for one a
     /// rule reads.
     ///
-    /// Run after the claim loop, so every opener has its label.
+    /// Run after the claim loop, so every opener has its label. With
+    /// `main_thread`, a subagent's turn is not re-run either. An imported
+    /// session's turns have no continuations, so nothing here asks about
+    /// one again.
     pub async fn recheck(
         &self,
         sessions: &[String],
         signals: &[String],
         schedule: &tuneloop_core::recheck::Recheck,
         headers: &[String],
+        main_thread: bool,
     ) -> Result<Pass> {
         let mut pass = Pass::default();
         let last_round = schedule.every.get().saturating_mul(schedule.max.get());
         for session in sessions {
             let turns = self
                 .store
-                .labelled_turns(&self.org_id, session, self.fingerprint(), headers)
+                .labelled_turns(
+                    &self.org_id,
+                    session,
+                    Answers::Under(self.fingerprint()),
+                    headers,
+                )
                 .await
                 .context("reading a session's turns")?;
             for turn in turns {
+                if main_thread && turn.kind != "user" {
+                    continue;
+                }
                 let Some(mut current) = turn.labels.clone() else {
                     continue;
                 };
@@ -516,19 +618,23 @@ impl<B: BlobStore> Worker<B> {
     /// record them. Returns what it did.
     ///
     /// Over sessions, the unlabelled turns are claimed first, then the turns
-    /// another question answered are asked again.
-    pub async fn run_once(&self, scope: ClassifyScope<'_>) -> Result<Pass> {
+    /// another question answered are asked again -- unless `keep_answers`,
+    /// which asks about none that any question has answered.
+    pub async fn run_once(&self, scope: ClassifyScope<'_>, keep_answers: bool) -> Result<Pass> {
         let mut claimed = self
             .store
             .claim_for_classification(&self.org_id, scope, BATCH)
             .await
             .context("claiming a batch of rows to classify")?;
-        if let (true, ClassifyScope::Sessions(sessions)) = (claimed.is_empty(), scope) {
+        if let (true, false, ClassifyScope::Sessions { ids, main_thread }) =
+            (claimed.is_empty(), keep_answers, scope)
+        {
             claimed = self
                 .store
                 .answered_under_another_question(
                     &self.org_id,
-                    sessions,
+                    ids,
+                    main_thread,
                     self.question.fingerprint(),
                     BATCH,
                 )
@@ -564,6 +670,83 @@ impl<B: BlobStore> Worker<B> {
             self.record(&row.id, &outcome, &evidence).await?;
         }
 
+        Ok(pass)
+    }
+
+    /// Classify the turns of whichever of these sessions were imported from
+    /// a transcript (docs/local-session-import.md), which have no requests to
+    /// claim: each turn its document declares, read as a captured opener is
+    /// ([`imported::conversation`], then [`classify::extract`]), asked with
+    /// this worker's question, model and credential, and recorded as
+    /// evidence alone.
+    ///
+    /// **No claim.** `router labels` holds the organization's classifier for
+    /// its whole run ([`Store::lock_classifier`]), and the gateway never
+    /// classifies an imported turn, so nothing else is asking about these.
+    /// A turn already answered (`ok`) under this question is not asked again,
+    /// nor, with `keep_answers`, one answered under any; one that failed is
+    /// asked again on the next run.
+    ///
+    /// **No re-run** for a turn short of data: there are no continuations to
+    /// re-run it on, so its label is its opener's answer.
+    ///
+    /// **A document that won't read** costs its own session its labels, and
+    /// is said on stderr: the run's other sessions are labelled all the same.
+    pub async fn label_imported(&self, sessions: &[String], asking: Asking) -> Result<Pass> {
+        let mut pass = Pass::default();
+        let answers = if asking.keep_answers {
+            Answers::Any
+        } else {
+            Answers::Under(self.fingerprint())
+        };
+        for session in sessions {
+            let events = match self.store.imported_document(&self.org_id, session).await {
+                Ok(Some(events)) => events,
+                Ok(None) => continue,
+                Err(error @ tuneloop_core::store::StoreError::Document { .. }) => {
+                    eprintln!("  {session}: {error}");
+                    continue;
+                }
+                Err(error) => return Err(error).context("reading an imported session's document"),
+            };
+            let answered = self
+                .store
+                .imported_answers(&self.org_id, session, answers)
+                .await
+                .context("reading an imported session's answers")?;
+            for opener in imported::openers(&events) {
+                if (asking.main_thread && opener.kind != "user")
+                    || answered.contains_key(&opener.request_id)
+                {
+                    continue;
+                }
+                // No headers: an import recorded none.
+                let body = imported::conversation(&events, &opener);
+                let mut evidence = Evidence::default();
+                let outcome = match classify::extract(Wire::AnthropicMessages, |_| None, &body) {
+                    Some(context) => self.ask(&context, &mut evidence).await,
+                    None => Outcome::NotExtractable,
+                };
+                pass.claimed += 1;
+                match &outcome {
+                    Outcome::Ok { cost_usd, .. } => {
+                        pass.labelled += 1;
+                        pass.cost_usd += cost_usd.unwrap_or(0.0);
+                    }
+                    other => {
+                        pass.failed += 1;
+                        eprintln!(
+                            "  {session} {} {}: {}",
+                            opener.request_id,
+                            other.status(),
+                            other.error().unwrap_or("-")
+                        );
+                    }
+                }
+                self.record_imported(session, &opener.request_id, &outcome, &evidence)
+                    .await?;
+            }
+        }
         Ok(pass)
     }
 }
@@ -830,6 +1013,7 @@ mod tests {
                 &every_signal(),
                 &Default::default(),
                 &[],
+                false,
             )
             .await
             .unwrap();
@@ -851,6 +1035,7 @@ mod tests {
                 &every_signal(),
                 &Default::default(),
                 &[],
+                false,
             )
             .await
             .unwrap();
@@ -865,7 +1050,13 @@ mod tests {
         );
 
         let labels = store
-            .turn_labels("org_alpha", "s1", worker.fingerprint(), &[])
+            .turn_labels(
+                "org_alpha",
+                "s1",
+                Answers::Under(worker.fingerprint()),
+                false,
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -883,6 +1074,7 @@ mod tests {
                 &every_signal(),
                 &Default::default(),
                 &[],
+                false,
             )
             .await
             .unwrap();
@@ -912,6 +1104,7 @@ mod tests {
                 &every_signal(),
                 &Default::default(),
                 &[],
+                false,
             )
             .await
             .unwrap();
@@ -950,12 +1143,18 @@ mod tests {
         let (store, worker, calls) = opened_as(opener, 5, vec![answer]).await;
 
         worker
-            .recheck(&["s1".to_string()], &short, &schedule, &[])
+            .recheck(&["s1".to_string()], &short, &schedule, &[], false)
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1, "c2 is the first re-run");
         let labels = store
-            .turn_labels("org_alpha", "s1", worker.fingerprint(), &[])
+            .turn_labels(
+                "org_alpha",
+                "s1",
+                Answers::Under(worker.fingerprint()),
+                false,
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -965,5 +1164,486 @@ mod tests {
                 .map(String::as_str),
             Some("substantial")
         );
+    }
+
+    /// A worker asking `answers`, over a store with no rows yet.
+    async fn worker_asking(
+        answers: Vec<serde_json::Value>,
+    ) -> (Arc<Store>, Worker<LocalFs>, Arc<AtomicUsize>, Arc<LocalFs>) {
+        let store = store().await;
+        let blobs = Arc::new(LocalFs::open(scratch_dir("labels")).unwrap());
+        let (port, calls) = classifier(answers).await;
+        let worker = Worker::new(
+            "org_alpha".to_string(),
+            store.clone(),
+            blobs.clone(),
+            Arc::new(crate::http::Client::new()),
+            resolved(port),
+            classify::ClassifierKind::Llm,
+            "anthropic/claude-haiku-4-5".to_string(),
+            Question::seed(),
+        )
+        .unwrap();
+        (store, worker, calls, blobs)
+    }
+
+    fn scratch_dir(what: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "tuneloop-{what}-{}-{:x}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            std::process::id()
+        ))
+    }
+
+    /// A session imported into `org_alpha` as `session`, its document holding
+    /// `events`, gzipped as `session_blobs` keeps it.
+    async fn imported(store: &Store, session: &str, events: serde_json::Value) {
+        use std::io::Write;
+        let document = serde_json::json!({
+            "id": format!("claude-code:{session}"), "sessionId": session,
+            "source": "claude-code", "events": events,
+        });
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(document.to_string().as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        store
+            .client()
+            .execute(
+                "insert into sessions (org_id, session_id, source, first_request_at,
+                                       last_request_at, cost_source)
+                 values ('org_alpha', $1, 'claude-code', now() - interval '2 hours',
+                         now() - interval '1 hour', 'import')",
+                &[&session],
+            )
+            .await
+            .unwrap();
+        store
+            .client()
+            .execute(
+                "insert into session_blobs (org_id, session_id, gz) values ('org_alpha', $1, $2)",
+                &[&session, &gz],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The developer asks `u1`, the agent spawns a subagent whose brief is
+    /// `b1`, and the developer then asks `u2`: as the import marks them.
+    fn three_turns() -> serde_json::Value {
+        let usage = serde_json::json!({"input": 0, "output": 0, "cacheCreate5m": 0, "cacheCreate1h": 0, "cacheRead": 0});
+        let sent = |id: &str, kind: &str, text: &str, agent: Option<&str>| {
+            let mut message = serde_json::json!({
+                "kind": "user", "isSidechain": agent.is_some(), "requestId": id,
+                "turnKind": kind, "text": text, "blocks": [{"type": "text", "text": text}],
+            });
+            if let Some(agent) = agent {
+                message["agentId"] = serde_json::json!(agent);
+            }
+            message
+        };
+        let reply = |text: &str, agent: Option<&str>| {
+            let mut message = serde_json::json!({
+                "kind": "assistant", "isSidechain": agent.is_some(), "usage": usage,
+                "blocks": [{"type": "text", "text": text}],
+            });
+            if let Some(agent) = agent {
+                message["agentId"] = serde_json::json!(agent);
+            }
+            message
+        };
+        serde_json::json!([
+            sent("u1", "user", "fix the login bug", None),
+            reply("spawning a search", None),
+            sent("b1", "subagent", "find where login fails", Some("a1")),
+            reply("found it in auth.rs", Some("a1")),
+            reply("fixed", None),
+            sent("u2", "user", "now add a test for it", None),
+        ])
+    }
+
+    /// What was recorded about an imported session's turns: each turn's
+    /// id, the question, its status and the prompt it was asked with.
+    async fn imported_rows(
+        store: &Store,
+        session: &str,
+    ) -> Vec<(String, String, String, Option<String>)> {
+        store
+            .client()
+            .query(
+                "select request_id, fingerprint, status, prompt_user from classifications
+                  where org_id = 'org_alpha' and session_id = $1 order by id",
+                &[&session],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect()
+    }
+
+    /// An imported session has no requests, so each turn its document
+    /// declares is asked about once, read as the request that opened it
+    /// would have carried it, and recorded under its organization and
+    /// session alone. A second run finds each answered under this question
+    /// and asks nothing.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_imported_sessions_turns_are_each_asked_once() {
+        let answer = serde_json::json!({"task_type": "coding:debug", "complexity": "routine"});
+        let (store, worker, calls, _blobs) = worker_asking(vec![answer]).await;
+        imported(&store, "s_imp", three_turns()).await;
+        let sessions = ["s_imp".to_string()];
+
+        let pass = worker
+            .label_imported(&sessions, Asking::default())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!((pass.claimed, pass.labelled, pass.failed), (3, 3, 0));
+        let rows = imported_rows(&store, "s_imp").await;
+        let asked: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(asked, ["u1", "b1", "u2"]);
+        assert!(rows
+            .iter()
+            .all(|r| r.1 == worker.fingerprint() && r.2 == "ok"));
+        // The main thread's turn is read with the main thread before it, and
+        // the subagent's with its own thread alone.
+        let prompt = |n: usize| rows[n].3.as_deref().unwrap_or_default();
+        assert!(
+            prompt(2).contains("now add a test for it") && prompt(2).contains("fix the login bug")
+        );
+        assert!(
+            prompt(1).contains("find where login fails")
+                && !prompt(1).contains("fix the login bug")
+        );
+
+        let labels = store
+            .turn_labels(
+                "org_alpha",
+                "s_imp",
+                Answers::Under(worker.fingerprint()),
+                false,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(labels.len(), 3);
+        assert!(labels.values().all(|l| l
+            .as_ref()
+            .is_some_and(|l| l.get("task_type").map(String::as_str) == Some("coding:debug"))));
+
+        worker
+            .label_imported(&sessions, Asking::default())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "nothing asked twice");
+    }
+
+    /// A document that won't read costs its own session its labels, not the
+    /// run's other sessions: a study labels many at once.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_unreadable_imported_document_costs_only_its_own_session() {
+        use std::io::Write;
+        let answer = serde_json::json!({"task_type": "coding:debug", "complexity": "routine"});
+        let (store, worker, calls, _blobs) = worker_asking(vec![answer]).await;
+        imported(&store, "s_imp", three_turns()).await;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"{\"events\": [{\"kind\": \"user\"}]}")
+            .unwrap();
+        let gz = gz.finish().unwrap();
+        store
+            .client()
+            .execute(
+                "insert into sessions (org_id, session_id, source, first_request_at,
+                                       last_request_at, cost_source)
+                 values ('org_alpha', 's_bad', 'claude-code', now(), now(), 'import')",
+                &[],
+            )
+            .await
+            .unwrap();
+        store
+            .client()
+            .execute(
+                "insert into session_blobs (org_id, session_id, gz) values ('org_alpha', 's_bad', $1)",
+                &[&gz],
+            )
+            .await
+            .unwrap();
+
+        let sessions = ["s_bad".to_string(), "s_imp".to_string()];
+        let pass = worker
+            .label_imported(&sessions, Asking::default())
+            .await
+            .expect("the readable session is labelled");
+        assert_eq!((pass.claimed, pass.labelled), (3, 3));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// What the control plane's analysis loop asks with: the main thread
+    /// alone, and no turn asked again that some question answered. Without
+    /// `--keep-answers`, a turn another question answered is asked again; a
+    /// subagent's turn is never asked under `--main-thread`.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_analysis_loop_asks_an_imported_main_thread_turn_once() {
+        let answer = serde_json::json!({"task_type": "coding:debug", "complexity": "routine"});
+        let (store, worker, calls, _blobs) = worker_asking(vec![answer]).await;
+        imported(&store, "s_imp", three_turns()).await;
+        let earlier = serde_json::json!({"task_type": "coding:plan"});
+        let none = (None::<String>, None::<i64>, None::<f64>);
+        store
+            .client()
+            .execute(
+                tuneloop_core::store::RECORD_IMPORTED_EVIDENCE,
+                &[
+                    &"u1",
+                    &"haiku",
+                    &Some(earlier),
+                    &"fp_before",
+                    &"ok",
+                    &none.0,
+                    &none.0,
+                    &none.0,
+                    &None::<serde_json::Value>,
+                    &none.1,
+                    &none.1,
+                    &none.2,
+                    &none.1,
+                    &"org_alpha",
+                    &"s_imp",
+                ],
+            )
+            .await
+            .unwrap();
+        let sessions = ["s_imp".to_string()];
+        let analysis = Asking {
+            main_thread: true,
+            keep_answers: true,
+        };
+
+        worker.label_imported(&sessions, analysis).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "u2 alone");
+        let labels = store
+            .turn_labels("org_alpha", "s_imp", Answers::Any, false, &[])
+            .await
+            .unwrap();
+        let task_type = |id: &str| {
+            labels[id]
+                .as_ref()
+                .and_then(|l| l.get("task_type").cloned())
+        };
+        assert_eq!(task_type("u1").as_deref(), Some("coding:plan"));
+        assert_eq!(task_type("u2").as_deref(), Some("coding:debug"));
+        assert_eq!(task_type("b1"), None);
+
+        let main_thread = Asking {
+            main_thread: true,
+            keep_answers: false,
+        };
+        worker.label_imported(&sessions, main_thread).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "u1 under this question");
+        let asked: Vec<String> = imported_rows(&store, "s_imp")
+            .await
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(asked, ["u1", "u2", "u1"]);
+    }
+
+    /// `--keep-answers` on captured turns: only those never labelled are
+    /// claimed, and one another question answered is not asked again.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn keep_answers_asks_no_captured_turn_another_question_answered() {
+        let answer = serde_json::json!({"task_type": "coding:debug", "complexity": "routine"});
+        let (store, worker, calls, blobs) = worker_asking(vec![answer]).await;
+        row(&store, &blobs, "answered", "user", 200, &rounds_into(0)).await;
+        row(&store, &blobs, "fresh", "user", 100, &rounds_into(0)).await;
+        store
+            .client()
+            .execute(
+                "update requests set classifier_status = 'ok', classifier_fingerprint = 'fp_before',
+                     signals = '{\"task_type\": \"coding:plan\"}' where id = 'answered'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let sessions = ["s1".to_string()];
+        let scope = ClassifyScope::Sessions {
+            ids: &sessions,
+            main_thread: false,
+        };
+        while worker.run_once(scope, true).await.unwrap().claimed > 0 {}
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the fresh turn alone");
+        let any = store
+            .turn_labels("org_alpha", "s1", Answers::Any, false, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            any["answered"]
+                .as_ref()
+                .and_then(|l| l.get("task_type"))
+                .map(String::as_str),
+            Some("coding:plan")
+        );
+
+        while worker.run_once(scope, false).await.unwrap().claimed > 0 {}
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "asked again under this question"
+        );
+    }
+
+    /// `--main-thread` asks about no subagent's turn, a re-run on one's
+    /// continuations included.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_main_thread_recheck_reruns_no_subagents_turn() {
+        let resolved =
+            serde_json::json!({"task_type": "coding:review", "complexity": "substantial"});
+        let (store, worker, calls) = short_of_data(5, vec![resolved]).await;
+        store
+            .client()
+            .execute(
+                "update requests set turn_kind = 'subagent' where id = 'pointer'",
+                &[],
+            )
+            .await
+            .unwrap();
+        worker
+            .recheck(
+                &["s1".to_string()],
+                &every_signal(),
+                &Default::default(),
+                &[],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        worker
+            .recheck(
+                &["s1".to_string()],
+                &every_signal(),
+                &Default::default(),
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// `org_alpha`'s published configuration: one Anthropic provider at the
+    /// fake classifier on `port`, its key sealed for the organization, and
+    /// the seeded question asked of its Haiku.
+    async fn published(store: &Store, port: u16, key: &tuneloop_core::sealed::ConfigKey) {
+        let sealed = key.seal("test-key", "org_alpha").unwrap();
+        let compiled = serde_json::json!({
+            "providers": [{
+                "id": "anthropic",
+                "wire": "anthropic_messages",
+                "base_url": format!("http://127.0.0.1:{port}"),
+                "credential": { "kind": "api_key", "key": sealed },
+                "models": ["claude-haiku-4-5"],
+            }],
+            "classifier": { "model": "claude-haiku-4-5" },
+        });
+        store
+            .client()
+            .execute(
+                "insert into org_config_versions (org_id, version, compiled) values ('org_alpha', 1, $1)",
+                &[&compiled],
+            )
+            .await
+            .unwrap();
+        store
+            .client()
+            .execute(
+                "update organizations set active_config_version = 1 where id = 'org_alpha'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The control plane's idle pass, end to end: `router labels --org
+    /// org_alpha --sessions s_imp --keep-answers --main-thread --no-wait`
+    /// prints the session's main-thread turns, each by its opening id, with
+    /// its labels; and `{"busy": ...}`, asking nothing, while another run
+    /// holds the organization's classifier.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_idle_pass_prints_an_imported_sessions_main_thread_labels() {
+        let answer = serde_json::json!({"task_type": "coding:debug", "complexity": "routine"});
+        let store = store().await;
+        let (port, calls) = classifier(vec![answer.clone()]).await;
+        let key = tuneloop_core::sealed::ConfigKey::from_hex(
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            1,
+        )
+        .unwrap();
+        published(&store, port, &key).await;
+        imported(&store, "s_imp", three_turns()).await;
+        let blobs = Arc::new(tuneloop_core::blob::AnyBlobStore::Local(
+            LocalFs::open(scratch_dir("idle")).unwrap(),
+        ));
+        let sessions = ["s_imp".to_string()];
+        let analysis = Asking {
+            main_thread: true,
+            keep_answers: true,
+        };
+
+        let printed = crate::labels::label(
+            &store,
+            &blobs,
+            &key,
+            "org_alpha",
+            &sessions,
+            &[],
+            analysis,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "u1 and u2; never b1: {printed}"
+        );
+        assert_eq!(
+            printed["sessions"],
+            serde_json::json!({ "s_imp": { "u1": answer, "u2": answer } })
+        );
+        assert_eq!(printed["labelled"], 2);
+
+        // Another run holds the organization's classifier: one on another
+        // connection, as a study's `router labels` would.
+        let url = std::env::var("TUNELOOP_TEST_DATABASE_URL").unwrap();
+        let other = Store::connect(&url).await.unwrap();
+        other.lock_classifier("org_alpha").await.unwrap();
+        let printed = crate::labels::label(
+            &store,
+            &blobs,
+            &key,
+            "org_alpha",
+            &sessions,
+            &[],
+            analysis,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({ "busy": "another run is labelling this organization" })
+        );
+        other.unlock_classifier("org_alpha").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

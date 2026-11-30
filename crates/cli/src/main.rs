@@ -214,6 +214,18 @@ enum Command {
         /// sessions its rule touches (docs/studies.md).
         #[arg(long, value_delimiter = ',')]
         drafts: Vec<String>,
+        /// The developer's own turns alone: a subagent's is neither asked
+        /// about nor printed.
+        #[arg(long)]
+        main_thread: bool,
+        /// Ask about no turn some question already answered, and print each
+        /// turn's latest answer under any question.
+        #[arg(long)]
+        keep_answers: bool,
+        /// When another run is labelling the organization, print `{"busy":
+        /// reason}` and label nothing, rather than wait for it.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Rebuild one session now and write its document to stdout, gzipped as
     /// `session_blobs` keeps it. Written nowhere else, and no claim taken: a
@@ -359,6 +371,9 @@ async fn main() -> Result<()> {
         org,
         sessions,
         drafts,
+        main_thread,
+        keep_answers,
+        no_wait,
     } = &cli.command
     {
         // Required, as for `classify`: the classifier credentials labelling
@@ -368,7 +383,14 @@ async fn main() -> Result<()> {
         })?;
         let store = Arc::new(Store::connect(database_url).await?);
         let blobs = Arc::new(open_blobs(blobs).await?);
-        return labels::run(store, blobs, config_key, org, sessions, drafts).await;
+        let asking = classify::Asking {
+            main_thread: *main_thread,
+            keep_answers: *keep_answers,
+        };
+        return labels::run(
+            store, blobs, config_key, org, sessions, drafts, asking, *no_wait,
+        )
+        .await;
     }
 
     if let Command::SessionDoc {
@@ -1077,7 +1099,10 @@ async fn run_classifier(
         (ClassifyScope::Since(since), format!("the last {hours}h"))
     } else {
         (
-            ClassifyScope::Sessions(sessions),
+            ClassifyScope::Sessions {
+                ids: sessions,
+                main_thread: false,
+            },
             format!("{} session(s)", sessions.len()),
         )
     };
@@ -1144,7 +1169,7 @@ async fn run_classifier(
         // failures included, so nothing is claimed twice and this ends.
         let mut org = classify::Pass::default();
         loop {
-            match worker.run_once(scope).await {
+            match worker.run_once(scope, false).await {
                 Ok(pass) if pass.claimed == 0 => break,
                 Ok(pass) => {
                     org.claimed += pass.claimed;
@@ -1324,5 +1349,63 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(max - 1).collect::<String>() + "…"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The control plane's analysis loop runs `router labels` with these
+    /// flags, by these names, once a session has gone idle.
+    #[test]
+    fn the_analysis_loops_labels_flags_are_read() {
+        let cli = Cli::try_parse_from([
+            "router",
+            "labels",
+            "--database-url",
+            "postgres://localhost/x",
+            "--org",
+            "org_a",
+            "--sessions",
+            "s1",
+            "--keep-answers",
+            "--main-thread",
+            "--no-wait",
+        ])
+        .expect("parses");
+        let Command::Labels {
+            sessions,
+            main_thread,
+            keep_answers,
+            no_wait,
+            ..
+        } = cli.command
+        else {
+            panic!("not `labels`");
+        };
+        assert_eq!(sessions, ["s1"]);
+        assert!(main_thread && keep_answers && no_wait);
+
+        // Without them, what a study runs: everything asked as it always was.
+        let cli = Cli::try_parse_from([
+            "router",
+            "labels",
+            "--database-url",
+            "postgres://localhost/x",
+            "--org",
+            "org_a",
+        ])
+        .expect("parses");
+        let Command::Labels {
+            main_thread,
+            keep_answers,
+            no_wait,
+            ..
+        } = cli.command
+        else {
+            panic!("not `labels`");
+        };
+        assert!(!main_thread && !keep_answers && !no_wait);
     }
 }

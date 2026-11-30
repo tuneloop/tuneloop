@@ -2974,6 +2974,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "flate2",
  "http 1.5.0",
  "http-body-util",
  "hyper-rustls 0.27.9",

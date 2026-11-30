@@ -10,6 +10,9 @@
 //! (`isMeta`, `seq`) are absent because nothing on the wire carries them;
 //! `seq` is assigned downstream. `uuid` and `parentUuid` are the rebuild's
 //! own, from where it placed each message, and `requestId` is the gateway's.
+//! A local import (`control-plane/packages/import`) writes this document too,
+//! from a transcript: its `requestId` and `turnKind` name turns rather than
+//! requests ([`super::imported`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,9 +109,17 @@ pub struct UserMessage {
     pub abandoned: bool,
     /// The captured request that first carried it (`requests.id`). On a
     /// message that opens a turn, that request is where the classifier's
-    /// labels for the turn are. The gateway's own: a transcript has none.
+    /// labels for the turn are. A transcript has no requests, so an import's
+    /// names the turn the message opens or goes with instead, by the id of
+    /// the turn's first message, on the messages the developer sent only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Whose turn the message opens, `user` or `subagent`, as
+    /// `requests.turn_kind` names the two kinds that open one. An import's
+    /// alone: a captured turn's kind is its row's, so the rebuild never writes
+    /// it and a captured document is the bytes it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_kind: Option<String>,
     pub text: String,
     pub blocks: Vec<ContentBlock>,
 }
