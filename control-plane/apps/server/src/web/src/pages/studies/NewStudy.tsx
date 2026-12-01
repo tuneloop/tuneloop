@@ -103,7 +103,7 @@ export function NewStudy({
 }: {
   onClose: () => void
   onCreated: (id: string) => void
-  /** Sessions it opens with chosen: those just imported, from the Import tab. */
+  /** Sessions it opens with chosen: those just imported (`/session-replay?new=imported`). */
   initialChosen?: SessionListItem[]
 }) {
   const [name, setName] = useState('')

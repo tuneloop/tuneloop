@@ -65,10 +65,11 @@ Then open <http://localhost:4400> and go through the UI in this order:
 3. **Session Replay → Sandboxes:** choose Docker, and the mining model,
    which preps sessions and grades and judges runs. Saving mints the key it
    is asked with.
-4. **Import:** run the command it gives you on this machine. It sends your
-   Claude Code, Codex, pi and OpenCode sessions, and the repos they ran in.
-5. **New study of my imported sessions**, from the Import tab: the models
-   to try, and the one to compare them with. A study spends real money: each
+4. **Sessions → Import transcripts from your machine:** run the command it
+   gives you on this machine. It sends your Claude Code, Codex, pi and
+   OpenCode sessions, and the repos they ran in.
+5. **Session Replay → New study:** your imported sessions, the models to
+   try, and the one to compare them with. A study spends real money: each
    model's runs, and the models that play the user, grade and judge.
 
 | | |

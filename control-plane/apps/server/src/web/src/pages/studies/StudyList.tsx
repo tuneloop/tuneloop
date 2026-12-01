@@ -13,6 +13,7 @@ import {
   type SandboxShown,
   type SessionListItem,
   type StudyListItem,
+  sessions as sessionsApi,
 } from '@/lib/api'
 import { SandboxPanel } from '@/components/SandboxPanel'
 import { SandboxImage } from '@/components/SandboxImage'
@@ -20,16 +21,21 @@ import { Button } from '@/components/ui/button'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
 import { POLL_MS, Reconnecting, TableCard, day, money, td, th, transient } from '../benchmarks/parts'
-import { IMPORTED_CHOSEN, importedSessions } from '../Import'
 import { NewStudy } from './NewStudy'
 import { StudyStatusBadge, live, shortLabel, shortModel } from './parts'
+
+/** How many of the viewer's imported sessions New study opens with: a first study's worth, more chosen there. */
+const IMPORTED_CHOSEN = 10
+
+/** The viewer's imported sessions a study can run, newest first: the first page's worth. */
+const importedSessions = () => sessionsApi.list({ imported: '1', runnable: '1', user: 'me' })
 
 export function StudyList({
   onOpen,
   startImported = false,
 }: {
   onOpen: (id: string) => void
-  /** Open New study at once, on the viewer's latest imported sessions: the Import tab's way to a first study. */
+  /** Open New study at once, on the viewer's latest imported sessions (`/session-replay?new=imported`). */
   startImported?: boolean
 }) {
   const [rows, setRows] = useState<StudyListItem[] | null>(null)

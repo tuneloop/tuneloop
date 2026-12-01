@@ -19,6 +19,10 @@
  * changing a filter replaces the history entry, opening a session pushes one,
  * so Back closes the drawer.
  *
+ * "Import transcripts from your machine" opens the import command in a dialog
+ * (`?import=1`, pushed like an open session); the old `/import` tab lands here
+ * with it open. Closing it reloads the list, to show what was just imported.
+ *
  * The Artifacts page's "Sessions →" lands here filtered to one PR or ticket
  * (`artifact`, by id), over all time, as enterprise's drill-in does; the
  * filter shows as a chip, with its label, until it is cleared.
@@ -34,7 +38,9 @@ import {
   type SessionListItem,
   type SessionQuery,
 } from '@/lib/api'
+import { ImportSessions } from '@/components/ImportSessions'
 import { Button } from '@/components/ui/button'
+import { Dialog } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
 import { WindowPicker } from '@/components/WindowPicker'
@@ -75,8 +81,8 @@ function readFilters(): Filters {
   }
 }
 
-/** The URL for these filters and an open session, dropping what is default or empty. */
-function urlFor(f: Filters, session: string | null): string {
+/** The URL for these filters, an open session and the import dialog, dropping what is default or empty. */
+function urlFor(f: Filters, session: string | null, importing = false): string {
   const p = new URLSearchParams()
   if (f.win !== DEFAULT_WIN && f.win !== 'custom') p.set('win', f.win)
   if (f.win === 'custom') {
@@ -92,6 +98,7 @@ function urlFor(f: Filters, session: string | null): string {
     if (f.subtree) p.set('subtree', '1')
   }
   if (session) p.set('session', session)
+  if (importing) p.set('import', '1')
   const qs = p.toString()
   return window.location.pathname + (qs ? `?${qs}` : '')
 }
@@ -126,6 +133,7 @@ export function Sessions() {
   const [error, setError] = useState<ApiError | null>(null)
   const [people, setPeople] = useState<Member[]>([])
   const [open, setOpen] = useState<string | null>(() => new URLSearchParams(window.location.search).get('session'))
+  const [importing, setImporting] = useState(() => new URLSearchParams(window.location.search).get('import') === '1')
 
   // The list, for these filters. A response for filters since replaced is dropped.
   useEffect(() => {
@@ -186,6 +194,7 @@ export function Sessions() {
       setFilters(f)
       setQInput(f.q)
       setOpen(new URLSearchParams(window.location.search).get('session'))
+      setImporting(new URLSearchParams(window.location.search).get('import') === '1')
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
@@ -207,9 +216,26 @@ export function Sessions() {
     window.history.replaceState({}, '', urlFor(filters, null))
   }, [filters])
 
+  function openImport() {
+    setImporting(true)
+    window.history.pushState({}, '', urlFor(filters, open, true))
+  }
+
+  const closeImport = useCallback(() => {
+    setImporting(false)
+    window.history.replaceState({}, '', urlFor(filters, open))
+    // A new object, so the list effect runs again and shows what was just imported.
+    setFilters((f) => ({ ...f }))
+  }, [filters, open])
+
   return (
     <div className={cn('flex flex-col gap-4', loading && rows ? 'opacity-60' : '')}>
-      <h2 className="font-heading text-[19px] font-semibold">Sessions</h2>
+      <div className="flex flex-wrap items-center gap-3">
+        <h2 className="font-heading text-[19px] font-semibold">Sessions</h2>
+        <Button variant="outline" size="sm" className="ml-auto" onClick={openImport}>
+          Import transcripts from your machine
+        </Button>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <WindowPicker value={filters} onChange={update} />
         <Input
@@ -269,6 +295,11 @@ export function Sessions() {
       ) : null}
 
       {open ? <Drawer id={open} onClose={closeSession} /> : null}
+      {importing ? (
+        <Dialog title="Import session transcripts from your machine" onClose={closeImport}>
+          <ImportSessions />
+        </Dialog>
+      ) : null}
     </div>
   )
 }

@@ -40,7 +40,7 @@ function urlOf(p: Place): string {
 
 export function SessionReplay() {
   const [place, setPlace] = useState<Place>(placeOfUrl)
-  // `?new=imported`, from the Import tab: the list opens New study on the viewer's imported sessions. Read once and
+  // `?new=imported`: the list opens New study on the viewer's imported sessions. Read once and
   // dropped from the address, so going back or reloading doesn't open it again.
   const [startImported] = useState(() => new URLSearchParams(window.location.search).get('new') === 'imported')
   useEffect(() => {
