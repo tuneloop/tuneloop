@@ -182,37 +182,6 @@ export interface UnpricedReason {
   models: string[]
 }
 
-export interface RequestRow {
-  id: string
-  receivedAt: Date
-  keyPrefix: string
-  model: string | null
-  routeModel: string | null
-  /** Why a routed request was served on what it was (`route_reason`). Null on
-   * named traffic. What the per-request badge shows, now that there are no
-   * tiers to name. */
-  routeReason: string | null
-  providerId: string
-  status: number
-  errorKind: string | null
-  clientAborted: boolean
-  stream: boolean
-  durationMs: number
-  ttftMs: number | null
-  inputTokens: number
-  outputTokens: number
-  costUsd: number | null
-  costBasis: string | null
-  costAbsent: string | null
-  harness: string | null
-  sessionId: string | null
-  taskType: string | null
-  predictedComplexity: string | null
-  /** Every label on the row, keyed by signal name. `taskType` and
-   * `predictedComplexity` are the two seeded ones, read out of this. */
-  signals: Record<string, string> | null
-}
-
 /**
  * What `model: auto` did: where it sent traffic, and how it decided.
  *
@@ -715,46 +684,4 @@ export async function unpricedReasons(db: DB, orgId: string, window: UsageWindow
     requests: Number(row.requests),
     models: (row.models as string[]) ?? [],
   }))
-}
-
-/**
- * The rows themselves, newest first.
- *
- * The point of a fact table is that you can look at the facts, so this is not
- * an afterthought under the charts: an aggregate that looks wrong is only
- * checkable against the rows behind it. Keyset paginated on
- * `(received_at, id)` rather than `OFFSET`, because a fact table is being
- * appended to while somebody reads page four.
- *
- * `record` — the whole `CaptureRecord` jsonb — is deliberately **not**
- * selected. It is the widest column in the table and holds request shape a
- * usage screen has no use for.
- */
-export async function recentRequests(
-  db: DB,
-  orgId: string,
-  window: UsageWindow,
-  options: { limit?: number; before?: { receivedAt: Date; id: string } } = {},
-): Promise<RequestRow[]> {
-  const limit = Math.min(Math.max(options.limit ?? 50, 1), 200)
-  const cursor = options.before
-  return db.all<RequestRow>(
-    `SELECT id, received_at AS "receivedAt", key_prefix AS "keyPrefix",
-            ${SERVED_MODEL} AS model,
-            route_model AS "routeModel", route_reason AS "routeReason",
-            provider_id AS "providerId", status, error_kind AS "errorKind",
-            client_aborted AS "clientAborted", stream,
-            duration_ms AS "durationMs", ttft_ms AS "ttftMs",
-            input_tokens AS "inputTokens", output_tokens AS "outputTokens",
-            cost_usd AS "costUsd", cost_basis AS "costBasis", cost_absent AS "costAbsent",
-            harness, session_id AS "sessionId",
-            signals->>'task_type' AS "taskType", signals->>'complexity' AS "predictedComplexity",
-            signals
-       FROM requests
-      WHERE ${SCOPE}
-        ${cursor ? 'AND (received_at, id) < ($4, $5)' : ''}
-      ORDER BY received_at DESC, id DESC
-      LIMIT ${limit}`,
-    cursor ? [...params(orgId, window), cursor.receivedAt, cursor.id] : params(orgId, window),
-  )
 }

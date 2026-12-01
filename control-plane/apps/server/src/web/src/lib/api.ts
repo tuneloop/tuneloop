@@ -625,50 +625,9 @@ export interface UsageReport {
   unpriced: UnpricedReason[]
 }
 
-export interface UsageRequest {
-  id: string
-  receivedAt: string
-  keyPrefix: string
-  model: string | null
-  routeModel: string | null
-  /** `route_reason`: why a routed request was served on what it was. */
-  routeReason: string | null
-  providerId: string
-  status: number
-  errorKind: string | null
-  clientAborted: boolean
-  stream: boolean
-  durationMs: number
-  ttftMs: number | null
-  inputTokens: number
-  outputTokens: number
-  costUsd: number | null
-  costBasis: string | null
-  costAbsent: string | null
-  harness: string | null
-  sessionId: string | null
-  taskType: string | null
-  predictedComplexity: string | null
-  /** Every label on the row, keyed by signal name. `taskType` and
-   * `predictedComplexity` are the two seeded ones, read out of this. */
-  signals: Record<string, string> | null
-}
-
-export interface RequestCursor {
-  beforeAt: string
-  beforeId: string
-}
-
 export const usage = {
   report: (window: { from: string; to: string }) =>
     api.get<UsageReport>(`/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`),
-  requests: (window: { from: string; to: string }, cursor?: RequestCursor | null) =>
-    api.get<{ requests: UsageRequest[]; nextCursor: RequestCursor | null }>(
-      `/api/usage/requests?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}` +
-        (cursor
-          ? `&beforeAt=${encodeURIComponent(cursor.beforeAt)}&beforeId=${encodeURIComponent(cursor.beforeId)}`
-          : ''),
-    ),
 }
 
 // ---- Sessions ---------------------------------------------------------------

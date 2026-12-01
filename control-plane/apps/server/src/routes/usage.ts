@@ -11,19 +11,12 @@
  * sketch says a member reads *own* usage, and that could not be implemented as
  * written — see `canReadUsage` in `policy.ts` for why a request has no person
  * on it to scope to.
- *
- * Two routes rather than one, because they answer different questions at
- * different sizes: the aggregates for a window, and the rows behind them. The
- * second is not a footnote — an aggregate that looks wrong is only checkable
- * against the facts under it, which is the whole argument for having no
- * pre-aggregated table in the first place.
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import {
   autoRouting,
   canReadUsage,
-  recentRequests,
   unpricedReasons,
   usageByDay,
   usageByKey,
@@ -81,38 +74,6 @@ const windowSchema = z
     return { from, to } satisfies UsageWindow
   })
 
-const requestsSchema = z
-  .object({
-    from: z.string().datetime({ offset: true }).optional(),
-    to: z.string().datetime({ offset: true }).optional(),
-    limit: z.coerce.number().int().min(1).max(200).default(50),
-    /** Keyset cursor: the `receivedAt` and `id` of the last row already seen. */
-    beforeAt: z.string().datetime({ offset: true }).optional(),
-    beforeId: z.string().max(128).optional(),
-  })
-  .transform((q, ctx) => {
-    const win = windowSchema.safeParse({ from: q.from, to: q.to })
-    if (!win.success) {
-      for (const issue of win.error.issues) ctx.addIssue(issue)
-      return z.NEVER
-    }
-    // Both halves of the cursor or neither: one alone would silently page from
-    // a position that does not exist.
-    if (Boolean(q.beforeAt) !== Boolean(q.beforeId)) {
-      ctx.addIssue({
-        code: 'custom',
-        message: 'a cursor needs both `beforeAt` and `beforeId`',
-        path: ['beforeAt'],
-      })
-      return z.NEVER
-    }
-    return {
-      window: win.data,
-      limit: q.limit,
-      before: q.beforeAt && q.beforeId ? { receivedAt: new Date(q.beforeAt), id: q.beforeId } : undefined,
-    }
-  })
-
 export function registerUsageRoutes(app: FastifyInstance, deps: UsageDeps): void {
   /** Gate: may this viewer read usage at all? Every role, today. */
   function allowed(request: Parameters<typeof viewerOf>[0]): boolean {
@@ -148,29 +109,6 @@ export function registerUsageRoutes(app: FastifyInstance, deps: UsageDeps): void
       byModel,
       byKey,
       unpriced,
-    })
-  })
-
-  app.get('/api/usage/requests', async (request, reply) => {
-    if (!allowed(request)) return reply.code(403).send({ error: 'not permitted' })
-    const query = parseOr400(requestsSchema, request.query, reply)
-    if (!query) return
-    const viewer = viewerOf(request)
-
-    const rows = await recentRequests(deps.db, viewer.orgId, query.window, {
-      limit: query.limit,
-      before: query.before,
-    })
-    const last = rows.at(-1)
-    return reply.send({
-      requests: rows,
-      // Null on a short page, which is how a caller knows to stop. A cursor
-      // handed back on a full page that happens to be the last one costs one
-      // empty request and never a missed row.
-      nextCursor:
-        rows.length === query.limit && last
-          ? { beforeAt: new Date(last.receivedAt).toISOString(), beforeId: last.id }
-          : null,
     })
   })
 }

@@ -13,7 +13,6 @@
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Artifacts } from '@/pages/Artifacts'
-import { Keys } from '@/pages/Keys'
 import { Gateway } from '@/pages/Gateway'
 import { Import } from '@/pages/Import'
 import { GithubInstalled } from '@/pages/GithubInstalled'
@@ -21,7 +20,6 @@ import { GithubSetup } from '@/pages/GithubSetup'
 import { SessionReplay } from '@/pages/SessionReplay'
 import { Sessions } from '@/pages/Sessions'
 import { Settings } from '@/pages/Settings'
-import { Usage } from '@/pages/Usage'
 import { gatewayTabFor } from '@/lib/gateway-route'
 import { Badge } from '@/components/ui/misc'
 import { navigate, usePath } from '@/router'
@@ -29,9 +27,8 @@ import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
 
 const TABS = [
-  // Providers, Signals, Routing and Versions, and the bar that publishes them.
+  // Providers, Signals, Routing and Versions, the bar that publishes them, Keys and Usage.
   { path: '/gateway', label: 'Gateway' },
-  { path: '/usage', label: 'Usage' },
   { path: '/sessions', label: 'Sessions' },
   // The PRs and tickets sessions worked on, and what each cost (docs/artifacts.md §8).
   { path: '/artifacts', label: 'Artifacts' },
@@ -41,7 +38,6 @@ const TABS = [
   // Owners and admins only, as the server decides: a study replays everyone's
   // sessions.
   { path: '/session-replay', label: 'Session Replay', admins: true },
-  { path: '/keys', label: 'Keys' },
   { path: '/settings', label: 'Settings' },
 ]
 
@@ -138,8 +134,6 @@ export function App() {
       <main className={cn(MEASURE, 'flex-1 py-7')}>
         {tab === '/gateway' ? (
           <Gateway tab={gatewayTabFor(path) ?? 'providers'} />
-        ) : tab === '/usage' ? (
-          <Usage />
         ) : tab === '/sessions' ? (
           <Sessions />
         ) : tab === '/artifacts' ? (
@@ -148,8 +142,6 @@ export function App() {
           <Import canStudy={me.user.role !== 'member'} />
         ) : tab === '/session-replay' ? (
           <SessionReplay />
-        ) : tab === '/keys' ? (
-          <Keys />
         ) : (
           <Settings />
         )}
