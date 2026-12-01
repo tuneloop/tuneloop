@@ -992,7 +992,7 @@ export const analysis = {
 /** Where an organization's sandboxes run (docs/session-analytics.md, E5 "Setup"). */
 export type SandboxProvider = 'kubernetes' | 'docker' | 'modal'
 
-/** The organization's sandbox setup, as the Session Replay tab shows it. */
+/** The organization's sandbox setup, as the Benchmarks tab shows it. */
 export interface SandboxSetup {
   provider: SandboxProvider
   modalTokenId: string | null

@@ -1,6 +1,6 @@
 /**
  * Routing drafts (docs/draft-routing-configs.md): what a study runs sessions
- * under. Nothing in the UI calls these: a study, on the Session Replay tab,
+ * under. Nothing in the UI calls these: a study, on the Benchmarks tab,
  * makes its own drafts as it is created.
  *
  * - `POST /api/routing-drafts`: make one from a routing block, or with none,

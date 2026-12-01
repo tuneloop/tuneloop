@@ -124,7 +124,7 @@ agent or a person), `read_at`, the base's reference it was built on, the built
 image's reference, the agent's note, and its status (queued, building, ready,
 failed).
 
-**Edits.** The Session Replay tab's "Sandbox image" section lists each repo
+**Edits.** The Benchmarks tab's "Sandbox image" section lists each repo
 with its current version's files and its history. A save is a new version,
 built as the agent's is, and becomes the one preps use once it builds.
 
@@ -198,7 +198,7 @@ skipped when an earlier study made it. A repo asked for and never built is
 named below them: its sessions use the default image. The base image is
 downloaded by the recipe job before the agent's sandbox starts, when the engine
 lacks it (`DockerProvider.has`), so it is a step of its own and has the pull's
-hour rather than a control call's ten minutes. The Session Replay tab's
+hour rather than a control call's ten minutes. The Benchmarks tab's
 "Sandbox image" section shows each repo's install steps that failed in its
 session snapshots since its current version was built, the backstop the
 per-repo checks were.
@@ -424,7 +424,7 @@ the Mac (25 GB free at the start) and crashed the engine.
       (`recipe_job.py`); imports count by their repo bundles, so they needn't
       fill `sessions.repo`.
    6. Session snapshots from the org image and its scripts, and the key.
-   7. The Session Replay tab's "Sandbox image" section: the version sessions
+   7. The Benchmarks tab's "Sandbox image" section: the version sessions
       use, each repo's script with the agent's note and its check, the
       Dockerfile, history; Edit (a new version), Write it again (`asked`).
 4. **AL-289, a repo's image as a study's first step** (built 2026-11-19):
@@ -432,4 +432,4 @@ the Mac (25 GB free at the start) and crashed the engine.
    asked for once a study's sessions are picked, its preps waiting on it, the
    build as its only test with one more round after a failure, writing and
    building on the recipe thread, the import-time trigger gone; the study
-   page's step and each repo's failed install steps on the Session Replay tab.
+   page's step and each repo's failed install steps on the Benchmarks tab.

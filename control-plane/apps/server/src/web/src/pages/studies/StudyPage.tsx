@@ -134,7 +134,7 @@ export function StudyPage({
   return (
     <div className="flex flex-col gap-6">
       <PageHead
-        trail={[{ label: 'Session Replay', go: onBack }]}
+        trail={[{ label: 'Benchmarks', go: onBack }]}
         title={study.label}
         chips={
           <>

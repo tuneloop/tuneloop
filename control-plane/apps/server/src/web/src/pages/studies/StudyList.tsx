@@ -35,7 +35,7 @@ export function StudyList({
   startImported = false,
 }: {
   onOpen: (id: string) => void
-  /** Open New study at once, on the viewer's latest imported sessions (`/session-replay?new=imported`). */
+  /** Open New study at once, on the viewer's latest imported sessions (`/benchmarks?new=imported`). */
   startImported?: boolean
 }) {
   const [rows, setRows] = useState<StudyListItem[] | null>(null)
@@ -95,7 +95,7 @@ export function StudyList({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-y-2">
-        <h2 className="font-heading text-[19px] font-semibold">Session Replay</h2>
+        <h2 className="font-heading text-[19px] font-semibold">Benchmarks</h2>
         {rows && error && transient(error) ? (
           <span className="ml-3">
             <Reconnecting />

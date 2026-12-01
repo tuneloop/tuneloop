@@ -34,20 +34,22 @@ const TABS = [
   // Studies (docs/studies.md): a rule's candidates run over whole sessions.
   // Owners and admins only, as the server decides: a study replays everyone's
   // sessions.
-  { path: '/session-replay', label: 'Session Replay', admins: true },
+  { path: '/benchmarks', label: 'Benchmarks', admins: true },
   { path: '/settings', label: 'Settings' },
 ]
 
 /**
  * The tab a path shows. Members lives inside Settings now, so `/members` -- an
- * old bookmark or link -- lands there, and Import is a dialog on Sessions, so
- * `/import` lands there; any other unknown path (including the `/client/` asset
- * prefix) is Gateway, the first tab, with its tab lit.
+ * old bookmark or link -- lands there; Import is a dialog on Sessions, so
+ * `/import` lands there; Session Replay is Benchmarks, so `/session-replay`
+ * lands there. Any other unknown path (including the `/client/` asset prefix)
+ * is Gateway, the first tab, with its tab lit.
  */
 function tabFor(path: string): string {
   if (TABS.some((tab) => tab.path === path)) return path
   if (path === '/members') return '/settings'
   if (path === '/import') return '/sessions'
+  if (path === '/session-replay') return '/benchmarks'
   return '/gateway'
 }
 
@@ -91,6 +93,8 @@ export function App() {
   if (!me) return <Auth />
   // Before Sessions mounts, so it reads `?import=1` and opens with the import dialog.
   if (path === '/import') window.history.replaceState({}, '', '/sessions?import=1')
+  // With its query, so a link to a study or run still opens it.
+  if (path === '/session-replay') window.history.replaceState({}, '', '/benchmarks' + window.location.search)
   const tab = tabFor(path)
 
   return (
@@ -140,7 +144,7 @@ export function App() {
           <Sessions />
         ) : tab === '/artifacts' ? (
           <Artifacts />
-        ) : tab === '/session-replay' ? (
+        ) : tab === '/benchmarks' ? (
           <SessionReplay />
         ) : (
           <Settings />

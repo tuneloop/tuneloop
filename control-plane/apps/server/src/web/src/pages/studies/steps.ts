@@ -143,4 +143,4 @@ export function stepHover(step: StudyStep): string {
 /** The repos whose image wasn't built, so their sessions use the default one. */
 export const defaultImageNote = (repos: string[]) =>
   `It couldn’t be built for ${named(repos)}, so its sessions use the default image and install their own tools. ` +
-  'Details are under Sandbox image on the Session Replay page.'
+  'Details are under Sandbox image on the Benchmarks page.'

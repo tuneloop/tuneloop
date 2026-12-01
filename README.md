@@ -62,13 +62,13 @@ Then open <http://localhost:4400> and go through the UI in this order:
 2. **Gateway:** add a provider with an API key and pick its models, then
    **Publish**. Studies spend on it, so it has to be one billed per token,
    not a subscription.
-3. **Session Replay → Sandboxes:** choose Docker, and the mining model,
+3. **Benchmarks → Sandboxes:** choose Docker, and the mining model,
    which preps sessions and grades and judges runs. Saving mints the key it
    is asked with.
 4. **Sessions → Import transcripts from your machine:** run the command it
    gives you on this machine. It sends your Claude Code, Codex, pi and
    OpenCode sessions, and the repos they ran in.
-5. **Session Replay → New study:** your imported sessions, the models to
+5. **Benchmarks → New study:** your imported sessions, the models to
    try, and the one to compare them with. A study spends real money: each
    model's runs, and the models that play the user, grade and judge.
 
@@ -97,7 +97,7 @@ The stack takes about 1.2 GB. On Docker, a study runs one sandbox at a time:
 a session's prep and the runs take turns. A sandbox building a Rust
 workspace's tests takes about 2.5 GB more, so raise the count only with that
 much memory free for each extra sandbox. One setting holds it to one:
-**Sandboxes at once**, under Session Replay → Sandboxes (1 on Docker, 4 on
+**Sandboxes at once**, under Benchmarks → Sandboxes (1 on Docker, 4 on
 Kubernetes and Modal). It caps everything the organization runs, and a new
 study's **Parallel runs** starts from it. The `mining` and `replay` services
 in `docker-compose.yml` each take up to 4 at once (`--parallel 4`), so above
@@ -239,7 +239,7 @@ organization either — `orgs_serving` counts every organization in the database
 #### Optional
 
 - **GitHub and Jira** — for the Artifacts tab (pull requests, tickets and what
-  they cost) and Session Replay's repo history:
+  they cost) and Benchmarks' repo history:
   [deploy/INTEGRATIONS.md](deploy/INTEGRATIONS.md).
 
 - **Classifier worker** — fills `task_type` on captured turns, one worker per
