@@ -26,7 +26,8 @@ let bareOwner: Session
 const CREDENTIAL = { kind: 'bedrock_bearer', token: { nonce: '00', ciphertext: '00', key_version: 1 } }
 /**
  * Bedrock and Fireworks on credentials of their own, and a subscription that
- * forwards each caller's: its Sonnet is no use to a call made on a key alone.
+ * forwards each caller's: its Sonnet 5.5 is no use to a call made on a key alone,
+ * and Bedrock's Sonnet 5 is older than ours, so Luna is the default.
  */
 const COMPILED = {
   providers: [
@@ -93,7 +94,7 @@ describe('reading', () => {
         'bedrock/gpt-6-luna',
         'fireworks/deepseek-v4.1-flash',
       ],
-      defaultModel: 'bedrock/claude-sonnet-5',
+      defaultModel: 'bedrock/gpt-6-luna',
       backfillDays: 30,
     })
     // None of ours served: the admin chooses.

@@ -30,11 +30,9 @@ export const BACKFILL_DAYS = 30
  */
 export const DEFAULT_ANALYSIS_MODELS = [
   'claude-sonnet-5-5',
-  'claude-sonnet-5',
   'gpt-6-luna',
-  'gpt-5.6-luna',
   'deepseek-v4.1*',
-  'glm-5.4',
+  'glm-5.3',
   'gemini-4-neon',
 ] as const
 

@@ -3,18 +3,22 @@ import { defaultAnalysisModel } from './analysis-setup'
 
 describe('the analysis model offered by default', () => {
   it('is the first of ours served, in our order', () => {
-    expect(defaultAnalysisModel(['bedrock/claude-sonnet-5', 'anthropic/claude-sonnet-5-5'])).toBe(
+    expect(defaultAnalysisModel(['bedrock/gpt-6-luna', 'anthropic/claude-sonnet-5-5'])).toBe(
       'anthropic/claude-sonnet-5-5',
     )
-    expect(defaultAnalysisModel(['bedrock/gpt-6-luna', 'gemini/gemini-4-neon', 'bedrock/claude-sonnet-5'])).toBe(
-      'bedrock/claude-sonnet-5',
-    )
-    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'bedrock/gpt-5.6-luna'])).toBe('bedrock/gpt-5.6-luna')
-    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.4', 'together/deepseek-v4.1-flash'])).toBe(
+    expect(defaultAnalysisModel(['together/deepseek-v4.1-flash', 'bedrock/gpt-6-luna'])).toBe('bedrock/gpt-6-luna')
+    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.3', 'together/deepseek-v4.1-flash'])).toBe(
       'together/deepseek-v4.1-flash',
     )
-    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.4'])).toBe('zai/glm-5.4')
-    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.3'])).toBe('gemini/gemini-4-neon')
+    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.3'])).toBe('zai/glm-5.3')
+    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.3-flash'])).toBe('gemini/gemini-4-neon')
+  })
+
+  it('only the newest Sonnet and Luna: older ones are not offered', () => {
+    expect(
+      defaultAnalysisModel(['bedrock/claude-sonnet-5', 'bedrock/gpt-5.6-luna', 'bedrock/claude-sonnet-4-6']),
+    ).toBeNull()
+    expect(defaultAnalysisModel(['bedrock/claude-sonnet-5', 'gemini/gemini-4-neon'])).toBe('gemini/gemini-4-neon')
   })
 
   it('deepseek-v4.1 is any of its variants; between providers, the first listed', () => {

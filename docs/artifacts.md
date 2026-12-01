@@ -581,10 +581,10 @@ discussion of 2026-12-01.
   LLM-based enrichment"), with the model it asks (`org_analysis`, migration
   074). This is the analysis model, apart from the mining model, which stays
   with the replay sandbox.
-  - Offered by default: the first of `claude-sonnet-5-5`, `claude-sonnet-5`,
-    `gpt-6-luna`, `gpt-5.6-luna`, `deepseek-v4.1*`, `glm-5.4` and
-    `gemini-4-neon` that the published configuration serves on a credential
-    of its own. With none of them, the admin picks one.
+  - Offered by default: the first of `claude-sonnet-5-5`, `gpt-6-luna`,
+    `deepseek-v4.1*`, `glm-5.3` and `gemini-4-neon` that the published
+    configuration serves on a credential of its own (older Sonnets and Lunas
+    aren't offered). With none of them, the admin picks one.
   - Turning it on mints an "Analysis" key for whoever did, so its spend shows
     on Usage apart from mining's. Turning it off revokes the key; what it
     found stays.
