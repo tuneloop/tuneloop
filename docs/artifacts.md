@@ -373,9 +373,13 @@ mirror.
     Enterprise's lines came from its edit hook, so nearly all had a time of
     their own.
 - **What it writes:**
-  - `pr_attribution_lines` and `pr_attributions`, which give the PR's AI%;
+  - `pr_attribution_lines`, each PR line and the session it went to, and
+    `pr_attributions`, the PR's line counts (all and credited, added and
+    removed). Kept for the AI defect metrics still to port, which read
+    them; no AI% is shown or served, since nearly every PR is agent-written
+    and the figure invites scrutiny without adding much (2026-12-01).
   - a session link, `edited`, derived, with the session's share as its
-    confidence;
+    confidence (the share gates the link; it isn't shown);
   - block rows by enterprise's cluster rule (`attributeBlocks`). Each
     session's matched blocks are split into runs wherever the gap between
     them exceeds max(2, ⌈total blocks × 0.1⌉). The run with the most matched
@@ -466,8 +470,8 @@ rewritten in the control plane's React app. The server queries are ported
 from `artifactList` and `costPerArtifact`.
 
 - **PRs:**
-  - columns for the pull request (repo and number, title, complexity pill,
-    AI%), status, sessions, cost, created and merged;
+  - columns for the pull request (repo and number, title, complexity
+    pill), status, sessions, cost, created and merged;
   - search and sort;
   - "Sessions →" opens the Sessions tab filtered to the sessions with blocks
     charged to the PR, each with its own cost, as enterprise's drill-in
@@ -515,7 +519,7 @@ Each step is a PR, except the first.
    drill-in** (control plane).
 5. **Per-step lines and line provenance in the driver; references for every
    session; a study's prep reusing them** (mining service).
-6. **The profile field, then content match and AI%** (control plane, then
+6. **The profile field, then content match** (control plane, then
    mining service).
 7. **Jira:**
    - the connection, the client and the poll;
@@ -533,7 +537,7 @@ Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
 - **A PR merged on GitHub** reads merged within one poll interval.
 - **A session whose edits were all made by `python3 - <<EOF` scripts,** and
   whose developer opened its PR by hand, is linked to that PR by content
-  match. The PR's AI% counts those lines.
+  match, which credits it those lines.
   - Enterprise's index would credit nobody: that is the red→green pair.
 - **In a session that edited only through Edit,** every line of its
   reference points to the Edit call whose `new_string` holds it.
