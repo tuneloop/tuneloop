@@ -1,5 +1,6 @@
 /**
- * Session Replay: studies (docs/studies.md). A study is a routing rule with
+ * The Benchmarks tab: studies (docs/studies.md). Session Replay until 2026-12-01, so `/session-replay` links land
+ * here (App.tsx); the file kept the old name. A study is a routing rule with
  * candidate models per label, and optionally for the default, run over whole
  * sessions the rule touches: every combination of candidates is a routing
  * draft, and each picked session runs under each, and under the baseline.
@@ -7,10 +8,10 @@
  * Owners and admins only, as the server decides. Every page is a URL, and
  * opening one pushes a history entry, so Back returns:
  *
- *   /session-replay                              the studies
- *   /session-replay?study=<id>                   one study
- *   /session-replay?study=<id>&session=<id>      one of its sessions, with its run under each config
- *   /session-replay?study=<id>&run=<srun id>     one run
+ *   /benchmarks                              the studies
+ *   /benchmarks?study=<id>                   one study
+ *   /benchmarks?study=<id>&session=<id>      one of its sessions, with its run under each config
+ *   /benchmarks?study=<id>&run=<srun id>     one run
  */
 import { useEffect, useState } from 'react'
 import { RunPage } from './studies/RunPage'
@@ -35,12 +36,12 @@ function urlOf(p: Place): string {
   if (p.session) q.set('session', p.session)
   if (p.run) q.set('run', p.run)
   const s = q.toString()
-  return s ? `/session-replay?${s}` : '/session-replay'
+  return s ? `/benchmarks?${s}` : '/benchmarks'
 }
 
 export function SessionReplay() {
   const [place, setPlace] = useState<Place>(placeOfUrl)
-  // `?new=imported`, from the Import tab: the list opens New study on the viewer's imported sessions. Read once and
+  // `?new=imported`: the list opens New study on the viewer's imported sessions. Read once and
   // dropped from the address, so going back or reloading doesn't open it again.
   const [startImported] = useState(() => new URLSearchParams(window.location.search).get('new') === 'imported')
   useEffect(() => {

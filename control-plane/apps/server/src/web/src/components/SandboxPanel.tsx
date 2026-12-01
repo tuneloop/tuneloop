@@ -1,5 +1,5 @@
 /**
- * Session Replay → Sandbox: where the organization's studied sessions are
+ * Benchmarks → Sandbox: where the organization's studied sessions are
  * replayed (docs/session-analytics.md, E5 "Setup"), above the studies.
  *
  * Until a setup is chosen this is a panel asking for one, and study creation

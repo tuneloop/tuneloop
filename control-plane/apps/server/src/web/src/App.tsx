@@ -14,7 +14,6 @@ import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Artifacts } from '@/pages/Artifacts'
 import { Gateway } from '@/pages/Gateway'
-import { Import } from '@/pages/Import'
 import { GithubInstalled } from '@/pages/GithubInstalled'
 import { GithubSetup } from '@/pages/GithubSetup'
 import { SessionReplay } from '@/pages/SessionReplay'
@@ -32,23 +31,26 @@ const TABS = [
   { path: '/sessions', label: 'Sessions' },
   // The PRs and tickets sessions worked on, and what each cost (docs/artifacts.md §8).
   { path: '/artifacts', label: 'Artifacts' },
-  // Sessions from a developer's machine, for a deployment the gateway hasn't seen them through.
-  { path: '/import', label: 'Import' },
   // Studies (docs/studies.md): a rule's candidates run over whole sessions.
   // Owners and admins only, as the server decides: a study replays everyone's
   // sessions.
-  { path: '/session-replay', label: 'Session Replay', admins: true },
+  { path: '/benchmarks', label: 'Benchmarks', admins: true },
   { path: '/settings', label: 'Settings' },
 ]
 
 /**
  * The tab a path shows. Members lives inside Settings now, so `/members` -- an
- * old bookmark or link -- lands there; any other unknown path (including the
- * `/client/` asset prefix) is Gateway, the first tab, with its tab lit.
+ * old bookmark or link -- lands there; Import is a dialog on Sessions, so
+ * `/import` lands there; Session Replay is Benchmarks, so `/session-replay`
+ * lands there. Any other unknown path (including the `/client/` asset prefix)
+ * is Gateway, the first tab, with its tab lit.
  */
 function tabFor(path: string): string {
   if (TABS.some((tab) => tab.path === path)) return path
-  return path === '/members' ? '/settings' : '/gateway'
+  if (path === '/members') return '/settings'
+  if (path === '/import') return '/sessions'
+  if (path === '/session-replay') return '/benchmarks'
+  return '/gateway'
 }
 
 /** The masthead, tab nav and main column share one measure. */
@@ -89,6 +91,10 @@ export function App() {
     return <div className="flex min-h-full items-center justify-center text-sm text-muted-fg">Loading…</div>
   }
   if (!me) return <Auth />
+  // Before Sessions mounts, so it reads `?import=1` and opens with the import dialog.
+  if (path === '/import') window.history.replaceState({}, '', '/sessions?import=1')
+  // With its query, so a link to a study or run still opens it.
+  if (path === '/session-replay') window.history.replaceState({}, '', '/benchmarks' + window.location.search)
   const tab = tabFor(path)
 
   return (
@@ -138,9 +144,7 @@ export function App() {
           <Sessions />
         ) : tab === '/artifacts' ? (
           <Artifacts />
-        ) : tab === '/import' ? (
-          <Import canStudy={me.user.role !== 'member'} />
-        ) : tab === '/session-replay' ? (
+        ) : tab === '/benchmarks' ? (
           <SessionReplay />
         ) : (
           <Settings />

@@ -1,6 +1,6 @@
 # Benchmarks UI: the enterprise task pages, ported
 
-**Removed (2026-11-17).** The Benchmarks tab, its datasets and task mining, and task replay runs were removed in favour of studies, now the Session Replay tab ([studies.md](studies.md)). No tables were dropped.
+**Removed (2026-11-17).** The old Benchmarks tab, its datasets and task mining, and task replay runs were removed in favour of studies ([studies.md](studies.md)), whose tab took the Benchmarks name on 2026-12-01. No tables were dropped.
 
 Status: **built** (2026-11-02), as four stacked PRs: #107 (the API and the
 progress view), #109 (the datasets list and a dataset's page), #110 (the task

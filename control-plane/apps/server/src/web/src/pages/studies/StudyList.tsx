@@ -13,6 +13,7 @@ import {
   type SandboxShown,
   type SessionListItem,
   type StudyListItem,
+  sessions as sessionsApi,
 } from '@/lib/api'
 import { SandboxPanel } from '@/components/SandboxPanel'
 import { SandboxImage } from '@/components/SandboxImage'
@@ -20,16 +21,21 @@ import { Button } from '@/components/ui/button'
 import { Alert } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
 import { POLL_MS, Reconnecting, TableCard, day, money, td, th, transient } from '../benchmarks/parts'
-import { IMPORTED_CHOSEN, importedSessions } from '../Import'
 import { NewStudy } from './NewStudy'
 import { StudyStatusBadge, live, shortLabel, shortModel } from './parts'
+
+/** How many of the viewer's imported sessions New study opens with: a first study's worth, more chosen there. */
+const IMPORTED_CHOSEN = 10
+
+/** The viewer's imported sessions a study can run, newest first: the first page's worth. */
+const importedSessions = () => sessionsApi.list({ imported: '1', runnable: '1', user: 'me' })
 
 export function StudyList({
   onOpen,
   startImported = false,
 }: {
   onOpen: (id: string) => void
-  /** Open New study at once, on the viewer's latest imported sessions: the Import tab's way to a first study. */
+  /** Open New study at once, on the viewer's latest imported sessions (`/benchmarks?new=imported`). */
   startImported?: boolean
 }) {
   const [rows, setRows] = useState<StudyListItem[] | null>(null)
@@ -89,7 +95,7 @@ export function StudyList({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-y-2">
-        <h2 className="font-heading text-[19px] font-semibold">Session Replay</h2>
+        <h2 className="font-heading text-[19px] font-semibold">Benchmarks</h2>
         {rows && error && transient(error) ? (
           <span className="ml-3">
             <Reconnecting />

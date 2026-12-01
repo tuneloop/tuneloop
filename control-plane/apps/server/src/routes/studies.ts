@@ -1,5 +1,5 @@
 /**
- * Studies (docs/studies.md): the Session Replay tab's API.
+ * Studies (docs/studies.md): the Benchmarks tab's API.
  *
  * - `GET /api/studies/options?since&until`: what the New study dialog offers,
  *   and what must be done before one can be made.

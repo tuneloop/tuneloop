@@ -1,5 +1,5 @@
 /**
- * What the Session Replay pages share: a page's header (where it sits, its
+ * What the Benchmarks pages share: a page's header (where it sits, its
  * name, chips and facts, its actions) and the row of links to its sections, a
  * section, and how dates and money read. Enterprise's `replay/head.ts`,
  * `crumbs.ts` and `fmt.ts`, in the control plane's look.

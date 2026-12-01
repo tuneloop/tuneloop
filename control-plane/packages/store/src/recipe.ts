@@ -1,5 +1,5 @@
 /**
- * Each repo's sandbox recipe (docs/sandbox-images.md, AL-289), as the Session Replay tab shows and edits it: a
+ * Each repo's sandbox recipe (docs/sandbox-images.md, AL-289), as the Benchmarks tab shows and edits it: a
  * Dockerfile for the repo's sandbox image, built from the organization's base image, and the install script a session
  * snapshot of the repo runs at the session's commit. Kept per repo in the gateway's `sandbox_recipes` (migration
  * 066), one row per version; the recipe agent writes them as a study's first step (`recipe_requests`, the mining

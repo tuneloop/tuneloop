@@ -59,7 +59,7 @@ create table if not exists routing_drafts (
 
 ## Who writes them
 
-- **The control plane**, when a study is created in the Session Replay tab.
+- **The control plane**, when a study is created in the Benchmarks tab.
   Studies are piece 2. Piece 1 gives the control plane one store function and
   one internal route, to create a draft from a routing block and to retire
   one.
@@ -227,7 +227,7 @@ Where the code decided something this design did not say.
 
 ## Out of scope
 
-- Studies, their expansion into drafts and the Session Replay tab: piece 2.
+- Studies, their expansion into drafts and the Benchmarks tab: piece 2.
 - Session selection: piece 3.
 - Session runs: piece 4. They must set the simulated user's and the
   environment agent's models explicitly. Both default to `cell.model` today

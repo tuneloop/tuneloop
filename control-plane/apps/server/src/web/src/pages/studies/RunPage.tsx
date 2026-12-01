@@ -108,7 +108,7 @@ export function RunPage({
 
   const session = r?.title || r?.sessionId || ''
   const trail = [
-    { label: 'Session Replay', go: onHome },
+    { label: 'Benchmarks', go: onHome },
     ...(r
       ? [
           { label: r.studyLabel, go: () => onStudy(r.studyId) },

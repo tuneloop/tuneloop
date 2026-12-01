@@ -15,7 +15,7 @@ Status (2026-11-29):
   E4.
 - **Built, then removed (2026-11-17):** E7, with the Benchmarks tab, datasets
   ([dataset-builder.md](dataset-builder.md)) and task replay runs. Studies
-  ([studies.md](studies.md), the Session Replay tab) replay whole sessions
+  ([studies.md](studies.md), the Benchmarks tab) replay whole sessions
   under candidate routing configs or models, with no segmenting, task
   snapshots, verify or freeze. They run on the replay machinery task replay
   built (the relay, environment agent, simulated user, grader and judge;
@@ -732,7 +732,7 @@ rate, read from that ledger. The plan below stood until then.
 
 ### E7 — Task Replay
 
-**Removed (2026-11-17).** The Benchmarks tab, its datasets and task mining, and task replay runs were removed in favour of studies, now the Session Replay tab ([studies.md](studies.md)). No tables were dropped. The replay machinery studies run on stays ([task-replay.md](task-replay.md)). What follows is the plan and its status as they stood on 2026-11-13; its next steps and exit no longer apply.
+**Removed (2026-11-17).** The old Benchmarks tab, its datasets and task mining, and task replay runs were removed in favour of studies ([studies.md](studies.md)), whose tab took the Benchmarks name on 2026-12-01. No tables were dropped. The replay machinery studies run on stays ([task-replay.md](task-replay.md)). What follows is the plan and its status as they stood on 2026-11-13; its next steps and exit no longer apply.
 
 Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 

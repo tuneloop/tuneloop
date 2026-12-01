@@ -1,5 +1,5 @@
 /**
- * Each repo's sandbox recipe on the Session Replay tab (docs/sandbox-images.md, AL-289): a Dockerfile for the repo's
+ * Each repo's sandbox recipe on the Benchmarks tab (docs/sandbox-images.md, AL-289): a Dockerfile for the repo's
  * image and its install script, kept per repo in the gateway's `sandbox_recipes`, which the recipe agent writes as a
  * study's first step and the mining service builds. What is checked: the page lists each repo with the version
  * sessions use, the latest with the agent's note, the history, what the agent is doing for it, and the install
