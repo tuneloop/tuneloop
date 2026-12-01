@@ -13,9 +13,9 @@
 #     that do not exist, and every insert fails one at a time in a log nobody
 #     is reading (this is the 004 failure; see PLAN.md §1a)
 #
-# Three images are built and rolled: the gateway (Rust), the mining service
-# (Python, with the gateway image's `router` binary copied in), and the control
-# plane (Node). They are deployed together because the preflight refuses a
+# Three images are built and rolled: the gateway (Rust), and the mining service
+# (Python) and the control plane (Node), each with the gateway image's `router`
+# binary copied in. They are deployed together because the preflight refuses a
 # dirty tree, so "this commit" is one thing -- but the data plane and the
 # control plane can each be skipped when only the other changed, which is most
 # days. Mining belongs to the data plane: it reads the tables the gateway's
@@ -228,6 +228,22 @@ if ! $SKIP_BUILD; then
     run docker buildx build "${BUILD_ARGS[@]}"
   fi
 
+  # The router that mining and the control plane copy in: the one this run just
+  # pushed, so the `router` they run is the one whose migrations the gateway
+  # applies. `--only mining` or `--only control-plane` builds on the one this
+  # cluster's gateway runs instead, since there is no router image for a commit
+  # whose build was skipped. Not :latest, which is pushed no more and was the
+  # last one built for any cluster.
+  if do_replay || do_control_plane; then
+    if do_gateway; then
+      ROUTER_IMAGE="${ECR}:${COMMIT}"
+    else
+      ROUTER_IMAGE=$(k get deployment/gateway -n "$NAMESPACE" \
+                       -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null) \
+        || die "--only ${ONLY} builds on the router $CLUSTER runs, and it has no gateway yet: deploy it all first"
+    fi
+  fi
+
   if do_control_plane; then
     # Built from `control-plane/` rather than the repository root: its
     # Dockerfile copies the pnpm workspace, and a root context would ship the
@@ -236,28 +252,17 @@ if ! $SKIP_BUILD; then
     CP_BUILD_ARGS=(
       --builder "$BUILDER"
       --platform linux/amd64
+      --build-arg "ROUTER_IMAGE=${ROUTER_IMAGE}"
       --cache-from "$CP_CACHE_FROM"
       --cache-to "${CP_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
       -t "${CP_ECR}:${COMMIT}"
       --push control-plane
     )
-    say "build and push ${CP_ECR}:${COMMIT}"
+    say "build and push ${CP_ECR}:${COMMIT}, on ${ROUTER_IMAGE}"
     run docker buildx build "${CP_BUILD_ARGS[@]}"
   fi
 
   if do_replay; then
-    # On the router this run just pushed, so the `router` mining runs is the
-    # one whose migrations the gateway applies. `--only mining` builds on the
-    # one this cluster's gateway runs instead, since there is no router image
-    # for a commit whose build was skipped. Not :latest, which is pushed no
-    # more and was the last one built for any cluster.
-    if do_gateway; then
-      ROUTER_IMAGE="${ECR}:${COMMIT}"
-    else
-      ROUTER_IMAGE=$(k get deployment/gateway -n "$NAMESPACE" \
-                       -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null) \
-        || die "--only mining builds on the router $CLUSTER runs, and it has no gateway yet: deploy it all first"
-    fi
     MINING_CACHE_FROM="type=registry,ref=${MINING_ECR}:buildcache"
     MINING_BUILD_ARGS=(
       --builder "$BUILDER"
