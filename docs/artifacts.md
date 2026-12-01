@@ -154,7 +154,10 @@ All made on 2026-11-28.
     through the shell.
   - The only sessions skipped are those with no shell, program or edit call
     at all, since they cannot change a file.
-  - On connecting GitHub, references go back 30 days.
+  - On connecting GitHub, references go back 30 days, and further for a
+    session that opened a PR merged after it started: content match credits
+    a PR's lines only to a session that wrote them (§6), so the one that
+    opened it needs a reference whatever its age.
   - A session that resumes gets a new reference once it is idle again, since
     a reference covers the whole session.
 - **A reference-only prep is the session snapshot and the replay.**
@@ -293,8 +296,9 @@ It runs there because the ported code is TypeScript.
     worktree and cherry-picked elsewhere still matches.
   - Copies are counted. Two copies of `return err` written by two steps go
     one to each, newest first.
-  - A line with no such step has no step. It still counts toward AI%, but
-    charges no block.
+  - A line with no such step has no step: git brought it in (a pull, a
+    merge, a checkout of someone's branch), or the replay found it already
+    there. Content match leaves it out (§6).
 - **Normalization is enterprise's** (`meaningful()` in
   `packages/core/src/attribution/authored-lines.ts`): whitespace collapsed,
   and blank and bracket-only lines dropped.
@@ -337,8 +341,8 @@ mirror.
 
 - **When a PR is due:**
   - when it newly merges;
-  - when a merged PR, within 30 days, has a candidate whose reference
-    changed since the PR was matched;
+  - when a merged PR has a candidate whose reference changed since the PR
+    was matched, and that candidate's session started before the merge;
   - when `ATTRIBUTION_VERSION` changes.
 - **Candidates:** the sessions of the PR's resolved author and committers
   that have a reference in its repo.
@@ -351,7 +355,7 @@ mirror.
   - The base is the PR's `base.sha` as GitHub records it, as enterprise's
     is: the base branch's tip as the PR merged. With none recorded, it is
     the base branch as the PR opened, and the result is marked degraded.
-- **The rules are enterprise's, unchanged:**
+- **The rules are enterprise's,** with two differences below:
   - only lines new against the base count, matched exactly;
   - a line's step must come before the merge;
   - each line goes to one session: the PR author's first, then the earliest
@@ -360,8 +364,14 @@ mirror.
     until stable;
   - an inferred link needs a 10% share (`CONF_THRESHOLD`), while a session
     linked by a tool call keeps any share.
-  - One difference: a line's time is that of the step that last wrote it,
-    where enterprise's index took the first.
+  - A line's time is that of the step that last wrote it, where
+    enterprise's index took the first.
+  - Only a line one of the session's own steps wrote is a candidate. A line
+    git brought in would take the session's start as its time (enterprise's
+    fallback, kept for a step with no time), and so beat its real author's
+    edit: a session that pulled `main` won the lines of PRs merged into it.
+    Enterprise's lines came from its edit hook, so nearly all had a time of
+    their own.
 - **What it writes:**
   - `pr_attribution_lines` and `pr_attributions`, which give the PR's AI%;
   - a session link, `edited`, derived, with the session's share as its

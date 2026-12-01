@@ -468,6 +468,21 @@ def test_the_timeline_gate_keeps_an_unknown_time_and_falls_back_to_the_sessions_
 
 
 @db_test
+def test_a_session_that_only_pulled_the_lines_in_gets_none_of_them_however_early_it_started(ledger, repo):
+    """The writer's session started after the puller's, so the puller's start would win the earliest edit; but no step
+    of the puller's wrote them (git did), so they are the writer's."""
+    user(ledger, "u1", "octo@acme.com")
+    session(ledger, "s-puller", "u1", started=BEFORE - timedelta(days=1))
+    session(ledger, "s-writer", "u1", started=BEFORE - timedelta(hours=1))
+    reference(ledger, "s-puller", FOUR_LINES, ts=None, step=None)
+    reference(ledger, "s-writer", FOUR_LINES[:3], ts=BEFORE)
+    merged_pr(ledger, repo, {}, {"src/a.ts": FOUR_LINES})
+    attribute(ledger, repo)
+    assert credited(ledger) == ["s-writer"]
+    assert ai(ledger)["added_ai"] == 3
+
+
+@db_test
 def test_exclusive_assignment_the_pr_author_beats_an_earlier_non_author_session(ledger, repo):
     user(ledger, "u1", "octo@acme.com")
     user(ledger, "u2", "two@acme.com", "twologin")

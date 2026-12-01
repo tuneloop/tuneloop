@@ -49,7 +49,10 @@ _BUILDING_ON_DOCKER = """(o.provider = 'docker' and (
              where q.org_id = o.org_id
                and ((q.status = 'queued' and q.created_at > now() - interval '1 hour')
                     or (q.status = 'running' and q.claimed_at > now() - interval '1 hour')))))"""
-DAYS = 30  # how far back a session's start is for it to get a reference (docs/artifacts.md §2)
+# How far back a session's start is for it to get a reference (docs/artifacts.md §2), unless it opened a PR merged after
+# it started: content match credits a PR's lines only to a session whose own steps wrote them, so its opener's is
+# wanted at any age. One that started after the merge (a replay echoing an old `gh pr create`) can claim none of them.
+DAYS = 30
 
 
 @dataclass
@@ -62,9 +65,10 @@ class Job:
     attempts: int
 
 
-# The newest session whose reference is due (`r` its row, if it has one): none yet, its document changed since, an
-# older version, a failure with attempts left, a claim whose worker is gone, or a skip from before the organization
-# saved its sandbox setup (`o`), installed its GitHub App or had a repo import taken. Never one whose claim holds. Of an organization with a sandbox setup, only while it
+# The newest session whose reference is due (`r` its row, if it has one), of those started within DAYS or that opened
+# a PR merged since: none yet, its document changed since, an older version, a failure with attempts left, a claim whose
+# worker is gone, or a skip from before the organization saved its sandbox setup (`o`), installed its GitHub App or had
+# a repo import taken. Never one whose claim holds. Of an organization with a sandbox setup, only while it
 # has a sandbox to spare that none of its studies waits for (`spare`, once per organization). The claims are taken one
 # at a time (`db.claiming`), so the insert's own guard is only against a reference a study's prep kept meanwhile
 # (`keep`).
@@ -89,7 +93,12 @@ next as (
       left join session_references r on r.org_id = s.org_id and r.session_id = s.session_id
      where s.synthetic is null
        and s.content_hash is not null
-       and s.started_at > now() - make_interval(days => %(days)s)
+       and (s.started_at > now() - make_interval(days => %(days)s)
+            or exists (select 1 from session_artifacts a
+                         join pull_requests p on p.org_id = a.org_id and p.artifact_id = a.artifact_id
+                                             and p.state = 'merged' and p.merged_at > s.started_at
+                        where a.org_id = s.org_id and a.session_id = s.session_id and a.role = 'created'
+                          and a.producer = 'outcomes-git'))
        and coalesce(s.n_tool_calls, 0) > 0
        -- Content match is what reads a reference, and it needs the App's pull requests: an organization without
        -- it installed gets none. Its sessions are made once it is (they have no row, so they are due).

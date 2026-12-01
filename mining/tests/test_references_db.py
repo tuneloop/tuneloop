@@ -38,6 +38,21 @@ def rebuilt(c, id, days=1, content="h1", synthetic=None, calls=3, org_id="o1"):
     )
 
 
+def opened(c, session_id, number, state="merged", merged_days=1, producer="outcomes-git", org_id="o1"):
+    """The session opened PR `number` (a tool call's link, which the analysis writes), in the state the poll read,
+    merged `merged_days` ago if merged."""
+    c.execute(
+        "insert into pull_requests (org_id, repo_owner, repo_name, number, artifact_id, state, merged_at) "
+        "values (%s, 'acme', 'widgets', %s, %s, %s, case when %s = 'merged' then now() - make_interval(days => %s) end)",
+        (org_id, number, f"pr:acme/widgets:{number}", state, state, merged_days),
+    )
+    c.execute(
+        "insert into session_artifacts (org_id, session_id, artifact_id, role, producer) "
+        "values (%s, %s, %s, 'created', %s)",
+        (org_id, session_id, f"pr:acme/widgets:{number}", producer),
+    )
+
+
 def claimed(c):
     job = references.claim(c, VERSION)
     return job and (job.session_id, job.attempts)
@@ -62,6 +77,26 @@ def test_the_newest_rebuilt_session_of_the_last_30_days_is_claimed_first_and_nev
     rebuilt(conn, "not-rebuilt", content=None)
     rebuilt(conn, "no-calls", calls=0)
     assert [claimed(conn) for _ in range(3)] == [("newer", 1), ("older", 1), None]
+
+
+def test_a_session_from_before_the_last_30_days_is_due_if_it_opened_a_pr_merged_since(conn):  # noqa: F811
+    """Content match credits a PR's lines only to a session that wrote them, so the session that opened one needs its
+    reference whatever its age (docs/artifacts.md §2); an open PR's opener is due once it merges. One that started
+    after the merge (a replay echoing an old `gh pr create`) could claim none of its lines."""
+    org(conn)
+    rebuilt(conn, "opened-merged", days=60)
+    rebuilt(conn, "opened-open", days=50)
+    rebuilt(conn, "opened-closed", days=50)
+    rebuilt(conn, "linked-otherwise", days=50)
+    rebuilt(conn, "started-after-the-merge", days=40)
+    opened(conn, "opened-merged", 1, merged_days=59)
+    opened(conn, "opened-open", 2, state="open")
+    opened(conn, "opened-closed", 3, state="closed")
+    opened(conn, "linked-otherwise", 4, producer="pr-attribution")
+    opened(conn, "started-after-the-merge", 5, merged_days=45)
+    assert [claimed(conn) for _ in range(2)] == [("opened-merged", 1), None]
+    conn.execute("update pull_requests set state = 'merged', merged_at = now() where number = 2")
+    assert claimed(conn) == ("opened-open", 1)
 
 
 def test_a_reference_is_due_again_when_its_document_changes_or_under_a_new_version(conn):  # noqa: F811

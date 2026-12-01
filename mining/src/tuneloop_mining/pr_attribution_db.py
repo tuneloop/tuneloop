@@ -19,8 +19,6 @@ from datetime import datetime
 LEASE_S = 15 * 60
 # Tries at one PR's attribution before it is given up on. Waiting for the mirror to fetch a PR spends none.
 ATTEMPTS = 4
-# A merged PR is matched again when a candidate's reference changes within this many days of its merge.
-FRESH_DAYS = 30
 PRODUCER = "pr-attribution"
 
 
@@ -144,11 +142,12 @@ _COMMITS_AS = r"""(case
          = lower(trim(u.commit_identity))
 end)"""
 
-# A merged PR is due: never attributed (or only tried), attributed at an older version, or merged within FRESH_DAYS
-# with a reference made since by a candidate (a committer's session with lines in its repo) or by a session it
-# credits, whose lines may have gone, or with a session it credits analysed again since: the control plane's
-# analysis writes the blocks a line's call is in, and can move them without a new reference. Newest merge first. A row with a lease that holds, or with its attempts spent,
-# is left alone.
+# A merged PR is due: never attributed (or only tried), attributed at an older version, with a reference made since by
+# a candidate (a committer's session with lines in its repo, started before the merge: one started after has no line
+# the timeline gate lets through, and one started before may get its reference late, however old the merge) or by a
+# session it credits, whose lines may have gone, or with a session it credits analysed again since: the control
+# plane's analysis writes the blocks a line's call is in, and can move them without a new reference. Newest merge
+# first. A row with a lease that holds, or with its attempts spent, is left alone.
 _CLAIM = (
     """
 with due as (
@@ -164,12 +163,11 @@ with due as (
             (a.attempts < %(cap)s or a.version < %(version)s)
         and (a.claimed_at is null or a.claimed_at <= now() - make_interval(secs => %(lease)s))
         and (a.computed_at is null or a.version < %(version)s
-             or (pr.merged_at > now() - make_interval(days => %(fresh)s) and (
-                 exists (
+             or exists (
                      select 1
                        from session_references r
                        join sessions s on s.org_id = r.org_id and s.session_id = r.session_id
-                                      and s.synthetic is null
+                                      and s.synthetic is null and s.started_at < pr.merged_at
                        join api_keys k on k.org_id = s.org_id and k.id = s.key_id
                        join users u on u.org_id = s.org_id and u.id = k.user_id
                       where r.org_id = pr.org_id and r.status = 'ok' and r.finished_at > a.computed_at
@@ -181,7 +179,7 @@ with due as (
     + """) m where """
     + _COMMITS_AS
     + """))
-              or exists (
+             or exists (
                      select 1
                        from session_references r
                       where r.org_id = pr.org_id and r.finished_at > a.computed_at
@@ -189,7 +187,6 @@ with due as (
                                      where p.org_id = pr.org_id and p.repo_owner = pr.repo_owner
                                        and p.repo_name = pr.repo_name and p.number = pr.number
                                        and p.session_id = r.session_id))
-              ))
              -- Its commits read again since (new pushes), or a person's commit identity set since who now
              -- resolves to one of its committers, or whom it credited before.
              or pr.commits_read_at > a.computed_at
@@ -233,7 +230,7 @@ returning org_id, repo_owner, repo_name, number, attempts, claimed_at
 def claim(conn, version: int, lease_s: float = LEASE_S, cap: int = ATTEMPTS) -> Job | None:
     """A due merged PR's attribution, claimed. A PR never claimed gets its row now, at version 0 with no
     `computed_at`: a reader takes a PR's AI% only from a row that has one."""
-    row = conn.execute(_CLAIM, {"version": version, "lease": lease_s, "cap": cap, "fresh": FRESH_DAYS}).fetchone()
+    row = conn.execute(_CLAIM, {"version": version, "lease": lease_s, "cap": cap}).fetchone()
     return Job(*row) if row else None
 
 
@@ -293,7 +290,9 @@ _CHUNK = 400
 def reference_lines(conn, org_id: str, owner: str, name: str, user_ids: list[str], paths: list[str]) -> list[Hit]:
     """The candidate slice of the references (enterprise's `lookupAuthoredLines`): the lines of these users' sessions
     in this repo, restricted to the paths the PR touched. Only a session's current reference counts (`ok`), and no
-    synthetic session's. A line's time is its step's, else the session's start."""
+    synthetic session's. Only a line one of the session's own steps wrote: one git brought in (a pull, a merge, a
+    checkout) has no step, and the session's start would beat its real author's edit. A line's time is its step's,
+    else the session's start."""
     if not user_ids or not paths:
         return []
     out = []
@@ -305,7 +304,7 @@ def reference_lines(conn, org_id: str, owner: str, name: str, user_ids: list[str
             "  join sessions s on s.org_id = l.org_id and s.session_id = l.session_id and s.synthetic is null "
             "  join api_keys k on k.org_id = s.org_id and k.id = s.key_id "
             "  left join block_tool b on b.org_id = l.org_id and b.session_id = l.session_id and b.call_id = l.call_id "
-            " where l.org_id = %s and l.repo_owner = %s and l.repo_name = %s "
+            " where l.org_id = %s and l.repo_owner = %s and l.repo_name = %s and l.step is not null "
             "   and k.user_id = any(%s) and l.path = any(%s) "
             " order by l.session_id, l.path, l.side, l.line_hash, l.nth",
             (org_id, owner, name, list(user_ids), paths[i : i + _CHUNK]),
