@@ -8,9 +8,9 @@
  * study has, at its candidates' effort and with its support models, then is
  * judged against every other config, and the study rated again.
  *
- * The server refuses configs for a study whose runs were made before Session
- * Replay was last updated (`configsRefused`): their runs couldn't be compared
- * with the new ones fairly.
+ * The server refuses configs for a study whose runs were made at older prep or
+ * grade versions than the mining service runs now (`configsRefused`): their runs
+ * couldn't be compared with the new ones fairly.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type Study, type StudyAddOptions } from '@/lib/api'

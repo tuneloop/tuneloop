@@ -967,12 +967,11 @@ const CLOSED: Partial<Record<StudyStatus, string>> = {
   cancelled: 'A cancelled study can’t be added to.',
   failed: 'A failed study can’t be added to: start a new one.',
 }
+// Wording confirmed with the user, 2026-12-01.
 const OLDER_VERSIONS =
-  'This study’s runs were made before Benchmarks was last updated, so new configs can’t be compared with ' +
-  'them fairly. Start a new study to try them.'
-const NO_VERSIONS =
-  'Benchmarks hasn’t started since it was last updated, so it can’t tell yet whether this study’s runs are ' +
-  'current. Try again in a minute.'
+  'Benchmark setup has changed since this study was run, so new configs can’t be compared fairly. ' +
+  'Start a new study to try them.'
+const NO_VERSIONS = 'Reading benchmark setup. Please try again in a bit.'
 
 interface Addable {
   label: string
