@@ -1656,7 +1656,145 @@ function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string
   return params.toString()
 }
 
+/** AI defect rate (docs/metrics.md §6): W, in days, or none. */
+export type DefectLookback = '7' | '14' | '30' | '90' | 'none'
+/** What defect rate's breakdown splits by: the agent, the PR's size, its repository. */
+export type DefectGroupBy = 'harness' | 'complexity' | 'repo'
+
+export interface DefectRatePoint {
+  bucket: string
+  num: number
+  denom: number
+  rate: number | null
+  maturing: boolean
+}
+
+export interface DefectRateKpi {
+  rate: number | null
+  num: number
+  denom: number
+}
+
+export interface DefectPrSide {
+  repo: string
+  number: number
+  title: string | null
+  url: string | null
+  mergedAt: string | null
+  author: string | null
+  harness: string | null
+}
+
+export interface DefectSummary {
+  ticketKey: string
+  ticketTitle: string | null
+  ticketUrl: string | null
+  priority: string | null
+  status: 'linked' | 'untraced' | 'unlinked'
+  aiIntroduced: boolean
+  originSource: string | null
+  category: string | null
+  ticketCreatedAt: string | null
+  ticketClosedAt: string | null
+  latentDays: number | null
+  timeToFixDays: number | null
+  origin: DefectPrSide | null
+  originCommit: {
+    repo: string
+    sha: string
+    message: string | null
+    url: string | null
+    committedAt: string | null
+  } | null
+  fix: DefectPrSide | null
+}
+
+export interface DefectArtifactRow {
+  repo: string
+  number: number
+  title: string | null
+  url: string | null
+  author: string | null
+  complexity: number
+  cxBand: PrSize
+  harness: string
+  mergedAt: string
+  defectRef: string
+  category: string | null
+  daysToDefect: number | null
+}
+
+export interface DefectRateMetric {
+  days: MetricWindow
+  bucket: 'day' | 'week' | 'month'
+  by: DefectGroupBy | null
+  lookback: number | null
+  kpi: { current: DefectRateKpi; previous: DefectRateKpi }
+  buckets: string[]
+  points: DefectRatePoint[]
+  series: Array<{ label: string; points: DefectRatePoint[] }>
+  breakdown: Array<{ label: string; num: number; denom: number; rate: number | null }>
+  counts: { linked: number; untraced: number; unlinked: number; aiIntroduced: number }
+  medianLatentDays: number | null
+  medianTimeToFixDays: number | null
+  defects: DefectSummary[]
+  artifacts: DefectArtifactRow[]
+  scope: MetricScope
+}
+
+/** One bug's whole chain, as the store keeps it. */
+export interface DefectDetail {
+  ticketKey: string
+  status: 'linked' | 'untraced' | 'unlinked'
+  originKind: 'pr' | 'commit' | null
+  originSource: 'traced' | 'inferred' | null
+  tracedLines: number
+  aiIntroduced: boolean
+  originHarness: string | null
+  originSessionId: string | null
+  fixSessionId: string | null
+  originCandidates: Array<{
+    number: number
+    sha?: string | null
+    lines: number
+    title?: string | null
+    introducedLines?: Array<{ path: string; text: string }>
+    contextDiff?: string | null
+    culpritBlocks?: Array<{
+      path: string
+      startLine: number
+      endLine: number
+      why: string
+      lines: Array<{ no: number; text: string; traced?: boolean }>
+    }>
+  }>
+}
+
+export interface DefectQuery {
+  days: MetricWindow
+  lookback: DefectLookback
+  team?: string
+  by?: DefectGroupBy
+}
+
+function defectQuery(q: DefectQuery): string {
+  const p = new URLSearchParams({ days: q.days, lookback: q.lookback })
+  if (q.team) p.set('team', q.team)
+  if (q.by) p.set('by', q.by)
+  return p.toString()
+}
+
 export const metrics = {
+  defectRate: (q: DefectQuery) => api.get<DefectRateMetric>(`/api/metrics/defect-rate?${defectQuery(q)}`),
+  /** The headline alone, for the tile while another metric is open. */
+  defectKpi: (q: DefectQuery) =>
+    api.get<{ current: DefectRateKpi; previous: DefectRateKpi; lookback: number | null }>(
+      `/api/metrics/defect-rate/kpi?${defectQuery(q)}`,
+    ),
+  defect: (key: string, team?: string) =>
+    api.get<{ defect: DefectDetail }>(
+      `/api/metrics/defects/${encodeURIComponent(key)}${team ? `?team=${encodeURIComponent(team)}` : ''}`,
+    ),
   costArtifact: (q: MetricQuery) => api.get<CostArtifactMetric>(`/api/metrics/cost-artifact?${metricQuery(q)}`),
   /** The headline alone, for the tile while another metric is open. */
   costKpi: (q: MetricQuery) =>

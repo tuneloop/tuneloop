@@ -392,3 +392,164 @@ export function BreakdownBars({
     </div>
   )
 }
+
+/** A rate as a percentage, one decimal (enterprise's `pct`). */
+export function pct(r: number | null | undefined): string {
+  return r == null ? '—' : (r * 100).toFixed(1) + '%'
+}
+
+/** Defect rate's colour for its single series: a high rate is bad, so the warning hue rather than the emerald. */
+const BAD = 'var(--color-danger)'
+
+type RatePoint = { bucket: string; num: number; denom: number; rate: number | null; maturing: boolean }
+
+/**
+ * A rate per bucket as bars (enterprise's defect `trendChart`), or a group of
+ * bars per bucket with a breakdown (`groupedTrendChart`). A bucket still
+ * maturing is hatched: its rate is a floor. The axis top adapts in 5% steps,
+ * since a fixed 0–100% would flatten single-digit rates into the baseline.
+ */
+export function RateBars({
+  buckets,
+  points,
+  series,
+}: {
+  buckets: string[]
+  points: RatePoint[]
+  series: Array<{ label: string; points: RatePoint[] }>
+}) {
+  const lines = series.length
+    ? series.map((s, i) => ({ label: s.label, points: s.points, color: seriesColor(i) }))
+    : [{ label: '', points, color: BAD }]
+  if (!buckets.length || !lines.some((l) => l.points.some((p) => p.denom > 0))) return <Empty />
+  const H = 240
+  const padL = 48
+  const plotW = W - padL - PAD_R
+  const plotH = H - PAD_T - PAD_B
+  const n = buckets.length
+  let maxR = 0
+  for (const l of lines) for (const p of l.points) if (p.rate != null) maxR = Math.max(maxR, p.rate)
+  const top = Math.max(0.05, Math.ceil((maxR * 1.15) / 0.05) * 0.05)
+  const yOf = (v: number) => PAD_T + (1 - v / top) * plotH
+  const base = yOf(0)
+  const bw = plotW / n
+  const k = lines.length
+  const gpad = k > 1 ? Math.min(8, bw * 0.18) : 4
+  const sw = Math.max(1.5, (bw - gpad) / k)
+  const step = Math.ceil(n / 9)
+  const at = lines.map((l) => new Map(l.points.map((p) => [p.bucket, p])))
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" preserveAspectRatio="xMidYMid meet" className={svgText}>
+      <defs>
+        {/* One hatch per colour: a pattern can't take its fill from the bar it paints. */}
+        {lines.map((l, i) => (
+          <pattern
+            key={i}
+            id={`rate-hatch-${i}`}
+            width={5}
+            height={5}
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(45)"
+          >
+            <rect width={5} height={5} fill={l.color} fillOpacity={0.16} />
+            <line x1={0} y1={0} x2={0} y2={5} stroke={l.color} strokeWidth={2} />
+          </pattern>
+        ))}
+      </defs>
+      {[0, 0.5, 1].map((g) => {
+        const y = yOf(top * g)
+        return (
+          <g key={g}>
+            <line x1={padL} y1={y} x2={W - PAD_R} y2={y} stroke={GRID} />
+            <text x={padL - 6} y={y + 3} textAnchor="end">
+              {(top * g * 100).toFixed(0)}%
+            </text>
+          </g>
+        )
+      })}
+      {buckets.map((b, i) => (
+        <g key={b}>
+          {lines.map((l, si) => {
+            const p = at[si]!.get(b)
+            if (!p || p.denom <= 0 || p.rate == null) return null
+            const x = padL + i * bw + gpad / 2 + si * sw
+            const w = Math.max(1, sw - (k > 1 ? 0.6 : 0))
+            const y = yOf(p.rate)
+            // A measured 0% still gets a sliver, so it reads apart from a bucket with no PRs.
+            const h = Math.max(p.rate > 0 ? 1 : 0, base - y)
+            return (
+              <g key={si}>
+                <rect
+                  x={x}
+                  y={base - h}
+                  width={w}
+                  height={h}
+                  rx={k > 1 ? 1 : 2}
+                  fill={p.maturing ? `url(#rate-hatch-${si})` : l.color}
+                />
+                <rect x={x} y={PAD_T} width={w} height={base - PAD_T} fill="transparent">
+                  <title>
+                    {`${b}${l.label ? ` · ${l.label}` : ''}: ${p.num} of ${p.denom} (${pct(p.rate)})${
+                      p.maturing ? ' · still maturing' : ''
+                    }`}
+                  </title>
+                </rect>
+              </g>
+            )
+          })}
+          {i % step === 0 ? (
+            <XTick x={padL + i * bw + bw / 2} y={H - PAD_B + 14} text={b} left={padL} right={W - PAD_R} />
+          ) : null}
+        </g>
+      ))}
+    </svg>
+  )
+}
+
+/** A rate per group, worst first, with the window's overall rate as a dashed line (enterprise's `breakdownBars`). */
+export function RateBreakdown({
+  rows,
+  overall,
+}: {
+  rows: Array<{ label: string; num: number; denom: number; rate: number | null }>
+  overall: number | null
+}) {
+  if (!rows.length) return <Empty />
+  const maxR = Math.max(...rows.map((r) => r.rate ?? 0)) || 0.01
+  const top = maxR * 1.25
+  const ref = overall != null ? (overall / top) * 100 : null
+  return (
+    <div className="flex flex-col gap-2">
+      {rows.map((r, i) => (
+        <div
+          key={r.label}
+          className="grid grid-cols-[minmax(0,180px)_1fr_auto] items-center gap-3 text-[13px]"
+          title={`${r.label}: ${r.num} of ${r.denom} (${pct(r.rate)})`}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ background: seriesColor(i) }} />
+            <span className="truncate">{r.label}</span>
+          </div>
+          <div className="relative h-3 rounded-sm bg-muted">
+            <div
+              className="h-3 rounded-sm"
+              style={{ width: `${(((r.rate ?? 0) / top) * 100).toFixed(1)}%`, background: seriesColor(i) }}
+            />
+            {ref != null ? (
+              <div
+                className="absolute -top-1 -bottom-1 border-l border-dashed border-fg/60"
+                style={{ left: `${ref.toFixed(1)}%` }}
+              />
+            ) : null}
+          </div>
+          <div className="whitespace-nowrap text-right font-mono text-[12px]">
+            {pct(r.rate)}{' '}
+            <span className="text-muted-fg">
+              {r.num}/{r.denom}
+            </span>
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}

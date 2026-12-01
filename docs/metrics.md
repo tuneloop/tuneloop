@@ -17,8 +17,8 @@ Enterprise's fifth, Session Outcome Rate, is not ported. Each metric gets its
 own section here when its turn comes.
 
 Status (2026-12-01): teams (§1–3), cost per shipped artifact (§4) and time
-to ship (§5) built, in three stacked PRs. AI defect rate (§6): its pipeline
-built, in a fourth; its page is next.
+to ship (§5) built, in three stacked PRs; AI defect rate (§6) in two more,
+its pipeline and its page. Its LLM steps are next.
 
 ## 1. Why teams come first
 
@@ -244,6 +244,28 @@ A sweep, a queue and a trace, in the control plane:
 - **Rows** (`defects`, control-plane migration 020) are written whole per
   ticket, so a re-trace converges; a reopened ticket's row is deleted.
 
+### The page
+
+- **The tile:** the rate, how many of how many AI-assisted PRs, and the
+  change against the span before. Lower is better.
+- **Controls:** the lookback W (7, 14, 30, 90 days, or none) and a
+  breakdown by agent, size or repository. Defect rate reads PRs alone, so
+  the PR / Ticket toggle isn't shown.
+- **The strip:** the rate, the bugs chained, the share AI-introduced, the
+  median days a bug hid (latent) and to fix it, and how many closed bugs
+  couldn't be chained.
+- **Defect rate over time:** a bar per bucket, hatched while younger than W;
+  with a breakdown, a bar per group.
+- **Defect rate by group:** worst first, against the overall rate.
+- **Bugs:** newest first; a row opens its chain: what introduced it, what
+  fixed it, and the code it lived in before the fix, the traced lines marked.
+- **PRs that led to defects.**
+
+Under a team (§3), the PRs are those its sessions touched, and the bugs
+those whose origin (or, with none, fix) PR its sessions touched. An
+unlinked bug has neither, so a team's view leaves it out, as enterprise's
+does.
+
 ### Where it differs from enterprise
 
 - **The merge commit comes from GraphQL's `mergeCommit`.** REST's
@@ -256,6 +278,14 @@ A sweep, a queue and a trace, in the control plane:
   (artifacts.md §13).
 - **No `artifact_links`.** Enterprise mirrored each chain as links between
   artifacts; there is no such table here, and nothing reads them.
+- **Scope is the spender rule** (§3), where enterprise reached a PR through
+  its repo; and there is no team breakdown (§1).
+- **Week buckets are labelled as the tab's other charts** (`2026-W29`, UTC),
+  where enterprise used each week's Monday.
+- **The bug opens in its row,** not a drawer, and without its sessions'
+  spend or links: Sessions has no link to a single session.
+- **Left out until the LLM steps:** the root-cause categories and the
+  insight card.
 
 ## 7. Decisions made while building
 

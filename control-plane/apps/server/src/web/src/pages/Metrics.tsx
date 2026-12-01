@@ -2,8 +2,9 @@
  * Metrics (docs/metrics.md): enterprise's Metrics tab
  * (apps/server/src/client/kpis.ts and metrics/), one metric at a time. A row
  * of tiles, one per metric; clicking one shows its panels below, as
- * enterprise's tiles do. Time to ship's panels are in TimeToShip.tsx (§5).
- * Cost per shipped artifact's (metrics/costArtifact.ts, §4):
+ * enterprise's tiles do. Time to ship's panels are in TimeToShip.tsx (§5),
+ * AI defect rate's in DefectRate.tsx (§6). Cost per shipped artifact's
+ * (metrics/costArtifact.ts, §4):
  *
  * - the headline tile: cost per merged PR, or per closed Jira item, with the
  *   change against the window before;
@@ -18,10 +19,10 @@
  * team or see the organization's, a team lead sees their team's, a member
  * their own.
  *
- * The URL carries the metric, the kind, the window, the team and the
- * filters, replacing the history entry as they change. Switching metrics
- * keeps the kind, the window and the team, and clears the filters, which are
- * each metric's own.
+ * The URL carries the metric, the kind, the window, the team, defect rate's
+ * lookback and the filters, replacing the history entry as they change.
+ * Switching metrics keeps the kind, the window, the team and the lookback,
+ * and clears the filters, which are each metric's own.
  */
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -31,6 +32,10 @@ import {
   teams as teamsApi,
   type ArtifactKind,
   type CostArtifactMetric,
+  type DefectGroupBy,
+  type DefectLookback,
+  type DefectRateKpi,
+  type DefectRateMetric,
   type MetricQuery,
   type MetricWindow,
   type PrSize,
@@ -41,7 +46,7 @@ import {
   type TimeToShipMetric,
   type UnconvertedRow,
 } from '@/lib/api'
-import { dur, LineChart, StackChart, usd } from '@/components/charts'
+import { dur, LineChart, pct, StackChart, usd } from '@/components/charts'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select } from '@/components/ui/input'
@@ -53,11 +58,17 @@ import { COMPLEXITY_LABELS } from '@/lib/pr-table'
 import { isAdmin } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 import { useSession } from '@/session'
+import { DEFAULT_LOOKBACK, DEFECT_GROUPS, DefectPanels, LOOKBACKS } from './DefectRate'
 import { SHIP_GROUPS, TimeToShipPanels } from './TimeToShip'
 
 /** The metrics built so far, in their tiles' order. */
-type Metric = 'cost' | 'ship'
-const METRIC_PARAM: Record<Metric, string> = { cost: '', ship: 'time-to-ship' }
+type Metric = 'cost' | 'ship' | 'defects'
+const METRIC_PARAM: Record<Metric, string> = { cost: '', ship: 'time-to-ship', defects: 'defect-rate' }
+
+/** The breakdowns the open metric offers. */
+function groupsOf(metric: Metric, kind: ArtifactKind): ReadonlyArray<{ value: string; label: string }> {
+  return metric === 'ship' ? SHIP_GROUPS[kind] : metric === 'defects' ? DEFECT_GROUPS : []
+}
 
 const WINDOWS: ReadonlyArray<{ value: MetricWindow; label: string }> = [
   { value: '7', label: '7d' },
@@ -104,8 +115,10 @@ interface View {
   team: string
   sizes: PrSize[]
   itypes: string[]
-  /** Time to ship's breakdown. */
-  by: ShipGroupBy | ''
+  /** The open metric's breakdown: time to ship's or defect rate's. */
+  by: string
+  /** Defect rate's W. */
+  lookback: DefectLookback
 }
 
 function readView(): View {
@@ -113,14 +126,18 @@ function readView(): View {
   const win = p.get('win') as MetricWindow | null
   const kind: ArtifactKind = p.get('kind') === 'ticket' ? 'ticket' : 'pr'
   const by = p.get('by')
+  const lookback = p.get('lookback') as DefectLookback | null
+  const metric: Metric =
+    p.get('metric') === METRIC_PARAM.ship ? 'ship' : p.get('metric') === METRIC_PARAM.defects ? 'defects' : 'cost'
   return {
-    metric: p.get('metric') === METRIC_PARAM.ship ? 'ship' : 'cost',
+    metric,
     kind,
     win: win && WINDOWS.some((w) => w.value === win) ? win : DEFAULT_WIN,
     team: p.get('team') ?? '',
     sizes: (p.get('size') ?? '').split(',').filter((s): s is PrSize => SIZES.some((o) => o.value === s)),
     itypes: (p.get('type') ?? '').split(',').filter(Boolean),
-    by: SHIP_GROUPS[kind].find((o) => o.value === by)?.value ?? '',
+    by: groupsOf(metric, kind).find((o) => o.value === by)?.value ?? '',
+    lookback: lookback && LOOKBACKS.some((l) => l.value === lookback) ? lookback : DEFAULT_LOOKBACK,
   }
 }
 
@@ -133,6 +150,7 @@ function urlFor(v: View): string {
   if (v.sizes.length) p.set('size', v.sizes.join(','))
   if (v.itypes.length) p.set('type', v.itypes.join(','))
   if (v.by) p.set('by', v.by)
+  if (v.lookback !== DEFAULT_LOOKBACK) p.set('lookback', v.lookback)
   const qs = p.toString()
   return window.location.pathname + (qs ? `?${qs}` : '')
 }
@@ -191,16 +209,18 @@ export function Metrics() {
   const [view, setView] = useState<View>(readView)
   const [data, setData] = useState<CostArtifactMetric | null>(null)
   const [ship, setShip] = useState<TimeToShipMetric | null>(null)
-  // The tile of the metric whose panels aren't open.
+  const [defects, setDefects] = useState<DefectRateMetric | null>(null)
+  // The tiles of the metrics whose panels aren't open.
   const [costTile, setCostTile] = useState<CostArtifactMetric['kpi'] | null>(null)
   const [shipTile, setShipTile] = useState<{ pr: ShipKpi; ticket: ShipKpi } | null>(null)
+  const [defectTile, setDefectTile] = useState<{ current: DefectRateKpi; previous: DefectRateKpi } | null>(null)
   const [error, setError] = useState<ApiError | null>(null)
   const [loading, setLoading] = useState(false)
   const [teams, setTeams] = useState<Team[]>([])
   const [unconverted, setUnconverted] = useState<{ rows: UnconvertedRow[]; totalRows: number } | null>(null)
   const [showAll, setShowAll] = useState(false)
 
-  const { metric, kind, win, team, sizes, itypes, by } = view
+  const { metric, kind, win, team, sizes, itypes, by, lookback } = view
   const sizeKey = sizes.join(',')
   const itypeKey = itypes.join(',')
   const query: MetricQuery = useMemo(
@@ -227,37 +247,50 @@ export function Metrics() {
         .then((d) => live && setData(d))
         .catch(fail)
         .finally(done)
+    } else if (metric === 'ship') {
+      metricsApi
+        .timeToShip({ ...query, by: (by as ShipGroupBy) || undefined })
+        .then((d) => live && setShip(d))
+        .catch(fail)
+        .finally(done)
     } else {
       metricsApi
-        .timeToShip({ ...query, by: by || undefined })
-        .then((d) => live && setShip(d))
+        .defectRate({ days: win, lookback, team: team || undefined, by: (by as DefectGroupBy) || undefined })
+        .then((d) => live && setDefects(d))
         .catch(fail)
         .finally(done)
     }
     return () => {
       live = false
     }
-  }, [metric, query, by])
+  }, [metric, query, by, win, lookback, team])
 
-  // The other metric's tile, unfiltered: the filters are the open metric's.
+  // The other metrics' tiles, unfiltered: the filters are the open metric's.
   useEffect(() => {
     let live = true
     const base = { kind, days: win, team: team || undefined }
-    if (metric === 'cost') {
+    if (metric !== 'ship') {
       metricsApi
         .timeToShipKpi(base)
         .then((d) => live && setShipTile(d))
         .catch(() => live && setShipTile(null))
-    } else {
+    }
+    if (metric !== 'cost') {
       metricsApi
         .costKpi(base)
         .then((d) => live && setCostTile(d))
         .catch(() => live && setCostTile(null))
     }
+    if (metric !== 'defects') {
+      metricsApi
+        .defectKpi({ days: win, lookback, team: team || undefined })
+        .then((d) => live && setDefectTile(d))
+        .catch(() => live && setDefectTile(null))
+    }
     return () => {
       live = false
     }
-  }, [metric, kind, win, team])
+  }, [metric, kind, win, team, lookback])
 
   // The table under the burn: the same kind, window, sizes and scope; not the Type filter, which is the
   // throughput's alone.
@@ -309,7 +342,8 @@ export function Metrics() {
         ? ({ [ship.kind]: ship.kpi, [ship.other.kind]: ship.other } as { pr: ShipKpi; ticket: ShipKpi })
         : null
       : shipTile
-  const scope = metric === 'cost' ? data?.scope : ship?.scope
+  const defectKpi = metric === 'defects' ? defects?.kpi : defectTile
+  const scope = metric === 'cost' ? data?.scope : metric === 'ship' ? ship?.scope : defects?.scope
   const teamName = me?.user.team ? `: ${me.user.team.name}` : ''
   const scopeNote = admin
     ? null
@@ -317,11 +351,15 @@ export function Metrics() {
       ? scope?.team
         ? `Your team's numbers${teamName}. Spend is what your team's sessions spent.`
         : 'Your own numbers: what your sessions spent, on what they worked on.'
-      : scope?.team
-        ? `Your team's numbers${teamName}: what your team's sessions worked on, each at its whole time to ship.`
-        : 'Your own numbers: what your sessions worked on, each at its whole time to ship.'
-  const open = metric === 'cost' ? data : ship
-  const groups = SHIP_GROUPS[kind]
+      : metric === 'ship'
+        ? scope?.team
+          ? `Your team's numbers${teamName}: what your team's sessions worked on, each at its whole time to ship.`
+          : 'Your own numbers: what your sessions worked on, each at its whole time to ship.'
+        : scope?.team
+          ? `Your team's numbers${teamName}: the PRs your team's sessions worked on, and the bugs that came from them.`
+          : 'Your own numbers: the PRs your sessions worked on, and the bugs that came from them.'
+  const open = metric === 'cost' ? data : metric === 'ship' ? ship : defects
+  const groups = groupsOf(metric, kind)
   const shipTypes = ship?.kind === 'ticket' ? ship.itypeOptions : []
 
   return (
@@ -392,19 +430,49 @@ export function Metrics() {
             sub={shipKpis ? 'median, from creation or first work to merged or closed' : 'Loading…'}
           />
         </TileButton>
+        <TileButton on={metric === 'defects'} onClick={() => pick('defects')}>
+          <Tile
+            label="AI defect rate"
+            tone={metric === 'defects' ? 'primary' : undefined}
+            className={cn('h-full', metric === 'defects' ? 'border-primary' : 'hover:border-subtle')}
+            value={
+              <>
+                {pct(defectKpi?.current.rate)}
+                <Delta cur={defectKpi?.current.rate ?? null} prev={defectKpi?.previous.rate} />
+              </>
+            }
+            sub={
+              defectKpi
+                ? `${defectKpi.current.num} of ${defectKpi.current.denom} AI-assisted PRs led to a bug${
+                    lookback === 'none' ? '' : ` within ${lookback} days`
+                  }`
+                : 'Loading…'
+            }
+          />
+        </TileButton>
       </TileGrid>
 
       {error ? <Alert>{error.message}</Alert> : null}
 
       <div className="flex flex-wrap items-center gap-3">
-        <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Artifact</span>
-        <Seg
-          options={KINDS}
-          value={kind}
-          tone="primary"
-          onChange={(k) => k !== kind && update({ kind: k, sizes: [], itypes: [], by: '' })}
-        />
-        {kind === 'pr' ? (
+        {metric === 'defects' ? (
+          <>
+            {/* W decides how long after a merge a bug still counts against it; defect rate reads PRs alone. */}
+            <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Lookback</span>
+            <Seg options={LOOKBACKS} value={lookback} tone="primary" onChange={(l) => update({ lookback: l })} />
+          </>
+        ) : (
+          <>
+            <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Artifact</span>
+            <Seg
+              options={KINDS}
+              value={kind}
+              tone="primary"
+              onChange={(k) => k !== kind && update({ kind: k, sizes: [], itypes: [], by: '' })}
+            />
+          </>
+        )}
+        {metric === 'defects' ? null : kind === 'pr' ? (
           <MultiSelect
             className="w-[220px]"
             all="All sizes"
@@ -423,14 +491,10 @@ export function Metrics() {
             onChange={(v) => update({ itypes: v })}
           />
         ) : null}
-        {metric === 'ship' ? (
+        {groups.length ? (
           <label className="ml-auto flex items-center gap-2 text-[13px] text-muted-fg">
             Break down by
-            <Select
-              className="w-[160px]"
-              value={by}
-              onChange={(e) => update({ by: e.target.value as ShipGroupBy | '' })}
-            >
+            <Select className="w-[160px]" value={by} onChange={(e) => update({ by: e.target.value })}>
               <option value="">Nothing</option>
               {groups.map((g) => (
                 <option key={g.value} value={g.value}>
@@ -445,6 +509,14 @@ export function Metrics() {
       {metric === 'ship' ? (
         ship ? (
           <TimeToShipPanels data={ship} query={query} words={words} win={win} />
+        ) : !error ? (
+          <div className="text-sm text-muted-fg">Loading…</div>
+        ) : null
+      ) : null}
+
+      {metric === 'defects' ? (
+        defects ? (
+          <DefectPanels data={defects} win={win} lookback={lookback} team={team} />
         ) : !error ? (
           <div className="text-sm text-muted-fg">Loading…</div>
         ) : null

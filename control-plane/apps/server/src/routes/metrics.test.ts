@@ -274,3 +274,108 @@ describe('time to ship', () => {
     expect(b.kpi.current).toEqual({ hours: null, count: 0 })
   })
 })
+
+describe('AI defect rate', () => {
+  // X's PR #1 (merged 2 days ago) caused AL-1; Y's #2 (3 days ago) and X's #4 (10 days ago) are AI-assisted and
+  // clean. AL-2 found no fix PR.
+  beforeAll(async () => {
+    for (const [n, mergedDaysAgo] of [
+      [1, 2],
+      [2, 3],
+      [4, 10],
+    ] as const) {
+      await h.db.run(
+        `INSERT INTO pull_requests (org_id, repo_owner, repo_name, number, artifact_id, state, merged_at)
+         VALUES ($1, 'o', 'r', $2, $3, 'merged', $4)`,
+        [owner.orgId, n, `pr:o/r:${n}`, ago(mergedDaysAgo)],
+      )
+      await h.db.run(
+        `INSERT INTO pr_attributions (org_id, repo_owner, repo_name, number, version, added_total, added_ai)
+         VALUES ($1, 'o', 'r', $2, 1, 20, 12)`,
+        [owner.orgId, n],
+      )
+    }
+    const row = (key: string, linked: boolean) => ({
+      key,
+      status: linked ? 'linked' : 'unlinked',
+      origin: linked ? 1 : null,
+      originMergedAt: linked ? ago(2) : null,
+      latent: linked ? 1 : null,
+    })
+    for (const d of [row('AL-1', true), row('AL-2', false)]) {
+      await h.db.run(
+        `INSERT INTO defects (org_id, ticket_key, ticket_title, ticket_created_at, ticket_closed_at, status,
+                              origin_repo_owner, origin_repo_name, origin_number, origin_merged_at, origin_kind,
+                              origin_source, ai_introduced, latent_days)
+         VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+        [
+          owner.orgId,
+          d.key,
+          `Bug ${d.key}`,
+          ago(1),
+          d.status,
+          d.origin ? 'o' : null,
+          d.origin ? 'r' : null,
+          d.origin,
+          d.originMergedAt,
+          d.origin ? 'pr' : null,
+          d.origin ? 'traced' : null,
+          d.origin != null,
+          d.latent,
+        ],
+      )
+    }
+  })
+
+  type DefectBody = {
+    kpi: { current: { num: number; denom: number; rate: number | null }; previous: { num: number; denom: number } }
+    counts: { linked: number; unlinked: number }
+    defects: Array<{ ticketKey: string }>
+    artifacts: Array<{ number: number }>
+    lookback: number | null
+    scope: { team: string | null; userId: string | null }
+  }
+
+  it('the share of AI-assisted PRs that caused a bug within W, and the window before', async () => {
+    const res = await get(owner, '/api/metrics/defect-rate?days=7')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as DefectBody
+    expect(b.lookback).toBe(14)
+    expect(b.kpi.current).toMatchObject({ num: 1, denom: 2, rate: 0.5 })
+    expect(b.kpi.previous).toMatchObject({ num: 0, denom: 1 })
+    expect(b.counts).toMatchObject({ linked: 1, unlinked: 1 })
+    expect(b.defects.map((d) => d.ticketKey).sort()).toEqual(['AL-1', 'AL-2'])
+    expect(b.artifacts.map((a) => a.number)).toEqual([1])
+  })
+
+  it("a member gets their own PRs' rate; a team lead their team's", async () => {
+    const asY = (await get(y, '/api/metrics/defect-rate?days=7')).json() as DefectBody
+    expect(asY.scope).toEqual({ team: null, userId: y.userId })
+    expect(asY.kpi.current).toMatchObject({ num: 0, denom: 1 })
+    expect(asY.defects).toEqual([])
+    const asLead = (await get(lead, '/api/metrics/defect-rate?days=7')).json() as DefectBody
+    expect(asLead.kpi.current).toMatchObject({ num: 1, denom: 1 })
+  })
+
+  it('the headline alone, for the tile', async () => {
+    const res = await get(owner, '/api/metrics/defect-rate/kpi?days=7&lookback=none')
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toMatchObject({ current: { num: 1, denom: 2 }, lookback: null })
+  })
+
+  it("one bug's chain, only where the viewer's scope reaches it", async () => {
+    const res = await get(owner, '/api/metrics/defects/al-1')
+    expect(res.statusCode).toBe(200)
+    expect((res.json() as { defect: { ticketKey: string; originNumber: number } }).defect).toMatchObject({
+      ticketKey: 'AL-1',
+      originNumber: 1,
+    })
+    expect((await get(y, '/api/metrics/defects/AL-1')).statusCode).toBe(404)
+    expect((await get(rival, '/api/metrics/defects/AL-1')).statusCode).toBe(404)
+  })
+
+  it('refuses a lookback or a breakdown it does not know', async () => {
+    expect((await get(owner, '/api/metrics/defect-rate?lookback=5')).statusCode).toBe(400)
+    expect((await get(owner, '/api/metrics/defect-rate?by=team')).statusCode).toBe(400)
+  })
+})
