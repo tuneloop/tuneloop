@@ -49,7 +49,7 @@ export interface EnrichContext {
   /** The session's repo (`sessions.repo`), for the prompt's first line. */
   repo: string | null
   log: { warn(message: string): void }
-  /** The organization's Mining model; null when it has none, and no ticket is charged. */
+  /** The organization's analysis model; null when it has none, and no ticket is charged. */
   llm: LlmClient | null
   ticketCandidates: TicketCandidate[]
   backlog: BacklogPool
@@ -98,6 +98,20 @@ export function blockTaskTypes(
     out.push(current)
   }
   return out
+}
+
+/**
+ * Whether review inference could link anything here: a PR read that the session
+ * neither created or merged nor reviewed with `gh pr review`, the reads `run`
+ * looks for. Only then are the session's turns worth labelling (§13): labels
+ * have no other reader.
+ */
+export function readsAPrToReview(session: Session): boolean {
+  const refs = parsePrRefs(session)
+  const own = new Set(
+    refs.filter((r) => r.kind === 'create' || r.kind === 'merge' || r.kind === 'review').map((r) => r.id),
+  )
+  return refs.some((r) => r.kind === 'read' && !own.has(r.id))
 }
 
 export const enrichSession = {

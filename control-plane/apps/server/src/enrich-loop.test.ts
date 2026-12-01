@@ -1,10 +1,12 @@
 /**
  * The idle pass (docs/artifacts.md §13), against a real Postgres: sessions as the
  * gateway's capture and rebuild leave them, analysed by the analysis loop, then
- * enriched by `enrichDue` with `router labels`, the Mining model and Jira faked,
- * and read back through the Artifacts tab's own query.
+ * enriched by `enrichDue` with `router labels`, the analysis model and Jira
+ * faked, and read back through the Artifacts tab's own query. Enrichment is on
+ * for org_a (Settings → Analysis) from 30 days back.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { MasterKey } from '@tuneloop/cp-config'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
 import { artifactList } from '@tuneloop/cp-store/artifacts'
 import type { JiraGateway } from '@tuneloop/cp-store/jira-gateway'
@@ -13,7 +15,7 @@ import type { SessionDoc, SessionEvent, ToolCall } from '@tuneloop/cp-store/sess
 import type { LlmClient, StructuredRequest } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import { seedKey, seedOrg, seedRequest, seedSession } from '@tuneloop/cp-analysis/testing'
 import { analyzeDue } from './analysis-loop'
-import { enrichDue, type EnrichDeps } from './enrich-loop'
+import { analysisModelFor, enrichDue, type EnrichDeps } from './enrich-loop'
 import type { LabelsAnswer } from './router-labels'
 
 const SILENT = { info() {}, warn() {}, error() {}, debug() {} } as never
@@ -98,6 +100,21 @@ const review = (sessionId: string) =>
     [shell('diff', 'gh pr diff 7 --repo acme/widgets')],
   )
 
+/** A review that also commits a fix for AL-5: a PR read, and a ticket to offer. */
+const reviewAndFix = (sessionId: string) =>
+  doc(
+    sessionId,
+    [
+      prompt('review PR 7 and fix what you find', 10, 'r1'),
+      reply('r1', ['diff'], 12),
+      results(['diff'], 20),
+      reply('r2', ['commit'], 22),
+      results(['commit'], 30),
+      reply('r3', [], 32),
+    ],
+    [shell('diff', 'gh pr diff 7 --repo acme/widgets'), shell('commit', 'git commit -m "AL-5: retry the deploy step"')],
+  )
+
 async function capture(sessionId: string, d: SessionDoc, costs: Record<string, number>, keyId = 'k_alice') {
   let s = 10
   for (const [id, cost] of Object.entries(costs)) {
@@ -158,6 +175,12 @@ beforeAll(async () => {
     `INSERT INTO users (id, org_id, email, name, status) VALUES ('u_alice', 'org_a', 'alice@acme.dev', 'Alice', 'active')`,
   )
   await seedKey(t.db, { orgId: 'org_a', keyId: 'k_alice', userId: 'u_alice' })
+  // An organization that never turned enrichment on.
+  await seedOrg(t.db, 'org_b')
+  await t.db.run(
+    `INSERT INTO users (id, org_id, email, name, status) VALUES ('u_bob', 'org_b', 'bob@other.dev', 'Bob', 'active')`,
+  )
+  await seedKey(t.db, { orgId: 'org_b', keyId: 'k_bob', userId: 'u_bob' })
 })
 afterAll(async () => {
   await t?.close()
@@ -176,9 +199,14 @@ beforeEach(async () => {
     'requests',
     'sessions',
     'session_blobs',
+    'org_analysis',
   ]) {
     await t.db.run(`DELETE FROM ${table}`)
   }
+  await t.db.run(
+    `INSERT INTO org_analysis (org_id, model, key_id, key, enrich_from)
+     VALUES ('org_a', 'bedrock/claude-sonnet-5', 'k_analysis', '{}', now() - interval '30 days')`,
+  )
   fakes = {
     labels: { kind: 'labelled', labels: new Map(), spentUsd: 0 },
     runs: {},
@@ -209,7 +237,9 @@ describe('ticket runs', () => {
     const [row] = await rows<{ labels: string; asked: boolean; version: number }>(
       `SELECT labels, asked, version FROM session_enrichment WHERE session_id = 'inv'`,
     )
-    expect(row).toEqual({ labels: 'labelled', asked: true, version: 1 })
+    expect(row).toEqual({ labels: 'no PR read', asked: true, version: 1 })
+    // Nothing for review inference to link, so its turns weren't labelled.
+    expect(fakes.labelled).toEqual([])
   })
 
   it("an owner's ticket the model charges gets its row from Jira, a link, and the cost", async () => {
@@ -311,7 +341,7 @@ describe('review inference', () => {
   })
 
   it('without a classifier: no labels, no review links, and the ticket call still runs', async () => {
-    await capture('inv', investigation('inv'), { r1: 0.1, r2: 0.2, r3: 0.3 })
+    await capture('inv', reviewAndFix('inv'), { r1: 0.1, r2: 0.2, r3: 0.3 })
     fakes.labels = { kind: 'refused', reason: 'the organization publishes no classifier' }
     fakes.runs = { ticket_runs: [{ from: 0, to: 0, ticket: 0 }] }
     await analyzeAndEnrich()
@@ -323,13 +353,13 @@ describe('review inference', () => {
 })
 
 describe('the claim', () => {
-  it('claims a session idle 30 minutes and active within 90 days, once its analysis is current', async () => {
+  it('claims a session idle 30 minutes, active since enrichment was turned on, once its analysis is current', async () => {
     const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000)
-    const session = async (id: string, lastRequestAt: Date, synthetic: string | null = null) =>
+    const session = async (id: string, lastRequestAt: Date, synthetic: string | null = null, orgId = 'org_a') =>
       seedSession(t.db, {
-        orgId: 'org_a',
+        orgId,
         sessionId: id,
-        keyId: 'k_alice',
+        keyId: orgId === 'org_a' ? 'k_alice' : 'k_bob',
         doc: review(id),
         costUsd: 0,
         contentHash: `h-${id}`,
@@ -338,14 +368,22 @@ describe('the claim', () => {
       })
     await session('idle', at(31))
     await session('active', at(5))
-    await session('old', at(91 * 24 * 60))
+    // Before org_a turned it on, 30 days back.
+    await session('old', at(31 * 24 * 60))
     await session('replay', at(31), 'harness-replay')
     await session('unanalysed', at(31))
-    for (const id of ['idle', 'active', 'old', 'replay']) {
+    await session('off', at(31), null, 'org_b')
+    for (const [org, id] of [
+      ['org_a', 'idle'],
+      ['org_a', 'active'],
+      ['org_a', 'old'],
+      ['org_a', 'replay'],
+      ['org_b', 'off'],
+    ]) {
       await t.db.run(
         `INSERT INTO session_analysis (org_id, session_id, version, content_hash, analyzed_at)
-         VALUES ('org_a', $1, 1, $2, now())`,
-        [id, `h-${id}`],
+         VALUES ($1, $2, 1, $3, now())`,
+        [org, id, `h-${id}`],
       )
     }
     // Analysed, but a newer document has been written since.
@@ -385,5 +423,33 @@ describe('the claim', () => {
     await analyzeAndEnrich()
     expect(fakes.labelled).toEqual(['rev', 'rev'])
     expect(await rows(`SELECT * FROM session_artifacts WHERE producer = 'enrich-session'`)).toEqual([])
+  })
+})
+
+describe('the analysis model', () => {
+  it('is the one Settings → Analysis keeps, asked on its key; none while enrichment is off', async () => {
+    const key = MasterKey.fromHex('ab'.repeat(32))
+    await t.db.run(`UPDATE org_analysis SET key = $1 WHERE org_id = 'org_a'`, [
+      JSON.stringify(key.seal('tlk_analysis', 'org_a')),
+    ])
+    const seen: { url: string; headers: Record<string, string>; body: { model: string } }[] = []
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      seen.push({ url, headers: init.headers as Record<string, string>, body: JSON.parse(String(init.body)) })
+      return new Response(
+        JSON.stringify({
+          content: [{ type: 'tool_use', id: 't', name: 'record_analysis', input: { ticket_runs: [] } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+    const modelFor = analysisModelFor(t.db, key, 'http://gateway.test', SILENT, { fetchImpl })
+    const llm = await modelFor('org_a')
+    await llm!.completeStructured({ system: 's', user: 'u', schema: { type: 'object' }, toolName: 'record_analysis' })
+    expect(seen[0]!.body.model).toBe('bedrock/claude-sonnet-5')
+    expect(seen[0]!.headers['x-api-key']).toBe('tlk_analysis')
+    expect(seen[0]!.headers['x-tuneloop-synthetic']).toBe('analysis')
+    expect(await modelFor('org_b')).toBeNull()
   })
 })

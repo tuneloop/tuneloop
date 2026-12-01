@@ -20,7 +20,7 @@ import { emptyUsage } from '../core/model'
 import type { CanonicalAction, Event, Session, ToolCall } from '../core/model'
 import type { BacklogPool, LlmClient, TicketCandidate } from '../core/processor'
 import { emptyBacklog, poolFromIssues } from '../jira/backlog'
-import { blockTaskTypes, enrichSession, type EnrichContext, type Labels } from './enrich-session'
+import { blockTaskTypes, enrichSession, readsAPrToReview, type EnrichContext, type Labels } from './enrich-session'
 import { deterministicBlocks } from '../core/blocks'
 
 const blank = { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 }
@@ -1036,7 +1036,7 @@ describe('enrich-session: what the port adds', () => {
     expect(none.seen.calls).toBe(0)
     expect(res.asked).toBe(false)
 
-    // A candidate, but no Mining model: nothing charged, and nothing thrown.
+    // A candidate, but no analysis model: nothing charged, and nothing thrown.
     const noModel = await enrichSession.run(ctx(session, null, [ticket({ key: 'AL-500' })]))
     expect(noModel.asked).toBe(false)
     expect(noModel.blockArtifacts).toEqual([])
@@ -1117,5 +1117,27 @@ describe('enrich-session: what the port adds', () => {
     const session = buildSession([{ command: 'gh pr diff 21 --repo o/r' }])
     const res = await enrichSession.run(ctx(session, null, [], undefined, taskTypes('code-review')))
     expect(res.sessionArtifacts).toEqual([])
+  })
+
+  it('labels are worth asking for only where a PR the session neither opened nor reviewed is read', () => {
+    expect(readsAPrToReview(buildSession([{ command: 'gh pr diff 21 --repo o/r' }]))).toBe(true)
+    expect(readsAPrToReview(buildSession([{ command: 'cat a.ts' }, { command: 'git commit -m "AL-5: x"' }]))).toBe(
+      false,
+    )
+    // Its own PR, read back.
+    expect(
+      readsAPrToReview(
+        buildSession([
+          { command: 'gh pr create --fill', raw: 'https://github.com/o/r/pull/21' },
+          { command: 'gh pr view 21 --repo o/r' },
+        ]),
+      ),
+    ).toBe(false)
+    // Reviewed explicitly: Layer 1's, never a derived link.
+    expect(
+      readsAPrToReview(
+        buildSession([{ command: 'gh pr diff 21 --repo o/r' }, { command: 'gh pr review 21 --repo o/r --approve' }]),
+      ),
+    ).toBe(false)
   })
 })

@@ -577,17 +577,32 @@ discussion of 2026-12-01.
 
 ### What runs, and when
 
+- **Off until an admin turns it on,** under Settings → Analysis ("Turn on
+  LLM-based enrichment"), with the model it asks (`org_analysis`, migration
+  074). This is the analysis model, apart from the mining model, which stays
+  with the replay sandbox.
+  - Offered by default: the first of `claude-sonnet-5-5`, `claude-sonnet-5`,
+    `gpt-6-luna`, `gpt-5.6-luna`, `deepseek-v4.1*`, `glm-5.4` and
+    `gemini-4-neon` that the published configuration serves on a credential
+    of its own. With none of them, the admin picks one.
+  - Turning it on mints an "Analysis" key for whoever did, so its spend shows
+    on Usage apart from mining's. Turning it off revokes the key; what it
+    found stays.
+  - **Backfill:** only sessions active since it was turned on are enriched,
+    or since 30 days before with "Also backfill sessions from the last 30
+    days". Changing the model later doesn't move that.
 - **An idle pass, beside the analysis loop** (control plane), once a session
   has been idle 30 minutes. It claims sessions as `session_enrichment` rows
   (gateway migration 074), under a lease, as the analysis loop claims its own.
-  - Due when the session isn't synthetic, was last active within 90 days, its
+  - Due when the session isn't synthetic, its organization has enrichment on,
+    it was last active since then (or the backfill's start), its
     deterministic analysis is current for the same document, and this
     document hasn't been enriched under `ENRICH_VERSION`.
   - A resumed session keeps its earlier enrichment until it is idle again.
-  - The 90 days is the backfill: every such session is enriched once when
-    this deploys.
+  - A classifier published, or Jira connected, after a session was enriched
+    counts only for sessions enriched after that.
 - **The pass, for one session:**
-  1. its main-thread turns labelled (below);
+  1. its main-thread turns labelled, when it reads a PR (below);
   2. review inference, from those labels and the session's PR reads;
   3. the ticket call, when the session has a ticket to offer.
 - **Everything it writes is the `enrich-session` producer's,** replaced
@@ -595,10 +610,13 @@ discussion of 2026-12-01.
 
 ### Labels: routing's signals
 
-- **Every enriched session's main-thread turns are labelled with the
-  organization's own classifier,** by `router labels --keep-answers
-  --main-thread --no-wait`, which the control plane runs as mining does. Its
-  image carries the `router` binary.
+- **A session's main-thread turns are labelled with the organization's own
+  classifier when it reads a PR review inference could link** (one it
+  didn't create, merge or explicitly review). Labels have no other reader, so
+  a session with no such read isn't labelled (`labels` = `no PR read`). The
+  whole session is labelled, since a review's later blocks carry its PR.
+- **By `router labels --keep-answers --main-thread --no-wait`,** which the
+  control plane runs as mining does. Its image carries the `router` binary.
   - `--keep-answers`: a turn some question answered keeps its answer. An
     organization that edits its signals isn't charged to label everything
     again.
@@ -631,11 +649,11 @@ discussion of 2026-12-01.
 
 ### Ticket runs and the owner's open tickets
 
-- **One call to the organization's Mining model,** through the gateway on its
-  Mining key, marked synthetic (`x-tuneloop-synthetic: mining`), as the mining
-  service's calls are.
+- **One call to the organization's analysis model,** through the gateway on
+  its Analysis key, marked synthetic (`x-tuneloop-synthetic: analysis`), as
+  the mining service's calls are.
   - Skipped when the session has no ticket candidates and the owner's list is
-    empty, or the organization has no Mining model.
+    empty.
 - **What it reads:** enterprise's session digest (less the steering signal,
   which only autonomy read), the block spine, the session's candidate tickets,
   and the owner's open tickets.

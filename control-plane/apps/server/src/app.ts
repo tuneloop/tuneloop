@@ -22,6 +22,7 @@ import {
   type PgHandle,
 } from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
+import { registerAnalysisRoutes } from './routes/analysis'
 import { registerArtifactRoutes } from './routes/artifacts'
 import { registerAuthRoutes } from './routes/auth'
 import { registerConfigRoutes } from './routes/config'
@@ -149,6 +150,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     configKey: deps.configKey ?? null,
     ...(deps.jiraFetch ? { fetchImpl: deps.jiraFetch } : {}),
   })
+  registerAnalysisRoutes(app, { db: deps.db, configKey: deps.configKey ?? null })
   registerConfigRoutes(app, {
     db: deps.db,
     validator: deps.validator ?? null,

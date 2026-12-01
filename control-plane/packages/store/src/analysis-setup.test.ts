@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest'
+import { defaultAnalysisModel } from './analysis-setup'
+
+describe('the analysis model offered by default', () => {
+  it('is the first of ours served, in our order', () => {
+    expect(defaultAnalysisModel(['bedrock/claude-sonnet-5', 'anthropic/claude-sonnet-5-5'])).toBe(
+      'anthropic/claude-sonnet-5-5',
+    )
+    expect(defaultAnalysisModel(['bedrock/gpt-6-luna', 'gemini/gemini-4-neon', 'bedrock/claude-sonnet-5'])).toBe(
+      'bedrock/claude-sonnet-5',
+    )
+    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'bedrock/gpt-5.6-luna'])).toBe('bedrock/gpt-5.6-luna')
+    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.4', 'together/deepseek-v4.1-flash'])).toBe(
+      'together/deepseek-v4.1-flash',
+    )
+    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.4'])).toBe('zai/glm-5.4')
+    expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.3'])).toBe('gemini/gemini-4-neon')
+  })
+
+  it('deepseek-v4.1 is any of its variants; between providers, the first listed', () => {
+    expect(defaultAnalysisModel(['deepseek/deepseek-v4.1-flash-1017', 'fireworks/deepseek-v4.1-flash'])).toBe(
+      'deepseek/deepseek-v4.1-flash-1017',
+    )
+    expect(defaultAnalysisModel(['together/deepseek-v4-pro'])).toBeNull()
+  })
+
+  it('a model is named by what follows its provider: a custom provider’s counts', () => {
+    expect(defaultAnalysisModel(['my-proxy/claude-sonnet-5-5'])).toBe('my-proxy/claude-sonnet-5-5')
+  })
+
+  it('none of ours served: none, and the admin chooses', () => {
+    expect(defaultAnalysisModel(['bedrock/claude-opus-5-5'])).toBeNull()
+    expect(defaultAnalysisModel([])).toBeNull()
+  })
+})

@@ -1,15 +1,15 @@
 /**
- * The organization's Mining model, asked through the gateway, for the idle
+ * The organization's analysis model, asked through the gateway, for the idle
  * pass's ticket call (docs/artifacts.md §13): mining's `llm.py` `structured`, as
  * much of it as one call needs.
  *
- * The model is the one the organization's admin picked for mining
- * (`org_sandbox.mining_model`), asked on the gateway's Messages endpoint with the
- * key the control plane minted for that admin ("Mining"). The gateway resolves
- * the model, holds the provider's credential, translates to its wire, and prices
- * and records the call. It says it isn't developer work
- * (`x-tuneloop-synthetic: mining`), so the session the gateway rebuilds from it is
- * never analysed, studied or costed as the organization's own.
+ * The model is the one picked under Settings → Analysis (`org_analysis.model`),
+ * asked on the gateway's Messages endpoint with the key the control plane minted
+ * when enrichment was turned on ("Analysis"). The gateway resolves the model,
+ * holds the provider's credential, translates to its wire, and prices and
+ * records the call. It says it isn't developer work
+ * (`x-tuneloop-synthetic: analysis`), so the session the gateway rebuilds from it
+ * is never analysed, studied or costed as the organization's own.
  *
  * The answer is a tool call whose input is the result, with `tool_choice` auto
  * (a model that thinks refuses a forced tool), asked once more when a reply has
@@ -25,7 +25,7 @@ const BACKOFF_CAP_MS = 60_000
 export interface GatewayModelOptions {
   /** The gateway's base URL (`TUNELOOP_GATEWAY_URL`). */
   gatewayUrl: string
-  /** The organization's Mining key, opened. */
+  /** The organization's Analysis key, opened. */
   key: string
   /** A gateway model id. */
   model: string
@@ -59,7 +59,7 @@ export function gatewayModel(o: GatewayModelOptions): LlmClient {
   const backoffMs = o.backoffMs ?? 2000
   const url = o.gatewayUrl.replace(/\/+$/, '') + '/v1/messages'
   const headers = {
-    'x-tuneloop-synthetic': 'mining',
+    'x-tuneloop-synthetic': 'analysis',
     'x-api-key': o.key,
     'anthropic-version': '2023-06-01',
     'content-type': 'application/json',

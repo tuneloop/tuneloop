@@ -1000,6 +1000,38 @@ export const jira = {
   disconnect: () => api.post<{ disconnected: boolean }>('/api/jira/disconnect'),
 }
 
+// ---- Analysis ---------------------------------------------------------------
+// The server's `routes/analysis.ts`: Settings → Analysis (docs/artifacts.md §13).
+
+/** LLM-based enrichment, while it is on. */
+export interface AnalysisSetup {
+  /** The gateway model the idle pass asks. */
+  model: string
+  /** Sessions active since are enriched. */
+  enrichFrom: string
+  /** Whether an Analysis key is stored. The key itself is never sent back. */
+  hasKey: boolean
+  updatedAt: string
+}
+
+export interface AnalysisShown {
+  /** Null while enrichment is off. */
+  setup: AnalysisSetup | null
+  /** What it may ask: models the published configuration serves on a credential of its own. */
+  models: string[]
+  /** The one offered when it is turned on; null when the admin must choose. */
+  defaultModel: string | null
+  /** How far back the backfill offered when turning it on reaches. */
+  backfillDays: number
+}
+
+export const analysis = {
+  get: () => api.get<AnalysisShown>('/api/analysis'),
+  /** Turn enrichment on, or change its model. `backfill` counts only when turning it on. */
+  save: (input: { model: string; backfill: boolean }) => api.put<AnalysisShown>('/api/analysis', input),
+  turnOff: () => api.del<{ deleted: boolean }>('/api/analysis'),
+}
+
 // ---- Sandboxes --------------------------------------------------------------
 
 /** Where an organization's sandboxes run (docs/session-analytics.md, E5 "Setup"). */

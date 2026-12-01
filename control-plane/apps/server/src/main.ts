@@ -20,7 +20,7 @@ import { buildApp } from './app'
 import { loadServerConfig } from './config'
 import { startGithubPoll } from './github-poll'
 import { startAnalysisLoop } from './analysis-loop'
-import { jiraFor, miningModelFor, startEnrichLoop } from './enrich-loop'
+import { analysisModelFor, jiraFor, startEnrichLoop } from './enrich-loop'
 import { routerLabeller } from './router-labels'
 import { startImportLoop } from './import-loop'
 import { startJiraPoll } from './jira-poll'
@@ -86,14 +86,14 @@ const analysis = startAnalysisLoop(db, app.log, { pricer: validator })
 const githubPoll = configKey ? startGithubPoll(db, configKey, githubClient(), app.log) : null
 // Jira's tickets into their artifacts (§7), with each organization's sealed token.
 const jiraPoll = configKey ? startJiraPoll(db, configKey, app.log) : null
-// Each idle session's labels, review links and ticket charges (§13). It opens each organization's Mining key and
-// Jira token, and `router labels` opens its classifier's credential, so it needs the key to run at all.
+// Each idle session's labels, review links and ticket charges (§13), for organizations that turned it on. It opens
+// each one's Analysis key and Jira token, and `router labels` its classifier's credential, so it needs the key.
 const enrich = configKey
   ? startEnrichLoop(
       db,
       {
         labeller: routerLabeller({ bin: config.routerBin }),
-        modelFor: miningModelFor(db, configKey, config.gatewayUrl, app.log),
+        modelFor: analysisModelFor(db, configKey, config.gatewayUrl, app.log),
         jiraFor: jiraFor(db, configKey, app.log),
       },
       app.log,

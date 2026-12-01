@@ -2,11 +2,12 @@
  * The idle pass's reads and writes (docs/artifacts.md §13), against the gateway
  * ledger's tables (migrations 071 and 074).
  *
- * **A session is due** once it has been idle `idleSeconds` and was last active
- * within `windowDays`, while its deterministic analysis is current for the same
- * document (so the links it reads are this document's), and while it has no
- * `session_enrichment` row for that document under this `ENRICH_VERSION`. Never
- * a synthetic one. The row is also the claim, a lease, as `claimAnalyses` takes
+ * **A session is due** once it has been idle `idleSeconds`, while its
+ * organization has enrichment on (Settings → Analysis, `org_analysis`) and it was
+ * last active since `enrich_from`, while its deterministic analysis is current
+ * for the same document (so the links it reads are this document's), and while it
+ * has no `session_enrichment` row for that document under this `ENRICH_VERSION`.
+ * Never a synthetic one. The row is also the claim, a lease, as `claimAnalyses` takes
  * its own.
  *
  * **What a session's enrichment writes replaces what its last one wrote,** in
@@ -28,7 +29,7 @@ export const ENRICH_PRODUCER = 'enrich-session'
  * What a session's enrichment was made under: a session enriched under an older
  * one is enriched again, once idle. Bump it when the prompt, the candidates or
  * the attribution change what is written. Each bump spends a model call on every
- * session in the window.
+ * session enriched since its organization's `enrich_from`.
  */
 export const ENRICH_VERSION = 1
 
@@ -38,8 +39,6 @@ export interface EnrichmentClaim {
   limit: number
   /** How long a session must have been idle (`last_request_at`). */
   idleSeconds: number
-  /** How far back a session may have been active and still be enriched: the backfill. */
-  windowDays: number
 }
 
 export interface ClaimedEnrichment {
@@ -58,13 +57,13 @@ export async function claimEnrichments(db: DB, claim: EnrichmentClaim): Promise<
     `INSERT INTO session_enrichment AS e (org_id, session_id, version, claimed_at, claimed_hash)
      SELECT s.org_id, s.session_id, 0, date_trunc('milliseconds', clock_timestamp()), s.content_hash
        FROM sessions s
+       JOIN org_analysis a ON a.org_id = s.org_id AND s.last_request_at >= a.enrich_from
        JOIN session_analysis an ON an.org_id = s.org_id AND an.session_id = s.session_id
                                AND an.content_hash = s.content_hash AND an.error IS NULL
        LEFT JOIN session_enrichment x ON x.org_id = s.org_id AND x.session_id = s.session_id
       WHERE s.content_hash IS NOT NULL
         AND s.synthetic IS NULL
         AND s.last_request_at < now() - $4::double precision * interval '1 second'
-        AND s.last_request_at >= now() - $5::double precision * interval '1 day'
         AND (x.session_id IS NULL OR x.content_hash IS DISTINCT FROM s.content_hash OR x.version < $1)
         AND (x.claimed_at IS NULL OR x.claimed_at < now() - $2::double precision * interval '1 second')
       ORDER BY s.last_request_at DESC, s.org_id, s.session_id
@@ -75,7 +74,7 @@ export async function claimEnrichments(db: DB, claim: EnrichmentClaim): Promise<
                      WHERE s.org_id = e.org_id AND s.session_id = e.session_id
                        AND (e.content_hash IS DISTINCT FROM s.content_hash OR e.version < $1))
      RETURNING e.org_id AS "orgId", e.session_id AS "sessionId", e.claimed_at AS "claimedAt"`,
-    [claim.version, claim.leaseSeconds, claim.limit, claim.idleSeconds, claim.windowDays],
+    [claim.version, claim.leaseSeconds, claim.limit, claim.idleSeconds],
   )
 }
 
@@ -202,17 +201,8 @@ function ticketTouches(row: { role: string | null; source: string | null; handLi
   return row.handLinked ? [parsed, 'hand_linked'] : [parsed]
 }
 
-/** The organization's Mining model and its sealed key, when its admin has set them up. */
-export async function miningModelOf(db: DB, orgId: string): Promise<{ model: string; sealedKey: unknown } | undefined> {
-  const row = await db.get<{ model: string | null; key: unknown }>(
-    `SELECT mining_model AS model, mining_key AS key FROM org_sandbox WHERE org_id = $1`,
-    [orgId],
-  )
-  return row?.model && row.key ? { model: row.model, sealedKey: row.key } : undefined
-}
-
 /** How a session's turns were labelled, as `session_enrichment.labels` says it. */
-export type LabelsNote = 'labelled' | `refused: ${string}`
+export type LabelsNote = 'labelled' | 'no PR read' | `refused: ${string}`
 
 /**
  * Record a session's enrichment: everything it found, in place of what the last

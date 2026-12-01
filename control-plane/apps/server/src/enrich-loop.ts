@@ -1,16 +1,18 @@
 /**
  * The idle pass (docs/artifacts.md §13): enterprise's LLM layers, run on each
- * session once it has been idle 30 minutes, beside the analysis loop.
+ * session once it has been idle 30 minutes, beside the analysis loop, for the
+ * organizations that turned enrichment on (Settings → Analysis).
  *
  * For one session:
  *
  * 1. **Its main-thread turns labelled** with the organization's own classifier
- *    (`router labels`, `router-labels.ts`). No classifier, no labels; another
+ *    (`router labels`, `router-labels.ts`), when it reads a PR review inference
+ *    could link: labels have no other reader. No classifier, no labels; another
  *    run labelling the organization hands the session back for later.
  * 2. **Review inference and the ticket call** (`enrichSession`, ported from
  *    enterprise): a PR read in a review block is linked `reviewed`; the
  *    session's ticket candidates and its owner's open tickets are offered to the
- *    Mining model, which charges blocks to them.
+ *    analysis model, which charges blocks to them.
  * 3. **Written** in place of what its last enrichment wrote (`finishEnrichment`).
  *
  * Sessions are claimed as `session_enrichment` rows under a lease, as the
@@ -19,13 +21,12 @@
  * what keeps the backfill to a handful of Jira questions per person.
  */
 import type { FastifyBaseLogger } from 'fastify'
-import type { MasterKey, Sealed } from '@tuneloop/cp-config'
+import type { MasterKey } from '@tuneloop/cp-config'
 import {
   ENRICH_VERSION,
   claimEnrichments,
   failEnrichment,
   finishEnrichment,
-  miningModelOf,
   releaseEnrichment,
   sessionToEnrich,
   ticketCandidates,
@@ -35,16 +36,21 @@ import {
 import { loadSessionToAnalyse, sessionOf } from '@tuneloop/cp-analysis'
 import type { BacklogPool, LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import { BacklogCache, emptyBacklog, fetchBacklog } from '@tuneloop/cp-analysis/enterprise/jira/backlog'
-import { enrichSession, type Labels } from '@tuneloop/cp-analysis/enterprise/processors/enrich-session'
+import {
+  enrichSession,
+  readsAPrToReview,
+  type Labels,
+} from '@tuneloop/cp-analysis/enterprise/processors/enrich-session'
 import type { DB } from '@tuneloop/cp-store'
+import { analysisModelOf } from '@tuneloop/cp-store/analysis-setup'
 import { jiraConfigOf } from '@tuneloop/cp-store/jira'
 import { JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gateway'
-import { gatewayModel } from './mining-model'
+import { gatewayModel, type GatewayModelOptions } from './gateway-model'
 import type { Labeller } from './router-labels'
 
 export interface EnrichDeps {
   labeller: Labeller
-  /** The organization's Mining model; null when it has none. */
+  /** The organization's analysis model; null when it has none. */
   modelFor(orgId: string): Promise<LlmClient | null>
   /** The organization's Jira, signed in; null when it has none, or it won't sign in. */
   jiraFor(orgId: string): Promise<{ jira: JiraGateway; siteUrl: string } | null>
@@ -61,8 +67,6 @@ export interface EnrichLoopOptions {
   idleMs?: number
   /** How long a session must have been idle before it is enriched. */
   idleSeconds?: number
-  /** How far back a session may have been active and still be enriched. */
-  windowDays?: number
 }
 
 const DEFAULTS = {
@@ -71,7 +75,6 @@ const DEFAULTS = {
   maxAttempts: 3,
   idleMs: 60_000,
   idleSeconds: 30 * 60,
-  windowDays: 90,
 }
 
 /** One pass: claim what is due and enrich it. The number claimed. */
@@ -88,7 +91,6 @@ export async function enrichDue(
     leaseSeconds: o.leaseSeconds,
     limit: o.batch,
     idleSeconds: o.idleSeconds,
-    windowDays: o.windowDays,
   })
   // One model and one Jira sign-in per organization per pass.
   const models = new Map<string, Promise<LlmClient | null>>()
@@ -134,13 +136,19 @@ export async function enrichOne(
   const meta = await sessionToEnrich(db, orgId, sessionId)
   if (!loaded || !meta) throw new Error('its document is gone')
 
-  const answer = await deps.labeller(orgId, sessionId)
-  if (answer.kind === 'busy') {
-    await releaseEnrichment(db, claimed)
-    return 'busy'
+  const session = sessionOf(loaded.doc)
+
+  let labels = new Map<string, Labels | null>()
+  let note: LabelsNote = 'no PR read'
+  if (readsAPrToReview(session)) {
+    const answer = await deps.labeller(orgId, sessionId)
+    if (answer.kind === 'busy') {
+      await releaseEnrichment(db, claimed)
+      return 'busy'
+    }
+    if (answer.kind === 'labelled') labels = answer.labels
+    note = answer.kind === 'labelled' ? 'labelled' : `refused: ${answer.reason}`
   }
-  const labels: Map<string, Labels | null> = answer.kind === 'labelled' ? answer.labels : new Map()
-  const note: LabelsNote = answer.kind === 'labelled' ? 'labelled' : `refused: ${answer.reason}`
 
   const llm = await deps.modelFor(orgId)
   // Without a model the pool has no reader, so Jira isn't asked (enterprise's `no_resolver`).
@@ -160,7 +168,7 @@ export async function enrichOne(
   }
 
   const result = await enrichSession.run({
-    session: sessionOf(loaded.doc),
+    session,
     repo: meta.repo,
     log: { warn: (message) => log.warn({ org: orgId, session: sessionId }, message) },
     llm,
@@ -185,16 +193,25 @@ export async function enrichOne(
     : null
 }
 
-/** The organization's Mining model through the gateway, or null when it has none or the gateway isn't known. */
-export function miningModelFor(db: DB, key: MasterKey, gatewayUrl: string | null, log: FastifyBaseLogger) {
+/**
+ * The organization's analysis model through the gateway, or null while
+ * enrichment is off or the gateway isn't known.
+ */
+export function analysisModelFor(
+  db: DB,
+  key: MasterKey,
+  gatewayUrl: string | null,
+  log: FastifyBaseLogger,
+  options: Pick<GatewayModelOptions, 'fetchImpl'> = {},
+) {
   return async (orgId: string): Promise<LlmClient | null> => {
     if (!gatewayUrl) return null
-    const setup = await miningModelOf(db, orgId)
+    const setup = await analysisModelOf(db, orgId)
     if (!setup) return null
     try {
-      return gatewayModel({ gatewayUrl, key: key.open(setup.sealedKey as Sealed, orgId), model: setup.model })
+      return gatewayModel({ ...options, gatewayUrl, key: key.open(setup.sealedKey, orgId), model: setup.model })
     } catch (error) {
-      log.warn({ org: orgId, error: String(error) }, 'enrichment: the Mining key will not open; no ticket call')
+      log.warn({ org: orgId, error: String(error) }, 'enrichment: the Analysis key will not open; no ticket call')
       return null
     }
   }

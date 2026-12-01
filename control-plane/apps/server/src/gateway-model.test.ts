@@ -1,6 +1,6 @@
-/** The Mining model through the gateway, as the idle pass's ticket call asks it (docs/artifacts.md §13). */
+/** The analysis model through the gateway, as the idle pass's ticket call asks it (docs/artifacts.md §13). */
 import { describe, expect, it } from 'vitest'
-import { gatewayModel, ModelError } from './mining-model'
+import { gatewayModel, ModelError } from './gateway-model'
 
 interface Sent {
   url: string
@@ -30,21 +30,21 @@ const request = { system: 'sys', user: 'the session', schema: { type: 'object' }
 const model = (fetchImpl: typeof fetch) =>
   gatewayModel({
     gatewayUrl: 'http://gateway:4318/',
-    key: 'tl_sk_mining',
+    key: 'tl_sk_analysis',
     model: 'anthropic/claude-sonnet-5-5',
     fetchImpl,
     sleep: async () => {},
   })
 
 describe('gatewayModel', () => {
-  it("asks the gateway's Messages endpoint on the Mining key, marked synthetic, and returns the tool's input", async () => {
+  it("asks the gateway's Messages endpoint on the Analysis key, marked synthetic, and returns the tool's input", async () => {
     const { sent, fetchImpl } = gateway([{ status: 200, body: toolReply({ ticket_runs: [] }) }])
     const answer = await model(fetchImpl).completeStructured(request)
     expect(answer.data).toEqual({ ticket_runs: [] })
     expect(answer.usage).toMatchObject({ input: 10, output: 5 })
     expect(sent).toHaveLength(1)
     expect(sent[0]!.url).toBe('http://gateway:4318/v1/messages')
-    expect(sent[0]!.headers).toMatchObject({ 'x-api-key': 'tl_sk_mining', 'x-tuneloop-synthetic': 'mining' })
+    expect(sent[0]!.headers).toMatchObject({ 'x-api-key': 'tl_sk_analysis', 'x-tuneloop-synthetic': 'analysis' })
     expect(sent[0]!.body).toMatchObject({
       model: 'anthropic/claude-sonnet-5-5',
       system: 'sys',

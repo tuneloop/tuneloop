@@ -1,6 +1,22 @@
 -- The idle pass (docs/artifacts.md §13): enterprise's LLM layers, run once a
 -- session has been idle a while.
 --
+-- Settings → Analysis: an organization's sessions are enriched while it has a
+-- row here. `model` is asked through the gateway on the organization's
+-- "Analysis" key (`key_id`, sealed under the organization in `key`, as the
+-- Mining key is), so its spend shows apart from mining's. Only sessions active
+-- since `enrich_from` are enriched: when it was turned on, or 30 days before
+-- with the backfill.
+create table if not exists org_analysis (
+    org_id      text        primary key,
+    model       text        not null,
+    key_id      text        not null,
+    key         jsonb       not null,
+    enrich_from timestamptz not null,
+    updated_by  text,
+    updated_at  timestamptz not null default now()
+);
+
 -- A session's enrichment, beside `session_analysis` and claimed the same way:
 -- due when its document changed since (`content_hash`), or under an older
 -- `version`. The row is also the claim.
@@ -17,9 +33,10 @@ create table if not exists session_enrichment (
     attempts     integer     not null default 0,
     error        text,
     -- How its turns were labelled: `labelled`, or why they weren't
-    -- (`refused: <reason>`). What says why a session has no review links.
+    -- (`refused: <reason>`, or `no PR read`: nothing for review inference to
+    -- link). What says why a session has no review links.
     labels       text,
-    -- Whether the Mining model was asked about its tickets.
+    -- Whether the analysis model was asked about its tickets.
     asked        boolean,
     enriched_at  timestamptz,
     primary key (org_id, session_id)
