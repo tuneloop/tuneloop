@@ -66,9 +66,11 @@ def reference(
     status="ok",
     finished=None,
     repo=REPO,
+    step=1,
 ):
     """The session's reference (as the reference loop makes it), and these lines of it: each normalized and hashed
-    by `lines.py`, a copy of a line already there counted as its next `nth`."""
+    by `lines.py`, a copy of a line already there counted as its next `nth`. Each was written by the step `step`;
+    None, by none of the session's own (git brought it in)."""
     c.execute(
         "insert into session_references (org_id, session_id, version, status, finished_at) "
         "values ('o1', %s, 1, %s, coalesce(%s, now())) on conflict (org_id, session_id) do update "
@@ -86,7 +88,7 @@ def reference(
         c.execute(
             "insert into session_reference_lines (org_id, session_id, repo_owner, repo_name, path, side, line_hash, "
             "nth, step, call_id, ts) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            (*key, nth, 1 if ts or call_id else None, call_id, ts),
+            (*key, nth, step, call_id, ts),
         )
 
 
@@ -250,14 +252,19 @@ def test_a_newer_reference_makes_no_pr_due_that_it_could_not_be_a_candidate_for(
     assert claim(ledger) is None
 
 
-def test_only_a_merge_within_30_days_is_due_for_a_newer_reference(ledger):
+def test_a_newer_reference_makes_a_pr_due_at_any_merge_age_only_if_its_session_started_before_the_merge(ledger):
+    """A session that started after the merge has no line that can claim the PR's (the timeline gate); one that
+    started before may, however long ago that was: an old session's reference can come late (docs/artifacts.md §5)."""
     user(ledger, "u1", "octo@acme.com")
-    session(ledger, "s1", "u1")
-    long_ago = NOW - timedelta(days=pdb.FRESH_DAYS + 1)
+    long_ago = NOW - timedelta(days=90)
+    session(ledger, "s-after", "u1", started=long_ago + timedelta(days=1))
     pull(ledger, 7, merged=long_ago, commits_read=long_ago)
-    computed(ledger, 7, at=NOW - timedelta(days=pdb.FRESH_DAYS))
-    reference(ledger, "s1", ["const a = 1"])
+    computed(ledger, 7, at=long_ago + timedelta(days=2))
+    reference(ledger, "s-after", ["const a = 1"])
     assert claim(ledger) is None
+    session(ledger, "s-before", "u1", started=long_ago - timedelta(days=1))
+    reference(ledger, "s-before", ["const a = 1"])
+    assert claim(ledger).number == 7
 
 
 @pytest.mark.parametrize(
@@ -396,6 +403,17 @@ def test_reference_lines_are_scoped_to_the_given_users_paths_and_repo(ledger):
     ]
     # No step time: the session's start feeds the timeline gate, as enterprise's `first_ts` fell back.
     assert hits[0].ts == BEFORE - timedelta(hours=3)
+
+
+def test_a_line_none_of_the_sessions_own_steps_wrote_is_no_candidate(ledger):
+    """A line git brought in (a pull, a merge, a checkout of someone's branch) is in the session's patch, but the
+    session didn't write it: its start time would beat the real author's edit (docs/artifacts.md §6)."""
+    user(ledger, "u1", "octo@acme.com")
+    session(ledger, "s1", "u1")
+    reference(ledger, "s1", ["const a = 1"], ts=None, step=None)
+    reference(ledger, "s1", ["const b = 2"])
+    hits = pdb.reference_lines(ledger, "o1", "acme", "widgets", ["u1"], ["src/a.ts"])
+    assert [h.line_hash for h in hits] == [line_hash("const b = 2")]
 
 
 def test_reference_lines_leave_out_synthetic_sessions_and_references_not_ok(ledger):

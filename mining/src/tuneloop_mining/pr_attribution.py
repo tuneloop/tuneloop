@@ -17,8 +17,9 @@ Everything is recomputed whole each run, so a run again converges.
 **Ours, not enterprise's:** the PR's side comes from the organization's mirror (`mirror.py`), not the App's API: the
 three-dot diff of its head against the base it merged into, and that base's blobs, which git names in full. So no
 file's base is ever out of reach, as one was when GitHub abbreviated it. Its committers come from the PR's commits as
-the control plane's poll recorded them (`pr_commits`). And a line's time is that of the step that last wrote it,
-where enterprise's index took the first.
+the control plane's poll recorded them (`pr_commits`). A line's time is that of the step that last wrote it, where
+enterprise's index took the first. And a line in a session's reference that none of its own steps wrote (git brought
+it in) is no candidate: it would take the session's start as its time, which beats its real author's edit.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from .lines import is_generated, line_hash, meaningful
 from .mirror import Mirror, Mirrors
 
 # Bump to make every stored rollup due again (`pr_attributions.version`).
-ATTRIBUTION_VERSION = 1
+ATTRIBUTION_VERSION = 2  # 2: a line no step of the session's wrote is no candidate
 # Evidence floor: a session must hold at least this many assigned lines of a PR for its claim to stand (a share from
 # one or two lines is coincidence).
 MIN_MATCHED = 3
