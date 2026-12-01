@@ -23,7 +23,15 @@
  */
 import { gzipSync } from 'node:zlib'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { artifactList, costPerArtifact, ORG_SCOPE, sessionArtifacts } from './artifacts'
+import {
+  artifactList,
+  costCurves,
+  costPerArtifact,
+  ORG_SCOPE,
+  sessionArtifacts,
+  ticketItypes,
+  unconvertedDetail,
+} from './artifacts'
 import type { MetricScope } from './policy'
 import { artifactSessionsHidden, listSessions } from './sessions'
 import { createTeam, NO_TEAM, setMemberTeam } from './teams'
@@ -1129,5 +1137,345 @@ describe("a session's artifacts", () => {
     expect(arts.find((a) => a.id === 'jira:AL-2')).toMatchObject({ role: 'contributed', source: 'derived' })
     // Another organization's session of the same id has none of them.
     expect(await sessionArtifacts(t.db, (await world()).org, 's')).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The Metrics tab's curves (docs/metrics.md §4): ticket-cost-panels.test.ts's
+// costCurves and ticketItypes cases, cost-curves-scope.test.ts on the team
+// axis, dashboard-scope.test.ts's unconverted table, and this port's own.
+// ---------------------------------------------------------------------------
+
+const total = (rows: Array<Record<string, unknown>>, k: string) => rows.reduce((n, r) => n + Number(r[k] ?? 0), 0)
+
+describe("burn's converted band (ticket-cost-panels)", () => {
+  it('greens spend on a closed ticket and leaves an open one unconverted', async () => {
+    const w = await world()
+    await w.session('s:1', [10, 25])
+    await w.ticket('DONE-1')
+    await w.ticket('OPEN-1', { status: 'in_progress' })
+    await w.charge('s:1', 0, 'DONE-1')
+    await w.charge('s:1', 1, 'OPEN-1')
+    const c = await costCurves(t.db, w.org, 'ticket', 'day')
+    expect(total(c.burn, 'spend')).toBeCloseTo(35)
+    expect(total(c.burn, 'attributedSpend')).toBeCloseTo(35)
+    expect(total(c.burn, 'shippedSpend')).toBeCloseTo(10)
+  })
+
+  it('leaves wont_do spend unconverted (cancelled work never converted)', async () => {
+    const w = await world()
+    await w.session('s:1', [10, 6])
+    await w.ticket('DONE-1')
+    await w.ticket('DEAD-1', { status: 'wont_do', completedAt: JUN })
+    await w.charge('s:1', 0, 'DONE-1')
+    await w.charge('s:1', 1, 'DEAD-1')
+    const c = await costCurves(t.db, w.org, 'ticket', 'day')
+    expect(total(c.burn, 'spend')).toBeCloseTo(16)
+    expect(total(c.burn, 'shippedSpend')).toBeCloseTo(10)
+  })
+
+  it('does NOT retro-green a block charged only to an open child of a closed epic', async () => {
+    const w = await world()
+    await w.session('s:1', [5, 40])
+    await w.ticket('EP-1')
+    await w.ticket('ST-OPEN', { parent: 'EP-1', status: 'in_progress' })
+    await w.charge('s:1', 0, 'EP-1')
+    await w.charge('s:1', 1, 'ST-OPEN')
+    const c = await costCurves(t.db, w.org, 'ticket', 'day')
+    expect(total(c.burn, 'spend')).toBeCloseTo(45)
+    expect(total(c.burn, 'shippedSpend')).toBeCloseTo(5)
+  })
+
+  it('counts a block shared by two closed tickets once (spend is not double-greened)', async () => {
+    const w = await world()
+    await w.session('s:1', [12])
+    await w.ticket('T-1')
+    await w.ticket('T-2')
+    await w.charge('s:1', 0, 'T-1')
+    await w.charge('s:1', 0, 'T-2')
+    const c = await costCurves(t.db, w.org, 'ticket', 'day')
+    expect(total(c.burn, 'shippedSpend')).toBeCloseTo(12)
+    expect(total(c.burn, 'spend')).toBeCloseTo(12)
+  })
+
+  it('keeps spend that reached no artifact of the kind in `spend` alone', async () => {
+    // Ours: the note under the chart names this figure.
+    const w = await world()
+    await w.session('s:1', [10, 9])
+    await w.ticket('DONE-1')
+    await w.charge('s:1', 0, 'DONE-1')
+    const c = await costCurves(t.db, w.org, 'ticket', 'day')
+    expect([total(c.burn, 'spend'), total(c.burn, 'attributedSpend')]).toEqual([19, 10])
+  })
+
+  it('dates spend when it was spent, and the window bounds it', async () => {
+    const w = await world()
+    await w.session('s:jun', [10], { ts: JUN })
+    await w.session('s:jul', [4], { ts: JUL })
+    const c = await costCurves(t.db, w.org, 'pr', 'month', { from: '2026-06-15T00:00:00Z', to: '2026-07-15T00:00:00Z' })
+    expect(c.burn.map((r) => [r.bucket, r.spend])).toEqual([['2026-07', 4]])
+    // The axis spans the window, so a month with no spend still shows.
+    expect(c.buckets).toEqual(['2026-06', '2026-07'])
+  })
+})
+
+describe('throughput (ticket-cost-panels)', () => {
+  it('counts every level of the tree, bucketed by completed_at', async () => {
+    const w = await world()
+    await w.ticket('EP-1', { completedAt: JUN })
+    await w.ticket('ST-1', { parent: 'EP-1', completedAt: JUN })
+    await w.ticket('ST-2', { parent: 'EP-1', completedAt: JUN })
+    await w.ticket('ST-3', { parent: 'EP-1', completedAt: JUL })
+    const c = await costCurves(t.db, w.org, 'ticket', 'month')
+    expect(c.throughput.map((r) => [r.bucket, r.count])).toEqual([
+      ['2026-06', 3],
+      ['2026-07', 1],
+    ])
+  })
+
+  it('omits wont_do and undated rows from the count', async () => {
+    const w = await world()
+    await w.ticket('OK-1')
+    await w.ticket('OK-2')
+    await w.ticket('DEAD-1', { status: 'wont_do', completedAt: JUN })
+    await w.ticket('NODATE-1', { completedAt: null })
+    expect(total((await costCurves(t.db, w.org, 'ticket', 'day')).throughput, 'count')).toBe(2)
+  })
+
+  it("the throughput count equals the KPI tile's denominator", async () => {
+    const w = await world()
+    await w.session('s:1', [4, 9])
+    await w.ticket('EP-1')
+    await w.ticket('EP-2')
+    await w.ticket('ST-1', { parent: 'EP-1' })
+    await w.ticket('OPEN-1', { status: 'in_progress' })
+    await w.ticket('DEAD-1', { status: 'wont_do', completedAt: JUN })
+    await w.charge('s:1', 0, 'EP-1')
+    await w.charge('s:1', 1, 'ST-1')
+    const c = await costCurves(t.db, w.org, 'ticket', 'day')
+    const k = await kpi(w.org, 'ticket')
+    expect(k.count).toBe(total(c.throughput, 'count'))
+    expect(k.count).toBe(3)
+  })
+
+  it("counts PRs as the headline does: merged, a session's, in a repo the App reaches", async () => {
+    const w = await world()
+    await w.session('s:1', [3])
+    const linked = await w.pr(1)
+    await w.link('s:1', linked, 'created')
+    await w.pr(2) // merged, no session
+    const far = await w.pr(3, { repo: 'far/away', reachable: false })
+    await w.link('s:1', far, 'created')
+    const c = await costCurves(t.db, w.org, 'pr', 'day')
+    expect(total(c.throughput, 'count')).toBe(1)
+    expect((await kpi(w.org, 'pr')).count).toBe(1)
+  })
+})
+
+describe('the throughput issuetype filter (ticket-cost-panels)', () => {
+  async function typedTree() {
+    const w = await world()
+    await w.session('s:1', [10, 20])
+    await w.ticket('EP-1', { itype: 'Epic' })
+    await w.ticket('ST-1', { parent: 'EP-1', itype: 'Story' })
+    await w.ticket('SUB-1', { parent: 'ST-1', itype: 'Subtask' })
+    await w.ticket('SUB-2', { parent: 'ST-1', itype: 'Sub-task' })
+    await w.ticket('SUB-3', { parent: 'ST-1', itype: 'subtask' })
+    await w.charge('s:1', 0, 'ST-1')
+    await w.charge('s:1', 1, 'SUB-1')
+    return w
+  }
+  const curves = (org: string, itypes?: string[]) => costCurves(t.db, org, 'ticket', 'day', { itypes })
+
+  it("folds the producers' spellings into one option, counted together", async () => {
+    const w = await typedTree()
+    expect((await ticketItypes(t.db, w.org)).map((o) => [o.key, o.label, o.count])).toEqual([
+      ['subtask', 'Subtask', 3],
+      ['epic', 'Epic', 1],
+      ['story', 'Story', 1],
+    ])
+  })
+
+  it('offers only types in the window, and only closed rows', async () => {
+    const w = await world()
+    await w.ticket('JUN-1', { itype: 'Story', completedAt: JUN })
+    await w.ticket('JUL-1', { itype: 'Task', completedAt: JUL })
+    await w.ticket('OPEN-1', { status: 'in_progress', itype: 'Bug' })
+    await w.ticket('DEAD-1', { status: 'wont_do', completedAt: JUN, itype: 'Spike' })
+    await w.ticket('NODATE-1', { completedAt: null, itype: 'Incident' })
+    const june = await ticketItypes(t.db, w.org, { from: '2026-06-01T00:00:00Z', to: '2026-06-30T00:00:00Z' })
+    expect(june.map((o) => o.key)).toEqual(['story'])
+    expect((await ticketItypes(t.db, w.org)).map((o) => o.key).sort()).toEqual(['story', 'task'])
+  })
+
+  it('skips rows with no issuetype rather than offering a blank option', async () => {
+    const w = await world()
+    await w.ticket('T-1', { itype: 'Story' })
+    await w.ticket('T-2')
+    expect((await ticketItypes(t.db, w.org)).map((o) => o.key)).toEqual(['story'])
+    expect(total((await curves(w.org)).throughput, 'count')).toBe(2)
+  })
+
+  it('narrows the throughput count to the selected types, and every type reproduces the curve', async () => {
+    const w = await typedTree()
+    const all = await curves(w.org)
+    expect(total(all.throughput, 'count')).toBe(5)
+    expect(total((await curves(w.org, ['subtask'])).throughput, 'count')).toBe(3)
+    expect(total((await curves(w.org, ['epic', 'story'])).throughput, 'count')).toBe(2)
+    const keys = (await ticketItypes(t.db, w.org)).map((o) => o.key)
+    expect((await curves(w.org, keys)).throughput).toEqual(all.throughput)
+  })
+
+  it('an empty selection means zero, not "everything", and the money never moves', async () => {
+    const w = await typedTree()
+    const all = await curves(w.org)
+    const none = await curves(w.org, [])
+    expect(total(none.throughput, 'count')).toBe(0)
+    expect(none.burn).toEqual(all.burn)
+    expect((await curves(w.org, ['subtask'])).burn).toEqual(all.burn)
+    expect(total(all.burn, 'shippedSpend')).toBeCloseTo(30)
+  })
+
+  it('ignores itypes on PRs', async () => {
+    const w = await world()
+    await w.session('s:1', [5])
+    const pr = await w.pr(1)
+    await w.link('s:1', pr, 'created')
+    await w.block('s:1', 0, pr)
+    const c = await costCurves(t.db, w.org, 'pr', 'day', { itypes: [] })
+    expect(total(c.throughput, 'count')).toBe(1)
+  })
+})
+
+describe('PR size (complexityWhere)', () => {
+  it("narrows the headline, the curve's two bands and the throughput to PRs of the sizes asked for", async () => {
+    const w = await world()
+    await w.session('s:1', [6, 50, 9])
+    const small = await w.pr(1, { complexity: 40 })
+    const large = await w.pr(2, { complexity: 900 })
+    const open = await w.pr(3, { complexity: 60, completedAt: null })
+    for (const [i, pr] of [small, large, open].entries()) {
+      await w.link('s:1', pr, 'created')
+      await w.block('s:1', i, pr)
+    }
+    expect(await costPerArtifact(t.db, w.org, 'pr', { complexity: ['small'] })).toMatchObject({
+      count: 1,
+      costPerUnit: 6,
+    })
+    expect((await costPerArtifact(t.db, w.org, 'pr')).count).toBe(2)
+    const c = await costCurves(t.db, w.org, 'pr', 'day', { complexity: ['small'] })
+    expect([total(c.burn, 'spend'), total(c.burn, 'attributedSpend'), total(c.burn, 'shippedSpend')]).toEqual([
+      65, 15, 6,
+    ])
+    expect(total(c.throughput, 'count')).toBe(1)
+    // Tickets have no size, so the filter changes nothing for them.
+    expect(await costPerArtifact(t.db, w.org, 'ticket', { complexity: ['small'] })).toEqual(
+      await costPerArtifact(t.db, w.org, 'ticket'),
+    )
+  })
+})
+
+describe('the curves by team (cost-curves-scope, on the spender rule)', () => {
+  async function twoTeams() {
+    const w = await world()
+    const x = await w.user('x')
+    const y = await w.user('y')
+    const z = await w.user('z')
+    const a = await createTeam(t.db, w.org, 'A')
+    const b = await createTeam(t.db, w.org, 'B')
+    await setMemberTeam(t.db, w.org, x, a)
+    await setMemberTeam(t.db, w.org, y, b)
+    await w.session('s:x', [30, 4], { user: x })
+    await w.session('s:y', [20], { user: y })
+    await w.session('s:z', [5], { user: z })
+    const pr = await w.pr(1)
+    await w.link('s:x', pr, 'created')
+    await w.block('s:x', 0, pr)
+    await w.link('s:y', pr, 'reviewed')
+    await w.block('s:y', 0, pr, 'reviewed')
+    return { w, a, b }
+  }
+
+  it('the burn is additive: the organization is the teams plus No team', async () => {
+    const { w, a, b } = await twoTeams()
+    const of = async (scope: MetricScope) => costCurves(t.db, w.org, 'pr', 'day', { scope })
+    const [g, ca, cb, cn] = await Promise.all([of(ORG_SCOPE), of(team(a)), of(team(b)), of(team(NO_TEAM))])
+    for (const k of ['spend', 'attributedSpend', 'shippedSpend']) {
+      expect(total(ca.burn, k) + total(cb.burn, k) + total(cn.burn, k)).toBeCloseTo(total(g.burn, k))
+    }
+    expect([total(ca.burn, 'spend'), total(ca.burn, 'shippedSpend')]).toEqual([34, 30])
+    expect([total(cb.burn, 'spend'), total(cb.burn, 'shippedSpend')]).toEqual([20, 20])
+    expect(total(cn.burn, 'spend')).toBe(5)
+  })
+
+  it('the throughput is not: a PR both teams touched counts under each, as the headline does', async () => {
+    const { w, a, b } = await twoTeams()
+    const count = async (scope: MetricScope) =>
+      total((await costCurves(t.db, w.org, 'pr', 'day', { scope })).throughput, 'count')
+    expect([await count(ORG_SCOPE), await count(team(a)), await count(team(b)), await count(team(NO_TEAM))]).toEqual([
+      1, 1, 1, 0,
+    ])
+  })
+})
+
+describe('the unconverted table (dashboard-scope)', () => {
+  /** $40 on a done ticket, $20 on one in flight, $7 on a won't-do one, $9 on nothing. */
+  async function pale() {
+    const w = await world()
+    await w.session('s:done', [40])
+    await w.session('s:open', [20])
+    await w.session('s:dead', [7])
+    await w.session('s:none', [9])
+    await w.ticket('UX-1')
+    await w.ticket('UX-2', { status: 'in_progress' })
+    await w.ticket('UX-3', { status: 'wont_do', completedAt: JUN })
+    await w.charge('s:done', 0, 'UX-1')
+    await w.charge('s:open', 0, 'UX-2')
+    await w.charge('s:dead', 0, 'UX-3')
+    return w
+  }
+
+  it('rows are exactly the unshipped items, spend-desc, with the wont-do flag', async () => {
+    const w = await pale()
+    const { rows } = await unconvertedDetail(t.db, w.org, 'ticket')
+    expect(rows.map((r) => r.ident)).toEqual(['UX-2', 'UX-3'])
+    expect(rows[0]).toMatchObject({ spend: 20, sessions: 1, wontDo: false })
+    expect(rows[1]).toMatchObject({ spend: 7, sessions: 1, wontDo: true })
+    expect(rows[0]!.lastTs).toContain('2026-06-01')
+  })
+
+  it('caps the page with honest totals', async () => {
+    const w = await pale()
+    const body = await unconvertedDetail(t.db, w.org, 'ticket', { limit: 1 })
+    expect(body.rows.map((r) => r.ident)).toEqual(['UX-2'])
+    expect([body.totalRows, body.totalSpend]).toEqual([2, 27])
+  })
+
+  it("obeys the window, and the band it describes is the burn's pale one", async () => {
+    const w = await pale()
+    expect((await unconvertedDetail(t.db, w.org, 'ticket', { from: JUL })).rows).toEqual([])
+    const c = await costCurves(t.db, w.org, 'ticket', 'day')
+    expect(total(c.burn, 'attributedSpend') - total(c.burn, 'shippedSpend')).toBeCloseTo(27)
+  })
+
+  it("narrows to a team's own unconverted spend", async () => {
+    const w = await world()
+    const x = await w.user('x')
+    const y = await w.user('y')
+    const a = await createTeam(t.db, w.org, 'A')
+    await setMemberTeam(t.db, w.org, x, a)
+    await w.session('s:x', [8], { user: x })
+    await w.session('s:y', [3], { user: y })
+    const pr = await w.pr(1, { completedAt: null })
+    for (const s of ['s:x', 's:y']) {
+      await w.link(s, pr, 'created')
+      await w.block(s, 0, pr)
+    }
+    expect((await unconvertedDetail(t.db, w.org, 'pr')).rows.map((r) => [r.id, r.spend, r.sessions])).toEqual([
+      [pr, 11, 2],
+    ])
+    expect(
+      (await unconvertedDetail(t.db, w.org, 'pr', { scope: team(a) })).rows.map((r) => [r.id, r.spend, r.sessions]),
+    ).toEqual([[pr, 8, 1]])
   })
 })

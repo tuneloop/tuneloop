@@ -1547,3 +1547,62 @@ export const studyRuns = {
       `/api/study-runs/${encodeURIComponent(id)}/transcript`,
     ),
 }
+
+// ---- Metrics ----------------------------------------------------------------
+// The server's routes/metrics.ts (docs/metrics.md §4).
+
+export type MetricWindow = '7' | '14' | '30' | '90' | 'all'
+export type PrSize = 'trivial' | 'small' | 'medium' | 'large' | 'xl'
+
+export interface CostArtifactMetric {
+  kind: ArtifactKind
+  days: MetricWindow
+  bucket: 'day' | 'week' | 'month'
+  complexity: PrSize[] | null
+  itypes: string[] | null
+  /** The Jira issue types closed in the window, for the throughput's Type filter. Tickets only. */
+  itypeOptions: Array<{ key: string; label: string; count: number }>
+  window: { from: string; to: string } | null
+  kpi: { current: ArtifactSummary; previous: ArtifactSummary | null }
+  burn: Array<{ bucket: string; spend: number; attributedSpend: number; shippedSpend: number }>
+  throughput: Array<{ bucket: string; count: number }>
+  buckets: string[]
+  scope: MetricScope
+}
+
+export interface UnconvertedRow {
+  id: string
+  ident: string | null
+  externalId: string | null
+  repo: string | null
+  title: string | null
+  status: string | null
+  wontDo: boolean
+  spend: number
+  sessions: number
+  lastTs: string | null
+}
+
+export interface MetricQuery {
+  kind: ArtifactKind
+  days: MetricWindow
+  team?: string
+  complexity?: PrSize[]
+  itypes?: string[]
+}
+
+function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string {
+  const params = new URLSearchParams({ kind: q.kind, days: q.days, ...extra })
+  if (q.team) params.set('team', q.team)
+  if (q.complexity?.length) params.set('complexity', q.complexity.join(','))
+  if (q.itypes) params.set('itypes', q.itypes.join(','))
+  return params.toString()
+}
+
+export const metrics = {
+  costArtifact: (q: MetricQuery) => api.get<CostArtifactMetric>(`/api/metrics/cost-artifact?${metricQuery(q)}`),
+  unconverted: (q: MetricQuery, limit?: number) =>
+    api.get<{ rows: UnconvertedRow[]; totalRows: number; totalSpend: number }>(
+      `/api/metrics/cost-artifact/unconverted?${metricQuery(q, limit ? { limit: String(limit) } : {})}`,
+    ),
+}

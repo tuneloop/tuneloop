@@ -1,0 +1,189 @@
+/**
+ * The Metrics tab's cost per shipped artifact (docs/metrics.md §4), through
+ * its routes: the window and the period before it, whose numbers each viewer
+ * gets, and the filters.
+ */
+import { gzipSync } from 'node:zlib'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
+
+let h: Harness
+let owner: Session
+let lead: Session
+let x: Session
+let y: Session
+let rival: Session
+let teamA: string
+
+const DAY = 86_400_000
+/** A moment `days` ago. */
+const ago = (days: number) => new Date(Date.now() - days * DAY)
+
+async function key(id: string, who: Session) {
+  await h.db.run(
+    `INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, created_at) VALUES ($1, $2, $3, $4, $5, $6, now())`,
+    [id, who.orgId, who.userId, `${id} key`, `tl_${id}`, `hash-${id}`],
+  )
+}
+
+/** A session spending `cost` at `at`, in one block charged to `artifact` when there is one. */
+async function spend(orgId: string, id: string, keyId: string, cost: number, at: Date, artifact?: string) {
+  await h.db.run(
+    `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
+                           started_at, ended_at, cost_usd, cost_source, content_hash)
+     VALUES ($1, $2, 'claude-code', $3, $4, $4, $4, $4, $5, 'gateway', 'h')`,
+    [orgId, id, keyId, at, cost],
+  )
+  await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, $3)`, [orgId, id, gzipSync('{}')])
+  await h.db.run(
+    `INSERT INTO usage_facts (org_id, session_id, idx, request_id, ts, cost_usd) VALUES ($1, $2, 0, $3, $4, $5)`,
+    [orgId, id, `${id}_r0`, at, cost],
+  )
+  await h.db.run(
+    `INSERT INTO blocks (org_id, session_id, idx, start_seq, end_seq, boundary_kind) VALUES ($1, $2, 0, 0, 0, 'x')`,
+    [orgId, id],
+  )
+  await h.db.run(`INSERT INTO block_usage (org_id, session_id, usage_idx, block_idx) VALUES ($1, $2, 0, 0)`, [
+    orgId,
+    id,
+  ])
+  if (!artifact) return
+  await h.db.run(
+    `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, producer)
+     VALUES ($1, $2, $3, 'created', 'explicit', 'outcomes-git')`,
+    [orgId, id, artifact],
+  )
+  await h.db.run(
+    `INSERT INTO block_artifacts (org_id, session_id, block_idx, artifact_id, role, source, producer)
+     VALUES ($1, $2, 0, $3, 'contributed', 'explicit', 'outcomes-git')`,
+    [orgId, id, artifact],
+  )
+}
+
+async function pr(orgId: string, number: number, mergedAt: Date | null, lines: number): Promise<string> {
+  const id = `pr:o/r:${number}`
+  await h.db.run(
+    `INSERT INTO artifacts (org_id, id, kind, repo, ident, source, status, created_at, completed_at,
+                            complexity, complexity_basis, producer)
+     VALUES ($1, $2, 'pr', 'o/r', $3, 'github', $4, $5, $6, $7, 'churn', 'outcomes-git')`,
+    [orgId, id, String(number), mergedAt ? 'merged' : 'open', ago(60), mergedAt, lines],
+  )
+  return id
+}
+
+const get = (who: Session, url: string) => as(h.app, who, { method: 'GET', url })
+
+beforeAll(async () => {
+  h = await createHarness()
+  owner = await signup(h.app, { email: 'owner@metrics.test', orgName: 'Metrics Co' })
+  lead = await inviteAndAccept(h.app, owner, { email: 'lead@metrics.test', role: 'team-lead' })
+  x = await inviteAndAccept(h.app, owner, { email: 'x@metrics.test', role: 'member' })
+  y = await inviteAndAccept(h.app, owner, { email: 'y@metrics.test', role: 'member' })
+  rival = await signup(h.app, { email: 'owner@rival-metrics.test', orgName: 'Rival Metrics Co' })
+  teamA = (
+    (await as(h.app, owner, { method: 'POST', url: '/api/teams', payload: { name: 'A' } })).json() as {
+      id: string
+    }
+  ).id
+  for (const who of [lead, x]) {
+    await as(h.app, owner, { method: 'POST', url: '/api/members/team', payload: { userId: who.userId, teamId: teamA } })
+  }
+  await key('k_x', x)
+  await key('k_y', y)
+  await key('k_r', rival)
+  await h.db.run(`INSERT INTO github_repos (org_id, repo_owner, repo_name) VALUES ($1, 'o', 'r'), ($2, 'o', 'r')`, [
+    owner.orgId,
+    rival.orgId,
+  ])
+  // This week: X's $30 PR (40 lines) and Y's $10 PR (900 lines) merge; Y spends $5 on an open PR.
+  // The week before: X's $50 PR (40 lines) merged.
+  const p1 = await pr(owner.orgId, 1, ago(2), 40)
+  const p2 = await pr(owner.orgId, 2, ago(3), 900)
+  const p3 = await pr(owner.orgId, 3, null, 60)
+  const p4 = await pr(owner.orgId, 4, ago(10), 40)
+  await spend(owner.orgId, 's1', 'k_x', 30, ago(4), p1)
+  await spend(owner.orgId, 's2', 'k_y', 10, ago(4), p2)
+  await spend(owner.orgId, 's3', 'k_y', 5, ago(1), p3)
+  await spend(owner.orgId, 's4', 'k_x', 50, ago(11), p4)
+  // Another organization's PR, with the same id.
+  await spend(rival.orgId, 'r1', 'k_r', 1000, ago(2), await pr(rival.orgId, 1, ago(2), 40))
+}, 120_000)
+
+afterAll(async () => {
+  await h?.close()
+})
+
+type Body = {
+  kpi: {
+    current: { count: number; costPerUnit: number | null }
+    previous: { count: number; costPerUnit: number | null } | null
+  }
+  burn: Array<{ spend: number; attributedSpend: number; shippedSpend: number }>
+  throughput: Array<{ count: number }>
+  bucket: string
+  scope: { team: string | null; userId: string | null }
+}
+const sum = (rows: Array<Record<string, number>>, k: string) => rows.reduce((n, r) => n + (r[k] ?? 0), 0)
+
+describe('cost per shipped artifact', () => {
+  it('the window and the period before it, with spend split into converted and not', async () => {
+    const res = await get(owner, '/api/metrics/cost-artifact?kind=pr&days=7')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as Body
+    expect(b.kpi.current).toMatchObject({ count: 2, costPerUnit: 20 })
+    expect(b.kpi.previous).toMatchObject({ count: 1, costPerUnit: 50 })
+    expect([sum(b.burn, 'spend'), sum(b.burn, 'attributedSpend'), sum(b.burn, 'shippedSpend')]).toEqual([45, 45, 40])
+    expect(sum(b.throughput, 'count')).toBe(2)
+    // A week is bucketed by day, as enterprise's window rule says.
+    expect(b.bucket).toBe('day')
+  })
+
+  it('All has no period before it', async () => {
+    const b = (await get(owner, '/api/metrics/cost-artifact?kind=pr&days=all')).json() as Body
+    expect(b.kpi.current).toMatchObject({ count: 3 })
+    expect(b.kpi.previous).toBeNull()
+    expect(b.bucket).toBe('month')
+  })
+
+  it('the size filter narrows the headline to PRs of those sizes', async () => {
+    const b = (await get(owner, '/api/metrics/cost-artifact?kind=pr&days=7&complexity=small')).json() as Body
+    expect(b.kpi.current).toMatchObject({ count: 1, costPerUnit: 30 })
+  })
+
+  it("a member gets their own numbers; a team lead their team's, whatever they ask for", async () => {
+    const asY = (await get(y, `/api/metrics/cost-artifact?kind=pr&days=7&team=${teamA}`)).json() as Body
+    expect(asY.scope).toEqual({ team: null, userId: y.userId })
+    expect(asY.kpi.current).toMatchObject({ count: 1, costPerUnit: 10 })
+    expect(sum(asY.burn, 'spend')).toBe(15)
+    const asLead = (await get(lead, '/api/metrics/cost-artifact?kind=pr&days=7&team=none')).json() as Body
+    expect(asLead.scope).toEqual({ team: teamA, userId: null })
+    expect(asLead.kpi.current).toMatchObject({ count: 1, costPerUnit: 30 })
+  })
+
+  it('an owner picks a team, or No team', async () => {
+    const a = (await get(owner, `/api/metrics/cost-artifact?kind=pr&days=7&team=${teamA}`)).json() as Body
+    expect(a.kpi.current).toMatchObject({ count: 1, costPerUnit: 30 })
+    const none = (await get(owner, '/api/metrics/cost-artifact?kind=pr&days=7&team=none')).json() as Body
+    expect(none.kpi.current).toMatchObject({ count: 1, costPerUnit: 10 })
+  })
+
+  it('another organization sees only its own', async () => {
+    const b = (await get(rival, '/api/metrics/cost-artifact?kind=pr&days=7')).json() as Body
+    expect(b.kpi.current).toMatchObject({ count: 1, costPerUnit: 1000 })
+  })
+
+  it('refuses a window or a kind it does not know', async () => {
+    expect((await get(owner, '/api/metrics/cost-artifact?kind=pr&days=8')).statusCode).toBe(400)
+    expect((await get(owner, '/api/metrics/cost-artifact?kind=feature&days=7')).statusCode).toBe(400)
+  })
+
+  it('lists the unconverted spend by artifact, capped with honest totals', async () => {
+    const res = await get(owner, '/api/metrics/cost-artifact/unconverted?kind=pr&days=7&limit=5')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as { rows: Array<{ id: string; spend: number }>; totalRows: number; totalSpend: number }
+    expect(b.rows.map((r) => [r.id, r.spend])).toEqual([['pr:o/r:3', 5]])
+    expect([b.totalRows, b.totalSpend]).toEqual([1, 5])
+    const asX = (await get(x, '/api/metrics/cost-artifact/unconverted?kind=pr&days=7')).json() as { rows: unknown[] }
+    expect(asX.rows).toEqual([])
+  })
+})

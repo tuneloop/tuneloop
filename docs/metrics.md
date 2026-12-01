@@ -16,8 +16,8 @@ The four metrics, in the order they are built:
 Enterprise's fifth, Session Outcome Rate, is not ported. Each of 2–4 gets its
 own section here when its turn comes.
 
-Status (2026-12-01): teams (§1–3) built. Cost per shipped artifact (§4)
-follows in a PR stacked on it.
+Status (2026-12-01): teams (§1–3) and cost per shipped artifact (§4) built,
+in two stacked PRs. Time to ship is next.
 
 ## 1. Why teams come first
 
@@ -125,6 +125,19 @@ Enterprise's `metrics/costArtifact.ts` and the routes behind it
   between levels and filtering it by type would count it twice.
 - **Unconverted spend:** the open and won't-do items that took the
   unconverted spend, with their sessions and last activity.
+
+### Where it differs from enterprise
+
+- **The spender rule** (§3), on every series: the burn and the unconverted
+  table narrow by whose sessions spent, and a dollar converts when it
+  reached a shipped artifact, whoever else worked on it; the headline and
+  the throughput count what the scope's sessions touched and paid into.
+- **Buckets are in UTC.** Enterprise buckets in the database session's time
+  zone, so a day's label could move with the server's.
+- **The throughput's axis rounds up to an even count,** so its halfway
+  gridline is a whole number.
+- **The window defaults to 30 days** (enterprise: 7), the Sessions tab's
+  default.
 
 ### Left out
 

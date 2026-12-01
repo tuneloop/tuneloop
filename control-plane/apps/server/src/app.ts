@@ -35,6 +35,7 @@ import { registerInviteRoutes } from './routes/invites'
 import { registerJiraRoutes } from './routes/jira'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
+import { registerMetricRoutes } from './routes/metrics'
 import { registerOrgRoutes } from './routes/org'
 import { registerRoutingDraftRoutes } from './routes/routing-drafts'
 import { registerSandboxRoutes } from './routes/sandbox'
@@ -135,6 +136,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerArtifactRoutes(app, { db: deps.db })
+  registerMetricRoutes(app, { db: deps.db })
   registerSandboxRoutes(app, {
     db: deps.db,
     configKey: deps.configKey ?? null,

@@ -13,6 +13,7 @@
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Artifacts } from '@/pages/Artifacts'
+import { Metrics } from '@/pages/Metrics'
 import { Gateway } from '@/pages/Gateway'
 import { GithubInstalled } from '@/pages/GithubInstalled'
 import { GithubSetup } from '@/pages/GithubSetup'
@@ -32,6 +33,8 @@ const TABS = [
   { path: '/sessions', label: 'Sessions' },
   // The PRs and tickets sessions worked on, and what each cost (docs/artifacts.md §8).
   { path: '/artifacts', label: 'Artifacts' },
+  // Cost per shipped artifact first, read one team at a time (docs/metrics.md).
+  { path: '/metrics', label: 'Metrics' },
   // Studies (docs/studies.md): a rule's candidates run over whole sessions.
   // Owners and admins only, as the server decides: a study replays everyone's
   // sessions.
@@ -145,6 +148,8 @@ export function App() {
           <Sessions />
         ) : tab === '/artifacts' ? (
           <Artifacts />
+        ) : tab === '/metrics' ? (
+          <Metrics />
         ) : tab === '/benchmarks' ? (
           <SessionReplay />
         ) : (
