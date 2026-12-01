@@ -82,8 +82,6 @@ export interface ArtifactListItem {
   parentId: string | null
   complexity: number | null
   complexityBasis: string | null
-  /** Share of the PR's changed lines a session wrote, 0..1; null when nothing measured it. */
-  aiPct: number | null
   /**
    * A PR's: the sessions linked to it. A ticket's: the sessions with blocks
    * charged anywhere in its subtree. Never sliced to a member's own.
@@ -353,7 +351,6 @@ interface ListRow {
   parentId: string | null
   complexity: number | null
   complexityBasis: string | null
-  aiPct: number | null
   sessions: number
   costUsd: number | null
   costEstimated: boolean | null
@@ -451,26 +448,11 @@ export async function artifactList(
      SELECT a.id, a.kind, a.title, a.ident, a.repo, a.status, a.source, a.details,
             a.external_id AS "externalId", a.created_at AS "createdAt", a.completed_at AS "completedAt",
             a.parent_artifact_id AS "parentId", a.complexity, a.complexity_basis AS "complexityBasis",
-            -- AI%: the PR's attribution rollup where content match has run (the
-            -- union of exclusively assigned lines, added and removed), else the
-            -- best single session's share. Only content match's: other
-            -- producers write a confidence that is not a share.
-            COALESCE(
-              MAX(CASE WHEN pa.added_total + pa.removed_total > 0
-                       THEN (pa.added_ai + pa.removed_ai)::double precision / (pa.added_total + pa.removed_total) END),
-              MAX(CASE WHEN sa.producer = 'pr-attribution' THEN sa.confidence END)
-            ) AS "aiPct",
             ${sessionsExpr} AS sessions,
             c.cost_usd AS "costUsd",
             c.estimated AS "costEstimated"
        FROM artifacts a
        LEFT JOIN session_artifacts sa ON sa.org_id = a.org_id AND sa.artifact_id = a.id
-       LEFT JOIN pull_requests pr ON pr.org_id = a.org_id AND pr.artifact_id = a.id
-       -- Only a finished attribution: content match writes the row when it
-       -- claims the PR (computed_at null) and its totals when the run succeeds.
-       LEFT JOIN pr_attributions pa ON pa.org_id = pr.org_id AND pa.repo_owner = pr.repo_owner
-                                   AND pa.repo_name = pr.repo_name AND pa.number = pr.number
-                                   AND pa.computed_at IS NOT NULL
        LEFT JOIN cost c ON c.root = a.id
        LEFT JOIN work w ON w.root = a.id
       WHERE a.org_id = $1 AND a.kind = ${p.bind(kind)} ${range} AND ${scoped} AND ${reachableRepo('a')}
@@ -497,7 +479,6 @@ export async function artifactList(
       parentId: r.parentId,
       complexity: r.complexity == null ? null : Number(r.complexity),
       complexityBasis: r.complexityBasis,
-      aiPct: r.aiPct == null ? null : Number(r.aiPct),
       sessions: Number(r.sessions),
       costUsd: Number(r.costUsd ?? 0),
       costMeasured: r.costUsd != null,
@@ -527,8 +508,6 @@ export interface SessionArtifact {
   parentArtifactId: string | null
   issuetype: string | null
   storyPoints: number | null
-  /** Content match's share of the PR, 0..1. */
-  confidence: number | null
 }
 
 /**
@@ -538,14 +517,13 @@ export interface SessionArtifact {
  *
  * Enterprise read only `session_artifacts`, since every charge it wrote also
  * wrote a link. A ticket's charges here are its PRs' and write none, so the
- * session's resolved block rows are read too, as `contributed` links; the
- * share shown is still content match's link alone. Ordered by id, the order
- * enterprise's window sort leaves them in.
+ * session's resolved block rows are read too, as `contributed` links.
+ * Ordered by id, the order enterprise's window sort leaves them in.
  */
 export async function sessionArtifacts(db: DB, orgId: string, sessionId: string): Promise<SessionArtifact[]> {
   const rows = await db.all<SessionArtifact>(
     `SELECT id, kind, title, ident, status, repo, "externalId", role, source, "artifactSource", "parentArtifactId",
-            issuetype, "storyPoints", confidence
+            issuetype, "storyPoints"
        FROM (
          SELECT a.id, a.kind, a.title, a.ident, a.status, a.repo, a.external_id AS "externalId", l.role, l.source,
                 a.source AS "artifactSource", a.parent_artifact_id AS "parentArtifactId",
@@ -554,15 +532,14 @@ export async function sessionArtifacts(db: DB, orgId: string, sessionId: string)
                 -- which would fail the whole drawer over one malformed row.
                 CASE WHEN jsonb_typeof(a.details->'story_points') = 'number'
                      THEN (a.details->>'story_points')::double precision END AS "storyPoints",
-                MAX(CASE WHEN l.producer = 'pr-attribution' THEN l.confidence END) OVER (PARTITION BY a.id) AS confidence,
                 ROW_NUMBER() OVER (PARTITION BY a.id ORDER BY
                   CASE l.role WHEN 'created' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'edited' THEN 2 ELSE 3 END,
                   CASE COALESCE(l.source, '') WHEN 'explicit' THEN 0 WHEN 'user' THEN 1 ELSE 2 END) AS rn
            FROM (
-             SELECT artifact_id, role, source, confidence, producer
+             SELECT artifact_id, role, source
                FROM session_artifacts WHERE org_id = $1 AND session_id = $2
              UNION ALL
-             SELECT artifact_id, role, source, NULL, producer
+             SELECT artifact_id, role, source
                FROM block_artifacts_resolved WHERE org_id = $1 AND session_id = $2
            ) l
            JOIN artifacts a ON a.org_id = $1 AND a.id = l.artifact_id
@@ -575,6 +552,5 @@ export async function sessionArtifacts(db: DB, orgId: string, sessionId: string)
   return rows.map((r) => ({
     ...r,
     storyPoints: r.storyPoints == null ? null : Number(r.storyPoints),
-    confidence: r.confidence == null ? null : Number(r.confidence),
   }))
 }

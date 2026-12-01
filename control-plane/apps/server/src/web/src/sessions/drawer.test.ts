@@ -98,7 +98,6 @@ describe("the Summary's PRs and tickets", () => {
     parentArtifactId: null,
     issuetype: null,
     storyPoints: null,
-    confidence: null,
     ...o,
   })
 
@@ -106,7 +105,7 @@ describe("the Summary's PRs and tickets", () => {
     const out = artifactChipsHtml([
       art({ id: 'jira:AL-5', parentArtifactId: 'jira:AL-2' }),
       art({ id: 'jira:AL-2' }),
-      art({ id: 'pr:o/r:4', repo: 'o/r', externalId: 'https://github.com/o/r/pull/4', confidence: 0.6 }),
+      art({ id: 'pr:o/r:4', repo: 'o/r', externalId: 'https://github.com/o/r/pull/4' }),
       art({ id: 'jira:AL-9', parentArtifactId: 'jira:AL-404' }),
     ])
     inOrder(out, [
@@ -117,7 +116,6 @@ describe("the Summary's PRs and tickets", () => {
       'data-id="jira:AL-9"',
     ])
     expect(out).toContain('href="https://github.com/o/r/pull/4"')
-    expect(out).toContain('60% AI')
     // A parent the session never touched isn't drawn: AL-9 is a root.
     expect(out.match(/tix-indent/g)).toHaveLength(1)
   })

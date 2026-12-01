@@ -89,14 +89,7 @@ export function artifactChipsHtml(arts: SessionArtifact[]): string {
   h += chipList(prs, 8, (p) => {
     const label =
       (p.repo ? esc(p.repo) + ' ' : '') + '#' + esc(p.ident || '') + (p.status ? ' (' + esc(p.status) + ')' : '')
-    // Content match's share of the PR, as a quiet suffix.
-    const ai =
-      p.confidence != null
-        ? '<span class="ai-note" title="This session’s exclusive share of the PR’s change"> · ' +
-          Math.round(p.confidence * 100) +
-          '% AI</span>'
-        : ''
-    return artifactChip(p, label + ai)
+    return artifactChip(p, label)
   })
   // Copies: the tree writes each one's depth.
   const tix = drawerTicketTree(

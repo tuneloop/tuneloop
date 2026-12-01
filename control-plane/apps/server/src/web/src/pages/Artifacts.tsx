@@ -388,11 +388,6 @@ function PrTable({
                     {bucket ? (
                       <Badge title={`${Number(r.complexity)} lines changed`}>{COMPLEXITY_LABELS[bucket]}</Badge>
                     ) : null}
-                    {r.aiPct != null ? (
-                      <Badge tone="primary" title="Share of this PR written by AI across all sessions">
-                        {Math.round(r.aiPct * 100)}% AI
-                      </Badge>
-                    ) : null}
                   </div>
                   {r.title ? <div className="mt-0.5 max-w-[520px] truncate text-muted-fg">{r.title}</div> : null}
                 </td>

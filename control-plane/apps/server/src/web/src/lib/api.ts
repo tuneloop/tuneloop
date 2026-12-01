@@ -819,8 +819,6 @@ export interface ArtifactRow {
   /** A PR's changed lines. */
   complexity: number | null
   complexityBasis: string | null
-  /** Share of the PR's change a session wrote, 0..1. */
-  aiPct: number | null
   sessions: number
   /** 0 when not measured. */
   costUsd: number
@@ -853,8 +851,6 @@ export interface SessionArtifact {
   parentArtifactId: string | null
   issuetype: string | null
   storyPoints: number | null
-  /** This session's share of the PR's change, 0..1. */
-  confidence: number | null
 }
 
 function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }): string {
