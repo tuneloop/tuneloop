@@ -7,7 +7,8 @@
 # or `COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml` in `.env`, so
 # every `docker compose` in this checkout uses both. The first build takes
 # about 14 minutes on an M-series Mac, most of it the router's Rust build.
-# Needs Compose 2.17 or later, for the mining image's `service:` build context.
+# Needs Compose 2.17 or later, for the `service:` build context the mining and
+# control-plane images take the router from.
 #
 # The images are named `tuneloop-*:local`, never the published names: a later
 # `docker compose up -d` without this file pulls the release, rather than
@@ -38,7 +39,14 @@ services:
 
   control-plane:
     image: tuneloop-control-plane:local
-    build: control-plane
+    build:
+      context: control-plane
+      # The `router` binary comes from the gateway's image, built above, as
+      # the mining image's does.
+      args:
+        ROUTER_IMAGE: tuneloop-router
+      additional_contexts:
+        tuneloop-router: service:gateway
     environment:
       SANDBOX_BASE_IMAGE: tuneloop-sandbox:local
 

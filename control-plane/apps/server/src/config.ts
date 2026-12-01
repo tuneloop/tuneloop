@@ -44,6 +44,13 @@ export interface ServerConfig {
    */
   configKeyHex: string | null
   /**
+   * The `router` binary (`ROUTER_BIN`, else `router` on the path), which labels
+   * sessions' turns with each organization's classifier for the idle pass
+   * (docs/artifacts.md §13). The image carries it; a control plane run without
+   * it enriches with no labels, so no review links.
+   */
+  routerBin: string
+  /**
    * The sandbox providers this deployment offers for task replay
    * (docs/session-analytics.md, E5 "Setup"), from `SANDBOX_PROVIDERS`: a comma
    * list of `kubernetes` and `docker`, none when unset. Each needs the
@@ -80,6 +87,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     publicOrigin: env.CONTROL_PLANE_ORIGIN?.replace(/\/+$/, '') || null,
     gatewayUrl: env.TUNELOOP_GATEWAY_URL?.replace(/\/+$/, '') || null,
     configKeyHex: env.TUNELOOP_CONFIG_KEY || null,
+    routerBin: env.ROUTER_BIN?.trim() || 'router',
     sandboxProviders: parseSandboxProviders(env.SANDBOX_PROVIDERS),
     defaultBaseImage: env.SANDBOX_BASE_IMAGE?.trim() || DEFAULT_BASE_IMAGE,
     cookieSecure: env.CONTROL_PLANE_COOKIE_INSECURE !== '1',

@@ -602,7 +602,6 @@ Open in step 1:
   `!` commands (`bashExecution`) and extension messages, OpenCode's synthetic
   parts, pi forks. A pi file with branches makes a document per branch, as
   enterprise splits it.
-- `model.rs` doesn't declare `turnKind`.
 
 Gateway bugs the diff found:
 
@@ -813,6 +812,20 @@ Open in step 4:
 
 - **Whole-session studies** (step 5).
 
+- **Picking by signals** (`router labels`, AL-308). An imported session's
+  turns are the ones its document declares (`session::imported`: a user
+  message with `requestId` and `turnKind`), each read as the request that
+  opened it would have carried it: its thread through the turn's last
+  message, from its last compaction, without what a rewind left, in the
+  Messages format, through the extraction captured openers go through. Each
+  is asked with the organization's classifier and recorded in
+  `classifications` alone, under its organization and session (073), since
+  the ids are the harness's. `labelled_turns` reads them back by the turn's
+  id, so `sessions` and `routes` read as they do for captured sessions.
+  Limits: a turn short of data isn't re-run (there are no continuations);
+  an import records no headers, so header signals are empty and the prompt's
+  repo is `unknown`; a transcript keeps no `@`-mention expansions.
+
 ### Step 5: whole-session studies
 
 A study of models alone, with no signals, classifier or published routing:
@@ -870,8 +883,6 @@ Open in step 5:
 Still open for studies, in order:
 
 1. **Attachments** by hash.
-2. **Picking by signals on imports:** `router labels` claims turns from
-   `requests`. The advanced path only.
 
 ### Next: a study end to end on one machine
 

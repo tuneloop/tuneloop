@@ -27,6 +27,7 @@ pub mod codex;
 mod decode;
 mod exec;
 pub mod git;
+pub mod imported;
 mod messages;
 pub mod model;
 pub mod opencode;

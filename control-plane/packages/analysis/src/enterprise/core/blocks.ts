@@ -1,7 +1,6 @@
 /**
  * Enterprise's block partition (`packages/core/src/core/blocks.ts`), ported
- * whole but for `blockSpine` and `NORMALIZE_VERSION`: the first is the LLM
- * segmenter's prompt, which is not ported, and the second versioned
+ * whole but for `NORMALIZE_VERSION`, which versioned
  * enterprise's ingest, where `seq` was written into the blob. Ours assigns
  * `seq` when a document is read (`session.ts`), and `ANALYSIS_VERSION`
  * versions everything here.
@@ -23,7 +22,7 @@
  * cross-processor store reads.
  */
 import type { Event, Session, ToolCall } from './model'
-import { isRealUserEvent } from './turns'
+import { isRealUserEvent, stripReminders } from './turns'
 // The one deliberate core → processors import. Jira boundary detection needs the
 // issue-key gate (`create_issue` is also a GitHub MCP tool), which is real
 // machinery, not a regex — so it stays in `jira-ticket.ts` beside the matchers it
@@ -285,4 +284,62 @@ export function blockMembership(session: Session, blocks: Block[]): BlockMembers
   }
 
   return { usage, tool }
+}
+
+/**
+ * How each boundary reads in the segmentation prompt. Keyed by BoundaryKind, so
+ * a new kind is a type error here rather than a silently untagged block — the
+ * model's only view of why a block ended.
+ */
+const BOUNDARY_TAGS: Record<BoundaryKind, string> = {
+  pr_create: ' · opened a PR',
+  pr_merge: ' · merged a PR',
+  pr_review: ' · reviewed a PR',
+  ticket_create: ' · created a ticket',
+  ticket_transition: ' · moved a ticket',
+  commit: ' · git commit',
+}
+
+/**
+ * A complete numbered digest of the blocks for the segmentation prompt — every
+ * block on one line: its opening user turn (truncated) + a compact action
+ * summary. NOT truncated by block count: the idx labels must map 1:1 to the
+ * model's runs, so this is the one place the digest can't elide the middle.
+ */
+export function blockSpine(session: Session, blocks: Block[]): string {
+  if (blocks.length === 0) return '(no blocks)'
+  const { tool } = blockMembership(session, blocks)
+  const toolsByBlock = new Map<number, ToolCall[]>()
+  session.toolCalls.forEach((tc, i) => {
+    const b = tool[i]
+    if (b == null) return
+    const arr = toolsByBlock.get(b) ?? []
+    arr.push(tc)
+    toolsByBlock.set(b, arr)
+  })
+  const bySeq = new Map<number, Event>()
+  for (const ev of session.events) if (!ev.isSidechain && ev.seq != null) bySeq.set(ev.seq, ev)
+
+  const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s)
+  const lines: string[] = []
+  for (const b of blocks) {
+    let opener = ''
+    for (let s = b.startSeq; s <= b.endSeq; s++) {
+      const ev = bySeq.get(s)
+      if (ev && ev.kind === 'user' && isRealUserEvent(ev)) {
+        opener = stripReminders(ev.text).replace(/\s+/g, ' ')
+        break
+      }
+    }
+    const tcs = toolsByBlock.get(b.idx) ?? []
+    const writes = tcs.filter((t) => t.action === 'file_write').length
+    const shells = tcs.filter((t) => t.action === 'shell').length
+    const acts = [writes ? `${writes} file write${writes > 1 ? 's' : ''}` : '', shells ? `${shells} shell` : '']
+      .filter(Boolean)
+      .join(', ')
+    const tag = BOUNDARY_TAGS[b.boundaryKind as BoundaryKind] ?? ''
+    const head = opener ? `user: "${clip(opener, 200)}"` : '(continued work — no new prompt)'
+    lines.push(`[${b.idx}] ${head}${acts ? ` · ${acts}` : ''}${tag}`)
+  }
+  return lines.join('\n')
 }

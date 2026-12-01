@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
+import { AnalysisPanel } from '@/components/AnalysisPanel'
 import { GithubPanel } from '@/components/GithubPanel'
 import { JiraPanel } from '@/components/JiraPanel'
 import { Members } from '@/pages/Members'
@@ -109,9 +110,10 @@ export function Settings() {
         </CardBody>
       </Card>
 
-      {/* The organization, its GitHub and Jira, then the people in it, then you. */}
+      {/* The organization, its GitHub, Jira and analysis, then the people in it, then you. */}
       {me.user.role !== 'member' ? <GithubPanel /> : null}
       {me.user.role !== 'member' ? <JiraPanel /> : null}
+      {me.user.role !== 'member' ? <AnalysisPanel /> : null}
       <Members />
 
       <Card>

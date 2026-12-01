@@ -232,7 +232,7 @@ It runs there because the ported code is TypeScript.
   - A view picks each block's PR by enterprise's ranks: content match 4,
     explicit review 3, tool-call fill 1; ties to the lower PR number. This
     is `packages/store/src/block-reconcile.ts`'s rule, written once in SQL.
-  - Enterprise's rank 2, its LLM's reviews, has no producer here.
+  - Enterprise's rank 2, its derived reviews, is the idle pass's (§13).
   - Every cost query reads through the view.
 - **Ticket keys from the session's own commits.**
   - Ported from `parseKeySightings` in `jira-ticket.ts`:
@@ -453,7 +453,8 @@ two from a settings field and from its upload hook. We have neither, so:
   - Ticket cost is then enterprise's ticket query, unchanged: the subtree's
     distinct model calls.
   - What changes when the LLM layer is ported is where those rows come from,
-    not the query.
+    not the query. Since §13, a block no PR's ticket reached can also be
+    charged to a ticket directly.
 - **A ticket named only in a session's commits** is linked to that session
   but charged nothing. Enterprise's Tickets view lists it as "not measured"
   and hides such tickets by default.
@@ -555,11 +556,10 @@ Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
 - **The rest of enterprise's ticket evidence** (`jira-ticket.ts` in full):
   - Jira MCP and `acli` creates, transitions, edits and reads;
   - the session's branch as a sighting.
-- **Enterprise's LLM layers** (`enrich-session`):
-  - ticket runs, which charge blocks to tickets with no PR;
-  - review inference from PR reads;
-  - the owner's open tickets;
-  - PR complexity, work type and autonomy.
+- **Enterprise's LLM layers** (`enrich-session`): ticket runs, review
+  inference and the owner's open tickets are §13. Its session enrichment (use
+  case, complexity, autonomy, intent, decisions, success, features) is not
+  ported: routing's signals stand in for work type and complexity.
 - **Several tickets per PR.** Every key a PR names becomes a ticket of
   that PR, and its blocks are shared among them by a rule decided then.
 - **Links added and removed by hand.**
@@ -577,3 +577,122 @@ Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
   about 18 sandbox hours. Modal's price per sandbox hour is not yet known, and
   it decides whether references for every session stay on the default
   sandbox cap.
+
+## 13. The LLM layers (AL-308)
+
+Enterprise's `enrich-session` (`packages/core/src/processors/enrich-session.ts`)
+makes one structured model call per session. Three of its layers are ported:
+ticket runs, the owner's open tickets, and review inference. Decided in the
+discussion of 2026-12-01.
+
+### What runs, and when
+
+- **Off until an admin turns it on,** under Settings → Analysis ("Turn on
+  LLM-based enrichment"), with the model it asks (`org_analysis`, migration
+  074). This is the analysis model, apart from the mining model, which stays
+  with the replay sandbox.
+  - Offered by default: the first of `claude-sonnet-5-5`, `gpt-6-luna`,
+    `deepseek-v4.1*`, `glm-5.3` and `gemini-4-neon` that the published
+    configuration serves on a credential of its own (older Sonnets and Lunas
+    aren't offered). With none of them, the admin picks one.
+  - Turning it on mints an "Analysis" key for whoever did, so its spend shows
+    on Usage apart from mining's. Turning it off revokes the key; what it
+    found stays.
+  - **Backfill:** only sessions active since it was turned on are enriched,
+    or since 30 days before with "Also backfill sessions from the last 30
+    days". Changing the model later doesn't move that.
+- **An idle pass, beside the analysis loop** (control plane), once a session
+  has been idle 30 minutes. It claims sessions as `session_enrichment` rows
+  (gateway migration 074), under a lease, as the analysis loop claims its own.
+  - Due when the session isn't synthetic, its organization has enrichment on,
+    it was last active since then (or the backfill's start), its
+    deterministic analysis is current for the same document, and this
+    document hasn't been enriched under `ENRICH_VERSION`.
+  - A resumed session keeps its earlier enrichment until it is idle again.
+  - A classifier published, or Jira connected, after a session was enriched
+    counts only for sessions enriched after that.
+- **The pass, for one session:**
+  1. its main-thread turns labelled, when it reads a PR (below);
+  2. review inference, from those labels and the session's PR reads;
+  3. the ticket call, when the session has a ticket to offer.
+- **Everything it writes is the `enrich-session` producer's,** replaced
+  whole on each pass, as the analysis loop replaces its own.
+
+### Labels: routing's signals
+
+- **A session's main-thread turns are labelled with the organization's own
+  classifier when it reads a PR review inference could link** (one it
+  didn't create, merge or explicitly review). Labels have no other reader, so
+  a session with no such read isn't labelled (`labels` = `no PR read`). The
+  whole session is labelled, since a review's later blocks carry its PR.
+- **By `router labels --keep-answers --main-thread --no-wait`,** which the
+  control plane runs as mining does. Its image carries the `router` binary.
+  - `--keep-answers`: a turn some question answered keeps its answer. An
+    organization that edits its signals isn't charged to label everything
+    again.
+  - `--no-wait`: when a study is labelling the organization, the pass comes
+    back later rather than waiting on it.
+- **Imported sessions are labelled too.** Their turns come from the document,
+  each turn's input built with the extraction captured turns use, and their
+  labels go in `classifications` under the organization and session
+  (migration 073). Studies that route by signals can now pick imported
+  sessions.
+- **No classifier, no labels.** Review inference needs them; ticket runs
+  don't.
+- **A block's labels are its opening turn's.** A block a commit or a PR
+  opened takes the labels of the last real user turn before it.
+
+### Review inference (enterprise's Layer 2)
+
+- **A PR read inside a review block becomes a `reviewed` link** (derived,
+  confidence 0.6) and is charged those blocks, at the reconcile view's rank 2.
+  - A review block is one whose `task_type` is `coding:review`, by name. An
+    organization that renamed or removed that value gets no review
+    inference.
+  - Enterprise's rule otherwise, ported exactly: the PR read first in a
+    review block is its target; later review blocks with no new read carry
+    it forward; review blocks before the first read take the first.
+  - PRs the session created, merged or explicitly reviewed are left to the
+    tool-call links.
+- **A read is what `parsePrRefs` already finds:** `gh pr view` and `diff`,
+  GitHub MCP reads, and a PR link in a tool's input or pasted by the user.
+
+### Ticket runs and the owner's open tickets
+
+- **One call to the organization's analysis model,** through the gateway on
+  its Analysis key, marked synthetic (`x-tuneloop-synthetic: analysis`), as
+  the mining service's calls are.
+  - Skipped when the session has no ticket candidates and the owner's list is
+    empty.
+- **What it reads:** enterprise's session digest (less the steering signal,
+  which only autonomy read), the block spine, the session's candidate tickets,
+  and the owner's open tickets.
+  - **Candidates:** the tickets the session's own commits and PR titles name,
+    and their parents and epics, as enterprise lists them (nested, with type,
+    status and how the session touched each).
+  - **The owner's open tickets:** enterprise's backlog pool
+    (`packages/core/src/jira/backlog.ts`): up to 10 tickets assigned to the
+    owner while the session ran, open then or resolved within a week after,
+    with their parents. The owner is matched by sign-in email. Only for an
+    organization with Jira connected.
+- **What it answers:** `ticket_runs` and `backlog_runs`, enterprise's
+  sparse block ranges per ticket. Enterprise's rules are kept word for word.
+- **What it writes:**
+  - each charged block, at confidence 0.5 for a candidate and 0.4 for an
+    owner's ticket;
+  - a session link for a charged ticket with none (an epic, an owner's
+    ticket);
+  - a row for a charged owner's ticket and its parents, through the Jira
+    poll's writer, before the charges.
+- **One ticket per block.** A block whose PR names a ticket goes to that
+  ticket (§7); a ticket run charges only the blocks no PR's ticket reached.
+  `block_artifacts_resolved` applies it.
+
+### Exit
+
+- A session that worked on a ticket and opened no PR has that ticket charged
+  with its blocks, and the Tickets view shows the cost.
+- A session whose review blocks read a PR it didn't open is linked to it as
+  `reviewed` and charges it those blocks.
+- An imported session's turns are labelled, and a study routing by signals
+  can pick it.

@@ -34,10 +34,36 @@
 //! published configuration, no classifier, or one that won't build. With no
 //! sessions it only states the question, and asks the model nothing.
 //!
+//! **Imported sessions too** (docs/local-session-import.md). A session the
+//! control plane imported from a transcript has no requests to claim, so its
+//! turns are the ones its document declares, keyed by the id it names each
+//! by (the turn's first message's), and each is read as a captured opener is
+//! and asked the same question ([`crate::classify::Worker::label_imported`]).
+//! A turn short of data stays as its opener was answered: there are no
+//! continuations to re-run it on.
+//!
 //! **One run per organization at a time** ([`Store::lock_classifier`]), from
 //! the sweep that hands back rows a previous run left `running` until its
 //! last answer is written, so the sweep never takes rows another run -- a
 //! second mining worker, or `router classify` -- is mid-flight on.
+//!
+//! **The control plane's analysis loop** runs it on one session once it has
+//! been idle for half an hour, with three flags, and reads each turn's
+//! `task_type` off `sessions`. A study runs it with none, which asks and
+//! prints what it always did.
+//!
+//! - `--main-thread`: the developer's own turns alone (captured `turn_kind`
+//!   or imported `turnKind` `user`). A subagent's is neither asked about,
+//!   re-run, nor printed.
+//! - `--keep-answers`: no turn any question already answered is asked
+//!   again, so a republished question costs nothing on turns already
+//!   labelled; a turn is printed with its latest answer under any question
+//!   ([`Answers::Any`]). `fingerprint` is still the current question's. A
+//!   turn this question answered short of data is still re-run.
+//! - `--no-wait`: when another run holds the organization's classifier,
+//!   `{"busy": reason}` and nothing labelled, rather than waiting for it
+//!   ([`Store::try_lock_classifier`]): a study's labelling can take an hour,
+//!   and the loop can come back later.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -50,10 +76,14 @@ use tuneloop_core::recheck::Recheck;
 use tuneloop_core::routing::Routing;
 use tuneloop_core::sealed::ConfigKey;
 use tuneloop_core::signal::{Labels, Method, Signals};
-use tuneloop_core::store::{ClassifyScope, Snapshot, Store};
+use tuneloop_core::store::{Answers, ClassifyScope, Snapshot, Store};
 
-use crate::classify::Pass;
+use crate::classify::{Asking, Pass};
 use crate::http;
+
+/// What `--no-wait` prints, labelling nothing, when another run holds the
+/// organization's classifier.
+const BUSY: &str = "another run is labelling this organization";
 
 /// Each session's turns, by the request that opened them, with their labels.
 type SessionLabels = BTreeMap<String, BTreeMap<String, Option<Labels>>>;
@@ -62,6 +92,8 @@ type SessionLabels = BTreeMap<String, BTreeMap<String, Option<Labels>>>;
 /// the list each draft's routing picks for it, by draft id.
 type Routes = BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<String>>>>;
 
+// Each is one of the command's own flags, passed through as they came.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     store: Arc<Store>,
     blobs: Arc<AnyBlobStore>,
@@ -69,8 +101,20 @@ pub async fn run(
     org_id: &str,
     sessions: &[String],
     drafts: &[String],
+    asking: Asking,
+    no_wait: bool,
 ) -> Result<()> {
-    let answer = label(&store, &blobs, &config_key, org_id, sessions, drafts).await?;
+    let answer = label(
+        &store,
+        &blobs,
+        &config_key,
+        org_id,
+        sessions,
+        drafts,
+        asking,
+        no_wait,
+    )
+    .await?;
     println!("{answer}");
     Ok(())
 }
@@ -142,13 +186,16 @@ fn routes(drafts: &[(String, Routing)], sessions: &SessionLabels) -> Routes {
         .collect()
 }
 
-async fn label(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn label(
     store: &Arc<Store>,
     blobs: &Arc<AnyBlobStore>,
     config_key: &ConfigKey,
     org_id: &str,
     sessions: &[String],
     drafts: &[String],
+    asking: Asking,
+    no_wait: bool,
 ) -> Result<Value> {
     let refused = |reason: &str| Ok(json!({ "refused": reason }));
     // The organization's published question, model and credential: the
@@ -191,20 +238,29 @@ async fn label(
     let mut pass = Pass::default();
     let mut labels = SessionLabels::new();
     if !sessions.is_empty() {
-        store.lock_classifier(org_id).await?;
+        if no_wait {
+            if !store.try_lock_classifier(org_id).await? {
+                return Ok(json!({ "busy": BUSY }));
+            }
+        } else {
+            store.lock_classifier(org_id).await?;
+        }
         // Rows an interrupted run left claimed, back on the queue so this one
         // can reach them.
         worker.requeue_running().await?;
+        let scope = ClassifyScope::Sessions {
+            ids: sessions,
+            main_thread: asking.main_thread,
+        };
         loop {
-            let done = worker.run_once(ClassifyScope::Sessions(sessions)).await?;
+            let done = worker.run_once(scope, asking.keep_answers).await?;
             if done.claimed == 0 {
                 break;
             }
-            pass.claimed += done.claimed;
-            pass.labelled += done.labelled;
-            pass.failed += done.failed;
-            pass.cost_usd += done.cost_usd;
+            pass.add(&done);
         }
+        // Imported sessions' turns, which have no rows to claim.
+        pass.add(&worker.label_imported(sessions, asking).await?);
 
         // Signals read from a request header: facts about the request, which
         // hold whichever question its turn is asked under.
@@ -218,19 +274,28 @@ async fn label(
         // organization's own schedule.
         if let Some((schedule, short)) = reruns(&config) {
             let done = worker
-                .recheck(sessions, &short, &schedule, &headers)
+                .recheck(sessions, &short, &schedule, &headers, asking.main_thread)
                 .await?;
-            pass.claimed += done.claimed;
-            pass.labelled += done.labelled;
-            pass.failed += done.failed;
-            pass.cost_usd += done.cost_usd;
+            pass.add(&done);
         }
         store.unlock_classifier(org_id).await?;
 
+        let answers = if asking.keep_answers {
+            Answers::Any
+        } else {
+            Answers::Under(worker.fingerprint())
+        };
         for session in sessions {
-            let turns = store
-                .turn_labels(org_id, session, worker.fingerprint(), &headers)
-                .await?;
+            let turns = match store
+                .turn_labels(org_id, session, answers, asking.main_thread, &headers)
+                .await
+            {
+                Ok(turns) => turns,
+                // An imported document that won't read declares no turns; the
+                // worker said so when it skipped it.
+                Err(tuneloop_core::store::StoreError::Document { .. }) => BTreeMap::new(),
+                Err(error) => return Err(error.into()),
+            };
             labels.insert(session.clone(), turns);
         }
     }
