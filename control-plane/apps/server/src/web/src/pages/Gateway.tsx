@@ -1,33 +1,45 @@
 /**
- * The Gateway tab: everything that is published to the gateway, and the bar
- * that publishes it.
+ * The Gateway tab: everything that is published to the gateway, the bar that
+ * publishes it, the keys that reach it, and what the traffic through it did.
  *
- * One `ConfigProvider` for all four subtabs, so the draft is loaded once and the
+ * One `ConfigProvider` for all the subtabs, so the draft is loaded once and the
  * Publish bar, the subtab dots and the page underneath read the same copy of
  * it. A subtab with unpublished changes carries a dot, so the bar's "in
  * Providers and Routing" can be followed to the place.
+ *
+ * Keys and Usage are not part of what gets published -- a minted key starts
+ * working on its own -- so the bar stays off them, where a Publish button
+ * beside Mint would read as a step minting needs.
  */
 import { PublishBar } from '@/components/PublishBar'
 import { ConfigProvider, useConfig } from '@/config-state'
 import { GATEWAY_TABS, gatewayPath, type GatewayTab } from '@/lib/gateway-route'
+import { Keys } from '@/pages/Keys'
 import { Providers } from '@/pages/Providers'
 import { Routing, Signals } from '@/pages/Routing'
+import { Usage } from '@/pages/Usage'
 import { Versions } from '@/pages/Versions'
 import { navigate } from '@/router'
 import { cn } from '@/lib/utils'
+
+const OUTSIDE_PUBLISH: ReadonlySet<GatewayTab> = new Set(['keys', 'usage'])
 
 export function Gateway({ tab }: { tab: GatewayTab }) {
   return (
     <ConfigProvider>
       <div className="flex flex-col gap-5">
         <SubtabNav tab={tab} />
-        <PublishBar />
+        {OUTSIDE_PUBLISH.has(tab) ? null : <PublishBar />}
         {tab === 'signals' ? (
           <Signals />
         ) : tab === 'routing' ? (
           <Routing />
         ) : tab === 'versions' ? (
           <Versions />
+        ) : tab === 'keys' ? (
+          <Keys />
+        ) : tab === 'usage' ? (
+          <Usage />
         ) : (
           <Providers />
         )}

@@ -625,50 +625,9 @@ export interface UsageReport {
   unpriced: UnpricedReason[]
 }
 
-export interface UsageRequest {
-  id: string
-  receivedAt: string
-  keyPrefix: string
-  model: string | null
-  routeModel: string | null
-  /** `route_reason`: why a routed request was served on what it was. */
-  routeReason: string | null
-  providerId: string
-  status: number
-  errorKind: string | null
-  clientAborted: boolean
-  stream: boolean
-  durationMs: number
-  ttftMs: number | null
-  inputTokens: number
-  outputTokens: number
-  costUsd: number | null
-  costBasis: string | null
-  costAbsent: string | null
-  harness: string | null
-  sessionId: string | null
-  taskType: string | null
-  predictedComplexity: string | null
-  /** Every label on the row, keyed by signal name. `taskType` and
-   * `predictedComplexity` are the two seeded ones, read out of this. */
-  signals: Record<string, string> | null
-}
-
-export interface RequestCursor {
-  beforeAt: string
-  beforeId: string
-}
-
 export const usage = {
   report: (window: { from: string; to: string }) =>
     api.get<UsageReport>(`/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`),
-  requests: (window: { from: string; to: string }, cursor?: RequestCursor | null) =>
-    api.get<{ requests: UsageRequest[]; nextCursor: RequestCursor | null }>(
-      `/api/usage/requests?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}` +
-        (cursor
-          ? `&beforeAt=${encodeURIComponent(cursor.beforeAt)}&beforeId=${encodeURIComponent(cursor.beforeId)}`
-          : ''),
-    ),
 }
 
 // ---- Sessions ---------------------------------------------------------------
@@ -771,7 +730,7 @@ export interface SessionQuery {
   user?: string
   /** `1`: only sessions a study can run, for the New study dialog to choose from. */
   runnable?: '1'
-  /** `1`: only sessions imported from a developer's machine, for the Import tab to start a study of. */
+  /** `1`: only sessions imported from a developer's machine, for `?new=imported` to start a study of. */
   imported?: '1'
   /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
   synthetic?: '1'
@@ -1033,7 +992,7 @@ export const analysis = {
 /** Where an organization's sandboxes run (docs/session-analytics.md, E5 "Setup"). */
 export type SandboxProvider = 'kubernetes' | 'docker' | 'modal'
 
-/** The organization's sandbox setup, as the Session Replay tab shows it. */
+/** The organization's sandbox setup, as the Benchmarks tab shows it. */
 export interface SandboxSetup {
   provider: SandboxProvider
   modalTokenId: string | null

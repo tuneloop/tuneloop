@@ -695,8 +695,9 @@ skills report. On top of it:
 The server's build bundles it to `dist/import-client/cli.js`; the server
 packs that into the tarball at startup (`import-client.ts`) and serves it at
 `/api/import/client/<file>`, public like the upload. `GET
-/api/import/client` names it for the **Import** tab, which mints a token on
-request and shows the dry run and the upload, filled in.
+/api/import/client` names it for the import dialog on Sessions ("Import
+transcripts from your machine"; the **Import** tab until 2026-12-01), which
+mints a token on request and shows the dry run and the upload, filled in.
 
 Run end to end (2026-11-16): the built server on the scratch database, the
 command from the page through `npx -y` from that URL: 24 sessions from the
@@ -865,9 +866,11 @@ the onboarding path (piece 9).
   signals", closed below, holds the entries, the current-routing baseline
   and the base routing, and says what is missing when the organization
   can't route.
-- **From the Import tab**, "New study of my imported sessions" opens New
-  study (`/session-replay?new=imported`) on the viewer's latest ten (the
-  sessions list's hidden `imported=1`), none at random.
+- **`/benchmarks?new=imported`** opens New study on the viewer's latest
+  ten (the sessions list's hidden `imported=1`), none at random. The Import
+  tab's "New study of my imported sessions" linked to it; that link went
+  when Import became a dialog on Sessions (2026-12-01), and nothing links
+  to it now.
 
 Checked in a browser against a local control plane with the fake validator:
 an organization with providers alone made a study of two models from its

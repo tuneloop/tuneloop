@@ -6,22 +6,9 @@
  * gateway's own schema says adding them produces "neither spend nor usage", so
  * they are two tiles with two labels. A single big number would be the most
  * useful-looking thing here and the only one that would be wrong.
- *
- * The rows are under the charts on purpose. The argument for aggregating a
- * fact table at read time instead of keeping a rollup is that you can always
- * check a figure against what it was computed from -- a claim that only holds
- * if the facts are actually reachable from the same screen.
  */
-import { useCallback, useEffect, useState } from 'react'
-import {
-  usage,
-  type UsageAuto,
-  type UsageLatency,
-  type UsageReport,
-  type UsageRequest,
-  type RequestCursor,
-} from '@/lib/api'
-import { Button } from '@/components/ui/button'
+import { useEffect, useState } from 'react'
+import { usage, type UsageAuto, type UsageLatency, type UsageReport } from '@/lib/api'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, Badge } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
@@ -198,8 +185,6 @@ export function Usage() {
           />
         </CardBody>
       </Card>
-
-      <RequestList days={days} />
     </div>
   )
 }
@@ -457,99 +442,6 @@ function DayChart({ report }: { report: UsageReport }) {
           <span>peak {peak}/day</span>
           <span>{days.at(-1)?.day}</span>
         </div>
-      </CardBody>
-    </Card>
-  )
-}
-
-/**
- * The rows themselves.
- *
- * Paged with the server's keyset cursor rather than an offset, because the
- * table is being appended to while somebody reads page four.
- */
-function RequestList({ days }: { days: number }) {
-  const [rows, setRows] = useState<UsageRequest[]>([])
-  const [cursor, setCursor] = useState<RequestCursor | null>(null)
-  const [busy, setBusy] = useState(false)
-
-  const load = useCallback(
-    async (next: RequestCursor | null) => {
-      setBusy(true)
-      try {
-        const page = await usage.requests(windowFor(days), next)
-        setRows((prev) => (next ? [...prev, ...page.requests] : page.requests))
-        setCursor(page.nextCursor)
-      } finally {
-        setBusy(false)
-      }
-    },
-    [days],
-  )
-
-  useEffect(() => {
-    void load(null)
-  }, [load])
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Requests</CardTitle>
-        <CardDescription>The rows the figures above are computed from. Newest first.</CardDescription>
-      </CardHeader>
-      <CardBody className="overflow-x-auto">
-        <Table
-          columns={[
-            { label: 'When' },
-            { label: 'Model' },
-            { label: 'Status' },
-            { label: 'Tokens', numeric: true },
-            { label: 'Cost', numeric: true },
-            { label: 'Duration', numeric: true },
-          ]}
-          rows={rows.map((r) => [
-            <span className="whitespace-nowrap text-xs text-muted-fg">{new Date(r.receivedAt).toLocaleString()}</span>,
-            <span className="flex flex-wrap items-center gap-1">
-              <span className="font-mono text-xs">{r.model ?? '—'}</span>
-              {r.routeReason && <Badge tone="primary">{r.routeReason}</Badge>}
-              {r.taskType && <Badge>{r.taskType}</Badge>}
-            </span>,
-            r.clientAborted ? (
-              <Badge>aborted</Badge>
-            ) : r.status >= 400 ? (
-              <Badge tone="warn">
-                {r.status} {r.errorKind ?? ''}
-              </Badge>
-            ) : (
-              String(r.status)
-            ),
-            compact(r.inputTokens + r.outputTokens),
-            r.costUsd === null ? (
-              // The whole point of the column: not "$0.00".
-              <span className="text-muted-fg" title={r.costAbsent ?? 'unrecorded'}>
-                unpriced
-              </span>
-            ) : (
-              <span title={r.costBasis ?? ''}>
-                {money(r.costUsd)}
-                {r.costBasis === 'notional' && <span className="text-muted-fg"> (plan)</span>}
-              </span>
-            ),
-            `${r.durationMs} ms`,
-          ])}
-        />
-        {rows.length === 0 && !busy && (
-          <p className="py-6 text-center text-sm text-muted-fg">
-            No requests in this window. A gateway key that has never been used leaves no rows.
-          </p>
-        )}
-        {cursor && (
-          <div className="pt-3">
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => void load(cursor)}>
-              {busy ? 'Loading…' : 'Load more'}
-            </Button>
-          </div>
-        )}
       </CardBody>
     </Card>
   )

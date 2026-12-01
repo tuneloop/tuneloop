@@ -71,7 +71,7 @@ export function SessionPage({
     }
   }, [studyId])
 
-  const trail = [{ label: 'Session Replay', go: onHome }, ...(study ? [{ label: study.label, go: onStudy }] : [])]
+  const trail = [{ label: 'Benchmarks', go: onHome }, ...(study ? [{ label: study.label, go: onStudy }] : [])]
   const s = study?.sessions.find((x) => x.sessionId === sessionId)
   if (!study || !s) {
     return (

@@ -243,15 +243,6 @@ describe('one organization cannot see another', () => {
     expect(body.byKey.map((k: any) => k.keyPrefix)).not.toContain('tl_sk_rival')
   })
 
-  it('leaves the rival out of the rows behind the figures', async () => {
-    const res = await as(h.app, owner, {
-      method: 'GET',
-      url: `/api/usage/requests?from=${WINDOW.from}&to=${WINDOW.to}&limit=200`,
-    })
-    const models = (res.json().requests as any[]).map((r) => r.model)
-    expect(models).not.toContain('rival-only-model')
-  })
-
   it('does not borrow a key name across organizations that share a prefix', async () => {
     // `requests` has no foreign key to `api_keys`, so the join is on the
     // prefix -- which is not unique across organizations. Without `org_id` in
@@ -846,50 +837,6 @@ describe('which model answered', () => {
     expect(haiku.requests).toBe(2)
     expect(haiku.routed, "one of the two was the router's choice").toBe(1)
     expect(body.byModel.map((m: any) => m.model)).not.toContain('tuneloop-auto')
-  })
-})
-
-describe('the rows behind the figures', () => {
-  it('pages without skipping or repeating a row', async () => {
-    const fresh = await signup(h.app, { email: 'owner@paging.test', orgName: 'Paging Co' })
-    for (let i = 0; i < 25; i++) {
-      await capture({ orgId: fresh.orgId, receivedAt: at(i / 10) })
-    }
-
-    const seen: string[] = []
-    let cursor = ''
-    for (let page = 0; page < 10; page++) {
-      const res = await as(h.app, fresh, {
-        method: 'GET',
-        url: `/api/usage/requests?from=${WINDOW.from}&to=${WINDOW.to}&limit=10${cursor}`,
-      })
-      const body = res.json()
-      seen.push(...body.requests.map((r: any) => r.id))
-      if (!body.nextCursor) break
-      cursor = `&beforeAt=${encodeURIComponent(body.nextCursor.beforeAt)}&beforeId=${body.nextCursor.beforeId}`
-    }
-    expect(seen).toHaveLength(25)
-    expect(new Set(seen).size, 'no row was returned twice').toBe(25)
-  })
-
-  it('refuses half a cursor', async () => {
-    const res = await as(h.app, owner, {
-      method: 'GET',
-      url: `/api/usage/requests?beforeId=req_000001`,
-    })
-    expect(res.statusCode).toBe(400)
-    expect(res.json().error).toMatch(/both/)
-  })
-
-  it('never carries the capture record', async () => {
-    // The widest column in the table, and a usage screen has no use for it.
-    const res = await as(h.app, owner, {
-      method: 'GET',
-      url: `/api/usage/requests?from=${WINDOW.from}&to=${WINDOW.to}`,
-    })
-    for (const row of res.json().requests as any[]) {
-      expect(row).not.toHaveProperty('record')
-    }
   })
 })
 
