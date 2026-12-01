@@ -1,5 +1,5 @@
 /**
- * How counts and times read, for the Session Replay pages. Apart from `parts.tsx`, which re-exports
+ * How counts and times read, for the Benchmarks pages. Apart from `parts.tsx`, which re-exports
  * them, so a module tested on its own can use them without the web's `@/` imports.
  */
 

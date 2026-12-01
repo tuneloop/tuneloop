@@ -1168,10 +1168,12 @@ Every query is scoped by organization. Making and cancelling a study need
 ### Pages
 
 - **A tab of its own:**
-  `{path: '/session-replay', label: 'Session Replay', admins: true}` in
-  `App.tsx`'s `TABS` (`/benchmarks-v2` and "Benchmarks V2" until
-  2026-11-17, when the Benchmarks tab was removed).
-- **Sub-routes by query** (`SessionReplay.tsx`): `/session-replay`
+  `{path: '/benchmarks', label: 'Benchmarks', admins: true}` in
+  `App.tsx`'s `TABS`. It was `/benchmarks-v2` and "Benchmarks V2" until
+  2026-11-17, when the old Benchmarks tab (task mining) was removed, then
+  `/session-replay` and "Session Replay" until 2026-12-01, when it took the
+  Benchmarks name; `/session-replay` links land on it.
+- **Sub-routes by query** (`SessionReplay.tsx`): `/benchmarks`
   is the list, `?study=<id>` is a study, `?study=<id>&session=<id>` one of
   its sessions, and `?study=<id>&run=<id>` one run.
 - **Built from the Benchmarks parts:**
@@ -1340,7 +1342,7 @@ Test first throughout.
 7. The session run: the replay loop claims a study run and goes session
    snapshot → layer → prep → cell. Results go to `study_runs`, and the study
    closes once its runs are final.
-8. The Benchmarks V2 tab (now Session Replay): the list, the dialog and the study page.
+8. The Benchmarks V2 tab (now Benchmarks): the list, the dialog and the study page.
 
 ## Decisions (the user's, 2026-11-09)
 
@@ -1353,7 +1355,8 @@ Test first throughout.
 - **Agent runs: one per user turn,** with generous time limits. No session
   is dropped for its length yet.
 - **The old code stays.** The Benchmarks tab and task mining are untouched.
-  (Both were removed on 2026-11-17, and this tab renamed Session Replay.)
+  (Both were removed on 2026-11-17, and this tab renamed Session Replay,
+  then Benchmarks on 2026-12-01.)
 - **A rule's candidate is one model,** not a fallback list.
 - **A study can set the default** too.
 - **A candidate stands alone (the user's, 2026-11-11, AL-240):** its entries

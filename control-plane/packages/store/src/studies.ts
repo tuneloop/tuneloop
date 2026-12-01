@@ -968,10 +968,10 @@ const CLOSED: Partial<Record<StudyStatus, string>> = {
   failed: 'A failed study can’t be added to: start a new one.',
 }
 const OLDER_VERSIONS =
-  'This study’s runs were made before Session Replay was last updated, so new configs can’t be compared with ' +
+  'This study’s runs were made before Benchmarks was last updated, so new configs can’t be compared with ' +
   'them fairly. Start a new study to try them.'
 const NO_VERSIONS =
-  'Session Replay hasn’t started since it was last updated, so it can’t tell yet whether this study’s runs are ' +
+  'Benchmarks hasn’t started since it was last updated, so it can’t tell yet whether this study’s runs are ' +
   'current. Try again in a minute.'
 
 interface Addable {

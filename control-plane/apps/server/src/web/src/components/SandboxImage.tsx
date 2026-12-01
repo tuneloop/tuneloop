@@ -1,5 +1,5 @@
 /**
- * Session Replay → Sandbox image: each repo's sandbox recipe (docs/sandbox-images.md, AL-289), under the sandbox
+ * Benchmarks → Sandbox image: each repo's sandbox recipe (docs/sandbox-images.md, AL-289), under the sandbox
  * setup. The recipe agent writes a repo's as the first step of a study that needs it: a Dockerfile for the image the
  * repo's sessions are replayed in, built from the base image, and its install script. The mining service builds
  * each version; a session snapshot runs the script and records the steps that failed.

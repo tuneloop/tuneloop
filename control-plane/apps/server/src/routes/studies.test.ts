@@ -2379,11 +2379,9 @@ describe('adding to a study (AL-286)', () => {
         const study = await done(one, ['a-1'], versions)
         const res = await addConfigs(adder, study.id, { rule })
         expect(res.statusCode).toBe(409)
-        expect(res.json().error).toMatch(/before Session Replay was last updated/)
+        expect(res.json().error).toMatch(/before Benchmarks was last updated/)
         expect((await read(adder, study.id)).json().study.configs).toHaveLength(3)
-        expect((await addOptions(adder, study.id)).json().configsRefused).toMatch(
-          /before Session Replay was last updated/,
-        )
+        expect((await addOptions(adder, study.id)).json().configsRefused).toMatch(/before Benchmarks was last updated/)
         expect((await addSessions(adder, study.id, { sessions: 1 })).statusCode).toBe(200)
       }
       // Before the mining service has said which versions it runs, it can't be told.

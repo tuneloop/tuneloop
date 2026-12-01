@@ -1,5 +1,5 @@
 /**
- * Session Replay → Sandbox: how the organization's sandboxes run, for
+ * Benchmarks → Sandbox: how the organization's sandboxes run, for
  * replaying studied sessions (docs/session-analytics.md, E5 "Setup").
  *
  * - `GET /api/sandbox`: what can be picked (the deployment's providers, then

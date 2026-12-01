@@ -866,7 +866,7 @@ the onboarding path (piece 9).
   signals", closed below, holds the entries, the current-routing baseline
   and the base routing, and says what is missing when the organization
   can't route.
-- **`/session-replay?new=imported`** opens New study on the viewer's latest
+- **`/benchmarks?new=imported`** opens New study on the viewer's latest
   ten (the sessions list's hidden `imported=1`), none at random. The Import
   tab's "New study of my imported sessions" linked to it; that link went
   when Import became a dialog on Sessions (2026-12-01), and nothing links
