@@ -26,6 +26,9 @@ export interface TicketRow {
   costUsd: number
   /** False when no block carries this ticket's cost; `costUsd` is then 0. */
   costMeasured: boolean
+  /** Under a scope, its sessions' part of the cost (docs/metrics.md §3). */
+  shareUsd?: number | null
+  shareMeasured?: boolean
   storyPoints: number | null
   createdAt: string | null
   completedAt: string | null
@@ -118,6 +121,7 @@ export function ticketVal(r: TicketRow, col: string): string | number | null {
   if (col === 'status') return statusRank(r.status)
   if (col === 'sessions') return r.sessions || 0
   if (col === 'cost') return r.costMeasured ? r.costUsd || 0 : null
+  if (col === 'share') return r.shareMeasured ? r.shareUsd || 0 : null
   if (col === 'points') return r.storyPoints
   if (col === 'created') return r.createdAt || ''
   return ''

@@ -1,0 +1,141 @@
+# Metrics: teams, and the Metrics tab
+
+The plan of record for porting enterprise's Metrics tab
+(`~/projects/tuneloop-enterprise/apps/server/src/client/kpis.ts` and
+`metrics/`), one metric at a time, and for the teams it is read through.
+Decided in the discussion of 2026-12-01. Paths below that start `packages/`
+or `apps/` are in `~/projects/tuneloop-enterprise`.
+
+The four metrics, in the order they are built:
+
+1. **Cost per shipped artifact** (this plan, §4).
+2. Time to ship.
+3. Code churn rate.
+4. AI defect rate.
+
+Enterprise's fifth, Session Outcome Rate, is not ported. Each of 2–4 gets its
+own section here when its turn comes.
+
+Status (2026-12-01): teams (§1–3) built. Cost per shipped artifact (§4)
+follows in a PR stacked on it.
+
+## 1. Why teams come first
+
+Most of these metrics don't mean much across an organization. Teams doing
+different kinds of work aren't comparable: one team's cost per merged PR says
+nothing about another's. So the Metrics tab is read per team, and teams are
+built before any metric, so that no metric is first built on the organization
+alone and reworked later.
+
+For the same reason there are **no side-by-side team comparisons**:
+enterprise's per-team rows, its team splits of the spend and throughput
+charts, and its team drill-in page are all left out. A team picker narrows
+the page to one team; within it, numbers are compared over time.
+
+## 2. What a team is
+
+- **A team is a set of people.** Each person is on at most one team at a
+  time. Enterprise's team↔repo mapping (`team_repos`) is not ported: nothing
+  here reaches a team through a repo (§3).
+- **Memberships are dated** (`team_memberships`, control-plane migration 019):
+  - a person's first assignment covers all their history, so a new team
+    starts with its members' past sessions;
+  - a later move, or leaving a team, counts from the moment it is made;
+  - a session belongs to the team its owner was on when it started. The owner
+    is the person whose key opened it (session-analytics.md §2).
+  - Enterprise looks up the owner's current team when it reads, so a move
+    rewrites both teams' past. Dated memberships keep history where it was.
+- **Sessions whose owner was on no team are "No team",** a value of the team
+  picker, so the gap between the teams and the organization is visible.
+- **Only owners and admins manage teams:** create, rename and delete them,
+  and put people on them (Settings). Deleting a team deletes its memberships,
+  so its sessions become No team.
+- **The team-lead role** (enterprise's `team-lead`, 004): a member who leads
+  their current team.
+  - A lead sees their team's metrics and artifacts, and opens their team's
+    sessions as well as their own.
+  - For everything else a lead is a member.
+  - A team lead on no team is treated as a member.
+  - Enterprise lets a lead add people to their team; here only owners and
+    admins do, since adding someone hands the lead that person's history.
+
+## 3. Whose numbers: the spender rule
+
+**One rule, everywhere: spend belongs to the team of the session that spent
+it.** An artifact (a PR or a ticket) reaches a team when one of the team's
+sessions touched it: a link of any role, a review included, or a charged
+block.
+
+Enterprise has two rules. A PR reaches a team through its repo and keeps its
+full cost there, while spend (and tickets) go by the spender. On one page
+those disagree: a review by team B of team A's PR is in A's cost per PR but
+in B's spend. Here the spender rule decides both.
+
+- **On Metrics,** an artifact counts the scope's own spend on it, and the
+  scope's denominator is the artifacts it paid into (enterprise's
+  `scopeCostPredicate` and `scopeCostPopulation`, on the team axis, with no
+  repo opt-out). Team numbers add up to the organization's, less No team's.
+- **On Artifacts,** a team filter lists what the team's sessions touched, but
+  shows each artifact's **whole cost**, with a second column for the team's
+  share. The share column is what reconciles with Metrics.
+- **Members** see the artifacts their own sessions touched, at their whole
+  cost, with "Your share" beside it. This changes artifacts.md §2, which
+  costed a member's artifacts from their sessions alone.
+- **"Sessions →"** lists the sessions the viewer can open, and below them
+  "and N other sessions" with what they spent on the artifact, so the list
+  adds up to the cost column.
+
+**Who gets which scope** (enterprise's `resolveMetricScope`):
+
+| Viewer | Default | May pick |
+|---|---|---|
+| Owner, admin | The whole organization | Any team, No team |
+| Team lead | Their team | — |
+| Member | Themselves | — |
+
+A request for anything wider is narrowed, not refused, as enterprise does.
+
+## 4. Cost per shipped artifact
+
+Enterprise's `metrics/costArtifact.ts` and the routes behind it
+(`/api/cost-artifact`, `/api/cost-artifact-unconverted`), on a new
+**Metrics** tab. Its queries are enterprise's (`costPerArtifact`,
+`costCurves`, `unconvertedDetail`, `ticketItypes` in
+`packages/store/src/store.ts`), ported with their tests, on the spender rule.
+
+### The page
+
+- **A window:** 7, 14, 30 or 90 days, or All, with each number's change
+  against the window before it. Admins land on the whole organization, with
+  the team picker beside the window.
+- **The headline tile:** cost per merged PR, or per closed Jira item, with
+  how many. Lower is better.
+- **Controls:**
+  - a PR / Ticket toggle (no feature kind: there are no features here);
+  - a size filter for PRs, enterprise's buckets of changed lines (1–10,
+    11–100, 101–500, 501–1.5k, 1.5k+). Tickets have none, since story points
+    need a scale of their own.
+- **Converted vs unconverted spend.** Per bucket, the spend that reached an
+  artifact of this kind, split into what reached one that shipped and what
+  didn't (still open, or never shipped). A note names the spend that reached
+  no artifact of this kind at all. Spend is dated when it was made. This is
+  AL-311.
+- **Throughput:** PRs merged or Jira items closed, per bucket. On tickets, a
+  Type filter narrows this panel only, since a ticket tree's money is shared
+  between levels and filtering it by type would count it twice.
+- **Unconverted spend:** the open and won't-do items that took the
+  unconverted spend, with their sessions and last activity.
+
+### Left out
+
+- Enterprise's cost treemap: the Artifacts tab lists the same rows, sortable
+  by cost.
+- The breakdown of spend by epic.
+- Every team comparison (§1), and the team drill-in page.
+- Enterprise's `reviewed` series (PRs reviewed per bucket), which no panel
+  draws and which reads an outcomes table this repo doesn't have.
+
+## 5. Decisions made while building
+
+Kept in `.claude/experiments/metrics/DECISIONS.md` in the main checkout,
+and summarized in each PR.

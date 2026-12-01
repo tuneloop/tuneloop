@@ -5,8 +5,10 @@
  * list's columns are its Session, Owner, Date and Cost (Outcomes, Complexity
  * and Work type need the analysis this app does not run yet), and its filters
  * are the time window, a search of the title and the first prompt, and --
- * for owners and admins, who see everyone's -- a person. A member sees only
- * their own sessions; the server decides that, not this page.
+ * for owners and admins, who see everyone's -- a person and a team. A team
+ * lead sees their team's sessions and their own, and may pick a teammate; a
+ * member sees only their own (docs/metrics.md §2). The server decides that,
+ * not this page.
  *
  * Sessions that aren't developer work (a replay's own, the mining model's:
  * docs/synthetic-traffic.md) are left out. `?synthetic=1`, which nothing on the
@@ -25,14 +27,19 @@
  *
  * The Artifacts page's "Sessions →" lands here filtered to one PR or ticket
  * (`artifact`, by id), over all time, as enterprise's drill-in does; the
- * filter shows as a chip, with its label, until it is cleared.
+ * filter shows as a chip, with its label, until it is cleared. Below the list,
+ * a line says how many sessions the viewer can't open worked on it, and what
+ * they spent on it, so the list adds up to the artifact's cost.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ApiError,
   members as membersApi,
+  NO_TEAM,
   sessions,
+  teams as teamsApi,
   type Member,
+  type Team,
   type SessionCursor,
   type SessionDetail,
   type SessionListItem,
@@ -44,6 +51,7 @@ import { Dialog } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
 import { WindowPicker } from '@/components/WindowPicker'
+import { isAdmin } from '@/lib/roles'
 import { useSession } from '@/session'
 import { readWin, windowRange, type TimeWindow, type Win } from '@/lib/time-window'
 import { cn } from '@/lib/utils'
@@ -56,6 +64,8 @@ interface Filters extends TimeWindow {
   q: string
   /** `me`, a user id, or empty for everyone. */
   user: string
+  /** An owner's or admin's team: an id, `NO_TEAM`, or empty for every team. */
+  team: string
   /** Sessions that aren't developer work as well. */
   synthetic: boolean
   /** The Artifacts page's drill-in: a PR's or ticket's id, or empty. */
@@ -74,6 +84,7 @@ function readFilters(): Filters {
     to: p.get('to') ?? '',
     q: p.get('q') ?? '',
     user: p.get('user') ?? '',
+    team: p.get('team') ?? '',
     synthetic: p.get('synthetic') === '1',
     artifact: p.get('artifact') ?? '',
     artifactLabel: p.get('artifactLabel') ?? '',
@@ -91,6 +102,7 @@ function urlFor(f: Filters, session: string | null, importing = false): string {
   }
   if (f.q) p.set('q', f.q)
   if (f.user) p.set('user', f.user)
+  if (f.team) p.set('team', f.team)
   if (f.synthetic) p.set('synthetic', '1')
   if (f.artifact) {
     p.set('artifact', f.artifact)
@@ -109,6 +121,7 @@ function queryFor(f: Filters): SessionQuery {
     ...windowRange(f),
     q: f.q.trim() || undefined,
     user: f.user || undefined,
+    team: f.team || undefined,
     synthetic: f.synthetic ? '1' : undefined,
     artifact_id: f.artifact || undefined,
     artifact_subtree: f.artifact && f.subtree ? '1' : undefined,
@@ -124,7 +137,9 @@ function clipLine(s: string | null | undefined, n: number): string {
 
 export function Sessions() {
   const { me } = useSession()
-  const canSeeEveryone = me?.user.role === 'owner' || me?.user.role === 'admin'
+  const canSeeEveryone = isAdmin(me?.user.role)
+  // A team lead's team: their person filter lists its people.
+  const leadsTeam = me?.user.role === 'team-lead' ? (me.user.team?.id ?? null) : null
   const [filters, setFilters] = useState<Filters>(readFilters)
   const [qInput, setQInput] = useState(filters.q)
   const [rows, setRows] = useState<SessionListItem[] | null>(null)
@@ -132,6 +147,9 @@ export function Sessions() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
   const [people, setPeople] = useState<Member[]>([])
+  const [teamList, setTeamList] = useState<Team[]>([])
+  // A drill-in's sessions the viewer can't open, and what they spent on it.
+  const [hidden, setHidden] = useState<{ sessions: number; costUsd: number } | null>(null)
   const [open, setOpen] = useState<string | null>(() => new URLSearchParams(window.location.search).get('session'))
   const [importing, setImporting] = useState(() => new URLSearchParams(window.location.search).get('import') === '1')
 
@@ -146,6 +164,7 @@ export function Sessions() {
         if (!live) return
         setRows(res.sessions)
         setCursor(res.nextCursor)
+        setHidden(res.hidden)
       })
       .catch((err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
       .finally(() => live && setLoading(false))
@@ -167,15 +186,24 @@ export function Sessions() {
       .finally(() => setLoading(false))
   }, [cursor, filters])
 
-  // Everyone in the organization, for the person filter. Only owners and
-  // admins have one: a member's list is their own.
+  // Everyone in the organization, for the person filter, and the teams. Owners
+  // and admins have both; a team lead has the person filter, over their team.
+  // A member's list is their own.
   useEffect(() => {
-    if (!canSeeEveryone) return
+    if (!canSeeEveryone && !leadsTeam) return
     membersApi
       .list()
-      .then((res) => setPeople(res.members.filter((m) => m.status === 'active')))
+      .then((res) =>
+        setPeople(res.members.filter((m) => m.status === 'active' && (canSeeEveryone || m.team?.id === leadsTeam))),
+      )
       .catch(() => setPeople([]))
-  }, [canSeeEveryone])
+    if (canSeeEveryone) {
+      teamsApi
+        .list()
+        .then((res) => setTeamList(res.teams))
+        .catch(() => setTeamList([]))
+    }
+  }, [canSeeEveryone, leadsTeam])
 
   // Search is debounced, as enterprise's is. Keyed on the typed text alone:
   // `update` is a new function every render, so listing it would restart the
@@ -244,9 +272,25 @@ export function Sessions() {
           value={qInput}
           onChange={(e) => setQInput(e.target.value)}
         />
-        {canSeeEveryone ? (
+        {canSeeEveryone && teamList.length ? (
+          <Select
+            className="w-[180px]"
+            aria-label="Team"
+            value={filters.team}
+            onChange={(e) => update({ team: e.target.value })}
+          >
+            <option value="">All teams</option>
+            {teamList.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+            <option value={NO_TEAM}>No team</option>
+          </Select>
+        ) : null}
+        {canSeeEveryone || leadsTeam ? (
           <Select className="w-[220px]" value={filters.user} onChange={(e) => update({ user: e.target.value })}>
-            <option value="">Everyone</option>
+            <option value="">{canSeeEveryone ? 'Everyone' : 'Everyone on my team'}</option>
             <option value="me">Me</option>
             {people
               .filter((p) => p.id !== me?.user.id)
@@ -286,6 +330,12 @@ export function Sessions() {
       ) : (
         <SessionTable rows={rows} me={me?.user.email ?? null} onOpen={openSession} />
       )}
+      {rows && filters.artifact && hidden && hidden.sessions > 0 && !cursor ? (
+        <p className="text-[13px] text-muted-fg">
+          And {hidden.sessions} other {hidden.sessions === 1 ? 'session' : 'sessions'} you can&apos;t open, which spent
+          ${hidden.costUsd.toFixed(2)} on {filters.artifactLabel || 'it'}.
+        </p>
+      ) : null}
       {rows && cursor ? (
         <div>
           <Button variant="outline" size="sm" onClick={more} disabled={loading}>

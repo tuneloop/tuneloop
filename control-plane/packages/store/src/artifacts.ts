@@ -21,47 +21,44 @@
  *   here sets.
  * - **A PR in a repo the installation doesn't reach is not shown**
  *   (`github_repos`): docs/artifacts.md §2 drops them.
- * - **The one scope below the organization is a member's own sessions.**
- *   Enterprise's user axis, reached through the session's key
- *   (`sessions.key_id` -> `api_keys.user_id`); there are no teams or repo
- *   filters. See `ArtifactScope`.
+ * - **Scopes below the organization are a team's sessions or a person's**
+ *   (docs/metrics.md §3): enterprise's team and user axes, both reached
+ *   through the session that spent -- its key's person (`sessions.key_id` ->
+ *   `api_keys.user_id`), and that person's team when it started
+ *   (`sessionTeamSql`). There are no repo filters. See `MetricScope`.
+ * - **The list shows whole costs.** Under a scope, each row also carries the
+ *   scope's share, which is what the headline counts (docs/metrics.md §3).
  * - **A cost is flagged estimated** when any usage row in it is an imported
  *   session's (`usage_facts.estimated`).
  */
 import type { DB } from './db'
-import { canReadAllSessions, type Viewer } from './policy'
+import type { MetricScope } from './policy'
+import { NO_TEAM, sessionTeamSql } from './teams'
 
 export type ArtifactKind = 'pr' | 'ticket'
 
-/**
- * Whose numbers: the whole organization's (owners and admins), or one
- * member's own sessions' (docs/artifacts.md §2, "Who sees what").
- *
- * Enterprise's `MetricScope` on its user axis alone. Under it, as there:
- *
- * - **reach** is the artifacts a member's sessions touched: a link, or a
- *   charged block (`artifactReach`);
- * - **cost** sums only their sessions' usage rows (`scopeCostPredicate`);
- * - **the headline's denominator** counts only the artifacts they paid into
- *   (`scopeCostPopulation`).
- *
- * One departure, the reason this is not enterprise's scope verbatim: there, a
- * PR keeps its full cost under every scope, because a PR reaches a team by
- * its repo, not by the team's sessions. A member here reaches a PR only
- * through their own sessions, so by enterprise's own rule -- cost is sliced
- * by the spender exactly when reach was granted by the spender -- a PR is
- * sliced as a ticket is, and its `repo IS NOT NULL` opt-out is not ported.
- */
-export interface ArtifactScope {
-  userId: string | null
-}
-
 /** Every artifact in the organization, at its whole cost: enterprise's `GLOBAL_SCOPE`. */
-export const ORG_SCOPE: ArtifactScope = { userId: null }
+export const ORG_SCOPE: MetricScope = { team: null, userId: null }
 
-/** The scope a viewer's numbers are computed under. */
-export function artifactScope(viewer: Viewer): ArtifactScope {
-  return canReadAllSessions(viewer) ? ORG_SCOPE : { userId: viewer.userId }
+/**
+ * Whether a scope narrows at all. Under one, enterprise's three rules apply,
+ * by the session that spent:
+ *
+ * - **reach** is the artifacts the scope's sessions touched: a link, or a
+ *   charged block (`artifactReach`);
+ * - **cost** sums only the scope's sessions' usage rows (`scopeCostPredicate`);
+ * - **the headline's denominator** counts only the artifacts the scope paid
+ *   into (`scopeCostPopulation`).
+ *
+ * One departure from enterprise, on both axes (docs/metrics.md §3): there, a
+ * PR keeps its full cost under a team, because a PR reaches a team by its
+ * repo. Here a PR reaches a team or a person only through their sessions, so
+ * by enterprise's own rule -- cost is sliced by the spender exactly when
+ * reach was granted by the spender -- a PR is sliced as a ticket is, and its
+ * `repo IS NOT NULL` opt-out is not ported.
+ */
+export function isScoped(scope: MetricScope): boolean {
+  return Boolean(scope.team || scope.userId)
 }
 
 export interface ArtifactListItem {
@@ -84,13 +81,17 @@ export interface ArtifactListItem {
   complexityBasis: string | null
   /**
    * A PR's: the sessions linked to it. A ticket's: the sessions with blocks
-   * charged anywhere in its subtree. Never sliced to a member's own.
+   * charged anywhere in its subtree. Never sliced to a scope.
    */
   sessions: number
-  /** 0 when `costMeasured` is false. */
+  /** The whole cost, from every session. 0 when `costMeasured` is false. */
   costUsd: number
   /** False when no block carries this row's cost: "not measured", which is not $0. */
   costMeasured: boolean
+  /** Under a scope, its own sessions' part of `costUsd`; null when the list isn't scoped. 0 when not measured. */
+  shareUsd: number | null
+  /** Under a scope: false when none of its sessions' blocks carry any of the cost. */
+  shareMeasured: boolean
   /** Some of the cost is an imported session's estimate. */
   costEstimated: boolean
   storyPoints: number | null
@@ -113,7 +114,7 @@ interface WindowOptions {
   from?: Date | string
   /** Completed before. */
   to?: Date | string
-  scope?: ArtifactScope
+  scope?: MetricScope
 }
 
 /** Postgres placeholders, numbered as they are bound; `$1` is always the organization. */
@@ -132,23 +133,38 @@ class Params {
 const NO_CONSTRAINT = '1=1'
 
 /**
- * "This charged block's money belongs to the scope": the block's session is
- * on the member's key. Enterprise's `spenderPredicate`, user axis.
+ * "This session is in the scope", over a `sessions` row `s` and its LEFT
+ * JOINed `api_keys` row `k`: its person is the scope's, and its person's team
+ * when it started is the scope's team (or none, for `NO_TEAM`). Null when the
+ * scope narrows nothing. A session with no key has no person and no team.
  */
-function spenderPredicate(scope: ArtifactScope, blockAlias: string, p: Params): string | null {
-  if (!scope.userId) return null
+function sessionInScope(scope: MetricScope, s: string, k: string, p: Params): string | null {
+  const conds: string[] = []
+  if (scope.userId) conds.push(`${k}.user_id = ${p.bind(scope.userId)}`)
+  if (scope.team === NO_TEAM) conds.push(`${sessionTeamSql(s)} IS NULL`)
+  else if (scope.team) conds.push(`${sessionTeamSql(s)} = ${p.bind(scope.team)}`)
+  return conds.length ? conds.join(' AND ') : null
+}
+
+/**
+ * "This charged block's money belongs to the scope": the block's session is
+ * in it. Enterprise's `spenderPredicate`, on its team and user axes.
+ */
+function spenderPredicate(scope: MetricScope, blockAlias: string, p: Params): string | null {
+  const cond = sessionInScope(scope, 'cus', 'cuk', p)
+  if (!cond) return null
   return `EXISTS (SELECT 1 FROM sessions cus
-                    JOIN api_keys cuk ON cuk.org_id = cus.org_id AND cuk.id = cus.key_id
+                    LEFT JOIN api_keys cuk ON cuk.org_id = cus.org_id AND cuk.id = cus.key_id
                    WHERE cus.org_id = ${blockAlias}.org_id AND cus.session_id = ${blockAlias}.session_id
-                     AND cuk.user_id = ${p.bind(scope.userId)})`
+                     AND ${cond})`
 }
 
 /**
  * The scope condition on a cost chain: which charged blocks' money a scope
  * counts (metric-scope.ts `scopeCostPredicate`). Unconditional here, where
- * enterprise exempts repo-bearing rows: see `ArtifactScope`.
+ * enterprise exempts repo-bearing rows: see `isScoped`.
  */
-function scopeCostPredicate(scope: ArtifactScope, p: Params, blockAlias = 'ba'): string {
+function scopeCostPredicate(scope: MetricScope, p: Params, blockAlias = 'ba'): string {
   return spenderPredicate(scope, blockAlias, p) ?? NO_CONSTRAINT
 }
 
@@ -157,7 +173,7 @@ function scopeCostPredicate(scope: ArtifactScope, p: Params, blockAlias = 'ba'):
  * (metric-scope.ts `scopeCostPopulation`), without the repo opt-out, as
  * `scopeCostPredicate`.
  */
-function scopeCostPopulation(scope: ArtifactScope, p: Params, artifactAlias = 'a'): string {
+function scopeCostPopulation(scope: MetricScope, p: Params, artifactAlias = 'a'): string {
   const spender = spenderPredicate(scope, 'bap', p)
   if (!spender) return NO_CONSTRAINT
   return `EXISTS (SELECT 1 FROM block_artifacts_resolved bap
@@ -166,39 +182,38 @@ function scopeCostPopulation(scope: ArtifactScope, p: Params, artifactAlias = 'a
 
 /**
  * Which artifact rows a scope sees: enterprise's `scopePredicate().artifact`
- * on its user axis ("contributed-to": a session of theirs acted on it), with
+ * on its team and user axes ("contributed-to": a session of theirs acted on it), with
  * the charge arm back. Enterprise dropped that arm once every charge also
  * wrote a link; here a ticket's charges come from its PRs through the view
- * and write none, so a member's money on a ticket is reached only this way.
+ * and write none, so a scope's money on a ticket is reached only this way.
  */
 function artifactReach(
-  scope: ArtifactScope,
+  scope: MetricScope,
   p: Params,
   artifactAlias = 'a',
   resolved = 'block_artifacts_resolved',
 ): string {
-  if (!scope.userId) return NO_CONSTRAINT
-  const user = p.bind(scope.userId)
-  const mine = (alias: string) =>
+  if (!isScoped(scope)) return NO_CONSTRAINT
+  const theirs = (alias: string) =>
     `JOIN sessions su ON su.org_id = ${alias}.org_id AND su.session_id = ${alias}.session_id
-     JOIN api_keys ku ON ku.org_id = su.org_id AND ku.id = su.key_id`
-  return `(EXISTS (SELECT 1 FROM session_artifacts sau ${mine('sau')}
+     LEFT JOIN api_keys ku ON ku.org_id = su.org_id AND ku.id = su.key_id`
+  return `(EXISTS (SELECT 1 FROM session_artifacts sau ${theirs('sau')}
                     WHERE sau.org_id = ${artifactAlias}.org_id AND sau.artifact_id = ${artifactAlias}.id
-                      AND ku.user_id = ${user})
-           OR EXISTS (SELECT 1 FROM ${resolved} bau ${mine('bau')}
+                      AND ${sessionInScope(scope, 'su', 'ku', p)})
+           OR EXISTS (SELECT 1 FROM ${resolved} bau ${theirs('bau')}
                        WHERE bau.org_id = ${artifactAlias}.org_id AND bau.artifact_id = ${artifactAlias}.id
-                         AND ku.user_id = ${user}))`
+                         AND ${sessionInScope(scope, 'su', 'ku', p)}))`
 }
 
 /**
  * `artifactReach`, widened by one arm: an artifact is also in reach when the
  * scope reaches something in its subtree (metric-scope.ts
- * `withSubtreeReach`). Nothing acts on an epic, so without this a member's
- * stories would list with no epic above them. It widens which rows the
+ * `withSubtreeReach`). Nothing acts on an epic, so without this a team's or
+ * a member's stories would list with no epic above them. It widens which rows the
  * ticket tree lists; it moves no money and no count, so the headline keeps
  * `artifactReach`.
  */
-function withSubtreeReach(scope: ArtifactScope, p: Params, artifactAlias: string, resolved?: string): string {
+function withSubtreeReach(scope: MetricScope, p: Params, artifactAlias: string, resolved?: string): string {
   const own = artifactReach(scope, p, artifactAlias, resolved)
   if (own === NO_CONSTRAINT) return own
   const inner = artifactReach(scope, p, 'd', resolved)
@@ -302,7 +317,7 @@ export async function costPerArtifact(
   const range2 = (p: Params) =>
     `${completionWindow(opts, p)} AND ${artifactReach(scope, p)} ${contributed} AND ${reachableRepo('a')}`
 
-  // The denominator is sliced too: a ticket another member paid for entirely
+  // The denominator is sliced too: a ticket another scope paid for entirely
   // may be visible to you, and counting it while its cost contributes nothing
   // would understate your cost per unit, and improve it whenever visibility
   // widened -- a cost number moving for a non-cost reason.
@@ -354,6 +369,7 @@ interface ListRow {
   sessions: number
   costUsd: number | null
   costEstimated: boolean | null
+  shareUsd: number | null
 }
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
@@ -367,6 +383,11 @@ const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
  * session, so a session that also did other work is not charged whole. A
  * session spanning several PRs is counted in each, so the column can exceed
  * total spend.
+ *
+ * Under a scope (a team, a person), the rows are what the scope's sessions
+ * touched, each still at its whole cost, and `shareUsd` is the scope's own
+ * part of it: enterprise slices the cost column itself, which here is the
+ * share column (docs/metrics.md §3).
  *
  * The window, when there is one, keeps only artifacts completed in it, the
  * headline's basis; the cost stays all-time. With none, every row is listed,
@@ -418,21 +439,28 @@ export async function artifactList(
   } else {
     ctes.push(`charged AS (SELECT r.org_id, r.artifact_id AS root, r.session_id, r.block_idx FROM res r)`)
   }
-  // Whose money the cost column sums. Under a scope that paid nothing into a
-  // listed row, the SUM is over no rows, NULL, "not measured": the row stays
-  // listed and reports no spend of yours, rather than vanishing or claiming $0.
-  // Not coalesced: that NULL is what tells "measured as zero" from "never
-  // measured". DISTINCT, so a usage row two blocks of a subtree reach counts once.
-  ctes.push(`cost AS (
+  // The cost column is the whole cost, from every session (docs/metrics.md
+  // §3). NULL when no block carries any of it, "not measured": not coalesced,
+  // since that NULL is what tells "measured as zero" from "never measured".
+  // DISTINCT, so a usage row two blocks of a subtree reach counts once.
+  const costOf = (name: string, where: string) =>
+    `${name} AS (
        SELECT d.root, SUM(d.cost_usd) AS cost_usd, bool_or(d.estimated) AS estimated
          FROM (SELECT DISTINCT ch.root, u.session_id, u.idx, u.cost_usd, u.estimated
                  FROM charged ch
                  JOIN block_usage bu ON bu.org_id = ch.org_id AND bu.session_id = ch.session_id
                                     AND bu.block_idx = ch.block_idx
                  JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
-                WHERE ${scopeCostPredicate(scope, p, 'ch')}) d
+                WHERE ${where}) d
         GROUP BY d.root
-     )`)
+     )`
+  ctes.push(costOf('cost', NO_CONSTRAINT))
+  // Under a scope, the share column: whose money the headline counts. Under a
+  // scope that paid nothing into a listed row, NULL, "not measured": the row
+  // stays listed and reports no spend of theirs, rather than vanishing or
+  // claiming $0 (enterprise's sliced cost column).
+  const scoped = isScoped(scope)
+  if (scoped) ctes.push(costOf('share', scopeCostPredicate(scope, p, 'ch')))
   ctes.push(`work AS (SELECT root, COUNT(DISTINCT session_id) AS sessions FROM charged GROUP BY root)`)
   const ancestorHaving = ticketTree ? `OR a.id IN (SELECT id FROM tree_parents)` : ''
   // A ticket's sessions are its subtree's charged sessions; a PR's, its links.
@@ -441,7 +469,7 @@ export async function artifactList(
   // from different writers, so "charged but not linked" is reachable (a
   // ticket's charges always are), and absent is worse than present.
   const workHaving = ticketTree ? `OR w.sessions IS NOT NULL` : ''
-  const scoped = ticketTree ? withSubtreeReach(scope, p, 'a', 'res') : artifactReach(scope, p, 'a', 'res')
+  const reach = ticketTree ? withSubtreeReach(scope, p, 'a', 'res') : artifactReach(scope, p, 'a', 'res')
   const range = completionWindow(opts, p)
   const rows = await db.all<ListRow>(
     `WITH RECURSIVE ${ctes.join(',\n     ')}
@@ -450,15 +478,17 @@ export async function artifactList(
             a.parent_artifact_id AS "parentId", a.complexity, a.complexity_basis AS "complexityBasis",
             ${sessionsExpr} AS sessions,
             c.cost_usd AS "costUsd",
-            c.estimated AS "costEstimated"
+            c.estimated AS "costEstimated",
+            ${scoped ? 'sh.cost_usd' : 'NULL::double precision'} AS "shareUsd"
        FROM artifacts a
        LEFT JOIN session_artifacts sa ON sa.org_id = a.org_id AND sa.artifact_id = a.id
        LEFT JOIN cost c ON c.root = a.id
+       ${scoped ? 'LEFT JOIN share sh ON sh.root = a.id' : ''}
        LEFT JOIN work w ON w.root = a.id
-      WHERE a.org_id = $1 AND a.kind = ${p.bind(kind)} ${range} AND ${scoped} AND ${reachableRepo('a')}
+      WHERE a.org_id = $1 AND a.kind = ${p.bind(kind)} ${range} AND ${reach} AND ${reachableRepo('a')}
       -- The primary key, so every other a.* column is functionally dependent;
-      -- cost and work have one row per artifact.
-      GROUP BY a.org_id, a.id, c.cost_usd, c.estimated, w.sessions
+      -- cost, share and work have one row per artifact.
+      GROUP BY a.org_id, a.id, c.cost_usd, c.estimated, ${scoped ? 'sh.cost_usd,' : ''} w.sessions
      HAVING (COUNT(DISTINCT sa.session_id) > 0 OR COALESCE(a.source, '') = 'user' ${ancestorHaving} ${workHaving})
       ORDER BY COALESCE(a.created_at, a.completed_at) DESC NULLS LAST, "costUsd" DESC NULLS LAST, a.id`,
     p.values,
@@ -483,6 +513,8 @@ export async function artifactList(
       costUsd: Number(r.costUsd ?? 0),
       costMeasured: r.costUsd != null,
       costEstimated: r.costEstimated === true,
+      shareUsd: scoped ? Number(r.shareUsd ?? 0) : null,
+      shareMeasured: scoped && r.shareUsd != null,
       storyPoints: typeof details.story_points === 'number' ? details.story_points : null,
       issueType: typeof details.issuetype === 'string' && details.issuetype ? details.issuetype : null,
       parentKey: typeof details.parent_key === 'string' && details.parent_key ? details.parent_key : null,

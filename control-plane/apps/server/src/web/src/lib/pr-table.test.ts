@@ -4,7 +4,7 @@
  * `renderPrTable`'s filter) and core.ts (`complexityLabel`).
  */
 import { describe, expect, it } from 'vitest'
-import { complexityBucket, defaultDir, prMatches, prSort, type PrRow } from './pr-table'
+import { complexityBucket, defaultDir, prMatches, prSort, withShareColumn, type PrRow } from './pr-table'
 
 const row = (o: Partial<PrRow> = {}): PrRow => ({
   id: 'pr:o/r:1',
@@ -93,5 +93,40 @@ describe('complexityBucket', () => {
       'large',
       'xl',
     ])
+  })
+})
+
+describe('the share column (docs/metrics.md §3)', () => {
+  const row = (id: string, shareUsd: number | null, shareMeasured: boolean) =>
+    ({
+      id,
+      ident: id,
+      title: null,
+      repo: null,
+      status: 'merged',
+      externalId: null,
+      sessions: 1,
+      costUsd: 10,
+      costMeasured: true,
+      shareUsd,
+      shareMeasured,
+      createdAt: null,
+      completedAt: null,
+    }) satisfies PrRow
+
+  it('sits after Cost only when the list is scoped', () => {
+    const cols: Array<[string, string, number]> = [
+      ['pr', 'Pull request', 0],
+      ['cost', 'Cost', 1],
+      ['created', 'Created', 1],
+    ]
+    expect(withShareColumn(cols, null)).toBe(cols)
+    expect(withShareColumn(cols, "Team's share").map((c) => c[0])).toEqual(['pr', 'cost', 'share', 'created'])
+  })
+
+  it("sorts by the scope's share, a share not measured last either way", () => {
+    const rows = [row('a', 3, true), row('b', 0, false), row('c', 7, true)]
+    expect(prSort([...rows], 'share', 'desc').map((r) => r.id)).toEqual(['c', 'a', 'b'])
+    expect(prSort([...rows], 'share', 'asc').map((r) => r.id)).toEqual(['a', 'c', 'b'])
   })
 })

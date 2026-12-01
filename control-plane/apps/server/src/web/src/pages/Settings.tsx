@@ -18,6 +18,8 @@ import { Alert, Badge, Field } from '@/components/ui/misc'
 import { AnalysisPanel } from '@/components/AnalysisPanel'
 import { GithubPanel } from '@/components/GithubPanel'
 import { JiraPanel } from '@/components/JiraPanel'
+import { TeamsPanel } from '@/components/TeamsPanel'
+import { isAdmin } from '@/lib/roles'
 import { Members } from '@/pages/Members'
 import { useSession } from '@/session'
 
@@ -26,6 +28,8 @@ export function Settings() {
   const [error, setError] = useState<Error | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  // Bumped when the Teams card changes a team, so the member list's pickers follow.
+  const [teamsVersion, setTeamsVersion] = useState(0)
 
   if (!me?.org) return null
   const isOwner = me.user.role === 'owner'
@@ -111,10 +115,11 @@ export function Settings() {
       </Card>
 
       {/* The organization, its GitHub, Jira and analysis, then the people in it, then you. */}
-      {me.user.role !== 'member' ? <GithubPanel /> : null}
-      {me.user.role !== 'member' ? <JiraPanel /> : null}
-      {me.user.role !== 'member' ? <AnalysisPanel /> : null}
-      <Members />
+      {isAdmin(me.user.role) ? <GithubPanel /> : null}
+      {isAdmin(me.user.role) ? <JiraPanel /> : null}
+      {isAdmin(me.user.role) ? <AnalysisPanel /> : null}
+      {isAdmin(me.user.role) ? <TeamsPanel onChange={() => setTeamsVersion((n) => n + 1)} /> : null}
+      <Members teamsVersion={teamsVersion} />
 
       <Card>
         <CardHeader>

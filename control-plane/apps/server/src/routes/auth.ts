@@ -21,6 +21,7 @@ import { z } from 'zod'
 import {
   createAuthSession,
   createOrgWithOwner,
+  currentTeamOf,
   deleteAuthSession,
   EmailTakenError,
   findOrg,
@@ -119,7 +120,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
       const sid = await createAuthSession(deps.db, created.userId)
       setSessionCookie(reply, sid, deps.cookieSecure)
       return reply.code(201).send({
-        user: { id: created.userId, email: body.email, name: body.name, role: 'owner' },
+        user: { id: created.userId, email: body.email, name: body.name, role: 'owner', team: null },
         org: { id: created.orgId, name: body.orgName, slug: created.slug },
       })
     } catch (err) {
@@ -156,7 +157,13 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     const sid = await createAuthSession(deps.db, auth.id)
     setSessionCookie(reply, sid, deps.cookieSecure)
     return reply.send({
-      user: { id: auth.id, email: auth.email, name: auth.name, role: auth.role },
+      user: {
+        id: auth.id,
+        email: auth.email,
+        name: auth.name,
+        role: auth.role,
+        team: await currentTeamOf(deps.db, auth.orgId, auth.id),
+      },
     })
   })
 
@@ -176,9 +183,13 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
   app.get('/api/auth/me', async (request, reply) => {
     if (!request.viewer) return reply.code(401).send({ error: 'not authenticated' })
     const viewer = viewerOf(request)
-    const org = await findOrg(deps.db, viewer.orgId)
+    const [org, team] = await Promise.all([
+      findOrg(deps.db, viewer.orgId),
+      // The team they are on now, for the pages a team lead sees it on (docs/metrics.md §2).
+      currentTeamOf(deps.db, viewer.orgId, viewer.id),
+    ])
     return reply.send({
-      user: { id: viewer.id, email: viewer.email, name: viewer.name, role: viewer.role },
+      user: { id: viewer.id, email: viewer.email, name: viewer.name, role: viewer.role, team },
       org: org
         ? {
             id: org.id,

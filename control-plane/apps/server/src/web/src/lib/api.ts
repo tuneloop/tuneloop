@@ -69,10 +69,17 @@ export const api = {
   del: <T>(path: string) => request<T>('DELETE', path),
 }
 
-export type OrgRole = 'owner' | 'admin' | 'member'
+/** `team-lead`: a member who also sees their team's sessions and numbers (docs/metrics.md §2). */
+export type OrgRole = 'owner' | 'admin' | 'team-lead' | 'member'
+
+/** A team, as a member's or the viewer's current one. */
+export interface TeamRef {
+  id: string
+  name: string
+}
 
 export interface Me {
-  user: { id: string; email: string; name: string | null; role: OrgRole }
+  user: { id: string; email: string; name: string | null; role: OrgRole; team: TeamRef | null }
   org: {
     id: string
     name: string
@@ -91,6 +98,8 @@ export interface Member {
   createdAt: string
   activatedAt: string | null
   inviteExpiresAt: string | null
+  /** The team they are on now. */
+  team: TeamRef | null
 }
 
 export const auth = {
@@ -112,6 +121,35 @@ export const members = {
   revoke: (userId: string) => api.post<{ ok: true }>('/api/members/invite/revoke', { userId }),
   setRole: (userId: string, role: OrgRole) => api.post<{ ok: true }>('/api/members/role', { userId, role }),
   remove: (userId: string) => api.post<{ ok: true }>('/api/members/remove', { userId }),
+  /** Put them on a team, or none, from now (docs/metrics.md §2). */
+  setTeam: (userId: string, teamId: string | null) => api.post<{ ok: true }>('/api/members/team', { userId, teamId }),
+}
+
+// ---- Teams --------------------------------------------------------------------
+
+export interface Team extends TeamRef {
+  createdAt: string
+  /** People on it now. */
+  members: number
+}
+
+/** The team picker's value for sessions whose owner was on no team. */
+export const NO_TEAM = 'none'
+
+export const teams = {
+  list: () => api.get<{ teams: Team[] }>('/api/teams'),
+  create: (name: string) => api.post<{ id: string }>('/api/teams', { name }),
+  rename: (teamId: string, name: string) => api.post<{ ok: true }>('/api/teams/rename', { teamId, name }),
+  remove: (teamId: string) => api.post<{ ok: true }>('/api/teams/delete', { teamId }),
+}
+
+/**
+ * Whose numbers a page shows (docs/metrics.md §3): a team (an id or
+ * `NO_TEAM`), a person, or neither for the whole organization.
+ */
+export interface MetricScope {
+  team: string | null
+  userId: string | null
 }
 
 // ---- gateway keys -------------------------------------------------------
@@ -734,6 +772,8 @@ export interface SessionQuery {
   imported?: '1'
   /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
   synthetic?: '1'
+  /** A team id, or `none`: owners and admins only. */
+  team?: string
   /** The Artifacts page's drill-in: the sessions with work charged to this PR or ticket, by its id. */
   artifact_id?: string
   /** `1`: with `artifact_id`, to it or anything under it in the ticket tree. */
@@ -748,7 +788,12 @@ export const sessions = {
       params.set('beforeAt', cursor.beforeAt)
       params.set('beforeId', cursor.beforeId)
     }
-    return api.get<{ sessions: SessionListItem[]; nextCursor: SessionCursor | null }>(`/api/sessions?${params}`)
+    return api.get<{
+      sessions: SessionListItem[]
+      nextCursor: SessionCursor | null
+      /** A drill-in by someone who can't open every session: the others on it, and what they spent on it. */
+      hidden: { sessions: number; costUsd: number } | null
+    }>(`/api/sessions?${params}`)
   },
   get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
@@ -779,9 +824,12 @@ export interface ArtifactRow {
   complexity: number | null
   complexityBasis: string | null
   sessions: number
-  /** 0 when not measured. */
+  /** The whole cost, from every session. 0 when not measured. */
   costUsd: number
   costMeasured: boolean
+  /** Under a scope (a team, or a member's own), its sessions' part of the cost; null when not scoped. */
+  shareUsd: number | null
+  shareMeasured: boolean
   /** Some of the cost is an imported session's estimate. */
   costEstimated: boolean
   storyPoints: number | null
@@ -812,18 +860,22 @@ export interface SessionArtifact {
   storyPoints: number | null
 }
 
-function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }): string {
+function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }, team?: string): string {
   const params = new URLSearchParams({ kind })
   if (window.from) params.set('from', window.from)
   if (window.to) params.set('to', window.to)
+  if (team) params.set('team', team)
   return params.toString()
 }
 
 export const artifacts = {
-  list: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
-    api.get<{ artifacts: ArtifactRow[]; githubConnected: boolean }>(`/api/artifacts?${artifactQuery(kind, window)}`),
-  summary: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
-    api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window)}`),
+  /** `team`: an owner's or admin's pick; anyone else's scope is their own, and `scope` says what was applied. */
+  list: (kind: ArtifactKind, window: { from?: string; to?: string }, team?: string) =>
+    api.get<{ artifacts: ArtifactRow[]; githubConnected: boolean; scope: MetricScope }>(
+      `/api/artifacts?${artifactQuery(kind, window, team)}`,
+    ),
+  summary: (kind: ArtifactKind, window: { from?: string; to?: string }, team?: string) =>
+    api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window, team)}`),
 }
 
 // ---- Replay -----------------------------------------------------------------

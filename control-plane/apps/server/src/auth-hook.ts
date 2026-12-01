@@ -16,7 +16,7 @@
  * file, which is a line in a diff.
  */
 import type { FastifyInstance } from 'fastify'
-import { findValidAuthSession, type PgHandle, type SessionUser } from '@tuneloop/cp-store'
+import { findValidAuthSession, type PgHandle, type SessionUser, type Viewer } from '@tuneloop/cp-store'
 import { checkCsrf } from './csrf'
 import { SESSION_COOKIE } from './routes/session-cookie'
 
@@ -128,4 +128,10 @@ export function registerGuards(app: FastifyInstance, deps: GuardDeps): void {
 export function viewerOf(request: { viewer: SessionUser | null }): SessionUser {
   if (!request.viewer) throw new Error('viewerOf on an unauthenticated request')
   return request.viewer
+}
+
+/** The viewer as the policy module wants it, with the team they are on now. */
+export function policyViewerOf(request: { viewer: SessionUser | null }): Viewer {
+  const v = viewerOf(request)
+  return { userId: v.id, orgId: v.orgId, role: v.role, teamId: v.teamId }
 }

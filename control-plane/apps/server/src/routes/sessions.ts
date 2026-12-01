@@ -1,29 +1,37 @@
 /**
  * The Sessions tab: an organization's sessions, and one session's transcript.
  *
- * Who sees what is `canReadAllSessions`: owners and admins every session in
- * the organization, a member only the sessions run on their own keys. A
- * session the viewer may not open is a 404, exactly as one that does not
- * exist, so a member cannot learn which sessions a colleague has by trying
- * ids -- the member and key routes answer the same way.
+ * Who sees what is `canOpenSession`: owners and admins every session in the
+ * organization, a team lead their team's and their own (docs/metrics.md §2),
+ * a member only the sessions run on their own keys. A session the viewer may
+ * not open is a 404, exactly as one that does not exist, so a member cannot
+ * learn which sessions a colleague has by trying ids -- the member and key
+ * routes answer the same way.
  *
  * The Artifacts tab's "Sessions →" is this list filtered to one artifact
  * (`artifact_id`), inside the same visibility: a member drilling into a PR
- * sees only their own sessions on it.
+ * sees only their own sessions on it, and `hidden` says how many others
+ * worked on it and what they spent on it, so the two add up to its cost.
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import {
+  artifactSessionsHidden,
+  canOpenSession,
   canReadAllSessions,
   fileChanges,
+  isTeamLead,
   listSessions,
   loadSession,
   sessionArtifacts,
+  sessionTeamId,
+  teamMemberIds,
   viewOf,
   type DB,
+  type SessionVisibility,
   type Viewer,
 } from '@tuneloop/cp-store'
-import { viewerOf } from '../auth-hook'
+import { policyViewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 
 export interface SessionDeps {
@@ -42,6 +50,8 @@ const listSchema = z
     q: z.string().trim().max(200).optional(),
     /** `me`, or a user id. */
     user: z.string().max(128).optional(),
+    /** A team id, or `none`: owners and admins only. */
+    team: z.string().min(1).max(64).optional(),
     /** `1`: only sessions a study can run, for the New study dialog to choose from. */
     runnable: z.enum(['0', '1']).optional(),
     /** `1`: only sessions imported from a developer's machine, for the Import tab to start a study of. */
@@ -71,6 +81,7 @@ const listSchema = z
       to: q.to ? new Date(q.to) : undefined,
       q: q.q || undefined,
       user: q.user,
+      team: q.team,
       runnable: q.runnable === '1',
       imported: q.imported === '1',
       synthetic: q.synthetic === '1',
@@ -82,17 +93,23 @@ const listSchema = z
   })
 
 export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): void {
-  function policyViewer(request: Parameters<typeof viewerOf>[0]): Viewer {
-    const v = viewerOf(request)
-    return { userId: v.id, orgId: v.orgId, role: v.role }
-  }
+  const policyViewer = policyViewerOf
 
   /** The session, if this viewer may open it. */
   async function openable(viewer: Viewer, id: string) {
     const loaded = await loadSession(deps.db, viewer.orgId, id)
     if (!loaded) return null
-    if (canReadAllSessions(viewer) || loaded.summary.owner?.id === viewer.userId) return loaded
-    return null
+    const ownerId = loaded.summary.owner?.id ?? null
+    // Its team only matters to a team lead, so only theirs asks.
+    const teamId =
+      isTeamLead(viewer) && ownerId !== viewer.userId ? await sessionTeamId(deps.db, viewer.orgId, id) : null
+    return canOpenSession(viewer, { ownerId, teamId }) ? loaded : null
+  }
+
+  /** Whose sessions a viewer below admin may open; null for one who opens every session. */
+  function visibilityOf(viewer: Viewer): SessionVisibility | null {
+    if (canReadAllSessions(viewer)) return null
+    return { userId: viewer.userId, teamId: isTeamLead(viewer) ? viewer.teamId! : null }
   }
 
   app.get('/api/sessions', async (request, reply) => {
@@ -100,17 +117,21 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
     if (!query) return
     const viewer = policyViewer(request)
     const asked = query.user === 'me' ? viewer.userId : query.user
-    // A member's list is their own; asking for anyone else's is refused rather
-    // than quietly answered with their own.
-    if (!canReadAllSessions(viewer) && asked !== undefined && asked !== viewer.userId) {
-      return reply.code(403).send({ error: 'not permitted' })
+    const visible = visibilityOf(viewer)
+    // A member's list is their own, and a team lead's their team's; asking for
+    // anyone else's is refused rather than quietly answered with their own.
+    if (visible && asked !== undefined && asked !== viewer.userId) {
+      const teammates = visible.teamId ? await teamMemberIds(deps.db, viewer.orgId, visible.teamId) : []
+      if (!teammates.includes(asked)) return reply.code(403).send({ error: 'not permitted' })
     }
-    const ownerId = canReadAllSessions(viewer) ? asked : viewer.userId
     const rows = await listSessions(deps.db, viewer.orgId, {
       from: query.from,
       to: query.to,
       q: query.q,
-      ownerId,
+      ownerId: visible && !visible.teamId ? viewer.userId : asked,
+      // A team is an owner's or admin's filter; anyone else's list is already narrowed.
+      teamId: visible ? undefined : query.team,
+      visibleTo: visible ?? undefined,
       runnable: query.runnable,
       imported: query.imported,
       synthetic: query.synthetic,
@@ -120,8 +141,14 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
       before: query.before,
     })
     const last = rows.at(-1)
+    // A drill-in by someone who can't open every session: what the rest spent on it.
+    const hidden =
+      visible && query.artifactId
+        ? await artifactSessionsHidden(deps.db, viewer.orgId, query.artifactId, query.artifactSubtree, visible)
+        : null
     return reply.send({
       sessions: rows,
+      hidden,
       // Null on a short page, which is how a caller knows to stop.
       nextCursor:
         rows.length === query.limit && last?.startedAt ? { beforeAt: last.startedAt, beforeId: last.id } : null,

@@ -30,6 +30,8 @@ export interface SessionUser {
   email: string
   name: string | null
   role: OrgRole
+  /** The team they are on now, or null (docs/metrics.md §2). */
+  teamId: string | null
 }
 
 /** Mint a session for a freshly-authenticated user; returns the cookie value. */
@@ -55,9 +57,10 @@ export async function createAuthSession(db: DB, userId: string): Promise<string>
 export async function findValidAuthSession(db: DB, id: string | null | undefined): Promise<SessionUser | undefined> {
   if (!id) return undefined
   const user = await db.get<SessionUser>(
-    `SELECT u.id, u.org_id AS "orgId", u.email, u.name, u.role
+    `SELECT u.id, u.org_id AS "orgId", u.email, u.name, u.role, m.team_id AS "teamId"
        FROM auth_sessions s
        JOIN users u ON u.id = s.user_id
+       LEFT JOIN team_memberships m ON m.org_id = u.org_id AND m.user_id = u.id AND m.valid_to IS NULL
       WHERE s.id = $1 AND s.expires_at > now() AND u.status = 'active'`,
     [id],
   )

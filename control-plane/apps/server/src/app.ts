@@ -40,6 +40,7 @@ import { registerRoutingDraftRoutes } from './routes/routing-drafts'
 import { registerSandboxRoutes } from './routes/sandbox'
 import { registerSessionRoutes } from './routes/sessions'
 import { registerStudyRoutes } from './routes/studies'
+import { registerTeamRoutes } from './routes/teams'
 import { registerUsageRoutes } from './routes/usage'
 
 export interface AppDeps {
@@ -118,6 +119,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerAuthRoutes(app, { db: deps.db, cookieSecure })
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
+  registerTeamRoutes(app, { db: deps.db })
   registerKeyRoutes(app, { db: deps.db })
   registerIngestRoutes(app, { db: deps.db })
   registerImportRepoRoutes(app, {

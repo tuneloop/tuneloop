@@ -14,15 +14,19 @@
  *   ticket directly; here a ticket's block rows are its PRs'
  *   (`block_artifacts_resolved`, from `pr_ticket`). So `charge` gives each
  *   charged block a PR that names the tickets charged to that block.
- * - **Teams are people.** This port has one scope below the organization, a
- *   member's own sessions, so enterprise's two-team cases are two members.
+ * - **Teams are people.** A team reaches an artifact through its sessions,
+ *   never its repos (docs/metrics.md §3), so enterprise's two-team cases are
+ *   two members here, and the team cases at the end check the same rules
+ *   through a team.
  * - **Every test has its own organization**, in one schema for the file, so
  *   each also checks that nothing reaches across organizations.
  */
 import { gzipSync } from 'node:zlib'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { artifactList, costPerArtifact, ORG_SCOPE, sessionArtifacts, type ArtifactScope } from './artifacts'
-import { listSessions } from './sessions'
+import { artifactList, costPerArtifact, ORG_SCOPE, sessionArtifacts } from './artifacts'
+import type { MetricScope } from './policy'
+import { artifactSessionsHidden, listSessions } from './sessions'
+import { createTeam, NO_TEAM, setMemberTeam } from './teams'
 import { createTestDb, type TestDb } from './test-db'
 
 const JUN = '2026-06-01T00:00:00Z'
@@ -272,10 +276,11 @@ async function world() {
   return w
 }
 
-const mine = (userId: string): ArtifactScope => ({ userId })
-const list = (org: string, kind: 'pr' | 'ticket', scope: ArtifactScope = ORG_SCOPE, from?: string, to?: string) =>
+const mine = (userId: string): MetricScope => ({ team: null, userId })
+const team = (id: string): MetricScope => ({ team: id, userId: null })
+const list = (org: string, kind: 'pr' | 'ticket', scope: MetricScope = ORG_SCOPE, from?: string, to?: string) =>
   artifactList(t.db, org, kind, { scope, from, to })
-const kpi = (org: string, kind: 'pr' | 'ticket', scope: ArtifactScope = ORG_SCOPE, from?: string, to?: string) =>
+const kpi = (org: string, kind: 'pr' | 'ticket', scope: MetricScope = ORG_SCOPE, from?: string, to?: string) =>
   costPerArtifact(t.db, org, kind, { scope, from, to })
 const sum = (rows: Array<{ costUsd: number }>) => rows.reduce((n, r) => n + r.costUsd, 0)
 
@@ -716,16 +721,18 @@ describe("a member's slice (ticket-cost-slicing)", () => {
     expect(await kpi(w.org, 'ticket', mine(ub))).toEqual({ count: 0, costPerUnit: null, estimated: false })
   })
 
-  it('slices the cost column and leaves the session count whole', async () => {
+  it('slices the share column, and leaves the cost and the session count whole', async () => {
+    // Enterprise slices the cost column; here that is the share column, and
+    // the cost column is the whole cost under every scope (docs/metrics.md §3).
     const { w, ua, ub } = await sharedTicket()
-    const one = async (scope: ArtifactScope) => {
+    const one = async (scope: MetricScope) => {
       const rows = await list(w.org, 'ticket', scope)
       expect(rows).toHaveLength(1)
       return rows[0]!
     }
-    expect((await one(ORG_SCOPE)).costUsd).toBeCloseTo(50)
-    expect((await one(mine(ua))).costUsd).toBeCloseTo(30)
-    expect((await one(mine(ub))).costUsd).toBeCloseTo(20)
+    expect(await one(ORG_SCOPE)).toMatchObject({ costUsd: 50, shareUsd: null, shareMeasured: false })
+    expect(await one(mine(ua))).toMatchObject({ costUsd: 50, shareUsd: 30, shareMeasured: true })
+    expect((await one(mine(ub))).shareUsd).toBeCloseTo(20)
     // Enterprise: the count is "how much work is on this ticket", not yours.
     expect((await one(mine(ua))).sessions).toBe(2)
   })
@@ -752,8 +759,8 @@ describe("a member's slice (ticket-cost-slicing)", () => {
     expect(all.map((r) => r.ident).sort()).toEqual(['EP-1', 'ST-1', 'ST-2', 'ST-9', 'SUB-1'])
     const a = await list(w.org, 'ticket', mine(ua))
     expect(a.map((r) => r.ident).sort()).toEqual(['EP-1', 'ST-1', 'ST-2', 'SUB-1'])
-    expect(a.find((r) => r.ident === 'EP-1')!.costUsd).toBeCloseTo(100)
-    expect((await list(w.org, 'ticket', mine(ub))).map((r) => [r.ident, r.costUsd])).toEqual([['ST-9', 50]])
+    expect(a.find((r) => r.ident === 'EP-1')!.shareUsd).toBeCloseTo(100)
+    expect((await list(w.org, 'ticket', mine(ub))).map((r) => [r.ident, r.shareUsd])).toEqual([['ST-9', 50]])
   })
 
   it('lists an epic above a story only you worked, with only your money in it', async () => {
@@ -770,9 +777,9 @@ describe("a member's slice (ticket-cost-slicing)", () => {
     await w.charge('s:a', 0, 'ST-1')
     await w.charge('s:b', 0, 'ST-2')
     const a = await list(w.org, 'ticket', mine(ua))
-    expect(a.map((r) => [r.ident, r.costUsd]).sort()).toEqual([
-      ['EP-1', 8],
-      ['ST-1', 8],
+    expect(a.map((r) => [r.ident, r.shareUsd, r.costUsd]).sort()).toEqual([
+      ['EP-1', 8, 13],
+      ['ST-1', 8, 8],
     ])
     // The epic isn't one of A's units: A closed a story, not the epic.
     expect(await kpi(w.org, 'ticket', mine(ua))).toMatchObject({ count: 1, costPerUnit: 8 })
@@ -784,7 +791,7 @@ describe("a member's slice of a PR", () => {
   // Enterprise keeps a PR's full cost under every scope (it reaches a team by
   // its repo); here a member reaches a PR only through their own sessions, so
   // by enterprise's own rule -- cost is sliced by the spender exactly when
-  // reach was granted by the spender -- a PR is sliced too (docs/artifacts.md §2).
+  // reach was granted by the spender -- a PR is sliced too (docs/metrics.md §3).
   async function crossUser() {
     const w = await world()
     const x = await w.user('x')
@@ -804,7 +811,7 @@ describe("a member's slice of a PR", () => {
     expect(await kpi(w.org, 'pr')).toMatchObject({ count: 1, costPerUnit: 50 })
     expect(await kpi(w.org, 'pr', mine(x))).toMatchObject({ count: 1, costPerUnit: 30 })
     expect(await kpi(w.org, 'pr', mine(y))).toMatchObject({ count: 1, costPerUnit: 20 })
-    expect((await list(w.org, 'pr', mine(x)))[0]).toMatchObject({ costUsd: 30, sessions: 2 })
+    expect((await list(w.org, 'pr', mine(x)))[0]).toMatchObject({ costUsd: 50, shareUsd: 30, sessions: 2 })
   })
 
   it("leaves out a PR none of your sessions touched, and one you're linked to but paid nothing into is not your unit", async () => {
@@ -819,10 +826,75 @@ describe("a member's slice of a PR", () => {
     const linkedOnly = await w.pr(3)
     await w.link('s:x', linkedOnly, 'reviewed')
     const rows = await list(w.org, 'pr', mine(x))
-    expect(rows.find((r) => r.id === linkedOnly)).toMatchObject({ costMeasured: false })
+    expect(rows.find((r) => r.id === linkedOnly)).toMatchObject({ costMeasured: false, shareMeasured: false })
     expect(await kpi(w.org, 'pr', mine(x))).toMatchObject({ count: 1, costPerUnit: 30 })
     // An owner counts it: a PR with a link needs no charged block.
     expect((await kpi(w.org, 'pr')).count).toBe(3)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Teams (docs/metrics.md §3): the spender rule, on the team axis
+// ---------------------------------------------------------------------------
+
+describe("a team's slice", () => {
+  /** X (team A) built PR #1 for $30 and Y (team B) reviewed it for $20; Z (no team) built PR #2 for $5. */
+  async function teams() {
+    const w = await world()
+    const x = await w.user('x')
+    const y = await w.user('y')
+    const z = await w.user('z')
+    const a = await createTeam(t.db, w.org, 'A')
+    const b = await createTeam(t.db, w.org, 'B')
+    await setMemberTeam(t.db, w.org, x, a)
+    await setMemberTeam(t.db, w.org, y, b)
+    await w.session('s:x', [30], { user: x })
+    await w.session('s:y', [20], { user: y })
+    await w.session('s:z', [5], { user: z })
+    const pr1 = await w.pr(1)
+    const pr2 = await w.pr(2)
+    await w.link('s:x', pr1, 'created')
+    await w.block('s:x', 0, pr1)
+    await w.link('s:y', pr1, 'reviewed')
+    await w.block('s:y', 0, pr1, 'reviewed')
+    await w.link('s:z', pr2, 'created')
+    await w.block('s:z', 0, pr2)
+    return { w, a, b, x, pr1, pr2 }
+  }
+
+  it("counts a team's own spend on each PR it touched, a review included", async () => {
+    const { w, a, b } = await teams()
+    expect(await kpi(w.org, 'pr')).toMatchObject({ count: 2, costPerUnit: 27.5 })
+    expect(await kpi(w.org, 'pr', team(a))).toMatchObject({ count: 1, costPerUnit: 30 })
+    expect(await kpi(w.org, 'pr', team(b))).toMatchObject({ count: 1, costPerUnit: 20 })
+    expect(await kpi(w.org, 'pr', team(NO_TEAM))).toMatchObject({ count: 1, costPerUnit: 5 })
+  })
+
+  it("lists what a team's sessions touched at its whole cost, with the team's share beside it", async () => {
+    const { w, a, b, pr1, pr2 } = await teams()
+    expect((await list(w.org, 'pr', team(a))).map((r) => [r.id, r.costUsd, r.shareUsd])).toEqual([[pr1, 50, 30]])
+    expect((await list(w.org, 'pr', team(b))).map((r) => [r.id, r.costUsd, r.shareUsd])).toEqual([[pr1, 50, 20]])
+    expect((await list(w.org, 'pr', team(NO_TEAM))).map((r) => [r.id, r.costUsd, r.shareUsd])).toEqual([[pr2, 5, 5]])
+  })
+
+  it('narrows a team to one of its people when asked', async () => {
+    const { w, a, x } = await teams()
+    expect(await kpi(w.org, 'pr', { team: a, userId: x })).toMatchObject({ count: 1, costPerUnit: 30 })
+    const y = `${w.org}_u_y`
+    expect(await kpi(w.org, 'pr', { team: a, userId: y })).toMatchObject({ count: 0, costPerUnit: null })
+  })
+
+  it('charges a session to the team its owner was on when it started, not the one they are on now', async () => {
+    const { w, a, b, x, pr1 } = await teams()
+    // X moves to B; X's next session builds PR #3.
+    await setMemberTeam(t.db, w.org, x, b)
+    await w.session('s:x2', [7], { user: x, ts: new Date(Date.now() + 60_000).toISOString() })
+    const pr3 = await w.pr(3)
+    await w.link('s:x2', pr3, 'created')
+    await w.block('s:x2', 0, pr3)
+    expect((await list(w.org, 'pr', team(a))).map((r) => r.id)).toEqual([pr1])
+    expect((await list(w.org, 'pr', team(b))).map((r) => r.id).sort()).toEqual([pr1, pr3].sort())
+    expect(await kpi(w.org, 'pr', team(a))).toMatchObject({ count: 1, costPerUnit: 30 })
   })
 })
 
@@ -945,6 +1017,52 @@ describe('the drill-in (artifact-drill-in)', () => {
     ).toEqual(['mine'])
     const other = await world()
     expect(await ids(other.org, 'jira:AL-1', true)).toEqual([])
+  })
+
+  it('tells a viewer how many other sessions worked on it and what they spent on it, so the cost adds up', async () => {
+    const w = await world()
+    const x = await w.user('x')
+    const y = await w.user('y')
+    const z = await w.user('z')
+    const lead = await w.user('lead')
+    const a = await createTeam(t.db, w.org, 'A')
+    await setMemberTeam(t.db, w.org, x, a)
+    await setMemberTeam(t.db, w.org, y, a)
+    await w.session('s:x', [3, 4], { user: x })
+    await w.session('s:y', [5], { user: y })
+    await w.session('s:z', [9], { user: z })
+    const pr = await w.pr(5)
+    for (const s of ['s:x', 's:y', 's:z']) {
+      await w.link(s, pr, 'created')
+      await w.block(s, 0, pr)
+    }
+    // X sees their own session: $3 of it; the others' $14 is the rest of the $17.
+    expect(await artifactSessionsHidden(t.db, w.org, pr, false, { userId: x, teamId: null })).toEqual({
+      sessions: 2,
+      costUsd: 14,
+    })
+    const [row] = await list(w.org, 'pr', mine(x))
+    expect(row).toMatchObject({ costUsd: 17, shareUsd: 3 })
+    // A's lead sees A's two sessions; Z's is the one left.
+    expect(await artifactSessionsHidden(t.db, w.org, pr, false, { userId: lead, teamId: a })).toEqual({
+      sessions: 1,
+      costUsd: 9,
+    })
+  })
+
+  it('counts a hidden session once across a ticket subtree, and stays inside the organization', async () => {
+    const w = await drillWorld()
+    const me = await w.user('me')
+    expect(await artifactSessionsHidden(t.db, w.org, 'jira:AL-1', true, { userId: me, teamId: null })).toEqual({
+      sessions: 3,
+      costUsd: 15,
+    })
+    const other = await world()
+    const them = await other.user('them')
+    expect(await artifactSessionsHidden(t.db, other.org, 'jira:AL-1', true, { userId: them, teamId: null })).toEqual({
+      sessions: 0,
+      costUsd: 0,
+    })
   })
 
   it('returns nothing for an id that does not exist', async () => {

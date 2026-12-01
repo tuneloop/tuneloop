@@ -23,6 +23,7 @@ import { gatewayTabFor } from '@/lib/gateway-route'
 import { Badge } from '@/components/ui/misc'
 import { navigate, usePath } from '@/router'
 import { useSession } from '@/session'
+import { isAdmin, ROLE_LABELS } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 
 const TABS = [
@@ -106,7 +107,7 @@ export function App() {
           <div className="ml-auto flex min-w-0 flex-col items-end gap-0.5 text-[12px] text-muted-fg">
             <div className="flex items-center gap-1.5">
               <span className="truncate">{me.org?.name ?? 'tuneloop'}</span>
-              <Badge tone="primary">{me.user.role}</Badge>
+              <Badge tone="primary">{ROLE_LABELS[me.user.role]}</Badge>
             </div>
             <div className="flex items-center gap-2">
               <span className="truncate">{me.user.email}</span>
@@ -122,7 +123,7 @@ export function App() {
       </header>
       <nav className="border-b border-border bg-surface">
         <div className={cn(MEASURE, 'flex gap-0.5')}>
-          {TABS.filter((t) => !t.admins || me.user.role !== 'member').map(({ path: to, label }) => (
+          {TABS.filter((t) => !t.admins || isAdmin(me.user.role)).map(({ path: to, label }) => (
             <button
               key={to}
               onClick={() => navigate(to)}

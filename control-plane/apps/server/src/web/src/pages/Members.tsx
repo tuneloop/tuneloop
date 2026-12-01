@@ -6,29 +6,41 @@
  * not the rule. An invitation's accept URL is shown once, here, because this
  * deployment sends no mail and the person who invited is the one who passes
  * the link on.
+ *
+ * Owners and admins also put people on teams here (docs/metrics.md §2): a
+ * person's first team takes all their past sessions, a later move counts
+ * from the day it's made.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { members as membersApi, type Member, type OrgRole } from '@/lib/api'
+import { members as membersApi, teams as teamsApi, type Member, type OrgRole, type Team } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Panel } from '@/components/ui/panel'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
+import { isAdmin, ROLE_LABELS } from '@/lib/roles'
 import { useSession } from '@/session'
 
-export function Members() {
+/** The roles an admin may grant, in the order the picker lists them; owner only for an owner. */
+const GRANTABLE: OrgRole[] = ['member', 'team-lead', 'admin']
+
+/** `teamsVersion` changes when Settings' Teams card adds, renames or deletes one, so the pickers follow. */
+export function Members({ teamsVersion = 0 }: { teamsVersion?: number }) {
   const { me, refresh } = useSession()
   const [rows, setRows] = useState<Member[]>([])
+  const [teams, setTeams] = useState<Team[]>([])
   const [error, setError] = useState<Error | null>(null)
   const [pendingLink, setPendingLink] = useState<{ email: string; url: string } | null>(null)
   const [busy, setBusy] = useState(false)
 
   const viewer = me?.user
-  const canManage = viewer?.role === 'owner' || viewer?.role === 'admin'
+  const canManage = isAdmin(viewer?.role)
 
   const load = useCallback(async () => {
     try {
-      setRows((await membersApi.list()).members)
+      const [m, t] = await Promise.all([membersApi.list(), teamsApi.list()])
+      setRows(m.members)
+      setTeams(t.teams)
     } catch (err) {
       setError(err as Error)
     }
@@ -36,7 +48,7 @@ export function Members() {
 
   useEffect(() => {
     void load()
-  }, [load])
+  }, [load, teamsVersion])
 
   /** Every mutation reloads the list and re-asks who the viewer is: a role
    * change can be about the viewer, and a stale role decides what renders. */
@@ -89,8 +101,11 @@ export function Members() {
               <div className="sm:w-40">
                 <Field label="Role">
                   <Select name="role" defaultValue="member">
-                    <option value="member">member</option>
-                    <option value="admin">admin</option>
+                    {GRANTABLE.map((r) => (
+                      <option key={r} value={r}>
+                        {ROLE_LABELS[r]}
+                      </option>
+                    ))}
                     {viewer?.role === 'owner' && <option value="owner">owner</option>}
                   </Select>
                 </Field>
@@ -141,6 +156,25 @@ export function Members() {
               )}
               {viewer?.id === m.id && <Badge tone="primary">you</Badge>}
 
+              {canManage && teams.length ? (
+                <Select
+                  className="w-40"
+                  aria-label="Team"
+                  value={m.team?.id ?? ''}
+                  disabled={busy}
+                  onChange={(e) => void run(() => membersApi.setTeam(m.id, e.target.value || null))}
+                >
+                  <option value="">No team</option>
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </Select>
+              ) : m.team ? (
+                <Badge>{m.team.name}</Badge>
+              ) : null}
+
               {canManage && m.id !== viewer?.id ? (
                 <Select
                   className="w-32"
@@ -148,12 +182,15 @@ export function Members() {
                   disabled={busy || (m.role === 'owner' && viewer?.role !== 'owner')}
                   onChange={(e) => void run(() => membersApi.setRole(m.id, e.target.value as OrgRole))}
                 >
-                  <option value="member">member</option>
-                  <option value="admin">admin</option>
+                  {GRANTABLE.map((r) => (
+                    <option key={r} value={r}>
+                      {ROLE_LABELS[r]}
+                    </option>
+                  ))}
                   {(viewer?.role === 'owner' || m.role === 'owner') && <option value="owner">owner</option>}
                 </Select>
               ) : (
-                <Badge>{m.role}</Badge>
+                <Badge>{ROLE_LABELS[m.role]}</Badge>
               )}
 
               {canManage && m.id !== viewer?.id && (

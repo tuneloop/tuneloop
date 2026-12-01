@@ -18,7 +18,8 @@ import type { DB, PgHandle } from './db'
 import { newUserId } from './ids'
 import { revokeUserKeys } from './keys'
 
-export type OrgRole = 'owner' | 'admin' | 'member'
+/** `team-lead`: a member who also sees their current team's sessions and numbers (docs/metrics.md §2). */
+export type OrgRole = 'owner' | 'admin' | 'team-lead' | 'member'
 export type UserStatus = 'pending' | 'active'
 
 export interface User {

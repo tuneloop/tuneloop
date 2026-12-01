@@ -136,12 +136,15 @@ All made on 2026-11-28.
 
 ### Who sees what
 
-- **Owners and admins see every artifact.**
-- **A member sees the artifacts their own sessions link to,** costed from
-  those sessions alone.
+- **Owners and admins see every artifact,** or pick a team's.
+- **A member sees the artifacts their own sessions link to,** and a team
+  lead their team's.
   - Enterprise's tab is unscoped. This follows our Sessions tab instead.
-  - An owner's or admin's numbers are enterprise's exactly. A member's are
-    their slice of them.
+  - An owner's or admin's numbers are enterprise's exactly.
+- **Revised 2026-12-01 ([metrics.md](metrics.md) §3):** every row shows its
+  whole cost, whoever is looking. Under a team or a member's own view, a
+  second column shows that scope's share, which is what the headline counts.
+  Until then a member's cost column was their slice alone.
 
 ### References
 
@@ -550,7 +553,7 @@ Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
 - **A ticket named in a merged PR's title** is on the Tickets view with that
   PR's cost, and its epic's row includes it.
 - **Isolation:** a second organization sees none of it. A member sees only
-  the artifacts their sessions link to, costed from those sessions alone.
+  the artifacts their sessions link to, with their share of each cost.
 - **Parity:** for sessions in both the enterprise prod dump and gateway
   capture, tool-call PR links agree. Each difference is listed and
   explained.

@@ -32,9 +32,15 @@ Status (2026-11-29):
   - Being deployed to `tuneloop-router` on 2026-11-29. Its exits aren't yet
     recorded as met (E4 below).
   - Follow-ups: AL-307 to AL-313.
+- **Metrics** (started 2026-12-01, [metrics.md](metrics.md)): teams (people
+  only, dated memberships, a team-lead role) and the Metrics tab, one metric
+  at a time. Cost per shipped artifact is first; time to ship, churn and
+  defect rate follow, and churn and defect rate are E6's ledger readers. Time
+  to Ship has no enterprise implementation to port (§2), so metrics.md
+  defines it when its turn comes.
 - **Not started:** E1 (deferred, §5); E3's analysis beyond the block
   partition (segments, outcomes, enrichment); E6's ledger readers (churn,
-  defect rate).
+  defect rate), now part of metrics.md.
 - **Not recorded as met:** E2's coverage and parity exits, and E5's exit.
   E7's exit and next steps went with E7.
 
