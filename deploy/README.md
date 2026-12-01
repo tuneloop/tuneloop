@@ -173,8 +173,9 @@ it is.
 
 Either half alone: `--only gateway` (the data plane, mining and replay
 included) or `--only control-plane`. `--only mining` rebuilds and rolls mining
-and the replay worker, on the router image this cluster's gateway runs, and
-`--only replay` the replay worker alone. Each is rolled only while idle: a
+and the replay worker, and `--only replay` the replay worker alone. Those and
+`--only control-plane` build on the router image this cluster's gateway runs,
+since their images carry `router`. Each is rolled only while idle: a
 busy one keeps its image, and the script ends by saying how to roll it.
 
 ### The control plane goes after the gateway
