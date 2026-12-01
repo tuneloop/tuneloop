@@ -1549,7 +1549,7 @@ export const studyRuns = {
 }
 
 // ---- Metrics ----------------------------------------------------------------
-// The server's routes/metrics.ts (docs/metrics.md §4).
+// The server's routes/metrics.ts (docs/metrics.md §4, §5).
 
 export type MetricWindow = '7' | '14' | '30' | '90' | 'all'
 export type PrSize = 'trivial' | 'small' | 'medium' | 'large' | 'xl'
@@ -1589,6 +1589,62 @@ export interface MetricQuery {
   team?: string
   complexity?: PrSize[]
   itypes?: string[]
+  by?: ShipGroupBy
+}
+
+/** Time to ship (docs/metrics.md §5): a median in hours, null with nothing shipped. */
+export interface ShipStat {
+  hours: number | null
+  count: number
+}
+
+export interface ShipKpi {
+  current: ShipStat
+  previous: ShipStat | null
+}
+
+export interface ShipPoint {
+  bucket: string
+  count: number
+  hours: number | null
+}
+
+/** What time to ship's breakdown splits by: a PR's repo or size, a ticket's Jira type. */
+export type ShipGroupBy = 'repo' | 'size' | 'type'
+
+export interface TimeToShipMetric {
+  kind: ArtifactKind
+  days: MetricWindow
+  bucket: 'day' | 'week' | 'month'
+  complexity: PrSize[] | null
+  itypes: string[] | null
+  by: ShipGroupBy | null
+  /** The Jira types of the tickets shipped in the window, for the Type filter. Tickets only. */
+  itypeOptions: Array<{ key: string; label: string; count: number }>
+  window: { from: string; to: string } | null
+  kpi: ShipKpi
+  /** The other kind's headline, unfiltered, for the tile. */
+  other: ShipKpi & { kind: ArtifactKind }
+  points: ShipPoint[]
+  buckets: string[]
+  /** Fastest first. A size key is a `PrSize` or `none`. */
+  breakdown: Array<{ key: string; label: string; hours: number | null; count: number }>
+  series: Array<{ key: string; label: string; points: ShipPoint[] }>
+  scope: MetricScope
+}
+
+export interface ShippedItem {
+  id: string
+  kind: ArtifactKind
+  ident: string | null
+  repo: string | null
+  title: string | null
+  externalId: string | null
+  issueType: string | null
+  complexity: number | null
+  startedAt: string
+  completedAt: string
+  hours: number
 }
 
 function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string {
@@ -1596,13 +1652,32 @@ function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string
   if (q.team) params.set('team', q.team)
   if (q.complexity?.length) params.set('complexity', q.complexity.join(','))
   if (q.itypes) params.set('itypes', q.itypes.join(','))
+  if (q.by) params.set('by', q.by)
   return params.toString()
 }
 
 export const metrics = {
   costArtifact: (q: MetricQuery) => api.get<CostArtifactMetric>(`/api/metrics/cost-artifact?${metricQuery(q)}`),
+  /** The headline alone, for the tile while another metric is open. */
+  costKpi: (q: MetricQuery) =>
+    api.get<{ current: ArtifactSummary; previous: ArtifactSummary | null }>(
+      `/api/metrics/cost-artifact/kpi?${metricQuery(q)}`,
+    ),
   unconverted: (q: MetricQuery, limit?: number) =>
     api.get<{ rows: UnconvertedRow[]; totalRows: number; totalSpend: number }>(
       `/api/metrics/cost-artifact/unconverted?${metricQuery(q, limit ? { limit: String(limit) } : {})}`,
+    ),
+  timeToShip: (q: MetricQuery) => api.get<TimeToShipMetric>(`/api/metrics/time-to-ship?${metricQuery(q)}`),
+  /** Both kinds' headlines, unfiltered, for the tile while another metric is open. */
+  timeToShipKpi: (q: { days: MetricWindow; team?: string }) =>
+    api.get<{ pr: ShipKpi; ticket: ShipKpi; scope: MetricScope }>(
+      `/api/metrics/time-to-ship/kpi?${new URLSearchParams({ days: q.days, ...(q.team ? { team: q.team } : {}) })}`,
+    ),
+  shipped: (q: MetricQuery, opts: { sort?: 'shipped' | 'time'; limit?: number } = {}) =>
+    api.get<{ rows: ShippedItem[]; totalRows: number }>(
+      `/api/metrics/time-to-ship/shipped?${metricQuery(q, {
+        ...(opts.sort ? { sort: opts.sort } : {}),
+        ...(opts.limit ? { limit: String(opts.limit) } : {}),
+      })}`,
     ),
 }

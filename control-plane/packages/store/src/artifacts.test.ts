@@ -29,7 +29,10 @@ import {
   costPerArtifact,
   ORG_SCOPE,
   sessionArtifacts,
+  shippedItems,
   ticketItypes,
+  timeToShip,
+  timeToShipKpi,
   unconvertedDetail,
 } from './artifacts'
 import type { MetricScope } from './policy'
@@ -1477,5 +1480,256 @@ describe('the unconverted table (dashboard-scope)', () => {
     expect(
       (await unconvertedDetail(t.db, w.org, 'pr', { scope: team(a) })).rows.map((r) => [r.id, r.spend, r.sessions]),
     ).toEqual([[pr, 8, 1]])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Time to ship (docs/metrics.md §5). Enterprise only mocks it, so these
+// cases are this port's own.
+// ---------------------------------------------------------------------------
+
+/** `h` hours before JUN, when the fixtures' PRs merge and tickets close by default. */
+const before = (h: number) => new Date(Date.parse(JUN) - h * 3_600_000).toISOString()
+const hoursById = (rows: Array<{ id: string; hours: number }>) => Object.fromEntries(rows.map((r) => [r.id, r.hours]))
+
+describe('time to ship', () => {
+  it('runs from the first spend that reached a PR to its merge, whoever spent it', async () => {
+    const w = await world()
+    await w.session('s:build', [4], { ts: before(48) })
+    await w.session('s:review', [2], { ts: before(6) })
+    const pr = await w.pr(1)
+    await w.link('s:build', pr, 'created')
+    await w.block('s:build', 0, pr)
+    await w.link('s:review', pr, 'reviewed')
+    await w.block('s:review', 0, pr, 'reviewed')
+    expect((await timeToShip(t.db, w.org, 'pr', 'day')).kpi.current).toEqual({ hours: 48, count: 1 })
+  })
+
+  it("falls back to a linked session's start only when nothing was charged to the item", async () => {
+    const w = await world()
+    await w.session('s:early', [1], { ts: before(100) })
+    await w.session('s:build', [4], { ts: before(10) })
+    await w.session('s:only', [3], { ts: before(30) })
+    const charged = await w.pr(1)
+    // An earlier session linked to it, its money charged elsewhere: the clock waits for the first spend.
+    await w.link('s:early', charged, 'reviewed')
+    await w.link('s:build', charged, 'created')
+    await w.block('s:build', 0, charged)
+    const linkedOnly = await w.pr(2)
+    await w.link('s:only', linkedOnly, 'created')
+    expect(hoursById((await shippedItems(t.db, w.org, 'pr')).rows)).toEqual({ [charged]: 10, [linkedOnly]: 30 })
+  })
+
+  it('leaves out what shipped before any session worked on it, what no session touched, and unreachable repos', async () => {
+    const w = await world()
+    await w.session('s:late', [2], { ts: before(-24) })
+    const late = await w.pr(1)
+    await w.link('s:late', late, 'reviewed')
+    await w.block('s:late', 0, late, 'reviewed')
+    await w.pr(2)
+    await w.session('s:ok', [1], { ts: before(5) })
+    const ok = await w.pr(3)
+    await w.link('s:ok', ok, 'created')
+    await w.block('s:ok', 0, ok)
+    const far = await w.pr(4, { repo: 'far/away', reachable: false })
+    await w.link('s:ok', far, 'created')
+    expect((await shippedItems(t.db, w.org, 'pr')).rows.map((r) => r.id)).toEqual([ok])
+  })
+
+  it('ignores synthetic sessions', async () => {
+    const w = await world()
+    await w.session('s:replay', [9], { ts: before(200) })
+    await t.db.run(`UPDATE sessions SET synthetic = 'replay' WHERE org_id = $1 AND session_id = 's:replay'`, [w.org])
+    await w.session('s:real', [1], { ts: before(20) })
+    const pr = await w.pr(1)
+    for (const s of ['s:replay', 's:real']) {
+      await w.link(s, pr, 'created')
+      await w.block(s, 0, pr)
+    }
+    expect((await timeToShip(t.db, w.org, 'pr', 'day')).kpi.current).toEqual({ hours: 20, count: 1 })
+  })
+
+  it('takes the median, and dates each PR by its merge', async () => {
+    const w = await world()
+    const jun2 = '2026-06-02T00:00:00Z'
+    const cases: Array<[number, number, string]> = [
+      [1, 10, JUN],
+      [2, 20, JUN],
+      [3, 60, JUN],
+      [4, 4, jun2],
+    ]
+    for (const [n, h, merged] of cases) {
+      await w.session(`s:${n}`, [1], { ts: new Date(Date.parse(merged) - h * 3_600_000).toISOString() })
+      const pr = await w.pr(n, { completedAt: merged })
+      await w.link(`s:${n}`, pr, 'created')
+      await w.block(`s:${n}`, 0, pr)
+    }
+    const r = await timeToShip(t.db, w.org, 'pr', 'day')
+    expect(r.kpi.current).toEqual({ hours: 15, count: 4 })
+    expect(r.buckets).toEqual(['2026-06-01', '2026-06-02'])
+    expect(r.points).toEqual([
+      { bucket: '2026-06-01', count: 3, hours: 20 },
+      { bucket: '2026-06-02', count: 1, hours: 4 },
+    ])
+  })
+
+  it('splits the window from the span before it', async () => {
+    const w = await world()
+    const cases: Array<[number, number, string]> = [
+      [1, 10, JUN],
+      [2, 30, '2026-05-10T00:00:00Z'],
+      [3, 5, '2026-04-01T00:00:00Z'],
+    ]
+    for (const [n, h, merged] of cases) {
+      await w.session(`s:${n}`, [1], { ts: new Date(Date.parse(merged) - h * 3_600_000).toISOString() })
+      const pr = await w.pr(n, { completedAt: merged })
+      await w.link(`s:${n}`, pr, 'created')
+      await w.block(`s:${n}`, 0, pr)
+    }
+    const span = { previousFrom: '2026-05-01T00:00:00Z', from: '2026-05-16T00:00:00Z', to: '2026-06-15T00:00:00Z' }
+    const r = await timeToShip(t.db, w.org, 'pr', 'day', span)
+    expect(r.kpi).toEqual({ current: { hours: 10, count: 1 }, previous: { hours: 30, count: 1 } })
+    expect(r.points.reduce((n, p) => n + p.count, 0)).toBe(1)
+    expect(r.buckets[0]).toBe('2026-05-16')
+    expect(await timeToShipKpi(t.db, w.org, 'pr', span)).toEqual(r.kpi)
+    expect((await timeToShipKpi(t.db, w.org, 'pr')).previous).toBeNull()
+  })
+
+  it('counts a ticket from the first spend its PRs carried to its close, and drops an epic nothing reached', async () => {
+    const w = await world()
+    await w.session('s:1', [4, 6], { ts: before(72) })
+    await w.ticket('EP-1')
+    await w.ticket('ST-1', { parent: 'EP-1' })
+    await w.ticket('DEAD-1', { status: 'wont_do', completedAt: JUN })
+    await w.ticket('OPEN-1', { status: 'in_progress' })
+    await w.charge('s:1', 0, 'ST-1')
+    await w.charge('s:1', 1, 'DEAD-1')
+    await w.charge('s:1', 1, 'OPEN-1')
+    expect(hoursById((await shippedItems(t.db, w.org, 'ticket')).rows)).toEqual({ 'jira:ST-1': 72 })
+  })
+
+  it('narrows tickets by Type, offering the types of what shipped, and breaks them down by it', async () => {
+    const w = await world()
+    await w.session('s:1', [1, 1], { ts: before(10) })
+    await w.session('s:2', [1], { ts: before(40) })
+    await w.ticket('ST-1', { itype: 'Story' })
+    await w.ticket('BUG-1', { itype: 'Bug' })
+    await w.ticket('BUG-2', { itype: 'bug' })
+    await w.charge('s:1', 0, 'ST-1')
+    await w.charge('s:1', 1, 'BUG-1')
+    await w.charge('s:2', 0, 'BUG-2')
+    const bugs = await timeToShip(t.db, w.org, 'ticket', 'day', { itypes: ['bug'] })
+    expect(bugs.kpi.current).toEqual({ hours: 25, count: 2 })
+    // The options stay every type that shipped, so the filter can be widened again.
+    expect(bugs.itypeOptions.map((o) => [o.key, o.label, o.count])).toEqual([
+      ['bug', 'Bug', 2],
+      ['story', 'Story', 1],
+    ])
+    expect((await timeToShip(t.db, w.org, 'ticket', 'day', { itypes: [] })).kpi.current).toEqual({
+      hours: null,
+      count: 0,
+    })
+    const byType = await timeToShip(t.db, w.org, 'ticket', 'day', { by: 'type' })
+    expect(byType.breakdown.map((g) => [g.key, g.label, g.hours, g.count])).toEqual([
+      ['story', 'Story', 10, 1],
+      ['bug', 'Bug', 25, 2],
+    ])
+    expect(byType.series.map((s) => s.key)).toEqual(['story', 'bug'])
+  })
+
+  it('breaks PRs down by repo and by size, fastest first, and filters them by size', async () => {
+    const w = await world()
+    const cases: Array<[number, string, number | undefined, number]> = [
+      [1, 'o/r', 5, 10],
+      [2, 'o/r', 50, 30],
+      [3, 'x/y', 50, 2],
+      [4, 'x/y', undefined, 6],
+    ]
+    for (const [n, repo, complexity, h] of cases) {
+      await w.session(`s:${n}`, [1], { ts: before(h) })
+      const pr = await w.pr(n, { repo, complexity })
+      await w.link(`s:${n}`, pr, 'created')
+      await w.block(`s:${n}`, 0, pr)
+    }
+    const byRepo = await timeToShip(t.db, w.org, 'pr', 'day', { by: 'repo' })
+    expect(byRepo.breakdown.map((g) => [g.key, g.hours, g.count])).toEqual([
+      ['x/y', 4, 2],
+      ['o/r', 20, 2],
+    ])
+    expect(byRepo.series.map((s) => [s.key, s.points.reduce((n, p) => n + p.count, 0)])).toEqual([
+      ['x/y', 2],
+      ['o/r', 2],
+    ])
+    const bySize = await timeToShip(t.db, w.org, 'pr', 'day', { by: 'size' })
+    expect(bySize.breakdown.map((g) => [g.key, g.hours, g.count])).toEqual([
+      ['none', 6, 1],
+      ['trivial', 10, 1],
+      ['small', 16, 2],
+    ])
+    const small = await timeToShip(t.db, w.org, 'pr', 'day', { complexity: ['small'] })
+    expect(small.kpi.current).toEqual({ hours: 16, count: 2 })
+    expect((await timeToShip(t.db, w.org, 'pr', 'day')).breakdown).toEqual([])
+  })
+
+  it("lists what a team's sessions touched, each at its whole time to ship", async () => {
+    const w = await world()
+    const x = await w.user('x')
+    const y = await w.user('y')
+    const z = await w.user('z')
+    const a = await createTeam(t.db, w.org, 'A')
+    const b = await createTeam(t.db, w.org, 'B')
+    await setMemberTeam(t.db, w.org, x, a)
+    await setMemberTeam(t.db, w.org, y, b)
+    await w.session('s:x', [30], { user: x, ts: before(50) })
+    await w.session('s:y', [20], { user: y, ts: before(5) })
+    await w.session('s:z', [5], { user: z, ts: before(8) })
+    const pr1 = await w.pr(1)
+    const pr2 = await w.pr(2)
+    await w.link('s:x', pr1, 'created')
+    await w.block('s:x', 0, pr1)
+    await w.link('s:y', pr1, 'reviewed')
+    await w.block('s:y', 0, pr1, 'reviewed')
+    await w.link('s:z', pr2, 'created')
+    await w.block('s:z', 0, pr2)
+    const of = async (scope: MetricScope) => hoursById((await shippedItems(t.db, w.org, 'pr', { scope })).rows)
+    expect(await of(team(b))).toEqual({ [pr1]: 50 })
+    expect(await of(team(a))).toEqual({ [pr1]: 50 })
+    expect(await of(team(NO_TEAM))).toEqual({ [pr2]: 8 })
+    expect(await of(mine(y))).toEqual({ [pr1]: 50 })
+    expect((await timeToShip(t.db, w.org, 'pr', 'day')).kpi.current.count).toBe(2)
+  })
+
+  it('lists the shipped items newest first, or slowest first, a page at a time', async () => {
+    const w = await world()
+    const cases: Array<[number, number, string]> = [
+      [1, 10, JUN],
+      [2, 5, '2026-06-02T00:00:00Z'],
+      [3, 50, '2026-05-31T00:00:00Z'],
+    ]
+    const ids: string[] = []
+    for (const [n, h, merged] of cases) {
+      await w.session(`s:${n}`, [1], { ts: new Date(Date.parse(merged) - h * 3_600_000).toISOString() })
+      const pr = await w.pr(n, { completedAt: merged, title: `PR ${n}` })
+      await w.link(`s:${n}`, pr, 'created')
+      await w.block(`s:${n}`, 0, pr)
+      ids.push(pr)
+    }
+    const newest = await shippedItems(t.db, w.org, 'pr')
+    expect(newest.rows.map((r) => r.id)).toEqual([ids[1], ids[0], ids[2]])
+    expect(newest.rows[1]).toMatchObject({
+      title: 'PR 1',
+      repo: 'o/r',
+      ident: '1',
+      startedAt: before(10),
+      completedAt: JUN.replace('Z', '.000Z'),
+      hours: 10,
+    })
+    expect((await shippedItems(t.db, w.org, 'pr', { sort: 'time' })).rows.map((r) => r.id)).toEqual([
+      ids[2],
+      ids[0],
+      ids[1],
+    ])
+    const page = await shippedItems(t.db, w.org, 'pr', { limit: 2 })
+    expect([page.rows.length, page.totalRows]).toEqual([2, 3])
   })
 })

@@ -8,16 +8,16 @@ or `apps/` are in `~/projects/tuneloop-enterprise`.
 
 The four metrics, in the order they are built:
 
-1. **Cost per shipped artifact** (this plan, §4).
-2. Time to ship.
-3. Code churn rate.
-4. AI defect rate.
+1. **Cost per shipped artifact** (§4).
+2. **Time to ship** (§5).
+3. AI defect rate.
+4. Code churn rate: not ported for now (decided 2026-12-01).
 
-Enterprise's fifth, Session Outcome Rate, is not ported. Each of 2–4 gets its
+Enterprise's fifth, Session Outcome Rate, is not ported. Each metric gets its
 own section here when its turn comes.
 
-Status (2026-12-01): teams (§1–3) and cost per shipped artifact (§4) built,
-in two stacked PRs. Time to ship is next.
+Status (2026-12-01): teams (§1–3), cost per shipped artifact (§4) and time
+to ship (§5) built, in three stacked PRs. AI defect rate is next.
 
 ## 1. Why teams come first
 
@@ -148,7 +148,56 @@ Enterprise's `metrics/costArtifact.ts` and the routes behind it
 - Enterprise's `reviewed` series (PRs reviewed per bucket), which no panel
   draws and which reads an outcomes table this repo doesn't have.
 
-## 5. Decisions made while building
+## 5. Time to ship
+
+Enterprise has only a demo mock: its V2, behind `TUNELOOP_TTS_V2`
+(apps/server/src/mock/time-to-ship.ts and `metrics/timeToShip.ts`), which
+fabricates the durations behind the response shape the real endpoint would
+return. So the panels and that shape are ported, and the durations are
+defined here (discussion of 2026-12-01). Its first version, by feature, is
+not ported: there are no features here.
+
+### The clock
+
+- **From the first spend that reached an item to its merge (a PR) or close
+  (a ticket).** The first spend is the earliest usage row charged to the
+  item (`block_artifacts_resolved`, so a ticket's are its PRs'). When nothing
+  was charged to it, the clock starts at the earliest linked session's start.
+- **An item no session worked on before it shipped is left out**, so a
+  session that only read a PR after it merged adds nothing. Synthetic
+  sessions count for nothing.
+- **The population is cost per artifact's:** merged PRs a session is linked
+  to, in repos the App reaches; done tickets at every level of the tree.
+- **Under a team or a person** (§3), the items are what their sessions
+  touched, and each keeps its whole time: its clock starts at the first
+  spend anyone put into it, as Artifacts shows whole cost.
+
+### The page
+
+- **A tile per metric.** Clicking one shows its panels below, as
+  enterprise's tiles do; the URL carries which.
+- **Time to ship's tile:** the median for PRs and for Jira items side by
+  side, with how many and the change against the span before. Lower is
+  better.
+- **Controls:** the page's PR / Ticket toggle; a size filter for PRs, a Type
+  filter for tickets, each narrowing every panel; a breakdown by repository
+  or size (PRs) or by Type (tickets).
+- **Shipping rate & speed:** per bucket, how many shipped (bars) and their
+  median time to ship (a line, one per group with a breakdown).
+- **Time to ship by group:** each group's median, fastest first, against the
+  overall median.
+- **The shipped items:** newest first or slowest first, each with when work
+  began, when it shipped, and its sessions.
+
+### Left out
+
+- "Where the time goes", the mock's stage funnel, and every stage split.
+  They would need PR reviews and Jira status history, which aren't read.
+- The breakdowns by author (it ranks people) and by team (§1).
+- The mock's AI-assisted tag: every item here was reached by a session.
+- The day/week/month picker: the bucket follows the window, as on §4.
+
+## 6. Decisions made while building
 
 Kept in `.claude/experiments/metrics/DECISIONS.md` in the main checkout,
 and summarized in each PR.

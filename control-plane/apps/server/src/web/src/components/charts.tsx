@@ -1,8 +1,9 @@
 /**
  * The Metrics tab's charts: enterprise's `stackChart` and `valueLineChart`
- * (apps/server/src/client/charts.ts), hand-rolled SVG as there, in React.
- * Same geometry, the same three gridlines, the same edge-anchored ticks and
- * the same hover columns, in this app's colours.
+ * (apps/server/src/client/charts.ts), and time to ship's combo chart and
+ * breakdown bars (metrics/timeToShip.ts), hand-rolled SVG as there, in
+ * React. Same geometry, the same three gridlines, the same edge-anchored
+ * ticks and the same hover columns, in this app's colours.
  */
 const W = 920
 const PAD_R = 12
@@ -14,6 +15,25 @@ const FILL = 'var(--color-primary)'
 
 export function usd(n: number): string {
   return '$' + (Number(n) || 0).toFixed(2)
+}
+
+/**
+ * Hours as a duration (enterprise's `dur`): minutes under an hour, hours with
+ * one decimal under a day, else days with one decimal. Shared by the tile,
+ * the axes, the bars and the table, so a number reads the same everywhere.
+ */
+export function dur(hours: number | null | undefined): string {
+  if (hours == null) return '—'
+  if (hours < 1) return Math.round(hours * 60) + 'm'
+  if (hours < 24) return Math.round(hours * 10) / 10 + 'h'
+  return Math.round((hours / 24) * 10) / 10 + 'd'
+}
+
+/** Enterprise's `SR_PALETTE`: a group keeps its colour across the chart and the breakdown. */
+const SERIES = ['#0f7a55', '#b8860b', '#b4452f', '#3b6ea5', '#7d5ba6', '#1b8a8a', '#a65c2e', '#6b8e23']
+
+export function seriesColor(i: number): string {
+  return SERIES[i % SERIES.length]!
 }
 
 function count(n: number): string {
@@ -178,5 +198,197 @@ export function LineChart({
         )
       })}
     </svg>
+  )
+}
+
+/** Enterprise's `niceTop`: an hour maximum rounded up to a clean axis top, in 6h or half-day steps. */
+function niceTop(maxH: number): number {
+  if (maxH <= 0) return 24
+  if (maxH < 24) return Math.ceil((maxH * 1.15) / 6) * 6
+  const days = maxH / 24
+  return Math.ceil((days * 1.15) / 0.5) * 0.5 * 24
+}
+
+type ShipPoint = { bucket: string; count: number; hours: number | null }
+
+/**
+ * Throughput and speed in one chart (enterprise's `v2ComboChart`): a bar per
+ * bucket for how many shipped, on the right-hand count axis, and the median
+ * time to ship as a line on the left-hand hour axis, broken where a bucket
+ * shipped nothing. With a breakdown, one line per group; the bars stay the
+ * total.
+ */
+export function ComboChart({
+  buckets,
+  points,
+  series,
+  noun,
+}: {
+  buckets: string[]
+  points: ShipPoint[]
+  series: Array<{ label: string; points: ShipPoint[] }>
+  /** What the bars count, for the hover text: "PRs merged". */
+  noun: string
+}) {
+  if (!buckets.length || !points.some((p) => p.count > 0)) return <Empty />
+  const H = 260
+  const padL = 52
+  const padR = 46
+  const plotW = W - padL - padR
+  const plotH = H - PAD_T - PAD_B
+  const n = buckets.length
+  const byBucket = new Map(points.map((p) => [p.bucket, p]))
+  let maxC = 0
+  let maxH = 0
+  for (const p of points) {
+    maxC = Math.max(maxC, p.count)
+    if (p.hours != null) maxH = Math.max(maxH, p.hours)
+  }
+  for (const s of series) for (const p of s.points) if (p.hours != null) maxH = Math.max(maxH, p.hours)
+  const topH = niceTop(maxH)
+  // An even top, as the throughput chart's, so the halfway gridline is a whole count.
+  const topC = Math.max(2, Math.ceil(maxC / 2) * 2)
+  const yOfH = (v: number) => PAD_T + (1 - v / topH) * plotH
+  const yOfC = (v: number) => PAD_T + (1 - v / topC) * plotH
+  const xOf = (i: number) => padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW)
+  const slot = plotW / Math.max(1, n)
+  const barW = Math.max(3, Math.min(26, slot * 0.55))
+  const step = Math.ceil(n / 9)
+  const lines = series.length
+    ? series.map((s, i) => ({ label: s.label, points: s.points, color: seriesColor(i) }))
+    : [{ label: '', points, color: FILL }]
+  const half = n === 1 ? plotW / 2 : plotW / (n - 1) / 2
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" preserveAspectRatio="xMidYMid meet" className={svgText}>
+      {[0, 0.5, 1].map((g) => {
+        const y = yOfH(topH * g)
+        return (
+          <g key={g}>
+            <line x1={padL} y1={y} x2={W - padR} y2={y} stroke={GRID} />
+            <text x={padL - 6} y={y + 3} textAnchor="end">
+              {dur(topH * g)}
+            </text>
+            <text x={W - padR + 6} y={y + 3} textAnchor="start">
+              {count(topC * g)}
+            </text>
+          </g>
+        )
+      })}
+      {buckets.map((b, i) => {
+        const p = byBucket.get(b)
+        if (!p || !p.count) return null
+        const y = yOfC(p.count)
+        // Enterprise's `.tts-thr-bar`: the line's emerald, faint, so the bars sit behind it.
+        return (
+          <rect
+            key={b}
+            x={xOf(i) - barW / 2}
+            y={y}
+            width={barW}
+            height={H - PAD_B - y}
+            rx={2}
+            fill={FILL}
+            opacity={0.22}
+          />
+        )
+      })}
+      {lines.map((line) => {
+        const at = new Map(line.points.map((p) => [p.bucket, p]))
+        let d = ''
+        let started = false
+        buckets.forEach((b, i) => {
+          const p = at.get(b)
+          if (p && p.hours != null) {
+            d += `${started ? ' L' : 'M'}${xOf(i).toFixed(1)} ${yOfH(p.hours).toFixed(1)}`
+            started = true
+          } else {
+            started = false
+          }
+        })
+        return (
+          <g key={line.label || 'all'}>
+            <path d={d} fill="none" stroke={line.color} strokeWidth={2} />
+            {buckets.map((b, i) => {
+              const p = at.get(b)
+              return p && p.hours != null ? (
+                <circle key={b} cx={xOf(i)} cy={yOfH(p.hours)} r={2.8} fill={line.color} />
+              ) : null
+            })}
+          </g>
+        )
+      })}
+      {buckets.map((b, i) =>
+        i % step === 0 ? <XTick key={b} x={xOf(i)} y={H - PAD_B + 14} text={b} left={padL} right={W - padR} /> : null,
+      )}
+      {/* A full-height hover column per bucket, since a dot or a thin bar is too small to aim at. */}
+      {buckets.map((b, i) => {
+        const p = byBucket.get(b)
+        const x0 = Math.max(padL, xOf(i) - half)
+        const x1 = Math.min(W - padR, xOf(i) + half)
+        const rows = series.length
+          ? series
+              .map((s) => {
+                const sp = s.points.find((q) => q.bucket === b)
+                return sp && sp.count ? `${s.label}: ${dur(sp.hours)} median · ${sp.count}` : null
+              })
+              .filter(Boolean)
+          : p && p.count
+            ? [`median ${dur(p.hours)}`]
+            : []
+        return (
+          <rect key={b} x={x0} y={PAD_T} width={Math.max(0, x1 - x0)} height={plotH} fill="transparent">
+            <title>{[`${b}`, `${noun}: ${count(p?.count ?? 0)}`, ...rows].join('\n')}</title>
+          </rect>
+        )
+      })}
+    </svg>
+  )
+}
+
+/**
+ * The breakdown (enterprise's `breakdownBars`): one bar per group, fastest
+ * first, with the window's overall median as a dashed line.
+ */
+export function BreakdownBars({
+  rows,
+  overall,
+}: {
+  rows: Array<{ key: string; label: string; hours: number | null; count: number }>
+  overall: number | null
+}) {
+  if (!rows.length) return <Empty />
+  const maxH = Math.max(...rows.map((r) => r.hours ?? 0)) || 1
+  const top = maxH * 1.25
+  const ref = overall != null ? (overall / top) * 100 : null
+  return (
+    <div className="flex flex-col gap-2">
+      {rows.map((r, i) => (
+        <div
+          key={r.key}
+          className="grid grid-cols-[minmax(0,180px)_1fr_auto] items-center gap-3 text-[13px]"
+          title={`${r.label}: ${dur(r.hours)} median · ${r.count}`}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ background: seriesColor(i) }} />
+            <span className="truncate">{r.label}</span>
+          </div>
+          <div className="relative h-3 rounded-sm bg-muted">
+            <div
+              className="h-3 rounded-sm"
+              style={{ width: `${(((r.hours ?? 0) / top) * 100).toFixed(1)}%`, background: seriesColor(i) }}
+            />
+            {ref != null ? (
+              <div
+                className="absolute -top-1 -bottom-1 border-l border-dashed border-fg/60"
+                style={{ left: `${ref.toFixed(1)}%` }}
+              />
+            ) : null}
+          </div>
+          <div className="whitespace-nowrap text-right font-mono text-[12px]">
+            {dur(r.hours)} <span className="text-muted-fg">{count(r.count)}</span>
+          </div>
+        </div>
+      ))}
+    </div>
   )
 }

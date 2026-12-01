@@ -1,7 +1,9 @@
 /**
  * Metrics (docs/metrics.md): enterprise's Metrics tab
- * (apps/server/src/client/kpis.ts and metrics/), one metric at a time. Its
- * first, cost per shipped artifact (metrics/costArtifact.ts, §4):
+ * (apps/server/src/client/kpis.ts and metrics/), one metric at a time. A row
+ * of tiles, one per metric; clicking one shows its panels below, as
+ * enterprise's tiles do. Time to ship's panels are in TimeToShip.tsx (§5).
+ * Cost per shipped artifact's (metrics/costArtifact.ts, §4):
  *
  * - the headline tile: cost per merged PR, or per closed Jira item, with the
  *   change against the window before;
@@ -16,8 +18,10 @@
  * team or see the organization's, a team lead sees their team's, a member
  * their own.
  *
- * The URL carries the kind, the window, the team and the filters, replacing
- * the history entry as they change.
+ * The URL carries the metric, the kind, the window, the team and the
+ * filters, replacing the history entry as they change. Switching metrics
+ * keeps the kind, the window and the team, and clears the filters, which are
+ * each metric's own.
  */
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -27,12 +31,17 @@ import {
   teams as teamsApi,
   type ArtifactKind,
   type CostArtifactMetric,
+  type MetricQuery,
   type MetricWindow,
   type PrSize,
+  type ShipGroupBy,
+  type ShipKpi,
+  type ShipStat,
   type Team,
+  type TimeToShipMetric,
   type UnconvertedRow,
 } from '@/lib/api'
-import { LineChart, StackChart, usd } from '@/components/charts'
+import { dur, LineChart, StackChart, usd } from '@/components/charts'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select } from '@/components/ui/input'
@@ -44,6 +53,11 @@ import { COMPLEXITY_LABELS } from '@/lib/pr-table'
 import { isAdmin } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 import { useSession } from '@/session'
+import { SHIP_GROUPS, TimeToShipPanels } from './TimeToShip'
+
+/** The metrics built so far, in their tiles' order. */
+type Metric = 'cost' | 'ship'
+const METRIC_PARAM: Record<Metric, string> = { cost: '', ship: 'time-to-ship' }
 
 const WINDOWS: ReadonlyArray<{ value: MetricWindow; label: string }> = [
   { value: '7', label: '7d' },
@@ -84,32 +98,41 @@ const WORDS = {
 const UNCONVERTED_PAGE = 10
 
 interface View {
+  metric: Metric
   kind: ArtifactKind
   win: MetricWindow
   team: string
   sizes: PrSize[]
   itypes: string[]
+  /** Time to ship's breakdown. */
+  by: ShipGroupBy | ''
 }
 
 function readView(): View {
   const p = new URLSearchParams(window.location.search)
   const win = p.get('win') as MetricWindow | null
+  const kind: ArtifactKind = p.get('kind') === 'ticket' ? 'ticket' : 'pr'
+  const by = p.get('by')
   return {
-    kind: p.get('kind') === 'ticket' ? 'ticket' : 'pr',
+    metric: p.get('metric') === METRIC_PARAM.ship ? 'ship' : 'cost',
+    kind,
     win: win && WINDOWS.some((w) => w.value === win) ? win : DEFAULT_WIN,
     team: p.get('team') ?? '',
     sizes: (p.get('size') ?? '').split(',').filter((s): s is PrSize => SIZES.some((o) => o.value === s)),
     itypes: (p.get('type') ?? '').split(',').filter(Boolean),
+    by: SHIP_GROUPS[kind].find((o) => o.value === by)?.value ?? '',
   }
 }
 
 function urlFor(v: View): string {
   const p = new URLSearchParams()
+  if (METRIC_PARAM[v.metric]) p.set('metric', METRIC_PARAM[v.metric])
   if (v.kind !== 'pr') p.set('kind', v.kind)
   if (v.win !== DEFAULT_WIN) p.set('win', v.win)
   if (v.team) p.set('team', v.team)
   if (v.sizes.length) p.set('size', v.sizes.join(','))
   if (v.itypes.length) p.set('type', v.itypes.join(','))
+  if (v.by) p.set('by', v.by)
   const qs = p.toString()
   return window.location.pathname + (qs ? `?${qs}` : '')
 }
@@ -134,44 +157,112 @@ function Delta({ cur, prev }: { cur: number | null; prev: number | null | undefi
   )
 }
 
+/** A tile that opens its metric's panels: enterprise's clickable `.tile`. */
+function TileButton({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={on}
+      className="rounded-panel text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {children}
+    </button>
+  )
+}
+
+/** One kind's figure in time to ship's tile: the median, how many it rests on, and its change. */
+function ShipFigure({ kpi, noun }: { kpi: ShipKpi; noun: [string, string] }) {
+  const c: ShipStat = kpi.current
+  return (
+    <span className="flex flex-col">
+      <span className="text-[22px]">{dur(c.hours)}</span>
+      <span className="whitespace-nowrap font-sans text-[12px] text-muted-fg">
+        {c.count} {c.count === 1 ? noun[0] : noun[1]}
+        <Delta cur={c.hours} prev={kpi.previous?.hours} />
+      </span>
+    </span>
+  )
+}
+
 export function Metrics() {
   const { me } = useSession()
   const admin = isAdmin(me?.user.role)
   const [view, setView] = useState<View>(readView)
   const [data, setData] = useState<CostArtifactMetric | null>(null)
+  const [ship, setShip] = useState<TimeToShipMetric | null>(null)
+  // The tile of the metric whose panels aren't open.
+  const [costTile, setCostTile] = useState<CostArtifactMetric['kpi'] | null>(null)
+  const [shipTile, setShipTile] = useState<{ pr: ShipKpi; ticket: ShipKpi } | null>(null)
   const [error, setError] = useState<ApiError | null>(null)
   const [loading, setLoading] = useState(false)
   const [teams, setTeams] = useState<Team[]>([])
   const [unconverted, setUnconverted] = useState<{ rows: UnconvertedRow[]; totalRows: number } | null>(null)
   const [showAll, setShowAll] = useState(false)
 
-  const { kind, win, team, sizes, itypes } = view
+  const { metric, kind, win, team, sizes, itypes, by } = view
   const sizeKey = sizes.join(',')
   const itypeKey = itypes.join(',')
+  const query: MetricQuery = useMemo(
+    () => ({
+      kind,
+      days: win,
+      team: team || undefined,
+      complexity: kind === 'pr' && sizeKey ? (sizeKey.split(',') as PrSize[]) : undefined,
+      itypes: kind === 'ticket' && itypeKey ? itypeKey.split(',') : undefined,
+    }),
+    [kind, win, team, sizeKey, itypeKey],
+  )
 
+  // The open metric's panels.
   useEffect(() => {
     let live = true
     setLoading(true)
     setError(null)
-    metricsApi
-      .costArtifact({
-        kind,
-        days: win,
-        team: team || undefined,
-        complexity: kind === 'pr' && sizeKey ? (sizeKey.split(',') as PrSize[]) : undefined,
-        itypes: kind === 'ticket' && itypeKey ? itypeKey.split(',') : undefined,
-      })
-      .then((d) => live && setData(d))
-      .catch((err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
-      .finally(() => live && setLoading(false))
+    const fail = (err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err)))
+    const done = () => live && setLoading(false)
+    if (metric === 'cost') {
+      metricsApi
+        .costArtifact(query)
+        .then((d) => live && setData(d))
+        .catch(fail)
+        .finally(done)
+    } else {
+      metricsApi
+        .timeToShip({ ...query, by: by || undefined })
+        .then((d) => live && setShip(d))
+        .catch(fail)
+        .finally(done)
+    }
     return () => {
       live = false
     }
-  }, [kind, win, team, sizeKey, itypeKey])
+  }, [metric, query, by])
+
+  // The other metric's tile, unfiltered: the filters are the open metric's.
+  useEffect(() => {
+    let live = true
+    const base = { kind, days: win, team: team || undefined }
+    if (metric === 'cost') {
+      metricsApi
+        .timeToShipKpi(base)
+        .then((d) => live && setShipTile(d))
+        .catch(() => live && setShipTile(null))
+    } else {
+      metricsApi
+        .costKpi(base)
+        .then((d) => live && setCostTile(d))
+        .catch(() => live && setCostTile(null))
+    }
+    return () => {
+      live = false
+    }
+  }, [metric, kind, win, team])
 
   // The table under the burn: the same kind, window, sizes and scope; not the Type filter, which is the
   // throughput's alone.
   useEffect(() => {
+    if (metric !== 'cost') return
     let live = true
     metricsApi
       .unconverted(
@@ -188,7 +279,7 @@ export function Metrics() {
     return () => {
       live = false
     }
-  }, [kind, win, team, sizeKey, showAll])
+  }, [metric, kind, win, team, sizeKey, showAll])
 
   useEffect(() => {
     if (!admin) return
@@ -205,17 +296,36 @@ export function Metrics() {
     window.history.replaceState({}, '', urlFor(next))
   }
 
+  function pick(next: Metric) {
+    if (next !== metric) update({ metric: next, sizes: [], itypes: [], by: '' })
+  }
+
   const words = WORDS[kind]
-  const cur = data?.kpi.current
-  const scope = data?.scope
-  const scopeNote = !admin
-    ? scope?.team
-      ? `Your team's numbers${me?.user.team ? `: ${me.user.team.name}` : ''}. Spend is what your team's sessions spent.`
-      : 'Your own numbers: what your sessions spent, on what they worked on.'
-    : null
+  const costKpi = metric === 'cost' ? data?.kpi : costTile
+  const cur = costKpi?.current
+  const shipKpis: { pr: ShipKpi; ticket: ShipKpi } | null =
+    metric === 'ship'
+      ? ship
+        ? ({ [ship.kind]: ship.kpi, [ship.other.kind]: ship.other } as { pr: ShipKpi; ticket: ShipKpi })
+        : null
+      : shipTile
+  const scope = metric === 'cost' ? data?.scope : ship?.scope
+  const teamName = me?.user.team ? `: ${me.user.team.name}` : ''
+  const scopeNote = admin
+    ? null
+    : metric === 'cost'
+      ? scope?.team
+        ? `Your team's numbers${teamName}. Spend is what your team's sessions spent.`
+        : 'Your own numbers: what your sessions spent, on what they worked on.'
+      : scope?.team
+        ? `Your team's numbers${teamName}: what your team's sessions worked on, each at its whole time to ship.`
+        : 'Your own numbers: what your sessions worked on, each at its whole time to ship.'
+  const open = metric === 'cost' ? data : ship
+  const groups = SHIP_GROUPS[kind]
+  const shipTypes = ship?.kind === 'ticket' ? ship.itypeOptions : []
 
   return (
-    <div className={cn('flex flex-col gap-4', loading && data ? 'opacity-60' : '')}>
+    <div className={cn('flex flex-col gap-4', loading && open ? 'opacity-60' : '')}>
       <h2 className="font-heading text-[19px] font-semibold">Metrics</h2>
       <div className="flex flex-wrap items-center gap-3">
         <Seg options={WINDOWS} value={win} onChange={(w) => update({ win: w })} />
@@ -241,26 +351,47 @@ export function Metrics() {
       </div>
       {scopeNote ? <p className="text-[13px] text-muted-fg">{scopeNote}</p> : null}
 
-      {/* Room for the four metrics' tiles, so this one doesn't stretch across the row while it's alone. */}
-      <TileGrid className="[grid-template-columns:repeat(auto-fill,minmax(240px,1fr))]">
-        <Tile
-          label="Cost per shipped artifact"
-          tone="primary"
-          className="border-primary"
-          value={
-            <>
-              {cur?.costPerUnit != null ? usd(cur.costPerUnit) : '—'}
-              <Delta cur={cur?.costPerUnit ?? null} prev={data?.kpi.previous?.costPerUnit} />
-            </>
-          }
-          sub={
-            cur
-              ? `${words.per} · ${cur.count} ${cur.count === 1 ? words.unit : words.units} ${words.verb}${
-                  cur.estimated ? ' · includes estimates' : ''
-                }`
-              : 'Loading…'
-          }
-        />
+      {/* Room for the metrics' tiles, so one doesn't stretch across the row while they're few. */}
+      <TileGrid className="[grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
+        <TileButton on={metric === 'cost'} onClick={() => pick('cost')}>
+          <Tile
+            label="Cost per shipped artifact"
+            tone={metric === 'cost' ? 'primary' : undefined}
+            className={cn('h-full', metric === 'cost' ? 'border-primary' : 'hover:border-subtle')}
+            value={
+              <>
+                {cur?.costPerUnit != null ? usd(cur.costPerUnit) : '—'}
+                <Delta cur={cur?.costPerUnit ?? null} prev={costKpi?.previous?.costPerUnit} />
+              </>
+            }
+            sub={
+              cur
+                ? `${words.per} · ${cur.count} ${cur.count === 1 ? words.unit : words.units} ${words.verb}${
+                    cur.estimated ? ' · includes estimates' : ''
+                  }`
+                : 'Loading…'
+            }
+          />
+        </TileButton>
+        <TileButton on={metric === 'ship'} onClick={() => pick('ship')}>
+          <Tile
+            label="Time to ship"
+            tone={metric === 'ship' ? 'primary' : undefined}
+            className={cn('h-full', metric === 'ship' ? 'border-primary' : 'hover:border-subtle')}
+            value={
+              shipKpis ? (
+                <span className="flex items-stretch gap-4">
+                  <ShipFigure kpi={shipKpis.pr} noun={['PR', 'PRs']} />
+                  <span className="w-px bg-border" />
+                  <ShipFigure kpi={shipKpis.ticket} noun={['Jira item', 'Jira items']} />
+                </span>
+              ) : (
+                '—'
+              )
+            }
+            sub={shipKpis ? 'median, from first work to merged or closed' : 'Loading…'}
+          />
+        </TileButton>
       </TileGrid>
 
       {error ? <Alert>{error.message}</Alert> : null}
@@ -271,7 +402,7 @@ export function Metrics() {
           options={KINDS}
           value={kind}
           tone="primary"
-          onChange={(k) => k !== kind && update({ kind: k, sizes: [], itypes: [] })}
+          onChange={(k) => k !== kind && update({ kind: k, sizes: [], itypes: [], by: '' })}
         />
         {kind === 'pr' ? (
           <MultiSelect
@@ -282,10 +413,44 @@ export function Metrics() {
             value={sizes}
             onChange={(v) => update({ sizes: v as PrSize[] })}
           />
+        ) : metric === 'ship' && shipTypes.length >= 2 ? (
+          <MultiSelect
+            className="w-[200px]"
+            all="All types"
+            noun="types"
+            options={shipTypes.map((o) => ({ value: o.key, label: `${o.label} (${o.count})` }))}
+            value={itypes}
+            onChange={(v) => update({ itypes: v })}
+          />
+        ) : null}
+        {metric === 'ship' ? (
+          <label className="ml-auto flex items-center gap-2 text-[13px] text-muted-fg">
+            Break down by
+            <Select
+              className="w-[160px]"
+              value={by}
+              onChange={(e) => update({ by: e.target.value as ShipGroupBy | '' })}
+            >
+              <option value="">Nothing</option>
+              {groups.map((g) => (
+                <option key={g.value} value={g.value}>
+                  {g.label}
+                </option>
+              ))}
+            </Select>
+          </label>
         ) : null}
       </div>
 
-      {data ? (
+      {metric === 'ship' ? (
+        ship ? (
+          <TimeToShipPanels data={ship} query={query} words={words} win={win} />
+        ) : !error ? (
+          <div className="text-sm text-muted-fg">Loading…</div>
+        ) : null
+      ) : null}
+
+      {metric !== 'cost' ? null : data ? (
         <>
           <BurnPanel data={data} words={words} win={win} sized={kind === 'pr' && sizes.length > 0} />
           <ThroughputPanel

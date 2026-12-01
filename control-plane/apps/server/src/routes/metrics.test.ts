@@ -187,3 +187,89 @@ describe('cost per shipped artifact', () => {
     expect(asX.rows).toEqual([])
   })
 })
+
+/** Hours to the nearest hour: the fixtures' moments are each `Date.now()`, a few milliseconds apart. */
+const round = <T extends { hours: number | null }>(x: T): T => ({
+  ...x,
+  hours: x.hours == null ? null : Math.round(x.hours),
+})
+const roundKpi = (k: { current: { hours: number | null }; previous: { hours: number | null } | null }) => ({
+  current: round(k.current),
+  previous: k.previous ? round(k.previous) : null,
+})
+
+describe('the tiles of the metrics not open', () => {
+  it("cost per artifact's headline alone", async () => {
+    const res = await get(owner, '/api/metrics/cost-artifact/kpi?kind=pr&days=7')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as Body['kpi']
+    expect(b.current).toMatchObject({ count: 2, costPerUnit: 20 })
+    expect(b.previous).toMatchObject({ count: 1, costPerUnit: 50 })
+  })
+
+  it("time to ship's, for PRs and tickets both", async () => {
+    const res = await get(owner, '/api/metrics/time-to-ship/kpi?days=7')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as Record<'pr' | 'ticket', ShipBody['kpi']>
+    expect(roundKpi(b.pr)).toEqual({ current: { hours: 36, count: 2 }, previous: { hours: 24, count: 1 } })
+    expect(roundKpi(b.ticket)).toEqual({ current: { hours: null, count: 0 }, previous: { hours: null, count: 0 } })
+  })
+})
+
+type ShipBody = {
+  kpi: { current: { hours: number | null; count: number }; previous: { hours: number | null; count: number } | null }
+  other: { kind: string; current: { count: number } }
+  points: Array<{ count: number }>
+  breakdown: Array<{ key: string; hours: number | null; count: number }>
+  bucket: string
+  scope: { team: string | null; userId: string | null }
+}
+
+describe('time to ship', () => {
+  it('the median from first spend to merge, the window before it, and the other kind for the tile', async () => {
+    const res = await get(owner, '/api/metrics/time-to-ship?kind=pr&days=7')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as ShipBody
+    // Merged 2 and 3 days ago, worked on from 4 days ago; the week before, one merged a day after its work.
+    expect(roundKpi(b.kpi)).toEqual({ current: { hours: 36, count: 2 }, previous: { hours: 24, count: 1 } })
+    expect(sum(b.points, 'count')).toBe(2)
+    expect(b.bucket).toBe('day')
+    expect(b.other).toMatchObject({ kind: 'ticket', current: { count: 0 } })
+    expect(b.breakdown).toEqual([])
+  })
+
+  it('breaks down by repo or size, and filters by size', async () => {
+    const byRepo = (await get(owner, '/api/metrics/time-to-ship?kind=pr&days=7&by=repo')).json() as ShipBody
+    expect(byRepo.breakdown.map(round)).toEqual([{ key: 'o/r', label: 'o/r', hours: 36, count: 2 }])
+    const small = (await get(owner, '/api/metrics/time-to-ship?kind=pr&days=7&complexity=small')).json() as ShipBody
+    expect(round(small.kpi.current)).toEqual({ hours: 48, count: 1 })
+  })
+
+  it("a member gets their own numbers; a team lead their team's", async () => {
+    const asY = (await get(y, `/api/metrics/time-to-ship?kind=pr&days=7&team=${teamA}`)).json() as ShipBody
+    expect(asY.scope).toEqual({ team: null, userId: y.userId })
+    expect(round(asY.kpi.current)).toEqual({ hours: 24, count: 1 })
+    const asLead = (await get(lead, '/api/metrics/time-to-ship?kind=pr&days=7')).json() as ShipBody
+    expect(asLead.scope).toEqual({ team: teamA, userId: null })
+    expect(round(asLead.kpi.current)).toEqual({ hours: 48, count: 1 })
+  })
+
+  it('lists what shipped, slowest first when asked, a page at a time', async () => {
+    const res = await get(owner, '/api/metrics/time-to-ship/shipped?kind=pr&days=7&sort=time&limit=1')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as { rows: Array<{ id: string; hours: number }>; totalRows: number }
+    expect(b.rows.map((r) => [r.id, Math.round(r.hours)])).toEqual([['pr:o/r:1', 48]])
+    expect(b.totalRows).toBe(2)
+  })
+
+  it('refuses a breakdown or an order it does not know', async () => {
+    expect((await get(owner, '/api/metrics/time-to-ship?kind=pr&days=7&by=author')).statusCode).toBe(400)
+    expect((await get(owner, '/api/metrics/time-to-ship/shipped?kind=pr&days=7&sort=cost')).statusCode).toBe(400)
+  })
+
+  it("another organization sees none of this one's, though its PR has the same id", async () => {
+    // Its one PR merged the moment its session spent on it, so it has no time to ship either.
+    const b = (await get(rival, '/api/metrics/time-to-ship?kind=pr&days=7')).json() as ShipBody
+    expect(b.kpi.current).toEqual({ hours: null, count: 0 })
+  })
+})
