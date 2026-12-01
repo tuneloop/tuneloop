@@ -17,7 +17,8 @@ Enterprise's fifth, Session Outcome Rate, is not ported. Each metric gets its
 own section here when its turn comes.
 
 Status (2026-12-01): teams (§1–3), cost per shipped artifact (§4) and time
-to ship (§5) built, in three stacked PRs. AI defect rate is next.
+to ship (§5) built, in three stacked PRs. AI defect rate (§6): its pipeline
+built, in a fourth; its page is next.
 
 ## 1. Why teams come first
 
@@ -201,7 +202,62 @@ not ported: there are no features here.
 - The mock's AI-assisted tag: every item here was reached by a session.
 - The day/week/month picker: the bucket follows the window, as on §4.
 
-## 6. Decisions made while building
+## 6. AI defect rate
+
+Enterprise's (docs/plans/ai-defect-rate.md, packages/store/src/defects.ts
+and defect-rate.ts, apps/worker/src/defect-trace.ts and defect-blame.ts),
+ported.
+
+### What it measures
+
+- **The rate:** of the AI-assisted PRs merged in a window, the share whose
+  lines caused a confirmed bug that surfaced within W days of the merge
+  (default 14). A PR is AI-assisted when content match credited a session
+  with any of its lines (`pr_attributions.added_ai > 0`).
+- **A defect** is a Jira Bug closed as done. Won't-do and its kin (won't
+  fix, duplicate, cannot reproduce) never count.
+- **Its origin** is the PR, or bare commit, that last wrote the lines the
+  fix removed: git blame, at the commit before the fix landed.
+- **W gates the rate only.** Every chained bug shows in the lists, however
+  late it surfaced. A bucket younger than W is still maturing.
+
+### The pipeline
+
+A sweep, a queue and a trace, in the control plane:
+
+- **The sweep** (`defect-loop.ts`) polls each organization's Jira: the bugs
+  resolved in the last 90 days on the first pass (enterprise's backfill),
+  then those updated since the last pass, which catches closes and reopens.
+  Enterprise traced on Jira's webhook instead; here nothing inbound is
+  received (artifacts.md §2). It needs Jira and the GitHub App both.
+- **The trace** (`defect-trace.ts`), per bug:
+  - its fix PR: its key in a merged PR's branch or title, then a session
+    that worked on both, then a PR the ticket's text names as the fix;
+  - the fix's landed diff, blamed through GitHub's GraphQL at the commit
+    before it, each blamed commit resolved to the innermost PR that carried
+    it, past reformatting commits (`defect-blame.ts`);
+  - the origin, when one PR or commit holds at least 60% of the blamed
+    removed lines and at least 3: `linked`, `traced`. Otherwise `untraced`;
+    with no fix PR, `unlinked`. Both are shown, and neither is counted.
+  - AI-introduced: a session wrote most of the origin's blamed lines, read
+    from the ledger on the exact lines blamed.
+- **Rows** (`defects`, control-plane migration 020) are written whole per
+  ticket, so a re-trace converges; a reopened ticket's row is deleted.
+
+### Where it differs from enterprise
+
+- **The merge commit comes from GraphQL's `mergeCommit`.** REST's
+  `merge_commit_sha` is gone from API version 2026-03-10.
+- **No LLM yet.** Enterprise has three LLM steps on top of the blame: a veto
+  that can dispute a gated origin, an investigation agent that can link an
+  origin the gate couldn't decide (`inferred`), and an insight (category,
+  root cause, what would have caught it). Without an LLM enterprise records
+  the ungated fix `untraced`, as this does. They come with the LLM layer
+  (artifacts.md §13).
+- **No `artifact_links`.** Enterprise mirrored each chain as links between
+  artifacts; there is no such table here, and nothing reads them.
+
+## 7. Decisions made while building
 
 Kept in `.claude/experiments/metrics/DECISIONS.md` in the main checkout,
 and summarized in each PR.

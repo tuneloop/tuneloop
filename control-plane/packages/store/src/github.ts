@@ -21,10 +21,10 @@ export const GITHUB_WEB = 'https://github.com'
 export const GITHUB_API = 'https://api.github.com'
 
 /** The API version requests are written against. */
-const API_VERSION = '2026-03-10'
+export const API_VERSION = '2026-03-10'
 
 /** How long a GitHub call may take: a hung one should fail, not hold its request open. */
-const GITHUB_TIMEOUT_MS = 10_000
+export const GITHUB_TIMEOUT_MS = 10_000
 
 /** GitHub gives the manifest flow an hour; a `state` lasts that long. */
 const SETUP_TTL_MS = 60 * 60 * 1000
