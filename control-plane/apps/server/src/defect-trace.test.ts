@@ -1,0 +1,421 @@
+/**
+ * The defect trace (docs/metrics.md §6): enterprise's defect-trace.test.ts,
+ * the deterministic slice, against a real store with no Jira and no LLM:
+ * ticket facts from the artifact row, the fix PR by key, the origin by the
+ * blame ladder's gate, and the honest downgrades (untraced, unlinked,
+ * retracted) when a link can't be made. Plus this port's: Jira's facts over
+ * the stored row, and a fix PR named in the ticket's text.
+ */
+import { gzipSync } from 'node:zlib'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { getDefect, upsertDefect } from '@tuneloop/cp-store/defects'
+import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
+import { lineHash, normalizeLine } from '@tuneloop/cp-store/lines'
+import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
+import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
+import type { Logger } from './defect-blame'
+import { planOriginV2, traceDefect, type DefectTraceDeps } from './defect-trace'
+import type { GithubApi } from './github-api'
+
+const silentLog: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }
+const REPO = { repoOwner: 'acme', repoName: 'widgets' }
+
+let t: TestDb
+let orgs = 0
+
+beforeAll(async () => {
+  t = await createTestDb()
+}, 120_000)
+
+afterAll(async () => {
+  await t?.close()
+})
+
+/** A fresh organization and the deps that trace in it, with no Jira and no GitHub. */
+async function world(over: Partial<DefectTraceDeps> = {}) {
+  const orgId = `org_trace_${++orgs}`
+  await t.db.run(`INSERT INTO organizations (id, name, slug) VALUES ($1, $1, $1)`, [orgId])
+  const deps: DefectTraceDeps = { db: t.db, orgId, jira: null, github: null, log: silentLog, ...over }
+  return {
+    deps,
+    async ticket(
+      key: string,
+      o: { status?: string; issuetype?: string; createdAt?: string; completedAt?: string | null } = {},
+    ) {
+      await t.db.run(
+        `INSERT INTO artifacts (org_id, id, kind, ident, source, title, status, created_at, completed_at, details, producer)
+         VALUES ($1, $2, 'ticket', $3, 'jira', $4, $5, $6, $7, $8, 'test')`,
+        [
+          orgId,
+          `jira:${key}`,
+          key,
+          `Bug ${key}`,
+          o.status ?? 'done',
+          o.createdAt ?? '2026-07-20T00:00:00.000Z',
+          o.completedAt === undefined ? '2026-07-25T00:00:00.000Z' : o.completedAt,
+          JSON.stringify({ issuetype: o.issuetype ?? 'Bug', priority: 'High' }),
+        ],
+      )
+    },
+    async pr(number: number, mergedAt: string, o: Record<string, unknown> = {}) {
+      await upsertPullRequest(t.db, orgId, { ...REPO, number, state: 'merged', mergedAt, updatedAt: mergedAt, ...o })
+    },
+    async line(number: number, side: 'added' | 'removed', hash: string, sessionId: string | null = null) {
+      await t.db.run(
+        `INSERT INTO pr_attribution_lines (org_id, repo_owner, repo_name, number, path, line_hash, side, session_id)
+         VALUES ($1, $2, $3, $4, 'src/a.ts', $5, $6, $7)`,
+        [orgId, REPO.repoOwner, REPO.repoName, number, hash, side, sessionId],
+      )
+    },
+    async session(id: string, source: string) {
+      await t.db.run(
+        `INSERT INTO sessions (org_id, session_id, source, first_request_at, last_request_at, started_at, ended_at,
+                               cost_usd, cost_source, content_hash)
+         VALUES ($1, $2, $3, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z',
+                 '2026-07-01T00:00:00Z', 0, 'gateway', 'h')`,
+        [orgId, id, source],
+      )
+      await t.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, $3)`, [
+        orgId,
+        id,
+        gzipSync('{}'),
+      ])
+    },
+  }
+}
+
+describe('traceDefect', () => {
+  it('records untraced (never a guessed origin) when there is no GitHub client', async () => {
+    const w = await world()
+    await w.ticket('AL-166')
+    await w.pr(2, '2026-07-01T00:00:00.000Z', { title: 'feat: counters' })
+    await w.pr(9, '2026-07-24T00:00:00.000Z', { headRef: 'fix/AL-166-double-count', title: 'fix the counter' })
+    // Even with perfect ledger evidence, no blame means no origin.
+    for (const h of ['h1', 'h2', 'h3']) {
+      await w.line(2, 'added', h)
+      await w.line(9, 'removed', h)
+    }
+    expect(await traceDefect(w.deps, { key: 'AL-166' })).toBe('untraced')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-166')).toMatchObject({
+      status: 'untraced',
+      originResolver: 'no-blame',
+      fixNumber: 9,
+      originNumber: null,
+      originSource: null,
+      originCandidates: [],
+      timeToFixDays: 4, // the fix chain is still recorded
+    })
+  })
+
+  it('a Bug with no resolvable fix PR is recorded as unlinked, not dropped', async () => {
+    const w = await world()
+    await w.ticket('AL-3')
+    expect(await traceDefect(w.deps, { key: 'AL-3' })).toBe('unlinked')
+    expect((await getDefect(t.db, w.deps.orgId, 'AL-3'))!.status).toBe('unlinked')
+  })
+
+  it('retracts the defect row when the ticket reopens', async () => {
+    const w = await world()
+    await w.ticket('AL-4', { status: 'in_progress', completedAt: null })
+    await upsertDefect(t.db, w.deps.orgId, {
+      ticketKey: 'AL-4',
+      ticketTitle: null,
+      ticketPriority: null,
+      ticketCreatedAt: null,
+      ticketClosedAt: null,
+      status: 'unlinked',
+      fixRepoOwner: null,
+      fixRepoName: null,
+      fixNumber: null,
+      fixTitle: null,
+      fixUrl: null,
+      fixMergedAt: null,
+      fixSessionId: null,
+      fixUserId: null,
+      originRepoOwner: null,
+      originRepoName: null,
+      originNumber: null,
+      originTitle: null,
+      originUrl: null,
+      originMergedAt: null,
+      originSessionId: null,
+      originUserId: null,
+      originSource: null,
+      originResolver: null,
+      originKind: null,
+      originCommitSha: null,
+      originCommitDate: null,
+      originCommitMsg: null,
+      originHarness: null,
+      aiIntroduced: false,
+      tracedLines: 0,
+      originCandidates: [],
+      latentDays: null,
+      timeToFixDays: null,
+      llmVerdict: null,
+      llmInsight: null,
+    })
+    expect(await traceDefect(w.deps, { key: 'AL-4' })).toBe('not_done')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-4')).toBeUndefined()
+  })
+
+  it('ignores non-bug issuetypes and unknown tickets', async () => {
+    const w = await world()
+    await w.ticket('AL-5', { issuetype: 'Story' })
+    expect(await traceDefect(w.deps, { key: 'AL-5' })).toBe('not_a_bug')
+    expect(await traceDefect(w.deps, { key: 'AL-999' })).toBe('unknown_ticket')
+  })
+
+  it('skips an unchanged replay without re-tracing', async () => {
+    const w = await world()
+    await w.ticket('AL-6')
+    await w.pr(9, '2026-07-24T00:00:00.000Z', { title: 'AL-6: fix' })
+    expect(await traceDefect(w.deps, { key: 'AL-6' })).toBe('untraced')
+    expect(await traceDefect(w.deps, { key: 'AL-6' })).toBe('unchanged')
+    expect(await traceDefect(w.deps, { key: 'AL-6', force: true })).toBe('untraced')
+  })
+
+  it("takes Jira's facts over the stored row, so a bug no session named is traced too", async () => {
+    const issue: ParsedIssue = {
+      key: 'AL-7',
+      state: 'done',
+      title: 'Totals off by one',
+      createdAt: '2026-07-20T00:00:00.000Z',
+      resolvedAt: '2026-07-26T00:00:00.000Z',
+      details: { issuetype: 'Bug', priority: 'Medium' },
+    }
+    const w = await world({ jira: { issue: async (k) => (k === 'AL-7' ? issue : null) } })
+    await w.pr(11, '2026-07-25T00:00:00.000Z', { headRef: 'al-7-totals' })
+    expect(await traceDefect(w.deps, { key: 'al-7' })).toBe('untraced')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-7')).toMatchObject({
+      ticketTitle: 'Totals off by one',
+      ticketPriority: 'Medium',
+      ticketClosedAt: '2026-07-26T00:00:00.000Z',
+      fixNumber: 11,
+    })
+  })
+
+  it("takes a fix PR the ticket's text names, but not one it says caused the bug", async () => {
+    const issue: ParsedIssue = {
+      key: 'AL-8',
+      state: 'done',
+      createdAt: '2026-07-20T00:00:00.000Z',
+      resolvedAt: '2026-07-26T00:00:00.000Z',
+      details: { issuetype: 'Bug' },
+    }
+    const w = await world({
+      jira: {
+        issue: async () => issue,
+        issueText: async () => ({
+          description: 'Introduced by widgets#3. Fixed in https://github.com/acme/widgets/pull/12',
+          comments: [],
+        }),
+      },
+    })
+    await w.pr(3, '2026-07-01T00:00:00.000Z')
+    await w.pr(12, '2026-07-25T00:00:00.000Z', { title: 'tidy totals' })
+    expect(await traceDefect(w.deps, { key: 'AL-8' })).toBe('untraced')
+    expect((await getDefect(t.db, w.deps.orgId, 'AL-8'))!.fixNumber).toBe(12)
+  })
+
+  // ---- the blame ladder (the deterministic slice: the gate, no LLM) ----------
+
+  const FIX_PATCH = [
+    '@@ -1,4 +1,2 @@',
+    ' const keep = 1',
+    '-const bad1 = old()',
+    '-const bad2 = old()',
+    '-const bad3 = old()',
+    '+const good = fixed()',
+  ].join('\n')
+
+  /** GitHub faked for the blame path: PR → merge commit → blame ranges. */
+  function blameGithub(assocNodes: unknown[]): GithubApi {
+    const json: Record<string, unknown> = {
+      '/repos/acme/widgets/commits/M': {
+        sha: 'M',
+        parents: [{ sha: 'P' }],
+        commit: { message: 'fix' },
+        files: [{ filename: 'src/a.ts', patch: FIX_PATCH }],
+      },
+      '/repos/acme/widgets/commits/O': {
+        sha: 'O',
+        parents: [],
+        commit: { message: 'feat: counters', committer: { date: '2026-07-01T00:00:00Z' } },
+        files: [
+          {
+            filename: 'src/a.ts',
+            patch: '@@ -0,0 +1,4 @@\n+const keep = 1\n+const bad1 = old()\n+const bad2 = old()\n+const bad3 = old()',
+          },
+        ],
+      },
+    }
+    return {
+      async json<T>(path: string): Promise<T | null> {
+        return (json[path] as T) ?? null
+      },
+      async paged<T>(): Promise<T[]> {
+        return []
+      },
+      async raw(path: string): Promise<string | null> {
+        // The file before the fix, for the culprit block.
+        if (path.includes('/contents/src/a.ts')) {
+          return 'const keep = 1\nconst bad1 = old()\nconst bad2 = old()\nconst bad3 = old()'
+        }
+        return null
+      },
+      async graphql<T>(_q: string, vars: Record<string, unknown>): Promise<T> {
+        if (vars.number === 9) {
+          return { repository: { pullRequest: { mergeCommit: { oid: 'M' }, commits: { totalCount: 1 } } } } as T
+        }
+        return {
+          repository: {
+            object: {
+              blame: {
+                ranges: [
+                  {
+                    startingLine: 1,
+                    endingLine: 4,
+                    commit: {
+                      oid: 'O',
+                      committedDate: '2026-07-01T00:00:00Z',
+                      messageHeadline: 'feat: counters',
+                      associatedPullRequests: { nodes: assocNodes },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        } as T
+      },
+    }
+  }
+
+  it('blame ladder: a gated PR origin links as traced, sessions joined on its OWN net-added rows', async () => {
+    const w = await world()
+    await w.session('agent1', 'claude-code')
+    await w.ticket('AL-166')
+    await w.pr(2, '2026-07-01T00:00:00.000Z', { title: 'feat: counters' })
+    await w.pr(6, '2026-07-03T00:00:00.000Z', { title: 'outer carrier' })
+    await w.pr(9, '2026-07-24T00:00:00.000Z', { headRef: 'fix/AL-166-double-count', title: 'fix the counter' })
+    // The stacked double-record: the inner #2 (with a session) and the later
+    // outer carrier #6 (sessionless) both hold the removed hashes. The blame
+    // path must read #2's own rows.
+    for (const text of ['const bad1 = old()', 'const bad2 = old()', 'const bad3 = old()']) {
+      const h = lineHash(normalizeLine(text))
+      await w.line(2, 'added', h, 'agent1')
+      await w.line(6, 'added', h, null)
+      await w.line(9, 'removed', h)
+    }
+    w.deps.github = blameGithub([
+      {
+        number: 6,
+        title: 'outer carrier',
+        mergedAt: '2026-07-03T00:00:00Z',
+        repository: { nameWithOwner: 'acme/widgets' },
+      },
+      {
+        number: 2,
+        title: 'feat: counters',
+        mergedAt: '2026-07-01T00:00:00Z',
+        repository: { nameWithOwner: 'acme/widgets' },
+      },
+    ])
+
+    expect(await traceDefect(w.deps, { key: 'AL-166' })).toBe('linked')
+    const row = (await getDefect(t.db, w.deps.orgId, 'AL-166'))!
+    expect(row).toMatchObject({
+      status: 'linked',
+      originNumber: 2,
+      originSource: 'traced',
+      originResolver: 'gate',
+      originKind: 'pr',
+      originCommitSha: 'O',
+      originHarness: 'claude-code',
+      originSessionId: 'agent1',
+      aiIntroduced: true,
+      tracedLines: 3,
+      latentDays: 19,
+    })
+    // Only the selected origin is kept.
+    expect(row.originCandidates).toHaveLength(1)
+    expect(row.originCandidates[0]).toMatchObject({ number: 2, lines: 3 })
+    expect(row.originCandidates[0]!.introducedLines).toHaveLength(3)
+    // With no LLM, the culprit block comes from the traced lines: the code
+    // before the fix, the origin's removed lines marked.
+    const block = row.originCandidates[0]!.culpritBlocks![0]!
+    expect(block).toMatchObject({ path: 'src/a.ts', startLine: 1, endLine: 4 })
+    expect(block.lines.filter((l) => l.traced).map((l) => l.no)).toEqual([2, 3, 4])
+    expect(block.lines[1]!.text).toBe('const bad1 = old()')
+    // The stored fix diff is the display render, without blame annotations.
+    expect(row.originCandidates[0]!.contextDiff).not.toContain('[commit')
+  })
+
+  it('blame ladder: a no-PR origin links to the COMMIT itself', async () => {
+    const w = await world()
+    await w.ticket('AL-167')
+    await w.pr(9, '2026-07-24T00:00:00.000Z', { headRef: 'fix/AL-167-cache', title: 'fix pricing' })
+    w.deps.github = blameGithub([]) // the blamed commit belongs to no PR
+
+    expect(await traceDefect(w.deps, { key: 'AL-167' })).toBe('linked')
+    const row = (await getDefect(t.db, w.deps.orgId, 'AL-167'))!
+    expect(row).toMatchObject({
+      status: 'linked',
+      originKind: 'commit',
+      originNumber: null,
+      originCommitSha: 'O',
+      originCommitMsg: 'feat: counters',
+      originCommitDate: '2026-07-01T00:00:00.000Z',
+      originSource: 'traced',
+      aiIntroduced: false,
+      latentDays: 19, // from the commit's date
+    })
+    expect(row.originUrl).toContain('/commit/O')
+    expect(row.originCandidates).toHaveLength(1)
+    expect(row.originCandidates[0]).toMatchObject({ number: 0, sha: 'O', lines: 3 })
+  })
+
+  it('blame ladder: an unblameable fix is untraced, with no fallback attribution', async () => {
+    const w = await world()
+    await w.session('agent2', 'codex')
+    await w.ticket('AL-168')
+    await w.pr(2, '2026-07-01T00:00:00.000Z')
+    await w.pr(9, '2026-07-24T00:00:00.000Z', { headRef: 'fix/AL-168-x' })
+    for (const h of ['h1', 'h2', 'h3']) {
+      await w.line(2, 'added', h, 'agent2')
+      await w.line(9, 'removed', h)
+    }
+    // GitHub names no merge commit: blame is the only witness the trace accepts.
+    w.deps.github = {
+      json: async () => null,
+      paged: async () => [],
+      raw: async () => null,
+      graphql: async <T>() => ({ repository: { pullRequest: { mergeCommit: null } } }) as T,
+    }
+    expect(await traceDefect(w.deps, { key: 'AL-168' })).toBe('untraced')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-168')).toMatchObject({
+      status: 'untraced',
+      fixNumber: 9,
+      originNumber: null,
+      originCandidates: [],
+    })
+  })
+})
+
+describe('planOriginV2 (blame ladder: gate + veto + agent)', () => {
+  it('keeps the gated origin when the veto confirms or never ran', () => {
+    expect(planOriginV2(true, false, false)).toBe('gated')
+    expect(planOriginV2(true, false, true)).toBe('gated')
+  })
+
+  it('a dispute (or no gate) hands the verdict to the agent', () => {
+    expect(planOriginV2(true, true, true)).toBe('agent')
+    expect(planOriginV2(false, false, true)).toBe('agent')
+  })
+
+  it('no gate and no agent link is an honest none', () => {
+    expect(planOriginV2(false, false, false)).toBe('none')
+    expect(planOriginV2(true, true, false)).toBe('none')
+  })
+})

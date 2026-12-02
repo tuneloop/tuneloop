@@ -119,8 +119,8 @@ interface WindowOptions {
   complexity?: ComplexityBucket[]
 }
 
-/** Postgres placeholders, numbered as they are bound; `$1` is always the organization. */
-class Params {
+/** Postgres placeholders, numbered as they are bound; `$1` is always the organization. Shared with defect-rate.ts. */
+export class Params {
   readonly values: unknown[]
   constructor(orgId: string) {
     this.values = [orgId]
@@ -189,7 +189,7 @@ function scopeCostPopulation(scope: MetricScope, p: Params, artifactAlias = 'a')
  * wrote a link; here a ticket's charges come from its PRs through the view
  * and write none, so a scope's money on a ticket is reached only this way.
  */
-function artifactReach(
+export function artifactReach(
   scope: MetricScope,
   p: Params,
   artifactAlias = 'a',
@@ -947,4 +947,338 @@ export async function ticketItypes(
     p.values,
   )
   return rows.map((r) => ({ key: r.key, label: itypeLabel(r.key, r.label), count: Number(r.count) }))
+}
+
+// ---------------------------------------------------------------------------
+// Time to ship (docs/metrics.md §5). Enterprise serves a demo mock here
+// (apps/server/src/mock/time-to-ship.ts, its V2), so the response's shape
+// and its aggregation (`median`, the trend, the breakdown, fastest first)
+// are the mock's, and the durations are this port's own: from the first
+// spend that reached an item to its merge or close.
+// ---------------------------------------------------------------------------
+
+/** What the breakdown splits by: a PR's repo or size, a ticket's Jira type. */
+export type ShipGroupBy = 'repo' | 'size' | 'type'
+
+/** A median time to ship, in hours (null with nothing shipped), over `count` items. */
+export interface ShipStat {
+  hours: number | null
+  count: number
+}
+
+export interface ShipPoint {
+  bucket: string
+  count: number
+  hours: number | null
+}
+
+export interface ShipGroup {
+  /** A repo, a size bucket (or `none`), a Jira type's key (or `none`). */
+  key: string
+  label: string
+  hours: number | null
+  count: number
+}
+
+export interface TimeToShip {
+  kpi: { current: ShipStat; previous: ShipStat | null }
+  /** Per bucket of the axis, dated when each item shipped. */
+  points: ShipPoint[]
+  buckets: string[]
+  /** Fastest first; empty without `by`. */
+  breakdown: ShipGroup[]
+  /** One line per group, in the breakdown's order. */
+  series: Array<{ key: string; label: string; points: ShipPoint[] }>
+  /** Tickets: the Jira types of what shipped in the window, before the Type filter. */
+  itypeOptions: Array<{ key: string; label: string; count: number }>
+}
+
+export interface ShippedItem {
+  id: string
+  kind: ArtifactKind
+  ident: string | null
+  repo: string | null
+  title: string | null
+  externalId: string | null
+  issueType: string | null
+  complexity: number | null
+  /** Its creation or its first AI work, whichever came first (`shipRows`). */
+  startedAt: string
+  completedAt: string
+  hours: number
+}
+
+interface ShipOptions extends WindowOptions {
+  /** The start of the span before `from` (which ends at `from`), for the headline's change. */
+  previousFrom?: Date | string
+  /** Tickets: Jira type keys. Undefined is every type; an empty list is none. */
+  itypes?: string[]
+  by?: ShipGroupBy
+}
+
+interface ShipRow extends ShippedItem {
+  issueKey: string
+  bucket: string | null
+}
+
+/** The mock's `median`: the middle value, or the mean of the middle two. */
+function median(xs: number[]): number | null {
+  if (!xs.length) return null
+  const s = xs.slice().sort((a, b) => a - b)
+  const mid = Math.floor(s.length / 2)
+  return s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2
+}
+
+/** A PR's size bucket by its changed lines (`COMPLEXITY_RANGES`), or `none`. */
+function sizeOf(complexity: number | null): string {
+  if (complexity == null) return 'none'
+  for (const [key, [lo, hi]] of Object.entries(COMPLEXITY_RANGES)) {
+    if (complexity >= lo && complexity <= hi) return key
+  }
+  return 'none'
+}
+
+/**
+ * Every item of the kind shipped in the window, with when work on it began.
+ * The population is cost per artifact's shipped one (a merged PR a session
+ * is linked to, a done ticket; in a repo the App reaches; of the sizes asked
+ * for), narrowed to what the scope's sessions touched (`artifactReach`).
+ * Under a scope an item still keeps its whole time: its clock starts at the
+ * first spend anyone put into it.
+ *
+ * The clock starts at the item's creation (a PR's opening, a ticket's filing)
+ * or at its first AI work, whichever came first. Its first AI work is the
+ * earliest usage row charged to it, or, when nothing was charged to it, the
+ * start of the earliest session linked to it. So a ticket's time includes its
+ * wait in the backlog, and a PR a session only reviewed runs from its opening.
+ * An item no session reached before it shipped is left out: AI work didn't
+ * help ship it. Synthetic sessions count for neither.
+ */
+async function shipRows(
+  db: DB,
+  orgId: string,
+  kind: ArtifactKind,
+  opts: ShipOptions,
+  bucket?: Bucket,
+): Promise<ShipRow[]> {
+  const scope = opts.scope ?? ORG_SCOPE
+  const p = new Params(orgId)
+  const contributed =
+    kind === 'pr'
+      ? 'AND EXISTS (SELECT 1 FROM session_artifacts spx WHERE spx.org_id = a.org_id AND spx.artifact_id = a.id)'
+      : ''
+  const span = { from: opts.previousFrom && opts.from ? opts.previousFrom : opts.from, to: opts.to }
+  const rows = await db.all<
+    Omit<ShipRow, 'startedAt' | 'completedAt' | 'hours' | 'complexity'> & {
+      startedAt: Date
+      completedAt: Date
+      hours: number
+      complexity: number | null
+    }
+  >(
+    `WITH res AS MATERIALIZED (
+       SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1
+     ),
+     pop AS MATERIALIZED (
+       SELECT a.id, a.kind, a.ident, a.repo, a.title, a.external_id, a.details->>'issuetype' AS issue_type,
+              ${itypeKeySql('a')} AS issue_key, a.complexity, a.created_at, a.completed_at
+         FROM artifacts a
+        WHERE a.org_id = $1 AND ${shippedPopulation(kind, 'a')} ${completionWindow(span, p)} ${contributed}
+              ${complexityWhere(opts.complexity, 'a', kind)} AND ${artifactReach(scope, p, 'a', 'res')}
+              AND ${reachableRepo('a')}
+     ),
+     charged AS (
+       SELECT r.artifact_id, MIN(COALESCE(u.ts, s.started_at)) AS first_at
+         FROM pop
+         JOIN res r ON r.artifact_id = pop.id
+         JOIN block_usage bu ON bu.org_id = $1 AND bu.session_id = r.session_id AND bu.block_idx = r.block_idx
+         JOIN usage_facts u ON u.org_id = $1 AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+         JOIN sessions s ON s.org_id = $1 AND s.session_id = u.session_id
+        WHERE s.synthetic IS NULL
+        GROUP BY r.artifact_id
+     ),
+     linked AS (
+       SELECT sa.artifact_id, MIN(s.started_at) AS first_at
+         FROM pop
+         JOIN session_artifacts sa ON sa.org_id = $1 AND sa.artifact_id = pop.id
+         JOIN sessions s ON s.org_id = $1 AND s.session_id = sa.session_id
+        WHERE s.synthetic IS NULL
+        GROUP BY sa.artifact_id
+     ),
+     timed AS (
+       SELECT pop.*, COALESCE(c.first_at, l.first_at) AS ai_at
+         FROM pop
+         LEFT JOIN charged c ON c.artifact_id = pop.id
+         LEFT JOIN linked l ON l.artifact_id = pop.id
+     ),
+     clocked AS (
+       -- LEAST skips a NULL: an item with no recorded creation starts at its first AI work.
+       SELECT timed.*, LEAST(created_at, ai_at) AS started_at FROM timed WHERE ai_at < completed_at
+     )
+     SELECT id, kind, ident, repo, title, external_id AS "externalId", issue_type AS "issueType",
+            issue_key AS "issueKey", complexity, started_at AS "startedAt", completed_at AS "completedAt",
+            EXTRACT(EPOCH FROM (completed_at - started_at)) / 3600.0 AS hours,
+            ${bucket ? bucketExpr('completed_at', bucket) : 'NULL'} AS bucket
+       FROM clocked`,
+    p.values,
+  )
+  return rows.map((r) => ({
+    ...r,
+    complexity: r.complexity == null ? null : Number(r.complexity),
+    startedAt: new Date(r.startedAt).toISOString(),
+    completedAt: new Date(r.completedAt).toISOString(),
+    hours: Number(r.hours),
+  }))
+}
+
+/** The Type filter, after the options are read off the unfiltered rows. */
+function byItypes(rows: ShipRow[], kind: ArtifactKind, itypes: string[] | undefined): ShipRow[] {
+  if (kind !== 'ticket' || !itypes) return rows
+  const keep = new Set(itypes)
+  return rows.filter((r) => keep.has(r.issueKey))
+}
+
+function shipStat(rows: ShipRow[]): ShipStat {
+  return { hours: median(rows.map((r) => r.hours)), count: rows.length }
+}
+
+/** The rows in the window proper, and those in the span before it (null when there is none). */
+function splitSpans(rows: ShipRow[], opts: ShipOptions): { current: ShipRow[]; previous: ShipRow[] | null } {
+  if (!opts.previousFrom || !opts.from) return { current: rows, previous: null }
+  const from = new Date(opts.from).getTime()
+  return {
+    current: rows.filter((r) => Date.parse(r.completedAt) >= from),
+    previous: rows.filter((r) => Date.parse(r.completedAt) < from),
+  }
+}
+
+/** The mock's `trendV2`: per bucket of the axis, how many shipped and their median. */
+function trend(rows: ShipRow[], buckets: string[]): ShipPoint[] {
+  const byBucket = new Map<string, number[]>()
+  for (const r of rows) {
+    if (!r.bucket) continue
+    const list = byBucket.get(r.bucket)
+    if (list) list.push(r.hours)
+    else byBucket.set(r.bucket, [r.hours])
+  }
+  return buckets.map((b) => {
+    const xs = byBucket.get(b) ?? []
+    return { bucket: b, count: xs.length, hours: median(xs) }
+  })
+}
+
+function groupOf(r: ShipRow, by: ShipGroupBy): { key: string; label: string } {
+  if (by === 'repo') return { key: r.repo ?? 'none', label: r.repo ?? 'none' }
+  if (by === 'size') {
+    const key = sizeOf(r.complexity)
+    return { key, label: key }
+  }
+  const key = r.issueKey || 'none'
+  return { key, label: key === 'none' ? 'none' : itypeLabel(key, r.issueType) }
+}
+
+/**
+ * Time to ship for one kind: the headline (and its change against the span
+ * before), the trend, and with `by` the breakdown and a line per group.
+ * The size filter applies to PRs, the Type filter to tickets, and both to
+ * every series here (unlike cost per artifact's Type filter, which narrows
+ * only its throughput: there is no shared money to count twice).
+ */
+export async function timeToShip(
+  db: DB,
+  orgId: string,
+  kind: ArtifactKind,
+  bucket: Bucket,
+  opts: ShipOptions = {},
+): Promise<TimeToShip> {
+  const all = await shipRows(db, orgId, kind, opts, bucket)
+  const spans = splitSpans(all, opts)
+
+  const counts = new Map<string, { raw: string | null; count: number }>()
+  if (kind === 'ticket') {
+    for (const r of spans.current) {
+      if (!r.issueKey) continue
+      const c = counts.get(r.issueKey)
+      if (c) c.count++
+      else counts.set(r.issueKey, { raw: r.issueType, count: 1 })
+    }
+  }
+  const itypeOptions = [...counts.entries()]
+    .map(([key, c]) => ({ key, label: itypeLabel(key, c.raw), count: c.count }))
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+
+  const current = byItypes(spans.current, kind, opts.itypes)
+  const previous = spans.previous ? byItypes(spans.previous, kind, opts.itypes) : null
+
+  const set = new Set<string>()
+  if (opts.from && opts.to) (await bucketAxis(db, opts.from, opts.to, bucket)).forEach((b) => set.add(b))
+  current.forEach((r) => r.bucket && set.add(r.bucket))
+  const buckets = [...set].sort()
+
+  const breakdown: ShipGroup[] = []
+  const series: TimeToShip['series'] = []
+  const by = opts.by && (opts.by === 'type' ? kind === 'ticket' : kind === 'pr') ? opts.by : undefined
+  if (by) {
+    const groups = new Map<string, { label: string; rows: ShipRow[] }>()
+    for (const r of current) {
+      const g = groupOf(r, by)
+      const entry = groups.get(g.key)
+      if (entry) entry.rows.push(r)
+      else groups.set(g.key, { label: g.label, rows: [r] })
+    }
+    for (const [key, g] of groups) {
+      breakdown.push({ key, label: g.label, ...shipStat(g.rows) })
+      series.push({ key, label: g.label, points: trend(g.rows, buckets) })
+    }
+    breakdown.sort((a, b) => (a.hours ?? Infinity) - (b.hours ?? Infinity) || a.key.localeCompare(b.key))
+    const order = new Map(breakdown.map((g, i) => [g.key, i]))
+    series.sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0))
+  }
+
+  return {
+    kpi: { current: shipStat(current), previous: previous ? shipStat(previous) : null },
+    points: trend(current, buckets),
+    buckets,
+    breakdown,
+    series,
+    itypeOptions,
+  }
+}
+
+/** The headline alone: the tile's figure when the Time to ship panels aren't open. */
+export async function timeToShipKpi(
+  db: DB,
+  orgId: string,
+  kind: ArtifactKind,
+  opts: ShipOptions = {},
+): Promise<TimeToShip['kpi']> {
+  const spans = splitSpans(await shipRows(db, orgId, kind, opts), opts)
+  const current = byItypes(spans.current, kind, opts.itypes)
+  const previous = spans.previous ? byItypes(spans.previous, kind, opts.itypes) : null
+  return { current: shipStat(current), previous: previous ? shipStat(previous) : null }
+}
+
+/**
+ * The shipped items behind the numbers (the mock's `artifacts`): newest
+ * first as there, or slowest first (`sort: 'time'`); `limit` caps the page,
+ * `totalRows` counts them all.
+ */
+export async function shippedItems(
+  db: DB,
+  orgId: string,
+  kind: ArtifactKind,
+  opts: ShipOptions & { sort?: 'shipped' | 'time'; limit?: number } = {},
+): Promise<{ rows: ShippedItem[]; totalRows: number }> {
+  const { previousFrom: _ignored, ...window } = opts
+  const rows = byItypes(await shipRows(db, orgId, kind, window), kind, opts.itypes)
+  rows.sort((a, b) =>
+    opts.sort === 'time'
+      ? b.hours - a.hours || a.id.localeCompare(b.id)
+      : b.completedAt.localeCompare(a.completedAt) || a.id.localeCompare(b.id),
+  )
+  const page = opts.limit && opts.limit > 0 ? rows.slice(0, Math.floor(opts.limit)) : rows
+  return {
+    rows: page.map(({ issueKey: _k, bucket: _b, ...item }) => item),
+    totalRows: rows.length,
+  }
 }
