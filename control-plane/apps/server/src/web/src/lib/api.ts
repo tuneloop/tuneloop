@@ -1656,7 +1656,7 @@ function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string
   return params.toString()
 }
 
-/** AI defect rate (docs/metrics.md §6): W, in days, or none. */
+/** Defect rate (docs/metrics.md §6): W, in days, or none. */
 export type DefectLookback = '7' | '14' | '30' | '90' | 'none'
 /** What defect rate's breakdown splits by: the agent, the PR's size, its repository. */
 export type DefectGroupBy = 'harness' | 'complexity' | 'repo'
@@ -1734,7 +1734,7 @@ export interface DefectRateMetric {
   points: DefectRatePoint[]
   series: Array<{ label: string; points: DefectRatePoint[] }>
   breakdown: Array<{ label: string; num: number; denom: number; rate: number | null }>
-  counts: { linked: number; untraced: number; unlinked: number; aiIntroduced: number }
+  counts: { linked: number; untraced: number; unlinked: number }
   medianLatentDays: number | null
   medianTimeToFixDays: number | null
   defects: DefectSummary[]

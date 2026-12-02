@@ -275,14 +275,15 @@ describe('time to ship', () => {
   })
 })
 
-describe('AI defect rate', () => {
-  // X's PR #1 (merged 2 days ago) caused AL-1; Y's #2 (3 days ago) and X's #4 (10 days ago) are AI-assisted and
-  // clean. AL-2 found no fix PR.
+describe('defect rate', () => {
+  // X's PR #1 (merged 2 days ago) caused AL-1; Y's #2 (3 days ago) and X's #4 (10 days ago) are clean, and so is
+  // #5 (4 days ago), which no session wrote. AL-2 found no fix PR.
   beforeAll(async () => {
-    for (const [n, mergedDaysAgo] of [
-      [1, 2],
-      [2, 3],
-      [4, 10],
+    for (const [n, mergedDaysAgo, ai] of [
+      [1, 2, 12],
+      [2, 3, 12],
+      [4, 10, 12],
+      [5, 4, 0],
     ] as const) {
       await h.db.run(
         `INSERT INTO pull_requests (org_id, repo_owner, repo_name, number, artifact_id, state, merged_at)
@@ -291,8 +292,8 @@ describe('AI defect rate', () => {
       )
       await h.db.run(
         `INSERT INTO pr_attributions (org_id, repo_owner, repo_name, number, version, added_total, added_ai)
-         VALUES ($1, 'o', 'r', $2, 1, 20, 12)`,
-        [owner.orgId, n],
+         VALUES ($1, 'o', 'r', $2, 1, 20, $3)`,
+        [owner.orgId, n, ai],
       )
     }
     const row = (key: string, linked: boolean) => ({
@@ -336,12 +337,13 @@ describe('AI defect rate', () => {
     scope: { team: string | null; userId: string | null }
   }
 
-  it('the share of AI-assisted PRs that caused a bug within W, and the window before', async () => {
+  it('the share of merged PRs that caused a bug within W, and the window before', async () => {
     const res = await get(owner, '/api/metrics/defect-rate?days=7')
     expect(res.statusCode).toBe(200)
     const b = res.json() as DefectBody
     expect(b.lookback).toBe(14)
-    expect(b.kpi.current).toMatchObject({ num: 1, denom: 2, rate: 0.5 })
+    expect(b.kpi.current).toMatchObject({ num: 1, denom: 3 })
+    expect(b.kpi.current.rate).toBeCloseTo(1 / 3)
     expect(b.kpi.previous).toMatchObject({ num: 0, denom: 1 })
     expect(b.counts).toMatchObject({ linked: 1, unlinked: 1 })
     expect(b.defects.map((d) => d.ticketKey).sort()).toEqual(['AL-1', 'AL-2'])
@@ -360,7 +362,7 @@ describe('AI defect rate', () => {
   it('the headline alone, for the tile', async () => {
     const res = await get(owner, '/api/metrics/defect-rate/kpi?days=7&lookback=none')
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toMatchObject({ current: { num: 1, denom: 2 }, lookback: null })
+    expect(res.json()).toMatchObject({ current: { num: 1, denom: 3 }, lookback: null })
   })
 
   it("one bug's chain, only where the viewer's scope reaches it", async () => {

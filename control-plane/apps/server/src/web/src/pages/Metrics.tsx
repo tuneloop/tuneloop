@@ -3,7 +3,7 @@
  * (apps/server/src/client/kpis.ts and metrics/), one metric at a time. A row
  * of tiles, one per metric; clicking one shows its panels below, as
  * enterprise's tiles do. Time to ship's panels are in TimeToShip.tsx (§5),
- * AI defect rate's in DefectRate.tsx (§6). Cost per shipped artifact's
+ * defect rate's in DefectRate.tsx (§6). Cost per shipped artifact's
  * (metrics/costArtifact.ts, §4):
  *
  * - the headline tile: cost per merged PR, or per closed Jira item, with the
@@ -432,7 +432,7 @@ export function Metrics() {
         </TileButton>
         <TileButton on={metric === 'defects'} onClick={() => pick('defects')}>
           <Tile
-            label="AI defect rate"
+            label="Defect rate"
             tone={metric === 'defects' ? 'primary' : undefined}
             className={cn('h-full', metric === 'defects' ? 'border-primary' : 'hover:border-subtle')}
             value={
@@ -443,7 +443,7 @@ export function Metrics() {
             }
             sub={
               defectKpi
-                ? `${defectKpi.current.num} of ${defectKpi.current.denom} AI-assisted PRs led to a bug${
+                ? `${defectKpi.current.num} of ${defectKpi.current.denom} PRs led to a bug${
                     lookback === 'none' ? '' : ` within ${lookback} days`
                   }`
                 : 'Loading…'

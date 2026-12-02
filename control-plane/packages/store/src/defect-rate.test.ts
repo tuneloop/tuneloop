@@ -1,5 +1,5 @@
 /**
- * AI defect rate's read (docs/metrics.md §6): enterprise's
+ * Defect rate's read (docs/metrics.md §6): enterprise's
  * composeDefectRate cases (defects.test.ts), ported, and the two reads it
  * composes, on this repository's scope.
  */
@@ -78,7 +78,7 @@ function linkedDefect(over: Partial<DefectListRow> = {}): DefectListRow {
 const Q = { days: 30 as const, lookback: 14, bucket: 'week' as const, by: '' as const, now: NOW }
 
 describe('composeDefectRate', () => {
-  it('rates distinct defective origin PRs over AI-assisted PRs', () => {
+  it('rates distinct defective origin PRs over merged PRs', () => {
     const denoms = [
       denom(1, '2026-08-10T00:00:00Z'),
       denom(2, '2026-08-11T00:00:00Z'),
@@ -102,8 +102,8 @@ describe('composeDefectRate', () => {
     expect(r.counts.linked).toBe(1)
   })
 
-  it('a defect tracing to a non-AI-assisted origin never inflates the rate', () => {
-    const denoms = [denom(2, '2026-08-11T00:00:00Z')] // origin #1 is NOT in the denominator
+  it('a defect tracing to an origin outside the denominator never inflates the rate', () => {
+    const denoms = [denom(2, '2026-08-11T00:00:00Z')] // origin #1 is NOT in the denominator (another team's, say)
     const r = composeDefectRate(Q, denoms, [linkedDefect()])
     expect(r.kpi.current).toMatchObject({ num: 0, denom: 1 })
     expect(r.defects).toHaveLength(1)
@@ -140,11 +140,14 @@ describe('composeDefectRate', () => {
       denom(1, '2026-08-10T00:00:00Z', { harness: 'claude-code' }),
       denom(2, '2026-08-10T00:00:00Z', { harness: 'codex' }),
       denom(3, '2026-08-11T00:00:00Z', { harness: 'codex' }),
+      denom(4, '2026-08-11T00:00:00Z', { harness: null }),
     ]
     const r = composeDefectRate({ ...Q, by: 'harness' }, denoms, [linkedDefect()])
     expect(r.breakdown[0]).toMatchObject({ label: 'Claude Code', num: 1, denom: 1 })
     expect(r.breakdown[1]).toMatchObject({ label: 'Codex', num: 0, denom: 2 })
-    expect(r.series.map((s) => s.label)).toEqual(['Claude Code', 'Codex'])
+    // A PR no session wrote lines of is its own group.
+    expect(r.breakdown[2]).toMatchObject({ label: 'No agent', num: 0, denom: 1 })
+    expect(r.series.map((s) => s.label)).toEqual(['Claude Code', 'Codex', 'No agent'])
     // A bucket's series add up to the overall point.
     const b = defectBucketKey('2026-08-10T00:00:00Z', 'week')
     const overall = r.points.find((p) => p.bucket === b)!
@@ -202,9 +205,10 @@ afterAll(async () => {
 
 describe('the reads, on the spender rule', () => {
   /**
-   * X (team A) wrote PR #1, merged and AI-assisted, which caused AL-1; Y
-   * (team B) wrote #2, AI-assisted. #3 merged with no session's lines. AL-2
-   * found no fix PR.
+   * X (team A) wrote PR #1, merged, which caused AL-1; Y (team B) wrote
+   * #2. #3 merged with no session's lines, and #4 with no attribution read
+   * yet. #5 is still open, and #6 merged in a repo the App doesn't reach.
+   * AL-2 found no fix PR.
    */
   async function world() {
     const org = `org_dr_${++orgs}`
@@ -228,6 +232,17 @@ describe('the reads, on the spender rule', () => {
     const b = await createTeam(t.db, org, 'B')
     await setMemberTeam(t.db, org, people.x!, a)
     await setMemberTeam(t.db, org, people.y!, b)
+    await t.db.run(`INSERT INTO github_repos (org_id, repo_owner, repo_name) VALUES ($1, 'acme', 'widgets')`, [org])
+    for (const n of [4, 5, 6]) {
+      await upsertPullRequest(t.db, org, {
+        ...(n === 6 ? { repoOwner: 'far', repoName: 'away' } : REPO),
+        number: n,
+        state: n === 5 ? 'open' : 'merged',
+        mergedAt: n === 5 ? null : '2026-08-10T00:00:00.000Z',
+        additions: 30,
+        deletions: 7,
+      })
+    }
     for (const [n, who, ai] of [
       [1, 'x', 4],
       [2, 'y', 2],
@@ -290,13 +305,17 @@ describe('the reads, on the spender rule', () => {
   const read = (org: string, scope: MetricScope) =>
     defectRateDenominators(t.db, org, { from: null, now: NOW, scope }).then((rows) => rows.map((r) => r.number).sort())
 
-  it("counts AI-assisted PRs, a team's being those its sessions touched", async () => {
+  it("counts every merged PR in a repo the App reaches, a team's being those its sessions touched", async () => {
     const { org, a, b } = await world()
-    expect(await read(org, ORG_SCOPE)).toEqual([1, 2])
+    expect(await read(org, ORG_SCOPE)).toEqual([1, 2, 3, 4])
     expect(await read(org, team(a))).toEqual([1])
     expect(await read(org, team(b))).toEqual([2])
     const [one] = await defectRateDenominators(t.db, org, { from: null, now: NOW, scope: team(a) })
     expect(one).toMatchObject({ lines: 10, harness: 'claude-code', mergedAt: '2026-08-10T00:00:00.000Z' })
+    const all = await defectRateDenominators(t.db, org, { from: null, now: NOW, scope: ORG_SCOPE })
+    // No session wrote #3's lines; #4 is sized by GitHub's counts until content match reads it.
+    expect(all.find((r) => r.number === 3)).toMatchObject({ lines: 10, harness: null })
+    expect(all.find((r) => r.number === 4)).toMatchObject({ lines: 37, harness: null })
   })
 
   it("lists a scope's defects by their origin PR, and hides an unlinked one from a scope", async () => {

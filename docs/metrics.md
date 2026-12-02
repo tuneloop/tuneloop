@@ -10,14 +10,14 @@ The four metrics, in the order they are built:
 
 1. **Cost per shipped artifact** (§4).
 2. **Time to ship** (§5).
-3. AI defect rate.
+3. **Defect rate** (§6): enterprise's AI defect rate, over every merged PR.
 4. Code churn rate: not ported for now (decided 2026-12-01).
 
 Enterprise's fifth, Session Outcome Rate, is not ported. Each metric gets its
 own section here when its turn comes.
 
 Status (2026-12-01): teams (§1–3), cost per shipped artifact (§4) and time
-to ship (§5) built, in three stacked PRs; AI defect rate (§6) in two more,
+to ship (§5) built, in three stacked PRs; defect rate (§6) in two more,
 its pipeline and its page. Its LLM steps are next.
 
 ## 1. Why teams come first
@@ -202,18 +202,19 @@ not ported: there are no features here.
 - The mock's AI-assisted tag: every item here was reached by a session.
 - The day/week/month picker: the bucket follows the window, as on §4.
 
-## 6. AI defect rate
+## 6. Defect rate
 
-Enterprise's (docs/plans/ai-defect-rate.md, packages/store/src/defects.ts
-and defect-rate.ts, apps/worker/src/defect-trace.ts and defect-blame.ts),
-ported.
+Enterprise's AI defect rate (docs/plans/ai-defect-rate.md,
+packages/store/src/defects.ts and defect-rate.ts,
+apps/worker/src/defect-trace.ts and defect-blame.ts), ported, and read over
+every merged PR rather than the AI-assisted ones (discussion of
+2026-12-02).
 
 ### What it measures
 
-- **The rate:** of the AI-assisted PRs merged in a window, the share whose
-  lines caused a confirmed bug that surfaced within W days of the merge
-  (default 14). A PR is AI-assisted when content match credited a session
-  with any of its lines (`pr_attributions.added_ai > 0`).
+- **The rate:** of the PRs merged in a window, in repositories the App
+  reaches, the share whose lines caused a confirmed bug that surfaced
+  within W days of the merge (default 14).
 - **A defect** is a Jira Bug closed as done. Won't-do and its kin (won't
   fix, duplicate, cannot reproduce) never count.
 - **Its origin** is the PR, or bare commit, that last wrote the lines the
@@ -239,21 +240,23 @@ A sweep, a queue and a trace, in the control plane:
   - the origin, when one PR or commit holds at least 60% of the blamed
     removed lines and at least 3: `linked`, `traced`. Otherwise `untraced`;
     with no fix PR, `unlinked`. Both are shown, and neither is counted.
-  - AI-introduced: a session wrote most of the origin's blamed lines, read
-    from the ledger on the exact lines blamed.
+  - the session that wrote most of the origin's blamed lines, read from the
+    ledger on the exact lines blamed, and its agent. Recorded
+    (`ai_introduced`), and not reported as a share.
 - **Rows** (`defects`, control-plane migration 020) are written whole per
   ticket, so a re-trace converges; a reopened ticket's row is deleted.
 
 ### The page
 
-- **The tile:** the rate, how many of how many AI-assisted PRs, and the
-  change against the span before. Lower is better.
+- **The tile:** the rate, how many of how many merged PRs, and the change
+  against the span before. Lower is better.
 - **Controls:** the lookback W (7, 14, 30, 90 days, or none) and a
-  breakdown by agent, size or repository. Defect rate reads PRs alone, so
-  the PR / Ticket toggle isn't shown.
-- **The strip:** the rate, the bugs chained, the share AI-introduced, the
-  median days a bug hid (latent) and to fix it, and how many closed bugs
-  couldn't be chained.
+  breakdown by agent, size or repository. A PR's agent is the one whose
+  sessions wrote most of its lines; a PR no session wrote lines of is "No
+  agent". Defect rate reads PRs alone, so the PR / Ticket toggle isn't
+  shown.
+- **The strip:** the rate, the bugs chained, the median days a bug hid
+  (latent) and to fix it, and how many closed bugs couldn't be chained.
 - **Defect rate over time:** a bar per bucket, hatched while younger than W;
   with a breakdown, a bar per group.
 - **Defect rate by group:** worst first, against the overall rate.
@@ -268,6 +271,13 @@ does.
 
 ### Where it differs from enterprise
 
+- **Every merged PR counts, not only AI-assisted ones** (content match
+  credited a session with a line, `pr_attributions.added_ai > 0`). Most PRs
+  are AI-assisted, so the two rates are close, and the agent breakdown still
+  reads the rest apart. A PR content match hasn't read yet is sized by
+  GitHub's line counts.
+- **No share of bugs AI-introduced, and no AI / not tag on a bug.** A bug's
+  row says which session wrote its origin, when one did.
 - **The merge commit comes from GraphQL's `mergeCommit`.** REST's
   `merge_commit_sha` is gone from API version 2026-03-10.
 - **No LLM yet.** Enterprise has three LLM steps on top of the blame: a veto

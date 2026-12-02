@@ -3,7 +3,7 @@
  * enterprise's `/api/cost-artifact` and `/api/cost-artifact-unconverted`
  * (apps/server/src/routes/dashboard.ts), and time to ship (§5), the shape of
  * enterprise's mocked `/api/time-to-ship` (its V2), with this repository's
- * scope in place of its team and repo filters, and AI defect rate (§6),
+ * scope in place of its team and repo filters, and defect rate (§6),
  * enterprise's `/api/defect-rate` and `/api/defect`. Each metric also has a
  * `kpi` route, for its tile while another metric's panels are open.
  *
@@ -226,7 +226,7 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
   })
 
   /**
-   * AI defect rate: the headline and the window before, the trend with its
+   * Defect rate: the headline and the window before, the trend with its
    * maturing buckets, the breakdown, the bugs and the PRs that led to them.
    */
   app.get('/api/metrics/defect-rate', async (request, reply) => {

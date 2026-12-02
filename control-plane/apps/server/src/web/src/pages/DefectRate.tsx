@@ -1,18 +1,19 @@
 /**
- * AI defect rate's panels on the Metrics tab (docs/metrics.md §6):
- * enterprise's apps/server/src/client/metrics/defectRate.ts, in React.
+ * Defect rate's panels on the Metrics tab (docs/metrics.md §6):
+ * enterprise's AI defect rate (apps/server/src/client/metrics/defectRate.ts),
+ * in React, over every merged PR rather than the AI-assisted ones.
  *
- * - The strip: the rate, the bugs chained, the share AI-introduced, the
- *   median time a bug hid and the median time to fix it, and how many closed
- *   bugs couldn't be chained.
+ * - The strip: the rate, the bugs chained, the median time a bug hid and the
+ *   median time to fix it, and how many closed bugs couldn't be chained.
  * - The rate per bucket, PRs dated at merge, hatched while younger than W.
  * - The rate per agent, size or repository, worst first.
  * - The bugs: a row opens its chain, which enterprise shows in a drawer.
  * - The PRs that led to defects.
  *
- * Left out: the team breakdown (§1), the LLM's categories and insight (not
- * ported yet), and the drawer's session links and spend (Sessions has no
- * link to one session).
+ * Left out: the share of bugs AI-introduced and the AI / not tag on each bug,
+ * the team breakdown (§1), the LLM's categories and insight (not ported
+ * yet), and the drawer's session links and spend (Sessions has no link to
+ * one session).
  */
 import { useEffect, useState } from 'react'
 import {
@@ -76,9 +77,8 @@ export function DefectPanels({
       <PrsPanel data={data} win={win} />
       <p className="text-[12px] text-muted-fg">
         A defect is a Jira Bug closed as done. Its origin is the PR whose lines the fix removed, found by blaming the
-        fix; it counts when one PR wrote at least 60% of those lines. A PR is AI-assisted when content match credited a
-        session with any of its lines, and a defect is AI-introduced when a session wrote most of the blamed lines. Bugs
-        are read from Jira every 10 minutes.
+        fix; it counts when one PR wrote at least 60% of those lines. The rate is over every merged PR in a repository
+        the GitHub App reaches. Bugs are read from Jira every 10 minutes.
       </p>
     </>
   )
@@ -91,7 +91,6 @@ function Stats({ data }: { data: DefectRateMetric }) {
   const stats: Array<[string, string, string?]> = [
     [pct(data.kpi.current.rate), 'defect rate'],
     [String(c.linked), c.linked === 1 ? 'bug chained' : 'bugs chained'],
-    [c.linked ? `${Math.round((c.aiIntroduced / c.linked) * 100)}%` : '—', 'AI-introduced'],
     [
       data.medianLatentDays != null ? `${data.medianLatentDays}d` : '—',
       'median latent',
@@ -151,7 +150,7 @@ function TrendPanel({ data, win, lookback }: { data: DefectRateMetric; win: Metr
           )}
         </div>
         <p className="text-[12px] text-muted-fg">
-          {cur.num} of {cur.denom} AI-assisted PRs merged in the {windowText(win)} led to a bug
+          {cur.num} of {cur.denom} PRs merged in the {windowText(win)} led to a bug
           {off ? ' at any time' : ` reported within ${lookback} days`}: <strong>{pct(cur.rate)}</strong>.
           {off
             ? ' Every chained bug counts, however late it was reported, so nothing is still maturing.'
@@ -191,7 +190,7 @@ function BreakdownPanel({ data, win }: { data: DefectRateMetric; win: MetricWind
                 : ''}
               {data.by === 'complexity' ? " Size is the PR's changed lines, in the size filter's buckets." : ''}
               {data.by === 'harness'
-                ? ' A PR counts under the agent that wrote most of its lines; "Not attributed" means no session did.'
+                ? ' A PR counts under the agent that wrote most of its lines; "No agent" means no session did.'
                 : ''}
             </p>
           </>
@@ -204,8 +203,7 @@ function BreakdownPanel({ data, win }: { data: DefectRateMetric; win: MetricWind
 function statusBadge(b: DefectSummary) {
   if (b.status === 'unlinked') return <Badge tone="warn">no fix PR</Badge>
   if (b.status === 'untraced') return <Badge tone="warn">untraced</Badge>
-  if (b.aiIntroduced) return <Badge tone="danger">AI-introduced</Badge>
-  return <Badge>not AI</Badge>
+  return <Badge>traced</Badge>
 }
 
 /** The bugs, newest first; a row opens its chain. */

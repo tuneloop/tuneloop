@@ -1,5 +1,5 @@
 /**
- * AI defect rate's read (docs/metrics.md §6): enterprise's
+ * Defect rate's read (docs/metrics.md §6): enterprise's
  * packages/store/src/defect-rate.ts and the two reads it composes from
  * defects.ts (`defectRateDenominators`, `listDefectsEnriched`), with an
  * organization on every query and this repository's scope.
@@ -9,13 +9,20 @@
  *
  * - Cohorts anchor on the ORIGIN's merge, so a bug-fixing sprint changes
  *   nothing about the current bucket.
- * - Rate = defective AI-assisted PRs / AI-assisted PRs. The numerator is
- *   distinct origin PRs (one PR causing two bugs is one bad PR), and only PRs
- *   in the denominator count: a defect from an origin no session wrote shows
- *   in the lists and can't move the rate.
+ * - Rate = defective merged PRs / merged PRs. The numerator is distinct
+ *   origin PRs (one PR causing two bugs is one bad PR), and only PRs in the
+ *   denominator count: a defect from an origin outside it (another team's, or
+ *   outside the window) shows in the lists and can't move the rate.
  * - W gates the rate only. A bucket younger than W is maturing.
  *
  * Where it differs from enterprise:
+ * - **Every merged PR counts**, in a repo the App reaches, where enterprise
+ *   counted only AI-assisted ones (content match credited a session with a
+ *   line): most PRs are, so the AI-assisted rate is nearly this one, and the
+ *   agent breakdown still reads PRs no session wrote apart ("No agent").
+ *   Nor is the share of bugs AI-introduced reported (discussion of
+ *   2026-12-02). A PR content match hasn't read yet is sized by GitHub's
+ *   counts.
  * - **Scope is the spender rule** (docs/metrics.md §3): a team's PRs are the
  *   ones its sessions touched, and its defects those whose origin (or, with
  *   none, fix) PR its sessions touched. Enterprise reached a PR through its
@@ -43,13 +50,13 @@ export interface DefectRateQuery {
   scope?: MetricScope
 }
 
-/** One AI-assisted merged PR: the rate's denominator grain. */
+/** One merged PR: the rate's denominator grain. */
 export interface DenominatorPr {
   repoOwner: string
   repoName: string
   number: number
   mergedAt: string
-  /** Added plus removed lines, the attribution rollup's totals. */
+  /** Added plus removed lines: the attribution rollup's totals, or GitHub's before content match reads it. */
   lines: number
   /** The source of the session that wrote most of its added lines; null when none did. */
   harness: string | null
@@ -145,7 +152,7 @@ export interface DefectRateResponse {
   /** The LLM's root-cause categories over the window's linked defects; 'uncategorized' until that layer. */
   composition: Array<{ type: string; count: number }>
   /** How many closed bugs the pipeline couldn't chain. */
-  counts: { linked: number; untraced: number; unlinked: number; aiIntroduced: number }
+  counts: { linked: number; untraced: number; unlinked: number }
   medianLatentDays: number | null
   medianTimeToFixDays: number | null
   defects: DefectSummary[]
@@ -173,9 +180,9 @@ const HARNESS_LABELS: Record<string, string> = {
   opencode: 'OpenCode',
   pi: 'Pi',
 }
-const NOT_ATTRIBUTED = 'Not attributed'
+const NO_AGENT = 'No agent'
 function harnessLabel(source: string | null): string {
-  if (!source) return NOT_ATTRIBUTED
+  if (!source) return NO_AGENT
   return HARNESS_LABELS[source] ?? source
 }
 
@@ -274,7 +281,7 @@ export function defectSummary(d: DefectListRow, jiraSite: string | null = null):
       d.originUrl,
       d.originMergedAt,
       d.originAuthor,
-      d.originHarness ? harnessLabel(d.originHarness) : d.aiIntroduced ? null : NOT_ATTRIBUTED,
+      d.originHarness ? harnessLabel(d.originHarness) : d.aiIntroduced ? null : NO_AGENT,
     ),
     originCommit:
       d.originKind === 'commit' && d.originCommitSha && d.originRepoOwner && d.originRepoName
@@ -307,7 +314,7 @@ export function composeDefectRate(
   jiraSite: string | null = null,
 ): DefectRateResponse {
   const now = new Date(q.now)
-  // 'all' spans back to the earliest AI-assisted merge, with a 90-day floor so a near-empty deployment's axis isn't a sliver.
+  // 'all' spans back to the earliest merge, with a 90-day floor so a near-empty deployment's axis isn't a sliver.
   const days =
     q.days === 'all'
       ? Math.max(
@@ -399,7 +406,6 @@ export function composeDefectRate(
     linked: visible.filter((d) => d.status === 'linked').length,
     untraced: visible.filter((d) => d.status === 'untraced').length,
     unlinked: visible.filter((d) => d.status === 'unlinked').length,
-    aiIntroduced: visible.filter((d) => d.status === 'linked' && d.aiIntroduced).length,
   }
 
   // Each half of a defect's life, as a median over those that have it: latent (introduced → reported), and time to
@@ -464,9 +470,9 @@ function prInScope(scope: MetricScope, p: Params, prAlias: string): string {
 }
 
 /**
- * Every AI-assisted merged PR from `from` (null: all history) to `now`; the
- * composition windows and buckets them, so the headline, the one before it
- * and the trend are one read.
+ * Every merged PR from `from` (null: all history) to `now`, in a repo the App
+ * reaches; the composition windows and buckets them, so the headline, the one
+ * before it and the trend are one read.
  */
 export async function defectRateDenominators(
   db: DB,
@@ -480,12 +486,16 @@ export async function defectRateDenominators(
   const rows = await db.all<Omit<DenominatorPr, 'mergedAt'> & { mergedAt: Date }>(
     `SELECT pr.repo_owner AS "repoOwner", pr.repo_name AS "repoName", pr.number,
             pr.merged_at AS "mergedAt",
-            (pa.added_total + pa.removed_total)::int AS lines,
+            COALESCE(pa.added_total + pa.removed_total, COALESCE(pr.additions, 0) + COALESCE(pr.deletions, 0))::int
+              AS lines,
             hs.source AS harness
-       FROM pr_attributions pa
-       JOIN pull_requests pr
-         ON pr.org_id = pa.org_id AND pr.repo_owner = pa.repo_owner AND pr.repo_name = pa.repo_name
-        AND pr.number = pa.number
+       FROM pull_requests pr
+       JOIN github_repos gr
+         ON gr.org_id = pr.org_id AND lower(gr.repo_owner) = lower(pr.repo_owner)
+        AND lower(gr.repo_name) = lower(pr.repo_name)
+       LEFT JOIN pr_attributions pa
+         ON pa.org_id = pr.org_id AND pa.repo_owner = pr.repo_owner AND pa.repo_name = pr.repo_name
+        AND pa.number = pr.number
        LEFT JOIN LATERAL (
          SELECT s.source
            FROM pr_attribution_lines l
@@ -496,7 +506,7 @@ export async function defectRateDenominators(
           ORDER BY count(*) DESC, s.source
           LIMIT 1
        ) hs ON true
-      WHERE pa.org_id = $1 AND pa.added_ai > 0 AND pr.merged_at IS NOT NULL AND pr.state = 'merged'
+      WHERE pr.org_id = $1 AND pr.merged_at IS NOT NULL AND pr.state = 'merged'
         AND ${conds.join(' AND ')}`,
     p.values,
   )
