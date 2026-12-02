@@ -34,10 +34,9 @@ Status (2026-11-29):
   - Follow-ups: AL-307 to AL-313.
 - **Metrics** (started 2026-12-01, [metrics.md](metrics.md)): teams (people
   only, dated memberships, a team-lead role) and the Metrics tab, one metric
-  at a time. Cost per shipped artifact is first; time to ship, churn and
-  defect rate follow, and churn and defect rate are E6's ledger readers. Time
-  to Ship has no enterprise implementation to port (§2), so metrics.md
-  defines it when its turn comes.
+  at a time: cost per shipped artifact, then time to ship, which metrics.md
+  §5 defines, since enterprise has only a mock of it (§2). Defect rate
+  follows; churn is not ported for now. Both are E6's ledger readers.
 - **Not started:** E1 (deferred, §5); E3's analysis beyond the block
   partition (segments, outcomes, enrichment); E6's ledger readers (churn,
   defect rate), now part of metrics.md.

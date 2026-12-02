@@ -1,0 +1,223 @@
+/**
+ * The defect sweep (docs/metrics.md §6): each organization's closed Jira
+ * Bugs found and traced to the PRs behind them, beside the Jira poll.
+ * Enterprise traced a bug when Jira's webhook said it closed, and swept
+ * history with a backfill command; here, as every other read of Jira, a poll
+ * (docs/artifacts.md §2):
+ *
+ * 1. **The sweep.** The first pass asks for the bugs resolved in the last 90
+ *    days, enterprise's backfill. Every later one asks for the bugs updated
+ *    since the last pass that succeeded, with a margin, which catches both a
+ *    close and a reopen.
+ * 2. **What is queued.** A done bug whose close isn't the one its row was
+ *    traced from (or that has no row); a bug that isn't done and has a row,
+ *    so the trace retracts it. And a few rows that couldn't be blamed (GitHub
+ *    failed, or named no merge commit) more than a day ago, to try again.
+ * 3. **The trace,** a few tickets a pass, oldest first, under a token from
+ *    the organization's GitHub App. A ticket that fails is tried again an
+ *    hour later, five times at most.
+ *
+ * Needs both Jira and the GitHub App: an organization without either is never
+ * claimed. Claimed as rows, as the Jira poll is.
+ */
+import type { FastifyBaseLogger } from 'fastify'
+import type { MasterKey } from '@tuneloop/cp-config'
+import { appJwt, githubAppKey, githubClient, type DB, type GithubClient } from '@tuneloop/cp-store'
+import {
+  claimDefectSweeps,
+  dueDefectTraces,
+  enqueueDefectTraces,
+  failDefectTrace,
+  finishDefectSweep,
+  finishDefectTrace,
+  type DefectSweepClaim,
+} from '@tuneloop/cp-store/defects'
+import { jiraConfigOf, jiraProblem } from '@tuneloop/cp-store/jira'
+import { JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gateway'
+import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
+import { traceDefect } from './defect-trace'
+import { githubApi, type GithubApi } from './github-api'
+
+/** What the sweep asks Jira. */
+export type SweepJira = Pick<JiraGateway, 'search' | 'issue' | 'issueText'> & { signIn(): Promise<unknown> }
+
+export interface DefectLoopOptions {
+  /** How long after a pass began an organization is due again. */
+  intervalMs?: number
+  /** How often to look for an organization that is due. */
+  tickMs?: number
+  /** Tickets traced in one pass. */
+  tracesPerPass?: number
+  /** The organization's Jira; the real one by default. */
+  jiraFor?: (db: DB, key: MasterKey, orgId: string) => Promise<SweepJira | null>
+  /** GitHub under the organization's installation; the real one by default. */
+  githubFor?: (db: DB, key: MasterKey, orgId: string) => Promise<GithubApi | null>
+}
+
+const DEFAULTS = { intervalMs: 10 * 60_000, tickMs: 60_000, tracesPerPass: 20 }
+
+/** The first sweep's reach: enterprise's backfill default. */
+export const FIRST_SWEEP_DAYS = 90
+
+/** Minutes added to a later sweep's window, for clock skew and an edit that landed as the last one read. */
+const SWEEP_MARGIN_MINUTES = 5
+
+/** How many unblamed rows one pass sends back to be traced again. */
+const RETRY_UNBLAMED = 5
+
+export function sweepJql(lastSweptAt: Date | null, now = Date.now()): string {
+  if (!lastSweptAt) return `issuetype = Bug AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`
+  // Relative minutes rather than a date, since JQL reads a date in the account's own time zone.
+  const minutes = Math.max(1, Math.ceil((now - new Date(lastSweptAt).getTime()) / 60_000)) + SWEEP_MARGIN_MINUTES
+  return `issuetype = Bug AND updated >= "-${minutes}m"`
+}
+
+async function realJira(db: DB, key: MasterKey, orgId: string): Promise<SweepJira | null> {
+  const config = await jiraConfigOf(db, key, orgId)
+  return config ? new JiraRestGateway(config) : null
+}
+
+function realGithub(client: Pick<GithubClient, 'installationToken'> = githubClient()) {
+  return async (db: DB, key: MasterKey, orgId: string): Promise<GithubApi | null> => {
+    const app = await githubAppKey(db, key, orgId)
+    if (!app?.installationId) return null
+    return githubApi(await client.installationToken(appJwt(app.clientId, app.pem), app.installationId))
+  }
+}
+
+/** Which of the sweep's bugs need a trace: a new close, or a row to retract. */
+async function needingTrace(db: DB, orgId: string, issues: ParsedIssue[]): Promise<string[]> {
+  if (!issues.length) return []
+  const rows = await db.all<{ key: string; closedAt: Date | null }>(
+    `SELECT ticket_key AS key, ticket_closed_at AS "closedAt" FROM defects
+      WHERE org_id = $1 AND ticket_key = ANY($2::text[])`,
+    [orgId, issues.map((i) => i.key.toUpperCase())],
+  )
+  const traced = new Map(rows.map((r) => [r.key, r.closedAt ? new Date(r.closedAt).toISOString() : null]))
+  const out: string[] = []
+  for (const issue of issues) {
+    const k = issue.key.toUpperCase()
+    const closedAt = issue.resolvedAt ? new Date(issue.resolvedAt).toISOString() : null
+    if (issue.state === 'done') {
+      if (!traced.has(k) || traced.get(k) !== closedAt) out.push(k)
+    } else if (traced.has(k)) {
+      out.push(k)
+    }
+  }
+  return out
+}
+
+/** One pass: claim the organizations that are due and sweep each. The ids claimed. */
+export async function sweepDefectsDue(
+  db: DB,
+  key: MasterKey,
+  log: FastifyBaseLogger,
+  options: DefectLoopOptions = {},
+): Promise<string[]> {
+  const o = { ...DEFAULTS, ...options }
+  const claimed = await claimDefectSweeps(db, o.intervalMs / 1000)
+  for (const claim of claimed) await sweepDefectsOrg(db, key, claim, log, o)
+  return claimed.map((c) => c.orgId)
+}
+
+/** One organization's pass. Never throws: what went wrong is recorded on its row. */
+export async function sweepDefectsOrg(
+  db: DB,
+  key: MasterKey,
+  claim: DefectSweepClaim,
+  log: FastifyBaseLogger,
+  options: DefectLoopOptions = {},
+): Promise<void> {
+  const o = { ...DEFAULTS, ...options }
+  const { orgId } = claim
+  try {
+    const jira = await (o.jiraFor ?? realJira)(db, key, orgId)
+    if (!jira) return
+    await jira.signIn()
+
+    // 1–2. The sweep, and what it queues.
+    const bugs = await jira.search(sweepJql(claim.lastSweptAt), { pageSize: 100, maxPages: 20 })
+    await enqueueDefectTraces(db, orgId, await needingTrace(db, orgId, bugs))
+    const unblamed = await db.all<{ key: string }>(
+      `SELECT ticket_key AS key FROM defects
+        WHERE org_id = $1 AND origin_resolver = 'no-blame' AND updated_at <= now() - interval '1 day'
+        ORDER BY updated_at LIMIT $2`,
+      [orgId, RETRY_UNBLAMED],
+    )
+    await enqueueDefectTraces(
+      db,
+      orgId,
+      unblamed.map((r) => r.key),
+    )
+    await finishDefectSweep(db, orgId, { startedAt: claim.startedAt })
+
+    // 3. The trace. Without a GitHub token every fix would be recorded unblamed, so none is traced.
+    const due = await dueDefectTraces(db, orgId, o.tracesPerPass)
+    if (!due.length) return
+    let github: GithubApi | null
+    try {
+      github = await (o.githubFor ?? realGithub())(db, key, orgId)
+    } catch (error) {
+      log.warn({ org: orgId, error: String(error) }, 'defect sweep: no GitHub token, traces wait')
+      await finishDefectSweep(db, orgId, { error: 'GitHub would not give a token, so closed bugs wait to be traced.' })
+      return
+    }
+    if (!github) return
+    const counts: Record<string, number> = {}
+    for (const k of due) {
+      try {
+        // The queue holds only tickets the sweep found changed, so each is traced again whatever its row says.
+        const outcome = await traceDefect({ db, orgId, jira, github, log }, { key: k, force: true })
+        counts[outcome] = (counts[outcome] ?? 0) + 1
+        await finishDefectTrace(db, orgId, k)
+      } catch (error) {
+        log.warn({ org: orgId, key: k, error: String(error) }, 'defect sweep: a trace failed')
+        await failDefectTrace(db, orgId, k, String(error))
+      }
+    }
+    log.info({ org: orgId, bugs: bugs.length, ...counts }, 'defect sweep: traced')
+  } catch (error) {
+    const problem = jiraProblem(error)
+    if (!problem) log.error({ org: orgId, error: String(error) }, 'defect sweep: the pass failed')
+    await finishDefectSweep(db, orgId, {
+      error: problem ?? 'Something went wrong reading closed bugs from Jira. It will be tried again shortly.',
+    })
+  }
+}
+
+/** Run passes until stopped: a look for due organizations every tick, and the same wait after an error. */
+export function startDefectLoop(
+  db: DB,
+  key: MasterKey,
+  log: FastifyBaseLogger,
+  options: DefectLoopOptions = {},
+): { stop(): Promise<void> } {
+  const o = { ...DEFAULTS, ...options }
+  let stopping = false
+  let wake: (() => void) | null = null
+  const run = (async () => {
+    while (!stopping) {
+      try {
+        await sweepDefectsDue(db, key, log, o)
+      } catch (error) {
+        log.error({ error: error instanceof Error ? error.message : String(error) }, 'defect sweep: a pass failed')
+      }
+      if (stopping) break
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, o.tickMs)
+        wake = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+      })
+      wake = null
+    }
+  })()
+  return {
+    async stop() {
+      stopping = true
+      wake?.()
+      await run
+    },
+  }
+}

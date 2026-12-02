@@ -24,6 +24,7 @@ import { analysisModelFor, jiraFor, startEnrichLoop } from './enrich-loop'
 import { routerLabeller } from './router-labels'
 import { startImportLoop } from './import-loop'
 import { startJiraPoll } from './jira-poll'
+import { startDefectLoop } from './defect-loop'
 
 const config = loadServerConfig()
 const db = openDb(config.databaseUrl)
@@ -86,6 +87,9 @@ const analysis = startAnalysisLoop(db, app.log, { pricer: validator })
 const githubPoll = configKey ? startGithubPoll(db, configKey, githubClient(), app.log) : null
 // Jira's tickets into their artifacts (§7), with each organization's sealed token.
 const jiraPoll = configKey ? startJiraPoll(db, configKey, app.log) : null
+// Closed Jira bugs, traced to the PRs whose lines their fixes removed (docs/metrics.md §6): Jira's token and a GitHub
+// App token, both sealed.
+const defects = configKey ? startDefectLoop(db, configKey, app.log) : null
 // Each idle session's labels, review links and ticket charges (§13), for organizations that turned it on. It opens
 // each one's Analysis key and Jira token, and `router labels` its classifier's credential, so it needs the key.
 const enrich = configKey
@@ -105,7 +109,16 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     app.log.info(`${signal} -- closing`)
     void app
       .close()
-      .then(() => Promise.all([imports.stop(), analysis.stop(), githubPoll?.stop(), jiraPoll?.stop(), enrich?.stop()]))
+      .then(() =>
+        Promise.all([
+          imports.stop(),
+          analysis.stop(),
+          githubPoll?.stop(),
+          jiraPoll?.stop(),
+          defects?.stop(),
+          enrich?.stop(),
+        ]),
+      )
       .then(() => db.close())
       .then(() => process.exit(0))
   })
