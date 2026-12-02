@@ -234,15 +234,10 @@ async function resolveTicket(deps: DefectTraceDeps, key: string): Promise<Ticket
     [deps.orgId, `jira:${key}`],
   )
   const details = stored?.details ?? {}
-  let issue: Awaited<ReturnType<JiraGateway['issue']>> = null
-  if (deps.jira) {
-    try {
-      issue = await deps.jira.issue(key)
-    } catch (err) {
-      // Jira down must not fail the trace when the store already knows enough.
-      deps.log.warn(`defect-trace ${key}: Jira read failed (${(err as Error).message})`)
-    }
-  }
+  // A Jira error throws, for the queue to try again an hour later. Enterprise fell back on the stored row,
+  // which a sweep's bug may not have (its queue entry was then dropped as unknown) or may have stale (a
+  // reopen read from it retracted a real row). The row still stands in when Jira has no such issue.
+  const issue = deps.jira ? await deps.jira.issue(key) : null
   if (!stored && !issue) return null
   const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
   return {
@@ -280,12 +275,14 @@ async function resolveTextFixes(
   const refs: Ref[] = []
   const contextOf = (m: RegExpMatchArray): string => text.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0)
   for (const m of text.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g)) {
+    if (!isPrNumber(m[3]!)) continue
     refs.push({
       coord: { repoOwner: m[1]!.toLowerCase(), repoName: m[2]!.toLowerCase(), number: Number(m[3]!) },
       context: contextOf(m),
     })
   }
   for (const m of text.matchAll(/(?<![\w./-])([\w.-]+(?:\/[\w.-]+)?)#(\d+)\b/g)) {
+    if (!isPrNumber(m[2]!)) continue
     const coord = await findPrByShorthand(deps.db, deps.orgId, m[1]!, Number(m[2]!))
     if (coord) refs.push({ coord, context: contextOf(m) })
   }
@@ -306,12 +303,20 @@ async function resolveTextFixes(
         : originWords && !fixWords
           ? false
           : !(createdAt != null && Date.parse(pr.mergedAt) < createdAt)
-    if (isFix) fixes.push({ ...ref.coord, title: pr.title, url: pr.htmlUrl, mergedAt: pr.mergedAt, via: 'key' })
+    if (isFix) fixes.push({ ...ref.coord, title: pr.title, url: pr.htmlUrl, mergedAt: pr.mergedAt, via: 'text' })
   }
   return fixes
 }
 
-/** The fix that closed the ticket: the strongest tier, the newest merge. */
+/** Whether digits from ticket text can name a PR: `pull_requests.number` is a Postgres integer. */
+const isPrNumber = (digits: string): boolean => Number(digits) <= 2_147_483_647
+
+/**
+ * The fix that closed the ticket: the strongest tier, the newest merge. The
+ * tiers are docs/metrics.md §6's: the key in a branch or title, a session
+ * that worked on both, a PR the ticket's text names. Enterprise ranked a
+ * named PR with the key, so a later mention beat the PR carrying the key.
+ */
 function pickFixPr(
   candidates: FixPrCandidate[],
   textFixes: FixPrCandidate[],
@@ -323,7 +328,7 @@ function pickFixPr(
   const created = ticket.createdAt ? Date.parse(ticket.createdAt) : null
   const plausible = created != null ? all.filter((c) => Date.parse(c.mergedAt) >= created) : all
   const pool = plausible.length ? plausible : all
-  const tier = (v: FixPrCandidate['via']): number => (v === 'key' ? 0 : 1)
+  const tier = (v: FixPrCandidate['via']): number => (v === 'key' ? 0 : v === 'session' ? 1 : 2)
   pool.sort((a, b) => tier(a.via) - tier(b.via) || Date.parse(b.mergedAt) - Date.parse(a.mergedAt))
   return pool[0]!
 }
@@ -518,7 +523,14 @@ async function buildCulpritBlocks(
   const repo = { repoOwner: origin.repoOwner, repoName: origin.repoName }
   const out: CulpritBlock[] = []
   for (const ref of derivedCulpritRefs(traced)) {
-    if (!bodies.has(ref.path)) bodies.set(ref.path, await fetchFileAt(deps, repo, blame.preFixSha, ref.path))
+    if (!bodies.has(ref.path)) {
+      // Blocks are what the page shows beside the origin, not evidence for it: a read that fails costs one block.
+      const body = await fetchFileAt(deps, repo, blame.preFixSha, ref.path).catch((err: Error) => {
+        deps.log.debug(`defect-trace: contents ${ref.path} failed — ${err.message}`)
+        return null
+      })
+      bodies.set(ref.path, body)
+    }
     const body = bodies.get(ref.path)
     if (body == null) continue
     const fileLines = body.split('\n')

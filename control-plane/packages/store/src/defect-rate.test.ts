@@ -179,6 +179,29 @@ describe('composeDefectRate', () => {
     expect(r.artifacts).toHaveLength(0)
   })
 
+  it("charts the window's partial first day, which the KPI counts", () => {
+    // Seven days back from noon on the 19th is noon on the 12th: a PR merged that afternoon is in the window.
+    const q = { ...Q, days: 7 as const, bucket: 'day' as const }
+    const r = composeDefectRate(q, [denom(1, '2026-08-12T15:00:00Z'), denom(2, '2026-08-18T09:00:00Z')], [])
+    expect(r.kpi.current.denom).toBe(2)
+    expect(r.points.reduce((n, p) => n + p.denom, 0)).toBe(2)
+    expect(r.points[0]!.bucket).toBe('2026-08-12')
+  })
+
+  it('lists every chained or unchained bug under All, however old', () => {
+    const old = linkedDefect({
+      ticketKey: 'AL-2',
+      status: 'untraced',
+      originRepoOwner: null,
+      originRepoName: null,
+      originNumber: null,
+      originMergedAt: null,
+      ticketCreatedAt: '2025-01-01T00:00:00Z',
+    })
+    const r = composeDefectRate({ ...Q, days: 'all' }, [denom(1, '2026-08-01T00:00:00Z')], [old])
+    expect(r.defects.map((d) => d.ticketKey)).toEqual(['AL-2'])
+  })
+
   it("labels buckets as the tab's other charts do, in UTC", () => {
     expect(defectBucketKey('2026-07-20T23:30:00Z', 'day')).toBe('2026-07-20')
     expect(defectBucketKey('2026-07-20T00:00:00Z', 'week')).toBe('2026-W30')
@@ -327,5 +350,16 @@ describe('the reads, on the spender rule', () => {
     expect(await listDefectsEnriched(t.db, org, team(b))).toEqual([])
     expect((await listDefectsEnriched(t.db, org, ORG_SCOPE, 'AL-2')).map((d) => d.ticketKey)).toEqual(['AL-2'])
     expect(await listDefectsEnriched(t.db, `${org}_other`)).toEqual([])
+  })
+
+  it("sizes an origin PR content match hasn't read by GitHub's counts, as the denominator does", async () => {
+    const { org } = await world()
+    await t.db.run(
+      `INSERT INTO defects (org_id, ticket_key, status, origin_repo_owner, origin_repo_name, origin_number)
+       VALUES ($1, 'AL-3', 'linked', 'acme', 'widgets', 4)`,
+      [org],
+    )
+    const [d] = await listDefectsEnriched(t.db, org, ORG_SCOPE, 'AL-3')
+    expect(d).toMatchObject({ originLines: 37 })
   })
 })

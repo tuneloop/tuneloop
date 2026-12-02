@@ -238,7 +238,8 @@ export async function listSessions(
  * (or anything under it, with `subtree`) that a viewer may not open, and what
  * they spent on it -- the distinct usage rows of those blocks. With what the
  * viewer's own sessions spent, it adds up to the Artifacts tab's cost column
- * (docs/metrics.md §3).
+ * (docs/metrics.md §3), which leaves replays out, so this does too. The
+ * caller checks the viewer's scope reaches the artifact (`artifactInReach`).
  */
 export async function artifactSessionsHidden(
   db: DB,
@@ -260,7 +261,8 @@ export async function artifactSessionsHidden(
          FROM block_artifacts_resolved ba
          JOIN sessions s ON s.org_id = ba.org_id AND s.session_id = ba.session_id
          ${OWNER}
-        WHERE ba.org_id = $1 AND ba.artifact_id IN (${ids}) AND NOT ${visibleSql(visible, bind)}
+        WHERE ba.org_id = $1 AND ba.artifact_id IN (${ids}) AND s.synthetic IS NULL
+          AND NOT ${visibleSql(visible, bind)}
      )
      SELECT (SELECT COUNT(DISTINCT session_id)::int FROM onit) AS sessions,
             (SELECT COALESCE(SUM(d.cost_usd), 0) FROM (

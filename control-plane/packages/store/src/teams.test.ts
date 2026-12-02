@@ -17,6 +17,7 @@ import {
   TeamNameTaken,
 } from './teams'
 import { listSessions } from './sessions'
+import { deleteMember } from './users'
 import { createTestDb, type TestDb } from './test-db'
 
 let t: TestDb
@@ -178,6 +179,18 @@ describe('memberships', () => {
     const b = await createTeam(t.db, w.org, 'B')
     await setMemberTeam(t.db, w.org, u, b)
     expect(await sessionTeamId(t.db, w.org, 's')).toBe(b)
+  })
+
+  it('removing a person keeps their past sessions with their team, and takes them off it', async () => {
+    const w = await world()
+    const u = await w.user('u')
+    await w.session('s', u, LONG_AGO)
+    const a = await createTeam(t.db, w.org, 'A')
+    await setMemberTeam(t.db, w.org, u, a)
+    expect(await deleteMember(t.db, w.org, u)).toBe(true)
+    expect(await sessionTeamId(t.db, w.org, 's')).toBe(a)
+    expect(await teamMemberIds(t.db, w.org, a)).toEqual([])
+    expect((await listTeams(t.db, w.org))[0]).toMatchObject({ id: a, members: 0 })
   })
 
   it('a session with no key belongs to no team', async () => {

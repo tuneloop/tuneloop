@@ -16,6 +16,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import {
+  artifactInReach,
   artifactSessionsHidden,
   canOpenSession,
   canReadAllSessions,
@@ -23,6 +24,7 @@ import {
   isTeamLead,
   listSessions,
   loadSession,
+  resolveMetricScope,
   sessionArtifacts,
   sessionTeamId,
   teamMemberIds,
@@ -141,9 +143,18 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
       before: query.before,
     })
     const last = rows.at(-1)
-    // A drill-in by someone who can't open every session: what the rest spent on it.
+    // A drill-in by someone who can't open every session: what the rest spent on it. Only on an artifact the
+    // viewer's own scope reaches, the rule the Artifacts tab lists by; an id is easy to guess.
     const hidden =
-      visible && query.artifactId
+      visible &&
+      query.artifactId &&
+      (await artifactInReach(
+        deps.db,
+        viewer.orgId,
+        resolveMetricScope(viewer),
+        query.artifactId,
+        query.artifactSubtree,
+      ))
         ? await artifactSessionsHidden(deps.db, viewer.orgId, query.artifactId, query.artifactSubtree, visible)
         : null
     return reply.send({

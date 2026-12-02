@@ -203,11 +203,15 @@ export function defectBucketKey(iso: string, bucket: 'day' | 'week' | 'month'): 
   return d.toISOString().slice(0, 10)
 }
 
-/** Every bucket of the window, so quiet periods show as gaps. */
+/**
+ * Every bucket of the window, so quiet periods show as gaps. From the
+ * cutoff's own bucket, which the KPI counts from: enterprise's started a day
+ * later and left the partial first bucket off the chart.
+ */
 function axis(now: Date, days: number, bucket: 'day' | 'week' | 'month'): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (let d = days - 1; d >= 0; d--) {
+  for (let d = days; d >= 0; d--) {
     const k = defectBucketKey(new Date(now.getTime() - d * DAY_MS).toISOString(), bucket)
     if (!seen.has(k)) {
       seen.add(k)
@@ -394,8 +398,8 @@ export function composeDefectRate(
   }
 
   // The lists window on what they anchor on: a linked defect on its origin's merge (or its commit's date), an
-  // unchained one on its ticket's creation. W plays no part.
-  const inWindow = (iso: string | null): boolean => iso != null && Date.parse(iso) >= cutoff
+  // unchained one on its ticket's creation. W plays no part, and All lists every one.
+  const inWindow = (iso: string | null): boolean => q.days === 'all' || (iso != null && Date.parse(iso) >= cutoff)
   const visible = defects.filter((d) =>
     d.status === 'linked'
       ? inWindow(d.originMergedAt ?? d.originCommitDate ?? d.ticketCreatedAt)
@@ -531,7 +535,8 @@ export async function listDefectsEnriched(
   const rows = await db.all<Record<string, unknown>>(
     `SELECT ${DEFECT_COLUMNS},
             opr.author_login AS "originAuthor",
-            (opa.added_total + opa.removed_total)::int AS "originLines",
+            COALESCE(opa.added_total + opa.removed_total, COALESCE(opr.additions, 0) + COALESCE(opr.deletions, 0))::int
+              AS "originLines",
             fpr.author_login AS "fixAuthor",
             fs.source AS "fixHarness"
        FROM defects d

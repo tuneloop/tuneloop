@@ -316,12 +316,20 @@ export class JiraRestGateway implements JiraGateway {
  * Atlassian Document Format (Jira Cloud's rich text) as plain text: text
  * nodes run together, block nodes break lines (enterprise's `adfToText`). An
  * unknown node still gives its children's text, and a plain string is itself.
+ * Unlike enterprise's, a link keeps its URL: a smart link (what Jira makes of
+ * a pasted URL) holds no text, and a linked phrase holds only the phrase.
  */
 export function adfToText(node: unknown): string {
   if (typeof node === 'string') return node.trim()
   if (typeof node !== 'object' || node === null) return ''
-  const n = node as { type?: unknown; text?: unknown; content?: unknown }
-  if (n.type === 'text' && typeof n.text === 'string') return n.text
+  const n = node as { type?: unknown; text?: unknown; content?: unknown; attrs?: { url?: unknown }; marks?: unknown }
+  if (CARD_ADF.has(n.type as string) && typeof n.attrs?.url === 'string') return n.attrs.url
+  if (n.type === 'text' && typeof n.text === 'string') {
+    const marks = Array.isArray(n.marks) ? (n.marks as Array<{ type?: unknown; attrs?: { href?: unknown } }>) : []
+    const href = marks.find((m) => m?.type === 'link' && typeof m.attrs?.href === 'string')?.attrs?.href as
+      string | undefined
+    return href && !n.text.includes(href) ? `${n.text} ${href}` : n.text
+  }
   const children = Array.isArray(n.content) ? n.content : []
   const inner = children.map(adfToText).filter(Boolean)
   const block = typeof n.type === 'string' && n.type !== 'doc' && !INLINE_ADF.has(n.type)
@@ -329,6 +337,7 @@ export function adfToText(node: unknown): string {
   return n.type === 'doc' ? joined.trim() : joined
 }
 const INLINE_ADF = new Set(['emoji', 'mention', 'inlineCard', 'hardBreak'])
+const CARD_ADF = new Set(['inlineCard', 'blockCard', 'embedCard'])
 
 export class JiraApiError extends Error {
   constructor(

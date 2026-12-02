@@ -366,7 +366,9 @@ export function Metrics() {
     <div className={cn('flex flex-col gap-4', loading && open ? 'opacity-60' : '')}>
       <h2 className="font-heading text-[19px] font-semibold">Metrics</h2>
       <div className="flex flex-wrap items-center gap-3">
-        <Seg options={WINDOWS} value={win} onChange={(w) => update({ win: w })} />
+        {/* The Type filter's options are the window's and team's own; one picked from another would filter
+            silently to nothing, under a picker that reads "All types". */}
+        <Seg options={WINDOWS} value={win} onChange={(w) => update({ win: w, itypes: [] })} />
         <span className="text-[13px] text-muted-fg">
           {win === 'all' ? 'All time' : `Last ${win} days · change vs the ${win} days before`}
         </span>
@@ -375,7 +377,7 @@ export function Metrics() {
             className="ml-auto w-[200px]"
             aria-label="Team"
             value={team}
-            onChange={(e) => update({ team: e.target.value })}
+            onChange={(e) => update({ team: e.target.value, itypes: [] })}
           >
             <option value="">All teams</option>
             {teams.map((t) => (

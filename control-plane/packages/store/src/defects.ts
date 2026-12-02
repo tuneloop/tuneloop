@@ -301,8 +301,11 @@ export interface FixPrCandidate {
   title: string | null
   url: string | null
   mergedAt: string
-  /** key: the ticket key in its branch or title (the convention). session: a session worked on both. */
-  via: 'key' | 'session'
+  /**
+   * key: the ticket key in its branch or title (the convention). session: a session worked on both. text: the
+   * ticket's description or a comment names it.
+   */
+  via: 'key' | 'session' | 'text'
 }
 
 /**
@@ -437,20 +440,25 @@ export async function finishDefectSweep(
   }
 }
 
-/** Queue tickets to trace; one already queued keeps its place. */
+/** How long a failed trace waits before it is tried again, and how often it is tried. */
+const RETRY_AFTER = '1 hour'
+export const MAX_TRACE_ATTEMPTS = 5
+
+/**
+ * Queue tickets to trace; one already queued keeps its place. One that failed
+ * too often starts over: queued again means its ticket changed in Jira.
+ */
 export async function enqueueDefectTraces(db: DB, orgId: string, keys: string[]): Promise<void> {
   if (!keys.length) return
   await db.run(
     `INSERT INTO defect_queue (org_id, ticket_key)
      SELECT $1, k FROM unnest($2::text[]) AS k
-     ON CONFLICT (org_id, ticket_key) DO NOTHING`,
-    [orgId, [...new Set(keys.map((k) => k.toUpperCase()))]],
+     ON CONFLICT (org_id, ticket_key) DO UPDATE
+       SET attempts = 0, tried_at = NULL, error = NULL, queued_at = now()
+       WHERE defect_queue.attempts >= $3`,
+    [orgId, [...new Set(keys.map((k) => k.toUpperCase()))], MAX_TRACE_ATTEMPTS],
   )
 }
-
-/** How long a failed trace waits before it is tried again, and how often it is tried. */
-const RETRY_AFTER = '1 hour'
-export const MAX_TRACE_ATTEMPTS = 5
 
 /** The next tickets to trace, oldest first; a failure waits an hour, and one that failed too often is left. */
 export async function dueDefectTraces(db: DB, orgId: string, limit: number): Promise<string[]> {
