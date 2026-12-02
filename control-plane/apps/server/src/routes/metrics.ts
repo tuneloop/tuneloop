@@ -3,8 +3,9 @@
  * enterprise's `/api/cost-artifact` and `/api/cost-artifact-unconverted`
  * (apps/server/src/routes/dashboard.ts), and time to ship (§5), the shape of
  * enterprise's mocked `/api/time-to-ship` (its V2), with this repository's
- * scope in place of its team and repo filters. Each metric also has a `kpi`
- * route, for its tile while another metric's panels are open.
+ * scope in place of its team and repo filters, and defect rate (§6),
+ * enterprise's `/api/defect-rate` and `/api/defect`. Each metric also has a
+ * `kpi` route, for its tile while another metric's panels are open.
  *
  * Whose numbers is `resolveMetricScope` (§3): owners and admins the
  * organization's or a team's (`team`, an id or `none`), a team lead their
@@ -33,6 +34,8 @@ import {
   type Bucket,
   type DB,
 } from '@tuneloop/cp-store'
+import { defectRate, listDefectsEnriched, type DefectRateDimension } from '@tuneloop/cp-store/defect-rate'
+import { jiraConnection } from '@tuneloop/cp-store/jira'
 import { policyViewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 
@@ -89,6 +92,17 @@ function withWindow(q: z.output<z.ZodObject<typeof queryFields>>) {
 }
 
 const querySchema = z.object(queryFields).transform(withWindow)
+
+/** Defect rate's lookbacks (W), in days, or none. */
+export const LOOKBACKS = ['7', '14', '30', '90', 'none'] as const
+
+/** Defect rate's query: PRs only, so no kind; its W and its breakdown. */
+const defectSchema = z.object({
+  days: z.enum(WINDOWS).default('30'),
+  lookback: z.enum(LOOKBACKS).default('14'),
+  by: z.enum(['harness', 'complexity', 'repo']).optional(),
+  team: z.string().min(1).max(64).optional(),
+})
 
 /** For time to ship's tile, which shows both kinds: no kind needed. */
 const bothKindsSchema = z.object({ ...queryFields, kind: queryFields.kind.default('pr') }).transform(withWindow)
@@ -209,6 +223,58 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
       timeToShipKpi(deps.db, viewer.orgId, 'ticket', { scope, ...shipSpan(q) }),
     ])
     return reply.send({ pr, ticket, scope })
+  })
+
+  /**
+   * Defect rate: the headline and the window before, the trend with its
+   * maturing buckets, the breakdown, the bugs and the PRs that led to them.
+   */
+  app.get('/api/metrics/defect-rate', async (request, reply) => {
+    const q = parseOr400(defectSchema, request.query, reply)
+    if (!q) return
+    const viewer = policyViewerOf(request)
+    const scope = resolveMetricScope(viewer, { team: q.team })
+    const jira = await jiraConnection(deps.db, viewer.orgId)
+    const body = await defectRate(
+      deps.db,
+      viewer.orgId,
+      {
+        days: q.days === 'all' ? 'all' : Number(q.days),
+        lookback: q.lookback === 'none' ? null : Number(q.lookback),
+        bucket: bucketForWindow(q.days),
+        by: (q.by ?? '') as DefectRateDimension,
+        now: new Date().toISOString(),
+        scope,
+      },
+      jira?.siteUrl ?? null,
+    )
+    return reply.send({ ...body, days: q.days, bucket: bucketForWindow(q.days), by: q.by ?? null, scope })
+  })
+
+  /** Defect rate's headline alone, for its tile while another metric is open. */
+  app.get('/api/metrics/defect-rate/kpi', async (request, reply) => {
+    const q = parseOr400(defectSchema, request.query, reply)
+    if (!q) return
+    const viewer = policyViewerOf(request)
+    const body = await defectRate(deps.db, viewer.orgId, {
+      days: q.days === 'all' ? 'all' : Number(q.days),
+      lookback: q.lookback === 'none' ? null : Number(q.lookback),
+      bucket: bucketForWindow(q.days),
+      by: '',
+      now: new Date().toISOString(),
+      scope: resolveMetricScope(viewer, { team: q.team }),
+    })
+    return reply.send({ ...body.kpi, lookback: body.lookback })
+  })
+
+  /** One bug's whole chain, its evidence included (enterprise's `/api/defect`), if the viewer's scope reaches it. */
+  app.get('/api/metrics/defects/:key', async (request, reply) => {
+    const { key } = request.params as { key: string }
+    const viewer = policyViewerOf(request)
+    const scope = resolveMetricScope(viewer, { team: (request.query as { team?: string }).team })
+    const [defect] = await listDefectsEnriched(deps.db, viewer.orgId, scope, key.toUpperCase())
+    if (!defect) return reply.code(404).send({ error: 'not_found', message: 'No such bug here.' })
+    return reply.send({ defect })
   })
 
   /** The items behind time to ship: the same kind, window, filters and scope. */
