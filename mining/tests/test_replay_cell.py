@@ -101,11 +101,12 @@ def verifier_tar() -> bytes:
     return buf.getvalue()
 
 
-def full_marks() -> dict:
+def full_marks(rubric: str = "session") -> dict:
     return {
+        "decisions": [],
         "criteria": {
             c["name"]: {"evidence": "checked", "label": c["labels"][0]["label"]}
-            for c in rubrics.RUBRICS["session"]["criteria"]
+            for c in rubrics.RUBRICS[rubric]["criteria"]
         },
         "environment": {"evidence": "", "gaps": [], "verdict": "no", "another_path": False},
         "analysis": "Good.",

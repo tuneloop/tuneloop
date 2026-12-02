@@ -30,7 +30,7 @@ from test_replay_cell import (  # noqa: F401  (conn: the schema fixture)
 )
 from test_replay_harness_live import _responses_sse
 from tuneloop_mining.replay import cell as cell_mod
-from tuneloop_mining.replay import db
+from tuneloop_mining.replay import db, simulator
 from tuneloop_mining.sandbox.base import Limits
 from tuneloop_mining.study import grade
 
@@ -166,11 +166,13 @@ def gateway():
                 }
                 return self._send(200, "application/json", json.dumps(msg).encode())
             if self.headers.get("x-tuneloop-replay-cell", "").endswith("/grader"):
-                tools = [t.get("name") for t in req.get("tools") or []]
-                grading.append(tools)
-                structured = next((t for t in tools if t and "structured" in t.lower()), None)
+                tools = req.get("tools") or []
+                grading.append([t.get("name") for t in tools])
+                structured = next((t for t in tools if "structured" in (t.get("name") or "").lower()), None)
                 if structured and not answered(req):
-                    return self._send(200, "text/event-stream", sse_tool(structured, full_marks()))
+                    crits = ((structured.get("input_schema") or {}).get("properties") or {}).get("criteria") or {}
+                    rubric = "session" if "outcome" in (crits.get("properties") or {}) else "session_answer"
+                    return self._send(200, "text/event-stream", sse_tool(structured["name"], full_marks(rubric)))
                 return self._send(200, "text/event-stream", sse("Graded."))
             self._send(200, "text/event-stream", sse("Done: the parser is in."))
 
@@ -199,7 +201,15 @@ def task_image(provider) -> str:
         sb.close()
 
 
-def test_real_claude_code_replays_a_task_through_the_relay_with_no_network(conn, gateway):  # noqa: F811
+@pytest.fixture(scope="module")
+def harness_refs():
+    """Locally built harness images from this module: kept across tests so the second doesn't rebuild, then removed."""
+    refs: list[str] = []
+    yield refs
+    sut.remove(list(dict.fromkeys(refs)))
+
+
+def test_real_claude_code_replays_a_task_through_the_relay_with_no_network(conn, gateway, harness_refs):  # noqa: F811
     provider = sut.provider()
     blobs = Blobs()
     image = task_image(provider)
@@ -227,8 +237,11 @@ def test_real_claude_code_replays_a_task_through_the_relay_with_no_network(conn,
     )
     try:
         _replay(conn, gateway, provider, blobs, claimed)
-    finally:  # the task image and the harness image: images are never deleted otherwise
-        sut.remove([r for (r,) in conn.execute("select ref from harness_images where ref is not null")] + [image])
+    finally:  # the task image now, any locally built harness image once the module ends (keep pulled published ones)
+        harness_refs += [
+            r for (r,) in conn.execute("select ref from harness_images where ref is not null and how = 'build'")
+        ]
+        sut.remove([image])
 
 
 def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
@@ -246,7 +259,9 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
     )
     out = run(t, claimed, ctx, grade=grade.phase)
     assert out.status == "ok", (out.error, out.detail.get("runs"))
-    assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in.", "Done: the parser is in."]
+    # the stub candidate changed no file where the session's reference did, so the final decision nudged once (AL-264)
+    assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in."] * 3
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2", simulator.NUDGE]
     assert out.stopped_reason == "the simulated user ended"
 
     every = [s for s in sent if s["method"] == "POST" and s["path"].startswith("/v1/messages")]
@@ -256,7 +271,7 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
         assert s["headers"]["x-tuneloop-synthetic"] == "replay"
         assert "x-api-key" not in s["headers"]
     parts = {s["headers"]["x-tuneloop-replay-cell"] for s in every}
-    assert parts == {"cell_1/agent-1", "cell_1/agent-2", "cell_1/grader"}
+    assert parts == {"cell_1/agent-1", "cell_1/agent-2", "cell_1/agent-3", "cell_1/grader"}
     calls = [s for s in every if "/agent-" in s["headers"]["x-tuneloop-replay-cell"]]
     models = {json.loads(s["body"]).get("model") for s in calls if not s["path"].endswith("count_tokens")}
     assert models == {"bedrock/claude-sonnet-5-5"}, "every model Claude Code picks is the candidate, `[1m]` stripped"
@@ -266,7 +281,9 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
     }, "every model the grader's Claude Code picks is the grader's"
     print("grader tools:", grading)
     assert out.detail["grade"]["ok"], out.detail["grade"]
-    assert (out.score, out.verdict) == (0.0, "unresolved"), "the stub candidate changed nothing: the patch gate holds"
+    assert (out.score, out.verdict) == (1.0, "resolved"), (
+        "scored by the grader alone while SESSION_GATES is off (AL-277)"
+    )
     assert out.detail["settings"]["model_id"] == "bedrock/claude-sonnet-5-5[1m]"
     assert out.detail["settings"]["window"] == 1_000_000
     listing = [s for s in sent if s["method"] == "GET" and "x-tuneloop-replay-cell" not in s["headers"]]
@@ -281,10 +298,12 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
     assert f"Contents of {MEMORY_DIR}/MEMORY.md (user's auto-memory" in shown and "al269 memory marker" in shown
     assert "Contents of /root/.claude/CLAUDE.md (user's private global" in shown and "al269 user marker" in shown
     assert MEMORY_DIR in json.dumps(opening.get("system")), "its memory is kept where the session's was"
-    assert db.prep(conn, "o1", "tr-1", cell_mod.PREP_VERSION) is not None
+    assert db.prep(conn, "o1", "tr-1", cell_mod.PREP_VERSION) is None, (
+        "SESSION_LIMITS leaves tests off (AL-277), so no prep is kept"
+    )
 
 
-def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_network(conn, gateway):  # noqa: F811
+def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_network(conn, gateway, harness_refs):  # noqa: F811
     """One task, one harness image, a cell in each of the other harnesses in turn."""
     provider = sut.provider()
     blobs = Blobs()
@@ -301,7 +320,10 @@ def test_codex_opencode_and_pi_each_replay_a_task_through_the_relay_with_no_netw
         for claimed in cells:
             _replay_in(conn, gateway, provider, blobs, claimed)
     finally:
-        sut.remove([r for (r,) in conn.execute("select ref from harness_images where ref is not null")] + [image])
+        harness_refs += [
+            r for (r,) in conn.execute("select ref from harness_images where ref is not null and how = 'build'")
+        ]
+        sut.remove([image])
 
 
 def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811
@@ -326,7 +348,8 @@ def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811
         for n, r in enumerate(out.detail["runs"], 1)
         if not r["ok"]
     ]
-    assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in."] * 2, (h, failed)
+    assert [r["reply"] for r in out.detail["runs"]] == ["Done: the parser is in."] * 3, (h, failed)
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2", simulator.NUDGE], h
     every = [s for s in sent[before:] if s["method"] == "POST" and s["path"].startswith("/v1/")]
     for s in every:
         assert s["headers"]["x-tuneloop-key"] == "tl_sk_mining", h
@@ -339,6 +362,7 @@ def _replay_in(conn, gateway, provider, blobs, claimed):  # noqa: F811
     assert {s["headers"]["x-tuneloop-replay-cell"] for s in every} == {
         f"{cell}/agent-1",
         f"{cell}/agent-2",
+        f"{cell}/agent-3",
         f"{cell}/grader",
     }
     agent = [
