@@ -159,18 +159,22 @@ not ported: there are no features here.
 
 ### The clock
 
-- **From the first spend that reached an item to its merge (a PR) or close
-  (a ticket).** The first spend is the earliest usage row charged to the
-  item (`block_artifacts_resolved`, so a ticket's are its PRs'). When nothing
-  was charged to it, the clock starts at the earliest linked session's start.
-- **An item no session worked on before it shipped is left out**, so a
-  session that only read a PR after it merged adds nothing. Synthetic
-  sessions count for nothing.
+- **From an item's creation or its first AI work, whichever came first, to
+  its merge (a PR) or close (a ticket).** Creation is a PR's opening or a
+  ticket's filing in Jira. First AI work is the earliest usage row charged
+  to the item (`block_artifacts_resolved`, so a ticket's are its PRs'), or,
+  when nothing was charged to it, the earliest linked session's start.
+- **So a ticket's time includes its wait in the backlog**, which is where AI
+  work shortening the queue shows, and a PR a session only reviewed runs
+  from its opening, not from the review (discussion of 2026-12-02).
+- **An item no session worked on before it shipped is left out**, however
+  long ago it was opened, so a session that only read a PR after it merged
+  adds nothing. Synthetic sessions count for nothing.
 - **The population is cost per artifact's:** merged PRs a session is linked
   to, in repos the App reaches; done tickets at every level of the tree.
 - **Under a team or a person** (§3), the items are what their sessions
-  touched, and each keeps its whole time: its clock starts at the first
-  spend anyone put into it, as Artifacts shows whole cost.
+  touched, and each keeps its whole time: its clock starts at its creation
+  or the first spend anyone put into it, as Artifacts shows whole cost.
 
 ### The page
 
@@ -186,8 +190,8 @@ not ported: there are no features here.
   median time to ship (a line, one per group with a breakdown).
 - **Time to ship by group:** each group's median, fastest first, against the
   overall median.
-- **The shipped items:** newest first or slowest first, each with when work
-  began, when it shipped, and its sessions.
+- **The shipped items:** newest first or slowest first, each with when its
+  clock started, when it shipped, and its sessions.
 
 ### Left out
 

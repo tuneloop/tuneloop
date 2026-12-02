@@ -227,6 +227,7 @@ async function world() {
         points?: number
         title?: string | null
         details?: boolean
+        createdAt?: string | null
       } = {},
     ): Promise<string> {
       const status = opts.status ?? 'done'
@@ -249,7 +250,7 @@ async function world() {
           opts.details === false ? null : `https://acme.atlassian.net/browse/${key}`,
           opts.title === undefined ? `${key} title` : opts.title,
           opts.details === false ? null : status,
-          JUN,
+          opts.createdAt === undefined ? JUN : opts.createdAt,
           opts.completedAt !== undefined ? opts.completedAt : status === 'done' ? JUN : null,
           opts.parent ? `jira:${opts.parent}` : null,
           details,
@@ -1520,6 +1521,47 @@ describe('time to ship', () => {
     expect(hoursById((await shippedItems(t.db, w.org, 'pr')).rows)).toEqual({ [charged]: 10, [linkedOnly]: 30 })
   })
 
+  it('starts a PR at its opening when that came before the first spend', async () => {
+    const w = await world()
+    await w.session('s:review', [2], { ts: before(6) })
+    await w.session('s:build', [4], { ts: before(48) })
+    const reviewed = await w.pr(1, { createdAt: before(30) })
+    await w.link('s:review', reviewed, 'reviewed')
+    await w.block('s:review', 0, reviewed, 'reviewed')
+    const built = await w.pr(2, { createdAt: before(2) })
+    await w.link('s:build', built, 'created')
+    await w.block('s:build', 0, built)
+    expect(hoursById((await shippedItems(t.db, w.org, 'pr')).rows)).toEqual({ [reviewed]: 30, [built]: 48 })
+  })
+
+  it('starts a ticket at its creation when that came before the first spend', async () => {
+    const w = await world()
+    await w.session('s:1', [4, 6], { ts: before(72) })
+    await w.ticket('ST-1', { createdAt: before(200) })
+    await w.ticket('ST-2', { createdAt: before(10) })
+    await w.ticket('ST-3', { createdAt: null })
+    await w.charge('s:1', 0, 'ST-1')
+    await w.charge('s:1', 1, 'ST-2')
+    await w.charge('s:1', 1, 'ST-3')
+    expect(hoursById((await shippedItems(t.db, w.org, 'ticket')).rows)).toEqual({
+      'jira:ST-1': 200,
+      'jira:ST-2': 72,
+      'jira:ST-3': 72,
+    })
+  })
+
+  it('still leaves out an item opened long before it shipped when no session reached it until after', async () => {
+    const w = await world()
+    await w.session('s:late', [2, 1], { ts: before(-24) })
+    const pr = await w.pr(1, { createdAt: before(100) })
+    await w.link('s:late', pr, 'reviewed')
+    await w.block('s:late', 0, pr, 'reviewed')
+    await w.ticket('ST-1', { createdAt: before(100) })
+    await w.charge('s:late', 1, 'ST-1')
+    expect((await shippedItems(t.db, w.org, 'pr')).rows).toEqual([])
+    expect((await shippedItems(t.db, w.org, 'ticket')).rows).toEqual([])
+  })
+
   it('leaves out what shipped before any session worked on it, what no session touched, and unreachable repos', async () => {
     const w = await world()
     await w.session('s:late', [2], { ts: before(-24) })
@@ -1560,7 +1602,7 @@ describe('time to ship', () => {
     ]
     for (const [n, h, merged] of cases) {
       await w.session(`s:${n}`, [1], { ts: new Date(Date.parse(merged) - h * 3_600_000).toISOString() })
-      const pr = await w.pr(n, { completedAt: merged })
+      const pr = await w.pr(n, { completedAt: merged, createdAt: merged })
       await w.link(`s:${n}`, pr, 'created')
       await w.block(`s:${n}`, 0, pr)
     }
@@ -1582,7 +1624,7 @@ describe('time to ship', () => {
     ]
     for (const [n, h, merged] of cases) {
       await w.session(`s:${n}`, [1], { ts: new Date(Date.parse(merged) - h * 3_600_000).toISOString() })
-      const pr = await w.pr(n, { completedAt: merged })
+      const pr = await w.pr(n, { completedAt: merged, createdAt: merged })
       await w.link(`s:${n}`, pr, 'created')
       await w.block(`s:${n}`, 0, pr)
     }
@@ -1709,7 +1751,7 @@ describe('time to ship', () => {
     const ids: string[] = []
     for (const [n, h, merged] of cases) {
       await w.session(`s:${n}`, [1], { ts: new Date(Date.parse(merged) - h * 3_600_000).toISOString() })
-      const pr = await w.pr(n, { completedAt: merged, title: `PR ${n}` })
+      const pr = await w.pr(n, { completedAt: merged, createdAt: merged, title: `PR ${n}` })
       await w.link(`s:${n}`, pr, 'created')
       await w.block(`s:${n}`, 0, pr)
       ids.push(pr)

@@ -78,12 +78,13 @@ export function TimeToShipPanels({
       <BreakdownPanel data={data} win={win} />
       <ShippedPanel query={query} words={words} win={win} />
       <p className="text-[12px] text-muted-fg">
-        Time to ship runs from the first spend that reached a {words.unit} to when it was {words.verb}. A {words.unit}{' '}
-        sessions were only linked to, with no spend charged to it, starts when the first of those sessions started.{' '}
-        {words.units} no session worked on before they were {words.verb} aren&apos;t counted.
+        Time to ship runs from when a {words.unit} was {query.kind === 'pr' ? 'opened' : 'created'} or when AI work on
+        it began, whichever came first, to when it was {words.verb}. AI work begins at the first spend that reached it,
+        or, for a {words.unit} sessions were only linked to, when the first of those sessions started. {words.units} no
+        session worked on before they were {words.verb} aren&apos;t counted.
         {query.kind === 'pr'
-          ? ' A PR a session only reviewed starts its clock at the review.'
-          : ' Every level of the Jira tree counts: break down by Type to read epics apart from stories.'}
+          ? null
+          : " A Jira item's time includes its wait in the backlog. Every level of the Jira tree counts: break down by Type to read epics apart from stories."}
       </p>
     </>
   )
@@ -243,7 +244,7 @@ function ShippedPanel({ query, words, win }: { query: MetricQuery; words: ShipWo
                   <tr>
                     <th className={cn(th, 'text-left')}>{pr ? 'Pull request' : 'Ticket'}</th>
                     <th className={cn(th, 'text-left')}>{pr ? 'Repository' : 'Type'}</th>
-                    <th className={cn(th, 'text-right')}>Work began</th>
+                    <th className={cn(th, 'text-right')}>Started</th>
                     <th className={cn(th, 'text-right')}>{sortHead('shipped', pr ? 'Merged' : 'Closed')}</th>
                     <th className={cn(th, 'text-right')}>{sortHead('time', 'Time to ship')}</th>
                     <th className={th} />

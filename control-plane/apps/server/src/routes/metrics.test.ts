@@ -60,13 +60,14 @@ async function spend(orgId: string, id: string, keyId: string, cost: number, at:
   )
 }
 
+/** A PR opened at its merge (or 60 days back while open), so its clock starts at its first spend. */
 async function pr(orgId: string, number: number, mergedAt: Date | null, lines: number): Promise<string> {
   const id = `pr:o/r:${number}`
   await h.db.run(
     `INSERT INTO artifacts (org_id, id, kind, repo, ident, source, status, created_at, completed_at,
                             complexity, complexity_basis, producer)
      VALUES ($1, $2, 'pr', 'o/r', $3, 'github', $4, $5, $6, $7, 'churn', 'outcomes-git')`,
-    [orgId, id, String(number), mergedAt ? 'merged' : 'open', ago(60), mergedAt, lines],
+    [orgId, id, String(number), mergedAt ? 'merged' : 'open', mergedAt ?? ago(60), mergedAt, lines],
   )
   return id
 }

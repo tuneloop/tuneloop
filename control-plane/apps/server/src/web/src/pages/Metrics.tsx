@@ -389,7 +389,7 @@ export function Metrics() {
                 '—'
               )
             }
-            sub={shipKpis ? 'median, from first work to merged or closed' : 'Loading…'}
+            sub={shipKpis ? 'median, from creation or first work to merged or closed' : 'Loading…'}
           />
         </TileButton>
       </TileGrid>

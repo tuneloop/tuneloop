@@ -1002,7 +1002,7 @@ export interface ShippedItem {
   externalId: string | null
   issueType: string | null
   complexity: number | null
-  /** The first spend that reached it, or a linked session's start when nothing was charged to it. */
+  /** Its creation or its first AI work, whichever came first (`shipRows`). */
   startedAt: string
   completedAt: string
   hours: number
@@ -1046,10 +1046,13 @@ function sizeOf(complexity: number | null): string {
  * Under a scope an item still keeps its whole time: its clock starts at the
  * first spend anyone put into it.
  *
- * The clock starts at the earliest usage row charged to the item, or, when
- * nothing was charged to it, at the start of the earliest session linked to
- * it. An item no session reached before it shipped is left out: AI work
- * didn't help ship it. Synthetic sessions count for neither.
+ * The clock starts at the item's creation (a PR's opening, a ticket's filing)
+ * or at its first AI work, whichever came first. Its first AI work is the
+ * earliest usage row charged to it, or, when nothing was charged to it, the
+ * start of the earliest session linked to it. So a ticket's time includes its
+ * wait in the backlog, and a PR a session only reviewed runs from its opening.
+ * An item no session reached before it shipped is left out: AI work didn't
+ * help ship it. Synthetic sessions count for neither.
  */
 async function shipRows(
   db: DB,
@@ -1078,7 +1081,7 @@ async function shipRows(
      ),
      pop AS MATERIALIZED (
        SELECT a.id, a.kind, a.ident, a.repo, a.title, a.external_id, a.details->>'issuetype' AS issue_type,
-              ${itypeKeySql('a')} AS issue_key, a.complexity, a.completed_at
+              ${itypeKeySql('a')} AS issue_key, a.complexity, a.created_at, a.completed_at
          FROM artifacts a
         WHERE a.org_id = $1 AND ${shippedPopulation(kind, 'a')} ${completionWindow(span, p)} ${contributed}
               ${complexityWhere(opts.complexity, 'a', kind)} AND ${artifactReach(scope, p, 'a', 'res')}
@@ -1103,17 +1106,20 @@ async function shipRows(
         GROUP BY sa.artifact_id
      ),
      timed AS (
-       SELECT pop.*, COALESCE(c.first_at, l.first_at) AS started_at
+       SELECT pop.*, COALESCE(c.first_at, l.first_at) AS ai_at
          FROM pop
          LEFT JOIN charged c ON c.artifact_id = pop.id
          LEFT JOIN linked l ON l.artifact_id = pop.id
+     ),
+     clocked AS (
+       -- LEAST skips a NULL: an item with no recorded creation starts at its first AI work.
+       SELECT timed.*, LEAST(created_at, ai_at) AS started_at FROM timed WHERE ai_at < completed_at
      )
      SELECT id, kind, ident, repo, title, external_id AS "externalId", issue_type AS "issueType",
             issue_key AS "issueKey", complexity, started_at AS "startedAt", completed_at AS "completedAt",
             EXTRACT(EPOCH FROM (completed_at - started_at)) / 3600.0 AS hours,
             ${bucket ? bucketExpr('completed_at', bucket) : 'NULL'} AS bucket
-       FROM timed
-      WHERE started_at < completed_at`,
+       FROM clocked`,
     p.values,
   )
   return rows.map((r) => ({
