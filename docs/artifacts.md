@@ -596,7 +596,8 @@ discussion of 2026-12-01.
 
 - **Off until an admin turns it on,** under Settings → Analysis ("Turn on
   LLM-based enrichment"), with the model it asks (`org_analysis`, migration
-  074). This is the analysis model, apart from the mining model, which stays
+  074). Defect origin tracking (metrics.md §6) is a second switch there, on
+  the same model and key (migration 075); either can be on alone. This is the analysis model, apart from the mining model, which stays
   with the replay sandbox.
   - Offered by default: the first of `claude-sonnet-5-5`, `gpt-6-luna`,
     `deepseek-v4.1*`, `glm-5.3` and `gemini-4-neon` that the published

@@ -224,6 +224,7 @@ describe('defect store', () => {
       timeToFixDays: 5,
       llmVerdict: { verdict: 'confirms', rationale: 'the counter landed in #2' },
       llmInsight: { category: 'logic', rootCause: 'double increment', preventability: 'unit test on the counter' },
+      llmModel: 'anthropic/claude-sonnet-5-5',
     }
     await upsertDefect(t.db, o, input)
     // Replays converge: a second write with a changed status wins whole.
@@ -237,6 +238,7 @@ describe('defect store', () => {
       originCandidates: [{ number: 2, lines: 14 }],
       llmVerdict: { verdict: 'confirms' },
       llmInsight: { category: 'logic' },
+      llmModel: 'anthropic/claude-sonnet-5-5',
     })
     expect(await getDefect(t.db, await org(), 'AL-166')).toBeUndefined()
     await deleteDefect(t.db, o, 'AL-166')

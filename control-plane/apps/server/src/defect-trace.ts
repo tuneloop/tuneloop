@@ -1,7 +1,6 @@
 /**
  * The defect trace (docs/metrics.md §6): one closed Jira Bug in, one
- * `defects` row out. Enterprise's apps/worker/src/defect-trace.ts, ported
- * without its LLM arms:
+ * `defects` row out. Enterprise's apps/worker/src/defect-trace.ts, ported:
  *
  * 1. The ticket's facts, from Jira or else its artifact row. Not a bug, or
  *    not done, and nothing is written (a reopened ticket's row is deleted).
@@ -9,17 +8,19 @@
  *    that worked on both, then a PR its own text names as the fix.
  * 3. The origin, by the blame ladder: blame the fix's landed diff at the
  *    commit before it (defect-blame.ts), and take the top PR or commit when
- *    it clears the concentration gate.
- *
- * What is left out until the LLM layer (§6): enterprise's veto of a gated
- * origin, its investigation agent for a fix the gate can't decide, and its
- * insight (category, root cause). Without them enterprise records the
- * ungated fix `untraced`, as this does; the agent only ever adds links.
+ *    it clears the concentration gate. With the organization's analysis
+ *    model (Settings → Analysis, defect origin tracking on), one call may
+ *    dispute a gated origin (the veto), and the investigation agent
+ *    (defect-agent.ts) decides a fix the gate couldn't, or one the veto
+ *    disputed: its high-confidence link is `inferred`. Either one's insight
+ *    (category, root cause, what would have caught it) and pinpoint of the
+ *    code are kept. Without the model, the ungated fix is `untraced`.
  *
  * There is deliberately no fallback attribution, as there: when blame is
  * unavailable the fix chain is recorded `untraced`. A wrong link is worse
  * than none.
  */
+import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import { lineHash, normalizeLine } from '@tuneloop/cp-store/lines'
 import {
   deleteDefect,
@@ -32,6 +33,8 @@ import {
   upsertDefect,
   type CulpritBlock,
   type DefectInput,
+  type DefectLlmInsight,
+  type DefectLlmVerdict,
   type FixPrCandidate,
   type OriginCandidate,
   type OriginResolver,
@@ -39,10 +42,19 @@ import {
 import type { DB } from '@tuneloop/cp-store'
 import type { IssueText, JiraGateway } from '@tuneloop/cp-store/jira-gateway'
 import {
+  cleanCulprits,
+  clipDiffPreferring,
+  investigateOrigin,
+  type AgentOutcome,
+  type CulpritRef,
+} from './defect-agent'
+import {
   buildBlameEvidence,
   concentrationGate,
+  fetchCommit,
   fetchFileAt,
   renderAnnotatedDiff,
+  renderTarget,
   targetKey,
   type BlameEvidence,
   type BlameTarget,
@@ -57,6 +69,8 @@ export interface DefectTraceDeps {
   jira: Pick<JiraGateway, 'issue' | 'issueText'> | null
   /** GitHub under the organization's installation; null leaves every fix untraced. */
   github: GithubApi | null
+  /** The organization's analysis model, while defect origin tracking is on; without it, blame alone decides. */
+  llm?: LlmClient | null
   log: Logger
 }
 
@@ -160,11 +174,57 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
   }
 
   const gate = concentrationGate(blame.targets, blame.removedTotal)
-  const plan = planOriginV2(!!gate, false, false)
-  const origin = plan === 'gated' && gate ? await resolveGatedOrigin(deps, fix, blame, gate) : null
+
+  // ---- the model: a veto on the gated origin, the agent where the gate ended ---
+  const llm = deps.llm ?? null
+  const github = deps.github!
+  let veto: Veto | null = null
+  let agent: AgentOutcome | null = null
+  // Whether the model answered at all: a row it never did is traced again, once it does.
+  let asked = false
+  if (gate && llm) {
+    try {
+      const dossier = await originDossier(deps, fix, gate, blame)
+      veto = await vetoBlamedOrigin(llm, { ticket, prose, fix, blame, gate, dossier })
+      asked = true
+    } catch (err) {
+      // The chain stands on the gate; a failed veto costs only the dispute and the insight.
+      deps.log.warn(`defect-trace ${key}: veto call failed (${(err as Error).message})`)
+    }
+  }
+  if (llm && (!gate || veto?.disputes)) {
+    try {
+      agent = await investigateOrigin(
+        { github, llm, log: deps.log },
+        {
+          ticket: { key, title: ticket.title, createdAt: ticket.createdAt },
+          prose,
+          fix: {
+            repoOwner: fix.repoOwner,
+            repoName: fix.repoName,
+            number: fix.number,
+            mergedAt: fix.mergedAt,
+            title: fix.title,
+          },
+          evidence: blame,
+          disputed: gate && veto?.disputes ? { target: renderTarget(gate), rationale: veto.rationale } : null,
+        },
+      )
+      asked = true
+    } catch (err) {
+      deps.log.warn(`defect-trace ${key}: investigation agent failed (${(err as Error).message})`)
+    }
+  }
+
+  const plan = planOriginV2(!!gate, !!veto?.disputes, !!agent?.origin)
+  let origin: ResolvedOrigin | null = null
+  if (plan === 'gated' && gate) origin = await resolveGatedOrigin(deps, fix, blame, gate)
+  else if (plan === 'agent' && agent?.origin) origin = await resolveAgentOrigin(deps, fix, blame, agent.origin)
 
   // Sessions join a PR origin's OWN net-added rows on the exact blamed pairs:
   // a last-touch join would credit a stacked carrier PR that re-recorded them.
+  // A traced origin with human lines stays unattributed; only an inferred one
+  // falls back to the PR's dominant session.
   let originSession: { sessionId: string | null; source: string | null; userId: string | null } | null = null
   if (origin?.kind === 'pr' && origin.number != null) {
     const coord = { repoOwner: origin.repoOwner, repoName: origin.repoName, number: origin.number }
@@ -173,15 +233,37 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
       .filter((l) => l.kind === 'removed' && targetKey(l) === k)
       .map((l) => ({ path: l.path, lineHash: lineHash(normalizeLine(l.text)) }))
     originSession = await dominantLineSession(deps.db, deps.orgId, coord, pairs)
+    if (!originSession?.sessionId && origin.source === 'inferred') {
+      const dom = await dominantPrSession(deps.db, deps.orgId, coord)
+      if (dom) originSession = { sessionId: dom.sessionId, source: dom.source, userId: dom.userId }
+    }
   }
 
+  const verdict: DefectLlmVerdict | null = agent
+    ? {
+        verdict: agent.origin ? 'picked' : 'none',
+        origin:
+          agent.origin?.kind === 'pr'
+            ? { repoOwner: fix.repoOwner, repoName: fix.repoName, number: agent.origin.pr.number }
+            : null,
+        rationale: agent.rationale,
+      }
+    : veto
+      ? { verdict: veto.disputes ? 'disputes' : 'confirms', origin: null, rationale: veto.rationale }
+      : null
+  const insight: DefectLlmInsight | null = agent?.insight ?? veto?.insight ?? null
+
+  // Where it went wrong: the model's pinpoint (the agent's, else a confirming
+  // veto's), with the code before the fix; without one, blocks around the
+  // traced lines.
   const originCandidates = blameCandidates(blame, origin)
-  if (origin && originCandidates[0] && deps.github) {
-    const blocks = await buildCulpritBlocks({ github: deps.github, log: deps.log }, blame, origin)
+  if (origin && originCandidates[0]) {
+    const refs = agent?.culpritLines.length ? agent.culpritLines : !veto?.disputes ? (veto?.culpritLines ?? []) : []
+    const blocks = await buildCulpritBlocks({ github, log: deps.log }, blame, origin, refs)
     if (blocks.length) originCandidates[0].culpritBlocks = blocks
   }
 
-  const originResolver: OriginResolver = plan === 'gated' ? 'gate' : 'none'
+  const originResolver: OriginResolver = plan === 'gated' ? 'gate' : plan === 'agent' ? 'agent' : 'none'
   const row: DefectInput = {
     ...emptyChain(ticket),
     ...fixSide,
@@ -205,13 +287,17 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
     tracedLines: origin?.lines ?? 0,
     originCandidates,
     latentDays: daysBetween(origin?.mergedAt ?? origin?.commitDate ?? null, ticket.createdAt),
+    llmVerdict: verdict,
+    llmInsight: insight,
+    llmModel: asked && llm ? llm.model : null,
   }
   await upsertDefect(deps.db, deps.orgId, row)
+  const stage = plan === 'gated' ? `gate${veto ? ' + veto' : ''}` : `agent, ${agent?.steps ?? 0} step(s)`
   deps.log.info(
     `defect-trace ${key}: ${row.status}, fix ${fix.repoOwner}/${fix.repoName}#${fix.number}` +
       (origin
-        ? ` ← ${origin.kind === 'commit' ? `commit ${origin.commitSha?.slice(0, 7)}` : `#${origin.number}`} (${origin.lines} blamed line(s))`
-        : ' (no origin cleared the gate)'),
+        ? ` ← ${origin.kind === 'commit' ? `commit ${origin.commitSha?.slice(0, 7)}` : `#${origin.number}`} (${stage}, ${origin.lines} blamed line(s))`
+        : ` (${gate ? 'veto disputed' : 'no gate'}, agent ${agent ? `confidence ${agent.confidence}` : llm ? 'failed' : 'not asked'})`),
   )
   return row.status as DefectTraceOutcome
 }
@@ -333,10 +419,11 @@ function pickFixPr(
 // ---------------------------------------------------------------------------
 
 /**
- * The ladder's decision table (enterprise's, whole, for when the LLM layer
- * lands): a gate the veto didn't dispute is `gated` (traced); otherwise an
- * agent link is `agent` (inferred); else `none`. Called here with no veto
- * and no agent.
+ * The ladder's decision table, enterprise's: a gate the veto didn't dispute
+ * (it confirmed, or no model) is `gated` (traced): the model can veto, never
+ * override silently. Otherwise (no gate: a fix that only adds lines, or blame
+ * spread out; or a dispute) an agent link the code validated is `agent`
+ * (inferred); else `none`. A wrong link is worse than none.
  */
 export function planOriginV2(gate: boolean, vetoDisputes: boolean, agentLinked: boolean): 'gated' | 'agent' | 'none' {
   if (gate && !vetoDisputes) return 'gated'
@@ -417,6 +504,48 @@ async function resolveGatedOrigin(
   }
 }
 
+/** The agent's pick as an origin: a PR it named (and the finish gate checked), or a bare commit. */
+async function resolveAgentOrigin(
+  deps: DefectTraceDeps,
+  fix: FixPrCandidate,
+  blame: BlameEvidence,
+  picked: NonNullable<AgentOutcome['origin']>,
+): Promise<ResolvedOrigin> {
+  if (picked.kind === 'commit') {
+    return {
+      kind: 'commit',
+      repoOwner: fix.repoOwner,
+      repoName: fix.repoName,
+      number: null,
+      title: null,
+      url: `https://github.com/${fix.repoOwner}/${fix.repoName}/commit/${picked.sha}`,
+      mergedAt: null,
+      commitSha: picked.sha,
+      commitDate: iso(picked.committedDate),
+      commitMsg: picked.messageHeadline,
+      source: 'inferred',
+      lines: blame.targets.find((t) => t.kind === 'commit' && t.sha === picked.sha)?.removedLines ?? 0,
+    }
+  }
+  const pr = picked.pr
+  const stored = await storedPullRequest(deps.db, deps.orgId, pr)
+  const target = blame.targets.find((t) => t.kind === 'pr' && t.pr!.number === pr.number)
+  return {
+    kind: 'pr',
+    repoOwner: pr.repoOwner,
+    repoName: pr.repoName,
+    number: pr.number,
+    title: stored?.title ?? pr.title,
+    url: stored?.htmlUrl ?? `https://github.com/${pr.repoOwner}/${pr.repoName}/pull/${pr.number}`,
+    mergedAt: iso(pr.mergedAt),
+    commitSha: majoritySha(blame, targetKey({ pr })),
+    commitDate: null,
+    commitMsg: null,
+    source: 'inferred',
+    lines: target?.removedLines ?? 0,
+  }
+}
+
 function originKey(origin: ResolvedOrigin): string {
   return origin.kind === 'pr'
     ? targetKey({
@@ -465,13 +594,6 @@ function tracedLineSet(blame: BlameEvidence, origin: ResolvedOrigin): Set<string
   return set
 }
 
-interface CulpritRef {
-  path: string
-  startLine: number
-  endLine: number
-  why: string
-}
-
 /** Blocks around the traced lines: near-consecutive lines grouped per file, with 3 lines of context. */
 function derivedCulpritRefs(traced: Set<string>): CulpritRef[] {
   const byPath = new Map<string, number[]>()
@@ -506,18 +628,21 @@ const CULPRIT_BLOCK_MAX_LINES = 60
 /**
  * The culprit blocks' code from the commit before the fix, so they show
  * without asking GitHub again, with the lines the fix removed that blame to
- * the origin marked. A file that can't be read is skipped, never guessed.
+ * the origin marked: the model's `refs` when it gave some, else blocks around
+ * the traced lines. A file that can't be read is skipped, never guessed.
  */
 async function buildCulpritBlocks(
   deps: { github: GithubApi; log: Logger },
   blame: BlameEvidence,
   origin: ResolvedOrigin,
+  refs: CulpritRef[],
 ): Promise<CulpritBlock[]> {
   const traced = tracedLineSet(blame, origin)
+  const wanted = refs.length ? refs : derivedCulpritRefs(traced)
   const bodies = new Map<string, string | null>()
   const repo = { repoOwner: origin.repoOwner, repoName: origin.repoName }
   const out: CulpritBlock[] = []
-  for (const ref of derivedCulpritRefs(traced)) {
+  for (const ref of wanted.slice(0, 4)) {
     if (!bodies.has(ref.path)) bodies.set(ref.path, await fetchFileAt(deps, repo, blame.preFixSha, ref.path))
     const body = bodies.get(ref.path)
     if (body == null) continue
@@ -532,6 +657,228 @@ async function buildCulpritBlocks(
     out.push({ path: ref.path, startLine: start, endLine: end, why: ref.why, lines })
   }
   return out
+}
+
+// ---------------------------------------------------------------------------
+// The veto
+// ---------------------------------------------------------------------------
+
+const VETO_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verdict', 'rationale', 'category', 'rootCause', 'preventability'],
+  properties: {
+    verdict: {
+      type: 'string',
+      enum: ['confirms', 'disputes'],
+      description:
+        'confirms: the presented origin introduced the defect. disputes: it did not (or you cannot defend it).',
+    },
+    rationale: { type: 'string', description: '1-2 sentences: why the origin is (or is not) the root cause' },
+    culpritLines: {
+      type: ['array', 'null'],
+      description:
+        'on confirms: WHERE the bug lives — 1-4 blocks of pre-fix code (use the pre-fix line numbers from the evidence), each with a one-line why',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['path', 'startLine', 'endLine', 'why'],
+        properties: {
+          path: { type: 'string' },
+          startLine: { type: 'integer' },
+          endLine: { type: 'integer' },
+          why: { type: 'string' },
+        },
+      },
+    },
+    category: { type: 'string', enum: ['logic', 'missing-validation', 'race', 'config', 'integration', 'other'] },
+    rootCause: { type: 'string', description: '2-3 sentence root-cause summary of the bug' },
+    preventability: { type: 'string', description: 'one sentence: what would have caught this earlier, if anything' },
+  },
+} as const
+
+/** The veto's answer: confirm or dispute, with the bug's insight and, on a confirm, where it lives. */
+interface Veto {
+  disputes: boolean
+  rationale: string
+  insight: DefectLlmInsight
+  culpritLines: CulpritRef[]
+}
+
+/**
+ * The presumptive origin's own story (its description, commit subjects and a
+ * clipped diff, the fix's files first), so the veto judges the origin's
+ * content and intent, not only the fix side's blame. Each read is bounded,
+ * and a gap makes a shorter dossier, never a failed veto.
+ */
+async function originDossier(
+  deps: DefectTraceDeps,
+  fix: FixPrCandidate,
+  gate: BlameTarget,
+  blame: BlameEvidence,
+): Promise<string> {
+  const paths = new Set(blame.files.flatMap((f) => [f.oldPath, f.newPath]))
+  const parts: string[] = []
+  if (gate.kind === 'pr') {
+    const pr = gate.pr!
+    const coord = { repoOwner: pr.repoOwner, repoName: pr.repoName, number: pr.number }
+    const body = await fetchPrBody(deps, coord)
+    if (body) parts.push(`Description:\n${clipStr(body, 1500)}`)
+    const subjects = await fetchCommitSubjects(deps, coord)
+    if (subjects.length) parts.push(`Commits:\n${subjects.map((s) => `- ${s}`).join('\n')}`)
+    if (deps.github) {
+      try {
+        const diff = await deps.github.raw(
+          `/repos/${coord.repoOwner}/${coord.repoName}/pulls/${coord.number}`,
+          'application/vnd.github.v3.diff',
+        )
+        if (diff)
+          parts.push(`Diff (sections touching the fix's files first):\n${clipDiffPreferring(diff, paths, 6000)}`)
+      } catch (err) {
+        deps.log.debug(`defect-trace: origin diff fetch failed (${(err as Error).message})`)
+      }
+    }
+  } else if (gate.sha && deps.github) {
+    const c = await fetchCommit({ github: deps.github, log: deps.log }, fix, gate.sha)
+    if (c) {
+      if (c.message) parts.push(`Message:\n${clipStr(c.message, 1000)}`)
+      const patches = c.files
+        .filter((f) => f.patch)
+        .sort((a, b) => Number(paths.has(b.filename)) - Number(paths.has(a.filename)))
+        .map((f) => `--- ${f.filename}\n${f.patch}`)
+        .join('\n')
+      if (patches) parts.push(`Patch (files the fix touched first):\n${clipStr(patches, 6000)}`)
+    }
+  }
+  return parts.join('\n\n')
+}
+
+/**
+ * One bounded call: confirm or dispute the gate's presumptive origin against
+ * the blame-annotated evidence. Deliberately narrow: it can't name another
+ * origin (that is the agent's job, with tools to check), only stop a wrong
+ * one becoming a `traced` row. Null when the answer carries no verdict (a
+ * reply cut short): the gate stands, as for a failed call.
+ */
+async function vetoBlamedOrigin(
+  llm: LlmClient,
+  input: {
+    ticket: TicketFacts
+    prose: IssueText | null
+    fix: FixPrCandidate
+    blame: BlameEvidence
+    gate: BlameTarget
+    dossier: string
+  },
+): Promise<Veto | null> {
+  const { ticket, prose, fix, blame, gate, dossier } = input
+  const parts: string[] = [
+    `## Bug ticket ${ticket.key}: ${ticket.title ?? '(no title)'} (reported ${ticket.createdAt ?? '?'})`,
+  ]
+  if (prose?.description) parts.push(`### Description\n${clipStr(prose.description, MAX_BODY_CHARS)}`)
+  let commentBudget = 6000
+  for (const c of prose?.comments ?? []) {
+    if (commentBudget <= 0) break
+    const body = clipStr(c.body, Math.min(MAX_COMMENT_CHARS, commentBudget))
+    commentBudget -= body.length
+    parts.push(`### Comment (${c.author ?? 'unknown'})\n${body}`)
+  }
+  parts.push(
+    `## Fix PR ${fix.repoOwner}/${fix.repoName}#${fix.number}: ${fix.title ?? '(no title)'} — merged ${fix.mergedAt}`,
+    `## The fix's landed diff, blame-annotated (pre-fix line numbers)\n${renderAnnotatedDiff(blame, 10_000)}`,
+    `## Blame aggregation over the fix's removed lines\n${blame.targets.map((t) => `- ${renderTarget(t)}`).join('\n')}`,
+    `## Presumptive origin (deterministic blame): ${renderTarget(gate)}` +
+      (dossier ? `\n### The presumptive origin's own change\n${dossier}` : '') +
+      `\nConfirm it introduced the defect the fix corrects, or dispute it.`,
+  )
+  const { data } = await llm.completeStructured({
+    system:
+      'You are a software-forensics analyst. A bug was fixed by a pull request; deterministic git blame over the ' +
+      "fix's changed lines points at one origin (a PR, or a bare commit when the code predates any PR). Your job is " +
+      'to CONFIRM that origin introduced the defect, or DISPUTE it. Read the fix: it reveals what was wrong by what ' +
+      'it changes. Dispute when the presumptive origin merely touched the text without authoring the flaw — a ' +
+      'refactor or move (lines marked "last touch was a refactor/move" are exactly that), incidental lines, or a fix ' +
+      'that patches around a bug living elsewhere. Dispute also when the fix tightens a constraint (a version floor, ' +
+      "a limit, a validation rule) that a LATER change violated — the origin is the violator, not the constraint's " +
+      'author. If the bug report or a comment names a cause, treat it as an ' +
+      'UNVERIFIED hint. Be conservative both ways: confirm only what the code supports; a wrong attribution is worse ' +
+      'than none. Always summarize the root cause, category, and what could have caught it earlier. On confirms, also ' +
+      'pinpoint WHERE the bug lives (culpritLines): 1-4 small blocks of pre-fix code, using the pre-fix line numbers ' +
+      'shown in the evidence, each with a one-line why.',
+    user: parts.join('\n\n'),
+    schema: VETO_SCHEMA as unknown as Record<string, unknown>,
+    toolName: 'origin_verdict',
+    maxTokens: 5000,
+  })
+  const d = data as {
+    verdict?: 'confirms' | 'disputes'
+    rationale?: string
+    culpritLines?: Array<{ path?: string; startLine?: number; endLine?: number; why?: string }> | null
+    category?: string
+    rootCause?: string
+    preventability?: string
+  }
+  if (d.verdict !== 'confirms' && d.verdict !== 'disputes') return null
+  return {
+    disputes: d.verdict === 'disputes',
+    rationale: d.rationale ?? '',
+    insight: { category: d.category ?? 'other', rootCause: d.rootCause ?? '', preventability: d.preventability ?? '' },
+    culpritLines: cleanCulprits(d.culpritLines),
+  }
+}
+
+// Per-item caps, so the prompt stays bounded however large a ticket or PR is.
+const MAX_BODY_CHARS = 2000
+const MAX_COMMENT_CHARS = 800
+const MAX_COMMIT_SUBJECTS = 20
+
+function clipStr(s: string, max: number): string {
+  return s.length > max ? `${s.slice(0, max)}\n…[truncated]` : s
+}
+
+/** A PR's description, read from GitHub. */
+async function fetchPrBody(
+  deps: DefectTraceDeps,
+  coord: { repoOwner: string; repoName: string; number: number },
+): Promise<string | null> {
+  if (!deps.github) return null
+  try {
+    const pr = await deps.github.json<{ body?: string | null }>(
+      `/repos/${coord.repoOwner}/${coord.repoName}/pulls/${coord.number}`,
+    )
+    return pr?.body ?? null
+  } catch (err) {
+    deps.log.debug(`defect-trace: PR body fetch failed (${(err as Error).message})`)
+    return null
+  }
+}
+
+/** A PR's commit subjects (each message's first line), deduped and capped: the intent behind the change. */
+async function fetchCommitSubjects(
+  deps: DefectTraceDeps,
+  coord: { repoOwner: string; repoName: string; number: number },
+): Promise<string[]> {
+  if (!deps.github) return []
+  try {
+    const commits = await deps.github.paged<{ commit?: { message?: string } }>(
+      `/repos/${coord.repoOwner}/${coord.repoName}/pulls/${coord.number}/commits`,
+      { maxPages: 2 },
+    )
+    const subjects: string[] = []
+    const seen = new Set<string>()
+    for (const c of commits) {
+      const subj = (c.commit?.message ?? '').split('\n')[0]!.trim()
+      if (subj && !seen.has(subj)) {
+        seen.add(subj)
+        subjects.push(subj)
+      }
+      if (subjects.length >= MAX_COMMIT_SUBJECTS) break
+    }
+    return subjects
+  } catch (err) {
+    deps.log.debug(`defect-trace: commits fetch failed (${(err as Error).message})`)
+    return []
+  }
 }
 
 function daysBetween(fromIso: string | null, toIso: string | null): number | null {
@@ -577,5 +924,6 @@ function emptyChain(ticket: TicketFacts): DefectInput {
     timeToFixDays: null,
     llmVerdict: null,
     llmInsight: null,
+    llmModel: null,
   }
 }

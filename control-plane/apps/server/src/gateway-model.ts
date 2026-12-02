@@ -104,7 +104,9 @@ export function gatewayModel(o: GatewayModelOptions): LlmClient {
       const body: Record<string, unknown> = {
         model: o.model,
         max_tokens: req.maxTokens ?? 16_000,
-        system: req.system,
+        system: req.cacheSystem
+          ? [{ type: 'text', text: req.system, cache_control: { type: 'ephemeral' } }]
+          : req.system,
         messages: [{ role: 'user', content: req.user }],
         tools: [{ name: req.toolName, description: 'Record the analysis.', input_schema: req.schema }],
         tool_choice: { type: 'auto' },

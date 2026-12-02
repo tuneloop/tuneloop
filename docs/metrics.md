@@ -18,7 +18,8 @@ own section here when its turn comes.
 
 Status (2026-12-01): teams (§1–3), cost per shipped artifact (§4) and time
 to ship (§5) built, in three stacked PRs; defect rate (§6) in two more,
-its pipeline and its page. Its LLM steps are next.
+its pipeline and its page. Its model steps (2026-12-02) behind their own
+switch under Settings → Analysis.
 
 ## 1. Why teams come first
 
@@ -240,12 +241,50 @@ A sweep, a queue and a trace, in the control plane:
   - the origin, when one PR or commit holds at least 60% of the blamed
     removed lines and at least 3: `linked`, `traced`. Otherwise `untraced`;
     with no fix PR, `unlinked`. Both are shown, and neither is counted.
+  - **with the model** (below), the gated origin checked and the rest
+    investigated, which can link some untraced bugs as `inferred`;
   - the session that wrote most of the origin's blamed lines, read from the
     ledger on the exact lines blamed, and its agent. Recorded
-    (`ai_introduced`), and not reported as a share.
+    (`ai_introduced`), and not reported as a share. An inferred origin none
+    of whose blamed lines a session wrote takes the PR's dominant session.
 - **Rows** (`defects`, control-plane migration 020) are written whole per
   ticket, so a re-trace converges; a reopened ticket's row is deleted.
 
+### The model steps
+
+Enterprise's veto and investigation agent (`defect-trace.ts`,
+`defect-agent.ts`), ported as they are, asking the organization's analysis
+model through the gateway (`gateway-model.ts`, marked
+`x-tuneloop-synthetic: analysis`).
+
+- **Off until an admin turns it on:** Settings → Analysis, "Turn on
+  LLM-based defect origin tracking" (`org_analysis.defects_from`, gateway
+  migration 075). It shares the model and the Analysis key with session
+  enrichment (artifacts.md §13), and either switch can be on alone; with
+  both off the key is revoked.
+- **The veto,** one call, when the gate fired: it reads the bug, the
+  fix's blame-annotated diff and the origin's own change, and confirms or
+  disputes it. A confirm keeps the `traced` link; a dispute hands the bug to
+  the agent. It can't name another origin.
+- **The investigation agent,** when the gate didn't fire (a fix that only
+  adds lines, or blame spread across PRs) or the veto disputed. Each turn
+  it picks one action (read a PR, read a commit, read more of a file with
+  its blame, blame a line past the commit that last touched it) or
+  finishes; at most 8 actions. Its finish links only at high confidence,
+  and code checks it: a PR it saw this run that merged into this repo
+  before the fix and isn't the fix; or a commit it saw, before the fix, in
+  the code the fix was applied to, and carried by no merged PR. Such a link
+  is `inferred`.
+- **Kept on the row:** the verdict and rationale (`llm_verdict`), the
+  insight (category, root cause, what would have caught it,
+  `llm_insight`), the model's pinpoint of the code (the culprit blocks),
+  and which model answered (`llm_model`, control-plane migration 021).
+- **Re-traced once:** while it is on, the sweep queues, a pass's worth at a
+  time, the blamed bugs the model was never asked about: those traced before
+  it was turned on, and those whose model call failed, a day later. A model
+  that fails leaves the gate's answer.
+- **Cost:** one call for a bug the gate settles, up to nine for one it
+  doesn't, on the Analysis key's Usage.
 ### The page
 
 - **The tile:** the rate, how many of how many merged PRs, and the change
@@ -260,8 +299,10 @@ A sweep, a queue and a trace, in the control plane:
 - **Defect rate over time:** a bar per bucket, hatched while younger than W;
   with a breakdown, a bar per group.
 - **Defect rate by group:** worst first, against the overall rate.
-- **Bugs:** newest first; a row opens its chain: what introduced it, what
-  fixed it, and the code it lived in before the fix, the traced lines marked.
+- **Bugs:** newest first, badged traced, inferred (linked by the model),
+  untraced or no fix PR; a row opens its chain: what introduced it, what
+  fixed it, the model's root cause when it was asked, and the code it lived
+  in before the fix, the traced lines marked.
 - **PRs that led to defects.**
 
 Under a team (§3), the PRs are those its sessions touched, and the bugs
@@ -280,12 +321,11 @@ does.
   row says which session wrote its origin, when one did.
 - **The merge commit comes from GraphQL's `mergeCommit`.** REST's
   `merge_commit_sha` is gone from API version 2026-03-10.
-- **No LLM yet.** Enterprise has three LLM steps on top of the blame: a veto
-  that can dispute a gated origin, an investigation agent that can link an
-  origin the gate couldn't decide (`inferred`), and an insight (category,
-  root cause, what would have caught it). Without an LLM enterprise records
-  the ungated fix `untraced`, as this does. They come with the LLM layer
-  (artifacts.md §13).
+- **The model steps are behind their own switch,** off by default, on the
+  analysis model, where enterprise ran them whenever an LLM was configured.
+  Enterprise asked a heavier sibling model when one was set; here it is the
+  one model picked under Settings → Analysis. Its calls aren't grouped into
+  a Langfuse trace.
 - **No `artifact_links`.** Enterprise mirrored each chain as links between
   artifacts; there is no such table here, and nothing reads them.
 - **Scope is the spender rule** (§3), where enterprise reached a PR through
@@ -294,8 +334,8 @@ does.
   where enterprise used each week's Monday.
 - **The bug opens in its row,** not a drawer, and without its sessions'
   spend or links: Sessions has no link to a single session.
-- **Left out until the LLM steps:** the root-cause categories and the
-  insight card.
+- **Not shown yet:** the bugs by root-cause category (enterprise's
+  composition chart), and the insight's category on a bug.
 
 ## 7. Decisions made while building
 

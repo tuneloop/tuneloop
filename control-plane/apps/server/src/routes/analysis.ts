@@ -1,15 +1,19 @@
 /**
  * Settings → Analysis: whether the idle pass enriches the organization's
- * sessions (docs/artifacts.md §13), and the model it asks (`analysis-setup.ts`
- * in the store).
+ * sessions (docs/artifacts.md §13), whether the defect sweep asks the model
+ * where blame can't say which PR introduced a bug (docs/metrics.md §6), and
+ * the one model both ask (`analysis-setup.ts` in the store).
  *
- * - `GET /api/analysis`: the setup, null while enrichment is off; the models it
- *   may ask; the one offered by default, null when none of ours is served; and
- *   how far back the backfill reaches.
- * - `PUT /api/analysis`: turn it on, or change its model. `backfill` with
- *   turning it on enriches the last `backfillDays` too; once it is on, it is
- *   ignored. The first save mints an "Analysis" key for whoever saves it.
- * - `DELETE /api/analysis`: turn it off, and revoke its key.
+ * - `GET /api/analysis`: the setup, null while both are off; the models it may
+ *   ask; the one offered by default, null when none of ours is served; and how
+ *   far back the backfill reaches.
+ * - `PUT /api/analysis`: turn either on or off (`sessions`, `defects`; one left
+ *   out stays as it was, and a first save naming neither turns on session
+ *   enrichment), or change the model. `backfill` with turning session
+ *   enrichment on enriches the last `backfillDays` too; once it is on, it is
+ *   ignored. The first save mints an "Analysis" key for whoever saves it. A save
+ *   that leaves both off is a delete.
+ * - `DELETE /api/analysis`: turn both off, and revoke its key.
  *
  * Owners and admins only (`canEditConfig`), as GitHub and Jira are.
  */
@@ -44,6 +48,8 @@ const saveSchema = z.object({
     .max(256, MODEL_HINT)
     .regex(/^\S+$/, MODEL_HINT),
   backfill: z.boolean().default(false),
+  sessions: z.boolean().optional(),
+  defects: z.boolean().optional(),
 })
 
 export function registerAnalysisRoutes(app: FastifyInstance, deps: AnalysisDeps): void {
@@ -73,12 +79,21 @@ export function registerAnalysisRoutes(app: FastifyInstance, deps: AnalysisDeps)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
     const body = parseOr400(saveSchema, request.body, reply)
     if (!body) return
+    const now = await analysisSetup(deps.db, v.orgId)
+    const sessions = body.sessions ?? (now ? now.enrichFrom !== null : body.defects === undefined)
+    const defects = body.defects ?? (now ? now.defectsFrom !== null : false)
+    if (!sessions && !defects) {
+      await deleteAnalysisSetup(deps.db, v.orgId)
+      return reply.send(await shown(v.orgId))
+    }
     if (!deps.configKey) {
       return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the Analysis key cannot be kept' })
     }
     try {
       await saveAnalysisSetup(deps.db, deps.configKey, v.orgId, {
         model: body.model,
+        sessions: body.sessions,
+        defects: body.defects,
         backfill: body.backfill,
         updatedBy: v.userId,
       })

@@ -42,7 +42,7 @@ import {
   type Labels,
 } from '@tuneloop/cp-analysis/enterprise/processors/enrich-session'
 import type { DB } from '@tuneloop/cp-store'
-import { analysisModelOf } from '@tuneloop/cp-store/analysis-setup'
+import { analysisModelOf, type AnalysisUse } from '@tuneloop/cp-store/analysis-setup'
 import { jiraConfigOf } from '@tuneloop/cp-store/jira'
 import { JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gateway'
 import { gatewayModel, type GatewayModelOptions } from './gateway-model'
@@ -194,8 +194,9 @@ export async function enrichOne(
 }
 
 /**
- * The organization's analysis model through the gateway, or null while
- * enrichment is off or the gateway isn't known.
+ * The organization's analysis model through the gateway, or null while the
+ * switch for `use` is off (session enrichment, or defect origin tracking) or
+ * the gateway isn't known.
  */
 export function analysisModelFor(
   db: DB,
@@ -203,15 +204,16 @@ export function analysisModelFor(
   gatewayUrl: string | null,
   log: FastifyBaseLogger,
   options: Pick<GatewayModelOptions, 'fetchImpl'> = {},
+  use: AnalysisUse = 'sessions',
 ) {
   return async (orgId: string): Promise<LlmClient | null> => {
     if (!gatewayUrl) return null
-    const setup = await analysisModelOf(db, orgId)
+    const setup = await analysisModelOf(db, orgId, use)
     if (!setup) return null
     try {
       return gatewayModel({ ...options, gatewayUrl, key: key.open(setup.sealedKey, orgId), model: setup.model })
     } catch (error) {
-      log.warn({ org: orgId, error: String(error) }, 'enrichment: the Analysis key will not open; no ticket call')
+      log.warn({ org: orgId, use, error: String(error) }, 'analysis: the Analysis key will not open; no model call')
       return null
     }
   }

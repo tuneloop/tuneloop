@@ -1012,30 +1012,36 @@ export const jira = {
 
 /** LLM-based enrichment, while it is on. */
 export interface AnalysisSetup {
-  /** The gateway model the idle pass asks. */
+  /** The gateway model both switches ask. */
   model: string
-  /** Sessions active since are enriched. */
-  enrichFrom: string
+  /** Sessions active since are enriched; null while session enrichment is off. */
+  enrichFrom: string | null
+  /** When defect origin tracking was turned on; null while it is off. */
+  defectsFrom: string | null
   /** Whether an Analysis key is stored. The key itself is never sent back. */
   hasKey: boolean
   updatedAt: string
 }
 
 export interface AnalysisShown {
-  /** Null while enrichment is off. */
+  /** Null while both switches are off. */
   setup: AnalysisSetup | null
   /** What it may ask: models the published configuration serves on a credential of its own. */
   models: string[]
   /** The one offered when it is turned on; null when the admin must choose. */
   defaultModel: string | null
-  /** How far back the backfill offered when turning it on reaches. */
+  /** How far back the backfill offered when turning session enrichment on reaches. */
   backfillDays: number
 }
 
 export const analysis = {
   get: () => api.get<AnalysisShown>('/api/analysis'),
-  /** Turn enrichment on, or change its model. `backfill` counts only when turning it on. */
-  save: (input: { model: string; backfill: boolean }) => api.put<AnalysisShown>('/api/analysis', input),
+  /**
+   * Turn either switch on or off, or change the model; a switch left out stays as it is. `backfill` counts only when
+   * turning session enrichment on. Leaving both off turns analysis off.
+   */
+  save: (input: { model: string; backfill: boolean; sessions?: boolean; defects?: boolean }) =>
+    api.put<AnalysisShown>('/api/analysis', input),
   turnOff: () => api.del<{ deleted: boolean }>('/api/analysis'),
 }
 
@@ -1753,6 +1759,10 @@ export interface DefectDetail {
   originHarness: string | null
   originSessionId: string | null
   fixSessionId: string | null
+  /** The model's answer, when defect origin tracking asked it: a veto's confirms / disputes, or the agent's pick. */
+  llmVerdict: { verdict: 'confirms' | 'disputes' | 'picked' | 'none'; rationale?: string } | null
+  /** The model's read of the bug itself. */
+  llmInsight: { category: string; rootCause: string; preventability: string } | null
   originCandidates: Array<{
     number: number
     sha?: string | null

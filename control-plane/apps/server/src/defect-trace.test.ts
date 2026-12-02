@@ -13,6 +13,7 @@ import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { lineHash, normalizeLine } from '@tuneloop/cp-store/lines'
 import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
+import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import type { Logger } from './defect-blame'
 import { planOriginV2, traceDefect, type DefectTraceDeps } from './defect-trace'
 import type { GithubApi } from './github-api'
@@ -154,6 +155,7 @@ describe('traceDefect', () => {
       timeToFixDays: null,
       llmVerdict: null,
       llmInsight: null,
+      llmModel: null,
     })
     expect(await traceDefect(w.deps, { key: 'AL-4' })).toBe('not_done')
     expect(await getDefect(t.db, w.deps.orgId, 'AL-4')).toBeUndefined()
@@ -229,15 +231,17 @@ describe('traceDefect', () => {
     '+const good = fixed()',
   ].join('\n')
 
-  /** GitHub faked for the blame path: PR → merge commit → blame ranges. */
-  function blameGithub(assocNodes: unknown[]): GithubApi {
+  /** GitHub faked for the blame path: PR → merge commit → blame ranges; `patch` is the fix's. */
+  function blameGithub(assocNodes: unknown[], patch = FIX_PATCH): GithubApi {
     const json: Record<string, unknown> = {
       '/repos/acme/widgets/commits/M': {
         sha: 'M',
         parents: [{ sha: 'P' }],
         commit: { message: 'fix' },
-        files: [{ filename: 'src/a.ts', patch: FIX_PATCH }],
+        files: [{ filename: 'src/a.ts', patch }],
       },
+      // What the agent's finish reads back about the PR it names.
+      '/repos/acme/widgets/pulls/2': { title: 'feat: counters', merged_at: '2026-07-01T00:00:00Z' },
       '/repos/acme/widgets/commits/O': {
         sha: 'O',
         parents: [],
@@ -399,6 +403,148 @@ describe('traceDefect', () => {
       fixNumber: 9,
       originNumber: null,
       originCandidates: [],
+    })
+  })
+
+  /** A model answering each call with the next of `answers`; an Error is thrown. */
+  function scriptedModel(answers: Array<Record<string, unknown> | Error>): LlmClient & { asked: string[] } {
+    const asked: string[] = []
+    return {
+      provider: 'gateway',
+      model: 'anthropic/claude-sonnet-5-5',
+      asked,
+      async completeStructured({ toolName }) {
+        asked.push(toolName)
+        const next = answers.shift()
+        if (!next) throw new Error('no more answers')
+        if (next instanceof Error) throw next
+        return { data: next, usage: { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 } }
+      },
+    }
+  }
+
+  const ASSOC_2 = [
+    {
+      number: 2,
+      title: 'feat: counters',
+      mergedAt: '2026-07-01T00:00:00Z',
+      repository: { nameWithOwner: 'acme/widgets' },
+    },
+  ]
+  const INSIGHT = { category: 'logic', rootCause: 'old() double counts', preventability: 'a unit test on totals' }
+
+  /** A ticket, its fix #9 and the origin #2, which a session wrote. */
+  async function gatedWorld(key: string) {
+    const w = await world()
+    await w.session('agent1', 'claude-code')
+    await w.ticket(key)
+    await w.pr(2, '2026-07-01T00:00:00.000Z', { title: 'feat: counters' })
+    await w.pr(9, '2026-07-24T00:00:00.000Z', { headRef: `fix/${key}-counter`, title: 'fix the counter' })
+    for (const text of ['const bad1 = old()', 'const bad2 = old()', 'const bad3 = old()']) {
+      await w.line(2, 'added', lineHash(normalizeLine(text)), 'agent1')
+    }
+    return w
+  }
+
+  it('the model confirms a gated origin, and its insight and pinpoint are kept', async () => {
+    const w = await gatedWorld('AL-170')
+    const model = scriptedModel([
+      {
+        verdict: 'confirms',
+        rationale: '#2 wrote the double count',
+        culpritLines: [{ path: 'src/a.ts', startLine: 2, endLine: 3, why: 'counts twice' }],
+        ...INSIGHT,
+      },
+    ])
+    w.deps.github = blameGithub(ASSOC_2)
+    w.deps.llm = model
+    expect(await traceDefect(w.deps, { key: 'AL-170' })).toBe('linked')
+    expect(model.asked).toEqual(['origin_verdict'])
+    const row = (await getDefect(t.db, w.deps.orgId, 'AL-170'))!
+    expect(row).toMatchObject({
+      originNumber: 2,
+      originSource: 'traced',
+      originResolver: 'gate',
+      llmVerdict: { verdict: 'confirms', origin: null, rationale: '#2 wrote the double count' },
+      llmInsight: INSIGHT,
+      llmModel: 'anthropic/claude-sonnet-5-5',
+    })
+    // The model's pinpoint, not the blocks derived from the traced lines.
+    expect(row.originCandidates[0]!.culpritBlocks).toEqual([
+      expect.objectContaining({ path: 'src/a.ts', startLine: 2, endLine: 3, why: 'counts twice' }),
+    ])
+  })
+
+  it('a disputed gate goes to the agent, and its high-confidence pick links as inferred', async () => {
+    const w = await gatedWorld('AL-171')
+    const model = scriptedModel([
+      { verdict: 'disputes', rationale: 'only moved', ...INSIGHT },
+      {
+        action: 'finish',
+        originKind: 'pr',
+        originNumber: 2,
+        confidence: 'high',
+        rationale: '#2 introduced old()',
+        ...INSIGHT,
+      },
+    ])
+    w.deps.github = blameGithub(ASSOC_2)
+    w.deps.llm = model
+    expect(await traceDefect(w.deps, { key: 'AL-171' })).toBe('linked')
+    expect(model.asked).toEqual(['origin_verdict', 'next_action'])
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-171')).toMatchObject({
+      status: 'linked',
+      originNumber: 2,
+      originSource: 'inferred',
+      originResolver: 'agent',
+      originSessionId: 'agent1',
+      llmVerdict: { verdict: 'picked', origin: { repoOwner: 'acme', repoName: 'widgets', number: 2 } },
+      llmInsight: INSIGHT,
+    })
+  })
+
+  it('a fix that only adds lines goes straight to the agent; short of high confidence it stays untraced', async () => {
+    const ADD_ONLY = [
+      '@@ -1,3 +1,4 @@',
+      ' const keep = 1',
+      ' const bad1 = old()',
+      '+if (!bad1) return',
+      ' const bad2 = old()',
+    ].join('\n')
+    const w = await gatedWorld('AL-172')
+    const unsure = scriptedModel([
+      { action: 'finish', originKind: 'pr', originNumber: 2, confidence: 'medium', rationale: 'maybe #2', ...INSIGHT },
+    ])
+    w.deps.github = blameGithub(ASSOC_2, ADD_ONLY)
+    w.deps.llm = unsure
+    expect(await traceDefect(w.deps, { key: 'AL-172' })).toBe('untraced')
+    expect(unsure.asked).toEqual(['next_action'])
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-172')).toMatchObject({
+      status: 'untraced',
+      originResolver: 'none',
+      llmVerdict: { verdict: 'none', origin: null, rationale: 'maybe #2' },
+      llmInsight: INSIGHT,
+      llmModel: 'anthropic/claude-sonnet-5-5',
+    })
+
+    w.deps.llm = scriptedModel([
+      { action: 'finish', originKind: 'pr', originNumber: 2, confidence: 'high', rationale: '#2 built it', ...INSIGHT },
+    ])
+    expect(await traceDefect(w.deps, { key: 'AL-172', force: true })).toBe('linked')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-172')).toMatchObject({ originNumber: 2, originSource: 'inferred' })
+  })
+
+  it("a model that fails leaves the gate's answer, unmarked so the sweep tries it again", async () => {
+    const w = await gatedWorld('AL-173')
+    w.deps.github = blameGithub(ASSOC_2)
+    w.deps.llm = scriptedModel([new Error('the gateway answered 503')])
+    expect(await traceDefect(w.deps, { key: 'AL-173' })).toBe('linked')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-173')).toMatchObject({
+      originNumber: 2,
+      originResolver: 'gate',
+      llmVerdict: null,
+      llmInsight: null,
+      llmModel: null,
     })
   })
 })

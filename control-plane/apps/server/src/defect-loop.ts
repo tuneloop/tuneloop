@@ -13,9 +13,13 @@
  *    traced from (or that has no row); a bug that isn't done and has a row,
  *    so the trace retracts it. And a few rows that couldn't be blamed (GitHub
  *    failed, or named no merge commit) more than a day ago, to try again.
+ *    While defect origin tracking is on (Settings → Analysis), a pass's worth
+ *    of blamed rows the model was never asked about: those traced before it
+ *    was turned on, once, and those whose model call failed, a day later.
  * 3. **The trace,** a few tickets a pass, oldest first, under a token from
- *    the organization's GitHub App. A ticket that fails is tried again an
- *    hour later, five times at most.
+ *    the organization's GitHub App, with its analysis model while defect
+ *    origin tracing is on. A ticket that fails is tried again an hour later,
+ *    five times at most.
  *
  * Needs both Jira and the GitHub App: an organization without either is never
  * claimed. Claimed as rows, as the Jira poll is.
@@ -37,6 +41,7 @@ import { JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gatew
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { traceDefect } from './defect-trace'
 import { githubApi, type GithubApi } from './github-api'
+import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 
 /** What the sweep asks Jira. */
 export type SweepJira = Pick<JiraGateway, 'search' | 'issue' | 'issueText'> & { signIn(): Promise<unknown> }
@@ -52,6 +57,8 @@ export interface DefectLoopOptions {
   jiraFor?: (db: DB, key: MasterKey, orgId: string) => Promise<SweepJira | null>
   /** GitHub under the organization's installation; the real one by default. */
   githubFor?: (db: DB, key: MasterKey, orgId: string) => Promise<GithubApi | null>
+  /** The organization's analysis model while defect origin tracking is on; none by default (blame alone). */
+  modelFor?: (orgId: string) => Promise<LlmClient | null>
 }
 
 const DEFAULTS = { intervalMs: 10 * 60_000, tickMs: 60_000, tracesPerPass: 20 }
@@ -64,6 +71,26 @@ const SWEEP_MARGIN_MINUTES = 5
 
 /** How many unblamed rows one pass sends back to be traced again. */
 const RETRY_UNBLAMED = 5
+
+/**
+ * Blamed rows the model was never asked about, while defect origin tracking is
+ * on: traced before it was turned on, or with a model call that failed a day
+ * or more ago. A row with no fix (unlinked) or no blame gives the model
+ * nothing to read. Oldest first, a pass's worth at a time, so the one-off
+ * re-trace of 90 days spreads over passes.
+ */
+async function unasked(db: DB, orgId: string, limit: number): Promise<string[]> {
+  const rows = await db.all<{ key: string }>(
+    `SELECT d.ticket_key AS key FROM defects d
+       JOIN org_analysis a ON a.org_id = d.org_id AND a.defects_from IS NOT NULL
+      WHERE d.org_id = $1 AND d.llm_model IS NULL AND d.origin_resolver IN ('gate', 'none')
+        AND (d.updated_at < a.defects_from OR d.updated_at <= now() - interval '1 day')
+      ORDER BY d.updated_at, d.ticket_key
+      LIMIT $2`,
+    [orgId, limit],
+  )
+  return rows.map((r) => r.key)
+}
 
 export function sweepJql(lastSweptAt: Date | null, now = Date.now()): string {
   if (!lastSweptAt) return `issuetype = Bug AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`
@@ -149,6 +176,7 @@ export async function sweepDefectsOrg(
       orgId,
       unblamed.map((r) => r.key),
     )
+    await enqueueDefectTraces(db, orgId, await unasked(db, orgId, o.tracesPerPass))
     await finishDefectSweep(db, orgId, { startedAt: claim.startedAt })
 
     // 3. The trace. Without a GitHub token every fix would be recorded unblamed, so none is traced.
@@ -163,11 +191,12 @@ export async function sweepDefectsOrg(
       return
     }
     if (!github) return
+    const llm = (await o.modelFor?.(orgId)) ?? null
     const counts: Record<string, number> = {}
     for (const k of due) {
       try {
         // The queue holds only tickets the sweep found changed, so each is traced again whatever its row says.
-        const outcome = await traceDefect({ db, orgId, jira, github, log }, { key: k, force: true })
+        const outcome = await traceDefect({ db, orgId, jira, github, llm, log }, { key: k, force: true })
         counts[outcome] = (counts[outcome] ?? 0) + 1
         await finishDefectTrace(db, orgId, k)
       } catch (error) {

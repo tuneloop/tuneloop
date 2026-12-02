@@ -115,7 +115,8 @@ describe('turning it on', () => {
     const res = await turnOn(admin, { model: 'bedrock/gpt-6-luna' })
     expect(res.statusCode).toBe(200)
     const { setup } = res.json()
-    expect(setup).toMatchObject({ model: 'bedrock/gpt-6-luna', hasKey: true })
+    // Saved without saying which, it is session enrichment that turns on.
+    expect(setup).toMatchObject({ model: 'bedrock/gpt-6-luna', hasKey: true, defectsFrom: null })
     expect(new Date(setup.enrichFrom).getTime()).toBeGreaterThanOrEqual(before - 1000)
 
     const stored = (await row(owner.orgId))!
@@ -174,6 +175,54 @@ describe('turning it on', () => {
     const res = await turnOn(bareOwner, { model: 'bedrock/claude-sonnet-5' }, bare)
     expect(res.statusCode).toBe(503)
     expect(res.json().error).toMatch(/TUNELOOP_CONFIG_KEY/)
+  })
+})
+
+describe('two switches, one model', () => {
+  it('defect origin tracking turns on alone, on the same model and key, from then', async () => {
+    await turnOff(owner)
+    const before = Date.now()
+    // Naming only the defect switch, as the panel does.
+    const res = await turnOn(owner, { model: 'bedrock/claude-sonnet-5', defects: true })
+    expect(res.statusCode).toBe(200)
+    const { setup } = res.json()
+    expect(setup).toMatchObject({ model: 'bedrock/claude-sonnet-5', enrichFrom: null, hasKey: true })
+    expect(new Date(setup.defectsFrom).getTime()).toBeGreaterThanOrEqual(before - 1000)
+    expect(await row(owner.orgId)).toMatchObject({ enrich_from: null })
+  })
+
+  it('a save that names one switch leaves the other; turning one on later keeps its own start', async () => {
+    await turnOff(owner)
+    await turnOn(owner, { model: 'bedrock/claude-sonnet-5', sessions: false, defects: true })
+    const first = (await row(owner.orgId))!
+    // Session enrichment, turned on later, with its backfill.
+    const { setup } = (await turnOn(owner, { model: 'bedrock/claude-sonnet-5', sessions: true, backfill: true })).json()
+    expect(new Date(setup.enrichFrom).getTime()).toBeLessThanOrEqual(Date.now() - 30 * DAY + 1000)
+    expect(await row(owner.orgId)).toMatchObject({ key_id: first.key_id, defects_from: first.defects_from })
+    // The model changed alone: both stay as they were.
+    const again = (await row(owner.orgId))!
+    await turnOn(owner, { model: 'fireworks/deepseek-v4.1-flash' })
+    expect(await row(owner.orgId)).toMatchObject({
+      model: 'fireworks/deepseek-v4.1-flash',
+      enrich_from: again.enrich_from,
+      defects_from: first.defects_from,
+    })
+  })
+
+  it('either turns off while the other stays on; with both off, the key is revoked', async () => {
+    await turnOff(owner)
+    await turnOn(owner, { model: 'bedrock/claude-sonnet-5', sessions: true, defects: true })
+    const first = (await row(owner.orgId))!
+    const { setup } = (await turnOn(owner, { model: 'bedrock/claude-sonnet-5', defects: false })).json()
+    expect(setup).toMatchObject({ defectsFrom: null })
+    expect(setup.enrichFrom).not.toBeNull()
+    expect((await keyRow(first.key_id))!.revoked_at).toBeNull()
+
+    const off = await turnOn(owner, { model: 'bedrock/claude-sonnet-5', sessions: false })
+    expect(off.statusCode).toBe(200)
+    expect(off.json().setup).toBeNull()
+    expect(await row(owner.orgId)).toBeUndefined()
+    expect((await keyRow(first.key_id))!.revoked_at).not.toBeNull()
   })
 })
 

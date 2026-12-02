@@ -1,11 +1,12 @@
 /**
  * The defect sweep (docs/metrics.md §6): what each pass asks Jira, what it
- * queues, and that the trace drains the queue only with a GitHub token.
+ * queues, that the trace drains the queue only with a GitHub token, and that
+ * turning on defect origin tracking traces again, once, what blame alone traced.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyBaseLogger } from 'fastify'
 import type { MasterKey } from '@tuneloop/cp-config'
-import { getDefect } from '@tuneloop/cp-store/defects'
+import { getDefect, upsertDefect, type DefectInput } from '@tuneloop/cp-store/defects'
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
@@ -145,5 +146,84 @@ describe('the defect sweep', () => {
       w.orgId,
     ])
     expect(row?.error).toContain('GitHub')
+  })
+
+  it('with defect origin tracking on, traces again, once, the bugs blame alone traced', async () => {
+    const w = await world([])
+    const row = (key: string, over: Partial<DefectInput>): DefectInput => ({
+      ticketKey: key,
+      ticketTitle: null,
+      ticketPriority: null,
+      ticketCreatedAt: '2026-07-20T00:00:00.000Z',
+      ticketClosedAt: '2026-07-25T00:00:00.000Z',
+      status: 'untraced',
+      fixRepoOwner: 'acme',
+      fixRepoName: 'widgets',
+      fixNumber: 9,
+      fixTitle: null,
+      fixUrl: null,
+      fixMergedAt: '2026-07-24T00:00:00.000Z',
+      fixSessionId: null,
+      fixUserId: null,
+      originRepoOwner: null,
+      originRepoName: null,
+      originNumber: null,
+      originTitle: null,
+      originUrl: null,
+      originMergedAt: null,
+      originSessionId: null,
+      originUserId: null,
+      originSource: null,
+      originResolver: 'none',
+      originKind: null,
+      originCommitSha: null,
+      originCommitDate: null,
+      originCommitMsg: null,
+      originHarness: null,
+      aiIntroduced: false,
+      tracedLines: 0,
+      originCandidates: [],
+      latentDays: null,
+      timeToFixDays: null,
+      llmVerdict: null,
+      llmInsight: null,
+      llmModel: null,
+      ...over,
+    })
+    await upsertDefect(t.db, w.orgId, row('AL-10', { status: 'linked', originResolver: 'gate' }))
+    await upsertDefect(t.db, w.orgId, row('AL-11', {}))
+    await upsertDefect(t.db, w.orgId, row('AL-12', { llmModel: 'bedrock/claude-sonnet-5' }))
+    await upsertDefect(t.db, w.orgId, row('AL-13', { status: 'unlinked', originResolver: null, fixNumber: null }))
+    const opts = { jiraFor: async () => w.jira, githubFor: async () => null }
+
+    // Off: nothing is traced again.
+    await sweepDefectsDue(t.db, KEY, log, opts)
+    expect(await queued(w.orgId)).toEqual([])
+
+    await t.db.run(
+      `INSERT INTO org_analysis (org_id, model, key_id, key, enrich_from, defects_from)
+       VALUES ($1, 'bedrock/claude-sonnet-5', 'k', '{}', NULL, now())`,
+      [w.orgId],
+    )
+    await t.db.run(`UPDATE org_defect_sweeps SET claimed_at = claimed_at - interval '1 hour' WHERE org_id = $1`, [
+      w.orgId,
+    ])
+    await sweepDefectsDue(t.db, KEY, log, opts)
+    // The two the model was never asked about; not the one it was, nor one with no fix to blame.
+    expect(await queued(w.orgId)).toEqual(['AL-10', 'AL-11'])
+  })
+
+  it('hands the trace the model while defect origin tracking is on', async () => {
+    const w = await world([bug('AL-20', 'done', '2026-07-25T00:00:00.000Z')])
+    const asked: string[] = []
+    await sweepDefectsDue(t.db, KEY, log, {
+      jiraFor: async () => w.jira,
+      githubFor: async () => w.github,
+      modelFor: async (orgId) => {
+        asked.push(orgId)
+        return null
+      },
+    })
+    expect(asked).toEqual([w.orgId])
   })
 })

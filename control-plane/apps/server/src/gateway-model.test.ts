@@ -55,6 +55,12 @@ describe('gatewayModel', () => {
     })
   })
 
+  it('marks the system prompt cacheable when asked, as the defect agent asks it every turn', async () => {
+    const { sent, fetchImpl } = gateway([{ status: 200, body: toolReply({}) }])
+    await model(fetchImpl).completeStructured({ ...request, cacheSystem: true })
+    expect(sent[0]!.body.system).toEqual([{ type: 'text', text: 'sys', cache_control: { type: 'ephemeral' } }])
+  })
+
   it('asks again when busy, without effort for a model that takes none, and once more when the reply has no tool call', async () => {
     const { sent, fetchImpl } = gateway([
       { status: 529, body: { error: { message: 'Overloaded' } } },

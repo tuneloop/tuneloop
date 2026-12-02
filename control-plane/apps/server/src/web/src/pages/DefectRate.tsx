@@ -203,6 +203,8 @@ function BreakdownPanel({ data, win }: { data: DefectRateMetric; win: MetricWind
 function statusBadge(b: DefectSummary) {
   if (b.status === 'unlinked') return <Badge tone="warn">no fix PR</Badge>
   if (b.status === 'untraced') return <Badge tone="warn">untraced</Badge>
+  // Linked by the model where blame alone couldn't say.
+  if (b.originSource === 'inferred') return <Badge>inferred</Badge>
   return <Badge>traced</Badge>
 }
 
@@ -350,7 +352,15 @@ function BugChain({ bug, team }: { bug: DefectSummary; team: string }) {
               {bug.aiIntroduced
                 ? `Written by a session${bug.origin?.harness ? ` (${bug.origin.harness})` : ''}`
                 : 'No session wrote these lines'}
-              {detail && detail !== 'loading' ? ` · ${detail.tracedLines} of the fix's removed lines blame to it` : ''}
+              {detail && detail !== 'loading' && bug.originSource !== 'inferred'
+                ? ` · ${detail.tracedLines} of the fix's removed lines blame to it`
+                : ''}
+            </div>
+          ) : null}
+          {bug.status === 'linked' && bug.originSource === 'inferred' && detail && detail !== 'loading' ? (
+            <div className="mt-1 text-[12px] text-muted-fg">
+              Found by the model, since blame alone couldn't say
+              {detail.llmVerdict?.rationale ? `: ${detail.llmVerdict.rationale}` : '.'}
             </div>
           ) : null}
         </div>
@@ -369,6 +379,19 @@ function BugChain({ bug, team }: { bug: DefectSummary; team: string }) {
         </div>
       </div>
       {detail === 'loading' ? <div className="text-muted-fg">Loading…</div> : null}
+      {detail && detail !== 'loading' && detail.llmInsight?.rootCause ? (
+        <div className="flex flex-col gap-1">
+          <div className="text-[11.5px] uppercase tracking-[0.05em] text-muted-fg">
+            Root cause, as the model read it
+          </div>
+          <div>{detail.llmInsight.rootCause}</div>
+          {detail.llmInsight.preventability ? (
+            <div className="text-[12px] text-muted-fg">
+              What would have caught it: {detail.llmInsight.preventability}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {cand?.culpritBlocks?.length ? (
         <div className="flex flex-col gap-2">
           <div className="text-[11.5px] uppercase tracking-[0.05em] text-muted-fg">Where it lived, before the fix</div>
@@ -379,6 +402,7 @@ function BugChain({ bug, team }: { bug: DefectSummary; team: string }) {
             >
               <div className="border-b border-border px-2 py-1 font-mono text-[11.5px] text-muted-fg">
                 {block.path}:{block.startLine}–{block.endLine}
+                {block.why ? <span className="font-sans"> · {block.why}</span> : null}
               </div>
               <pre className="m-0 px-0 py-1 font-mono text-[12px] leading-[1.45]">
                 {block.lines.map((l) => (
@@ -390,9 +414,11 @@ function BugChain({ bug, team }: { bug: DefectSummary; team: string }) {
               </pre>
             </div>
           ))}
-          <div className="text-[12px] text-muted-fg">
-            Highlighted: the lines the fix removed that this origin wrote.
-          </div>
+          {cand.culpritBlocks.some((b) => b.lines.some((l) => l.traced)) ? (
+            <div className="text-[12px] text-muted-fg">
+              Highlighted: the lines the fix removed that this origin wrote.
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>
