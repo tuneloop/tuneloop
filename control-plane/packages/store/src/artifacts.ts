@@ -119,8 +119,8 @@ interface WindowOptions {
   complexity?: ComplexityBucket[]
 }
 
-/** Postgres placeholders, numbered as they are bound; `$1` is always the organization. */
-class Params {
+/** Postgres placeholders, numbered as they are bound; `$1` is always the organization. Shared with defect-rate.ts. */
+export class Params {
   readonly values: unknown[]
   constructor(orgId: string) {
     this.values = [orgId]
@@ -189,7 +189,7 @@ function scopeCostPopulation(scope: MetricScope, p: Params, artifactAlias = 'a')
  * wrote a link; here a ticket's charges come from its PRs through the view
  * and write none, so a scope's money on a ticket is reached only this way.
  */
-function artifactReach(
+export function artifactReach(
   scope: MetricScope,
   p: Params,
   artifactAlias = 'a',
