@@ -5,11 +5,16 @@
  *
  * Runs only where determinism ends: the concentration gate never fired
  * (added-only fix, blame spread across targets) or the one-shot veto disputed
- * the gated target. A ReAct loop over `completeStructured` — one forced
- * `next_action` tool per turn whose schema is a discriminated union; our code
- * executes the action and appends the result to a rendered transcript. That
- * works on every provider the product supports today (no multi-turn tool-use
- * needed in LlmClient) and makes each step a structured, loggable record.
+ * the gated target. A ReAct loop over `chooseTool`: each turn the model calls
+ * one of five tools (get_pr, get_commit, expand_context, blame_before, finish);
+ * our code runs it and appends the result to a rendered transcript, so each
+ * turn is one request with no multi-turn tool use, and each step a structured,
+ * loggable record. The last turn offers only finish.
+ *
+ * Enterprise offered the actions as values of one forced `next_action` tool. Models that think
+ * (Sonnet 5.5, Opus 5.5) refuse a forced tool, so it went out with `tool_choice` auto, and the model then
+ * called the actions as tools of their own (`get_pr`) that the request never declared: the agent could
+ * finish but not investigate (AL-314). Five declared tools, one call per reply, is what the model reaches for.
  *
  * The finish gate is enforced in CODE, not prompt trust:
  *   - only `confidence: 'high'` links anything — medium/low IS none;
@@ -19,8 +24,8 @@
  *     of the pre-fix tree, predate the fix, and have no earlier merged PR.
  * A wrong link is worse than a safe none.
  */
-import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import type { IssueText } from '@tuneloop/cp-store/jira-gateway'
+import type { AnalysisModel, ToolSpec } from './gateway-model'
 import type { GithubApi } from './github-api'
 import {
   blameFile,
@@ -38,7 +43,7 @@ import {
 
 export interface AgentDeps {
   github: GithubApi
-  llm: LlmClient
+  llm: AnalysisModel
   log: Logger
 }
 
@@ -87,71 +92,108 @@ const MAX_EXPAND_LINES = 200
 const MAX_DIFF_CHARS = 12_000
 
 // ---------------------------------------------------------------------------
-// the next_action schema (single forced tool; params validated in code)
+// the tools (one call per turn; params validated in code)
 // ---------------------------------------------------------------------------
 
-const ACTION_SCHEMA = {
+const object = (properties: Record<string, unknown>, required: string[]) => ({
   type: 'object',
   additionalProperties: false,
-  required: ['action'],
-  properties: {
-    action: {
-      type: 'string',
-      enum: ['get_pr', 'get_commit', 'expand_context', 'blame_before', 'finish'],
-      description:
-        "get_pr: a PR's description, commits and relevant diff. get_commit: a commit's message, patch and PRs. " +
-        'expand_context: more of a pre-fix file, blame-annotated. blame_before: who owned a line BEFORE a given commit touched it. ' +
-        'finish: deliver the verdict.',
-    },
-    number: { type: ['integer', 'null'], description: 'get_pr: the PR number' },
-    sha: { type: ['string', 'null'], description: 'get_commit / blame_before: the commit sha' },
-    path: { type: ['string', 'null'], description: 'expand_context / blame_before: the pre-fix file path' },
-    start: { type: ['integer', 'null'], description: 'expand_context: first line (1-based, pre-fix numbering)' },
-    end: { type: ['integer', 'null'], description: 'expand_context: last line' },
-    line: { type: ['integer', 'null'], description: 'blame_before: the line number (pre-fix numbering)' },
-    originKind: {
-      type: ['string', 'null'],
-      enum: ['pr', 'commit', 'none', null],
-      description: 'finish: what introduced the defect — a PR, a bare commit, or none if no attribution is defensible',
-    },
-    originNumber: { type: ['integer', 'null'], description: 'finish: the origin PR number (originKind=pr)' },
-    originSha: { type: ['string', 'null'], description: 'finish: the origin commit sha (originKind=commit)' },
-    confidence: {
-      type: ['string', 'null'],
-      enum: ['high', 'medium', 'low', null],
-      description:
-        "finish: high = you could defend this attribution to the code's authors, line by line. Only high links; medium/low records none.",
-    },
-    rationale: { type: ['string', 'null'], description: 'finish: 1-3 sentences: why this origin (or why none)' },
-    culpritLines: {
-      type: ['array', 'null'],
-      description:
-        'finish: WHERE the bug lives — 1-4 blocks of pre-fix code (use the pre-fix line numbers from the evidence). ' +
-        'For an added-only fix, the block that should have handled the case. Each with a one-line why.',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['path', 'startLine', 'endLine', 'why'],
-        properties: {
-          path: { type: 'string' },
-          startLine: { type: 'integer' },
-          endLine: { type: 'integer' },
-          why: { type: 'string', description: 'one line: what is wrong in (or missing from) this block' },
-        },
+  required,
+  properties,
+})
+
+const FINISH: ToolSpec = {
+  name: 'finish',
+  description: 'Deliver the verdict. Ends the investigation.',
+  schema: object(
+    {
+      originKind: {
+        type: 'string',
+        enum: ['pr', 'commit', 'none'],
+        description: 'What introduced the defect: a PR, a bare commit, or none if no attribution is defensible',
       },
+      originNumber: { type: ['integer', 'null'], description: 'The origin PR number (originKind pr)' },
+      originSha: { type: ['string', 'null'], description: 'The origin commit sha (originKind commit)' },
+      confidence: {
+        type: 'string',
+        enum: ['high', 'medium', 'low'],
+        description:
+          "high = you could defend this attribution to the code's authors, line by line. Only high links; medium/low records none.",
+      },
+      rationale: { type: 'string', description: '1-3 sentences: why this origin (or why none)' },
+      culpritLines: {
+        type: 'array',
+        description:
+          'WHERE the bug lives: 1-4 blocks of pre-fix code (use the pre-fix line numbers from the evidence). ' +
+          'For an added-only fix, the block that should have handled the case. Each with a one-line why.',
+        items: object(
+          {
+            path: { type: 'string' },
+            startLine: { type: 'integer' },
+            endLine: { type: 'integer' },
+            why: { type: 'string', description: 'one line: what is wrong in (or missing from) this block' },
+          },
+          ['path', 'startLine', 'endLine', 'why'],
+        ),
+      },
+      category: {
+        type: 'string',
+        enum: ['logic', 'missing-validation', 'race', 'config', 'integration', 'other'],
+        description: 'Defect category',
+      },
+      rootCause: { type: 'string', description: '2-3 sentence root-cause summary' },
+      preventability: { type: 'string', description: 'One sentence: what would have caught this earlier' },
     },
-    category: {
-      type: ['string', 'null'],
-      enum: ['logic', 'missing-validation', 'race', 'config', 'integration', 'other', null],
-      description: 'finish: defect category',
-    },
-    rootCause: { type: ['string', 'null'], description: 'finish: 2-3 sentence root-cause summary' },
-    preventability: {
-      type: ['string', 'null'],
-      description: 'finish: one sentence — what would have caught this earlier',
-    },
+    ['originKind', 'confidence', 'rationale'],
+  ),
+}
+
+const TOOLS: ToolSpec[] = [
+  {
+    name: 'get_pr',
+    description: "Read a PR: its description, commits and diff, the sections touching the fix's files first.",
+    schema: object({ number: { type: 'integer', description: 'The PR number' } }, ['number']),
   },
-} as const
+  {
+    name: 'get_commit',
+    description: 'Read a commit: its message, patch and the PRs it belongs to.',
+    schema: object({ sha: { type: 'string', description: 'The commit sha' } }, ['sha']),
+  },
+  {
+    name: 'expand_context',
+    description: `Read more of a file at the pre-fix commit, blame-annotated (at most ${MAX_EXPAND_LINES} lines).`,
+    schema: object(
+      {
+        path: { type: 'string', description: 'The pre-fix file path' },
+        start: { type: 'integer', description: 'First line (1-based, pre-fix numbering)' },
+        end: { type: 'integer', description: 'Last line' },
+      },
+      ['path', 'start', 'end'],
+    ),
+  },
+  {
+    name: 'blame_before',
+    description: 'Who owned a pre-fix line BEFORE a given commit touched it.',
+    schema: object(
+      {
+        path: { type: 'string', description: 'The pre-fix file path' },
+        line: { type: 'integer', description: 'The line number (pre-fix numbering)' },
+        sha: { type: 'string', description: 'The commit whose change to the line to look past' },
+      },
+      ['path', 'line', 'sha'],
+    ),
+  },
+  FINISH,
+]
+
+/**
+ * The tool a call names: exactly, or by a name that differs only in letter case, which models that think
+ * occasionally send. Anything else is null, and the model is told the tools' names.
+ */
+function toolNamed(name: string): Action['action'] | null {
+  const tool = TOOLS.find((t) => t.name === name) ?? TOOLS.find((t) => t.name.toLowerCase() === name.toLowerCase())
+  return (tool?.name as Action['action'] | undefined) ?? null
+}
 
 // ---------------------------------------------------------------------------
 // prompts
@@ -278,23 +320,25 @@ export async function investigateOrigin(deps: AgentDeps, input: AgentInput): Pro
         ? `## Budget exhausted — you MUST call finish now (remember: still torn → originKind "none").`
         : `## Your move (${MAX_AGENT_STEPS - turn} tool call(s) remaining before you must finish)`,
     ].join('\n\n')
-    const { data } = await deps.llm.completeStructured({
+    const call = await deps.llm.chooseTool({
       system: AGENT_SYSTEM,
       user,
-      schema: ACTION_SCHEMA as unknown as Record<string, unknown>,
-      toolName: 'next_action',
-      // 5000: the finish action carries rationale + up to 4 culpritLines
+      tools: mustFinish ? [FINISH] : TOOLS,
+      // 5000: the finish call carries rationale + up to 4 culpritLines
       // blocks + insight; a tighter budget truncates it into an unparseable {}.
       maxTokens: 5000,
       cacheSystem: true,
     })
-    const act = data as unknown as Action
+    const tool = toolNamed(call.name)
+    const act = { ...call.input, action: tool ?? call.name } as Action
 
-    if (act.action === 'finish' || mustFinish) {
+    if (tool === 'finish' || mustFinish) {
       return finalize(deps, input, act, { seenPrs, seenShas, steps })
     }
     steps++
-    const result = await runTool(blameDeps, repo, input, act, { seenPrs, seenShas, fileAt })
+    const result = tool
+      ? await runTool(blameDeps, repo, input, act, { seenPrs, seenShas, fileAt })
+      : `no tool named ${call.name}; the tools are ${TOOLS.map((t) => t.name).join(', ')}`
     transcript.push(`## Tool call ${steps}: ${describe(act)}\n${clip(result, MAX_RESULT_CHARS)}`)
   }
   // Unreachable (mustFinish returns), but the compiler wants an exit.

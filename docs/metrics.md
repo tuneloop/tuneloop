@@ -268,9 +268,14 @@ A sweep, a queue and a trace, in the control plane:
 Enterprise's veto and investigation agent (`defect-trace.ts`,
 `defect-agent.ts`), ported as they are, asking the model picked for them
 through the gateway (`gateway-model.ts`, marked
-`x-tuneloop-synthetic: analysis`). One difference: a diff they read keeps
+`x-tuneloop-synthetic: analysis`). Two differences. A diff they read keeps
 the fix's files first and cuts one too long to fit, where enterprise dropped
-it, so a large origin file went missing from the diff meant to show it.
+it, so a large origin file went missing from the diff meant to show it. And
+the agent's actions are tools of their own, one call per turn, where
+enterprise made them values of one forced `next_action` tool: models that
+think refuse a forced tool, and offered it unforced they called the actions
+as tools the request never declared, so the agent could finish but never
+look anything up (AL-314).
 
 - **Off until an admin turns it on:** Settings → Analysis, "Turn on
   LLM-based defect origin tracking" (`org_analysis`'s `defects` row, gateway
@@ -287,7 +292,8 @@ it, so a large origin file went missing from the diff meant to show it.
   adds lines, or blame spread across PRs) or the veto disputed. Each turn
   it picks one action (read a PR, read a commit, read more of a file with
   its blame, blame a line past the commit that last touched it) or
-  finishes; at most 8 actions. Its finish links only at high confidence,
+  finishes; at most 8 actions, and the turn after the last offers only
+  finish. Its finish links only at high confidence,
   and code checks it: a PR it saw this run that merged into this repo
   before the fix and isn't the fix; or a commit it saw, before the fix, in
   the code the fix was applied to, and carried by no merged PR. Such a link

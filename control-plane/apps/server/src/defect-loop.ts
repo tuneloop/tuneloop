@@ -43,7 +43,7 @@ import { JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gatew
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { traceDefect } from './defect-trace'
 import { githubApi, type GithubApi } from './github-api'
-import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
+import type { AnalysisModel } from './gateway-model'
 import { FIRST_POLL_DAYS } from './github-poll'
 
 /** What the sweep asks Jira. */
@@ -61,7 +61,7 @@ export interface DefectLoopOptions {
   /** GitHub under the organization's installation; the real one by default. */
   githubFor?: (db: DB, key: MasterKey, orgId: string) => Promise<GithubApi | null>
   /** The organization's analysis model while defect origin tracking is on; none by default (blame alone). */
-  modelFor?: (orgId: string) => Promise<LlmClient | null>
+  modelFor?: (orgId: string) => Promise<AnalysisModel | null>
 }
 
 const DEFAULTS = { intervalMs: 10 * 60_000, tickMs: 60_000, tracesPerPass: 20 }

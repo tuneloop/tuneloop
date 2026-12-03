@@ -22,6 +22,7 @@
  */
 import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import { lineHash, normalizeLine } from '@tuneloop/cp-store/lines'
+import type { AnalysisModel } from './gateway-model'
 import {
   deleteDefect,
   dominantLineSession,
@@ -70,7 +71,7 @@ export interface DefectTraceDeps {
   /** GitHub under the organization's installation; null leaves every fix untraced. */
   github: GithubApi | null
   /** The organization's analysis model, while defect origin tracking is on; without it, blame alone decides. */
-  llm?: LlmClient | null
+  llm?: AnalysisModel | null
   log: Logger
 }
 

@@ -13,7 +13,7 @@ import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { lineHash, normalizeLine } from '@tuneloop/cp-store/lines'
 import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
-import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
+import type { AnalysisModel } from './gateway-model'
 import type { Logger } from './defect-blame'
 import { planOriginV2, traceDefect, type DefectTraceDeps } from './defect-trace'
 import type { GithubApi } from './github-api'
@@ -458,19 +458,31 @@ describe('traceDefect', () => {
     })
   })
 
-  /** A model answering each call with the next of `answers`; an Error is thrown. */
-  function scriptedModel(answers: Array<Record<string, unknown> | Error>): LlmClient & { asked: string[] } {
+  /**
+   * A model answering each call with the next of `answers`; an Error is thrown. The veto's call records its tool's
+   * name; an agent turn records "agent" and calls the tool its answer's `action` names.
+   */
+  function scriptedModel(answers: Array<Record<string, unknown> | Error>): AnalysisModel & { asked: string[] } {
     const asked: string[] = []
+    const usage = { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 }
+    const next = () => {
+      const answer = answers.shift()
+      if (!answer) throw new Error('no more answers')
+      if (answer instanceof Error) throw answer
+      return answer
+    }
     return {
       provider: 'gateway',
       model: 'anthropic/claude-sonnet-5-5',
       asked,
       async completeStructured({ toolName }) {
         asked.push(toolName)
-        const next = answers.shift()
-        if (!next) throw new Error('no more answers')
-        if (next instanceof Error) throw next
-        return { data: next, usage: { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 } }
+        return { data: next(), usage }
+      },
+      async chooseTool() {
+        asked.push('agent')
+        const { action, ...input } = next()
+        return { name: String(action), input, usage }
       },
     }
   }
@@ -543,7 +555,7 @@ describe('traceDefect', () => {
     w.deps.github = blameGithub(ASSOC_2)
     w.deps.llm = model
     expect(await traceDefect(w.deps, { key: 'AL-171' })).toBe('linked')
-    expect(model.asked).toEqual(['origin_verdict', 'next_action'])
+    expect(model.asked).toEqual(['origin_verdict', 'agent'])
     expect(await getDefect(t.db, w.deps.orgId, 'AL-171')).toMatchObject({
       status: 'linked',
       originNumber: 2,
@@ -570,7 +582,7 @@ describe('traceDefect', () => {
     w.deps.github = blameGithub(ASSOC_2, ADD_ONLY)
     w.deps.llm = unsure
     expect(await traceDefect(w.deps, { key: 'AL-172' })).toBe('untraced')
-    expect(unsure.asked).toEqual(['next_action'])
+    expect(unsure.asked).toEqual(['agent'])
     expect(await getDefect(t.db, w.deps.orgId, 'AL-172')).toMatchObject({
       status: 'untraced',
       originResolver: 'none',

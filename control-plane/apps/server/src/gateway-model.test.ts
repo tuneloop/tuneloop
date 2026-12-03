@@ -71,6 +71,74 @@ describe('gatewayModel', () => {
     const answer = await model(fetchImpl).completeStructured(request)
     expect(answer.data).toEqual({ ticket_runs: [{ from: 0, to: 0, ticket: 0 }] })
     expect(sent.map((s) => 'output_config' in s.body)).toEqual([true, true, false, false])
+    // Asked again with a correction, not the identical request, which would only get the same reply.
+    const asked = sent.map((s) => (s.body.messages as Array<{ content: string }>)[0]!.content)
+    expect(asked[2]).toBe('the session')
+    expect(asked[3]).toMatch(/^the session\n\n.*called no tool.*record_analysis/s)
+  })
+
+  it('a reply calling another tool is asked again with a correction naming the tool, and twice is a ModelError', async () => {
+    const { sent, fetchImpl } = gateway([
+      { status: 200, body: { content: [{ type: 'tool_use', name: 'get_pr', input: {} }], stop_reason: 'tool_use' } },
+      { status: 200, body: { content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn' } },
+    ])
+    await expect(model(fetchImpl).completeStructured(request)).rejects.toThrow(
+      'answered without calling record_analysis, twice',
+    )
+    const asked = sent.map((s) => (s.body.messages as Array<{ content: string }>)[0]!.content)
+    expect(asked[1]).toMatch(/called get_pr, which is not one of your tools.*record_analysis/s)
+  })
+
+  const tools = {
+    system: 'sys',
+    user: 'the bug',
+    tools: [
+      { name: 'get_pr', description: 'Read a PR.', schema: { type: 'object', required: ['number'] } },
+      { name: 'finish', description: 'Deliver the verdict.', schema: { type: 'object' } },
+    ],
+  }
+
+  it('offers several tools, one call per reply, and returns the call by whatever name the model gave it', async () => {
+    const { sent, fetchImpl } = gateway([
+      {
+        status: 200,
+        body: {
+          content: [
+            { type: 'thinking', thinking: '' },
+            { type: 'tool_use', name: 'read_file', input: { path: 'a.ts' } },
+          ],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 10, output_tokens: 5 },
+        },
+      },
+    ])
+    const answer = await model(fetchImpl).chooseTool(tools)
+    // A name it wasn't offered is the caller's to correct: the defect agent spends a step telling the model.
+    expect(answer).toMatchObject({ name: 'read_file', input: { path: 'a.ts' }, usage: { input: 10, output: 5 } })
+    expect(sent[0]!.body).toMatchObject({
+      tools: [
+        { name: 'get_pr', description: 'Read a PR.', input_schema: { type: 'object', required: ['number'] } },
+        { name: 'finish', description: 'Deliver the verdict.', input_schema: { type: 'object' } },
+      ],
+      tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+      messages: [{ role: 'user', content: 'the bug' }],
+    })
+  })
+
+  it('a reply calling no tool is asked again with a correction listing the tools, and twice is a ModelError', async () => {
+    const text = {
+      status: 200,
+      body: { content: [{ type: 'text', text: 'I will read #119.' }], stop_reason: 'end_turn' },
+    }
+    const call = { content: [{ type: 'tool_use', name: 'get_pr', input: { number: 119 } }], stop_reason: 'tool_use' }
+    const once = gateway([text, { status: 200, body: call }])
+    expect(await model(once.fetchImpl).chooseTool(tools)).toMatchObject({ name: 'get_pr', input: { number: 119 } })
+    const asked = once.sent.map((s) => (s.body.messages as Array<{ content: string }>)[0]!.content)
+    expect(asked[0]).toBe('the bug')
+    expect(asked[1]).toMatch(/^the bug\n\n.*called no tool.*get_pr.*finish/s)
+
+    const twice = gateway([text, text])
+    await expect(model(twice.fetchImpl).chooseTool(tools)).rejects.toThrow('answered without calling a tool, twice')
   })
 
   it('a refusal it cannot retry is a ModelError', async () => {

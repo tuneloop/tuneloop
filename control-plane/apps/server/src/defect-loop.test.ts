@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyBaseLogger } from 'fastify'
 import type { MasterKey } from '@tuneloop/cp-config'
-import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
+import type { AnalysisModel } from './gateway-model'
 import { getDefect } from '@tuneloop/cp-store/defects'
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
@@ -81,7 +81,7 @@ const dueAgain = (orgId: string) =>
 const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString()
 
 /** The organization's model; these sweeps have no GitHub token, so it is never called. */
-const MODEL = { provider: 'gateway', model: 'bedrock/claude-sonnet-5' } as LlmClient
+const MODEL = { provider: 'gateway', model: 'bedrock/claude-sonnet-5' } as AnalysisModel
 
 /** Defect origin tracking turned on `sinceDaysAgo` days ago. */
 const trackingOn = (orgId: string, sinceDaysAgo = 0) =>
