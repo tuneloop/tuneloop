@@ -47,6 +47,15 @@ export interface JiraGateway {
    * batch with one more clause.
    */
   issuesByKeys(keys: string[], and?: string): Promise<Map<string, ParsedIssue>>
+  /** An issue's description and comments as plain text; null on 404 (enterprise's `issueText`). */
+  issueText?(key: string): Promise<IssueText | null>
+}
+
+/** An issue's prose, as the defect trace reads it for the PRs it names. */
+export interface IssueText {
+  /** Plain-text description; '' when the field is unset. */
+  description: string
+  comments: Array<{ author: string | null; created: string | null; body: string }>
 }
 
 export interface JiraSearchOptions {
@@ -210,6 +219,28 @@ export class JiraRestGateway implements JiraGateway {
     return out
   }
 
+  async issueText(key: string): Promise<IssueText | null> {
+    // One GET for both fields; the issue embeds the page of comments Jira considers current.
+    const raw = await this.json<{
+      fields?: { description?: unknown; comment?: { comments?: unknown[] } }
+    }>(`/rest/api/3/issue/${encodeURIComponent(key)}?fields=description,comment`)
+    if (raw == null) return null
+    const comments = (raw.fields?.comment?.comments ?? []).flatMap((c) => {
+      if (typeof c !== 'object' || c === null) return []
+      const row = c as { author?: { displayName?: unknown }; created?: unknown; body?: unknown }
+      const body = adfToText(row.body)
+      if (!body) return []
+      return [
+        {
+          author: typeof row.author?.displayName === 'string' ? row.author.displayName : null,
+          created: typeof row.created === 'string' ? row.created : null,
+          body,
+        },
+      ]
+    })
+    return { description: adfToText(raw.fields?.description), comments }
+  }
+
   async issuesByKeys(keys: string[], and?: string): Promise<Map<string, ParsedIssue>> {
     const out = new Map<string, ParsedIssue>()
     // Well-formed and de-duplicated before anything is spent: a malformed key is
@@ -281,6 +312,33 @@ export class JiraRestGateway implements JiraGateway {
 
 /** A Jira response we could neither use nor call absent, with its status, and why when Jira said: a token with
  *  scopes that lacks the one a call needs. */
+/**
+ * Atlassian Document Format (Jira Cloud's rich text) as plain text: text
+ * nodes run together, block nodes break lines (enterprise's `adfToText`). An
+ * unknown node still gives its children's text, and a plain string is itself.
+ * Unlike enterprise's, a link keeps its URL: a smart link (what Jira makes of
+ * a pasted URL) holds no text, and a linked phrase holds only the phrase.
+ */
+export function adfToText(node: unknown): string {
+  if (typeof node === 'string') return node.trim()
+  if (typeof node !== 'object' || node === null) return ''
+  const n = node as { type?: unknown; text?: unknown; content?: unknown; attrs?: { url?: unknown }; marks?: unknown }
+  if (CARD_ADF.has(n.type as string) && typeof n.attrs?.url === 'string') return n.attrs.url
+  if (n.type === 'text' && typeof n.text === 'string') {
+    const marks = Array.isArray(n.marks) ? (n.marks as Array<{ type?: unknown; attrs?: { href?: unknown } }>) : []
+    const href = marks.find((m) => m?.type === 'link' && typeof m.attrs?.href === 'string')?.attrs?.href as
+      string | undefined
+    return href && !n.text.includes(href) ? `${n.text} ${href}` : n.text
+  }
+  const children = Array.isArray(n.content) ? n.content : []
+  const inner = children.map(adfToText).filter(Boolean)
+  const block = typeof n.type === 'string' && n.type !== 'doc' && !INLINE_ADF.has(n.type)
+  const joined = block ? inner.join('\n') : inner.join(n.type === 'doc' ? '\n' : '')
+  return n.type === 'doc' ? joined.trim() : joined
+}
+const INLINE_ADF = new Set(['emoji', 'mention', 'inlineCard', 'hardBreak'])
+const CARD_ADF = new Set(['inlineCard', 'blockCard', 'embedCard'])
+
 export class JiraApiError extends Error {
   constructor(
     message: string,

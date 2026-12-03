@@ -120,7 +120,7 @@ async function get(who: Session, url: string) {
   return { status: res.statusCode, body: res.json() }
 }
 
-type Row = { id: string; costUsd: number; sessions: number; costMeasured: boolean }
+type Row = { id: string; costUsd: number; shareUsd: number | null; sessions: number; costMeasured: boolean }
 
 beforeAll(async () => {
   h = await createHarness()
@@ -163,6 +163,8 @@ afterAll(async () => {
 })
 
 const costs = (rows: Row[]) => Object.fromEntries(rows.map((r) => [r.id, r.costUsd]))
+/** Under a scope: each row's whole cost and the scope's share of it (docs/metrics.md §3). */
+const shares = (rows: Row[]) => Object.fromEntries(rows.map((r) => [r.id, [r.costUsd, r.shareUsd]]))
 
 describe('the PRs view', () => {
   it('an owner or an admin sees every PR at its combined cost, and the headline over them', async () => {
@@ -176,14 +178,14 @@ describe('the PRs view', () => {
     }
   })
 
-  it("a member sees the PRs their sessions worked, at their own sessions' share", async () => {
-    expect(costs((await get(x, '/api/artifacts?kind=pr')).body.artifacts)).toEqual({ 'pr:o/r:1': 30 })
+  it("a member sees the PRs their sessions worked, at the whole cost, with their own sessions' share", async () => {
+    expect(shares((await get(x, '/api/artifacts?kind=pr')).body.artifacts)).toEqual({ 'pr:o/r:1': [50, 30] })
     expect((await get(x, '/api/artifacts/summary?kind=pr')).body).toEqual({
       count: 1,
       costPerUnit: 30,
       estimated: false,
     })
-    expect(costs((await get(y, '/api/artifacts?kind=pr')).body.artifacts)).toEqual({ 'pr:o/r:1': 20 })
+    expect(shares((await get(y, '/api/artifacts?kind=pr')).body.artifacts)).toEqual({ 'pr:o/r:1': [50, 20] })
     expect((await get(y, '/api/artifacts/summary?kind=pr')).body.costPerUnit).toBe(20)
   })
 
@@ -219,7 +221,11 @@ describe('without the GitHub App', () => {
   it('says the App is installed, and says so per organization', async () => {
     expect((await get(owner, '/api/artifacts?kind=pr')).body.githubConnected).toBe(true)
     const none = await signup(h.app, { email: 'owner@no-github.test', orgName: 'No GitHub Co' })
-    expect((await get(none, '/api/artifacts?kind=pr')).body).toEqual({ artifacts: [], githubConnected: false })
+    expect((await get(none, '/api/artifacts?kind=pr')).body).toEqual({
+      artifacts: [],
+      githubConnected: false,
+      scope: { team: null, userId: null },
+    })
     await h.db.run(
       `INSERT INTO org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type, private_key, client_secret,
                                created_by)
@@ -231,10 +237,13 @@ describe('without the GitHub App', () => {
 })
 
 describe('the Tickets view', () => {
-  it("lists a PR's ticket with the PR's cost, its epic above it, sliced as the PRs are", async () => {
+  it("lists a PR's ticket with the PR's cost, its epic above it, its share sliced as the PRs' are", async () => {
     const tickets = (who: Session) => get(who, '/api/artifacts?kind=ticket').then((r) => costs(r.body.artifacts))
     expect(await tickets(owner)).toEqual({ 'jira:AL-0': 50, 'jira:AL-1': 50 })
-    expect(await tickets(x)).toEqual({ 'jira:AL-0': 30, 'jira:AL-1': 30 })
+    expect(await get(x, '/api/artifacts?kind=ticket').then((r) => shares(r.body.artifacts))).toEqual({
+      'jira:AL-0': [50, 30],
+      'jira:AL-1': [50, 30],
+    })
     expect(await tickets(rival)).toEqual({ 'jira:AL-1': 1000 })
     // Every closed item is a unit for an owner, the epic too, as enterprise
     // counts them; a member's units are the ones their own blocks were

@@ -21,6 +21,9 @@ export interface PrRow {
   sessions: number
   costUsd: number
   costMeasured: boolean
+  /** Under a scope, its sessions' part of the cost (docs/metrics.md §3). */
+  shareUsd?: number | null
+  shareMeasured?: boolean
   createdAt: string | null
   completedAt: string | null
 }
@@ -41,9 +44,28 @@ export function prVal(r: PrRow, col: string): string | number | null {
   if (col === 'status') return (r.status || '').toLowerCase()
   if (col === 'sessions') return r.sessions || 0
   if (col === 'cost') return r.costMeasured ? r.costUsd || 0 : null
+  if (col === 'share') return shareVal(r)
   if (col === 'created') return r.createdAt || r.completedAt || ''
   if (col === 'merged') return r.completedAt || ''
   return ''
+}
+
+/** The share column's sort key: null, sorted last, when none of the scope's spend is on the row. */
+export function shareVal(r: { shareUsd?: number | null; shareMeasured?: boolean }): number | null {
+  return r.shareMeasured ? r.shareUsd || 0 : null
+}
+
+/**
+ * The columns with the scope's share after Cost, for a list under a team or a
+ * member's own (docs/metrics.md §3). `label` names whose share it is.
+ */
+export function withShareColumn(
+  cols: Array<[string, string, number]>,
+  label: string | null,
+): Array<[string, string, number]> {
+  if (!label) return cols
+  const at = cols.findIndex((c) => c[0] === 'cost') + 1
+  return [...cols.slice(0, at), ['share', label, 1], ...cols.slice(at)]
 }
 
 /** Sort rows in place; a null key (cost not measured) sinks to the bottom either way. */

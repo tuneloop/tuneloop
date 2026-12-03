@@ -25,6 +25,7 @@ import {
   canManageMembers,
   countActiveOwners,
   createInvite,
+  currentTeams,
   deleteMember,
   findOrgUser,
   findUserByEmail,
@@ -32,6 +33,7 @@ import {
   listOutstandingInvites,
   normalizeEmail,
   revokeInvite,
+  setMemberTeam,
   setRole,
   wouldStrandOrg,
   type OrgRole,
@@ -47,13 +49,15 @@ export interface MemberDeps {
   publicOrigin: string | null
 }
 
-const Role = z.enum(['owner', 'admin', 'member'])
+const Role = z.enum(['owner', 'admin', 'team-lead', 'member'])
 const InviteBody = z.object({
   email: z.string().trim().toLowerCase().email('a valid email is required'),
   role: Role,
 })
 const UserIdBody = z.object({ userId: z.string().min(1) })
 const RoleBody = z.object({ userId: z.string().min(1), role: Role })
+/** `teamId` null takes them off their team. */
+const TeamBody = z.object({ userId: z.string().min(1), teamId: z.string().min(1).nullable() })
 
 /** The viewer as the policy module wants it. */
 function policyViewer(request: FastifyRequest): Viewer {
@@ -83,9 +87,10 @@ export function registerMemberRoutes(app: FastifyInstance, deps: MemberDeps): vo
    */
   app.get('/api/members', async (request) => {
     const viewer = viewerOf(request)
-    const [members, invites] = await Promise.all([
+    const [members, invites, teams] = await Promise.all([
       listMembers(deps.db, viewer.orgId),
       listOutstandingInvites(deps.db, viewer.orgId),
+      currentTeams(deps.db, viewer.orgId),
     ])
     const expiryByUser = new Map(invites.map((i) => [i.userId, i.expiresAt]))
     return {
@@ -101,6 +106,8 @@ export function registerMemberRoutes(app: FastifyInstance, deps: MemberDeps): vo
         // live: a pending member with no expiry here is one whose invitation
         // has run out and who needs a fresh one.
         inviteExpiresAt: expiryByUser.get(m.id) ?? null,
+        // The team they are on now (docs/metrics.md §2).
+        team: teams.get(m.id) ?? null,
       })),
     }
   })
@@ -187,6 +194,26 @@ export function registerMemberRoutes(app: FastifyInstance, deps: MemberDeps): vo
       return reply.code(409).send({ error: 'an organization must keep at least one active owner' })
     }
     await setRole(deps.db, viewer.orgId, target.id, body.data.role as OrgRole)
+    return reply.send({ ok: true })
+  })
+
+  /**
+   * Put someone on a team, or take them off theirs, from now: their first
+   * team covers all their history, a later move only what follows
+   * (docs/metrics.md §2). Owners and admins only, and on anyone, themselves
+   * and owners included: a team is not a permission, though it is what a team
+   * lead sees through.
+   */
+  app.post('/api/members/team', async (request, reply) => {
+    if (!requireManage(request, reply)) return
+    const body = TeamBody.safeParse(request.body ?? {})
+    if (!body.success) {
+      return reply.code(400).send({ error: body.error.issues[0]?.message ?? 'invalid request' })
+    }
+    const viewer = viewerOf(request)
+    const done = await setMemberTeam(deps.db, viewer.orgId, body.data.userId, body.data.teamId)
+    if (done === 'no-user') return reply.code(404).send({ error: 'no such member' })
+    if (done === 'no-team') return reply.code(404).send({ error: 'no such team' })
     return reply.send({ ok: true })
   })
 

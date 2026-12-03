@@ -129,6 +129,8 @@ export interface StructuredRequest {
   /** Name of the single tool. */
   toolName: string
   maxTokens?: number
+  /** Send the system prompt as a cacheable block, for a caller that repeats it (the defect agent's turns). */
+  cacheSystem?: boolean
 }
 
 export interface LlmResult {

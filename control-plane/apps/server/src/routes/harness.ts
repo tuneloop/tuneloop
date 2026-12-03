@@ -340,7 +340,7 @@ export async function signup(
 export async function inviteAndAccept(
   app: FastifyInstance,
   inviter: Session,
-  input: { email: string; role: 'owner' | 'admin' | 'member'; password?: string },
+  input: { email: string; role: 'owner' | 'admin' | 'team-lead' | 'member'; password?: string },
 ): Promise<Session> {
   const invited = await as(app, inviter, {
     method: 'POST',

@@ -20,10 +20,20 @@ export interface Viewer {
   userId: string
   orgId: string
   role: OrgRole
+  /**
+   * The team they are on now (docs/metrics.md §2). Only a team lead's is ever
+   * read; absent is no team, so a viewer built without it fails closed to a
+   * member's view.
+   */
+  teamId?: string | null
 }
 
-/** Ordered by power, so "at least an admin" is one comparison. */
-const RANK: Record<OrgRole, number> = { member: 0, admin: 1, owner: 2 }
+/**
+ * Ordered by power, so "at least an admin" is one comparison. A team lead
+ * ranks above a member and below an admin: every `atLeast(.., 'admin')` gate
+ * keeps them out, and every `atLeast(.., 'member')` one lets them in.
+ */
+const RANK: Record<OrgRole, number> = { member: 0, 'team-lead': 1, admin: 2, owner: 3 }
 
 export function atLeast(role: OrgRole, floor: OrgRole): boolean {
   return RANK[role] >= RANK[floor]
@@ -62,6 +72,70 @@ export function canReadUsage(viewer: Viewer): boolean {
  */
 export function canReadAllSessions(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')
+}
+
+/**
+ * A team lead who leads a team: enterprise's `isTeamLead`, with its rule that a
+ * team lead on no team is treated as a member.
+ */
+export function isTeamLead(viewer: Viewer): boolean {
+  return viewer.role === 'team-lead' && Boolean(viewer.teamId)
+}
+
+/**
+ * Open this session: anyone who reads every session, its owner, and a team
+ * lead whose team it belongs to -- its owner's team when it started
+ * (`sessionTeamSql`). Enterprise's `canSeeSessionDetail` without its shares
+ * and team visibility levels, which aren't ported.
+ */
+export function canOpenSession(viewer: Viewer, session: { ownerId: string | null; teamId: string | null }): boolean {
+  if (canReadAllSessions(viewer)) return true
+  if (session.ownerId !== null && session.ownerId === viewer.userId) return true
+  return isTeamLead(viewer) && session.teamId === viewer.teamId
+}
+
+/** Create, rename and delete teams, and put people on them. */
+export function canManageTeams(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'admin')
+}
+
+/**
+ * Whose numbers a metric or the Artifacts tab is computed over
+ * (docs/metrics.md §3): enterprise's `MetricScope`, without its repo axis.
+ *
+ * - `team`: a team id, `NO_TEAM` (`'none'`, the sessions whose owner was on
+ *   no team), or null for no narrowing;
+ * - `userId`: one person's sessions, or null.
+ *
+ * Both narrow by the session that spent: its owner, and its owner's team when
+ * it started. `{ team: null, userId: null }` is the whole organization.
+ */
+export interface MetricScope {
+  team: string | null
+  userId: string | null
+}
+
+/**
+ * What a viewer gets from what they asked for (enterprise's
+ * `resolveMetricScope`). Requests outside one's reach are narrowed, never
+ * refused, so a refusal can't tell anyone what exists:
+ *
+ * - owners and admins: any team (or No team) and any person, or the
+ *   organization;
+ * - a team lead: their own team; a person only when they are on it, which is
+ *   a fact the caller looks up (`requestedUserOnTeam`);
+ * - a member, and a team lead on no team: themselves.
+ */
+export function resolveMetricScope(
+  viewer: Viewer,
+  requested: { team?: string | null; user?: string | null } = {},
+  opts: { requestedUserOnTeam?: boolean } = {},
+): MetricScope {
+  if (canReadAllSessions(viewer)) return { team: requested.team || null, userId: requested.user || null }
+  if (isTeamLead(viewer)) {
+    return { team: viewer.teamId!, userId: requested.user && opts.requestedUserOnTeam ? requested.user : null }
+  }
+  return { team: null, userId: viewer.userId }
 }
 
 /**

@@ -12,6 +12,7 @@ import { AuthShell } from '@/components/AuthShell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
+import { ROLE_LABELS } from '@/lib/roles'
 import { navigate, queryParam } from '@/router'
 import { useSession } from '@/session'
 
@@ -71,7 +72,7 @@ export function AcceptInvite() {
         <form className="flex flex-col gap-4" onSubmit={submit}>
           {error && <Alert>{error.message}</Alert>}
           <div className="flex items-center gap-2 text-sm text-muted-fg">
-            Role <Badge tone="primary">{preview.role}</Badge>
+            Role <Badge tone="primary">{ROLE_LABELS[preview.role]}</Badge>
           </div>
           <Field label="Choose a password" hint="At least 12 characters." error={fieldError('password')}>
             <Input name="password" type="password" required autoComplete="new-password" />

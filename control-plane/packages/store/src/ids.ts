@@ -37,6 +37,11 @@ export function newInviteId(): string {
   return `inv_${token32(16)}`
 }
 
+/** A team (docs/metrics.md §2). Never `none`, the team picker's No team. */
+export function newTeamId(): string {
+  return `team_${token32(16)}`
+}
+
 /** A study (docs/studies.md). */
 export function newStudyId(): string {
   return `std_${token32(16)}`

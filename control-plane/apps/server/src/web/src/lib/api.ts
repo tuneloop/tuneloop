@@ -69,10 +69,17 @@ export const api = {
   del: <T>(path: string) => request<T>('DELETE', path),
 }
 
-export type OrgRole = 'owner' | 'admin' | 'member'
+/** `team-lead`: a member who also sees their team's sessions and numbers (docs/metrics.md §2). */
+export type OrgRole = 'owner' | 'admin' | 'team-lead' | 'member'
+
+/** A team, as a member's or the viewer's current one. */
+export interface TeamRef {
+  id: string
+  name: string
+}
 
 export interface Me {
-  user: { id: string; email: string; name: string | null; role: OrgRole }
+  user: { id: string; email: string; name: string | null; role: OrgRole; team: TeamRef | null }
   org: {
     id: string
     name: string
@@ -91,6 +98,8 @@ export interface Member {
   createdAt: string
   activatedAt: string | null
   inviteExpiresAt: string | null
+  /** The team they are on now. */
+  team: TeamRef | null
 }
 
 export const auth = {
@@ -112,6 +121,35 @@ export const members = {
   revoke: (userId: string) => api.post<{ ok: true }>('/api/members/invite/revoke', { userId }),
   setRole: (userId: string, role: OrgRole) => api.post<{ ok: true }>('/api/members/role', { userId, role }),
   remove: (userId: string) => api.post<{ ok: true }>('/api/members/remove', { userId }),
+  /** Put them on a team, or none, from now (docs/metrics.md §2). */
+  setTeam: (userId: string, teamId: string | null) => api.post<{ ok: true }>('/api/members/team', { userId, teamId }),
+}
+
+// ---- Teams --------------------------------------------------------------------
+
+export interface Team extends TeamRef {
+  createdAt: string
+  /** People on it now. */
+  members: number
+}
+
+/** The team picker's value for sessions whose owner was on no team. */
+export const NO_TEAM = 'none'
+
+export const teams = {
+  list: () => api.get<{ teams: Team[] }>('/api/teams'),
+  create: (name: string) => api.post<{ id: string }>('/api/teams', { name }),
+  rename: (teamId: string, name: string) => api.post<{ ok: true }>('/api/teams/rename', { teamId, name }),
+  remove: (teamId: string) => api.post<{ ok: true }>('/api/teams/delete', { teamId }),
+}
+
+/**
+ * Whose numbers a page shows (docs/metrics.md §3): a team (an id or
+ * `NO_TEAM`), a person, or neither for the whole organization.
+ */
+export interface MetricScope {
+  team: string | null
+  userId: string | null
 }
 
 // ---- gateway keys -------------------------------------------------------
@@ -734,6 +772,8 @@ export interface SessionQuery {
   imported?: '1'
   /** `1`: sessions that aren't developer work as well, which the list leaves out otherwise. */
   synthetic?: '1'
+  /** A team id, or `none`: owners and admins only. */
+  team?: string
   /** The Artifacts page's drill-in: the sessions with work charged to this PR or ticket, by its id. */
   artifact_id?: string
   /** `1`: with `artifact_id`, to it or anything under it in the ticket tree. */
@@ -748,7 +788,12 @@ export const sessions = {
       params.set('beforeAt', cursor.beforeAt)
       params.set('beforeId', cursor.beforeId)
     }
-    return api.get<{ sessions: SessionListItem[]; nextCursor: SessionCursor | null }>(`/api/sessions?${params}`)
+    return api.get<{
+      sessions: SessionListItem[]
+      nextCursor: SessionCursor | null
+      /** A drill-in by someone who can't open every session: the others on it, and what they spent on it. */
+      hidden: { sessions: number; costUsd: number } | null
+    }>(`/api/sessions?${params}`)
   },
   get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
@@ -779,9 +824,12 @@ export interface ArtifactRow {
   complexity: number | null
   complexityBasis: string | null
   sessions: number
-  /** 0 when not measured. */
+  /** The whole cost, from every session. 0 when not measured. */
   costUsd: number
   costMeasured: boolean
+  /** Under a scope (a team, or a member's own), its sessions' part of the cost; null when not scoped. */
+  shareUsd: number | null
+  shareMeasured: boolean
   /** Some of the cost is an imported session's estimate. */
   costEstimated: boolean
   storyPoints: number | null
@@ -812,18 +860,22 @@ export interface SessionArtifact {
   storyPoints: number | null
 }
 
-function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }): string {
+function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }, team?: string): string {
   const params = new URLSearchParams({ kind })
   if (window.from) params.set('from', window.from)
   if (window.to) params.set('to', window.to)
+  if (team) params.set('team', team)
   return params.toString()
 }
 
 export const artifacts = {
-  list: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
-    api.get<{ artifacts: ArtifactRow[]; githubConnected: boolean }>(`/api/artifacts?${artifactQuery(kind, window)}`),
-  summary: (kind: ArtifactKind, window: { from?: string; to?: string }) =>
-    api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window)}`),
+  /** `team`: an owner's or admin's pick; anyone else's scope is their own, and `scope` says what was applied. */
+  list: (kind: ArtifactKind, window: { from?: string; to?: string }, team?: string) =>
+    api.get<{ artifacts: ArtifactRow[]; githubConnected: boolean; scope: MetricScope }>(
+      `/api/artifacts?${artifactQuery(kind, window, team)}`,
+    ),
+  summary: (kind: ArtifactKind, window: { from?: string; to?: string }, team?: string) =>
+    api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window, team)}`),
 }
 
 // ---- Replay -----------------------------------------------------------------
@@ -956,35 +1008,41 @@ export const jira = {
 }
 
 // ---- Analysis ---------------------------------------------------------------
-// The server's `routes/analysis.ts`: Settings → Analysis (docs/artifacts.md §13).
+// The server's `routes/analysis.ts`: Settings → Analysis (docs/artifacts.md §13, docs/metrics.md §6).
 
-/** LLM-based enrichment, while it is on. */
+/** The two switches: session enrichment, and defect origin tracking. */
+export type AnalysisUse = 'sessions' | 'defects'
+
+/** A switch while it is on. */
 export interface AnalysisSetup {
-  /** The gateway model the idle pass asks. */
+  /** The gateway model it asks. */
   model: string
-  /** Sessions active since are enriched. */
-  enrichFrom: string
-  /** Whether an Analysis key is stored. The key itself is never sent back. */
+  /** Enrichment: sessions active since are enriched. Defect origin tracking: when it was turned on. */
+  since: string
+  /** Whether its key is stored. The key itself is never sent back. */
   hasKey: boolean
   updatedAt: string
 }
 
 export interface AnalysisShown {
-  /** Null while enrichment is off. */
-  setup: AnalysisSetup | null
-  /** What it may ask: models the published configuration serves on a credential of its own. */
+  /** Null while it is off. */
+  sessions: AnalysisSetup | null
+  defects: AnalysisSetup | null
+  /** What either may ask: models the published configuration serves on a credential of its own. */
   models: string[]
-  /** The one offered when it is turned on; null when the admin must choose. */
+  /** The one offered when a switch is turned on; null when the admin must choose. */
   defaultModel: string | null
-  /** How far back the backfill offered when turning it on reaches. */
+  /** How far back the backfill offered when turning session enrichment on reaches. */
   backfillDays: number
 }
 
 export const analysis = {
   get: () => api.get<AnalysisShown>('/api/analysis'),
-  /** Turn enrichment on, or change its model. `backfill` counts only when turning it on. */
-  save: (input: { model: string; backfill: boolean }) => api.put<AnalysisShown>('/api/analysis', input),
-  turnOff: () => api.del<{ deleted: boolean }>('/api/analysis'),
+  /** Turn a switch on, or change its model. `backfill` counts only when turning session enrichment on. */
+  save: (use: AnalysisUse, input: { model: string; backfill: boolean }) =>
+    api.put<AnalysisShown>(`/api/analysis/${use}`, input),
+  /** Turn a switch off, revoking its key. */
+  turnOff: (use: AnalysisUse) => api.del<{ deleted: boolean }>(`/api/analysis/${use}`),
 }
 
 // ---- Sandboxes --------------------------------------------------------------
@@ -1493,5 +1551,281 @@ export const studyRuns = {
   transcript: (id: string) =>
     api.get<{ turns: TranscriptTurn[]; subagents: SubagentInfo[] }>(
       `/api/study-runs/${encodeURIComponent(id)}/transcript`,
+    ),
+}
+
+// ---- Metrics ----------------------------------------------------------------
+// The server's routes/metrics.ts (docs/metrics.md §4, §5).
+
+export type MetricWindow = '7' | '14' | '30' | '90' | 'all'
+export type PrSize = 'trivial' | 'small' | 'medium' | 'large' | 'xl'
+
+export interface CostArtifactMetric {
+  kind: ArtifactKind
+  days: MetricWindow
+  bucket: 'day' | 'week' | 'month'
+  complexity: PrSize[] | null
+  itypes: string[] | null
+  /** The Jira issue types closed in the window, for the throughput's Type filter. Tickets only. */
+  itypeOptions: Array<{ key: string; label: string; count: number }>
+  window: { from: string; to: string } | null
+  kpi: { current: ArtifactSummary; previous: ArtifactSummary | null }
+  burn: Array<{ bucket: string; spend: number; attributedSpend: number; shippedSpend: number }>
+  throughput: Array<{ bucket: string; count: number }>
+  buckets: string[]
+  scope: MetricScope
+}
+
+export interface UnconvertedRow {
+  id: string
+  ident: string | null
+  externalId: string | null
+  repo: string | null
+  title: string | null
+  status: string | null
+  wontDo: boolean
+  spend: number
+  sessions: number
+  lastTs: string | null
+}
+
+export interface MetricQuery {
+  kind: ArtifactKind
+  days: MetricWindow
+  team?: string
+  complexity?: PrSize[]
+  itypes?: string[]
+  by?: ShipGroupBy
+}
+
+/** Time to ship (docs/metrics.md §5): a median in hours, null with nothing shipped. */
+export interface ShipStat {
+  hours: number | null
+  count: number
+}
+
+export interface ShipKpi {
+  current: ShipStat
+  previous: ShipStat | null
+}
+
+export interface ShipPoint {
+  bucket: string
+  count: number
+  hours: number | null
+}
+
+/** What time to ship's breakdown splits by: a PR's repo or size, a ticket's Jira type. */
+export type ShipGroupBy = 'repo' | 'size' | 'type'
+
+export interface TimeToShipMetric {
+  kind: ArtifactKind
+  days: MetricWindow
+  bucket: 'day' | 'week' | 'month'
+  complexity: PrSize[] | null
+  itypes: string[] | null
+  by: ShipGroupBy | null
+  /** The Jira types of the tickets shipped in the window, for the Type filter. Tickets only. */
+  itypeOptions: Array<{ key: string; label: string; count: number }>
+  window: { from: string; to: string } | null
+  kpi: ShipKpi
+  /** The other kind's headline, unfiltered, for the tile. */
+  other: ShipKpi & { kind: ArtifactKind }
+  points: ShipPoint[]
+  buckets: string[]
+  /** Fastest first. A size key is a `PrSize` or `none`. */
+  breakdown: Array<{ key: string; label: string; hours: number | null; count: number }>
+  series: Array<{ key: string; label: string; points: ShipPoint[] }>
+  scope: MetricScope
+}
+
+export interface ShippedItem {
+  id: string
+  kind: ArtifactKind
+  ident: string | null
+  repo: string | null
+  title: string | null
+  externalId: string | null
+  issueType: string | null
+  complexity: number | null
+  startedAt: string
+  completedAt: string
+  hours: number
+}
+
+function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string {
+  const params = new URLSearchParams({ kind: q.kind, days: q.days, ...extra })
+  if (q.team) params.set('team', q.team)
+  if (q.complexity?.length) params.set('complexity', q.complexity.join(','))
+  if (q.itypes) params.set('itypes', q.itypes.join(','))
+  if (q.by) params.set('by', q.by)
+  return params.toString()
+}
+
+/** Defect rate (docs/metrics.md §6): W, in days, or none. */
+export type DefectLookback = '7' | '14' | '30' | '90' | 'none'
+/** What defect rate's breakdown splits by: the agent, the PR's size, its repository. */
+export type DefectGroupBy = 'harness' | 'complexity' | 'repo'
+
+export interface DefectRatePoint {
+  bucket: string
+  num: number
+  denom: number
+  rate: number | null
+  maturing: boolean
+}
+
+export interface DefectRateKpi {
+  rate: number | null
+  num: number
+  denom: number
+}
+
+export interface DefectPrSide {
+  repo: string
+  number: number
+  title: string | null
+  url: string | null
+  mergedAt: string | null
+  author: string | null
+  harness: string | null
+}
+
+export interface DefectSummary {
+  ticketKey: string
+  ticketTitle: string | null
+  ticketUrl: string | null
+  priority: string | null
+  status: 'linked' | 'untraced' | 'unlinked'
+  aiIntroduced: boolean
+  originSource: string | null
+  category: string | null
+  ticketCreatedAt: string | null
+  ticketClosedAt: string | null
+  latentDays: number | null
+  timeToFixDays: number | null
+  origin: DefectPrSide | null
+  originCommit: {
+    repo: string
+    sha: string
+    message: string | null
+    url: string | null
+    committedAt: string | null
+  } | null
+  fix: DefectPrSide | null
+}
+
+export interface DefectArtifactRow {
+  repo: string
+  number: number
+  title: string | null
+  url: string | null
+  author: string | null
+  complexity: number
+  cxBand: PrSize
+  harness: string
+  mergedAt: string
+  defectRef: string
+  category: string | null
+  daysToDefect: number | null
+}
+
+export interface DefectRateMetric {
+  days: MetricWindow
+  bucket: 'day' | 'week' | 'month'
+  by: DefectGroupBy | null
+  lookback: number | null
+  kpi: { current: DefectRateKpi; previous: DefectRateKpi }
+  buckets: string[]
+  points: DefectRatePoint[]
+  series: Array<{ label: string; points: DefectRatePoint[] }>
+  breakdown: Array<{ label: string; num: number; denom: number; rate: number | null }>
+  counts: { linked: number; untraced: number; unlinked: number }
+  medianLatentDays: number | null
+  medianTimeToFixDays: number | null
+  defects: DefectSummary[]
+  artifacts: DefectArtifactRow[]
+  scope: MetricScope
+}
+
+/** One bug's whole chain, as the store keeps it. */
+export interface DefectDetail {
+  ticketKey: string
+  status: 'linked' | 'untraced' | 'unlinked'
+  originKind: 'pr' | 'commit' | null
+  originSource: 'traced' | 'inferred' | null
+  tracedLines: number
+  aiIntroduced: boolean
+  originHarness: string | null
+  originSessionId: string | null
+  fixSessionId: string | null
+  /** The model's answer, when defect origin tracking asked it: a veto's confirms / disputes, or the agent's pick. */
+  llmVerdict: { verdict: 'confirms' | 'disputes' | 'picked' | 'none'; rationale?: string } | null
+  /** The model's read of the bug itself. */
+  llmInsight: { category: string; rootCause: string; preventability: string } | null
+  originCandidates: Array<{
+    number: number
+    sha?: string | null
+    lines: number
+    title?: string | null
+    introducedLines?: Array<{ path: string; text: string }>
+    contextDiff?: string | null
+    culpritBlocks?: Array<{
+      path: string
+      startLine: number
+      endLine: number
+      why: string
+      lines: Array<{ no: number; text: string; traced?: boolean }>
+    }>
+  }>
+}
+
+export interface DefectQuery {
+  days: MetricWindow
+  lookback: DefectLookback
+  team?: string
+  by?: DefectGroupBy
+}
+
+function defectQuery(q: DefectQuery): string {
+  const p = new URLSearchParams({ days: q.days, lookback: q.lookback })
+  if (q.team) p.set('team', q.team)
+  if (q.by) p.set('by', q.by)
+  return p.toString()
+}
+
+export const metrics = {
+  defectRate: (q: DefectQuery) => api.get<DefectRateMetric>(`/api/metrics/defect-rate?${defectQuery(q)}`),
+  /** The headline alone, for the tile while another metric is open. */
+  defectKpi: (q: DefectQuery) =>
+    api.get<{ current: DefectRateKpi; previous: DefectRateKpi; lookback: number | null }>(
+      `/api/metrics/defect-rate/kpi?${defectQuery(q)}`,
+    ),
+  defect: (key: string, team?: string) =>
+    api.get<{ defect: DefectDetail }>(
+      `/api/metrics/defects/${encodeURIComponent(key)}${team ? `?team=${encodeURIComponent(team)}` : ''}`,
+    ),
+  costArtifact: (q: MetricQuery) => api.get<CostArtifactMetric>(`/api/metrics/cost-artifact?${metricQuery(q)}`),
+  /** The headline alone, for the tile while another metric is open. */
+  costKpi: (q: MetricQuery) =>
+    api.get<{ current: ArtifactSummary; previous: ArtifactSummary | null }>(
+      `/api/metrics/cost-artifact/kpi?${metricQuery(q)}`,
+    ),
+  unconverted: (q: MetricQuery, limit?: number) =>
+    api.get<{ rows: UnconvertedRow[]; totalRows: number; totalSpend: number }>(
+      `/api/metrics/cost-artifact/unconverted?${metricQuery(q, limit ? { limit: String(limit) } : {})}`,
+    ),
+  timeToShip: (q: MetricQuery) => api.get<TimeToShipMetric>(`/api/metrics/time-to-ship?${metricQuery(q)}`),
+  /** Both kinds' headlines, unfiltered, for the tile while another metric is open. */
+  timeToShipKpi: (q: { days: MetricWindow; team?: string }) =>
+    api.get<{ pr: ShipKpi; ticket: ShipKpi; scope: MetricScope }>(
+      `/api/metrics/time-to-ship/kpi?${new URLSearchParams({ days: q.days, ...(q.team ? { team: q.team } : {}) })}`,
+    ),
+  shipped: (q: MetricQuery, opts: { sort?: 'shipped' | 'time'; limit?: number } = {}) =>
+    api.get<{ rows: ShippedItem[]; totalRows: number }>(
+      `/api/metrics/time-to-ship/shipped?${metricQuery(q, {
+        ...(opts.sort ? { sort: opts.sort } : {}),
+        ...(opts.limit ? { limit: String(opts.limit) } : {}),
+      })}`,
     ),
 }

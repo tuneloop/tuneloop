@@ -1,0 +1,362 @@
+/**
+ * Enterprise's defect-agent.test.ts, ported as it is. The investigation agent: the code-enforced finish gate (high-confidence
+ * only, seen-targets only, causality), the tool loop over a scripted LLM, and
+ * the budget-exhaustion forced finish. GitHub and the LLM are both fakes —
+ * the contract under test is the loop's, not a provider's.
+ */
+import { describe, expect, it } from 'vitest'
+import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
+import { cleanCulprits, clipDiffPreferring, investigateOrigin, MAX_AGENT_STEPS, type AgentInput } from './defect-agent'
+import { parseCommitFiles, type BlameEvidence, type BlamedLine, type Logger } from './defect-blame'
+import type { GithubApi } from './github-api'
+
+const silentLog: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }
+
+const FIX = { repoOwner: 'acme', repoName: 'widgets', number: 99, mergedAt: '2026-08-01T00:00:00Z', title: 'the fix' }
+
+/** An LlmClient that replays a scripted list of next_action payloads. */
+function scriptedLlm(actions: Array<Record<string, unknown>>): LlmClient & { calls: string[] } {
+  let i = 0
+  const calls: string[] = []
+  return {
+    provider: 'fake',
+    model: 'fake',
+    calls,
+    async completeStructured({ user }) {
+      calls.push(user)
+      const data = actions[Math.min(i, actions.length - 1)]!
+      i++
+      return { data, usage: { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 } }
+    },
+  }
+}
+
+function fakeGithub(json: Record<string, unknown>): GithubApi {
+  return {
+    async json<T>(path: string): Promise<T | null> {
+      return (json[path] as T) ?? null
+    },
+    async paged<T>(path: string): Promise<T[]> {
+      const key = path.split('?')[0]!
+      return (json[`paged:${key}`] as T[]) ?? []
+    },
+    async raw(): Promise<string | null> {
+      return null
+    },
+    async graphql<T>(): Promise<T> {
+      return { repository: { object: { blame: { ranges: [] } } } } as T
+    },
+  }
+}
+
+const PR94 = { repoOwner: 'acme', repoName: 'widgets', number: 94, title: 'inner', mergedAt: '2026-07-24T00:00:00Z' }
+
+function evidence(lines: BlamedLine[]): BlameEvidence {
+  const { parsed } = parseCommitFiles([
+    { filename: 'src/a.ts', patch: ['@@ -1,2 +1,1 @@', ' const keep = 1', '-const bad = old()'].join('\n') },
+  ])
+  return { mergeSha: 'M', preFixSha: 'P', files: parsed, lines, targets: [], removedTotal: lines.length, skipped: [] }
+}
+
+function input(over: Partial<AgentInput> = {}): AgentInput {
+  return {
+    ticket: { key: 'AL-1', title: 'a bug', createdAt: '2026-07-30T00:00:00Z' },
+    prose: null,
+    fix: FIX,
+    evidence: evidence([
+      {
+        path: 'src/a.ts',
+        oldLine: 2,
+        text: 'const bad = old()',
+        kind: 'removed',
+        sha: 'O',
+        committedDate: '2026-07-24T00:00:00Z',
+        messageHeadline: 'feat: counters',
+        pr: PR94,
+      },
+    ]),
+    ...over,
+  }
+}
+
+function bareCommitInput(over: Partial<AgentInput> = {}): AgentInput {
+  const line = { ...input().evidence.lines[0]!, pr: null }
+  return input({ evidence: evidence([line]), ...over })
+}
+
+const INSIGHT = { category: 'logic', rootCause: 'rc', preventability: 'test' }
+
+describe('investigateOrigin — the finish gate', () => {
+  it('accepts a high-confidence link to a PR seen in the evidence (hydrated + causal)', async () => {
+    const llm = scriptedLlm([
+      {
+        action: 'finish',
+        originKind: 'pr',
+        originNumber: 94,
+        confidence: 'high',
+        rationale: 'it wrote the logic',
+        ...INSIGHT,
+      },
+    ])
+    const github = fakeGithub({ '/repos/acme/widgets/pulls/94': { title: 'inner', merged_at: '2026-07-24T00:00:00Z' } })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(out.origin).toMatchObject({ kind: 'pr', pr: { number: 94 } })
+    expect(out.insight).toMatchObject({ category: 'logic' })
+    expect(out.steps).toBe(0)
+  })
+
+  it('rejects a link the run never saw, at any confidence', async () => {
+    const llm = scriptedLlm([
+      { action: 'finish', originKind: 'pr', originNumber: 1234, confidence: 'high', rationale: 'trust me', ...INSIGHT },
+    ])
+    const github = fakeGithub({ '/repos/acme/widgets/pulls/1234': { title: 'x', merged_at: '2026-07-01T00:00:00Z' } })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(out.origin).toBeNull()
+  })
+
+  it('rejects anything below high confidence — medium IS none', async () => {
+    const llm = scriptedLlm([
+      { action: 'finish', originKind: 'pr', originNumber: 94, confidence: 'medium', rationale: 'probably', ...INSIGHT },
+    ])
+    const github = fakeGithub({ '/repos/acme/widgets/pulls/94': { title: 'inner', merged_at: '2026-07-24T00:00:00Z' } })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(out.origin).toBeNull()
+    expect(out.insight).not.toBeNull() // the bug's own story survives a none
+  })
+
+  it('rejects a PR that merged after the fix, and the fix itself', async () => {
+    const late = scriptedLlm([
+      { action: 'finish', originKind: 'pr', originNumber: 94, confidence: 'high', rationale: 'r', ...INSIGHT },
+    ])
+    const github = fakeGithub({ '/repos/acme/widgets/pulls/94': { title: 'inner', merged_at: '2026-09-01T00:00:00Z' } })
+    expect((await investigateOrigin({ github, llm: late, log: silentLog }, input())).origin).toBeNull()
+  })
+
+  it('accepts a commit-kind link to a blamed sha', async () => {
+    const llm = scriptedLlm([
+      {
+        action: 'finish',
+        originKind: 'commit',
+        originSha: 'O',
+        confidence: 'high',
+        rationale: 'predates PRs',
+        ...INSIGHT,
+      },
+    ])
+    const github = fakeGithub({
+      '/repos/acme/widgets/commits/O': {
+        sha: 'O',
+        parents: [{ sha: 'G' }],
+        commit: { message: 'feat: counters', committer: { date: '2026-07-24T00:00:00Z' } },
+        files: [],
+      },
+      '/repos/acme/widgets/compare/O...P': { merge_base_commit: { sha: 'O' } },
+    })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, bareCommitInput())
+    expect(out.origin).toMatchObject({ kind: 'commit', sha: 'O', messageHeadline: 'feat: counters' })
+  })
+
+  it('rejects a seen commit when final hydration fails', async () => {
+    const llm = scriptedLlm([
+      { action: 'finish', originKind: 'commit', originSha: 'O', confidence: 'high', rationale: 'r', ...INSIGHT },
+    ])
+    const out = await investigateOrigin({ github: fakeGithub({}), llm, log: silentLog }, bareCommitInput())
+    expect(out.origin).toBeNull()
+  })
+
+  it('rejects a tool-seen commit outside the pre-fix ancestry', async () => {
+    const llm = scriptedLlm([
+      { action: 'get_commit', sha: 'X' },
+      {
+        action: 'finish',
+        originKind: 'commit',
+        originSha: 'X',
+        confidence: 'high',
+        rationale: 'the ticket mentioned it',
+        ...INSIGHT,
+      },
+    ])
+    const github = fakeGithub({
+      '/repos/acme/widgets/commits/X': {
+        sha: 'X',
+        parents: [{ sha: 'B' }],
+        commit: { message: 'unrelated branch', committer: { date: '2026-07-20T00:00:00Z' } },
+        files: [],
+      },
+      '/repos/acme/widgets/compare/X...P': { merge_base_commit: { sha: 'B' } },
+    })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, bareCommitInput())
+    expect(out.origin).toBeNull()
+  })
+
+  it('rejects a post-fix commit even if the graph response claims ancestry', async () => {
+    const llm = scriptedLlm([
+      { action: 'finish', originKind: 'commit', originSha: 'O', confidence: 'high', rationale: 'r', ...INSIGHT },
+    ])
+    const github = fakeGithub({
+      '/repos/acme/widgets/commits/O': {
+        sha: 'O',
+        parents: [{ sha: 'G' }],
+        commit: { message: 'from the future', committer: { date: '2026-09-01T00:00:00Z' } },
+        files: [],
+      },
+      '/repos/acme/widgets/compare/O...P': { merge_base_commit: { sha: 'O' } },
+    })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, bareCommitInput())
+    expect(out.origin).toBeNull()
+  })
+
+  it('rejects commit-kind when a merged PR introduced the commit', async () => {
+    const llm = scriptedLlm([
+      { action: 'finish', originKind: 'commit', originSha: 'O', confidence: 'high', rationale: 'r', ...INSIGHT },
+    ])
+    const github = fakeGithub({
+      '/repos/acme/widgets/commits/O': {
+        sha: 'O',
+        parents: [{ sha: 'G' }],
+        commit: { message: 'feat: counters', committer: { date: '2026-07-24T00:00:00Z' } },
+        files: [],
+      },
+      '/repos/acme/widgets/compare/O...P': { merge_base_commit: { sha: 'O' } },
+      'paged:/repos/acme/widgets/commits/O/pulls': [{ number: 94, merged_at: '2026-07-24T00:00:00Z' }],
+    })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, bareCommitInput())
+    expect(out.origin).toBeNull()
+  })
+
+  it('rejects an ambiguous abbreviated commit sha', async () => {
+    const llm = scriptedLlm([
+      { action: 'finish', originKind: 'commit', originSha: 'abc', confidence: 'high', rationale: 'r', ...INSIGHT },
+    ])
+    const lines = [
+      { ...bareCommitInput().evidence.lines[0]!, sha: 'abc111' },
+      { ...bareCommitInput().evidence.lines[0]!, oldLine: 3, sha: 'abc222' },
+    ]
+    const out = await investigateOrigin(
+      { github: fakeGithub({}), llm, log: silentLog },
+      input({ evidence: evidence(lines) }),
+    )
+    expect(out.origin).toBeNull()
+  })
+
+  it('honours an explicit none', async () => {
+    const llm = scriptedLlm([
+      { action: 'finish', originKind: 'none', confidence: 'high', rationale: 'torn between two', ...INSIGHT },
+    ])
+    const out = await investigateOrigin({ github: fakeGithub({}), llm, log: silentLog }, input())
+    expect(out.origin).toBeNull()
+    expect(out.rationale).toBe('torn between two')
+  })
+})
+
+describe('investigateOrigin — the loop', () => {
+  it('runs tools, feeds results back, and a tool-seen PR becomes linkable', async () => {
+    const llm = scriptedLlm([
+      { action: 'get_commit', sha: 'O' },
+      {
+        action: 'finish',
+        originKind: 'pr',
+        originNumber: 41,
+        confidence: 'high',
+        rationale: 'the commit belongs to #41',
+        ...INSIGHT,
+      },
+    ])
+    const github = fakeGithub({
+      '/repos/acme/widgets/commits/O': {
+        sha: 'O',
+        parents: [{ sha: 'G' }],
+        commit: { message: 'feat: counters' },
+        files: [],
+      },
+      'paged:/repos/acme/widgets/commits/O/pulls': [{ number: 41, merged_at: '2026-07-20T00:00:00Z' }],
+      '/repos/acme/widgets/pulls/41': { title: 'the real origin', merged_at: '2026-07-20T00:00:00Z' },
+    })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(out.origin).toMatchObject({ kind: 'pr', pr: { number: 41, title: 'the real origin' } })
+    expect(out.steps).toBe(1)
+    // The second call's prompt carries the first tool's result.
+    expect(llm.calls[1]).toContain('Tool call 1: get_commit(O)')
+    expect(llm.calls[1]).toContain('Associated PRs: #41')
+  })
+
+  it('an invalid tool call costs a step and reports the problem, not a crash', async () => {
+    const llm = scriptedLlm([
+      { action: 'get_pr' }, // missing number
+      { action: 'finish', originKind: 'none', confidence: 'low', rationale: 'r', ...INSIGHT },
+    ])
+    const out = await investigateOrigin({ github: fakeGithub({}), llm, log: silentLog }, input())
+    expect(out.origin).toBeNull()
+    expect(llm.calls[1]).toContain('invalid arguments: get_pr needs `number`')
+  })
+
+  it('forces a finish when the budget is exhausted; not finishing is none', async () => {
+    // The model stubbornly keeps calling get_commit forever.
+    const llm = scriptedLlm([{ action: 'get_commit', sha: 'O' }])
+    const github = fakeGithub({
+      '/repos/acme/widgets/commits/O': { sha: 'O', parents: [], commit: { message: 'feat' }, files: [] },
+    })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(out.origin).toBeNull()
+    expect(out.steps).toBe(MAX_AGENT_STEPS)
+    expect(llm.calls[llm.calls.length - 1]).toContain('Budget exhausted')
+  })
+})
+
+describe('cleanCulprits', () => {
+  it('keeps full sane refs, clamps ranges, caps at 4, drops junk and file-dumps', () => {
+    const refs = cleanCulprits([
+      { path: 'a.ts', startLine: 5, endLine: 2 }, // end < start → clamped to start
+      { path: 'b.ts', startLine: 0, endLine: 3, why: 'w' }, // start floored to 1
+      { path: 'c.ts', startLine: 1, endLine: 900 }, // 900-line "block" pinpoints nothing
+      { startLine: 1, endLine: 2 }, // no path
+      { path: 'd.ts', startLine: 1, endLine: 2 },
+      { path: 'e.ts', startLine: 1, endLine: 2 },
+      { path: 'f.ts', startLine: 1, endLine: 2 }, // 5th survivor → dropped by the cap
+    ])
+    expect(refs).toHaveLength(4)
+    expect(refs[0]).toMatchObject({ path: 'a.ts', startLine: 5, endLine: 5, why: '' })
+    expect(refs[1]).toMatchObject({ path: 'b.ts', startLine: 1, endLine: 3, why: 'w' })
+    expect(refs.some((r) => r.path === 'c.ts')).toBe(false)
+    expect(cleanCulprits(null)).toEqual([])
+  })
+
+  it('rides through a finish into the outcome', async () => {
+    const llm = scriptedLlm([
+      {
+        action: 'finish',
+        originKind: 'pr',
+        originNumber: 94,
+        confidence: 'high',
+        rationale: 'r',
+        ...INSIGHT,
+        culpritLines: [{ path: 'src/a.ts', startLine: 2, endLine: 4, why: 'the counter double-adds' }],
+      },
+    ])
+    const github = fakeGithub({ '/repos/acme/widgets/pulls/94': { title: 'inner', merged_at: '2026-07-24T00:00:00Z' } })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(out.culpritLines).toEqual([{ path: 'src/a.ts', startLine: 2, endLine: 4, why: 'the counter double-adds' }])
+  })
+})
+
+describe('clipDiffPreferring', () => {
+  it('keeps sections touching preferred paths first and clips the rest', () => {
+    const diff = ['diff --git a/other.ts b/other.ts\n+x'.padEnd(60, '.'), 'diff --git a/src/a.ts b/src/a.ts\n+y'].join(
+      '\n',
+    )
+    const out = clipDiffPreferring(diff, new Set(['src/a.ts']), 40)
+    expect(out).toContain('src/a.ts')
+    expect(out).toContain('omitted for length')
+    expect(out).not.toContain('other.ts\n+x')
+  })
+
+  it("clips a preferred section too long for the budget rather than dropping the fix's file", () => {
+    const big = 'diff --git a/src/a.ts b/src/a.ts\n' + '+const bad = old()\n'.repeat(50)
+    const diff = [big, 'diff --git a/other.ts b/other.ts\n+x'].join('')
+    const out = clipDiffPreferring(diff, new Set(['src/a.ts']), 200)
+    expect(out).toContain('diff --git a/src/a.ts')
+    expect(out).toContain('+const bad = old()')
+    expect(out).not.toContain('other.ts')
+    expect(out.length).toBeLessThan(300)
+  })
+})

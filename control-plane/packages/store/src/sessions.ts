@@ -22,6 +22,7 @@ import { gunzipSync } from 'node:zlib'
 import { artifactSubtreeSql } from './artifacts'
 import type { DB } from './db'
 import { HARNESSES } from './replay'
+import { NO_TEAM, sessionTeamSql } from './teams'
 import {
   buildTranscript,
   fileChanges,
@@ -65,6 +66,16 @@ export interface SessionListOptions {
   to?: Date
   /** Only sessions run on this person's keys. */
   ownerId?: string
+  /**
+   * Only sessions of this team -- its owner's team when it started
+   * (`sessionTeamSql`) -- or, with `NO_TEAM`, of no team.
+   */
+  teamId?: string
+  /**
+   * Only the sessions a viewer below admin may open: their own, and a team
+   * lead's team's (docs/metrics.md §2). Absent: no narrowing.
+   */
+  visibleTo?: SessionVisibility
   /** A substring of the title or the first prompt, matched literally and without case. */
   q?: string
   /** Only sessions a study can run (`RUNNABLE`), for the New study dialog to choose from. */
@@ -83,6 +94,22 @@ export interface SessionListOptions {
   limit?: number
   /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
   before?: { startedAt: Date; id: string }
+}
+
+/** Whose sessions a viewer below admin may open: their own, and a team lead's team's. */
+export interface SessionVisibility {
+  userId: string
+  /** A team lead's team; null for anyone else. */
+  teamId: string | null
+}
+
+/**
+ * "The viewer may open this session", over the list's `s` and its LEFT
+ * JOINed key `k`. Never null: a session with no key is no one's.
+ */
+function visibleSql(v: SessionVisibility, bind: (value: unknown) => string): string {
+  const own = `COALESCE(k.user_id = ${bind(v.userId)}, false)`
+  return v.teamId ? `(${own} OR COALESCE(${sessionTeamSql('s')} = ${bind(v.teamId)}, false))` : own
 }
 
 const OWNER = `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id
@@ -168,6 +195,9 @@ export async function listSessions(
   if (options.from) where.push(`s.started_at >= ${bind(options.from)}`)
   if (options.to) where.push(`s.started_at < ${bind(options.to)}`)
   if (options.ownerId) where.push(`k.user_id = ${bind(options.ownerId)}`)
+  if (options.teamId === NO_TEAM) where.push(`${sessionTeamSql('s')} IS NULL`)
+  else if (options.teamId) where.push(`${sessionTeamSql('s')} = ${bind(options.teamId)}`)
+  if (options.visibleTo) where.push(visibleSql(options.visibleTo, bind))
   if (options.runnable) where.push(RUNNABLE)
   if (options.imported) where.push(`s.cost_source = 'import'`)
   if (!options.synthetic) where.push('s.synthetic IS NULL')
@@ -201,6 +231,49 @@ export async function listSessions(
     params,
   )
   return rows.map(item)
+}
+
+/**
+ * The drill-in's remainder: the sessions with blocks charged to an artifact
+ * (or anything under it, with `subtree`) that a viewer may not open, and what
+ * they spent on it -- the distinct usage rows of those blocks. With what the
+ * viewer's own sessions spent, it adds up to the Artifacts tab's cost column
+ * (docs/metrics.md §3), which leaves replays out, so this does too. The
+ * caller checks the viewer's scope reaches the artifact (`artifactInReach`).
+ */
+export async function artifactSessionsHidden(
+  db: DB,
+  orgId: string,
+  artifactId: string,
+  subtree: boolean,
+  visible: SessionVisibility,
+): Promise<{ sessions: number; costUsd: number }> {
+  const params: unknown[] = [orgId]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  const id = bind(artifactId)
+  const ids = subtree ? artifactSubtreeSql('$1', id) : id
+  const row = await db.get<{ sessions: number; costUsd: number }>(
+    `WITH onit AS (
+       SELECT DISTINCT ba.session_id, ba.block_idx
+         FROM block_artifacts_resolved ba
+         JOIN sessions s ON s.org_id = ba.org_id AND s.session_id = ba.session_id
+         ${OWNER}
+        WHERE ba.org_id = $1 AND ba.artifact_id IN (${ids}) AND s.synthetic IS NULL
+          AND NOT ${visibleSql(visible, bind)}
+     )
+     SELECT (SELECT COUNT(DISTINCT session_id)::int FROM onit) AS sessions,
+            (SELECT COALESCE(SUM(d.cost_usd), 0) FROM (
+               SELECT DISTINCT u.session_id, u.idx, u.cost_usd
+                 FROM onit o
+                 JOIN block_usage bu ON bu.org_id = $1 AND bu.session_id = o.session_id AND bu.block_idx = o.block_idx
+                 JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+             ) d) AS "costUsd"`,
+    params,
+  )
+  return { sessions: Number(row?.sessions ?? 0), costUsd: Number(row?.costUsd ?? 0) }
 }
 
 /** One rebuilt session: its summary and its document. Null when there is none to open. */

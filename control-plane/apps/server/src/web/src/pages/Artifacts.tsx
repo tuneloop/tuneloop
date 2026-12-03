@@ -11,19 +11,38 @@
  * The window is on when each artifact was completed (a PR merged, a ticket
  * closed). The last 14 days by default; All lists open ones too.
  *
- * Members and owners see the same page; the server scopes it. A member sees
- * the artifacts their own sessions worked on, costed from those sessions.
+ * Whose artifacts the server decides (docs/metrics.md §3): owners and admins
+ * pick a team, or see the organization's; a team lead sees their team's, a
+ * member their own. Under a team or a member's own, each row is still at its
+ * whole cost, with that scope's share in a column beside it.
  *
  * The URL carries the view, the window, the search and the sort, as
  * enterprise's does, replacing the history entry as they change.
  */
 import { useEffect, useMemo, useState } from 'react'
-import { ApiError, artifacts as artifactsApi, type ArtifactKind, type ArtifactRow } from '@/lib/api'
-import { Input } from '@/components/ui/input'
+import {
+  ApiError,
+  artifacts as artifactsApi,
+  NO_TEAM,
+  teams as teamsApi,
+  type ArtifactKind,
+  type ArtifactRow,
+  type MetricScope,
+  type Team,
+} from '@/lib/api'
+import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { WindowPicker } from '@/components/WindowPicker'
-import { complexityBucket, COMPLEXITY_LABELS, defaultDir, PR_COLS, prMatches, prSort } from '@/lib/pr-table'
+import {
+  complexityBucket,
+  COMPLEXITY_LABELS,
+  defaultDir,
+  PR_COLS,
+  prMatches,
+  prSort,
+  withShareColumn,
+} from '@/lib/pr-table'
 import {
   defaultCollapsed,
   issueTypeLabel,
@@ -43,6 +62,7 @@ import {
 import { readWin, windowRange, type TimeWindow, type Win } from '@/lib/time-window'
 import { navigate } from '@/router'
 import { Button } from '@/components/ui/button'
+import { isAdmin } from '@/lib/roles'
 import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
 
@@ -57,6 +77,8 @@ const TICKET_EXPAND_THROUGH = 1
 
 interface View extends TimeWindow {
   kind: ArtifactKind
+  /** An owner's or admin's team: an id, `NO_TEAM`, or empty for every team. */
+  team: string
   q: string
   sort: string
   dir: 'asc' | 'desc'
@@ -66,6 +88,7 @@ function readView(): View {
   const p = new URLSearchParams(window.location.search)
   return {
     kind: p.get('kind') === 'ticket' ? 'ticket' : 'pr',
+    team: p.get('team') ?? '',
     win: readWin(p.get('win'), Boolean(p.get('from') || p.get('to')), DEFAULT_WIN),
     from: p.get('from') ?? '',
     to: p.get('to') ?? '',
@@ -79,6 +102,7 @@ function readView(): View {
 function urlFor(v: View): string {
   const p = new URLSearchParams()
   if (v.kind !== 'pr') p.set('kind', v.kind)
+  if (v.team) p.set('team', v.team)
   if (v.win !== DEFAULT_WIN && v.win !== 'custom') p.set('win', v.win)
   if (v.win === 'custom') {
     if (v.from) p.set('from', v.from)
@@ -117,11 +141,23 @@ const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase
 const td = 'border-b border-border px-2.5 py-2.5 align-middle'
 const num = 'text-right font-mono text-[12px]'
 
+/** Whose share the share column is, for the scope the server applied; null when the list isn't scoped. */
+function shareLabel(scope: MetricScope | null): string | null {
+  if (!scope) return null
+  if (scope.team) return "Team's share"
+  if (scope.userId) return 'Your share'
+  return null
+}
+
 export function Artifacts() {
   const { me } = useSession()
-  const isMember = me?.user.role === 'member'
+  const admin = isAdmin(me?.user.role)
   const [view, setView] = useState<View>(readView)
   const [rows, setRows] = useState<ArtifactRow[] | null>(null)
+  // What the server scoped the list to, which decides the share column.
+  const [scope, setScope] = useState<MetricScope | null>(null)
+  // An owner's or admin's team picker.
+  const [teams, setTeams] = useState<Team[]>([])
   // Whether the organization's GitHub App is installed: without it the PRs view is empty, and says why.
   const [githubConnected, setGithubConnected] = useState<boolean | null>(null)
   const [loading, setLoading] = useState(false)
@@ -129,17 +165,18 @@ export function Artifacts() {
 
   // The rows, for this view's kind and window. Search and sort are the
   // client's, so they don't refetch.
-  const { kind, win, from, to } = view
+  const { kind, win, from, to, team } = view
   useEffect(() => {
     let live = true
     setLoading(true)
     setError(null)
     const range = windowRange({ win, from, to })
     artifactsApi
-      .list(kind, range)
+      .list(kind, range, team || undefined)
       .then((list) => {
         if (!live) return
         setRows(list.artifacts)
+        setScope(list.scope)
         setGithubConnected(list.githubConnected)
       })
       .catch((err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
@@ -147,7 +184,15 @@ export function Artifacts() {
     return () => {
       live = false
     }
-  }, [kind, win, from, to])
+  }, [kind, win, from, to, team])
+
+  useEffect(() => {
+    if (!admin) return
+    teamsApi
+      .list()
+      .then((res) => setTeams(res.teams))
+      .catch(() => setTeams([]))
+  }, [admin])
 
   function update(change: Partial<View>) {
     const next = { ...view, ...change }
@@ -171,6 +216,7 @@ export function Artifacts() {
   }
 
   const windowed = view.win !== 'all'
+  const share = shareLabel(scope)
 
   return (
     <div className={cn('flex flex-col gap-4', loading && rows ? 'opacity-60' : '')}>
@@ -179,10 +225,28 @@ export function Artifacts() {
         <Seg options={KINDS} value={view.kind} onChange={switchKind} />
         <span className="w-2" />
         <WindowPicker value={view} onChange={update} />
+        {admin && teams.length ? (
+          <Select
+            className="ml-auto w-[200px]"
+            aria-label="Team"
+            value={view.team}
+            onChange={(e) => update({ team: e.target.value })}
+          >
+            <option value="">All teams</option>
+            {teams.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+            <option value={NO_TEAM}>No team</option>
+          </Select>
+        ) : null}
       </div>
-      {isMember ? (
+      {!admin && share ? (
         <p className="text-[13px] text-muted-fg">
-          The pull requests and tickets your sessions worked on, costed from your sessions alone.
+          {scope?.team
+            ? `The pull requests and tickets ${me?.user.team ? `${me.user.team.name}'s` : "your team's"} sessions worked on. Cost is what each one cost in all; Team's share is what your team spent on it.`
+            : 'The pull requests and tickets your sessions worked on. Cost is what each one cost in all; Your share is what your sessions spent on it.'}
         </p>
       ) : null}
 
@@ -210,7 +274,8 @@ export function Artifacts() {
               onSort={sortBy}
               windowed={windowed}
               githubConnected={githubConnected}
-              canConnect={!isMember}
+              canConnect={admin}
+              share={share}
             />
           ) : (
             <TicketTable
@@ -221,6 +286,7 @@ export function Artifacts() {
               dir={view.dir}
               onSort={sortBy}
               windowed={windowed}
+              share={share}
             />
           )}
         </>
@@ -248,6 +314,19 @@ function CostCell({ row, unmeasuredTip }: { row: ArtifactRow | TicketRow; unmeas
       ) : null}
     </>
   )
+}
+
+/** The share cell: the team's or member's part of the cost, or "none" when none of their spend is on the row. */
+function ShareCell({ row, label }: { row: ArtifactRow | TicketRow; label: string }) {
+  if (!row.shareMeasured) {
+    const whose = label === "Team's share" ? "the team's sessions" : 'your sessions'
+    return (
+      <span className="italic text-muted-fg" title={`None of ${whose}' work was charged here.`}>
+        none
+      </span>
+    )
+  }
+  return <>{'$' + (Number(row.shareUsd) || 0).toFixed(2)}</>
 }
 
 function SortHeader({
@@ -286,6 +365,8 @@ interface TableProps {
   dir: 'asc' | 'desc'
   onSort: (col: string) => void
   windowed: boolean
+  /** The share column's header, when the list is scoped; null hides it. */
+  share: string | null
 }
 
 function Empty({ children }: { children: React.ReactNode }) {
@@ -316,6 +397,7 @@ function PrTable({
   windowed,
   githubConnected,
   canConnect,
+  share,
 }: TableProps & { githubConnected: boolean | null; canConnect: boolean }) {
   const shown = useMemo(
     () =>
@@ -362,7 +444,7 @@ function PrTable({
       />
       <table className="w-full border-collapse text-[13.5px]">
         <thead>
-          <SortHeader cols={PR_COLS} sort={sort} dir={dir} onSort={onSort} />
+          <SortHeader cols={withShareColumn(PR_COLS, share)} sort={sort} dir={dir} onSort={onSort} />
         </thead>
         <tbody>
           {shown.map((r) => {
@@ -399,6 +481,11 @@ function PrTable({
                     unmeasuredTip="No session's work was charged to this pull request, so its cost was never measured. This is not $0."
                   />
                 </td>
+                {share ? (
+                  <td className={cn(td, num)}>
+                    <ShareCell row={r} label={share} />
+                  </td>
+                ) : null}
                 <td className={cn(td, num)}>{dayOf(r.createdAt)}</td>
                 <td className={cn(td, num)}>{dayOf(r.completedAt)}</td>
                 <td className={cn(td, 'text-right')}>
@@ -422,11 +509,13 @@ const TICKET_COL_W: Record<string, string> = {
   status: '108px',
   sessions: '96px',
   cost: '116px',
+  share: '116px',
   points: '84px',
   created: '112px',
 }
 
-function TicketTable({ rows, q, onSearch, sort, dir, onSort, windowed }: TableProps) {
+function TicketTable({ rows, q, onSearch, sort, dir, onSort, windowed, share }: TableProps) {
+  const cols = withShareColumn(TICKET_COLS, share)
   // Which rows are folded, by id: the default fold until the user changes
   // one, then theirs, kept through sorts and searches. A new load resets it.
   const [collapsed, setCollapsed] = useState<Record<string, boolean> | null>(null)
@@ -484,13 +573,13 @@ function TicketTable({ rows, q, onSearch, sort, dir, onSort, windowed }: TablePr
       ) : null}
       <table className="w-full table-fixed border-collapse text-[13.5px]">
         <colgroup>
-          {TICKET_COLS.map(([key]) => (
+          {cols.map(([key]) => (
             <col key={key} style={TICKET_COL_W[key] ? { width: TICKET_COL_W[key] } : undefined} />
           ))}
           <col style={{ width: '112px' }} />
         </colgroup>
         <thead>
-          <SortHeader cols={TICKET_COLS} sort={sort} dir={dir} onSort={onSort} />
+          <SortHeader cols={cols} sort={sort} dir={dir} onSort={onSort} />
         </thead>
         <tbody>
           {visible.map(({ node: r, depth }) => {
@@ -559,6 +648,11 @@ function TicketTable({ rows, q, onSearch, sort, dir, onSort, windowed }: TablePr
                     }
                   />
                 </td>
+                {share ? (
+                  <td className={cn(td, num)}>
+                    <ShareCell row={r} label={share} />
+                  </td>
+                ) : null}
                 <td className={cn(td, num)}>
                   {r.storyPoints == null ? (
                     <span
