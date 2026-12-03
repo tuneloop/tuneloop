@@ -9,8 +9,11 @@ import { API_VERSION, GITHUB_API, GITHUB_TIMEOUT_MS } from '@tuneloop/cp-store'
 export interface GithubApi {
   /** A REST GET; null on 404. */
   json<T>(path: string): Promise<T | null>
-  /** A REST GET of a list, followed through `Link: rel="next"`, at most `maxPages` pages. */
-  paged<T>(path: string, opts?: { maxPages?: number }): Promise<T[]>
+  /**
+   * A REST GET of a list, followed through `Link: rel="next"`, at most `maxPages` pages, and no further than a page
+   * `stop` says has what was wanted.
+   */
+  paged<T>(path: string, opts?: { maxPages?: number; stop?: (page: T[]) => boolean }): Promise<T[]>
   /** A REST GET of a body as text, with its own `accept`; null on 404. */
   raw(path: string, accept: string): Promise<string | null>
   /** A GraphQL query; throws on its errors. */
@@ -40,13 +43,15 @@ export function githubApi(token: string, opts: { api?: string; fetchImpl?: typeo
       const res = await get(path)
       return res ? ((await res.json()) as T) : null
     },
-    async paged<T>(path: string, o: { maxPages?: number } = {}) {
+    async paged<T>(path: string, o: { maxPages?: number; stop?: (page: T[]) => boolean } = {}) {
       const out: T[] = []
       let url: string | null = path
       for (let page = 0; url && page < (o.maxPages ?? 10); page++) {
         const res = await get(url)
         if (!res) break
-        out.push(...((await res.json()) as T[]))
+        const items = (await res.json()) as T[]
+        out.push(...items)
+        if (o.stop?.(items)) break
         url = /<([^>]+)>;\s*rel="next"/.exec(res.headers.get('link') ?? '')?.[1] ?? null
       }
       return out

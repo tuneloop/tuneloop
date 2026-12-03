@@ -3,9 +3,10 @@
  * pass's ticket call (docs/artifacts.md §13): mining's `llm.py` `structured`, as
  * much of it as one call needs.
  *
- * The model is the one picked under Settings → Analysis (`org_analysis.model`),
- * asked on the gateway's Messages endpoint with the key the control plane minted
- * when enrichment was turned on ("Analysis"). The gateway resolves the model,
+ * The model is the one picked under Settings → Analysis for the switch asking
+ * (`org_analysis.model`), asked on the gateway's Messages endpoint with the key
+ * the control plane minted when that switch was turned on ("Analysis" for
+ * enrichment, "Defect tracking" for defect origin tracking). The gateway resolves the model,
  * holds the provider's credential, translates to its wire, and prices and
  * records the call. It says it isn't developer work
  * (`x-tuneloop-synthetic: analysis`), so the session the gateway rebuilds from it
@@ -104,7 +105,9 @@ export function gatewayModel(o: GatewayModelOptions): LlmClient {
       const body: Record<string, unknown> = {
         model: o.model,
         max_tokens: req.maxTokens ?? 16_000,
-        system: req.system,
+        system: req.cacheSystem
+          ? [{ type: 'text', text: req.system, cache_control: { type: 'ephemeral' } }]
+          : req.system,
         messages: [{ role: 'user', content: req.user }],
         tools: [{ name: req.toolName, description: 'Record the analysis.', input_schema: req.schema }],
         tool_choice: { type: 'auto' },

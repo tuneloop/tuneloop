@@ -204,8 +204,8 @@ beforeEach(async () => {
     await t.db.run(`DELETE FROM ${table}`)
   }
   await t.db.run(
-    `INSERT INTO org_analysis (org_id, model, key_id, key, enrich_from)
-     VALUES ('org_a', 'bedrock/claude-sonnet-5', 'k_analysis', '{}', now() - interval '30 days')`,
+    `INSERT INTO org_analysis (org_id, use, model, key_id, key, since)
+     VALUES ('org_a', 'sessions', 'bedrock/claude-sonnet-5', 'k_analysis', '{}', now() - interval '30 days')`,
   )
   fakes = {
     labels: { kind: 'labelled', labels: new Map(), spentUsd: 0 },
@@ -427,11 +427,9 @@ describe('the claim', () => {
 })
 
 describe('the analysis model', () => {
-  it('is the one Settings → Analysis keeps, asked on its key; none while enrichment is off', async () => {
-    const key = MasterKey.fromHex('ab'.repeat(32))
-    await t.db.run(`UPDATE org_analysis SET key = $1 WHERE org_id = 'org_a'`, [
-      JSON.stringify(key.seal('tlk_analysis', 'org_a')),
-    ])
+  const key = MasterKey.fromHex('ab'.repeat(32))
+  /** A gateway that answers every call, and the calls it saw. */
+  function gateway() {
     const seen: { url: string; headers: Record<string, string>; body: { model: string } }[] = []
     const fetchImpl = (async (url: string, init: RequestInit) => {
       seen.push({ url, headers: init.headers as Record<string, string>, body: JSON.parse(String(init.body)) })
@@ -444,12 +442,43 @@ describe('the analysis model', () => {
         { status: 200, headers: { 'content-type': 'application/json' } },
       )
     }) as typeof fetch
+    return { seen, fetchImpl }
+  }
+  const ask = (llm: Awaited<ReturnType<ReturnType<typeof analysisModelFor>>>) =>
+    llm!.completeStructured({ system: 's', user: 'u', schema: { type: 'object' }, toolName: 'record_analysis' })
+
+  it('is the one Settings → Analysis keeps, asked on its key; none while enrichment is off', async () => {
+    await t.db.run(`UPDATE org_analysis SET key = $1 WHERE org_id = 'org_a'`, [
+      JSON.stringify(key.seal('tlk_analysis', 'org_a')),
+    ])
+    const { seen, fetchImpl } = gateway()
     const modelFor = analysisModelFor(t.db, key, 'http://gateway.test', SILENT, { fetchImpl })
-    const llm = await modelFor('org_a')
-    await llm!.completeStructured({ system: 's', user: 'u', schema: { type: 'object' }, toolName: 'record_analysis' })
+    await ask(await modelFor('org_a'))
     expect(seen[0]!.body.model).toBe('bedrock/claude-sonnet-5')
     expect(seen[0]!.headers['x-api-key']).toBe('tlk_analysis')
     expect(seen[0]!.headers['x-tuneloop-synthetic']).toBe('analysis')
     expect(await modelFor('org_b')).toBeNull()
+  })
+
+  it('for defect origin tracking, is its own model on its own key; none while it is off', async () => {
+    await t.db.run(`UPDATE org_analysis SET key = $1 WHERE org_id = 'org_a'`, [
+      JSON.stringify(key.seal('tlk_analysis', 'org_a')),
+    ])
+    const { seen, fetchImpl } = gateway()
+    const defectsFor = analysisModelFor(t.db, key, 'http://gateway.test', SILENT, { fetchImpl }, 'defects')
+    // Enrichment alone is on.
+    expect(await defectsFor('org_a')).toBeNull()
+
+    await t.db.run(
+      `INSERT INTO org_analysis (org_id, use, model, key_id, key, since)
+       VALUES ('org_a', 'defects', 'bedrock/claude-opus-5-5', 'k_defects', $1, now())`,
+      [JSON.stringify(key.seal('tlk_defects', 'org_a'))],
+    )
+    await ask(await defectsFor('org_a'))
+    await ask(await analysisModelFor(t.db, key, 'http://gateway.test', SILENT, { fetchImpl })('org_a'))
+    expect(seen.map((c) => [c.body.model, c.headers['x-api-key']])).toEqual([
+      ['bedrock/claude-opus-5-5', 'tlk_defects'],
+      ['bedrock/claude-sonnet-5', 'tlk_analysis'],
+    ])
   })
 })

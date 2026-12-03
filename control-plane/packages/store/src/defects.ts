@@ -105,6 +105,8 @@ export interface DefectRow {
   timeToFixDays: number | null
   llmVerdict: DefectLlmVerdict | null
   llmInsight: DefectLlmInsight | null
+  /** The analysis model the trace asked; null when it traced with blame alone, or the model failed. */
+  llmModel: string | null
   createdAt: string
   updatedAt: string
 }
@@ -150,6 +152,7 @@ const COLUMNS: Array<[keyof DefectInput, string]> = [
   ['timeToFixDays', 'time_to_fix_days'],
   ['llmVerdict', 'llm_verdict'],
   ['llmInsight', 'llm_insight'],
+  ['llmModel', 'llm_model'],
 ]
 
 const JSON_FIELDS = new Set<keyof DefectInput>(['originCandidates', 'llmVerdict', 'llmInsight'])

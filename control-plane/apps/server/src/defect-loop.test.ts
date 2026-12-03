@@ -1,6 +1,7 @@
 /**
  * The defect sweep (docs/metrics.md §6): what each pass asks Jira, what it
- * queues, and that the trace drains the queue only with a GitHub token.
+ * queues, that the trace drains the queue only with a GitHub token, and that
+ * turning on defect origin tracking traces again, once, what blame alone traced.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyBaseLogger } from 'fastify'
@@ -158,6 +159,67 @@ describe('the defect sweep', () => {
       w.orgId,
     ])
     expect(row?.error).toContain('GitHub')
+  })
+
+  it('with defect origin tracking on, traces again, once, the bugs blame alone traced', async () => {
+    const w = await world([])
+    // Closed 20 days ago, past the untraced rows' retry, so only the re-trace can queue them.
+    await row(w.orgId, 'AL-30', 'linked', 'gate', 20)
+    await row(w.orgId, 'AL-31', 'untraced', 'none', 20)
+    await row(w.orgId, 'AL-32', 'untraced', 'none', 20)
+    await t.db.run(
+      `UPDATE defects SET llm_model = 'bedrock/claude-sonnet-5' WHERE org_id = $1 AND ticket_key = 'AL-32'`,
+      [w.orgId],
+    )
+    await row(w.orgId, 'AL-33', 'unlinked', null, 20)
+    const opts = { jiraFor: async () => w.jira, githubFor: async () => null }
+
+    // Off: nothing is traced again.
+    await sweepDefectsDue(t.db, KEY, log, opts)
+    expect(await queued(w.orgId)).toEqual([])
+
+    await t.db.run(
+      `INSERT INTO org_analysis (org_id, use, model, key_id, key, since)
+       VALUES ($1, 'defects', 'bedrock/claude-sonnet-5', 'k', '{}', now())`,
+      [w.orgId],
+    )
+    await dueAgain(w.orgId)
+    await sweepDefectsDue(t.db, KEY, log, opts)
+    // The two the model was never asked about; not the one it was, nor one with no fix to blame.
+    expect(await queued(w.orgId)).toEqual(['AL-30', 'AL-31'])
+  })
+
+  it('leaves a dead queue row dead rather than reviving it for the model every pass', async () => {
+    const w = await world([])
+    await row(w.orgId, 'AL-34', 'linked', 'gate', 20)
+    await t.db.run(`INSERT INTO defect_queue (org_id, ticket_key, attempts, error) VALUES ($1, 'AL-34', 5, 'x')`, [
+      w.orgId,
+    ])
+    await t.db.run(
+      `INSERT INTO org_analysis (org_id, use, model, key_id, key, since)
+       VALUES ($1, 'defects', 'bedrock/claude-sonnet-5', 'k', '{}', now())`,
+      [w.orgId],
+    )
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
+    const q = await t.db.get<{ attempts: number }>(
+      `SELECT attempts FROM defect_queue WHERE org_id = $1 AND ticket_key = 'AL-34'`,
+      [w.orgId],
+    )
+    expect(q?.attempts).toBe(5)
+  })
+
+  it('hands the trace the model while defect origin tracking is on', async () => {
+    const w = await world([bug('AL-20', 'done', '2026-07-25T00:00:00.000Z')])
+    const asked: string[] = []
+    await sweepDefectsDue(t.db, KEY, log, {
+      jiraFor: async () => w.jira,
+      githubFor: async () => w.github,
+      modelFor: async (orgId) => {
+        asked.push(orgId)
+        return null
+      },
+    })
+    expect(asked).toEqual([w.orgId])
   })
 
   it('traces an unlinked bug again a day later, so a fix PR polled after the trace still links', async () => {

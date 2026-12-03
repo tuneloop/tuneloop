@@ -88,8 +88,12 @@ const githubPoll = configKey ? startGithubPoll(db, configKey, githubClient(), ap
 // Jira's tickets into their artifacts (§7), with each organization's sealed token.
 const jiraPoll = configKey ? startJiraPoll(db, configKey, app.log) : null
 // Closed Jira bugs, traced to the PRs whose lines their fixes removed (docs/metrics.md §6): Jira's token and a GitHub
-// App token, both sealed.
-const defects = configKey ? startDefectLoop(db, configKey, app.log) : null
+// App token, both sealed, and the Defect tracking key for organizations that turned on defect origin tracking.
+const defects = configKey
+  ? startDefectLoop(db, configKey, app.log, {
+      modelFor: analysisModelFor(db, configKey, config.gatewayUrl, app.log, {}, 'defects'),
+    })
+  : null
 // Each idle session's labels, review links and ticket charges (§13), for organizations that turned it on. It opens
 // each one's Analysis key and Jira token, and `router labels` its classifier's credential, so it needs the key.
 const enrich = configKey
