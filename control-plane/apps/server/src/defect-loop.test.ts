@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyBaseLogger } from 'fastify'
 import type { MasterKey } from '@tuneloop/cp-config'
-import { getDefect, upsertDefect, type DefectInput } from '@tuneloop/cp-store/defects'
+import { getDefect } from '@tuneloop/cp-store/defects'
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
@@ -74,8 +74,21 @@ const queued = async (orgId: string) =>
     (r) => r.k,
   )
 
+const dueAgain = (orgId: string) =>
+  t.db.run(`UPDATE org_defect_sweeps SET claimed_at = claimed_at - interval '1 hour' WHERE org_id = $1`, [orgId])
+
+const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString()
+
+/** A row as an earlier trace left it, last written two days ago. */
+const row = (orgId: string, key: string, status: string, resolver: string | null, closedDaysAgo: number) =>
+  t.db.run(
+    `INSERT INTO defects (org_id, ticket_key, status, origin_resolver, ticket_closed_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, now() - interval '2 days')`,
+    [orgId, key, status, resolver, daysAgo(closedDaysAgo)],
+  )
+
 describe('the defect sweep', () => {
-  it('reads 90 days of closed bugs first, then what changed since the last sweep', () => {
+  it('reads 30 days of closed bugs first, then what changed since the last sweep', () => {
     expect(sweepJql(null)).toBe(`issuetype = Bug AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`)
     const now = Date.parse('2026-08-01T12:00:00Z')
     expect(sweepJql(new Date('2026-08-01T11:00:00Z'), now)).toBe('issuetype = Bug AND updated >= "-65m"')
@@ -150,50 +163,15 @@ describe('the defect sweep', () => {
 
   it('with defect origin tracking on, traces again, once, the bugs blame alone traced', async () => {
     const w = await world([])
-    const row = (key: string, over: Partial<DefectInput>): DefectInput => ({
-      ticketKey: key,
-      ticketTitle: null,
-      ticketPriority: null,
-      ticketCreatedAt: '2026-07-20T00:00:00.000Z',
-      ticketClosedAt: '2026-07-25T00:00:00.000Z',
-      status: 'untraced',
-      fixRepoOwner: 'acme',
-      fixRepoName: 'widgets',
-      fixNumber: 9,
-      fixTitle: null,
-      fixUrl: null,
-      fixMergedAt: '2026-07-24T00:00:00.000Z',
-      fixSessionId: null,
-      fixUserId: null,
-      originRepoOwner: null,
-      originRepoName: null,
-      originNumber: null,
-      originTitle: null,
-      originUrl: null,
-      originMergedAt: null,
-      originSessionId: null,
-      originUserId: null,
-      originSource: null,
-      originResolver: 'none',
-      originKind: null,
-      originCommitSha: null,
-      originCommitDate: null,
-      originCommitMsg: null,
-      originHarness: null,
-      aiIntroduced: false,
-      tracedLines: 0,
-      originCandidates: [],
-      latentDays: null,
-      timeToFixDays: null,
-      llmVerdict: null,
-      llmInsight: null,
-      llmModel: null,
-      ...over,
-    })
-    await upsertDefect(t.db, w.orgId, row('AL-10', { status: 'linked', originResolver: 'gate' }))
-    await upsertDefect(t.db, w.orgId, row('AL-11', {}))
-    await upsertDefect(t.db, w.orgId, row('AL-12', { llmModel: 'bedrock/claude-sonnet-5' }))
-    await upsertDefect(t.db, w.orgId, row('AL-13', { status: 'unlinked', originResolver: null, fixNumber: null }))
+    // Closed 20 days ago, past the untraced rows' retry, so only the re-trace can queue them.
+    await row(w.orgId, 'AL-30', 'linked', 'gate', 20)
+    await row(w.orgId, 'AL-31', 'untraced', 'none', 20)
+    await row(w.orgId, 'AL-32', 'untraced', 'none', 20)
+    await t.db.run(
+      `UPDATE defects SET llm_model = 'bedrock/claude-sonnet-5' WHERE org_id = $1 AND ticket_key = 'AL-32'`,
+      [w.orgId],
+    )
+    await row(w.orgId, 'AL-33', 'unlinked', null, 20)
     const opts = { jiraFor: async () => w.jira, githubFor: async () => null }
 
     // Off: nothing is traced again.
@@ -205,12 +183,29 @@ describe('the defect sweep', () => {
        VALUES ($1, 'bedrock/claude-sonnet-5', 'k', '{}', NULL, now())`,
       [w.orgId],
     )
-    await t.db.run(`UPDATE org_defect_sweeps SET claimed_at = claimed_at - interval '1 hour' WHERE org_id = $1`, [
-      w.orgId,
-    ])
+    await dueAgain(w.orgId)
     await sweepDefectsDue(t.db, KEY, log, opts)
     // The two the model was never asked about; not the one it was, nor one with no fix to blame.
-    expect(await queued(w.orgId)).toEqual(['AL-10', 'AL-11'])
+    expect(await queued(w.orgId)).toEqual(['AL-30', 'AL-31'])
+  })
+
+  it('leaves a dead queue row dead rather than reviving it for the model every pass', async () => {
+    const w = await world([])
+    await row(w.orgId, 'AL-34', 'linked', 'gate', 20)
+    await t.db.run(`INSERT INTO defect_queue (org_id, ticket_key, attempts, error) VALUES ($1, 'AL-34', 5, 'x')`, [
+      w.orgId,
+    ])
+    await t.db.run(
+      `INSERT INTO org_analysis (org_id, model, key_id, key, enrich_from, defects_from)
+       VALUES ($1, 'bedrock/claude-sonnet-5', 'k', '{}', NULL, now())`,
+      [w.orgId],
+    )
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
+    const q = await t.db.get<{ attempts: number }>(
+      `SELECT attempts FROM defect_queue WHERE org_id = $1 AND ticket_key = 'AL-34'`,
+      [w.orgId],
+    )
+    expect(q?.attempts).toBe(5)
   })
 
   it('hands the trace the model while defect origin tracking is on', async () => {
@@ -225,5 +220,58 @@ describe('the defect sweep', () => {
       },
     })
     expect(asked).toEqual([w.orgId])
+  })
+
+  it('traces an unlinked bug again a day later, so a fix PR polled after the trace still links', async () => {
+    const closed = daysAgo(3)
+    const w = await world([bug('AL-4', 'done', closed)])
+    const opts = { jiraFor: async () => w.jira, githubFor: async () => w.github }
+    await sweepDefectsDue(t.db, KEY, log, opts)
+    expect((await getDefect(t.db, w.orgId, 'AL-4'))!.status).toBe('unlinked')
+
+    // The GitHub poll brings the fix in after the trace; the sweep sees no new change in Jira.
+    await upsertPullRequest(t.db, w.orgId, {
+      repoOwner: 'acme',
+      repoName: 'widgets',
+      number: 12,
+      state: 'merged',
+      mergedAt: closed,
+      headRef: 'fix/AL-4',
+    })
+    w.jira.search = async () => []
+    await t.db.run(`UPDATE defects SET updated_at = now() - interval '2 days' WHERE org_id = $1`, [w.orgId])
+    await dueAgain(w.orgId)
+    await sweepDefectsDue(t.db, KEY, log, opts)
+    expect(await getDefect(t.db, w.orgId, 'AL-4')).toMatchObject({ status: 'untraced', fixNumber: 12 })
+  })
+
+  it('leaves an unlinked or unblamed row alone once its ticket closed more than 14 days ago', async () => {
+    const w = await world([])
+    await row(w.orgId, 'AL-5', 'unlinked', null, 20)
+    await row(w.orgId, 'AL-6', 'untraced', 'no-blame', 20)
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
+    expect(await queued(w.orgId)).toEqual([])
+  })
+
+  it('gives the retry to other rows while dead ones sit in the queue', async () => {
+    const w = await world([])
+    for (const k of ['AL-10', 'AL-11', 'AL-12', 'AL-13', 'AL-14']) {
+      await row(w.orgId, k, 'untraced', 'no-blame', 3)
+      await t.db.run(`INSERT INTO defect_queue (org_id, ticket_key, attempts) VALUES ($1, $2, 5)`, [w.orgId, k])
+    }
+    await row(w.orgId, 'AL-15', 'untraced', 'no-blame', 3)
+    await t.db.run(`UPDATE defects SET updated_at = now() - interval '1 day 1 hour' WHERE ticket_key = 'AL-15'`)
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
+    expect(await queued(w.orgId)).toContain('AL-15')
+  })
+
+  it('brings a dead queue row back when Jira reports its ticket changed', async () => {
+    const w = await world([bug('AL-20', 'done', daysAgo(1))])
+    await t.db.run(`INSERT INTO defect_queue (org_id, ticket_key, attempts, error) VALUES ($1, 'AL-20', 5, 'x')`, [
+      w.orgId,
+    ])
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => w.github })
+    expect((await getDefect(t.db, w.orgId, 'AL-20'))!.status).toBe('unlinked')
+    expect(await queued(w.orgId)).toEqual([])
   })
 })

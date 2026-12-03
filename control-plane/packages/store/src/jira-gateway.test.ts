@@ -5,7 +5,7 @@
  * where a token is taken, is tested with the poll and Settings' check.
  */
 import { describe, expect, it } from 'vitest'
-import { JiraRestGateway, jiraBrowseUrl, jiraSiteUrl } from './jira-gateway'
+import { adfToText, JiraRestGateway, jiraBrowseUrl, jiraSiteUrl } from './jira-gateway'
 
 const CFG = { siteUrl: 'https://acme.atlassian.net', apiEmail: 'bot@acme.io', apiToken: 'tok' }
 
@@ -403,5 +403,38 @@ describe('JiraRestGateway.myself', () => {
     const f = fakeFetch({ '/rest/api/3/myself': () => ({ status: 401, text: 'Unauthorized' }) })
     const gw = new JiraRestGateway(CFG, { fetchImpl: f.impl })
     await expect(gw.myself()).rejects.toMatchObject({ name: 'JiraApiError', status: 401 })
+  })
+})
+
+describe('adfToText', () => {
+  it('keeps the URL of a smart link and of a linked phrase, which hold no text of their own', () => {
+    const url = 'https://github.com/acme/widgets/pull/12'
+    // As Jira Cloud stores a pasted PR link (a smart link) and a phrase linked to one.
+    const doc = {
+      type: 'doc',
+      version: 1,
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'Fixed in ' },
+            { type: 'inlineCard', attrs: { url } },
+          ],
+        },
+        { type: 'blockCard', attrs: { url: `${url}#files` } },
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'See ' },
+            { type: 'text', text: 'the fix', marks: [{ type: 'link', attrs: { href: url } }] },
+          ],
+        },
+      ],
+    }
+    const text = adfToText(doc)
+    // A paragraph's runs join on a line break; the fix words stay within reach of the URL.
+    expect(text).toMatch(/Fixed in\s+https:\/\/github\.com\/acme\/widgets\/pull\/12/)
+    expect(text).toContain(`${url}#files`)
+    expect(text).toContain(`the fix ${url}`)
   })
 })

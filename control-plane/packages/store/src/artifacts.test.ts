@@ -1060,6 +1060,12 @@ describe('the drill-in (artifact-drill-in)', () => {
       sessions: 1,
       costUsd: 9,
     })
+    // A replay isn't developer work, and Artifacts' cost leaves it out, so the rest of it does too.
+    await t.db.run(`UPDATE sessions SET synthetic = 'replay' WHERE org_id = $1 AND session_id = 's:z'`, [w.org])
+    expect(await artifactSessionsHidden(t.db, w.org, pr, false, { userId: x, teamId: null })).toEqual({
+      sessions: 1,
+      costUsd: 5,
+    })
   })
 
   it('counts a hidden session once across a ticket subtree, and stays inside the organization', async () => {

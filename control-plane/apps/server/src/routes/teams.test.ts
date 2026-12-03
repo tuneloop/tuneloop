@@ -209,6 +209,8 @@ describe("a team lead's sessions", () => {
     const asLead = (await get(lead, `/api/sessions?${q}`)).json() as { hidden: unknown }
     expect(asLead.hidden).toEqual({ sessions: 1, costUsd: 20 })
     expect(((await get(admin, `/api/sessions?${q}`)).json() as { hidden: unknown }).hidden).toBeNull()
+    // No session of theirs touched it, so it isn't theirs to ask about: Artifacts doesn't list it for them either.
+    expect(((await get(loner, `/api/sessions?${q}`)).json() as { hidden: unknown }).hidden).toBeNull()
   })
 })
 

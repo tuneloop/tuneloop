@@ -168,6 +168,17 @@ describe('traceDefect', () => {
     expect(await traceDefect(w.deps, { key: 'AL-999' })).toBe('unknown_ticket')
   })
 
+  it('fails when Jira does, so the queue tries again, rather than reading the ticket as unknown', async () => {
+    const w = await world({
+      jira: {
+        issue: async () => {
+          throw new Error('Jira: 429')
+        },
+      },
+    })
+    await expect(traceDefect(w.deps, { key: 'AL-9' })).rejects.toThrow('429')
+  })
+
   it('skips an unchanged replay without re-tracing', async () => {
     const w = await world()
     await w.ticket('AL-6')
@@ -218,6 +229,47 @@ describe('traceDefect', () => {
     await w.pr(12, '2026-07-25T00:00:00.000Z', { title: 'tidy totals' })
     expect(await traceDefect(w.deps, { key: 'AL-8' })).toBe('untraced')
     expect((await getDefect(t.db, w.deps.orgId, 'AL-8'))!.fixNumber).toBe(12)
+  })
+
+  it("ranks a PR carrying the key above one the ticket's text names", async () => {
+    const issue: ParsedIssue = {
+      key: 'AL-12',
+      state: 'done',
+      createdAt: '2026-07-20T00:00:00.000Z',
+      resolvedAt: '2026-07-27T00:00:00.000Z',
+      details: { issuetype: 'Bug' },
+    }
+    const w = await world({
+      jira: {
+        issue: async () => issue,
+        issueText: async () => ({ description: 'Follow-up in widgets#30', comments: [] }),
+      },
+    })
+    await w.pr(20, '2026-07-24T00:00:00.000Z', { title: 'AL-12: fix the totals' })
+    await w.pr(30, '2026-07-26T00:00:00.000Z', { title: 'tidy up' })
+    expect(await traceDefect(w.deps, { key: 'AL-12' })).toBe('untraced')
+    expect((await getDefect(t.db, w.deps.orgId, 'AL-12'))!.fixNumber).toBe(20)
+  })
+
+  it('reads past a number too big to be a PR in the ticket text', async () => {
+    const w = await world({
+      jira: {
+        issue: async () => ({
+          key: 'AL-13',
+          state: 'done',
+          createdAt: '2026-07-20T00:00:00.000Z',
+          resolvedAt: '2026-07-27T00:00:00.000Z',
+          details: { issuetype: 'Bug' },
+        }),
+        issueText: async () => ({
+          description: 'Seen on deploy#202607251200 and github.com/acme/widgets/pull/99999999999',
+          comments: [],
+        }),
+      },
+    })
+    await w.pr(21, '2026-07-24T00:00:00.000Z', { title: 'AL-13: fix' })
+    expect(await traceDefect(w.deps, { key: 'AL-13' })).toBe('untraced')
+    expect((await getDefect(t.db, w.deps.orgId, 'AL-13'))!.fixNumber).toBe(21)
   })
 
   // ---- the blame ladder (the deterministic slice: the gate, no LLM) ----------

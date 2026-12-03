@@ -42,7 +42,9 @@ the page to one team; within it, numbers are compared over time.
 - **Memberships are dated** (`team_memberships`, control-plane migration 019):
   - a person's first assignment covers all their history, so a new team
     starts with its members' past sessions;
-  - a later move, or leaving a team, counts from the moment it is made;
+  - a later move, or leaving a team, counts from the moment it is made, and
+    so does leaving the organization: a removed person's sessions stay with
+    the teams they ran them on;
   - a session belongs to the team its owner was on when it started. The owner
     is the person whose key opened it (session-analytics.md §2).
   - Enterprise looks up the owner's current team when it reads, so a move
@@ -228,10 +230,19 @@ every merged PR rather than the AI-assisted ones (discussion of
 A sweep, a queue and a trace, in the control plane:
 
 - **The sweep** (`defect-loop.ts`) polls each organization's Jira: the bugs
-  resolved in the last 90 days on the first pass (enterprise's backfill),
-  then those updated since the last pass, which catches closes and reopens.
-  Enterprise traced on Jira's webhook instead; here nothing inbound is
-  received (artifacts.md §2). It needs Jira and the GitHub App both.
+  resolved in the last 30 days on the first pass, then those updated since
+  the last pass, which catches closes and reopens. Enterprise traced on
+  Jira's webhook instead; here nothing inbound is received (artifacts.md §2).
+  It needs Jira and the GitHub App both.
+  - 30 days, not enterprise's 90, because the GitHub poll's first pass reads
+    30 days of PRs (artifacts.md §4): an older bug's fix PR is never in the
+    record, so the bug could only be `unlinked`.
+  - A bug with no fix PR yet, or whose blame GitHub failed, is traced again
+    once a day for two weeks after it closed. The two polls run apart, so a
+    bug closed as its PR merged is often traced before the PR is polled.
+  - A Jira or GitHub error fails the trace, which the queue retries (GitHub's
+    mid-blame as an unblamed row, retried as above), rather than deciding on
+    whatever answered: enterprise read an error as "no evidence".
 - **The trace** (`defect-trace.ts`), per bug:
   - its fix PR: its key in a merged PR's branch or title, then a session
     that worked on both, then a PR the ticket's text names as the fix;

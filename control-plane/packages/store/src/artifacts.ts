@@ -227,6 +227,28 @@ function withSubtreeReach(scope: MetricScope, p: Params, artifactAlias: string, 
 }
 
 /**
+ * Whether a scope reaches one artifact, as the Artifacts tab decides which
+ * rows to list (`artifactReach`, or `withSubtreeReach` for a ticket's tree).
+ * What a drill-in may reveal about an artifact follows the same rule.
+ */
+export async function artifactInReach(
+  db: DB,
+  orgId: string,
+  scope: MetricScope,
+  artifactId: string,
+  subtree: boolean,
+): Promise<boolean> {
+  const p = new Params(orgId)
+  const id = p.bind(artifactId)
+  const reach = subtree ? withSubtreeReach(scope, p, 'a') : artifactReach(scope, p, 'a')
+  const row = await db.get<{ ok: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM artifacts a WHERE a.org_id = $1 AND a.id = ${id} AND ${reach}) AS ok`,
+    p.values,
+  )
+  return !!row?.ok
+}
+
+/**
  * The PRs the organization's GitHub App reaches. A PR in any other repo
  * (open source, a personal repo, another organization's) is dropped
  * (docs/artifacts.md §2).

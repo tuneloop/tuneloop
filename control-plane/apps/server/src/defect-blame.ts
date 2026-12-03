@@ -443,23 +443,22 @@ interface BlameRange {
   }
 }
 
-/** Blame one file at one commit → ranges; null on any failure (file absent at
- *  that commit, GraphQL error) — the file simply contributes no evidence. */
+/**
+ * Blame one file at one commit → ranges; null when GitHub has no blame for it.
+ * A GitHub error throws: enterprise read it as "no evidence from this file",
+ * which left the files that answered to decide the gate. Here the trace
+ * records the fix unblamed and tries it again (defect-loop.ts).
+ */
 export async function blameFile(
   deps: BlameDeps,
   repo: { repoOwner: string; repoName: string },
   sha: string,
   path: string,
 ): Promise<BlameRange[] | null> {
-  try {
-    const data = await deps.github.graphql<{
-      repository?: { object?: { blame?: { ranges?: BlameRange[] } } | null } | null
-    }>(BLAME_QUERY, { owner: repo.repoOwner, name: repo.repoName, oid: sha, path })
-    return data.repository?.object?.blame?.ranges ?? null
-  } catch (err) {
-    deps.log.debug(`defect-blame: blame ${path}@${sha.slice(0, 7)} failed — ${(err as Error).message}`)
-    return null
-  }
+  const data = await deps.github.graphql<{
+    repository?: { object?: { blame?: { ranges?: BlameRange[] } } | null } | null
+  }>(BLAME_QUERY, { owner: repo.repoOwner, name: repo.repoName, oid: sha, path })
+  return data.repository?.object?.blame?.ranges ?? null
 }
 
 export interface CommitDetails {
@@ -479,30 +478,27 @@ export interface LandedRange {
 }
 
 /** REST commit fetch: parents + per-file patches (the landed diff when the
- *  commit is a merge/squash commit; the authorship patch otherwise). */
+ *  commit is a merge/squash commit; the authorship patch otherwise). Null on
+ *  a 404; a GitHub error throws, as `blameFile`'s does: a commit that
+ *  couldn't be read must not pass the authorship check as genuine. */
 export async function fetchCommit(
   deps: BlameDeps,
   repo: { repoOwner: string; repoName: string },
   sha: string,
 ): Promise<CommitDetails | null> {
-  try {
-    const c = await deps.github.json<{
-      sha: string
-      parents?: Array<{ sha: string }>
-      commit?: { message?: string; committer?: { date?: string }; author?: { date?: string } }
-      files?: CommitFile[]
-    }>(`/repos/${repo.repoOwner}/${repo.repoName}/commits/${sha}`)
-    if (!c) return null
-    return {
-      sha: c.sha,
-      parents: (c.parents ?? []).map((p) => p.sha),
-      message: c.commit?.message ?? null,
-      date: c.commit?.committer?.date ?? c.commit?.author?.date ?? null,
-      files: c.files ?? [],
-    }
-  } catch (err) {
-    deps.log.debug(`defect-blame: commit ${sha.slice(0, 7)} fetch failed — ${(err as Error).message}`)
-    return null
+  const c = await deps.github.json<{
+    sha: string
+    parents?: Array<{ sha: string }>
+    commit?: { message?: string; committer?: { date?: string }; author?: { date?: string } }
+    files?: CommitFile[]
+  }>(`/repos/${repo.repoOwner}/${repo.repoName}/commits/${sha}`)
+  if (!c) return null
+  return {
+    sha: c.sha,
+    parents: (c.parents ?? []).map((p) => p.sha),
+    message: c.commit?.message ?? null,
+    date: c.commit?.committer?.date ?? c.commit?.author?.date ?? null,
+    files: c.files ?? [],
   }
 }
 
@@ -558,73 +554,63 @@ async function commitBelongsToFixPr(deps: BlameDeps, fix: FixCoord, sha: string)
  * deliberately unused: it can remain stale while the target branch advances.
  *
  * Null means the range could not be proven within the PR's own commit count;
- * callers must fail closed rather than blame against a guessed base.
+ * callers must fail closed rather than blame against a guessed base. A GitHub
+ * error throws, for the trace to try again.
  */
 export async function resolveLandedRange(deps: BlameDeps, fix: FixCoord): Promise<LandedRange | null> {
-  try {
-    const merged = await mergeCommitOf(deps, fix)
-    const postFixSha = merged?.oid
-    if (!postFixSha) return null
-    const pr = { commits: merged.commits }
+  const merged = await mergeCommitOf(deps, fix)
+  const postFixSha = merged?.oid
+  if (!postFixSha) return null
+  const pr = { commits: merged.commits }
 
-    const tip = await fetchCommit(deps, fix, postFixSha)
-    const directPreFixSha = tip?.parents[0]
-    if (!tip || !directPreFixSha) return null
+  const tip = await fetchCommit(deps, fix, postFixSha)
+  const directPreFixSha = tip?.parents[0]
+  if (!tip || !directPreFixSha) return null
 
-    // Traditional merge: the first parent is exactly the target branch before
-    // the PR landed, and the merge commit already carries the aggregate patch.
-    if (tip.parents.length > 1) return { preFixSha: directPreFixSha, postFixSha, files: tip.files }
+  // Traditional merge: the first parent is exactly the target branch before
+  // the PR landed, and the merge commit already carries the aggregate patch.
+  if (tip.parents.length > 1) return { preFixSha: directPreFixSha, postFixSha, files: tip.files }
 
-    const declaredCommits = Math.max(1, Math.min(pr.commits ?? MAX_LANDED_COMMITS, MAX_LANDED_COMMITS))
-    let earliest = tip
-    let landedCommits = 1
+  const declaredCommits = Math.max(1, Math.min(pr.commits ?? MAX_LANDED_COMMITS, MAX_LANDED_COMMITS))
+  let earliest = tip
+  let landedCommits = 1
 
-    while (true) {
-      const candidatePreFixSha = earliest.parents[0]
-      if (!candidatePreFixSha) return null
-      if (!(await commitBelongsToFixPr(deps, fix, candidatePreFixSha))) {
-        // Squashes and one-commit rebases need no comparison: their one commit
-        // already contains the complete landed patch.
-        if (landedCommits === 1) return { preFixSha: candidatePreFixSha, postFixSha, files: tip.files }
+  while (true) {
+    const candidatePreFixSha = earliest.parents[0]
+    if (!candidatePreFixSha) return null
+    if (!(await commitBelongsToFixPr(deps, fix, candidatePreFixSha))) {
+      // Squashes and one-commit rebases need no comparison: their one commit
+      // already contains the complete landed patch.
+      if (landedCommits === 1) return { preFixSha: candidatePreFixSha, postFixSha, files: tip.files }
 
-        const comparison = await deps.github.json<{
-          status?: string
-          total_commits?: number
-          files?: CommitFile[]
-        }>(`/repos/${fix.repoOwner}/${fix.repoName}/compare/${candidatePreFixSha}...${postFixSha}?per_page=100`)
-        if (comparison?.status !== 'ahead' || comparison.total_commits !== landedCommits || !comparison.files)
-          return null
-        return { preFixSha: candidatePreFixSha, postFixSha, files: comparison.files }
-      }
-
-      if (landedCommits >= declaredCommits) return null
-      const parent = await fetchCommit(deps, fix, candidatePreFixSha)
-      if (!parent || parent.parents.length !== 1) return null
-      earliest = parent
-      landedCommits++
+      const comparison = await deps.github.json<{
+        status?: string
+        total_commits?: number
+        files?: CommitFile[]
+      }>(`/repos/${fix.repoOwner}/${fix.repoName}/compare/${candidatePreFixSha}...${postFixSha}?per_page=100`)
+      if (comparison?.status !== 'ahead' || comparison.total_commits !== landedCommits || !comparison.files) return null
+      return { preFixSha: candidatePreFixSha, postFixSha, files: comparison.files }
     }
-  } catch (err) {
-    deps.log.debug(`defect-blame: landed range for #${fix.number} failed — ${(err as Error).message}`)
-    return null
+
+    if (landedCommits >= declaredCommits) return null
+    const parent = await fetchCommit(deps, fix, candidatePreFixSha)
+    if (!parent || parent.parents.length !== 1) return null
+    earliest = parent
+    landedCommits++
   }
 }
 
-/** File body at a ref, for content-locating a masked line at a parent commit. */
+/** File body at a ref, for content-locating a masked line at a parent commit. Null when the file isn't there. */
 export async function fetchFileAt(
   deps: BlameDeps,
   repo: { repoOwner: string; repoName: string },
   ref: string,
   path: string,
 ): Promise<string | null> {
-  try {
-    return await deps.github.raw(
-      `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodeURIComponent(path).replaceAll('%2F', '/')}?ref=${ref}`,
-      'application/vnd.github.raw+json',
-    )
-  } catch (err) {
-    deps.log.debug(`defect-blame: contents ${path}@${ref.slice(0, 10)} failed — ${(err as Error).message}`)
-    return null
-  }
+  return deps.github.raw(
+    `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodeURIComponent(path).replaceAll('%2F', '/')}?ref=${ref}`,
+    'application/vnd.github.raw+json',
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -697,8 +683,11 @@ export async function buildBlameEvidence(deps: BlameDeps, fix: FixCoord): Promis
 /**
  * Refactor unmasking for the gate's would-be top target only: verify each of
  * its removed-line blames is genuine authorship; masked lines walk to the
- * masking commit's parent (content-located, ambiguous → stays masked). Runs
+ * masking commit's parent (content-located, ambiguous → stays masked). Re-blames
  * up to MAX_UNMASK_HOPS rounds so a format-PR stacked on a move still resolves.
+ * Whoever ends up on top is checked too (unlike enterprise, which stopped
+ * after its last hop, or when no masked line could be walked): one that still
+ * fails, with the hops spent, has its masked lines taken out of the vote.
  */
 async function unmaskTopTarget(
   deps: BlameDeps,
@@ -712,7 +701,9 @@ async function unmaskTopTarget(
     return commits.get(sha) ?? null
   }
   let pairsUsed = 0
-  for (let hop = 0; hop < MAX_UNMASK_HOPS; hop++) {
+  let hops = 0
+  // Ends: each round re-blames (at most MAX_UNMASK_HOPS of them) or takes lines out of the vote.
+  for (;;) {
     const top = aggregateTargets(lines)[0]
     if (!top || top.removedLines === 0) return
     const topKey = targetKey(top.kind === 'pr' ? { pr: top.pr } : { sha: top.sha })
@@ -726,6 +717,11 @@ async function unmaskTopTarget(
       if (!isAuthoredByPatch(patch, l.text)) masked.push(l)
     }
     if (!masked.length) return
+    if (hops >= MAX_UNMASK_HOPS) {
+      for (const l of masked) l.viaRefactor = true
+      continue
+    }
+    hops++
     const byPair = new Map<string, BlamedLine[]>()
     for (const l of masked) {
       const k = `${l.sha}\n${l.path}`
@@ -733,7 +729,6 @@ async function unmaskTopTarget(
       arr.push(l)
       byPair.set(k, arr)
     }
-    let progressed = false
     for (const [pairKey, ls] of byPair) {
       if (pairsUsed >= MAX_UNMASK_PAIRS) {
         // Known-masked but out of budget: a non-voter, never a gate vote.
@@ -756,9 +751,7 @@ async function unmaskTopTarget(
         l.committedDate = range.commit.committedDate ?? null
         l.messageHeadline = range.commit.messageHeadline ?? null
         l.pr = pickAssociatedPr(range.commit.associatedPullRequests?.nodes ?? [], fix)
-        progressed = true
       }
     }
-    if (!progressed) return
   }
 }

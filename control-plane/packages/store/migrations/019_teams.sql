@@ -24,11 +24,14 @@ create unique index if not exists teams_org_name on teams (org_id, lower(name));
 --   one now (`valid_from`), so it counts from the moment it is made.
 --
 -- The current row is the one with `valid_to` null; there is at most one.
--- Deleting a team deletes its rows, so its sessions become No team; removing a
--- person from the organization deletes theirs.
+-- Deleting a team deletes its rows, so its sessions become No team. Removing a
+-- person from the organization closes their current row (`deleteMember`) and
+-- keeps the rest, so the sessions they ran stay with the teams they ran them
+-- on: `user_id` names no `users` row for that reason. A session finds its
+-- person through its key, which outlives them too.
 create table if not exists team_memberships (
     org_id     text        not null,
-    user_id    text        not null references users (id) on delete cascade,
+    user_id    text        not null,
     team_id    text        not null,
     valid_from timestamptz,
     valid_to   timestamptz,

@@ -252,6 +252,11 @@ export async function deleteMember(db: DB, orgId: string, userId: string): Promi
     const removed = await tx.run(`DELETE FROM users WHERE id = $1 AND org_id = $2`, [userId, orgId])
     if (removed === 0) return false
     await revokeUserKeys(tx, orgId, userId)
+    // Off their team from now; their earlier memberships stay, so their sessions keep their teams.
+    await tx.run(
+      `UPDATE team_memberships SET valid_to = now() WHERE org_id = $1 AND user_id = $2 AND valid_to IS NULL`,
+      [orgId, userId],
+    )
     return true
   })
 }

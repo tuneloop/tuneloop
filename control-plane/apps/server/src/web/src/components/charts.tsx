@@ -17,6 +17,11 @@ export function usd(n: number): string {
   return '$' + (Number(n) || 0).toFixed(2)
 }
 
+/** An axis tick: whole dollars from $100, so `$1,500` fits the margin that `$1500.00` overflowed. */
+function axisUsd(n: number): string {
+  return n >= 100 ? '$' + Math.round(n).toLocaleString('en-US') : usd(n)
+}
+
 /**
  * Hours as a duration (enterprise's `dur`): minutes under an hour, hours with
  * one decimal under a day, else days with one decimal. Shared by the tile,
@@ -99,7 +104,7 @@ export function StackChart({
           <g key={g}>
             <line x1={padL} y1={y} x2={W - PAD_R} y2={y} stroke={GRID} />
             <text x={padL - 6} y={y + 3} textAnchor="end">
-              {usd(maxV * g)}
+              {axisUsd(maxV * g)}
             </text>
           </g>
         )
@@ -429,7 +434,8 @@ export function RateBars({
   const n = buckets.length
   let maxR = 0
   for (const l of lines) for (const p of l.points) if (p.rate != null) maxR = Math.max(maxR, p.rate)
-  const top = Math.max(0.05, Math.ceil((maxR * 1.15) / 0.05) * 0.05)
+  // Headroom above the tallest bar, but never past 100%: a rate can't exceed it.
+  const top = Math.min(1, Math.max(0.05, Math.ceil((maxR * 1.15) / 0.05) * 0.05))
   const yOf = (v: number) => PAD_T + (1 - v / top) * plotH
   const base = yOf(0)
   const bw = plotW / n
@@ -476,7 +482,7 @@ export function RateBars({
             const w = Math.max(1, sw - (k > 1 ? 0.6 : 0))
             const y = yOf(p.rate)
             // A measured 0% still gets a sliver, so it reads apart from a bucket with no PRs.
-            const h = Math.max(p.rate > 0 ? 1 : 0, base - y)
+            const h = Math.max(1.5, base - y)
             return (
               <g key={si}>
                 <rect

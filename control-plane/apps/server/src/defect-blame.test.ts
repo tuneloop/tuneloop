@@ -516,7 +516,102 @@ describe('buildBlameEvidence', () => {
     expect(evidence.targets[0]!.removedLines).toBe(3)
   })
 
-  it('degrades to null when GitHub refuses, names no merge commit, or nothing is blameable', async () => {
+  it('checks the runner-up when the top was a reformat it could not see past', async () => {
+    const reformat = (names: string[]) =>
+      '@@ -1,1 +1,1 @@\n' +
+      names.map((n) => `-const ${n}  =  old()`).join('\n') +
+      '\n' +
+      names.map((n) => `+const ${n} = old()`).join('\n')
+    const at = (oid: string, startingLine: number, endingLine: number) => ({
+      startingLine,
+      endingLine,
+      commit: {
+        oid,
+        committedDate: '2026-07-28T00:00:00Z',
+        messageHeadline: 'chore: format',
+        associatedPullRequests: assoc([]),
+      },
+    })
+    const fixPatch = [
+      '@@ -1,8 +1,2 @@',
+      ' const keep = 1',
+      ...['a1', 'a2', 'a3', 'a4', 'b1', 'b2', 'b3'].map((n) => `-const ${n} = old()`),
+      '+const good = fixed()',
+    ].join('\n')
+    // Two formatting commits, F1 on top; neither's lines can be found at its parent.
+    const github = fakeGithub({
+      pulls: { 99: { mergeCommit: 'M' } },
+      json: {
+        '/repos/acme/widgets/commits/M': {
+          sha: 'M',
+          parents: [{ sha: 'P' }],
+          commit: { message: 'fix' },
+          files: [{ filename: 'src/a.ts', patch: fixPatch }],
+        },
+        '/repos/acme/widgets/commits/F1': {
+          sha: 'F1',
+          parents: [{ sha: 'G1' }],
+          commit: { message: 'chore: format' },
+          files: [{ filename: 'src/a.ts', patch: reformat(['a1', 'a2', 'a3', 'a4']) }],
+        },
+        '/repos/acme/widgets/commits/F2': {
+          sha: 'F2',
+          parents: [{ sha: 'G2' }],
+          commit: { message: 'chore: format' },
+          files: [{ filename: 'src/a.ts', patch: reformat(['b1', 'b2', 'b3']) }],
+        },
+      },
+      blame: { 'P:src/a.ts': [at('F1', 1, 5), at('F2', 6, 8)] },
+    })
+    const evidence = (await buildBlameEvidence({ github, log: silentLog }, FIX))!
+    expect(concentrationGate(evidence.targets, evidence.removedTotal)).toBeNull()
+  })
+
+  it('checks where the last allowed hop lands, rather than taking it as the author', async () => {
+    // A reformat whose blame at its parent lands on itself again: every hop spent, still masked.
+    const masked = {
+      startingLine: 1,
+      endingLine: 4,
+      commit: {
+        oid: 'F',
+        committedDate: '2026-07-28T00:00:00Z',
+        messageHeadline: 'chore: format',
+        associatedPullRequests: assoc([]),
+      },
+    }
+    const github = fakeGithub({
+      pulls: { 99: { mergeCommit: 'M' } },
+      json: {
+        '/repos/acme/widgets/commits/M': {
+          sha: 'M',
+          parents: [{ sha: 'P' }],
+          commit: { message: 'fix' },
+          files: [{ filename: 'src/a.ts', patch: FIX_PATCH }],
+        },
+        '/repos/acme/widgets/commits/F': {
+          sha: 'F',
+          parents: [{ sha: 'G' }],
+          commit: { message: 'chore: format' },
+          files: [
+            {
+              filename: 'src/a.ts',
+              patch:
+                '@@ -1,3 +1,3 @@\n-const bad1  =  old()\n-const bad2  =  old()\n-const bad3  =  old()\n+const bad1 = old()\n+const bad2 = old()\n+const bad3 = old()',
+            },
+          ],
+        },
+      },
+      raw: {
+        '/repos/acme/widgets/contents/src/a.ts?ref=G':
+          'const keep = 1\nconst bad1 = old()\nconst bad2 = old()\nconst bad3 = old()',
+      },
+      blame: { 'P:src/a.ts': [masked], 'G:src/a.ts': [masked] },
+    })
+    const evidence = (await buildBlameEvidence({ github, log: silentLog }, FIX))!
+    expect(concentrationGate(evidence.targets, evidence.removedTotal)).toBeNull()
+  })
+
+  it('fails on a GitHub error, so the trace tries again, rather than deciding on the files that answered', async () => {
     const refusing: GithubApi = {
       json: async () => null,
       paged: async () => [],
@@ -525,8 +620,54 @@ describe('buildBlameEvidence', () => {
         throw new Error('GitHub GraphQL: 502')
       },
     }
-    expect(await buildBlameEvidence({ github: refusing, log: silentLog }, FIX)).toBeNull()
+    await expect(buildBlameEvidence({ github: refusing, log: silentLog }, FIX)).rejects.toThrow('502')
 
+    // Two files changed; one blames, the other's blame times out. The survivor alone would clear the gate.
+    const blame = {
+      startingLine: 1,
+      endingLine: 4,
+      commit: {
+        oid: 'O',
+        committedDate: '2026-07-24T00:00:00Z',
+        messageHeadline: 'feat',
+        associatedPullRequests: assoc([]),
+      },
+    }
+    const partial = fakeGithub({
+      pulls: { 99: { mergeCommit: 'M' } },
+      json: {
+        '/repos/acme/widgets/commits/M': {
+          sha: 'M',
+          parents: [{ sha: 'P' }],
+          commit: { message: 'fix' },
+          files: [
+            { filename: 'src/a.ts', patch: FIX_PATCH },
+            { filename: 'src/b.ts', patch: FIX_PATCH },
+          ],
+        },
+        '/repos/acme/widgets/commits/O': {
+          sha: 'O',
+          parents: [{ sha: 'G' }],
+          commit: { message: 'feat' },
+          files: [
+            {
+              filename: 'src/a.ts',
+              patch: '@@ -0,0 +1,3 @@\n+const bad1 = old()\n+const bad2 = old()\n+const bad3 = old()',
+            },
+          ],
+        },
+      },
+      blame: { 'P:src/a.ts': [blame] },
+    })
+    const answered = partial.graphql.bind(partial)
+    partial.graphql = async <T>(q: string, vars: Record<string, unknown>): Promise<T> => {
+      if (vars.path === 'src/b.ts') throw new Error('GitHub GraphQL: 502')
+      return answered<T>(q, vars)
+    }
+    await expect(buildBlameEvidence({ github: partial, log: silentLog }, FIX)).rejects.toThrow('502')
+  })
+
+  it('degrades to null when GitHub names no merge commit, or nothing is blameable', async () => {
     const noMerge = fakeGithub({ json: {}, pulls: { 99: { mergeCommit: null } } })
     expect(await buildBlameEvidence({ github: noMerge, log: silentLog }, FIX)).toBeNull()
 

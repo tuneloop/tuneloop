@@ -5,17 +5,19 @@
  * history with a backfill command; here, as every other read of Jira, a poll
  * (docs/artifacts.md §2):
  *
- * 1. **The sweep.** The first pass asks for the bugs resolved in the last 90
- *    days, enterprise's backfill. Every later one asks for the bugs updated
- *    since the last pass that succeeded, with a margin, which catches both a
- *    close and a reopen.
+ * 1. **The sweep.** The first pass asks for the bugs resolved in the last 30
+ *    days, as far back as the GitHub poll's first pass reads PRs (enterprise's
+ *    backfill went 90). Every later one asks for the bugs updated since the
+ *    last pass that succeeded, with a margin, which catches both a close and a
+ *    reopen.
  * 2. **What is queued.** A done bug whose close isn't the one its row was
  *    traced from (or that has no row); a bug that isn't done and has a row,
- *    so the trace retracts it. And a few rows that couldn't be blamed (GitHub
- *    failed, or named no merge commit) more than a day ago, to try again.
- *    While defect origin tracking is on (Settings → Analysis), a pass's worth
- *    of blamed rows the model was never asked about: those traced before it
- *    was turned on, once, and those whose model call failed, a day later.
+ *    so the trace retracts it. And, once a day for two weeks after its close,
+ *    a row with no fix PR (the GitHub poll may not have stored it yet) or no
+ *    blame (GitHub failed, or named no merge commit), to try again. While
+ *    defect origin tracking is on (Settings → Analysis), a pass's worth of
+ *    blamed rows the model was never asked about: those traced before it was
+ *    turned on, once, and those whose model call failed, a day later.
  * 3. **The trace,** a few tickets a pass, oldest first, under a token from
  *    the organization's GitHub App, with its analysis model while defect
  *    origin tracing is on. A ticket that fails is tried again an hour later,
@@ -42,6 +44,7 @@ import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { traceDefect } from './defect-trace'
 import { githubApi, type GithubApi } from './github-api'
 import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
+import { FIRST_POLL_DAYS } from './github-poll'
 
 /** What the sweep asks Jira. */
 export type SweepJira = Pick<JiraGateway, 'search' | 'issue' | 'issueText'> & { signIn(): Promise<unknown> }
@@ -63,21 +66,25 @@ export interface DefectLoopOptions {
 
 const DEFAULTS = { intervalMs: 10 * 60_000, tickMs: 60_000, tracesPerPass: 20 }
 
-/** The first sweep's reach: enterprise's backfill default. */
-export const FIRST_SWEEP_DAYS = 90
+/**
+ * The first sweep's reach: the GitHub poll's. A fix PR merged before the PR
+ * record begins is never found, so an older bug could only ever be unlinked.
+ * Enterprise's backfill read 90 days.
+ */
+export const FIRST_SWEEP_DAYS = FIRST_POLL_DAYS
 
 /** Minutes added to a later sweep's window, for clock skew and an edit that landed as the last one read. */
 const SWEEP_MARGIN_MINUTES = 5
 
-/** How many unblamed rows one pass sends back to be traced again. */
-const RETRY_UNBLAMED = 5
+/** How many unlinked or unblamed rows one pass sends back to be traced again. */
+const RETRY_UNTRACED = 5
 
 /**
  * Blamed rows the model was never asked about, while defect origin tracking is
  * on: traced before it was turned on, or with a model call that failed a day
  * or more ago. A row with no fix (unlinked) or no blame gives the model
  * nothing to read. Oldest first, a pass's worth at a time, so the one-off
- * re-trace of 90 days spreads over passes.
+ * re-trace spreads over passes; keys already queued wait their turn there.
  */
 async function unasked(db: DB, orgId: string, limit: number): Promise<string[]> {
   const rows = await db.all<{ key: string }>(
@@ -85,6 +92,7 @@ async function unasked(db: DB, orgId: string, limit: number): Promise<string[]> 
        JOIN org_analysis a ON a.org_id = d.org_id AND a.defects_from IS NOT NULL
       WHERE d.org_id = $1 AND d.llm_model IS NULL AND d.origin_resolver IN ('gate', 'none')
         AND (d.updated_at < a.defects_from OR d.updated_at <= now() - interval '1 day')
+        AND NOT EXISTS (SELECT 1 FROM defect_queue q WHERE q.org_id = d.org_id AND q.ticket_key = d.ticket_key)
       ORDER BY d.updated_at, d.ticket_key
       LIMIT $2`,
     [orgId, limit],
@@ -165,16 +173,21 @@ export async function sweepDefectsOrg(
     // 1–2. The sweep, and what it queues.
     const bugs = await jira.search(sweepJql(claim.lastSweptAt), { pageSize: 100, maxPages: 20 })
     await enqueueDefectTraces(db, orgId, await needingTrace(db, orgId, bugs))
-    const unblamed = await db.all<{ key: string }>(
-      `SELECT ticket_key AS key FROM defects
-        WHERE org_id = $1 AND origin_resolver = 'no-blame' AND updated_at <= now() - interval '1 day'
-        ORDER BY updated_at LIMIT $2`,
-      [orgId, RETRY_UNBLAMED],
+    // A fix PR the GitHub poll stores after the trace, or GitHub failing mid-blame, leaves a row that a later
+    // trace would complete; nothing in Jira changes to queue it again. Keys already queued wait their turn there,
+    // so a dead one doesn't hold a retry slot every pass.
+    const untraced = await db.all<{ key: string }>(
+      `SELECT d.ticket_key AS key FROM defects d
+        WHERE d.org_id = $1 AND (d.status = 'unlinked' OR d.origin_resolver = 'no-blame')
+          AND d.ticket_closed_at > now() - interval '14 days' AND d.updated_at <= now() - interval '1 day'
+          AND NOT EXISTS (SELECT 1 FROM defect_queue q WHERE q.org_id = d.org_id AND q.ticket_key = d.ticket_key)
+        ORDER BY d.updated_at LIMIT $2`,
+      [orgId, RETRY_UNTRACED],
     )
     await enqueueDefectTraces(
       db,
       orgId,
-      unblamed.map((r) => r.key),
+      untraced.map((r) => r.key),
     )
     await enqueueDefectTraces(db, orgId, await unasked(db, orgId, o.tracesPerPass))
     await finishDefectSweep(db, orgId, { startedAt: claim.startedAt })
