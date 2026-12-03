@@ -156,6 +156,7 @@ describe('traceDefect', () => {
       llmVerdict: null,
       llmInsight: null,
       llmModel: null,
+      llmFailed: false,
     })
     expect(await traceDefect(w.deps, { key: 'AL-4' })).toBe('not_done')
     expect(await getDefect(t.db, w.deps.orgId, 'AL-4')).toBeUndefined()
@@ -393,6 +394,9 @@ describe('traceDefect', () => {
       aiIntroduced: true,
       tracedLines: 3,
       latentDays: 19,
+      // Blame alone: not a failed model step, so the sweep re-traces it once the switch is on.
+      llmModel: null,
+      llmFailed: false,
     })
     // Only the selected origin is kept.
     expect(row.originCandidates).toHaveLength(1)
@@ -520,6 +524,7 @@ describe('traceDefect', () => {
       llmVerdict: { verdict: 'confirms', origin: null, rationale: '#2 wrote the double count' },
       llmInsight: INSIGHT,
       llmModel: 'anthropic/claude-sonnet-5-5',
+      llmFailed: false,
     })
     // The model's pinpoint, not the blocks derived from the traced lines.
     expect(row.originCandidates[0]!.culpritBlocks).toEqual([
@@ -586,7 +591,7 @@ describe('traceDefect', () => {
     expect(await getDefect(t.db, w.deps.orgId, 'AL-172')).toMatchObject({ originNumber: 2, originSource: 'inferred' })
   })
 
-  it("a model that fails leaves the gate's answer, unmarked so the sweep tries it again", async () => {
+  it("a model that fails leaves the gate's answer, marked failed so the sweep asks it again", async () => {
     const w = await gatedWorld('AL-173')
     w.deps.github = blameGithub(ASSOC_2)
     w.deps.llm = scriptedModel([new Error('the gateway answered 503')])
@@ -597,20 +602,29 @@ describe('traceDefect', () => {
       llmVerdict: null,
       llmInsight: null,
       llmModel: null,
+      llmFailed: true,
     })
   })
-  it('a veto with no verdict, or a dispute whose agent failed, is unmarked so the sweep asks again', async () => {
+  it('a veto with no verdict, or a dispute whose agent failed, is marked failed as a failed call is', async () => {
     const w = await gatedWorld('AL-174')
     w.deps.github = blameGithub(ASSOC_2)
     // A reply cut short: no verdict, so the gate stands as for a failed call.
     w.deps.llm = scriptedModel([{ rationale: 'cut sh' }])
     expect(await traceDefect(w.deps, { key: 'AL-174' })).toBe('linked')
-    expect(await getDefect(t.db, w.deps.orgId, 'AL-174')).toMatchObject({ originResolver: 'gate', llmModel: null })
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-174')).toMatchObject({
+      originResolver: 'gate',
+      llmModel: null,
+      llmFailed: true,
+    })
 
     // The veto disputes and the agent that should have looked further fails.
     w.deps.llm = scriptedModel([{ verdict: 'disputes', rationale: 'only moved', ...INSIGHT }, new Error('503')])
     expect(await traceDefect(w.deps, { key: 'AL-174', force: true })).toBe('untraced')
-    expect(await getDefect(t.db, w.deps.orgId, 'AL-174')).toMatchObject({ originResolver: 'none', llmModel: null })
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-174')).toMatchObject({
+      originResolver: 'none',
+      llmModel: null,
+      llmFailed: true,
+    })
   })
 
   it("a commit origin's veto still runs when GitHub fails to read the commit for its dossier", async () => {

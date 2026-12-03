@@ -295,13 +295,17 @@ it, so a large origin file went missing from the diff meant to show it.
 - **Kept on the row:** the verdict and rationale (`llm_verdict`), the
   insight (category, root cause, what would have caught it,
   `llm_insight`), the model's pinpoint of the code (the culprit blocks),
-  and which model answered (`llm_model`, control-plane migration 021).
+  and which model answered (`llm_model`, control-plane migration 021), or
+  that the model failed (`llm_failed`, 022).
 - **Re-traced once:** while it is on and a model can be reached, the sweep
   queues, a pass's worth at a time, the blamed bugs the model hasn't
-  answered for: those traced before it was turned on, once; and those whose
-  model call failed, whose veto came back with no verdict, or whose veto
-  disputed and agent failed, daily for two weeks after the close. A model
-  that fails leaves the gate's answer.
+  answered for: those traced with blame alone, once, whenever traced; and
+  those whose model call failed, whose veto came back with no verdict, or
+  whose veto disputed and agent failed, daily for two weeks after the
+  close, and once more when it is next turned on. A model that fails leaves
+  the gate's answer. Blame alone is read from the row, not from its time
+  against the switch's: a pass that began while the switch was off traces
+  without the model, and writes after it went on (AL-315).
 - **Cost:** one call for a bug the gate settles, up to nine for one it
   doesn't, on the Defect tracking key's Usage.
 ### The page

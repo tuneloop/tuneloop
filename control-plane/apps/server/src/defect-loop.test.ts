@@ -99,6 +99,10 @@ const row = (orgId: string, key: string, status: string, resolver: string | null
     [orgId, key, status, resolver, daysAgo(closedDaysAgo)],
   )
 
+/** Mark a row as traced with the model, which gave no answer. */
+const failed = (orgId: string, key: string) =>
+  t.db.run(`UPDATE defects SET llm_failed = true WHERE org_id = $1 AND ticket_key = $2`, [orgId, key])
+
 describe('the defect sweep', () => {
   it('reads 30 days of closed bugs first, then what changed since the last sweep', () => {
     expect(sweepJql(null)).toBe(`issuetype = Bug AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`)
@@ -178,6 +182,8 @@ describe('the defect sweep', () => {
     // Closed 20 days ago, past the untraced rows' retry, so only the re-trace can queue them.
     await row(w.orgId, 'AL-30', 'linked', 'gate', 20)
     await row(w.orgId, 'AL-31', 'untraced', 'none', 20)
+    // Its model failed while the switch was on before: turning it on again asks once more.
+    await failed(w.orgId, 'AL-31')
     await row(w.orgId, 'AL-32', 'untraced', 'none', 20)
     await t.db.run(
       `UPDATE defects SET llm_model = 'bedrock/claude-sonnet-5' WHERE org_id = $1 AND ticket_key = 'AL-32'`,
@@ -257,12 +263,28 @@ describe('the defect sweep', () => {
     await trackingOn(w.orgId, 30)
     await row(w.orgId, 'AL-41', 'linked', 'gate', 3)
     await row(w.orgId, 'AL-42', 'linked', 'gate', 20)
+    await failed(w.orgId, 'AL-41')
+    await failed(w.orgId, 'AL-42')
     await sweepDefectsDue(t.db, KEY, log, {
       jiraFor: async () => w.jira,
       githubFor: async () => null,
       modelFor: async () => MODEL,
     })
     expect(await queued(w.orgId)).toEqual(['AL-41'])
+  })
+
+  it('traces again for the model what blame alone traced after the switch went on', async () => {
+    const w = await world([])
+    // A pass that began while the switch was off reads no model, and writes its rows after `since`.
+    await trackingOn(w.orgId, 3)
+    await row(w.orgId, 'AL-43', 'linked', 'gate', 20)
+    await row(w.orgId, 'AL-44', 'untraced', 'none', 20)
+    await sweepDefectsDue(t.db, KEY, log, {
+      jiraFor: async () => w.jira,
+      githubFor: async () => null,
+      modelFor: async () => MODEL,
+    })
+    expect(await queued(w.orgId)).toEqual(['AL-43', 'AL-44'])
   })
 
   it('traces an unlinked bug again a day later, so a fix PR polled after the trace still links', async () => {
