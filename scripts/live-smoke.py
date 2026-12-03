@@ -132,6 +132,7 @@ PROVIDERS = {
             "grok-4.6",
             "grok-4.7",
             "minimax-m2.5",
+            "amazon-ergo-1.0",
         ],
     },
     "azure": {
