@@ -18,8 +18,11 @@ export type DefectStatus = 'linked' | 'untraced' | 'unlinked'
 export type OriginSource = 'traced' | 'inferred'
 /** pr: a merged PR. commit: a bare commit no PR carried, a linked answer of its own. */
 export type OriginKind = 'pr' | 'commit'
-/** Which arm of the blame ladder decided the origin; internal, for measuring the gate against the agent. */
-export type OriginResolver = 'gate' | 'agent' | 'none' | 'no-blame'
+/**
+ * Which arm of the blame ladder decided the origin; internal, for measuring the gate against the agent. no-blame:
+ * nothing to blame (no merge commit, nothing blameable); blame-failed: GitHub blamed none of the fix's files.
+ */
+export type OriginResolver = 'gate' | 'agent' | 'none' | 'no-blame' | 'blame-failed'
 
 /**
  * The blame ladder's concentration gate: the top target must own at least
@@ -107,6 +110,8 @@ export interface DefectRow {
   llmInsight: DefectLlmInsight | null
   /** The analysis model the trace asked; null when it traced with blame alone, or the model failed. */
   llmModel: string | null
+  /** Files of the fix GitHub failed to blame, left out of the evidence; the sweep traces such a row again. */
+  unblamedPaths: string[]
   createdAt: string
   updatedAt: string
 }
@@ -153,6 +158,7 @@ const COLUMNS: Array<[keyof DefectInput, string]> = [
   ['llmVerdict', 'llm_verdict'],
   ['llmInsight', 'llm_insight'],
   ['llmModel', 'llm_model'],
+  ['unblamedPaths', 'unblamed_paths'],
 ]
 
 const JSON_FIELDS = new Set<keyof DefectInput>(['originCandidates', 'llmVerdict', 'llmInsight'])
@@ -181,6 +187,7 @@ export function hydrateDefect<T extends Record<string, unknown>>(raw: T): T & De
     out[k] = v == null ? null : new Date(v as string | Date).toISOString()
   }
   out.originCandidates = (out.originCandidates as OriginCandidate[] | null) ?? []
+  out.unblamedPaths = (out.unblamedPaths as string[] | null) ?? []
   out.aiIntroduced = Boolean(out.aiIntroduced)
   return out as T & DefectRow
 }

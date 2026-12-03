@@ -19,6 +19,12 @@
  * There is deliberately no fallback attribution, as there: when blame is
  * unavailable the fix chain is recorded `untraced`. A wrong link is worse
  * than none.
+ *
+ * GitHub failing the blame is not that answer (AL-317). Failing every file,
+ * the trace fails, for the queue to try again, and records the fix
+ * `blame-failed` unless a row was already blamed for it. Failing some, the
+ * trace goes on without them and records which; such a row never replaces
+ * one blamed from every file of the same fix.
  */
 import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import { lineHash, normalizeLine } from '@tuneloop/cp-store/lines'
@@ -143,12 +149,27 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
 
   // ---- origin: the blame ladder, or an honest untraced ----------------------
   let blame: BlameEvidence | null = null
+  let blameError: Error | null = null
   if (deps.github) {
     try {
       blame = await buildBlameEvidence({ github: deps.github, log: deps.log }, fix)
     } catch (err) {
-      deps.log.warn(`defect-trace ${key}: blame unavailable (${(err as Error).message})`)
+      blameError = err as Error
     }
+  }
+  // The existing row, when blame built it for this same fix: GitHub failing a later trace mustn't take it away.
+  const blamedBefore =
+    existing &&
+    existing.fixRepoOwner === fix.repoOwner &&
+    existing.fixRepoName === fix.repoName &&
+    existing.fixNumber === fix.number &&
+    (existing.originResolver === 'gate' || existing.originResolver === 'agent' || existing.originResolver === 'none')
+      ? existing
+      : null
+  if (blame?.unblamedPaths.length && blamedBefore && !blamedBefore.unblamedPaths.length) {
+    throw new Error(
+      `GitHub could not blame ${blame.unblamedPaths.join(', ')} of fix #${fix.number}; the row blamed from every file stands`,
+    )
   }
   const fixSession = await dominantPrSession(deps.db, deps.orgId, fix)
   const fixSide = {
@@ -161,6 +182,19 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
     fixSessionId: fixSession?.sessionId ?? null,
     fixUserId: fixSession?.userId ?? null,
     timeToFixDays: daysBetween(ticket.createdAt, fix.mergedAt),
+  }
+  if (blameError) {
+    // GitHub failing is not an answer: the trace fails, for the queue to try again. A row blamed for this fix
+    // stays as it is; otherwise the fix is recorded as one GitHub failed, apart from one with nothing to blame.
+    if (!blamedBefore) {
+      await upsertDefect(deps.db, deps.orgId, {
+        ...emptyChain(ticket),
+        ...fixSide,
+        status: 'untraced',
+        originResolver: 'blame-failed',
+      })
+    }
+    throw new Error(`blame unavailable for fix #${fix.number} (${blameError.message})`)
   }
   if (!blame) {
     deps.log.warn(`defect-trace ${key}: no blame evidence for fix #${fix.number}, untraced`)
@@ -291,6 +325,7 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
     llmVerdict: verdict,
     llmInsight: insight,
     llmModel: asked && llm ? llm.model : null,
+    unblamedPaths: blame.unblamedPaths,
   }
   await upsertDefect(deps.db, deps.orgId, row)
   const stage = plan === 'gated' ? `gate${veto ? ' + veto' : ''}` : `agent, ${agent?.steps ?? 0} step(s)`
@@ -298,7 +333,8 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
     `defect-trace ${key}: ${row.status}, fix ${fix.repoOwner}/${fix.repoName}#${fix.number}` +
       (origin
         ? ` ← ${origin.kind === 'commit' ? `commit ${origin.commitSha?.slice(0, 7)}` : `#${origin.number}`} (${stage}, ${origin.lines} blamed line(s))`
-        : ` (${gate ? 'veto disputed' : 'no gate'}, agent ${agent ? `confidence ${agent.confidence}` : llm ? 'failed' : 'not asked'})`),
+        : ` (${gate ? 'veto disputed' : 'no gate'}, agent ${agent ? `confidence ${agent.confidence}` : llm ? 'failed' : 'not asked'})`) +
+      (blame.unblamedPaths.length ? `; GitHub could not blame ${blame.unblamedPaths.join(', ')}` : ''),
   )
   return row.status as DefectTraceOutcome
 }
@@ -941,5 +977,6 @@ function emptyChain(ticket: TicketFacts): DefectInput {
     llmVerdict: null,
     llmInsight: null,
     llmModel: null,
+    unblamedPaths: [],
   }
 }

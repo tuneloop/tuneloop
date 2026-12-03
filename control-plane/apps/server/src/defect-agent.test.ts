@@ -55,7 +55,16 @@ function evidence(lines: BlamedLine[]): BlameEvidence {
   const { parsed } = parseCommitFiles([
     { filename: 'src/a.ts', patch: ['@@ -1,2 +1,1 @@', ' const keep = 1', '-const bad = old()'].join('\n') },
   ])
-  return { mergeSha: 'M', preFixSha: 'P', files: parsed, lines, targets: [], removedTotal: lines.length, skipped: [] }
+  return {
+    mergeSha: 'M',
+    preFixSha: 'P',
+    files: parsed,
+    lines,
+    targets: [],
+    removedTotal: lines.length,
+    skipped: [],
+    unblamedPaths: [],
+  }
 }
 
 function input(over: Partial<AgentInput> = {}): AgentInput {

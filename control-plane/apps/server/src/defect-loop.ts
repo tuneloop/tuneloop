@@ -12,16 +12,19 @@
  *    reopen.
  * 2. **What is queued.** A done bug whose close isn't the one its row was
  *    traced from (or that has no row); a bug that isn't done and has a row,
- *    so the trace retracts it. And, once a day for two weeks after its close,
- *    a row with no fix PR (the GitHub poll may not have stored it yet) or no
- *    blame (GitHub failed, or named no merge commit), to try again. While
+ *    so the trace retracts it. And, once a day for two weeks after its close
+ *    or its first trace, whichever is later, a row with no fix PR (the GitHub
+ *    poll may not have stored it yet), no blame (GitHub named no merge
+ *    commit), or a blame GitHub failed, wholly or for some files, to try
+ *    again. While
  *    defect origin tracking is on (Settings → Analysis), a pass's worth of
  *    blamed rows the model was never asked about: those traced before it was
  *    turned on, once, and those whose model call failed, a day later.
  * 3. **The trace,** a few tickets a pass, oldest first, under a token from
  *    the organization's GitHub App, with its analysis model while defect
  *    origin tracing is on. A ticket that fails is tried again an hour later,
- *    five times at most.
+ *    five times at most, and, when its row is one to try again, a day after
+ *    the last.
  *
  * Needs both Jira and the GitHub App: an organization without either is never
  * claimed. Claimed as rows, as the Jira poll is.
@@ -36,6 +39,7 @@ import {
   failDefectTrace,
   finishDefectSweep,
   finishDefectTrace,
+  MAX_TRACE_ATTEMPTS,
   type DefectSweepClaim,
 } from '@tuneloop/cp-store/defects'
 import { jiraConfigOf, jiraProblem } from '@tuneloop/cp-store/jira'
@@ -175,16 +179,21 @@ export async function sweepDefectsOrg(
     // 1–2. The sweep, and what it queues.
     const bugs = await jira.search(sweepJql(claim.lastSweptAt), { pageSize: 100, maxPages: 20 })
     await enqueueDefectTraces(db, orgId, await needingTrace(db, orgId, bugs))
-    // A fix PR the GitHub poll stores after the trace, or GitHub failing mid-blame, leaves a row that a later
-    // trace would complete; nothing in Jira changes to queue it again. Keys already queued wait their turn there,
-    // so a dead one doesn't hold a retry slot every pass.
+    // A fix PR the GitHub poll stores after the trace, or GitHub failing the blame (wholly or in part), leaves a row
+    // that a later trace would complete; nothing in Jira changes to queue it again. Two weeks from the close or from
+    // the first trace, whichever is later: a new organization's first sweep traces bugs closed a month before.
+    // Keys queued wait their turn there; a dead one (a trace that failed every try) comes back a day after its last.
     const untraced = await db.all<{ key: string }>(
       `SELECT d.ticket_key AS key FROM defects d
-        WHERE d.org_id = $1 AND (d.status = 'unlinked' OR d.origin_resolver = 'no-blame')
-          AND d.ticket_closed_at > now() - interval '14 days' AND d.updated_at <= now() - interval '1 day'
-          AND NOT EXISTS (SELECT 1 FROM defect_queue q WHERE q.org_id = d.org_id AND q.ticket_key = d.ticket_key)
+        WHERE d.org_id = $1
+          AND (d.status = 'unlinked' OR d.origin_resolver IN ('no-blame', 'blame-failed')
+               OR cardinality(d.unblamed_paths) > 0)
+          AND (d.ticket_closed_at > now() - interval '14 days' OR d.created_at > now() - interval '14 days')
+          AND d.updated_at <= now() - interval '1 day'
+          AND NOT EXISTS (SELECT 1 FROM defect_queue q WHERE q.org_id = d.org_id AND q.ticket_key = d.ticket_key
+                            AND (q.attempts < $3 OR q.tried_at IS NULL OR q.tried_at > now() - interval '1 day'))
         ORDER BY d.updated_at LIMIT $2`,
-      [orgId, RETRY_UNTRACED],
+      [orgId, RETRY_UNTRACED, MAX_TRACE_ATTEMPTS],
     )
     await enqueueDefectTraces(
       db,

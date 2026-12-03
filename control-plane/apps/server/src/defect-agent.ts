@@ -447,10 +447,16 @@ async function toolExpandContext(
 ): Promise<string> {
   const body = await ctx.fileAt(path)
   if (body == null) return `file ${path} not readable at the pre-fix commit`
-  const ranges = await blameFile(deps, repo, input.evidence.preFixSha, path)
   const lines = body.split('\n')
   const from = Math.max(1, start)
   const to = Math.min(lines.length, end, from + MAX_EXPAND_LINES - 1)
+  const ranges = await blameFile(
+    deps,
+    repo,
+    input.evidence.preFixSha,
+    path,
+    Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from + i),
+  )
   const out: string[] = [`${path} lines ${from}-${to} at the pre-fix commit (blame-annotated):`]
   for (let n = from; n <= to; n++) {
     const range = ranges?.find((g) => g.startingLine <= n && n <= g.endingLine)
@@ -489,7 +495,7 @@ async function toolBlameBefore(
   const at = locateLine(body, text)
   if (at == null)
     return `the line's content ("${clip(text.trim(), 80)}") is not present (or not unique) in ${path} before ${sha.slice(0, 10)} — that commit genuinely authored or disambiguated it`
-  const ranges = await blameFile(deps, repo, parent, path)
+  const ranges = await blameFile(deps, repo, parent, path, [at])
   const range = ranges?.find((g) => g.startingLine <= at && at <= g.endingLine)
   if (!range) return `blame before ${sha.slice(0, 10)} unavailable for ${path}`
   ctx.seenShas.add(range.commit.oid)

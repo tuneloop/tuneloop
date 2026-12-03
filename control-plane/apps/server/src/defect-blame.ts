@@ -15,8 +15,10 @@
  *     its contiguous first-parent commits. Old-side line numbers then align
  *     1:1 with a blame of `preFixSha`.
  *   - Blame is GitHub's GraphQL blame (git blame under the hood — follows
- *     renames), one query per touched file, with each range's commit carrying
- *     its associated PRs.
+ *     renames), one query per touched file, then one for the associated PRs
+ *     of the commits that own the fix's lines (enterprise asked for every
+ *     range's PRs in the blame, past GitHub's limit on a large file). A file
+ *     GitHub fails to blame is left out, its removed lines voting for no one.
  *   - Commit → PR: earliest-merged associated PR in the same repo that merged
  *     before the fix — the innermost PR of a stack (a commit reachable from a
  *     stacked child and its parent PR lists both; the child is where the code
@@ -100,10 +102,15 @@ export interface BlameEvidence {
   lines: BlamedLine[]
   /** Aggregated candidates, most removed lines first. viaRefactor lines don't vote. */
   targets: BlameTarget[]
-  /** Meaningful removed lines that received a blame, viaRefactor ones included (the gate's denominator). */
+  /**
+   * The gate's denominator: meaningful removed lines that received a blame, viaRefactor ones included, and those of
+   * `unblamedPaths`, which vote for no one.
+   */
   removedTotal: number
   /** Paths skipped as noise or unblameable, for honest logging/rendering. */
   skipped: string[]
+  /** Paths GitHub failed to blame (also in `skipped`): left out, as the trace records. */
+  unblamedPaths: string[]
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +415,11 @@ export function renderTarget(t: BlameTarget): string {
 // GitHub plumbing (thin, all failures degrade)
 // ---------------------------------------------------------------------------
 
+/**
+ * The blame alone. Enterprise's query also asked for every range's PRs, which on a large file runs past GitHub's own
+ * limit (AL-317: 907 ranges of an 8,990-line file, an error page at 11 s; 3.2 s without them). The PRs are looked up
+ * after, for the few commits that own the lines a caller wants (`PRS_QUERY`).
+ */
 const BLAME_QUERY = `
 query ($owner: String!, $name: String!, $oid: GitObjectID!, $path: String!) {
   repository(owner: $owner, name: $name) {
@@ -417,20 +429,32 @@ query ($owner: String!, $name: String!, $oid: GitObjectID!, $path: String!) {
           ranges {
             startingLine
             endingLine
-            commit {
-              oid
-              committedDate
-              messageHeadline
-              associatedPullRequests(first: 5) {
-                nodes { number title mergedAt repository { nameWithOwner } }
-              }
-            }
+            commit { oid committedDate messageHeadline }
           }
         }
       }
     }
   }
 }`
+
+/** The most commits one PR lookup asks about. */
+const PRS_PER_QUERY = 25
+
+/** Each of `count` commits' associated PRs, one aliased field per commit: `c0`, `c1`, …. */
+function prsQuery(count: number): string {
+  const ids = Array.from({ length: count }, (_, i) => `c${i}`)
+  return `
+query ($owner: String!, $name: String!, ${ids.map((c) => `$${c}: GitObjectID!`).join(', ')}) {
+  repository(owner: $owner, name: $name) {
+${ids
+  .map(
+    (c) =>
+      `    ${c}: object(oid: $${c}) { ... on Commit { associatedPullRequests(first: 5) { nodes { number title mergedAt repository { nameWithOwner } } } } }`,
+  )
+  .join('\n')}
+  }
+}`
+}
 
 interface BlameRange {
   startingLine: number
@@ -443,22 +467,52 @@ interface BlameRange {
   }
 }
 
+/** Each commit's associated PRs, by sha, batched. A GitHub error throws, as the blame's does. */
+async function associatedPrs(
+  deps: BlameDeps,
+  repo: { repoOwner: string; repoName: string },
+  shas: string[],
+): Promise<Map<string, AssociatedPrNode[]>> {
+  const out = new Map<string, AssociatedPrNode[]>()
+  for (let i = 0; i < shas.length; i += PRS_PER_QUERY) {
+    const batch = shas.slice(i, i + PRS_PER_QUERY)
+    const vars: Record<string, unknown> = { owner: repo.repoOwner, name: repo.repoName }
+    batch.forEach((sha, j) => (vars[`c${j}`] = sha))
+    const data = await deps.github.graphql<{
+      repository?: Record<string, { associatedPullRequests?: { nodes?: AssociatedPrNode[] | null } | null } | null>
+    }>(prsQuery(batch.length), vars)
+    batch.forEach((sha, j) => out.set(sha, data.repository?.[`c${j}`]?.associatedPullRequests?.nodes ?? []))
+  }
+  return out
+}
+
 /**
- * Blame one file at one commit → ranges; null when GitHub has no blame for it.
- * A GitHub error throws: enterprise read it as "no evidence from this file",
- * which left the files that answered to decide the gate. Here the trace
- * records the fix unblamed and tries it again (defect-loop.ts).
+ * Blame one file at one commit → the ranges that own `lines`, each commit with
+ * its associated PRs; null when GitHub has no blame for it. A range owning none
+ * of `lines` is left out rather than returned without PRs, which would read as
+ * a commit no PR carried.
+ *
+ * A GitHub error throws. `buildBlameEvidence` leaves that file out of the
+ * evidence; the agent's tools report it.
  */
 export async function blameFile(
   deps: BlameDeps,
   repo: { repoOwner: string; repoName: string },
   sha: string,
   path: string,
+  lines: number[],
 ): Promise<BlameRange[] | null> {
   const data = await deps.github.graphql<{
     repository?: { object?: { blame?: { ranges?: BlameRange[] } } | null } | null
   }>(BLAME_QUERY, { owner: repo.repoOwner, name: repo.repoName, oid: sha, path })
-  return data.repository?.object?.blame?.ranges ?? null
+  const ranges = data.repository?.object?.blame?.ranges
+  if (!ranges) return null
+  const owning = ranges.filter((g) => lines.some((n) => g.startingLine <= n && n <= g.endingLine))
+  const prs = await associatedPrs(deps, repo, [...new Set(owning.map((g) => g.commit.oid))])
+  return owning.map((g) => ({
+    ...g,
+    commit: { ...g.commit, associatedPullRequests: { nodes: prs.get(g.commit.oid) ?? [] } },
+  }))
 }
 
 export interface CommitDetails {
@@ -628,6 +682,7 @@ const MAX_UNMASK_PAIRS = 8
  * authorship check on the top target (re-blame past refactors, bounded) →
  * aggregation. Null when the repo/PR state can't support it (no merge
  * commit, nothing blameable) — the caller records the fix 'untraced'.
+ * Throws when GitHub fails anywhere but one file's blame, or every file's.
  */
 export async function buildBlameEvidence(deps: BlameDeps, fix: FixCoord): Promise<BlameEvidence | null> {
   const repo = { repoOwner: fix.repoOwner, repoName: fix.repoName }
@@ -650,8 +705,30 @@ export async function buildBlameEvidence(deps: BlameDeps, fix: FixCoord): Promis
   if (!capped.length) return null
 
   const lines: BlamedLine[] = []
+  const unblamedPaths: string[] = []
+  let unblamedRemoved = 0
+  let failure: Error | null = null
   for (const { f, rows } of capped) {
-    const ranges = await blameFile(deps, repo, preFixSha, f.oldPath)
+    let ranges: BlameRange[] | null
+    try {
+      ranges = await blameFile(
+        deps,
+        repo,
+        preFixSha,
+        f.oldPath,
+        rows.map((r) => r.oldLine),
+      )
+    } catch (err) {
+      // GitHub won't blame some files at all, its largest (AL-317), so one that fails is left out rather than
+      // failing the fix. Its removed lines still count in the share, for no one: a file GitHub didn't answer can
+      // stop a link, never make one. Enterprise dropped them from the share too, so the files that answered decided.
+      failure = err as Error
+      deps.log.warn(`defect-blame: ${f.oldPath} at ${preFixSha.slice(0, 7)} left out (${failure.message})`)
+      unblamedPaths.push(f.oldPath)
+      skipped.push(f.oldPath)
+      unblamedRemoved += rows.filter((r) => r.kind === 'removed').length
+      continue
+    }
     if (!ranges) {
       skipped.push(f.oldPath)
       continue
@@ -671,6 +748,8 @@ export async function buildBlameEvidence(deps: BlameDeps, fix: FixCoord): Promis
       })
     }
   }
+  // Nothing blamed because GitHub failed is a failed blame, for the trace to try again, not a fix with nothing to blame.
+  if (!lines.length && failure) throw failure
   if (!lines.length) return null
 
   await unmaskTopTarget(deps, repo, fix, lines)
@@ -678,8 +757,8 @@ export async function buildBlameEvidence(deps: BlameDeps, fix: FixCoord): Promis
   const targets = aggregateTargets(lines)
   // Lines the unmask walk couldn't see past vote for no one but stay in the share, so unknown authorship lowers
   // concentration rather than inflating it. Enterprise left them out: 3 known lines of 10 read as 100%.
-  const removedTotal = lines.filter((l) => l.kind === 'removed').length
-  return { mergeSha, preFixSha, files: capped.map((x) => x.f), lines, targets, removedTotal, skipped }
+  const removedTotal = lines.filter((l) => l.kind === 'removed').length + unblamedRemoved
+  return { mergeSha, preFixSha, files: capped.map((x) => x.f), lines, targets, removedTotal, skipped, unblamedPaths }
 }
 
 /**
@@ -741,9 +820,10 @@ async function unmaskTopTarget(
       const [sha, path] = pairKey.split('\n') as [string, string]
       const parent = (await commitOf(sha))?.parents[0]
       const body = parent ? await fetchFileAt(deps, repo, parent, path) : null
-      const ranges = parent && body ? await blameFile(deps, repo, parent, path) : null
-      for (const l of ls) {
-        const at = body ? locateLine(body, l.text) : null
+      const located = ls.map((l) => ({ l, at: body ? locateLine(body, l.text) : null }))
+      const wanted = located.flatMap((x) => (x.at != null ? [x.at] : []))
+      const ranges = parent && wanted.length ? await blameFile(deps, repo, parent, path, wanted) : null
+      for (const { l, at } of located) {
         const range = at != null && ranges ? ranges.find((g) => g.startingLine <= at && at <= g.endingLine) : null
         if (!range) {
           l.viaRefactor = true

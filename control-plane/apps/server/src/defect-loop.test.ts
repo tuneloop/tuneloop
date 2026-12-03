@@ -91,12 +91,23 @@ const trackingOn = (orgId: string, sinceDaysAgo = 0) =>
     [orgId, daysAgo(sinceDaysAgo)],
   )
 
-/** A row as an earlier trace left it, last written two days ago. */
-const row = (orgId: string, key: string, status: string, resolver: string | null, closedDaysAgo: number) =>
+/**
+ * A row as an earlier trace left it, last written two days ago; first traced when its bug closed, unless
+ * `tracedDaysAgo` says otherwise (a new organization's first sweep traces bugs closed up to 30 days before).
+ */
+const row = (
+  orgId: string,
+  key: string,
+  status: string,
+  resolver: string | null,
+  closedDaysAgo: number,
+  o: { tracedDaysAgo?: number; unblamed?: string[] } = {},
+) =>
   t.db.run(
-    `INSERT INTO defects (org_id, ticket_key, status, origin_resolver, ticket_closed_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, now() - interval '2 days')`,
-    [orgId, key, status, resolver, daysAgo(closedDaysAgo)],
+    `INSERT INTO defects (org_id, ticket_key, status, origin_resolver, ticket_closed_at, created_at, updated_at,
+                          unblamed_paths)
+     VALUES ($1, $2, $3, $4, $5, $6, now() - interval '2 days', $7)`,
+    [orgId, key, status, resolver, daysAgo(closedDaysAgo), daysAgo(o.tracedDaysAgo ?? closedDaysAgo), o.unblamed ?? []],
   )
 
 describe('the defect sweep', () => {
@@ -288,12 +299,46 @@ describe('the defect sweep', () => {
     expect(await getDefect(t.db, w.orgId, 'AL-4')).toMatchObject({ status: 'untraced', fixNumber: 12 })
   })
 
-  it('leaves an unlinked or unblamed row alone once its ticket closed more than 14 days ago', async () => {
+  it('leaves an unlinked or unblamed row alone once its bug closed, and it was first traced, over 14 days ago', async () => {
     const w = await world([])
     await row(w.orgId, 'AL-5', 'unlinked', null, 20)
     await row(w.orgId, 'AL-6', 'untraced', 'no-blame', 20)
     await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
     expect(await queued(w.orgId)).toEqual([])
+  })
+
+  it('traces again a fix GitHub failed to blame, however long ago its bug closed, for two weeks', async () => {
+    const w = await world([])
+    // The first sweep traced bugs closed weeks before; GitHub failed their blames, wholly or in part.
+    await row(w.orgId, 'AL-50', 'untraced', 'blame-failed', 25, { tracedDaysAgo: 3 })
+    await row(w.orgId, 'AL-51', 'untraced', 'none', 25, { tracedDaysAgo: 3, unblamed: ['src/app.rs'] })
+    await row(w.orgId, 'AL-52', 'linked', 'gate', 25, { tracedDaysAgo: 3, unblamed: ['src/app.rs'] })
+    // Blamed from every file: nothing to try again.
+    await row(w.orgId, 'AL-53', 'untraced', 'none', 25, { tracedDaysAgo: 3 })
+    // First traced more than two weeks ago: left as it is.
+    await row(w.orgId, 'AL-54', 'untraced', 'blame-failed', 25, { tracedDaysAgo: 20 })
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
+    expect(await queued(w.orgId)).toEqual(['AL-50', 'AL-51', 'AL-52'])
+  })
+
+  it('brings back the dead queue row of a failed blame a day after its last try', async () => {
+    const w = await world([])
+    await row(w.orgId, 'AL-55', 'untraced', 'blame-failed', 3)
+    await row(w.orgId, 'AL-56', 'untraced', 'blame-failed', 3)
+    await t.db.run(
+      `INSERT INTO defect_queue (org_id, ticket_key, attempts, tried_at, error)
+       VALUES ($1, 'AL-55', 5, now() - interval '25 hours', 'x'), ($1, 'AL-56', 5, now() - interval '1 hour', 'x')`,
+      [w.orgId],
+    )
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
+    const q = await t.db.all<{ k: string; attempts: number }>(
+      `SELECT ticket_key AS k, attempts FROM defect_queue WHERE org_id = $1 ORDER BY 1`,
+      [w.orgId],
+    )
+    expect(q).toEqual([
+      { k: 'AL-55', attempts: 0 },
+      { k: 'AL-56', attempts: 5 },
+    ])
   })
 
   it('gives the retry to other rows while dead ones sit in the queue', async () => {

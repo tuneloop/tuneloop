@@ -156,6 +156,7 @@ describe('traceDefect', () => {
       llmVerdict: null,
       llmInsight: null,
       llmModel: null,
+      unblamedPaths: [],
     })
     expect(await traceDefect(w.deps, { key: 'AL-4' })).toBe('not_done')
     expect(await getDefect(t.db, w.deps.orgId, 'AL-4')).toBeUndefined()
@@ -321,9 +322,12 @@ describe('traceDefect', () => {
         return null
       },
       async graphql<T>(_q: string, vars: Record<string, unknown>): Promise<T> {
-        if (vars.number === 9) {
+        if (typeof vars.number === 'number') {
           return { repository: { pullRequest: { mergeCommit: { oid: 'M' }, commits: { totalCount: 1 } } } } as T
         }
+        // The PR lookup, for the one blamed commit O.
+        if (vars.c0 === 'O') return { repository: { c0: { associatedPullRequests: { nodes: assocNodes } } } } as T
+        // Any file blames to O, lines 1–4.
         return {
           repository: {
             object: {
@@ -332,12 +336,7 @@ describe('traceDefect', () => {
                   {
                     startingLine: 1,
                     endingLine: 4,
-                    commit: {
-                      oid: 'O',
-                      committedDate: '2026-07-01T00:00:00Z',
-                      messageHeadline: 'feat: counters',
-                      associatedPullRequests: { nodes: assocNodes },
-                    },
+                    commit: { oid: 'O', committedDate: '2026-07-01T00:00:00Z', messageHeadline: 'feat: counters' },
                   },
                 ],
               },
@@ -346,6 +345,29 @@ describe('traceDefect', () => {
         } as T
       },
     }
+  }
+
+  /** The fix also changed src/b.ts, the same way as src/a.ts. */
+  function withSecondFile(github: GithubApi): GithubApi {
+    const json = github.json.bind(github)
+    github.json = async <T>(path: string): Promise<T | null> => {
+      if (path !== '/repos/acme/widgets/commits/M') return json<T>(path)
+      const merge = (await json<{ files: Array<{ filename: string; patch: string }> }>(path))!
+      return { ...merge, files: [...merge.files, { ...merge.files[0]!, filename: 'src/b.ts' }] } as T
+    }
+    return github
+  }
+
+  /** GitHub fails to blame `paths` (every file, when none are named), as it does its largest files (AL-317). */
+  function failBlame(github: GithubApi, ...paths: string[]): GithubApi {
+    const answered = github.graphql.bind(github)
+    github.graphql = async <T>(q: string, vars: Record<string, unknown>): Promise<T> => {
+      if (typeof vars.path === 'string' && (!paths.length || paths.includes(vars.path))) {
+        throw new Error('GitHub GraphQL: The operation was aborted due to timeout')
+      }
+      return answered<T>(q, vars)
+    }
+    return github
   }
 
   it('blame ladder: a gated PR origin links as traced, sessions joined on its OWN net-added rows', async () => {
@@ -456,6 +478,78 @@ describe('traceDefect', () => {
       originNumber: null,
       originCandidates: [],
     })
+  })
+
+  // ---- GitHub failing the blame (AL-317) ---------------------------------------
+
+  it('GitHub blaming none of the files fails the trace, recorded as blame-failed rather than nothing to blame', async () => {
+    const w = await gatedWorld('AL-180')
+    w.deps.github = failBlame(blameGithub(ASSOC_2))
+    await expect(traceDefect(w.deps, { key: 'AL-180' })).rejects.toThrow('timeout')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-180')).toMatchObject({
+      status: 'untraced',
+      originResolver: 'blame-failed',
+      fixNumber: 9,
+      originNumber: null,
+    })
+  })
+
+  it('a blame GitHub fails keeps the link already blamed for the same fix', async () => {
+    const w = await gatedWorld('AL-181')
+    w.deps.github = blameGithub(ASSOC_2)
+    expect(await traceDefect(w.deps, { key: 'AL-181' })).toBe('linked')
+    const linked = await getDefect(t.db, w.deps.orgId, 'AL-181')
+
+    w.deps.github = failBlame(blameGithub(ASSOC_2))
+    await expect(traceDefect(w.deps, { key: 'AL-181', force: true })).rejects.toThrow('timeout')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-181')).toEqual(linked)
+  })
+
+  it("a new fix whose blame GitHub fails doesn't keep the old fix's link", async () => {
+    const w = await gatedWorld('AL-182')
+    w.deps.github = blameGithub(ASSOC_2)
+    expect(await traceDefect(w.deps, { key: 'AL-182' })).toBe('linked')
+
+    // A later PR carrying the key is now the fix; GitHub fails its blame.
+    await w.pr(10, '2026-07-24T12:00:00.000Z', { headRef: 'fix/AL-182-again', title: 'fix the counter again' })
+    w.deps.github = failBlame(blameGithub(ASSOC_2))
+    await expect(traceDefect(w.deps, { key: 'AL-182', force: true })).rejects.toThrow('timeout')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-182')).toMatchObject({
+      status: 'untraced',
+      originResolver: 'blame-failed',
+      fixNumber: 10,
+      originNumber: null,
+    })
+  })
+
+  it("leaves out a file GitHub won't blame, its removed lines counted for no one, and records it", async () => {
+    const w = await gatedWorld('AL-183')
+    // a.ts alone would clear the gate (3 of 3); with b.ts's three unknown, 3 of 6 doesn't.
+    w.deps.github = failBlame(withSecondFile(blameGithub(ASSOC_2)), 'src/b.ts')
+    expect(await traceDefect(w.deps, { key: 'AL-183' })).toBe('untraced')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-183')).toMatchObject({
+      status: 'untraced',
+      originResolver: 'none',
+      fixNumber: 9,
+      unblamedPaths: ['src/b.ts'],
+    })
+
+    // Once GitHub answers, the row is complete again.
+    w.deps.github = withSecondFile(blameGithub(ASSOC_2))
+    expect(await traceDefect(w.deps, { key: 'AL-183', force: true })).toBe('linked')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-183')).toMatchObject({ tracedLines: 6, unblamedPaths: [] })
+  })
+
+  it('a row blamed from every file is not replaced by one GitHub blamed only in part', async () => {
+    const w = await gatedWorld('AL-184')
+    w.deps.github = withSecondFile(blameGithub(ASSOC_2))
+    expect(await traceDefect(w.deps, { key: 'AL-184' })).toBe('linked')
+    const complete = await getDefect(t.db, w.deps.orgId, 'AL-184')
+    expect(complete).toMatchObject({ originNumber: 2, tracedLines: 6, unblamedPaths: [] })
+
+    w.deps.github = failBlame(withSecondFile(blameGithub(ASSOC_2)), 'src/b.ts')
+    await expect(traceDefect(w.deps, { key: 'AL-184', force: true })).rejects.toThrow('src/b.ts')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-184')).toEqual(complete)
   })
 
   /** A model answering each call with the next of `answers`; an Error is thrown. */
