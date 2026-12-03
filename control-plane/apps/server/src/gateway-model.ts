@@ -65,6 +65,8 @@ export interface ToolRequest {
   maxTokens?: number
   /** Send the system prompt as a cacheable block, for a caller that repeats it. */
   cacheSystem?: boolean
+  /** This request's effort, over the model's own (medium by default). */
+  effort?: GatewayModelOptions['effort']
 }
 
 /** The call the model made: a name it may not have been offered, and its input unchecked. */
@@ -221,7 +223,7 @@ export function gatewayModel(o: GatewayModelOptions): AnalysisModel {
         ...request(req),
         tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.schema })),
         tool_choice: { type: 'auto', disable_parallel_tool_use: true },
-        output_config: { effort: o.effort ?? 'medium' },
+        output_config: { effort: req.effort ?? o.effort ?? 'medium' },
       }
       const names = req.tools.map((t) => t.name).join(', ')
       return called(

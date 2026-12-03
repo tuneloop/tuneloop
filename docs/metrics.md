@@ -293,7 +293,8 @@ look anything up (AL-314).
   it picks one action (read a PR, read a commit, read more of a file with
   its blame, blame a line past the commit that last touched it) or
   finishes; at most 8 actions, and the turn after the last offers only
-  finish. Its finish links only at high confidence,
+  finish. It asks at high effort (the veto at medium): at medium it often
+  finished without opening what it named. Its finish links only at high confidence,
   and code checks it: a PR it saw this run that merged into this repo
   before the fix and isn't the fix; or a commit it saw, before the fix, in
   the code the fix was applied to, and carried by no merged PR. Such a link

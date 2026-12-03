@@ -328,6 +328,9 @@ export async function investigateOrigin(deps: AgentDeps, input: AgentInput): Pro
       // blocks + insight; a tighter budget truncates it into an unparseable {}.
       maxTokens: 5000,
       cacheSystem: true,
+      // At medium the model often finished at high confidence without opening what it named, and said so; at high
+      // it looked first. A bug is traced once, so the extra thinking is cheap.
+      effort: 'high',
     })
     const tool = toolNamed(call.name)
     const act = { ...call.input, action: tool ?? call.name } as Action

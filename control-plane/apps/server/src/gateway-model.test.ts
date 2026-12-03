@@ -122,7 +122,15 @@ describe('gatewayModel', () => {
       ],
       tool_choice: { type: 'auto', disable_parallel_tool_use: true },
       messages: [{ role: 'user', content: 'the bug' }],
+      output_config: { effort: 'medium' },
     })
+  })
+
+  it("asks at the request's own effort when it names one", async () => {
+    const call = { content: [{ type: 'tool_use', name: 'finish', input: {} }], stop_reason: 'tool_use' }
+    const { sent, fetchImpl } = gateway([{ status: 200, body: call }])
+    await model(fetchImpl).chooseTool({ ...tools, effort: 'high' })
+    expect(sent[0]!.body.output_config).toEqual({ effort: 'high' })
   })
 
   it('a reply calling no tool is asked again with a correction listing the tools, and twice is a ModelError', async () => {

@@ -16,25 +16,28 @@ const FIX = { repoOwner: 'acme', repoName: 'widgets', number: 99, mergedAt: '202
 
 /**
  * A model that replays a scripted list of tool calls, the last one forever: each `{ action, ...input }` is a call to
- * the tool named `action`. It records each turn's prompt and the tools that turn offered.
+ * the tool named `action`. It records each turn's prompt, the tools that turn offered and the effort it asked at.
  */
 function scriptedLlm(
   actions: Array<Record<string, unknown>>,
-): AnalysisModel & { calls: string[]; offered: string[][] } {
+): AnalysisModel & { calls: string[]; offered: string[][]; efforts: Array<string | undefined> } {
   let i = 0
   const calls: string[] = []
   const offered: string[][] = []
+  const efforts: Array<string | undefined> = []
   return {
     provider: 'fake',
     model: 'fake',
     calls,
     offered,
+    efforts,
     async completeStructured() {
       throw new Error('the agent asks with chooseTool')
     },
-    async chooseTool({ user, tools }) {
+    async chooseTool({ user, tools, effort }) {
       calls.push(user)
       offered.push(tools.map((t) => t.name))
+      efforts.push(effort)
       const { action, ...input } = actions[Math.min(i, actions.length - 1)]!
       i++
       return {
@@ -320,6 +323,8 @@ describe('investigateOrigin — the loop', () => {
     expect(llm.offered[0]).toEqual(['get_pr', 'get_commit', 'expand_context', 'blame_before', 'finish'])
     expect(llm.offered.slice(1, MAX_AGENT_STEPS).every((o) => o.length === 5)).toBe(true)
     expect(llm.offered[MAX_AGENT_STEPS]).toEqual(['finish'])
+    // Every turn at high effort: at the default the model linked without opening what it named.
+    expect(llm.efforts).toEqual(Array(MAX_AGENT_STEPS + 1).fill('high'))
   })
 
   it("a call to a tool it wasn't offered costs a step and names the tools, not a crash", async () => {
