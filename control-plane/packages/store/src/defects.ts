@@ -112,6 +112,8 @@ export interface DefectRow {
   llmModel: string | null
   /** Files of the fix GitHub failed to blame, left out of the evidence; the sweep traces such a row again. */
   unblamedPaths: string[]
+  /** The trace had the analysis model, and it gave no answer the trace needed. False with blame alone. */
+  llmFailed: boolean
   createdAt: string
   updatedAt: string
 }
@@ -159,6 +161,7 @@ const COLUMNS: Array<[keyof DefectInput, string]> = [
   ['llmInsight', 'llm_insight'],
   ['llmModel', 'llm_model'],
   ['unblamedPaths', 'unblamed_paths'],
+  ['llmFailed', 'llm_failed'],
 ]
 
 const JSON_FIELDS = new Set<keyof DefectInput>(['originCandidates', 'llmVerdict', 'llmInsight'])
@@ -189,6 +192,7 @@ export function hydrateDefect<T extends Record<string, unknown>>(raw: T): T & De
   out.originCandidates = (out.originCandidates as OriginCandidate[] | null) ?? []
   out.unblamedPaths = (out.unblamedPaths as string[] | null) ?? []
   out.aiIntroduced = Boolean(out.aiIntroduced)
+  out.llmFailed = Boolean(out.llmFailed)
   return out as T & DefectRow
 }
 

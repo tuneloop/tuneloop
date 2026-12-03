@@ -1,0 +1,14 @@
+-- Whether the defect trace had the organization's analysis model and it gave
+-- no answer the trace needed (a failed call, a reply with no verdict, a
+-- dispute whose agent failed): `llm_model` is null either way, and this tells
+-- a failed model step from a trace with blame alone (docs/metrics.md §6).
+--
+-- While defect origin tracking is on, the sweep traces again any row blame
+-- alone traced, whenever it was written: one a pass wrote after the switch
+-- went on, having begun while it was off, included (AL-315). A row whose
+-- model failed is asked again daily for two weeks after its close, and once
+-- more when the switch is next turned on.
+--
+-- Rows written before this column read as traced with blame alone, so the
+-- sweep asks the model about each of them once.
+alter table defects add column if not exists llm_failed boolean not null default false;

@@ -226,6 +226,7 @@ describe('defect store', () => {
       llmInsight: { category: 'logic', rootCause: 'double increment', preventability: 'unit test on the counter' },
       llmModel: 'anthropic/claude-sonnet-5-5',
       unblamedPaths: [],
+      llmFailed: false,
     }
     await upsertDefect(t.db, o, input)
     // Replays converge: a second write with a changed status wins whole.

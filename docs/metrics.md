@@ -250,7 +250,11 @@ A sweep, a queue and a trace, in the control plane:
     never over a row already blamed for the same fix.
 - **The trace** (`defect-trace.ts`), per bug:
   - its fix PR: its key in a merged PR's branch or title, then a session
-    that worked on both, then a PR the ticket's text names as the fix;
+    that worked on both, then a PR the ticket's text names as the fix. Of
+    those, the last merged by the ticket's close, else the first within an
+    hour after it (a ticket is often closed a moment before its merge).
+    A PR merged later is a follow-up naming a closed ticket (tests, docs),
+    never its fix; enterprise took the newest merge, follow-ups included;
   - the fix's landed diff, blamed through GitHub's GraphQL at the commit
     before it, each blamed commit resolved to the innermost PR that carried
     it, past reformatting commits (`defect-blame.ts`). The PRs are asked for
@@ -279,9 +283,14 @@ A sweep, a queue and a trace, in the control plane:
 Enterprise's veto and investigation agent (`defect-trace.ts`,
 `defect-agent.ts`), ported as they are, asking the model picked for them
 through the gateway (`gateway-model.ts`, marked
-`x-tuneloop-synthetic: analysis`). One difference: a diff they read keeps
+`x-tuneloop-synthetic: analysis`). Two differences. A diff they read keeps
 the fix's files first and cuts one too long to fit, where enterprise dropped
-it, so a large origin file went missing from the diff meant to show it.
+it, so a large origin file went missing from the diff meant to show it. And
+the agent's actions are tools of their own, one call per turn, where
+enterprise made them values of one forced `next_action` tool: models that
+think refuse a forced tool, and offered it unforced they called the actions
+as tools the request never declared, so the agent could finish but never
+look anything up (AL-314).
 
 - **Off until an admin turns it on:** Settings → Analysis, "Turn on
   LLM-based defect origin tracking" (`org_analysis`'s `defects` row, gateway
@@ -298,7 +307,9 @@ it, so a large origin file went missing from the diff meant to show it.
   adds lines, or blame spread across PRs) or the veto disputed. Each turn
   it picks one action (read a PR, read a commit, read more of a file with
   its blame, blame a line past the commit that last touched it) or
-  finishes; at most 8 actions. Its finish links only at high confidence,
+  finishes; at most 8 actions, and the turn after the last offers only
+  finish. It asks at high effort (the veto at medium): at medium it often
+  finished without opening what it named. Its finish links only at high confidence,
   and code checks it: a PR it saw this run that merged into this repo
   before the fix and isn't the fix; or a commit it saw, before the fix, in
   the code the fix was applied to, and carried by no merged PR. Such a link
@@ -306,13 +317,17 @@ it, so a large origin file went missing from the diff meant to show it.
 - **Kept on the row:** the verdict and rationale (`llm_verdict`), the
   insight (category, root cause, what would have caught it,
   `llm_insight`), the model's pinpoint of the code (the culprit blocks),
-  and which model answered (`llm_model`, control-plane migration 021).
+  and which model answered (`llm_model`, control-plane migration 021), or
+  that the model failed (`llm_failed`, 022).
 - **Re-traced once:** while it is on and a model can be reached, the sweep
   queues, a pass's worth at a time, the blamed bugs the model hasn't
-  answered for: those traced before it was turned on, once; and those whose
-  model call failed, whose veto came back with no verdict, or whose veto
-  disputed and agent failed, daily for two weeks after the close. A model
-  that fails leaves the gate's answer.
+  answered for: those traced with blame alone, once, whenever traced; and
+  those whose model call failed, whose veto came back with no verdict, or
+  whose veto disputed and agent failed, daily for two weeks after the
+  close, and once more when it is next turned on. A model that fails leaves
+  the gate's answer. Blame alone is read from the row, not from its time
+  against the switch's: a pass that began while the switch was off traces
+  without the model, and writes after it went on (AL-315).
 - **Cost:** one call for a bug the gate settles, up to nine for one it
   doesn't, on the Defect tracking key's Usage.
 ### The page

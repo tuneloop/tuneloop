@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyBaseLogger } from 'fastify'
 import type { MasterKey } from '@tuneloop/cp-config'
-import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
+import type { AnalysisModel } from './gateway-model'
 import { getDefect } from '@tuneloop/cp-store/defects'
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
@@ -81,7 +81,7 @@ const dueAgain = (orgId: string) =>
 const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString()
 
 /** The organization's model; these sweeps have no GitHub token, so it is never called. */
-const MODEL = { provider: 'gateway', model: 'bedrock/claude-sonnet-5' } as LlmClient
+const MODEL = { provider: 'gateway', model: 'bedrock/claude-sonnet-5' } as AnalysisModel
 
 /** Defect origin tracking turned on `sinceDaysAgo` days ago. */
 const trackingOn = (orgId: string, sinceDaysAgo = 0) =>
@@ -109,6 +109,10 @@ const row = (
      VALUES ($1, $2, $3, $4, $5, $6, now() - interval '2 days', $7)`,
     [orgId, key, status, resolver, daysAgo(closedDaysAgo), daysAgo(o.tracedDaysAgo ?? closedDaysAgo), o.unblamed ?? []],
   )
+
+/** Mark a row as traced with the model, which gave no answer. */
+const failed = (orgId: string, key: string) =>
+  t.db.run(`UPDATE defects SET llm_failed = true WHERE org_id = $1 AND ticket_key = $2`, [orgId, key])
 
 describe('the defect sweep', () => {
   it('reads 30 days of closed bugs first, then what changed since the last sweep', () => {
@@ -189,6 +193,8 @@ describe('the defect sweep', () => {
     // Closed 20 days ago, past the untraced rows' retry, so only the re-trace can queue them.
     await row(w.orgId, 'AL-30', 'linked', 'gate', 20)
     await row(w.orgId, 'AL-31', 'untraced', 'none', 20)
+    // Its model failed while the switch was on before: turning it on again asks once more.
+    await failed(w.orgId, 'AL-31')
     await row(w.orgId, 'AL-32', 'untraced', 'none', 20)
     await t.db.run(
       `UPDATE defects SET llm_model = 'bedrock/claude-sonnet-5' WHERE org_id = $1 AND ticket_key = 'AL-32'`,
@@ -268,12 +274,28 @@ describe('the defect sweep', () => {
     await trackingOn(w.orgId, 30)
     await row(w.orgId, 'AL-41', 'linked', 'gate', 3)
     await row(w.orgId, 'AL-42', 'linked', 'gate', 20)
+    await failed(w.orgId, 'AL-41')
+    await failed(w.orgId, 'AL-42')
     await sweepDefectsDue(t.db, KEY, log, {
       jiraFor: async () => w.jira,
       githubFor: async () => null,
       modelFor: async () => MODEL,
     })
     expect(await queued(w.orgId)).toEqual(['AL-41'])
+  })
+
+  it('traces again for the model what blame alone traced after the switch went on', async () => {
+    const w = await world([])
+    // A pass that began while the switch was off reads no model, and writes its rows after `since`.
+    await trackingOn(w.orgId, 3)
+    await row(w.orgId, 'AL-43', 'linked', 'gate', 20)
+    await row(w.orgId, 'AL-44', 'untraced', 'none', 20)
+    await sweepDefectsDue(t.db, KEY, log, {
+      jiraFor: async () => w.jira,
+      githubFor: async () => null,
+      modelFor: async () => MODEL,
+    })
+    expect(await queued(w.orgId)).toEqual(['AL-43', 'AL-44'])
   })
 
   it('traces an unlinked bug again a day later, so a fix PR polled after the trace still links', async () => {
