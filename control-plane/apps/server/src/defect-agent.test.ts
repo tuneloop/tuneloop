@@ -349,4 +349,14 @@ describe('clipDiffPreferring', () => {
     expect(out).toContain('omitted for length')
     expect(out).not.toContain('other.ts\n+x')
   })
+
+  it("clips a preferred section too long for the budget rather than dropping the fix's file", () => {
+    const big = 'diff --git a/src/a.ts b/src/a.ts\n' + '+const bad = old()\n'.repeat(50)
+    const diff = [big, 'diff --git a/other.ts b/other.ts\n+x'].join('')
+    const out = clipDiffPreferring(diff, new Set(['src/a.ts']), 200)
+    expect(out).toContain('diff --git a/src/a.ts')
+    expect(out).toContain('+const bad = old()')
+    expect(out).not.toContain('other.ts')
+    expect(out.length).toBeLessThan(300)
+  })
 })

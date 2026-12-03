@@ -611,6 +611,68 @@ describe('buildBlameEvidence', () => {
     expect(concentrationGate(evidence.targets, evidence.removedTotal)).toBeNull()
   })
 
+  it('counts lines it could not see past in the share, so three known lines of ten do not decide', async () => {
+    const as = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7']
+    const bs = ['b1', 'b2', 'b3']
+    const fixPatch = [
+      '@@ -1,11 +1,2 @@',
+      ' const keep = 1',
+      ...[...as, ...bs].map((n) => `-const ${n} = old()`),
+      '+const good = fixed()',
+    ].join('\n')
+    const range = (oid: string, startingLine: number, endingLine: number, prs: unknown[]) => ({
+      startingLine,
+      endingLine,
+      commit: { oid, committedDate: '2026-07-20T00:00:00Z', messageHeadline: oid, associatedPullRequests: assoc(prs) },
+    })
+    const PR42 = {
+      number: 42,
+      title: 'feat',
+      mergedAt: '2026-07-20T00:00:00Z',
+      repository: { nameWithOwner: 'acme/widgets' },
+    }
+    // F reformatted seven of the lines, and its parent can't be read; O, in #42, wrote the other three.
+    const github = fakeGithub({
+      pulls: { 99: { mergeCommit: 'M' } },
+      json: {
+        '/repos/acme/widgets/commits/M': {
+          sha: 'M',
+          parents: [{ sha: 'P' }],
+          commit: { message: 'fix' },
+          files: [{ filename: 'src/a.ts', patch: fixPatch }],
+        },
+        '/repos/acme/widgets/commits/F': {
+          sha: 'F',
+          parents: [{ sha: 'G' }],
+          commit: { message: 'chore: format' },
+          files: [
+            {
+              filename: 'src/a.ts',
+              patch:
+                '@@ -1,7 +1,7 @@\n' +
+                as.map((n) => `-const ${n}  =  old()`).join('\n') +
+                '\n' +
+                as.map((n) => `+const ${n} = old()`).join('\n'),
+            },
+          ],
+        },
+        '/repos/acme/widgets/commits/O': {
+          sha: 'O',
+          parents: [{ sha: 'H' }],
+          commit: { message: 'feat' },
+          files: [
+            { filename: 'src/a.ts', patch: '@@ -8,0 +9,3 @@\n' + bs.map((n) => `+const ${n} = old()`).join('\n') },
+          ],
+        },
+      },
+      blame: { 'P:src/a.ts': [range('F', 1, 8, []), range('O', 9, 11, [PR42])] },
+    })
+    const evidence = (await buildBlameEvidence({ github, log: silentLog }, FIX))!
+    expect(evidence.targets[0]!.pr).toMatchObject({ number: 42 })
+    expect(evidence.removedTotal).toBe(10)
+    expect(concentrationGate(evidence.targets, evidence.removedTotal)).toBeNull()
+  })
+
   it('fails on a GitHub error, so the trace tries again, rather than deciding on the files that answered', async () => {
     const refusing: GithubApi = {
       json: async () => null,

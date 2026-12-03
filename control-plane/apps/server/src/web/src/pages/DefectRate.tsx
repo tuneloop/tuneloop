@@ -77,8 +77,9 @@ export function DefectPanels({
       <PrsPanel data={data} win={win} />
       <p className="text-[12px] text-muted-fg">
         A defect is a Jira Bug closed as done. Its origin is the PR whose lines the fix removed, found by blaming the
-        fix; it counts when one PR wrote at least 60% of those lines. The rate is over every merged PR in a repository
-        the GitHub App reaches. Bugs are read from Jira every 10 minutes.
+        fix; it counts when one PR wrote at least 60% of those lines. With LLM-based defect origin tracking on, the
+        model can overrule that PR, and can find an origin blame couldn't (marked "inferred"). The rate is over every
+        merged PR in a repository the GitHub App reaches. Bugs are read from Jira every 10 minutes.
       </p>
     </>
   )
@@ -224,7 +225,7 @@ function BugsPanel({ data, win, team }: { data: DefectRateMetric; win: MetricWin
       <CardBody className="flex flex-col gap-2">
         {!bugs.length ? (
           <p className="py-4 text-center text-sm italic text-muted-fg">
-            No closed bugs in this window. Bugs are read from Jira every 10 minutes, the first time going back 90 days.
+            No closed bugs in this window. Bugs are read from Jira every 10 minutes, the first time going back 30 days.
           </p>
         ) : (
           <div className="flex flex-col">

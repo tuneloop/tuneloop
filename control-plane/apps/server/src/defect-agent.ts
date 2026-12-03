@@ -501,7 +501,12 @@ async function toolBlameBefore(
   return `before ${sha.slice(0, 10)}, ${path}:${at} ("${clip(text.trim(), 80)}") was owned by ${who} (${(range.commit.committedDate ?? '').slice(0, 10)})`
 }
 
-/** Keep diff sections touching `prefer` paths first, then the rest, clipped. */
+/**
+ * Keep diff sections touching `prefer` paths first, then the rest, clipped. A
+ * preferred section too long for what's left is cut to fit rather than dropped
+ * (enterprise dropped it, so a large origin file went missing from the very
+ * diff meant to show it).
+ */
 export function clipDiffPreferring(diff: string, prefer: Set<string>, maxChars: number): string {
   const sections = diff.split(/^(?=diff --git )/m)
   const scored = sections.map((s) => {
@@ -512,9 +517,10 @@ export function clipDiffPreferring(diff: string, prefer: Set<string>, maxChars: 
   scored.sort((a, b) => Number(b.hit) - Number(a.hit))
   let out = ''
   let dropped = 0
-  for (const { s } of scored) {
+  for (const { s, hit } of scored) {
     if (out.length + s.length > maxChars) {
-      dropped++
+      if (hit && maxChars - out.length >= 200) out += `${s.slice(0, maxChars - out.length)}\n…[clipped]\n`
+      else dropped++
       continue
     }
     out += s

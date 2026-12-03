@@ -180,13 +180,14 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
   const github = deps.github!
   let veto: Veto | null = null
   let agent: AgentOutcome | null = null
-  // Whether the model answered at all: a row it never did is traced again, once it does.
+  // Whether the model gave the last answer this trace needed: a veto's verdict that stands, or the agent's finish.
+  // A row it didn't (a failed call, a reply with no verdict, a dispute whose agent failed) is traced again.
   let asked = false
   if (gate && llm) {
     try {
       const dossier = await originDossier(deps, fix, gate, blame)
       veto = await vetoBlamedOrigin(llm, { ticket, prose, fix, blame, gate, dossier })
-      asked = true
+      asked = veto !== null && !veto.disputes
     } catch (err) {
       // The chain stands on the gate; a failed veto costs only the dispute and the insight.
       deps.log.warn(`defect-trace ${key}: veto call failed (${(err as Error).message})`)
@@ -751,7 +752,10 @@ async function originDossier(
       }
     }
   } else if (gate.sha && deps.github) {
-    const c = await fetchCommit({ github: deps.github, log: deps.log }, fix, gate.sha)
+    const c = await fetchCommit({ github: deps.github, log: deps.log }, fix, gate.sha).catch((err: Error) => {
+      deps.log.debug(`defect-trace: origin commit fetch failed (${err.message})`)
+      return null
+    })
     if (c) {
       if (c.message) parts.push(`Message:\n${clipStr(c.message, 1000)}`)
       const patches = c.files

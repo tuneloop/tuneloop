@@ -81,8 +81,9 @@ const RETRY_UNTRACED = 5
 
 /**
  * Blamed rows the model was never asked about, while defect origin tracking is
- * on: traced before it was turned on, or with a model call that failed a day
- * or more ago. A row with no fix (unlinked) or no blame gives the model
+ * on: traced before it was turned on (once, however old), or with a model call
+ * that failed a day or more ago (daily, for two weeks after the close, as the
+ * untraced retry). A row with no fix (unlinked) or no blame gives the model
  * nothing to read. Oldest first, a pass's worth at a time, so the one-off
  * re-trace spreads over passes; keys already queued wait their turn there.
  */
@@ -91,7 +92,8 @@ async function unasked(db: DB, orgId: string, limit: number): Promise<string[]> 
     `SELECT d.ticket_key AS key FROM defects d
        JOIN org_analysis a ON a.org_id = d.org_id AND a.use = 'defects'
       WHERE d.org_id = $1 AND d.llm_model IS NULL AND d.origin_resolver IN ('gate', 'none')
-        AND (d.updated_at < a.since OR d.updated_at <= now() - interval '1 day')
+        AND (d.updated_at < a.since
+             OR (d.updated_at <= now() - interval '1 day' AND d.ticket_closed_at > now() - interval '14 days'))
         AND NOT EXISTS (SELECT 1 FROM defect_queue q WHERE q.org_id = d.org_id AND q.ticket_key = d.ticket_key)
       ORDER BY d.updated_at, d.ticket_key
       LIMIT $2`,
@@ -189,7 +191,9 @@ export async function sweepDefectsOrg(
       orgId,
       untraced.map((r) => r.key),
     )
-    await enqueueDefectTraces(db, orgId, await unasked(db, orgId, o.tracesPerPass))
+    // Only with a model to ask: without one (no gateway, a key that won't open) the re-trace would be blame again.
+    const llm = (await o.modelFor?.(orgId)) ?? null
+    if (llm) await enqueueDefectTraces(db, orgId, await unasked(db, orgId, o.tracesPerPass))
     await finishDefectSweep(db, orgId, { startedAt: claim.startedAt })
 
     // 3. The trace. Without a GitHub token every fix would be recorded unblamed, so none is traced.
@@ -204,7 +208,6 @@ export async function sweepDefectsOrg(
       return
     }
     if (!github) return
-    const llm = (await o.modelFor?.(orgId)) ?? null
     const counts: Record<string, number> = {}
     for (const k of due) {
       try {

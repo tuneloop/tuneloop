@@ -599,6 +599,43 @@ describe('traceDefect', () => {
       llmModel: null,
     })
   })
+  it('a veto with no verdict, or a dispute whose agent failed, is unmarked so the sweep asks again', async () => {
+    const w = await gatedWorld('AL-174')
+    w.deps.github = blameGithub(ASSOC_2)
+    // A reply cut short: no verdict, so the gate stands as for a failed call.
+    w.deps.llm = scriptedModel([{ rationale: 'cut sh' }])
+    expect(await traceDefect(w.deps, { key: 'AL-174' })).toBe('linked')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-174')).toMatchObject({ originResolver: 'gate', llmModel: null })
+
+    // The veto disputes and the agent that should have looked further fails.
+    w.deps.llm = scriptedModel([{ verdict: 'disputes', rationale: 'only moved', ...INSIGHT }, new Error('503')])
+    expect(await traceDefect(w.deps, { key: 'AL-174', force: true })).toBe('untraced')
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-174')).toMatchObject({ originResolver: 'none', llmModel: null })
+  })
+
+  it("a commit origin's veto still runs when GitHub fails to read the commit for its dossier", async () => {
+    const w = await world()
+    await w.ticket('AL-175')
+    await w.pr(9, '2026-07-24T00:00:00.000Z', { headRef: 'fix/AL-175-cache', title: 'fix pricing' })
+    const gh = blameGithub([]) // the blamed commit O belongs to no PR
+    let reads = 0
+    w.deps.github = {
+      ...gh,
+      // Blame reads O first; the dossier's read of it fails.
+      async json<T>(path: string): Promise<T | null> {
+        if (path === '/repos/acme/widgets/commits/O' && ++reads > 1) throw new Error('GitHub: 502')
+        return gh.json<T>(path)
+      },
+    }
+    const model = scriptedModel([{ verdict: 'confirms', rationale: 'O wrote it', ...INSIGHT }])
+    w.deps.llm = model
+    expect(await traceDefect(w.deps, { key: 'AL-175' })).toBe('linked')
+    expect(model.asked).toEqual(['origin_verdict'])
+    expect(await getDefect(t.db, w.deps.orgId, 'AL-175')).toMatchObject({
+      originKind: 'commit',
+      llmModel: 'anthropic/claude-sonnet-5-5',
+    })
+  })
 })
 
 describe('planOriginV2 (blame ladder: gate + veto + agent)', () => {

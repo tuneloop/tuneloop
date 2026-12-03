@@ -96,7 +96,8 @@ function RatePanel({ data, words, win }: { data: TimeToShipMetric; words: ShipWo
   const series = by ? data.series.map((s) => ({ ...s, label: groupLabel(by, s.key, s.label) })) : []
   const cur = data.kpi.current
   const prev = data.kpi.previous
-  const weeks = spanWeeks(data.buckets.length, data.bucket)
+  // The window's own length: the axis has one bucket more, the partial first one.
+  const weeks = win === 'all' ? 0 : Number(win) / 7
   const rate = weeks > 0 ? Math.round((cur.count / weeks) * 10) / 10 : null
   return (
     <Card>
@@ -137,14 +138,6 @@ function RatePanel({ data, words, win }: { data: TimeToShipMetric; words: ShipWo
       </CardBody>
     </Card>
   )
-}
-
-/** Weeks the axis spans, for the rate in the note (enterprise's `bucketsSpanWeeks`). */
-function spanWeeks(n: number, bucket: 'day' | 'week' | 'month'): number {
-  if (!n) return 0
-  if (bucket === 'week') return n
-  if (bucket === 'month') return n * 4.35
-  return n / 7
 }
 
 /** The median per group, fastest first (enterprise's "Ship time by dimension"). */

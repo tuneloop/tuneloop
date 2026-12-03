@@ -100,7 +100,7 @@ export interface BlameEvidence {
   lines: BlamedLine[]
   /** Aggregated candidates, most removed lines first. viaRefactor lines don't vote. */
   targets: BlameTarget[]
-  /** Meaningful removed lines that received a blame (the gate's denominator). */
+  /** Meaningful removed lines that received a blame, viaRefactor ones included (the gate's denominator). */
   removedTotal: number
   /** Paths skipped as noise or unblameable, for honest logging/rendering. */
   skipped: string[]
@@ -676,7 +676,9 @@ export async function buildBlameEvidence(deps: BlameDeps, fix: FixCoord): Promis
   await unmaskTopTarget(deps, repo, fix, lines)
 
   const targets = aggregateTargets(lines)
-  const removedTotal = lines.filter((l) => l.kind === 'removed' && !l.viaRefactor).length
+  // Lines the unmask walk couldn't see past vote for no one but stay in the share, so unknown authorship lowers
+  // concentration rather than inflating it. Enterprise left them out: 3 known lines of 10 read as 100%.
+  const removedTotal = lines.filter((l) => l.kind === 'removed').length
   return { mergeSha, preFixSha, files: capped.map((x) => x.f), lines, targets, removedTotal, skipped }
 }
 

@@ -6,6 +6,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyBaseLogger } from 'fastify'
 import type { MasterKey } from '@tuneloop/cp-config'
+import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import { getDefect } from '@tuneloop/cp-store/defects'
 import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { upsertPullRequest } from '@tuneloop/cp-store/pull-requests'
@@ -78,6 +79,17 @@ const dueAgain = (orgId: string) =>
   t.db.run(`UPDATE org_defect_sweeps SET claimed_at = claimed_at - interval '1 hour' WHERE org_id = $1`, [orgId])
 
 const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString()
+
+/** The organization's model; these sweeps have no GitHub token, so it is never called. */
+const MODEL = { provider: 'gateway', model: 'bedrock/claude-sonnet-5' } as LlmClient
+
+/** Defect origin tracking turned on `sinceDaysAgo` days ago. */
+const trackingOn = (orgId: string, sinceDaysAgo = 0) =>
+  t.db.run(
+    `INSERT INTO org_analysis (org_id, use, model, key_id, key, since)
+     VALUES ($1, 'defects', 'bedrock/claude-sonnet-5', 'k', '{}', $2)`,
+    [orgId, daysAgo(sinceDaysAgo)],
+  )
 
 /** A row as an earlier trace left it, last written two days ago. */
 const row = (orgId: string, key: string, status: string, resolver: string | null, closedDaysAgo: number) =>
@@ -172,7 +184,7 @@ describe('the defect sweep', () => {
       [w.orgId],
     )
     await row(w.orgId, 'AL-33', 'unlinked', null, 20)
-    const opts = { jiraFor: async () => w.jira, githubFor: async () => null }
+    const opts = { jiraFor: async () => w.jira, githubFor: async () => null, modelFor: async () => MODEL }
 
     // Off: nothing is traced again.
     await sweepDefectsDue(t.db, KEY, log, opts)
@@ -200,7 +212,11 @@ describe('the defect sweep', () => {
        VALUES ($1, 'defects', 'bedrock/claude-sonnet-5', 'k', '{}', now())`,
       [w.orgId],
     )
-    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })
+    await sweepDefectsDue(t.db, KEY, log, {
+      jiraFor: async () => w.jira,
+      githubFor: async () => null,
+      modelFor: async () => MODEL,
+    })
     const q = await t.db.get<{ attempts: number }>(
       `SELECT attempts FROM defect_queue WHERE org_id = $1 AND ticket_key = 'AL-34'`,
       [w.orgId],
@@ -220,6 +236,33 @@ describe('the defect sweep', () => {
       },
     })
     expect(asked).toEqual([w.orgId])
+  })
+
+  it('traces nothing again for the model while no model can be reached', async () => {
+    const w = await world([])
+    await row(w.orgId, 'AL-40', 'linked', 'gate', 20)
+    await trackingOn(w.orgId)
+    // On, but with no gateway or a key that won't open: re-blaming would spend the one re-trace for nothing.
+    await sweepDefectsDue(t.db, KEY, log, {
+      jiraFor: async () => w.jira,
+      githubFor: async () => null,
+      modelFor: async () => null,
+    })
+    expect(await queued(w.orgId)).toEqual([])
+  })
+
+  it('asks the model again daily only for two weeks after a bug closed', async () => {
+    const w = await world([])
+    // Traced since the switch went on, but the model failed: retried a day later, while the close is recent.
+    await trackingOn(w.orgId, 30)
+    await row(w.orgId, 'AL-41', 'linked', 'gate', 3)
+    await row(w.orgId, 'AL-42', 'linked', 'gate', 20)
+    await sweepDefectsDue(t.db, KEY, log, {
+      jiraFor: async () => w.jira,
+      githubFor: async () => null,
+      modelFor: async () => MODEL,
+    })
+    expect(await queued(w.orgId)).toEqual(['AL-41'])
   })
 
   it('traces an unlinked bug again a day later, so a fix PR polled after the trace still links', async () => {

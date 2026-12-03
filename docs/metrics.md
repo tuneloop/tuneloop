@@ -252,6 +252,8 @@ A sweep, a queue and a trace, in the control plane:
   - the origin, when one PR or commit holds at least 60% of the blamed
     removed lines and at least 3: `linked`, `traced`. Otherwise `untraced`;
     with no fix PR, `unlinked`. Both are shown, and neither is counted.
+    A line the walk can't follow past a reformat counts in the 60% for no
+    one; enterprise left it out, so 3 known lines of 10 read as 100%.
   - **with the model** (below), the gated origin checked and the rest
     investigated, which can link some untraced bugs as `inferred`;
   - the session that wrote most of the origin's blamed lines, read from the
@@ -266,7 +268,9 @@ A sweep, a queue and a trace, in the control plane:
 Enterprise's veto and investigation agent (`defect-trace.ts`,
 `defect-agent.ts`), ported as they are, asking the model picked for them
 through the gateway (`gateway-model.ts`, marked
-`x-tuneloop-synthetic: analysis`).
+`x-tuneloop-synthetic: analysis`). One difference: a diff they read keeps
+the fix's files first and cuts one too long to fit, where enterprise dropped
+it, so a large origin file went missing from the diff meant to show it.
 
 - **Off until an admin turns it on:** Settings → Analysis, "Turn on
   LLM-based defect origin tracking" (`org_analysis`'s `defects` row, gateway
@@ -292,9 +296,11 @@ through the gateway (`gateway-model.ts`, marked
   insight (category, root cause, what would have caught it,
   `llm_insight`), the model's pinpoint of the code (the culprit blocks),
   and which model answered (`llm_model`, control-plane migration 021).
-- **Re-traced once:** while it is on, the sweep queues, a pass's worth at a
-  time, the blamed bugs the model was never asked about: those traced before
-  it was turned on, and those whose model call failed, a day later. A model
+- **Re-traced once:** while it is on and a model can be reached, the sweep
+  queues, a pass's worth at a time, the blamed bugs the model hasn't
+  answered for: those traced before it was turned on, once; and those whose
+  model call failed, whose veto came back with no verdict, or whose veto
+  disputed and agent failed, daily for two weeks after the close. A model
   that fails leaves the gate's answer.
 - **Cost:** one call for a bug the gate settles, up to nine for one it
   doesn't, on the Defect tracking key's Usage.
