@@ -245,7 +245,11 @@ A sweep, a queue and a trace, in the control plane:
     whatever answered: enterprise read an error as "no evidence".
 - **The trace** (`defect-trace.ts`), per bug:
   - its fix PR: its key in a merged PR's branch or title, then a session
-    that worked on both, then a PR the ticket's text names as the fix;
+    that worked on both, then a PR the ticket's text names as the fix. Of
+    those, the last merged by the ticket's close, else the first within an
+    hour after it (a ticket is often closed a moment before its merge).
+    A PR merged later is a follow-up naming a closed ticket (tests, docs),
+    never its fix; enterprise took the newest merge, follow-ups included;
   - the fix's landed diff, blamed through GitHub's GraphQL at the commit
     before it, each blamed commit resolved to the innermost PR that carried
     it, past reformatting commits (`defect-blame.ts`);

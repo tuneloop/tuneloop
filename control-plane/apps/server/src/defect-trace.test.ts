@@ -252,6 +252,32 @@ describe('traceDefect', () => {
     expect((await getDefect(t.db, w.deps.orgId, 'AL-12'))!.fixNumber).toBe(20)
   })
 
+  // AL-316: tuneloop-router's AL-264 took a test update merged 15 days after the close as its fix.
+  it('takes the fix merged by the close over follow-ups naming the ticket after it', async () => {
+    const w = await world()
+    await w.ticket('AL-14') // closed 2026-07-25T00:00Z
+    await w.pr(22, '2026-07-24T23:59:00.000Z', { headRef: 'al-14-totals', title: 'AL-14: fix the totals' })
+    await w.pr(23, '2026-07-25T00:10:00.000Z', { title: 'AL-14: lint' })
+    await w.pr(24, '2026-08-09T00:00:00.000Z', { title: 'Update replay tests for AL-14' })
+    expect(await traceDefect(w.deps, { key: 'AL-14' })).toBe('untraced')
+    expect((await getDefect(t.db, w.deps.orgId, 'AL-14'))!.fixNumber).toBe(22)
+  })
+
+  it('takes a fix merged moments after the ticket closed', async () => {
+    const w = await world()
+    await w.ticket('AL-15') // closed 2026-07-25T00:00Z
+    await w.pr(25, '2026-07-25T00:00:30.000Z', { title: 'AL-15: fix the totals' })
+    expect(await traceDefect(w.deps, { key: 'AL-15' })).toBe('untraced')
+    expect((await getDefect(t.db, w.deps.orgId, 'AL-15'))!.fixNumber).toBe(25)
+  })
+
+  it('leaves a bug unlinked when its only PR merged well after the close', async () => {
+    const w = await world()
+    await w.ticket('AL-16') // closed 2026-07-25T00:00Z
+    await w.pr(26, '2026-07-26T00:00:00.000Z', { title: 'Update replay tests for AL-16' })
+    expect(await traceDefect(w.deps, { key: 'AL-16' })).toBe('unlinked')
+  })
+
   it('reads past a number too big to be a PR in the ticket text', async () => {
     const w = await world({
       jira: {
