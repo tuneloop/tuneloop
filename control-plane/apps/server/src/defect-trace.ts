@@ -399,24 +399,40 @@ async function resolveTextFixes(
 const isPrNumber = (digits: string): boolean => Number(digits) <= 2_147_483_647
 
 /**
- * The fix that closed the ticket: the strongest tier, the newest merge. The
- * tiers are docs/metrics.md §6's: the key in a branch or title, a session
- * that worked on both, a PR the ticket's text names. Enterprise ranked a
- * named PR with the key, so a later mention beat the PR carrying the key.
+ * How long after the ticket closed a merge can still be its fix. A ticket is
+ * often closed in the same minute its fix merges, on either side of it.
+ */
+const FIX_AFTER_CLOSE_MS = 60 * 60 * 1000
+
+/**
+ * The fix that closed the ticket: the strongest tier, then the last merge by
+ * the close, else the first one just after it. The tiers are docs/metrics.md
+ * §6's: the key in a branch or title, a session that worked on both, a PR the
+ * ticket's text names. Enterprise ranked a named PR with the key, so a later
+ * mention beat the PR carrying the key; and it took the newest merge, so a
+ * follow-up naming the ticket after it closed (tests, docs) beat the fix.
  */
 function pickFixPr(
   candidates: FixPrCandidate[],
   textFixes: FixPrCandidate[],
   ticket: TicketFacts,
 ): FixPrCandidate | null {
-  const all = [...candidates, ...textFixes]
+  const merged = (c: FixPrCandidate): number => Date.parse(c.mergedAt)
+  const closed = ticket.closedAt ? Date.parse(ticket.closedAt) : null
+  const all = [...candidates, ...textFixes].filter((c) => closed == null || merged(c) <= closed + FIX_AFTER_CLOSE_MS)
   if (all.length === 0) return null
   // A fix can't merge before the bug was reported: drop clearly earlier PRs that merely name the key.
   const created = ticket.createdAt ? Date.parse(ticket.createdAt) : null
-  const plausible = created != null ? all.filter((c) => Date.parse(c.mergedAt) >= created) : all
+  const plausible = created != null ? all.filter((c) => merged(c) >= created) : all
   const pool = plausible.length ? plausible : all
   const tier = (v: FixPrCandidate['via']): number => (v === 'key' ? 0 : v === 'session' ? 1 : 2)
-  pool.sort((a, b) => tier(a.via) - tier(b.via) || Date.parse(b.mergedAt) - Date.parse(a.mergedAt))
+  const late = (c: FixPrCandidate): boolean => closed != null && merged(c) > closed
+  pool.sort(
+    (a, b) =>
+      tier(a.via) - tier(b.via) ||
+      Number(late(a)) - Number(late(b)) ||
+      (late(a) ? merged(a) - merged(b) : merged(b) - merged(a)),
+  )
   return pool[0]!
 }
 
