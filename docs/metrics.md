@@ -264,15 +264,17 @@ A sweep, a queue and a trace, in the control plane:
 ### The model steps
 
 Enterprise's veto and investigation agent (`defect-trace.ts`,
-`defect-agent.ts`), ported as they are, asking the organization's analysis
-model through the gateway (`gateway-model.ts`, marked
+`defect-agent.ts`), ported as they are, asking the model picked for them
+through the gateway (`gateway-model.ts`, marked
 `x-tuneloop-synthetic: analysis`).
 
 - **Off until an admin turns it on:** Settings → Analysis, "Turn on
-  LLM-based defect origin tracking" (`org_analysis.defects_from`, gateway
-  migration 075). It shares the model and the Analysis key with session
-  enrichment (artifacts.md §13), and either switch can be on alone; with
-  both off the key is revoked.
+  LLM-based defect origin tracking" (`org_analysis`'s `defects` row, gateway
+  migration 075). It has its own model and its own "Defect tracking" key,
+  apart from session enrichment's (artifacts.md §13): the agent reads code
+  over up to nine calls a bug, where enrichment reads every idle session, so
+  each can be on a model sized to its work, and each one's spend shows on
+  Usage apart. Turning it off revokes its key.
 - **The veto,** one call, when the gate fired: it reads the bug, the
   fix's blame-annotated diff and the origin's own change, and confirms or
   disputes it. A confirm keeps the `traced` link; a dispute hands the bug to
@@ -295,7 +297,7 @@ model through the gateway (`gateway-model.ts`, marked
   it was turned on, and those whose model call failed, a day later. A model
   that fails leaves the gate's answer.
 - **Cost:** one call for a bug the gate settles, up to nine for one it
-  doesn't, on the Analysis key's Usage.
+  doesn't, on the Defect tracking key's Usage.
 ### The page
 
 - **The tile:** the rate, how many of how many merged PRs, and the change
@@ -332,11 +334,10 @@ does.
   row says which session wrote its origin, when one did.
 - **The merge commit comes from GraphQL's `mergeCommit`.** REST's
   `merge_commit_sha` is gone from API version 2026-03-10.
-- **The model steps are behind their own switch,** off by default, on the
-  analysis model, where enterprise ran them whenever an LLM was configured.
-  Enterprise asked a heavier sibling model when one was set; here it is the
-  one model picked under Settings → Analysis. Its calls aren't grouped into
-  a Langfuse trace.
+- **The model steps are behind their own switch,** off by default, on a
+  model picked for them, where enterprise ran them whenever an LLM was
+  configured, on a heavier sibling of its model when one was set. Its calls
+  aren't grouped into a Langfuse trace.
 - **No `artifact_links`.** Enterprise mirrored each chain as links between
   artifacts; there is no such table here, and nothing reads them.
 - **Scope is the spender rule** (§3), where enterprise reached a PR through

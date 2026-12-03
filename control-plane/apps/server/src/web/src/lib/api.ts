@@ -1008,27 +1008,29 @@ export const jira = {
 }
 
 // ---- Analysis ---------------------------------------------------------------
-// The server's `routes/analysis.ts`: Settings → Analysis (docs/artifacts.md §13).
+// The server's `routes/analysis.ts`: Settings → Analysis (docs/artifacts.md §13, docs/metrics.md §6).
 
-/** LLM-based enrichment, while it is on. */
+/** The two switches: session enrichment, and defect origin tracking. */
+export type AnalysisUse = 'sessions' | 'defects'
+
+/** A switch while it is on. */
 export interface AnalysisSetup {
-  /** The gateway model both switches ask. */
+  /** The gateway model it asks. */
   model: string
-  /** Sessions active since are enriched; null while session enrichment is off. */
-  enrichFrom: string | null
-  /** When defect origin tracking was turned on; null while it is off. */
-  defectsFrom: string | null
-  /** Whether an Analysis key is stored. The key itself is never sent back. */
+  /** Enrichment: sessions active since are enriched. Defect origin tracking: when it was turned on. */
+  since: string
+  /** Whether its key is stored. The key itself is never sent back. */
   hasKey: boolean
   updatedAt: string
 }
 
 export interface AnalysisShown {
-  /** Null while both switches are off. */
-  setup: AnalysisSetup | null
-  /** What it may ask: models the published configuration serves on a credential of its own. */
+  /** Null while it is off. */
+  sessions: AnalysisSetup | null
+  defects: AnalysisSetup | null
+  /** What either may ask: models the published configuration serves on a credential of its own. */
   models: string[]
-  /** The one offered when it is turned on; null when the admin must choose. */
+  /** The one offered when a switch is turned on; null when the admin must choose. */
   defaultModel: string | null
   /** How far back the backfill offered when turning session enrichment on reaches. */
   backfillDays: number
@@ -1036,13 +1038,11 @@ export interface AnalysisShown {
 
 export const analysis = {
   get: () => api.get<AnalysisShown>('/api/analysis'),
-  /**
-   * Turn either switch on or off, or change the model; a switch left out stays as it is. `backfill` counts only when
-   * turning session enrichment on. Leaving both off turns analysis off.
-   */
-  save: (input: { model: string; backfill: boolean; sessions?: boolean; defects?: boolean }) =>
-    api.put<AnalysisShown>('/api/analysis', input),
-  turnOff: () => api.del<{ deleted: boolean }>('/api/analysis'),
+  /** Turn a switch on, or change its model. `backfill` counts only when turning session enrichment on. */
+  save: (use: AnalysisUse, input: { model: string; backfill: boolean }) =>
+    api.put<AnalysisShown>(`/api/analysis/${use}`, input),
+  /** Turn a switch off, revoking its key. */
+  turnOff: (use: AnalysisUse) => api.del<{ deleted: boolean }>(`/api/analysis/${use}`),
 }
 
 // ---- Sandboxes --------------------------------------------------------------

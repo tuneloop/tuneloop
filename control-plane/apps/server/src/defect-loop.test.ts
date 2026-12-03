@@ -179,8 +179,8 @@ describe('the defect sweep', () => {
     expect(await queued(w.orgId)).toEqual([])
 
     await t.db.run(
-      `INSERT INTO org_analysis (org_id, model, key_id, key, enrich_from, defects_from)
-       VALUES ($1, 'bedrock/claude-sonnet-5', 'k', '{}', NULL, now())`,
+      `INSERT INTO org_analysis (org_id, use, model, key_id, key, since)
+       VALUES ($1, 'defects', 'bedrock/claude-sonnet-5', 'k', '{}', now())`,
       [w.orgId],
     )
     await dueAgain(w.orgId)
@@ -196,8 +196,8 @@ describe('the defect sweep', () => {
       w.orgId,
     ])
     await t.db.run(
-      `INSERT INTO org_analysis (org_id, model, key_id, key, enrich_from, defects_from)
-       VALUES ($1, 'bedrock/claude-sonnet-5', 'k', '{}', NULL, now())`,
+      `INSERT INTO org_analysis (org_id, use, model, key_id, key, since)
+       VALUES ($1, 'defects', 'bedrock/claude-sonnet-5', 'k', '{}', now())`,
       [w.orgId],
     )
     await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w.jira, githubFor: async () => null })

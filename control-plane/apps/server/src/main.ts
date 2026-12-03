@@ -88,7 +88,7 @@ const githubPoll = configKey ? startGithubPoll(db, configKey, githubClient(), ap
 // Jira's tickets into their artifacts (§7), with each organization's sealed token.
 const jiraPoll = configKey ? startJiraPoll(db, configKey, app.log) : null
 // Closed Jira bugs, traced to the PRs whose lines their fixes removed (docs/metrics.md §6): Jira's token and a GitHub
-// App token, both sealed, and the Analysis key for organizations that turned on defect origin tracking.
+// App token, both sealed, and the Defect tracking key for organizations that turned on defect origin tracking.
 const defects = configKey
   ? startDefectLoop(db, configKey, app.log, {
       modelFor: analysisModelFor(db, configKey, config.gatewayUrl, app.log, {}, 'defects'),

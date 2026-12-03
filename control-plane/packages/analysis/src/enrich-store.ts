@@ -3,12 +3,12 @@
  * ledger's tables (migrations 071 and 074).
  *
  * **A session is due** once it has been idle `idleSeconds`, while its
- * organization has enrichment on (Settings → Analysis, `org_analysis`) and it was
- * last active since `enrich_from`, while its deterministic analysis is current
- * for the same document (so the links it reads are this document's), and while it
- * has no `session_enrichment` row for that document under this `ENRICH_VERSION`.
- * Never a synthetic one. The row is also the claim, a lease, as `claimAnalyses` takes
- * its own.
+ * organization has enrichment on (Settings → Analysis, its `sessions` row in
+ * `org_analysis`) and it was last active since that row's `since`, while its
+ * deterministic analysis is current for the same document (so the links it
+ * reads are this document's), and while it has no `session_enrichment` row for
+ * that document under this `ENRICH_VERSION`. Never a synthetic one. The row is
+ * also the claim, a lease, as `claimAnalyses` takes its own.
  *
  * **What a session's enrichment writes replaces what its last one wrote,** in
  * one transaction: its `enrich-session` links. Artifacts are shared rows, merged
@@ -29,7 +29,7 @@ export const ENRICH_PRODUCER = 'enrich-session'
  * What a session's enrichment was made under: a session enriched under an older
  * one is enriched again, once idle. Bump it when the prompt, the candidates or
  * the attribution change what is written. Each bump spends a model call on every
- * session enriched since its organization's `enrich_from`.
+ * session enriched since its organization's enrichment `since`.
  */
 export const ENRICH_VERSION = 1
 
@@ -57,7 +57,7 @@ export async function claimEnrichments(db: DB, claim: EnrichmentClaim): Promise<
     `INSERT INTO session_enrichment AS e (org_id, session_id, version, claimed_at, claimed_hash)
      SELECT s.org_id, s.session_id, 0, date_trunc('milliseconds', clock_timestamp()), s.content_hash
        FROM sessions s
-       JOIN org_analysis a ON a.org_id = s.org_id AND s.last_request_at >= a.enrich_from
+       JOIN org_analysis a ON a.org_id = s.org_id AND a.use = 'sessions' AND s.last_request_at >= a.since
        JOIN session_analysis an ON an.org_id = s.org_id AND an.session_id = s.session_id
                                AND an.content_hash = s.content_hash AND an.error IS NULL
        LEFT JOIN session_enrichment x ON x.org_id = s.org_id AND x.session_id = s.session_id

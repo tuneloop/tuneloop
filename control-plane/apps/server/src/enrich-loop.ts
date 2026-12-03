@@ -213,7 +213,7 @@ export function analysisModelFor(
     try {
       return gatewayModel({ ...options, gatewayUrl, key: key.open(setup.sealedKey, orgId), model: setup.model })
     } catch (error) {
-      log.warn({ org: orgId, use, error: String(error) }, 'analysis: the Analysis key will not open; no model call')
+      log.warn({ org: orgId, use, error: String(error) }, 'analysis: its key will not open; no model call')
       return null
     }
   }

@@ -89,9 +89,9 @@ const RETRY_UNTRACED = 5
 async function unasked(db: DB, orgId: string, limit: number): Promise<string[]> {
   const rows = await db.all<{ key: string }>(
     `SELECT d.ticket_key AS key FROM defects d
-       JOIN org_analysis a ON a.org_id = d.org_id AND a.defects_from IS NOT NULL
+       JOIN org_analysis a ON a.org_id = d.org_id AND a.use = 'defects'
       WHERE d.org_id = $1 AND d.llm_model IS NULL AND d.origin_resolver IN ('gate', 'none')
-        AND (d.updated_at < a.defects_from OR d.updated_at <= now() - interval '1 day')
+        AND (d.updated_at < a.since OR d.updated_at <= now() - interval '1 day')
         AND NOT EXISTS (SELECT 1 FROM defect_queue q WHERE q.org_id = d.org_id AND q.ticket_key = d.ticket_key)
       ORDER BY d.updated_at, d.ticket_key
       LIMIT $2`,
