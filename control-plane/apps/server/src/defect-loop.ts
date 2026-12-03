@@ -16,8 +16,9 @@
  *    a row with no fix PR (the GitHub poll may not have stored it yet) or no
  *    blame (GitHub failed, or named no merge commit), to try again. While
  *    defect origin tracking is on (Settings → Analysis), a pass's worth of
- *    blamed rows the model was never asked about: those traced before it was
- *    turned on, once, and those whose model call failed, a day later.
+ *    blamed rows the model was never asked about: those traced with blame
+ *    alone, once, whenever written; and those whose model call failed, a day
+ *    later, or once more when the switch is next turned on.
  * 3. **The trace,** a few tickets a pass, oldest first, under a token from
  *    the organization's GitHub App, with its analysis model while defect
  *    origin tracing is on. A ticket that fails is tried again an hour later,
@@ -81,9 +82,13 @@ const RETRY_UNTRACED = 5
 
 /**
  * Blamed rows the model was never asked about, while defect origin tracking is
- * on: traced before it was turned on (once, however old), or with a model call
+ * on: traced with blame alone, however old and whenever written (once: the
+ * re-trace asks the model, or marks it failed); with a model that failed,
+ * before the switch was last turned on (once, the same); or with a model call
  * that failed a day or more ago (daily, for two weeks after the close, as the
- * untraced retry). A row with no fix (unlinked) or no blame gives the model
+ * untraced retry). Blame alone is told by the row rather than by when it was
+ * written, since a pass that began while the switch was off writes after it
+ * went on (AL-315). A row with no fix (unlinked) or no blame gives the model
  * nothing to read. Oldest first, a pass's worth at a time, so the one-off
  * re-trace spreads over passes; keys already queued wait their turn there.
  */
@@ -92,7 +97,8 @@ async function unasked(db: DB, orgId: string, limit: number): Promise<string[]> 
     `SELECT d.ticket_key AS key FROM defects d
        JOIN org_analysis a ON a.org_id = d.org_id AND a.use = 'defects'
       WHERE d.org_id = $1 AND d.llm_model IS NULL AND d.origin_resolver IN ('gate', 'none')
-        AND (d.updated_at < a.since
+        AND (NOT d.llm_failed
+             OR d.updated_at < a.since
              OR (d.updated_at <= now() - interval '1 day' AND d.ticket_closed_at > now() - interval '14 days'))
         AND NOT EXISTS (SELECT 1 FROM defect_queue q WHERE q.org_id = d.org_id AND q.ticket_key = d.ticket_key)
       ORDER BY d.updated_at, d.ticket_key

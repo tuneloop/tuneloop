@@ -181,7 +181,8 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
   let veto: Veto | null = null
   let agent: AgentOutcome | null = null
   // Whether the model gave the last answer this trace needed: a veto's verdict that stands, or the agent's finish.
-  // A row it didn't (a failed call, a reply with no verdict, a dispute whose agent failed) is traced again.
+  // A row it didn't (a failed call, a reply with no verdict, a dispute whose agent failed) is marked failed, and
+  // traced again daily while its close is recent.
   let asked = false
   if (gate && llm) {
     try {
@@ -291,6 +292,7 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
     llmVerdict: verdict,
     llmInsight: insight,
     llmModel: asked && llm ? llm.model : null,
+    llmFailed: !!llm && !asked,
   }
   await upsertDefect(deps.db, deps.orgId, row)
   const stage = plan === 'gated' ? `gate${veto ? ' + veto' : ''}` : `agent, ${agent?.steps ?? 0} step(s)`
@@ -941,5 +943,6 @@ function emptyChain(ticket: TicketFacts): DefectInput {
     llmVerdict: null,
     llmInsight: null,
     llmModel: null,
+    llmFailed: false,
   }
 }

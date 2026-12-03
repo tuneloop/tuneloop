@@ -17,8 +17,9 @@
  * `since`: for enrichment, the idle pass takes only sessions active since, set
  * on turning it on to then, or `BACKFILL_DAYS` before with the backfill; for
  * defect origin tracking, when it was turned on, and the sweep traces again,
- * once, the bugs traced before without a model. Changing the model later
- * leaves it where it is.
+ * once, the bugs whose model failed before then (those traced without a model
+ * it traces again whenever they were traced, AL-315). Changing the model
+ * later leaves it where it is.
  */
 import type { MasterKey, Sealed } from '@tuneloop/cp-config'
 import type { DB } from './db'

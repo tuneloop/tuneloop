@@ -107,6 +107,8 @@ export interface DefectRow {
   llmInsight: DefectLlmInsight | null
   /** The analysis model the trace asked; null when it traced with blame alone, or the model failed. */
   llmModel: string | null
+  /** The trace had the analysis model, and it gave no answer the trace needed. False with blame alone. */
+  llmFailed: boolean
   createdAt: string
   updatedAt: string
 }
@@ -153,6 +155,7 @@ const COLUMNS: Array<[keyof DefectInput, string]> = [
   ['llmVerdict', 'llm_verdict'],
   ['llmInsight', 'llm_insight'],
   ['llmModel', 'llm_model'],
+  ['llmFailed', 'llm_failed'],
 ]
 
 const JSON_FIELDS = new Set<keyof DefectInput>(['originCandidates', 'llmVerdict', 'llmInsight'])
@@ -182,6 +185,7 @@ export function hydrateDefect<T extends Record<string, unknown>>(raw: T): T & De
   }
   out.originCandidates = (out.originCandidates as OriginCandidate[] | null) ?? []
   out.aiIntroduced = Boolean(out.aiIntroduced)
+  out.llmFailed = Boolean(out.llmFailed)
   return out as T & DefectRow
 }
 
