@@ -780,6 +780,9 @@ mod tests {
     /// supported for this request" from GPT. GLM 5.3 answers this account
     /// only with a 403, and is declared with the siblings it shares a host
     /// with. Declined, the tool is dropped and the model answers unsearched.
+    /// Amazon Ergo 1.0 (2026-12-03) does run `web_search`, but only with
+    /// `external_web_access: false`, which a translated search does not send
+    /// (`bedrock_serves_amazon_ergo_over_responses_from_low_to_max`).
     #[test]
     fn bedrock_runs_no_hosted_search() {
         let bedrock = ProviderType::Bedrock.spec();
@@ -806,6 +809,63 @@ mod tests {
         let price = gpt.price.unwrap();
         let (list, key) = (price.list.unwrap(), price.key.unwrap());
         assert!(crate::pricing::price_for(&list, &key).is_some());
+    }
+
+    /// Amazon Ergo 1.0, per its model card
+    /// (docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html,
+    /// read 2026-12-03): a 1M window, text in and out, on runtime's `/openai`
+    /// as US and global profiles only, no in-region id. Runtime serves it
+    /// Responses and chat completions; `/openai/v1/messages` answers 200
+    /// `UnknownOperationException`, as a made-up path does.
+    ///
+    /// Measured over Responses, directly, `global.amazon.ergo-1.0` from
+    /// us-east-1, 2026-12-03:
+    ///
+    /// - `reasoning_effort_levels`: `low` through `max` were taken; `none` and
+    ///   `minimal` 400'd ("Supported values are: 'low', 'medium', 'high',
+    ///   'xhigh', and 'max'"). The refusal names the model, so the ladder is
+    ///   declared on the model.
+    /// - `supports_vision: false`: a solid blue PNG 400'd, "does not support
+    ///   image input". Text-only is the model's, on every host.
+    /// - `supports_hosted_search: false`. Ergo runs Bedrock's `web_search`
+    ///   (four `web_search_call`s and a cited answer), but only with
+    ///   `external_web_access: false`. The plain `{"type": "web_search"}` that
+    ///   Claude Code's search becomes in translation 403'd twice, "You don't
+    ///   have access to the model". Declined, the tool is dropped and the turn
+    ///   goes on, as on every Bedrock model (`bedrock_runs_no_hosted_search`).
+    /// - Nothing to declare: `text.format` was followed (schema-valid JSON,
+    ///   121 prompt tokens against 74 without it); a mid-conversation `system`
+    ///   was read (the secret word came back, and `[A,u,B]` counted the same
+    ///   468 tokens as `[A,B,u]`).
+    /// - The cache holds across turns on Claude Code's shape (large
+    ///   `instructions`, a `system` note every turn, a tool round trip): each
+    ///   turn read the previous turn's whole prompt but four tokens, and
+    ///   writes come back as `input_tokens_details.cache_write_tokens`.
+    #[test]
+    fn bedrock_serves_amazon_ergo_over_responses_from_low_to_max() {
+        let ergo = ProviderType::Bedrock
+            .spec()
+            .model("amazon-ergo-1.0")
+            .expect("bedrock serves amazon-ergo-1.0");
+        assert_eq!(ergo.upstream_id, "global.amazon.ergo-1.0");
+        assert_eq!(ergo.wire, Some(Wire::OpenaiResponses));
+        assert!(ergo.other_wires.is_empty());
+        assert!(ergo.context_1m);
+        assert_eq!(
+            ergo.capabilities,
+            Capabilities {
+                reasoning_effort_levels: Some(vec![
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                    Effort::XHigh,
+                    Effort::Max,
+                ]),
+                supports_vision: Some(false),
+                supports_hosted_search: Some(false),
+                ..Capabilities::default()
+            }
+        );
     }
 
     /// Meta's Muse models take every rung but `none`, and `max` above `xhigh`

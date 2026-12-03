@@ -2228,7 +2228,7 @@ mod tests {
     #[test]
     fn a_bedrock_model_is_at_the_host_and_name_that_serve_it() {
         let out = compiled(&format!(
-            "providers:\n  - type: bedrock\n    region: eu-west-1\n    credential: {BEARER}\n    models: [glm-5.3, kimi-k3, grok-4.7, minimax-m2.5]\n"
+            "providers:\n  - type: bedrock\n    region: eu-west-1\n    credential: {BEARER}\n    models: [glm-5.3, kimi-k3, grok-4.7, amazon-ergo-1.0, minimax-m2.5]\n"
         ));
         let r = registry(&out);
         let runtime = "https://bedrock-runtime.eu-west-1.amazonaws.com/openai";
@@ -2240,6 +2240,11 @@ mod tests {
                 Wire::OpenaiResponses,
             ),
             ("grok-4.7", "global.xai.grok-4.7", Wire::OpenaiResponses),
+            (
+                "amazon-ergo-1.0",
+                "global.amazon.ergo-1.0",
+                Wire::OpenaiResponses,
+            ),
             (
                 "minimax-m2.5",
                 "minimax.minimax-m2.5",

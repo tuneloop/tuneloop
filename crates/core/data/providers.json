@@ -38,6 +38,16 @@
     "glm-5.3": {
       "supports_vision": false
     },
+    "amazon-ergo-1.0": {
+      "supports_vision": false,
+      "reasoning_effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
     "gpt-6.2-astra": {
       "context_1m": true,
       "reasoning_effort_levels": [
@@ -618,6 +628,17 @@
           "price": {
             "list": "aws-bedrock",
             "key": "minimax-m2.5"
+          },
+          "supports_hosted_search": false
+        },
+        {
+          "id": "amazon-ergo-1.0",
+          "upstream_id": "global.amazon.ergo-1.0",
+          "wire": "openai_responses",
+          "context_1m": true,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "amazon-ergo-1.0"
           },
           "supports_hosted_search": false
         }

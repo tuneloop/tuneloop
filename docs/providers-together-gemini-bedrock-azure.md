@@ -75,15 +75,15 @@ priced by unwrapping it to the vendor and model, whatever its prefix.
 Every Bedrock model is on `bedrock-runtime`: Claude over InvokeModel, and
 everything else under `/openai/v1`. AWS calls that host the one for new
 applications; its second, `bedrock-mantle`, is for compatibility and is not
-used. The open-weight models are exactly these five, per their AWS model cards
-(2026-10-09):
+used. The open-weight models are exactly these six, per their AWS model cards
+(2026-10-09; Amazon Ergo 1.0 added 2026-12-03):
 
 | Model | Upstream id | Wire |
 |---|---|---|
-| GLM 5.3, Kimi K3, Grok 4.6, Grok 4.7 | `global.` profiles | Responses |
+| GLM 5.3, Kimi K3, Grok 4.6, Grok 4.7, Amazon Ergo 1.0 | `global.` profiles | Responses |
 | MiniMax M2.5 | `minimax.minimax-m2.5` | chat completions |
 
-The four on Responses take GPT's path, so a Codex turn to them is a relay, not
+The five on Responses take GPT's path, so a Codex turn to them is a relay, not
 a translation. A `global.` profile is invocable from any region, no region
 moves it, and it is 10% under `us.`. GLM 5.3 must be one: it has no in-region
 id and no `eu.` or `apac.` profile, so `us.` would break every provider outside
