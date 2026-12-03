@@ -225,6 +225,7 @@ describe('defect store', () => {
       llmVerdict: { verdict: 'confirms', rationale: 'the counter landed in #2' },
       llmInsight: { category: 'logic', rootCause: 'double increment', preventability: 'unit test on the counter' },
       llmModel: 'anthropic/claude-sonnet-5-5',
+      unblamedPaths: [],
       llmFailed: false,
     }
     await upsertDefect(t.db, o, input)

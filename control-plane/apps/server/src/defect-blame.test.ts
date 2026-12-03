@@ -216,6 +216,7 @@ describe('renderAnnotatedDiff', () => {
       targets: [],
       removedTotal: 1,
       skipped: [],
+      unblamedPaths: [],
     }
     const out = renderAnnotatedDiff(evidence, 5000)
     expect(out).toContain('[#94 "inner" 2026-07-24]')
@@ -235,11 +236,23 @@ interface FakeRoutes {
   pulls?: Record<number, { mergeCommit: string | null; commits?: number }>
   paged?: Record<string, unknown[]>
   raw?: Record<string, string>
-  blame?: Record<string, unknown> // key: `${oid}:${path}`
+  /** key: `${oid}:${path}`. A range's commit may carry `associatedPullRequests`: the PR lookup answers from them. */
+  blame?: Record<string, unknown>
 }
 
-function fakeGithub(r: FakeRoutes): GithubApi {
+interface FakeRange {
+  commit: { oid: string; associatedPullRequests?: unknown }
+}
+
+/** GitHub's GraphQL as the blame reads it: the PR read, a blame with no PRs, and a PR lookup by commit. */
+function fakeGithub(r: FakeRoutes): GithubApi & { asked: { blames: string[]; prsFor: string[][] } } {
+  const asked = { blames: [] as string[], prsFor: [] as string[][] }
+  const prsOf = (oid: string): unknown =>
+    Object.values(r.blame ?? {})
+      .flatMap((ranges) => ranges as FakeRange[])
+      .find((g) => g.commit.oid === oid)?.commit.associatedPullRequests ?? { nodes: [] }
   return {
+    asked,
     async json<T>(path: string): Promise<T | null> {
       return (r.json[path] as T) ?? null
     },
@@ -250,7 +263,7 @@ function fakeGithub(r: FakeRoutes): GithubApi {
       const hit = Object.entries(r.raw ?? {}).find(([k]) => path.startsWith(k))
       return hit ? hit[1] : null
     },
-    async graphql<T>(_q: string, vars: Record<string, unknown>): Promise<T> {
+    async graphql<T>(query: string, vars: Record<string, unknown>): Promise<T> {
       if (typeof vars.number === 'number') {
         const pr = r.pulls?.[vars.number]
         return {
@@ -264,8 +277,25 @@ function fakeGithub(r: FakeRoutes): GithubApi {
           },
         } as T
       }
-      const ranges = r.blame?.[`${vars.oid}:${vars.path}`]
-      return { repository: { object: { blame: { ranges: ranges ?? [] } } } } as T
+      if (typeof vars.path === 'string') {
+        // GitHub can't answer a blame that asks for every range's PRs on a large file (AL-317): ask for none.
+        expect(query).not.toContain('associatedPullRequests')
+        asked.blames.push(`${vars.oid}:${vars.path}`)
+        const ranges = (r.blame?.[`${vars.oid}:${vars.path}`] ?? []) as FakeRange[]
+        const bare = ranges.map((g) => {
+          const { associatedPullRequests: _, ...commit } = g.commit
+          return { ...g, commit }
+        })
+        return { repository: { object: { blame: { ranges: bare } } } } as T
+      }
+      // The PR lookup: one aliased field per commit, `c0`, `c1`, ….
+      const oids = Object.keys(vars)
+        .filter((k) => /^c\d+$/.test(k))
+        .map((k) => [k, vars[k] as string] as const)
+      asked.prsFor.push(oids.map(([, oid]) => oid))
+      return {
+        repository: Object.fromEntries(oids.map(([k, oid]) => [k, { associatedPullRequests: prsOf(oid) }])),
+      } as T
     },
   }
 }
@@ -373,6 +403,74 @@ function assoc(nodes: unknown[]): unknown {
   return { nodes }
 }
 
+/**
+ * A fix removing `a` lines from src/a.ts, all #42's (commit O), and `b` from src/b.ts, all #43's (commit Q), each
+ * file's removals after one context line.
+ */
+function twoFiles(n: { a: number; b: number }): ReturnType<typeof fakeGithub> {
+  const names = (file: string, count: number) => Array.from({ length: count }, (_, i) => `${file}${i + 1}`)
+  const fixPatch = (file: string, count: number) =>
+    [
+      `@@ -1,${count + 1} +1,2 @@`,
+      ' const keep = 1',
+      ...names(file, count).map((x) => `-const ${x} = old()`),
+      '+const good = fixed()',
+    ].join('\n')
+  const authored = (file: string, count: number) =>
+    `@@ -1,0 +2,${count} @@\n` +
+    names(file, count)
+      .map((x) => `+const ${x} = old()`)
+      .join('\n')
+  const owner = (oid: string, number: number, count: number) => [
+    {
+      startingLine: 1,
+      endingLine: count + 1,
+      commit: {
+        oid,
+        committedDate: '2026-07-20T00:00:00Z',
+        messageHeadline: oid,
+        associatedPullRequests: assoc([
+          { number, title: 'feat', mergedAt: '2026-07-20T00:00:00Z', repository: { nameWithOwner: 'acme/widgets' } },
+        ]),
+      },
+    },
+  ]
+  return fakeGithub({
+    pulls: { 99: { mergeCommit: 'M' } },
+    json: {
+      '/repos/acme/widgets/commits/M': {
+        sha: 'M',
+        parents: [{ sha: 'P' }],
+        commit: { message: 'fix' },
+        files: [
+          { filename: 'src/a.ts', patch: fixPatch('a', n.a) },
+          { filename: 'src/b.ts', patch: fixPatch('b', n.b) },
+        ],
+      },
+      '/repos/acme/widgets/commits/O': {
+        sha: 'O',
+        parents: [{ sha: 'G' }],
+        files: [{ filename: 'src/a.ts', patch: authored('a', n.a) }],
+      },
+      '/repos/acme/widgets/commits/Q': {
+        sha: 'Q',
+        parents: [{ sha: 'G' }],
+        files: [{ filename: 'src/b.ts', patch: authored('b', n.b) }],
+      },
+    },
+    blame: { 'P:src/a.ts': owner('O', 42, n.a), 'P:src/b.ts': owner('Q', 43, n.b) },
+  })
+}
+
+/** GitHub fails to blame `path`, as it does the largest files (AL-317). */
+function failBlameOf(github: GithubApi, path: string): void {
+  const answered = github.graphql.bind(github)
+  github.graphql = async <T>(q: string, vars: Record<string, unknown>): Promise<T> => {
+    if (vars.path === path) throw new Error('GitHub GraphQL: 502')
+    return answered<T>(q, vars)
+  }
+}
+
 describe('buildBlameEvidence', () => {
   it('blames the landed diff at the pre-fix SHA and resolves the innermost PR', async () => {
     const github = fakeGithub({
@@ -432,6 +530,56 @@ describe('buildBlameEvidence', () => {
     expect(evidence.targets[0]).toMatchObject({ kind: 'pr', removedLines: 3 })
     expect(evidence.targets[0]!.pr).toMatchObject({ number: 94 }) // innermost, not #66
     expect(concentrationGate(evidence.targets, evidence.removedTotal)).not.toBeNull()
+  })
+
+  it('asks for the PRs of only the commits that own the lines the fix touched', async () => {
+    // A large file: the fix's four lines sit in one range of many.
+    const pr = (n: number) => ({
+      number: n,
+      title: `#${n}`,
+      mergedAt: '2026-07-01T00:00:00Z',
+      repository: { nameWithOwner: 'acme/widgets' },
+    })
+    const range = (oid: string, startingLine: number, endingLine: number, prs: unknown[]) => ({
+      startingLine,
+      endingLine,
+      commit: { oid, committedDate: '2026-07-01T00:00:00Z', messageHeadline: oid, associatedPullRequests: assoc(prs) },
+    })
+    const github = fakeGithub({
+      pulls: { 99: { mergeCommit: 'M' } },
+      json: {
+        '/repos/acme/widgets/commits/M': {
+          sha: 'M',
+          parents: [{ sha: 'P' }],
+          commit: { message: 'fix' },
+          files: [{ filename: 'src/a.ts', patch: FIX_PATCH.replace('@@ -1,4', '@@ -101,4') }],
+        },
+        '/repos/acme/widgets/commits/O': {
+          sha: 'O',
+          parents: [{ sha: 'G' }],
+          files: [
+            {
+              filename: 'src/a.ts',
+              patch: '@@ -0,0 +1,3 @@\n+const bad1 = old()\n+const bad2 = old()\n+const bad3 = old()',
+            },
+          ],
+        },
+      },
+      blame: {
+        'P:src/a.ts': [
+          range('A', 1, 50, [pr(1)]),
+          range('B', 51, 100, [pr(2)]),
+          range('K', 101, 101, [pr(3)]),
+          range('O', 102, 104, [pr(4)]),
+          range('C', 105, 900, [pr(5)]),
+        ],
+      },
+    })
+    const evidence = (await buildBlameEvidence({ github, log: silentLog }, FIX))!
+    expect(github.asked.blames).toEqual(['P:src/a.ts'])
+    expect(github.asked.prsFor).toEqual([['K', 'O']])
+    expect(evidence.targets[0]).toMatchObject({ kind: 'pr', removedLines: 3 })
+    expect(evidence.targets[0]!.pr).toMatchObject({ number: 4 })
   })
 
   it('walks blame past a format commit to the true author (unmask)', async () => {
@@ -673,7 +821,7 @@ describe('buildBlameEvidence', () => {
     expect(concentrationGate(evidence.targets, evidence.removedTotal)).toBeNull()
   })
 
-  it('fails on a GitHub error, so the trace tries again, rather than deciding on the files that answered', async () => {
+  it('fails when GitHub blames none of the files, so the trace tries again', async () => {
     const refusing: GithubApi = {
       json: async () => null,
       paged: async () => [],
@@ -684,49 +832,35 @@ describe('buildBlameEvidence', () => {
     }
     await expect(buildBlameEvidence({ github: refusing, log: silentLog }, FIX)).rejects.toThrow('502')
 
-    // Two files changed; one blames, the other's blame times out. The survivor alone would clear the gate.
-    const blame = {
-      startingLine: 1,
-      endingLine: 4,
-      commit: {
-        oid: 'O',
-        committedDate: '2026-07-24T00:00:00Z',
-        messageHeadline: 'feat',
-        associatedPullRequests: assoc([]),
-      },
-    }
-    const partial = fakeGithub({
-      pulls: { 99: { mergeCommit: 'M' } },
-      json: {
-        '/repos/acme/widgets/commits/M': {
-          sha: 'M',
-          parents: [{ sha: 'P' }],
-          commit: { message: 'fix' },
-          files: [
-            { filename: 'src/a.ts', patch: FIX_PATCH },
-            { filename: 'src/b.ts', patch: FIX_PATCH },
-          ],
-        },
-        '/repos/acme/widgets/commits/O': {
-          sha: 'O',
-          parents: [{ sha: 'G' }],
-          commit: { message: 'feat' },
-          files: [
-            {
-              filename: 'src/a.ts',
-              patch: '@@ -0,0 +1,3 @@\n+const bad1 = old()\n+const bad2 = old()\n+const bad3 = old()',
-            },
-          ],
-        },
-      },
-      blame: { 'P:src/a.ts': [blame] },
-    })
-    const answered = partial.graphql.bind(partial)
-    partial.graphql = async <T>(q: string, vars: Record<string, unknown>): Promise<T> => {
-      if (vars.path === 'src/b.ts') throw new Error('GitHub GraphQL: 502')
-      return answered<T>(q, vars)
-    }
-    await expect(buildBlameEvidence({ github: partial, log: silentLog }, FIX)).rejects.toThrow('502')
+    // Both files' blames fail: nothing answered, which is not "nothing to blame".
+    const github = twoFiles({ a: 3, b: 3 })
+    failBlameOf(github, 'src/a.ts')
+    failBlameOf(github, 'src/b.ts')
+    await expect(buildBlameEvidence({ github, log: silentLog }, FIX)).rejects.toThrow('502')
+  })
+
+  it("leaves out a file GitHub can't blame, its removed lines counted for no one", async () => {
+    // Two files changed; b.ts's blame fails. a.ts alone would clear the gate (3 of 3), but b.ts's three removed
+    // lines could belong to anyone: 3 of 6 doesn't.
+    const github = twoFiles({ a: 3, b: 3 })
+    failBlameOf(github, 'src/b.ts')
+    const evidence = (await buildBlameEvidence({ github, log: silentLog }, FIX))!
+    expect(evidence.unblamedPaths).toEqual(['src/b.ts'])
+    expect(evidence.skipped).toContain('src/b.ts')
+    expect(evidence.lines.every((l) => l.path === 'src/a.ts')).toBe(true)
+    expect(evidence.removedTotal).toBe(6)
+    expect(evidence.targets[0]).toMatchObject({ kind: 'pr', removedLines: 3 })
+    expect(concentrationGate(evidence.targets, evidence.removedTotal)).toBeNull()
+  })
+
+  it('still decides when the files that answered hold the share whoever wrote the missing lines', async () => {
+    // 8 of a.ts's removed lines are #42's; b.ts's 2 can't be blamed. 8 of 10 clears the gate however b.ts blames.
+    const github = twoFiles({ a: 8, b: 2 })
+    failBlameOf(github, 'src/b.ts')
+    const evidence = (await buildBlameEvidence({ github, log: silentLog }, FIX))!
+    expect(evidence.unblamedPaths).toEqual(['src/b.ts'])
+    expect(evidence.removedTotal).toBe(10)
+    expect(concentrationGate(evidence.targets, evidence.removedTotal)?.pr).toMatchObject({ number: 42 })
   })
 
   it('degrades to null when GitHub names no merge commit, or nothing is blameable', async () => {

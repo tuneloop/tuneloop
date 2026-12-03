@@ -237,12 +237,17 @@ A sweep, a queue and a trace, in the control plane:
   - 30 days, not enterprise's 90, because the GitHub poll's first pass reads
     30 days of PRs (artifacts.md §4): an older bug's fix PR is never in the
     record, so the bug could only be `unlinked`.
-  - A bug with no fix PR yet, or whose blame GitHub failed, is traced again
-    once a day for two weeks after it closed. The two polls run apart, so a
-    bug closed as its PR merged is often traced before the PR is polled.
-  - A Jira or GitHub error fails the trace, which the queue retries (GitHub's
-    mid-blame as an unblamed row, retried as above), rather than deciding on
-    whatever answered: enterprise read an error as "no evidence".
+  - A bug with no fix PR yet, or whose blame GitHub failed (wholly or for
+    some files), is traced again once a day for two weeks after it closed or
+    was first traced, whichever is later. The two polls run apart, so a bug
+    closed as its PR merged is often traced before the PR is polled; and the
+    first sweep traces bugs closed up to 30 days before.
+  - A Jira or GitHub error fails the trace, which the queue retries hourly,
+    five times, then a day after the last when its row is one to retry,
+    rather than deciding on whatever answered: enterprise read an error as
+    "no evidence". GitHub failing every file of a fix's blame is recorded
+    `blame-failed`, apart from a fix with nothing to blame (`no-blame`), and
+    never over a row already blamed for the same fix.
 - **The trace** (`defect-trace.ts`), per bug:
   - its fix PR: its key in a merged PR's branch or title, then a session
     that worked on both, then a PR the ticket's text names as the fix. Of
@@ -252,7 +257,13 @@ A sweep, a queue and a trace, in the control plane:
     never its fix; enterprise took the newest merge, follow-ups included;
   - the fix's landed diff, blamed through GitHub's GraphQL at the commit
     before it, each blamed commit resolved to the innermost PR that carried
-    it, past reformatting commits (`defect-blame.ts`);
+    it, past reformatting commits (`defect-blame.ts`). The PRs are asked for
+    after the blame, for only the commits that own the fix's lines: in one
+    query, as enterprise did, GitHub gives up on a large file. A file GitHub
+    still won't blame is left out, its removed lines counting in the 60%
+    below for no one, so it can stop a link but never make one; the row
+    records which, and never replaces one blamed from every file of the
+    same fix;
   - the origin, when one PR or commit holds at least 60% of the blamed
     removed lines and at least 3: `linked`, `traced`. Otherwise `untraced`;
     with no fix PR, `unlinked`. Both are shown, and neither is counted.

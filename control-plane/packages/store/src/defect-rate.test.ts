@@ -66,6 +66,7 @@ function linkedDefect(over: Partial<DefectListRow> = {}): DefectListRow {
     llmVerdict: null,
     llmInsight: null,
     llmModel: null,
+    unblamedPaths: [],
     llmFailed: false,
     createdAt: NOW,
     updatedAt: NOW,
