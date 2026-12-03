@@ -1,32 +1,50 @@
 /**
- * Enterprise's defect-agent.test.ts, ported as it is. The investigation agent: the code-enforced finish gate (high-confidence
- * only, seen-targets only, causality), the tool loop over a scripted LLM, and
- * the budget-exhaustion forced finish. GitHub and the LLM are both fakes —
- * the contract under test is the loop's, not a provider's.
+ * Enterprise's defect-agent.test.ts, ported, with the model's turns as tool calls (AL-314). The investigation agent:
+ * the code-enforced finish gate (high-confidence only, seen-targets only, causality), the tool loop over a scripted
+ * LLM, and the budget-exhaustion forced finish. GitHub and the LLM are both fakes — the contract under test is the
+ * loop's, not a provider's.
  */
 import { describe, expect, it } from 'vitest'
-import type { LlmClient } from '@tuneloop/cp-analysis/enterprise/core/processor'
 import { cleanCulprits, clipDiffPreferring, investigateOrigin, MAX_AGENT_STEPS, type AgentInput } from './defect-agent'
 import { parseCommitFiles, type BlameEvidence, type BlamedLine, type Logger } from './defect-blame'
 import type { GithubApi } from './github-api'
+import type { AnalysisModel } from './gateway-model'
 
 const silentLog: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }
 
 const FIX = { repoOwner: 'acme', repoName: 'widgets', number: 99, mergedAt: '2026-08-01T00:00:00Z', title: 'the fix' }
 
-/** An LlmClient that replays a scripted list of next_action payloads. */
-function scriptedLlm(actions: Array<Record<string, unknown>>): LlmClient & { calls: string[] } {
+/**
+ * A model that replays a scripted list of tool calls, the last one forever: each `{ action, ...input }` is a call to
+ * the tool named `action`. It records each turn's prompt, the tools that turn offered and the effort it asked at.
+ */
+function scriptedLlm(
+  actions: Array<Record<string, unknown>>,
+): AnalysisModel & { calls: string[]; offered: string[][]; efforts: Array<string | undefined> } {
   let i = 0
   const calls: string[] = []
+  const offered: string[][] = []
+  const efforts: Array<string | undefined> = []
   return {
     provider: 'fake',
     model: 'fake',
     calls,
-    async completeStructured({ user }) {
+    offered,
+    efforts,
+    async completeStructured() {
+      throw new Error('the agent asks with chooseTool')
+    },
+    async chooseTool({ user, tools, effort }) {
       calls.push(user)
-      const data = actions[Math.min(i, actions.length - 1)]!
+      offered.push(tools.map((t) => t.name))
+      efforts.push(effort)
+      const { action, ...input } = actions[Math.min(i, actions.length - 1)]!
       i++
-      return { data, usage: { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 } }
+      return {
+        name: String(action),
+        input,
+        usage: { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 },
+      }
     },
   }
 }
@@ -300,6 +318,39 @@ describe('investigateOrigin — the loop', () => {
     expect(out.origin).toBeNull()
     expect(out.steps).toBe(MAX_AGENT_STEPS)
     expect(llm.calls[llm.calls.length - 1]).toContain('Budget exhausted')
+    // Each action is its own tool; the last turn offers only finish, since a forced tool_choice is a 400 on models
+    // that think.
+    expect(llm.offered[0]).toEqual(['get_pr', 'get_commit', 'expand_context', 'blame_before', 'finish'])
+    expect(llm.offered.slice(1, MAX_AGENT_STEPS).every((o) => o.length === 5)).toBe(true)
+    expect(llm.offered[MAX_AGENT_STEPS]).toEqual(['finish'])
+    // Every turn at high effort: at the default the model linked without opening what it named.
+    expect(llm.efforts).toEqual(Array(MAX_AGENT_STEPS + 1).fill('high'))
+  })
+
+  it("a call to a tool it wasn't offered costs a step and names the tools, not a crash", async () => {
+    const llm = scriptedLlm([
+      { action: 'read_file', path: 'src/a.ts' },
+      { action: 'finish', originKind: 'none', confidence: 'low', rationale: 'r', ...INSIGHT },
+    ])
+    const out = await investigateOrigin({ github: fakeGithub({}), llm, log: silentLog }, input())
+    expect(out.steps).toBe(1)
+    expect(llm.calls[1]).toContain('Tool call 1: read_file')
+    expect(llm.calls[1]).toMatch(/no tool named read_file.*get_pr, get_commit, expand_context, blame_before, finish/s)
+  })
+
+  it('a tool name that differs only in letter case runs as that tool', async () => {
+    const llm = scriptedLlm([
+      { action: 'Get_Commit', sha: 'O' },
+      { action: 'FINISH', originKind: 'pr', originNumber: 41, confidence: 'high', rationale: 'r', ...INSIGHT },
+    ])
+    const github = fakeGithub({
+      '/repos/acme/widgets/commits/O': { sha: 'O', parents: [{ sha: 'G' }], commit: { message: 'feat' }, files: [] },
+      'paged:/repos/acme/widgets/commits/O/pulls': [{ number: 41, merged_at: '2026-07-20T00:00:00Z' }],
+      '/repos/acme/widgets/pulls/41': { title: 'the real origin', merged_at: '2026-07-20T00:00:00Z' },
+    })
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(llm.calls[1]).toContain('Tool call 1: get_commit(O)')
+    expect(out.origin).toMatchObject({ kind: 'pr', pr: { number: 41 } })
   })
 })
 

@@ -45,7 +45,7 @@ import type { DB } from '@tuneloop/cp-store'
 import { analysisModelOf, type AnalysisUse } from '@tuneloop/cp-store/analysis-setup'
 import { jiraConfigOf } from '@tuneloop/cp-store/jira'
 import { JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gateway'
-import { gatewayModel, type GatewayModelOptions } from './gateway-model'
+import { gatewayModel, type AnalysisModel, type GatewayModelOptions } from './gateway-model'
 import type { Labeller } from './router-labels'
 
 export interface EnrichDeps {
@@ -206,7 +206,7 @@ export function analysisModelFor(
   options: Pick<GatewayModelOptions, 'fetchImpl'> = {},
   use: AnalysisUse = 'sessions',
 ) {
-  return async (orgId: string): Promise<LlmClient | null> => {
+  return async (orgId: string): Promise<AnalysisModel | null> => {
     if (!gatewayUrl) return null
     const setup = await analysisModelOf(db, orgId, use)
     if (!setup) return null
