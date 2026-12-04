@@ -17,10 +17,15 @@ import { Metrics } from '@/pages/Metrics'
 import { Gateway } from '@/pages/Gateway'
 import { GithubInstalled } from '@/pages/GithubInstalled'
 import { GithubSetup } from '@/pages/GithubSetup'
+import { Onboarding } from '@/pages/onboarding/Onboarding'
 import { SessionReplay } from '@/pages/SessionReplay'
 import { Sessions } from '@/pages/Sessions'
 import { Settings } from '@/pages/Settings'
+import { ConfigProvider } from '@/config-state'
+import { onboarding as onboardingApi } from '@/lib/api'
 import { gatewayTabFor } from '@/lib/gateway-route'
+import { Logo } from '@/components/Logo'
+import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/misc'
 import { navigate, usePath } from '@/router'
 import { useSession } from '@/session'
@@ -60,32 +65,9 @@ function tabFor(path: string): string {
 /** The masthead, tab nav and main column share one measure. */
 const MEASURE = 'mx-auto w-full max-w-[1180px] px-7'
 
-/** Enterprise's loop mark. Emerald on paper in the masthead. */
-function Logo() {
-  return (
-    <svg className="block flex-none" width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
-      <path
-        d="M 23.5 11 A 8.5 8.5 0 1 0 24.5 16"
-        fill="none"
-        stroke="#0f7a55"
-        strokeWidth="3.2"
-        strokeLinecap="round"
-      />
-      <path
-        d="M 24.5 8.5 L 24.5 12.5 L 20.5 12.5"
-        fill="none"
-        stroke="#0f7a55"
-        strokeWidth="3.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
 export function App() {
   const path = usePath()
-  const { me, loading, signOut } = useSession()
+  const { me, loading, refresh, signOut } = useSession()
 
   if (path === '/invite') return <AcceptInvite />
   // Public: a GitHub owner sent a setup or install link may have no account here.
@@ -95,6 +77,15 @@ export function App() {
     return <div className="flex min-h-full items-center justify-center text-sm text-muted-fg">Loading…</div>
   }
   if (!me) return <Auth />
+  const adminViewer = isAdmin(me.user.role)
+  if (adminViewer && (me.org?.onboardingStatus === 'in_progress' || path === '/onboarding')) {
+    return (
+      <ConfigProvider>
+        <Onboarding onExit={(dest) => navigate(dest ?? '/benchmarks')} />
+      </ConfigProvider>
+    )
+  }
+  const showResumeSetup = adminViewer && me.org?.onboardingStatus === 'skipped' && !me.org.hasStudies
   // Before Sessions mounts, so it reads `?import=1` and opens with the import dialog.
   if (path === '/import') window.history.replaceState({}, '', '/sessions?import=1')
   // With its query, so a link to a study or run still opens it.
@@ -107,19 +98,36 @@ export function App() {
         <div className={cn(MEASURE, 'flex items-center gap-3 py-[19px]')}>
           <Logo />
           <span className="font-heading text-[23px] font-semibold tracking-[-0.01em]">tuneloop-router</span>
-          <div className="ml-auto flex min-w-0 flex-col items-end gap-0.5 text-[12px] text-muted-fg">
-            <div className="flex items-center gap-1.5">
-              <span className="truncate">{me.org?.name ?? 'tuneloop'}</span>
-              <Badge tone="primary">{ROLE_LABELS[me.user.role]}</Badge>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="truncate">{me.user.email}</span>
-              <button
-                onClick={() => void signOut()}
-                className="text-muted-fg underline transition-colors hover:text-primary"
+          <div className="ml-auto flex items-center gap-4">
+            {showResumeSetup && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  void onboardingApi
+                    .resume()
+                    .then(() => refresh())
+                    .then(() => navigate('/onboarding'))
+                }}
               >
-                Sign out
-              </button>
+                Finish setup
+              </Button>
+            )}
+            <div className="flex min-w-0 flex-col items-end gap-0.5 text-[12px] text-muted-fg">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate">{me.org?.name ?? 'tuneloop'}</span>
+                <Badge tone="primary">{ROLE_LABELS[me.user.role]}</Badge>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="truncate">{me.user.email}</span>
+                <button
+                  onClick={() => void signOut()}
+                  className="text-muted-fg underline transition-colors hover:text-primary"
+                >
+                  Sign out
+                </button>
+              </div>
             </div>
           </div>
         </div>
