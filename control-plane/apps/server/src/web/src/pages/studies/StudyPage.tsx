@@ -17,6 +17,7 @@ import { Alert } from '@/components/ui/misc'
 import { Button } from '@/components/ui/button'
 import { ConfirmButton } from '@/components/ui/confirm-button'
 import { Seg } from '@/components/ui/seg'
+import { navigate } from '@/router'
 import { cn } from '@/lib/utils'
 import { Leaderboard, QualityCost, pct, signed } from '../benchmarks/Judging'
 import {
@@ -65,11 +66,15 @@ const DROPPED: Record<string, string> = {
 
 export function StudyPage({
   id,
+  welcome = false,
+  onDismissWelcome,
   onBack,
   onSession,
   onRun,
 }: {
   id: string
+  welcome?: boolean
+  onDismissWelcome?: () => void
   onBack: () => void
   onSession: (session: string) => void
   onRun: (run: string) => void
@@ -170,6 +175,36 @@ export function StudyPage({
       />
       {adding === 'sessions' ? <AddSessions study={study} onClose={() => setAdding(null)} onAdded={added} /> : null}
       {adding === 'configs' ? <AddConfigs study={study} onClose={() => setAdding(null)} onAdded={added} /> : null}
+      {welcome ? (
+        <Alert tone="info">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex max-w-[760px] flex-col gap-1">
+              <span className="font-semibold">Your first study is running</span>
+              <span>
+                Tuneloop is preparing an isolated repository environment, replaying your session under each model, and
+                grading the results side by side. This runs in the background — while it finishes, you can also{' '}
+                <button
+                  type="button"
+                  onClick={() => navigate('/gateway/keys')}
+                  className="font-medium text-primary underline-offset-2 hover:underline"
+                >
+                  connect your coding agents to the Gateway
+                </button>{' '}
+                to capture future sessions automatically.
+              </span>
+            </div>
+            {onDismissWelcome && (
+              <button
+                type="button"
+                onClick={onDismissWelcome}
+                className="shrink-0 text-[12px] text-muted-fg hover:text-fg"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        </Alert>
+      ) : null}
       {cancelError ? <Alert>{cancelError.message}</Alert> : null}
       {study.error ? <Alert>{study.error}</Alert> : null}
       {study.shortReason ? (

@@ -152,6 +152,14 @@ export function Sessions() {
   const [hidden, setHidden] = useState<{ sessions: number; costUsd: number } | null>(null)
   const [open, setOpen] = useState<string | null>(() => new URLSearchParams(window.location.search).get('session'))
   const [importing, setImporting] = useState(() => new URLSearchParams(window.location.search).get('import') === '1')
+  const [welcomeGateway, setWelcomeGateway] = useState(
+    () => new URLSearchParams(window.location.search).get('welcome') === 'gateway',
+  )
+
+  useEffect(() => {
+    if (welcomeGateway) window.history.replaceState({}, '', urlFor(filters, open, importing))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [welcomeGateway])
 
   // The list, for these filters. A response for filters since replaced is dropped.
   useEffect(() => {
@@ -320,6 +328,28 @@ export function Sessions() {
             </button>
           </span>
         </div>
+      ) : null}
+
+      {welcomeGateway ? (
+        <Alert tone="info">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex max-w-[760px] flex-col gap-1">
+              <span className="font-semibold">Gateway capture is ready</span>
+              <span>
+                Sessions sent through your gateway will appear here once captured, and you can benchmark them across
+                models anytime under <span className="font-medium">Benchmarks</span>. You can also import existing local
+                transcripts anytime using the button above.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWelcomeGateway(false)}
+              className="text-[12px] font-medium text-muted-fg hover:text-fg"
+            >
+              Dismiss
+            </button>
+          </div>
+        </Alert>
       ) : null}
 
       {error ? <Alert>{error.message}</Alert> : null}

@@ -31,6 +31,7 @@ import {
   MIN_PASSWORD,
   normalizeEmail,
   orgCount,
+  readOnboardingSummary,
   tooLongToHash,
   verifyPassword,
   type PgHandle,
@@ -60,7 +61,12 @@ const SignupBody = z.object({
   email,
   password,
   name: displayName,
-  orgName: z.string().trim().min(1, 'an organization name is required').max(120),
+  orgName: z
+    .string()
+    .trim()
+    .max(120)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : 'Personal')),
 })
 
 const LoginBody = z.object({
@@ -121,7 +127,15 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
       setSessionCookie(reply, sid, deps.cookieSecure)
       return reply.code(201).send({
         user: { id: created.userId, email: body.email, name: body.name, role: 'owner', team: null },
-        org: { id: created.orgId, name: body.orgName, slug: created.slug },
+        org: {
+          id: created.orgId,
+          name: body.orgName,
+          slug: created.slug,
+          activeConfigVersion: null,
+          routingSource: 'template',
+          onboardingStatus: 'in_progress',
+          hasStudies: false,
+        },
       })
     } catch (err) {
       if (err instanceof EmailTakenError) {
@@ -183,10 +197,11 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
   app.get('/api/auth/me', async (request, reply) => {
     if (!request.viewer) return reply.code(401).send({ error: 'not authenticated' })
     const viewer = viewerOf(request)
-    const [org, team] = await Promise.all([
+    const [org, team, onboarding] = await Promise.all([
       findOrg(deps.db, viewer.orgId),
       // The team they are on now, for the pages a team lead sees it on (docs/metrics.md §2).
       currentTeamOf(deps.db, viewer.orgId, viewer.id),
+      readOnboardingSummary(deps.db, viewer.orgId),
     ])
     return reply.send({
       user: { id: viewer.id, email: viewer.email, name: viewer.name, role: viewer.role, team },
@@ -197,6 +212,8 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
             slug: org.slug,
             activeConfigVersion: org.activeConfigVersion,
             routingSource: org.routingSource,
+            onboardingStatus: onboarding.onboardingStatus,
+            hasStudies: onboarding.hasStudies,
           }
         : null,
     })

@@ -91,6 +91,33 @@ describe('signup', () => {
     const body = res.json() as { fields: { path: string }[] }
     expect(body.fields.map((f) => f.path)).toContain('password')
   })
+
+  it('defaults orgName to Personal when omitted on minimal first-run signup, and reports onboarding in_progress', async () => {
+    const res = await h.app.inject({
+      method: 'POST',
+      url: '/api/auth/signup',
+      payload: { email: 'minimal@example.test', password: 'correct-horse-battery' },
+    })
+    expect(res.statusCode).toBe(201)
+    const body = res.json() as {
+      org: { id: string; name: string; slug: string; onboardingStatus: string; hasStudies: boolean }
+    }
+    expect(body.org.name).toBe('Personal')
+    expect(body.org.slug.startsWith('personal')).toBe(true)
+    expect(body.org.onboardingStatus).toBe('in_progress')
+    expect(body.org.hasStudies).toBe(false)
+
+    const me = await h.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: cookieOf(res.headers as Record<string, unknown>) },
+    })
+    expect(me.statusCode).toBe(200)
+    expect((me.json() as { org: { onboardingStatus: string; hasStudies: boolean } }).org).toMatchObject({
+      onboardingStatus: 'in_progress',
+      hasStudies: false,
+    })
+  })
 })
 
 describe('login', () => {
