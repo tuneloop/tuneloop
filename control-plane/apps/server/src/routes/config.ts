@@ -780,6 +780,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       // compared against it and a rollback restore it.
       source: { rows, routingSource: org?.routingSource ?? 'template' },
     })
+    await deps.validator?.reconcile().catch((err: unknown) => {
+      request.log.warn({ err }, 'gateway reconcile nudge after publish failed')
+    })
     return reply.code(201).send({ version, aliases: report.aliases ?? [], warnings: report.warnings ?? [] })
   })
 

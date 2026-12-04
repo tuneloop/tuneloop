@@ -93,6 +93,22 @@ describe('minting', () => {
     expect((await mint(owner, { name: 'x', expiresInDays: 10_000 })).statusCode).toBe(400)
     expect((await mint(owner, { name: 'x', expiresInDays: 1.5 })).statusCode).toBe(400)
   })
+
+  it('nudges the gateway to reconcile on mint and revoke, and degrades cleanly when the nudge fails', async () => {
+    const before = h.validator.reconciles
+    const minted = await mint(owner, { name: 'nudge-check' })
+    expect(minted.statusCode).toBe(201)
+    expect(h.validator.reconciles).toBe(before + 1)
+
+    const { id } = minted.json() as { id: string }
+    h.validator.failReconcile = true
+    try {
+      const revoked = await as(h.app, owner, { method: 'POST', url: `/api/keys/${id}/revoke` })
+      expect(revoked.statusCode).toBe(200)
+    } finally {
+      h.validator.failReconcile = false
+    }
+  })
 })
 
 describe('what each role may do', () => {

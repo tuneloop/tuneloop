@@ -58,6 +58,10 @@ export interface FakeValidator extends Validator {
   customLists: Record<string, FetchedList>
   /** Every custom fetch it was asked for, newest last. */
   fetched: CustomFetch[]
+  /** How many times `reconcile()` was called. */
+  reconciles: number
+  /** Set to make `reconcile()` alone reject with `ValidatorUnavailable`. */
+  failReconcile: boolean
 }
 
 const VOCABULARY: Vocabulary = {
@@ -138,6 +142,8 @@ export function fakeValidator(): FakeValidator {
     priced: [],
     customLists: {},
     fetched: [],
+    reconciles: 0,
+    failReconcile: false,
     /**
      * An accepting verdict hands back a snapshot, as the real one does: the
      * document it was sent, marked. The real one expands typed providers; this
@@ -211,6 +217,10 @@ export function fakeValidator(): FakeValidator {
       fake.fetched.push(request)
       return fake.customLists[request.path] ?? { status: 404, body: null, problem: null }
     },
+    async reconcile() {
+      if (fake.unavailable || fake.failReconcile) throw new ValidatorUnavailable('the fake validator is down')
+      fake.reconciles += 1
+    },
   }
   return fake
 }
@@ -254,6 +264,8 @@ export async function createHarness(
     /** The blob store imported repos are written to; none when absent, as with neither variable set. */
     blobWriter?: BlobWriter | null
     maxRepoBundleBytes?: number
+    publicGatewayUrl?: string | null
+    gatewayUrl?: string | null
   } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
@@ -281,6 +293,8 @@ export async function createHarness(
     ...(options.blobs ? { blobs: options.blobs } : {}),
     ...(options.blobWriter ? { blobWriter: options.blobWriter } : {}),
     ...(options.maxRepoBundleBytes ? { maxRepoBundleBytes: options.maxRepoBundleBytes } : {}),
+    ...(options.publicGatewayUrl !== undefined ? { publicGatewayUrl: options.publicGatewayUrl } : {}),
+    ...(options.gatewayUrl !== undefined ? { gatewayUrl: options.gatewayUrl } : {}),
   })
   return {
     app,

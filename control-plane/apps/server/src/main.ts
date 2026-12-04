@@ -71,6 +71,8 @@ const app = await buildApp({
   configKey,
   cookieSecure: config.cookieSecure,
   publicOrigin: config.publicOrigin,
+  publicGatewayUrl: config.publicGatewayUrl,
+  gatewayUrl: config.gatewayUrl,
   sandboxProviders: config.sandboxProviders,
   defaultBaseImage: config.defaultBaseImage,
   logLevel: config.logLevel,

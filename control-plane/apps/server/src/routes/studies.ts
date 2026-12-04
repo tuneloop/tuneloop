@@ -199,6 +199,9 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         force: body.force,
         createdBy: v.userId,
       })
+      await deps.validator?.reconcile().catch((err: unknown) => {
+        request.log.warn({ err }, 'gateway reconcile nudge after study create failed')
+      })
       return reply.code(201).send({ study })
     } catch (error) {
       return refused(reply, error)

@@ -141,6 +141,7 @@ services:
     environment:
       <<: [*database, *config-key]
       TUNELOOP_GATEWAY_URL: http://gateway:4318
+      PUBLIC_GATEWAY_URL: http://localhost:4318
       # No CONTROL_PLANE_ORIGIN: with nothing in front rewriting Host, the
       # request's own is right, so http://localhost:4400 and
       # http://127.0.0.1:4400 both pass the CSRF check and both give the

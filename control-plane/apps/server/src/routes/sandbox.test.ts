@@ -110,9 +110,11 @@ describe('reading', () => {
 
 describe('choosing a provider', () => {
   it('kubernetes, with our image and four at once when it names neither', async () => {
+    const reconcilesBefore = h.validator.reconciles
     const before = Date.now()
     const res = await save(admin, { provider: 'kubernetes' })
     expect(res.statusCode).toBe(200)
+    expect(h.validator.reconciles).toBe(reconcilesBefore + 1)
     const { offered, setup } = res.json()
     expect(offered).toEqual(['kubernetes', 'docker', 'modal'])
     expect(setup).toEqual({

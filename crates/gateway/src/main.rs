@@ -135,8 +135,10 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
 
-    // One pass every interval, for as long as the process runs. A publish or a
-    // revocation reaches this gateway here and nowhere else.
+    // One pass every interval, or immediately when `/internal/config/reconcile`
+    // wakes it, for as long as the process runs. `store` and `config_key` stay
+    // owned by this task alone.
+    let (reconcile_trigger, reconcile_rx) = reconcile::channel();
     {
         let store = Store::connect(&database_url)
             .await
@@ -144,12 +146,15 @@ async fn main() -> anyhow::Result<()> {
         let orgs = orgs.clone();
         let keys = keys.clone();
         let client = client.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(RECONCILE_INTERVAL).await;
-                reconcile::reconcile(&store, &orgs, &keys, &config_key, &client).await;
-            }
-        });
+        tokio::spawn(reconcile::run_loop(
+            store,
+            orgs,
+            keys,
+            config_key,
+            client,
+            RECONCILE_INTERVAL,
+            reconcile_rx,
+        ));
     }
 
     // A drained day-file is a second, uncompressed copy of what S3 and Postgres
@@ -231,10 +236,13 @@ async fn main() -> anyhow::Result<()> {
         .context("installing the SIGTERM handler")?;
 
     tracing::info!(%bind, "tuneloop-router listening");
-    axum::serve(listener, app::router(state))
-        .with_graceful_shutdown(shutdown_signal(terminate))
-        .await
-        .context("serving")?;
+    axum::serve(
+        listener,
+        app::router_with_reconcile(state, reconcile_trigger),
+    )
+    .with_graceful_shutdown(shutdown_signal(terminate))
+    .await
+    .context("serving")?;
 
     // Every capture handle lived in the router's state, so the queue closes
     // once the last open request has submitted its trace.

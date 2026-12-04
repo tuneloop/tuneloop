@@ -78,6 +78,8 @@ export interface TeamRef {
   name: string
 }
 
+export type OnboardingStatus = 'in_progress' | 'completed' | 'skipped'
+
 export interface Me {
   user: { id: string; email: string; name: string | null; role: OrgRole; team: TeamRef | null }
   org: {
@@ -86,6 +88,8 @@ export interface Me {
     slug: string
     activeConfigVersion: number | null
     routingSource: 'template' | 'forked'
+    onboardingStatus: OnboardingStatus
+    hasStudies: boolean
   } | null
 }
 
@@ -106,9 +110,32 @@ export const auth = {
   me: () => api.get<Me>('/api/auth/me'),
   bootstrap: () => api.get<{ anyOrgs: boolean }>('/api/auth/bootstrap'),
   login: (email: string, password: string) => api.post<Me>('/api/auth/login', { email, password }),
-  signup: (input: { email: string; password: string; orgName: string; name?: string }) =>
+  signup: (input: { email: string; password: string; orgName?: string; name?: string }) =>
     api.post<Me>('/api/auth/signup', input),
   logout: () => api.post<{ ok: true }>('/api/auth/logout'),
+}
+
+export interface OnboardingStateResponse {
+  status: OnboardingStatus
+  hasStudies: boolean
+  gatewayOrigin: string
+  imports: {
+    uploadsTotal: number
+    uploadsPending: number
+    sessionsImported: number
+    runnableSessions: number
+    reposImported: number
+  }
+  capture: {
+    requestsCaptured: number
+  }
+}
+
+export const onboarding = {
+  status: () => api.get<OnboardingStateResponse>('/api/onboarding/status'),
+  skip: () => api.post<{ ok: true; status: OnboardingStatus }>('/api/onboarding/skip'),
+  complete: () => api.post<{ ok: true; status: OnboardingStatus }>('/api/onboarding/complete'),
+  resume: () => api.post<{ ok: true; status: OnboardingStatus }>('/api/onboarding/resume'),
 }
 
 export const members = {

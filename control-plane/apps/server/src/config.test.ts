@@ -6,7 +6,7 @@
  * token, so it is offered everywhere, on top of whatever this lists.
  */
 import { describe, expect, it } from 'vitest'
-import { loadServerConfig } from './config'
+import { loadServerConfig, resolveGatewayOrigin } from './config'
 
 const withProviders = (value: string | undefined) =>
   loadServerConfig({
@@ -47,5 +47,48 @@ describe('SANDBOX_BASE_IMAGE', () => {
 
   it('names a deployment’s own, as the mining service’s does', () => {
     expect(withImage(' registry.internal/sandbox:7 ').defaultBaseImage).toBe('registry.internal/sandbox:7')
+  })
+})
+
+describe('PUBLIC_GATEWAY_URL and resolveGatewayOrigin', () => {
+  it('reads PUBLIC_GATEWAY_URL without trailing slashes, or null when absent', () => {
+    expect(loadServerConfig({ DATABASE_URL: 'postgres://cp.test/db' }).publicGatewayUrl).toBeNull()
+    expect(
+      loadServerConfig({
+        DATABASE_URL: 'postgres://cp.test/db',
+        PUBLIC_GATEWAY_URL: 'https://gateway.acme.example///',
+      }).publicGatewayUrl,
+    ).toBe('https://gateway.acme.example')
+  })
+
+  it('prefers PUBLIC_GATEWAY_URL, rewrites a Docker service hostname on loopback, and otherwise uses gatewayUrl', () => {
+    expect(
+      resolveGatewayOrigin('http://localhost:4400', {
+        publicGatewayUrl: 'https://gw.acme.example',
+        gatewayUrl: 'http://gateway:4318',
+      }),
+    ).toBe('https://gw.acme.example')
+
+    // Docker compose with TUNELOOP_GATEWAY_URL=http://gateway:4318 opened at localhost or 127.0.0.1:
+    expect(
+      resolveGatewayOrigin('http://localhost:4400', {
+        publicGatewayUrl: null,
+        gatewayUrl: 'http://gateway:4318',
+      }),
+    ).toBe('http://localhost:4318')
+    expect(
+      resolveGatewayOrigin('http://127.0.0.1:4400', {
+        publicGatewayUrl: null,
+        gatewayUrl: 'http://gateway:4318',
+      }),
+    ).toBe('http://127.0.0.1:4318')
+
+    // Local dev with TUNELOOP_GATEWAY_URL=http://127.0.0.1:4318:
+    expect(
+      resolveGatewayOrigin('http://localhost:4400', {
+        publicGatewayUrl: null,
+        gatewayUrl: 'http://127.0.0.1:4318',
+      }),
+    ).toBe('http://127.0.0.1:4318')
   })
 })

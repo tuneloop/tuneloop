@@ -36,6 +36,7 @@ import { registerJiraRoutes } from './routes/jira'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerMetricRoutes } from './routes/metrics'
+import { registerOnboardingRoutes } from './routes/onboarding'
 import { registerOrgRoutes } from './routes/org'
 import { registerRoutingDraftRoutes } from './routes/routing-drafts'
 import { registerSandboxRoutes } from './routes/sandbox'
@@ -50,6 +51,10 @@ export interface AppDeps {
   cookieSecure?: boolean
   /** The origin this control plane is reached at; null derives it per request. */
   publicOrigin?: string | null
+  /** The gateway URL a developer's coding agent reaches from the host/browser; null derives it from `gatewayUrl` or the request. */
+  publicGatewayUrl?: string | null
+  /** The gateway's configured base URL (`TUNELOOP_GATEWAY_URL`), for deriving `gatewayOrigin` when `publicGatewayUrl` is unset. */
+  gatewayUrl?: string | null
   /**
    * The gateway's configuration validator. Null leaves the editing surface
    * readable and refuses every write with a 503 -- see `routes/config.ts`.
@@ -121,7 +126,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerTeamRoutes(app, { db: deps.db })
-  registerKeyRoutes(app, { db: deps.db })
+  registerKeyRoutes(app, { db: deps.db, validator: deps.validator ?? null })
   registerIngestRoutes(app, { db: deps.db })
   registerImportRepoRoutes(app, {
     db: deps.db,
@@ -133,6 +138,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     publicOrigin,
   })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
+  registerOnboardingRoutes(app, {
+    db: deps.db,
+    publicOrigin,
+    publicGatewayUrl: deps.publicGatewayUrl ?? null,
+    gatewayUrl: deps.gatewayUrl ?? null,
+  })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerArtifactRoutes(app, { db: deps.db })
@@ -140,6 +151,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerSandboxRoutes(app, {
     db: deps.db,
     configKey: deps.configKey ?? null,
+    validator: deps.validator ?? null,
     sandboxProviders: deps.sandboxProviders ?? [],
     defaultBaseImage: deps.defaultBaseImage ?? DEFAULT_BASE_IMAGE,
   })

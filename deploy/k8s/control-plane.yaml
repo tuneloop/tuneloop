@@ -101,6 +101,12 @@ spec:
             # it to the Ingress's host.
             - name: CONTROL_PLANE_ORIGIN
               value: https://control.example.com
+            # Where a developer's coding agent reaches the gateway from outside
+            # the cluster, shown in onboarding setup snippets. TUNELOOP_GATEWAY_URL
+            # above is the in-cluster Service, which no client machine can reach;
+            # the cluster's overlay sets this to the gateway Ingress's host.
+            - name: PUBLIC_GATEWAY_URL
+              value: https://gateway.example.com
             # Note what is NOT here: CONTROL_PLANE_COOKIE_INSECURE. The ALB
             # terminates TLS, so the browser is on https:// and a `Secure`
             # session cookie is both correct and required. Setting that
