@@ -61,6 +61,8 @@ patches:
                 env:
                   - name: CONTROL_PLANE_ORIGIN
                     value: https://control-k8s.tuneloop.io
+                  - name: PUBLIC_GATEWAY_URL
+                    value: https://gateway-k8s.tuneloop.io
   - patch: |
       apiVersion: v1
       kind: ServiceAccount

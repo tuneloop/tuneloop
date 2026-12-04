@@ -51,6 +51,7 @@ dev:web` runs Vite with hot reload, proxying `/api` to the API.
 | `DATABASE_URL` | yes | The same database the gateway uses |
 | `PORT` / `HOST` | no | Default `4400` / `0.0.0.0` |
 | `CONTROL_PLANE_ORIGIN` | no | The external origin, for invitation links and the CSRF check. Needed only behind a proxy that rewrites `Host` |
+| `PUBLIC_GATEWAY_URL` | no | The external gateway origin shown in onboarding agent setup snippets when `TUNELOOP_GATEWAY_URL` is an in-cluster or container-network address |
 | `CONTROL_PLANE_COOKIE_INSECURE` | no | `1` for plain-HTTP localhost. A `Secure` cookie is never sent over `http://`, so login silently fails without this in development |
 | `TUNELOOP_GATEWAY_URL` | for editing | The gateway, for the configuration validator |
 | `TUNELOOP_CONFIG_KEY` | for editing and credentials | The same master key the gateway holds, 64 hex characters. It seals provider credentials under the organization's id, and it derives the validator's bearer token. Without it the surface works and the two credential routes answer 503 |

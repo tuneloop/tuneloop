@@ -124,9 +124,8 @@ When `GET /api/auth/bootstrap` returns `{ anyOrgs: false }`:
   - **Privacy & scope reassurance (directly below the command):**
     - On localhost (`localhost` / `127.0.0.1`): `Reads Claude Code, Codex, opencode, and pi transcripts and git repos from this machine and uploads them to your local Docker volumes. Nothing leaves your machine.`
     - On non-localhost origins (self-hosted K8s): `Reads Claude Code, Codex, opencode, and pi transcripts and git repos from your machine and uploads them to your Tuneloop server (<origin>).`
-  - **Helpful flags & Node fallback (compact expandable disclosures):**
+  - **Helpful flags (compact expandable disclosure):**
     - `Preview or narrow what gets imported`: shows `--dry-run` (preview without uploading), `--since 14` (days), `--dir ~/work/repo`, `--harness claude-code,codex`, `--limit 20`.
-    - `Don't have Node 22+ installed?`: shows the one-line Docker container fallback (`docs/local-session-import.md` §1) so a host missing Node ≥ 22 isn't blocked.
   - **Live import poller & progression:**
     - Starts polling `GET /api/import/status` every 2 seconds as soon as Step 1 is active (and immediately on window `focus`), independent of whether the user clicked the `Copy` button or copied manually from the terminal.
     - **States:**

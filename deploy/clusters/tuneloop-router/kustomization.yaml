@@ -60,6 +60,8 @@ patches:
                 env:
                   - name: CONTROL_PLANE_ORIGIN
                     value: https://control-int.tuneloop.io
+                  - name: PUBLIC_GATEWAY_URL
+                    value: https://gateway-int.tuneloop.io
   # The roles eksctl made (`eksctl create iamserviceaccount`), which annotated
   # the accounts themselves; stated here so that applying the manifests keeps
   # them. The control plane's has none yet.
