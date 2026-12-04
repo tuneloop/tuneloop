@@ -154,9 +154,11 @@ export function buildHarnessConfig(
     const codexModel = useOpenaiSubAuth
       ? (resolved.exampleModels.find((m) => m.startsWith('gpt-')) ?? 'gpt-6-astra')
       : resolved.defaultModel
+    const needsCatalog = !useOpenaiSubAuth
     const tomlLines = [
       'model_provider = "tuneloop"',
       `model = "${codexModel}"`,
+      ...(needsCatalog ? ['model_catalog_json = "~/.codex/tuneloop-models.json"'] : []),
       '',
       '[model_providers.tuneloop]',
       'name = "tuneloop"',
@@ -168,6 +170,27 @@ export function buildHarnessConfig(
       'stream_idle_timeout_ms = 7200000',
       ...(useOpenaiSubAuth ? ['requires_openai_auth = true'] : []),
     ]
+    if (needsCatalog) {
+      return {
+        harness,
+        blocks: [
+          { label: '1. Add to ~/.codex/config.toml', text: tomlLines.join('\n') },
+          {
+            label: '2. Export your gateway key and generate the model catalog',
+            text: [
+              `export TUNELOOP_API_KEY=${key}`,
+              'codex debug models --bundled > /tmp/codex-bundled.json',
+              `deploy/codex-models.py --gateway ${origin} \\`,
+              '  --bundled /tmp/codex-bundled.json > ~/.codex/tuneloop-models.json',
+            ].join('\n'),
+          },
+          {
+            label: '3. Run Codex',
+            text: `codex -m ${codexModel}`,
+          },
+        ],
+      }
+    }
     return {
       harness,
       blocks: [
@@ -177,10 +200,6 @@ export function buildHarnessConfig(
           text: `export TUNELOOP_API_KEY=${key}\ncodex -m ${codexModel}`,
         },
       ],
-      footnote:
-        !codexModel.startsWith('gpt-') && !useOpenaiSubAuth
-          ? 'Using non-OpenAI or tuneloop-auto model IDs in Codex also requires generating ~/.codex/tuneloop-models.json once — see deploy/CONNECT.md.'
-          : undefined,
     }
   }
 
