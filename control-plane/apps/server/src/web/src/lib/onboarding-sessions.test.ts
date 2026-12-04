@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionListItem } from './api'
-import { dockerImportCommand, importStepState, initialReplayStep, pickPresetSessions } from './onboarding-sessions'
+import { importStepState, initialReplayStep, pickPresetSessions } from './onboarding-sessions'
 
 function sess(id: string, nToolCalls: number | null): SessionListItem {
   return {
@@ -107,19 +107,5 @@ describe('pickPresetSessions', () => {
   it('fills remaining slots with zero-tool runnable sessions when fewer than requested used tools', () => {
     const all = [sess('s1_qna', 0), sess('s2_real', 3), sess('s3_qna', 0)]
     expect(pickPresetSessions(all, 3).map((s) => s.id)).toEqual(['s2_real', 's1_qna', 's3_qna'])
-  })
-})
-
-describe('dockerImportCommand', () => {
-  it('rewrites loopback URLs to host.docker.internal so a container reaches the host control plane', () => {
-    const cmd = dockerImportCommand(
-      'http://localhost:4400/api/import/client/tuneloop-import-abc.tgz',
-      'http://localhost:4400',
-      'tl_imp_123',
-    )
-    expect(cmd).toContain('--add-host=host.docker.internal:host-gateway')
-    expect(cmd).toContain('http://host.docker.internal:4400/api/import/client/tuneloop-import-abc.tgz')
-    expect(cmd).toContain('--server http://host.docker.internal:4400')
-    expect(cmd).toContain('--token tl_imp_123')
   })
 })

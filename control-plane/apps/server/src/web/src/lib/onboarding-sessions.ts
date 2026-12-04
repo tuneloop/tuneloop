@@ -25,30 +25,3 @@ export function pickPresetSessions(sessions: SessionListItem[], count: 1 | 3): S
   const withoutTools = sessions.filter((s) => (s.nToolCalls ?? 0) < 1)
   return [...withTools, ...withoutTools].slice(0, count)
 }
-
-function rewriteLoopbackForDocker(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl)
-    if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') {
-      u.hostname = 'host.docker.internal'
-      return u.toString().replace(/\/+$/, rawUrl.endsWith('/') ? '/' : '')
-    }
-    return rawUrl
-  } catch {
-    return rawUrl
-  }
-}
-
-/**
- * Fallback command for hosts without Node 22+: runs `npx` inside `node:22-slim`
- * mounting `$HOME` read-only and mapping `host.docker.internal` so both macOS
- * Docker Desktop and Linux Docker Engine reach the control plane.
- */
-export function dockerImportCommand(clientUrl: string, serverUrl: string, token: string): string {
-  const containerClient = rewriteLoopbackForDocker(clientUrl)
-  const containerServer = rewriteLoopbackForDocker(serverUrl)
-  return [
-    'docker run --rm --add-host=host.docker.internal:host-gateway -v "$HOME:/root:ro" node:22-slim',
-    `npx -y ${containerClient} --server ${containerServer} --token ${token}`,
-  ].join(' ')
-}

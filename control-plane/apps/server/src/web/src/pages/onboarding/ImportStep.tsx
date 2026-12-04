@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { imports as importsApi, onboarding as onboardingApi, type OnboardingStateResponse } from '@/lib/api'
-import { dockerImportCommand, importStepState } from '@/lib/onboarding-sessions'
+import { importStepState } from '@/lib/onboarding-sessions'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody } from '@/components/ui/card'
 import { Alert, Badge } from '@/components/ui/misc'
@@ -65,7 +65,6 @@ export function ImportStep({
   const [minting, setMinting] = useState(false)
   const [cmdError, setCmdError] = useState<Error | null>(null)
   const [flagsOpen, setFlagsOpen] = useState(false)
-  const [dockerOpen, setDockerOpen] = useState(false)
 
   const mint = useCallback(
     async (forceNew = false) => {
@@ -130,7 +129,6 @@ export function ImportStep({
 
   const uploadCmd = cmdInfo ? `npx -y ${cmdInfo.client} --server ${cmdInfo.server} --token ${cmdInfo.token}` : ''
   const dryRunCmd = uploadCmd ? `${uploadCmd} --dry-run` : ''
-  const dockerCmd = cmdInfo ? dockerImportCommand(cmdInfo.client, cmdInfo.server, cmdInfo.token) : ''
 
   const localInstall = isLoopbackHost(window.location.hostname)
   const imports = status?.imports ?? {
@@ -192,44 +190,26 @@ export function ImportStep({
           )}
 
           {cmdInfo && (
-            <div className="flex flex-col gap-2.5 border-t border-border pt-3.5 text-[12.5px]">
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setFlagsOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 font-medium text-muted-fg hover:text-fg"
-                >
-                  {flagsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  Preview or narrow what gets imported
-                </button>
-                {flagsOpen && (
-                  <div className="mt-2.5 flex flex-col gap-3 pl-4 text-muted-fg">
-                    <CommandBlock label="Dry-run preview (uploads nothing):" text={dryRunCmd} />
-                    <p className="leading-relaxed">
-                      Filter with <code className="font-mono text-fg">--since 14</code> (days),{' '}
-                      <code className="font-mono text-fg">--dir ~/work/repo</code>,{' '}
-                      <code className="font-mono text-fg">--harness claude-code,codex</code>, or{' '}
-                      <code className="font-mono text-fg">--limit 20</code>.
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setDockerOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 font-medium text-muted-fg hover:text-fg"
-                >
-                  {dockerOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  Don’t have Node 22+ on this machine?
-                </button>
-                {dockerOpen && (
-                  <div className="mt-2.5 pl-4">
-                    <CommandBlock label="Run the importer inside a one-off Docker container:" text={dockerCmd} />
-                  </div>
-                )}
-              </div>
+            <div className="border-t border-border pt-3.5 text-[12.5px]">
+              <button
+                type="button"
+                onClick={() => setFlagsOpen((v) => !v)}
+                className="inline-flex items-center gap-1 font-medium text-muted-fg hover:text-fg"
+              >
+                {flagsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                Preview or narrow what gets imported
+              </button>
+              {flagsOpen && (
+                <div className="mt-2.5 flex flex-col gap-3 pl-4 text-muted-fg">
+                  <CommandBlock label="Dry-run preview (uploads nothing):" text={dryRunCmd} />
+                  <p className="leading-relaxed">
+                    Filter with <code className="font-mono text-fg">--since 14</code> (days),{' '}
+                    <code className="font-mono text-fg">--dir ~/work/repo</code>,{' '}
+                    <code className="font-mono text-fg">--harness claude-code,codex</code>, or{' '}
+                    <code className="font-mono text-fg">--limit 20</code>.
+                  </p>
+                </div>
+              )}
             </div>
           )}
 
