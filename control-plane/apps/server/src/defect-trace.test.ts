@@ -586,8 +586,11 @@ describe('traceDefect', () => {
    * A model answering each call with the next of `answers`; an Error is thrown. The veto's call records its tool's
    * name; an agent turn records "agent" and calls the tool its answer's `action` names.
    */
-  function scriptedModel(answers: Array<Record<string, unknown> | Error>): AnalysisModel & { asked: string[] } {
+  function scriptedModel(
+    answers: Array<Record<string, unknown> | Error>,
+  ): AnalysisModel & { asked: string[]; prompts: string[] } {
     const asked: string[] = []
+    const prompts: string[] = []
     const usage = { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 }
     const next = () => {
       const answer = answers.shift()
@@ -599,12 +602,15 @@ describe('traceDefect', () => {
       provider: 'gateway',
       model: 'anthropic/claude-sonnet-5-5',
       asked,
-      async completeStructured({ toolName }) {
+      prompts,
+      async completeStructured({ toolName, user }) {
         asked.push(toolName)
+        prompts.push(user)
         return { data: next(), usage }
       },
-      async chooseTool() {
+      async chooseTool({ user }) {
         asked.push('agent')
+        prompts.push(user)
         const { action, ...input } = next()
         return { name: String(action), input, usage }
       },
@@ -781,6 +787,58 @@ describe('traceDefect', () => {
       originKind: 'commit',
       llmModel: 'anthropic/claude-sonnet-5-5',
     })
+  })
+
+  // AL-319: when the presumptive origin PR's diff exceeds GitHub's 20,000-line limit (406), the veto still gets its
+  // per-file patches, with the fix's files first.
+  it("a PR origin's veto falls back to /files patches when GitHub refuses the whole diff with 406", async () => {
+    const w = await gatedWorld('AL-176')
+    const gh = blameGithub(ASSOC_2)
+    w.deps.github = {
+      ...gh,
+      async json<T>(path: string): Promise<T | null> {
+        if (path === '/repos/acme/widgets/pulls/2') {
+          return { title: 'feat: counters', body: 'Adds counter math', merged_at: '2026-07-01T00:00:00Z' } as T
+        }
+        return gh.json<T>(path)
+      },
+      async paged<T>(path: string): Promise<T[]> {
+        if (path.startsWith('/repos/acme/widgets/pulls/2/commits')) {
+          return [{ commit: { message: 'feat: counters' } }] as T[]
+        }
+        if (path.startsWith('/repos/acme/widgets/pulls/2/files')) {
+          return [
+            { filename: 'other.ts', status: 'added', additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+const z = 0' },
+            {
+              filename: 'src/a.ts',
+              status: 'added',
+              additions: 4,
+              deletions: 0,
+              patch: '@@ -0,0 +1,4 @@\n+const keep = 1\n+const bad1 = old()\n+const bad2 = old()\n+const bad3 = old()',
+            },
+          ] as T[]
+        }
+        return []
+      },
+      async raw(path: string, accept: string): Promise<string | null> {
+        if (path === '/repos/acme/widgets/pulls/2') {
+          throw new Error('GitHub /repos/acme/widgets/pulls/2: 406')
+        }
+        return gh.raw(path, accept)
+      },
+    }
+    const model = scriptedModel([{ verdict: 'confirms', rationale: '#2 wrote old()', ...INSIGHT }])
+    w.deps.llm = model
+    expect(await traceDefect(w.deps, { key: 'AL-176' })).toBe('linked')
+    expect(model.asked).toEqual(['origin_verdict'])
+    const prompt = model.prompts[0]!
+    expect(prompt).toContain('Adds counter math')
+    expect(prompt).toContain('- feat: counters')
+    expect(prompt).toContain('too large to read whole')
+    expect(prompt).toContain('+const bad1 = old()')
+    expect(prompt.indexOf('diff --git a/src/a.ts b/src/a.ts')).toBeLessThan(
+      prompt.indexOf('diff --git a/other.ts b/other.ts'),
+    )
   })
 })
 

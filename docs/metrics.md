@@ -283,14 +283,18 @@ A sweep, a queue and a trace, in the control plane:
 Enterprise's veto and investigation agent (`defect-trace.ts`,
 `defect-agent.ts`), ported as they are, asking the model picked for them
 through the gateway (`gateway-model.ts`, marked
-`x-tuneloop-synthetic: analysis`). Two differences. A diff they read keeps
+`x-tuneloop-synthetic: analysis`). Three differences. A diff they read keeps
 the fix's files first and cuts one too long to fit, where enterprise dropped
-it, so a large origin file went missing from the diff meant to show it. And
-the agent's actions are tools of their own, one call per turn, where
-enterprise made them values of one forced `next_action` tool: models that
-think refuse a forced tool, and offered it unforced they called the actions
-as tools the request never declared, so the agent could finish but never
-look anything up (AL-314).
+it, so a large origin file went missing from the diff meant to show it. When
+GitHub refuses a PR's whole diff past its 20,000-line limit (406), both
+`get_pr` and the veto's dossier keep the title, description and commits and
+fall back to paginated per-file patches from `/pulls/{n}/files`, fix's files
+first, where enterprise failed `get_pr` outright and left the veto without a
+diff (AL-319). And the agent's actions are tools of their own, one call per
+turn, where enterprise made them values of one forced `next_action` tool:
+models that think refuse a forced tool, and offered it unforced they called
+the actions as tools the request never declared, so the agent could finish
+but never look anything up (AL-314).
 
 - **Off until an admin turns it on:** Settings → Analysis, "Turn on
   LLM-based defect origin tracking" (`org_analysis`'s `defects` row, gateway
