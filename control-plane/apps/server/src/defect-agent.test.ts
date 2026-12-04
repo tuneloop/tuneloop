@@ -49,7 +49,10 @@ function scriptedLlm(
   }
 }
 
-function fakeGithub(json: Record<string, unknown>): GithubApi {
+function fakeGithub(
+  json: Record<string, unknown>,
+  more: { raw?: Record<string, string>; graphql?: (query: string, vars: Record<string, unknown>) => unknown } = {},
+): GithubApi {
   return {
     async json<T>(path: string): Promise<T | null> {
       return (json[path] as T) ?? null
@@ -58,11 +61,11 @@ function fakeGithub(json: Record<string, unknown>): GithubApi {
       const key = path.split('?')[0]!
       return (json[`paged:${key}`] as T[]) ?? []
     },
-    async raw(): Promise<string | null> {
-      return null
+    async raw(path: string): Promise<string | null> {
+      return more.raw?.[path] ?? null
     },
-    async graphql<T>(): Promise<T> {
-      return { repository: { object: { blame: { ranges: [] } } } } as T
+    async graphql<T>(query: string, vars: Record<string, unknown>): Promise<T> {
+      return (more.graphql?.(query, vars) ?? { repository: { object: { blame: { ranges: [] } } } }) as T
     },
   }
 }
@@ -360,6 +363,104 @@ describe('investigateOrigin — the loop', () => {
     const out = await investigateOrigin({ github, llm, log: silentLog }, input())
     expect(llm.calls[1]).toContain('Tool call 1: get_commit(O)')
     expect(out.origin).toMatchObject({ kind: 'pr', pr: { number: 41 } })
+  })
+})
+
+// A line's history: at the pre-fix commit P, src/a.ts:2 was last touched by REFORMAT; before that commit, OWNER wrote
+// it, and #41 merged OWNER.
+const REFORMAT = 'c0ffee12'.repeat(5)
+const BEFORE_REFORMAT = 'b0b0b0b0'.repeat(5)
+const OWNER = 'a11ce567'.repeat(5)
+
+function historyGithub(json: Record<string, unknown> = {}): GithubApi {
+  const commits: Record<string, unknown> = {
+    [REFORMAT]: { oid: REFORMAT, parents: { nodes: [{ oid: BEFORE_REFORMAT }] } },
+  }
+  const range = (startingLine: number, endingLine: number, oid: string, messageHeadline: string) => ({
+    startingLine,
+    endingLine,
+    commit: { oid, committedDate: '2026-07-20T00:00:00Z', messageHeadline },
+  })
+  const blame: Record<string, unknown[]> = {
+    P: [range(1, 2, REFORMAT, 'style: reformat')],
+    [BEFORE_REFORMAT]: [range(1, 1, OWNER, 'feat: counters')],
+  }
+  const prs: Record<string, unknown[]> = {
+    [OWNER]: [
+      {
+        number: 41,
+        title: 'the real origin',
+        mergedAt: '2026-07-20T00:00:00Z',
+        repository: { nameWithOwner: 'acme/widgets' },
+      },
+    ],
+  }
+  return fakeGithub(
+    { '/repos/acme/widgets/pulls/41': { title: 'the real origin', merged_at: '2026-07-20T00:00:00Z' }, ...json },
+    {
+      raw: {
+        '/repos/acme/widgets/contents/src/a.ts?ref=P': 'const keep = 1\nconst bad = old()\n',
+        [`/repos/acme/widgets/contents/src/a.ts?ref=${BEFORE_REFORMAT}`]: 'const bad = old()\n',
+      },
+      graphql: (query, vars) => {
+        if (query.includes('blame('))
+          return { repository: { object: { blame: { ranges: blame[String(vars.oid)] ?? [] } } } }
+        if (query.includes('associatedPullRequests')) {
+          const aliases = Object.keys(vars).filter((k) => /^c\d+$/.test(k))
+          return {
+            repository: Object.fromEntries(
+              aliases.map((c) => [c, { associatedPullRequests: { nodes: prs[String(vars[c])] ?? [] } }]),
+            ),
+          }
+        }
+        // A commit by its full or abbreviated sha; GitHub answers no object for one it can't resolve.
+        const key = Object.keys(commits).find((k) => k.startsWith(String(vars.sha)))
+        return { repository: { object: key ? commits[key] : null } }
+      },
+    },
+  )
+}
+
+describe('investigateOrigin — blame_before', () => {
+  const thenNone = { action: 'finish', originKind: 'none', confidence: 'low', rationale: 'r', ...INSIGHT }
+
+  it('without a sha, looks past the commit that last touched the line at the pre-fix commit', async () => {
+    const llm = scriptedLlm([
+      { action: 'blame_before', path: 'src/a.ts', line: 2 },
+      { action: 'finish', originKind: 'pr', originNumber: 41, confidence: 'high', rationale: 'r', ...INSIGHT },
+    ])
+    const out = await investigateOrigin({ github: historyGithub(), llm, log: silentLog }, input())
+    expect(llm.calls[1]).toContain('Tool call 1: blame_before(src/a.ts:2)')
+    // The commit it looked past, and the earlier owner's, each with a sha a further call can pass.
+    expect(llm.calls[1]).toContain(REFORMAT.slice(0, 10))
+    expect(llm.calls[1]).toMatch(/was owned by #41 "the real origin".* a11ce56/)
+    expect(out.origin).toMatchObject({ kind: 'pr', pr: { number: 41 } })
+  })
+
+  it('looks past a commit named by its short sha', async () => {
+    const llm = scriptedLlm([
+      { action: 'blame_before', path: 'src/a.ts', line: 2, sha: REFORMAT.slice(0, 7) },
+      thenNone,
+    ])
+    await investigateOrigin({ github: historyGithub(), llm, log: silentLog }, input())
+    expect(llm.calls[1]).toMatch(/was owned by #41 "the real origin".* a11ce56/)
+  })
+
+  // What the model invented in the AL-314 re-run, having no sha to pass. GitHub resolves HEAD, to today's tip.
+  it.each(['1', 'HEAD', 'PLACEHOLDER', 'a'])('refuses %j, which is no sha, rather than look it up', async (sha) => {
+    const llm = scriptedLlm([{ action: 'blame_before', path: 'src/a.ts', line: 2, sha }, thenNone])
+    const github = historyGithub({
+      '/repos/acme/widgets/commits/HEAD': { sha: REFORMAT, parents: [{ sha: BEFORE_REFORMAT }], files: [] },
+    })
+    await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(llm.calls[1]).toContain(`"${sha}" is not a commit sha`)
+    expect(llm.calls[1]).not.toContain('was owned by')
+  })
+
+  it('says when GitHub has no commit by that sha', async () => {
+    const llm = scriptedLlm([{ action: 'blame_before', path: 'src/a.ts', line: 2, sha: 'deadbeef00' }, thenNone])
+    await investigateOrigin({ github: historyGithub(), llm, log: silentLog }, input())
+    expect(llm.calls[1]).toContain('no commit deadbeef00 in acme/widgets')
   })
 })
 

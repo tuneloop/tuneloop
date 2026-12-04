@@ -173,14 +173,19 @@ const TOOLS: ToolSpec[] = [
   },
   {
     name: 'blame_before',
-    description: 'Who owned a pre-fix line BEFORE a given commit touched it.',
+    description:
+      'Who owned a pre-fix line BEFORE a commit touched it: by default the commit that last touched the line at the pre-fix commit.',
     schema: object(
       {
         path: { type: 'string', description: 'The pre-fix file path' },
         line: { type: 'integer', description: 'The line number (pre-fix numbering)' },
-        sha: { type: 'string', description: 'The commit whose change to the line to look past' },
+        sha: {
+          type: 'string',
+          description:
+            "Another commit to look past, by a sha a result showed you. Leave it out to look past the line's last toucher.",
+        },
       },
-      ['path', 'line', 'sha'],
+      ['path', 'line'],
     ),
   },
   FINISH,
@@ -364,7 +369,7 @@ function describe(a: Action): string {
     case 'expand_context':
       return `expand_context(${a.path}:${a.start}-${a.end})`
     case 'blame_before':
-      return `blame_before(${a.path}:${a.line} before ${(a.sha ?? '').slice(0, 10)})`
+      return `blame_before(${a.path}:${a.line}${a.sha ? ` before ${a.sha.slice(0, 10)}` : ''})`
     default:
       return a.action
   }
@@ -400,9 +405,9 @@ async function runTool(
           ? await toolExpandContext(deps, repo, input, act.path, act.start, act.end, ctx)
           : 'invalid arguments: expand_context needs `path`, `start`, `end`'
       case 'blame_before':
-        return act.path && act.line != null && act.sha
-          ? await toolBlameBefore(deps, repo, input, act.path, act.line, act.sha, ctx)
-          : 'invalid arguments: blame_before needs `path`, `line`, `sha`'
+        return act.path && act.line != null
+          ? await toolBlameBefore(deps, repo, input, act.path, act.line, act.sha ? String(act.sha) : null, ctx)
+          : 'invalid arguments: blame_before needs `path`, `line`'
       default:
         return `unknown action ${act.action}`
     }
@@ -522,36 +527,75 @@ async function toolExpandContext(
   return out.join('\n')
 }
 
+/**
+ * A commit and its first parent, by full or abbreviated sha. Not REST's commit fetch: that answers a sha it can't
+ * resolve with a 422, as it does other failures, and reads the whole patch; here an unknown sha is no object.
+ */
+const COMMIT_QUERY = `
+query ($owner: String!, $name: String!, $sha: String!) {
+  repository(owner: $owner, name: $name) {
+    object(expression: $sha) { ... on Commit { oid parents(first: 1) { nodes { oid } } } }
+  }
+}`
+
+/** A sha as the tools show one: hex, at least the 7 characters of the shortest. */
+const SHA = /^[0-9a-f]{7,40}$/i
+
+/**
+ * Who owned a pre-fix line before `sha` touched it; without one, before the commit that last touched it at the
+ * pre-fix commit. The diff and expand_context label a line a PR wrote by its PR, not a sha, so the default is the call
+ * the model can make (AL-320).
+ */
 async function toolBlameBefore(
   deps: { github: GithubApi; log: Logger },
   repo: { repoOwner: string; repoName: string },
   input: AgentInput,
   path: string,
   line: number,
-  sha: string,
+  sha: string | null,
   ctx: ToolCtx,
 ): Promise<string> {
+  // A ref resolves to whatever it names today ("HEAD": the default branch's tip, after the fix), so only a sha is
+  // looked up.
+  if (sha && !SHA.test(sha))
+    return `"${sha.slice(0, 40)}" is not a commit sha (7-40 hex characters); leave sha out to look past the commit that last touched the line`
   const preBody = await ctx.fileAt(path)
   const text = preBody?.split('\n')[line - 1]
   if (text == null) return `line ${line} of ${path} not readable at the pre-fix commit`
-  const commit = await fetchCommit(deps, repo, sha)
-  const parent = commit?.parents[0]
-  if (!parent) return `commit ${sha.slice(0, 10)} has no parent (initial commit) — nothing exists before it`
+  let past = sha?.toLowerCase()
+  if (!past) {
+    const ranges = await blameFile(deps, repo, input.evidence.preFixSha, path, [line])
+    const last = ranges?.find((g) => g.startingLine <= line && line <= g.endingLine)
+    if (!last) return `blame of ${path} at the pre-fix commit unavailable`
+    ctx.seenShas.add(last.commit.oid)
+    past = last.commit.oid
+  }
+  const data = await deps.github.graphql<{
+    repository?: { object?: { oid?: string; parents?: { nodes?: Array<{ oid: string }> | null } } | null } | null
+  }>(COMMIT_QUERY, { owner: repo.repoOwner, name: repo.repoName, sha: past })
+  const commit = data.repository?.object
+  if (!commit?.oid)
+    return `no commit ${past} in ${repo.repoOwner}/${repo.repoName}; leave sha out to look past the commit that last touched the line`
+  const short = commit.oid.slice(0, 10)
+  const parent = commit.parents?.nodes?.[0]?.oid
+  if (!parent) return `commit ${short} has no parent (initial commit) — nothing exists before it`
   const body = await fetchFileAt(deps, repo, parent, path)
-  if (body == null) return `${path} does not exist before ${sha.slice(0, 10)} — that commit (or a rename) introduced it`
+  if (body == null) return `${path} does not exist before ${short} — that commit (or a rename) introduced it`
   const at = locateLine(body, text)
   if (at == null)
-    return `the line's content ("${clip(text.trim(), 80)}") is not present (or not unique) in ${path} before ${sha.slice(0, 10)} — that commit genuinely authored or disambiguated it`
+    return `the line's content ("${clip(text.trim(), 80)}") is not present (or not unique) in ${path} before ${short} — that commit genuinely authored or disambiguated it`
   const ranges = await blameFile(deps, repo, parent, path, [at])
   const range = ranges?.find((g) => g.startingLine <= at && at <= g.endingLine)
-  if (!range) return `blame before ${sha.slice(0, 10)} unavailable for ${path}`
+  if (!range) return `blame before ${short} unavailable for ${path}`
   ctx.seenShas.add(range.commit.oid)
   const pr = pickAssociatedPr(range.commit.associatedPullRequests?.nodes ?? [], input.fix)
   if (pr) ctx.seenPrs.add(pr.number)
+  // The owner's sha either way, so the model can look past it in turn.
   const who = pr
-    ? `#${pr.number}${pr.title ? ` "${pr.title}"` : ''} (merged ${pr.mergedAt.slice(0, 10)})`
+    ? `#${pr.number}${pr.title ? ` "${pr.title}"` : ''} (merged ${pr.mergedAt.slice(0, 10)}) in commit ${range.commit.oid.slice(0, 7)}`
     : `commit ${range.commit.oid.slice(0, 7)}${range.commit.messageHeadline ? ` "${range.commit.messageHeadline}"` : ''} — no PR`
-  return `before ${sha.slice(0, 10)}, ${path}:${at} ("${clip(text.trim(), 80)}") was owned by ${who} (${(range.commit.committedDate ?? '').slice(0, 10)})`
+  const before = sha ? short : `${short} (the line's last toucher at the pre-fix commit)`
+  return `before ${before}, ${path}:${at} ("${clip(text.trim(), 80)}") was owned by ${who} (${(range.commit.committedDate ?? '').slice(0, 10)})`
 }
 
 /**
