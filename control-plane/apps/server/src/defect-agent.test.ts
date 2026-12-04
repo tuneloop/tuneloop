@@ -5,7 +5,14 @@
  * loop's, not a provider's.
  */
 import { describe, expect, it } from 'vitest'
-import { cleanCulprits, clipDiffPreferring, investigateOrigin, MAX_AGENT_STEPS, type AgentInput } from './defect-agent'
+import {
+  cleanCulprits,
+  clipDiffPreferring,
+  clipPrFilesPreferring,
+  investigateOrigin,
+  MAX_AGENT_STEPS,
+  type AgentInput,
+} from './defect-agent'
 import { parseCommitFiles, type BlameEvidence, type BlamedLine, type Logger } from './defect-blame'
 import type { GithubApi } from './github-api'
 import type { AnalysisModel } from './gateway-model'
@@ -364,6 +371,124 @@ describe('investigateOrigin — the loop', () => {
     expect(llm.calls[1]).toContain('Tool call 1: get_commit(O)')
     expect(out.origin).toMatchObject({ kind: 'pr', pr: { number: 41 } })
   })
+
+  // AL-319: GitHub answers 406 past 20,000 lines on v3.diff; get_pr keeps metadata and falls back to /files.
+  it('get_pr falls back to paginated /files when the whole diff returns 406, keeping the fix files first', async () => {
+    const llm = scriptedLlm([
+      { action: 'get_pr', number: 119 },
+      {
+        action: 'finish',
+        originKind: 'pr',
+        originNumber: 119,
+        confidence: 'high',
+        rationale: '#119 introduced old()',
+        ...INSIGHT,
+      },
+    ])
+    const pagedCalls: Array<{ path: string; maxPages?: number }> = []
+    const baseGh = fakeGithub({
+      '/repos/acme/widgets/pulls/119': {
+        title: 'mega import',
+        body: 'Imports the widget engine',
+        merged_at: '2026-07-20T00:00:00Z',
+        head: { ref: 'feat/mega' },
+        base: { ref: 'main' },
+      },
+      'paged:/repos/acme/widgets/pulls/119/commits': [{ commit: { message: 'feat: initial widgets\nbody' } }],
+      'paged:/repos/acme/widgets/pulls/119/files': [
+        { filename: 'other.ts', status: 'added', additions: 1, deletions: 0, patch: '@@ -0,0 +1,1 @@\n+const x = 1' },
+        {
+          filename: 'src/a.ts',
+          status: 'added',
+          additions: 2,
+          deletions: 0,
+          patch: '@@ -0,0 +1,2 @@\n+const keep = 1\n+const bad = old()',
+        },
+      ],
+    })
+    const github: GithubApi = {
+      ...baseGh,
+      async paged<T>(path: string, opts?: { maxPages?: number; stop?: (page: T[]) => boolean }): Promise<T[]> {
+        pagedCalls.push({ path, maxPages: opts?.maxPages })
+        return baseGh.paged<T>(path, opts)
+      },
+      async raw(): Promise<string | null> {
+        throw new Error('GitHub /repos/acme/widgets/pulls/119: 406')
+      },
+    }
+    const out = await investigateOrigin({ github, llm, log: silentLog }, input())
+    expect(out.origin).toMatchObject({ kind: 'pr', pr: { number: 119, title: 'mega import' } })
+    expect(pagedCalls).toContainEqual({ path: '/repos/acme/widgets/pulls/119/files?per_page=100', maxPages: 30 })
+    const result = llm.calls[1]!
+    expect(result).toContain('PR #119 "mega import"')
+    expect(result).toContain('Imports the widget engine')
+    expect(result).toContain('- feat: initial widgets')
+    expect(result).toContain('too large to read whole')
+    expect(result).toContain('+const bad = old()')
+    // The fix's file comes ahead of other files from /files.
+    expect(result.indexOf('diff --git a/src/a.ts b/src/a.ts')).toBeLessThan(
+      result.indexOf('diff --git a/other.ts b/other.ts'),
+    )
+  })
+
+  it('get_pr keeps title, description and commits when both diff and /files fail', async () => {
+    const llm = scriptedLlm([
+      { action: 'get_pr', number: 119 },
+      { action: 'finish', originKind: 'none', confidence: 'low', rationale: 'r', ...INSIGHT },
+    ])
+    const baseGh = fakeGithub({
+      '/repos/acme/widgets/pulls/119': {
+        title: 'mega import',
+        body: 'Imports the widget engine',
+        merged_at: '2026-07-20T00:00:00Z',
+        head: { ref: 'feat/mega' },
+        base: { ref: 'main' },
+      },
+      'paged:/repos/acme/widgets/pulls/119/commits': [{ commit: { message: 'feat: initial widgets' } }],
+    })
+    const github: GithubApi = {
+      ...baseGh,
+      async paged<T>(path: string, opts?: { maxPages?: number; stop?: (page: T[]) => boolean }): Promise<T[]> {
+        if (path.includes('/files')) throw new Error('GitHub /repos/acme/widgets/pulls/119/files: 500')
+        return baseGh.paged<T>(path, opts)
+      },
+      async raw(): Promise<string | null> {
+        throw new Error('GitHub /repos/acme/widgets/pulls/119: 406')
+      },
+    }
+    await investigateOrigin({ github, llm, log: silentLog }, input())
+    const result = llm.calls[1]!
+    expect(result).not.toContain('tool failed:')
+    expect(result).toContain('PR #119 "mega import"')
+    expect(result).toContain('Imports the widget engine')
+    expect(result).toContain('- feat: initial widgets')
+    expect(result).toContain('too large to read whole')
+  })
+
+  it('get_pr does not mistake PR #406 failing with 502 for a 406 too-large diff', async () => {
+    const llm = scriptedLlm([
+      { action: 'get_pr', number: 406 },
+      { action: 'finish', originKind: 'none', confidence: 'low', rationale: 'r', ...INSIGHT },
+    ])
+    const github: GithubApi = {
+      ...fakeGithub({
+        '/repos/acme/widgets/pulls/406': {
+          title: 'normal pr',
+          body: 'Some body',
+          merged_at: '2026-07-20T00:00:00Z',
+        },
+      }),
+      async raw(): Promise<string | null> {
+        throw new Error('GitHub /repos/acme/widgets/pulls/406: 502')
+      },
+    }
+    await investigateOrigin({ github, llm, log: silentLog }, input())
+    const result = llm.calls[1]!
+    expect(result).toContain('PR #406 "normal pr"')
+    expect(result).toContain('Some body')
+    expect(result).toContain('Diff: unavailable')
+    expect(result).not.toContain('too large to read whole')
+  })
 })
 
 // A line's history: at the pre-fix commit P, src/a.ts:2 was last touched by REFORMAT; before that commit, OWNER wrote
@@ -519,5 +644,51 @@ describe('clipDiffPreferring', () => {
     expect(out).toContain('+const bad = old()')
     expect(out).not.toContain('other.ts')
     expect(out.length).toBeLessThan(300)
+  })
+})
+
+describe('clipPrFilesPreferring', () => {
+  it('ranks preferred files (including renames) first, clips oversized preferred patches, and keeps stubs for omitted patches', () => {
+    const out = clipPrFilesPreferring(
+      [
+        { filename: 'big.lock', status: 'modified', additions: 9000, deletions: 0 },
+        { filename: 'other.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1 @@\n+other' },
+        { filename: 'src/b.ts', status: 'added', additions: 800, deletions: 0 },
+        {
+          filename: 'src/new.ts',
+          previous_filename: 'src/a.ts',
+          status: 'renamed',
+          additions: 1,
+          deletions: 0,
+          patch: '@@ -1 +1 @@\n+const bad = old()',
+        },
+      ],
+      new Set(['src/a.ts', 'src/b.ts']),
+      220,
+    )
+    expect(out).toContain('diff --git a/src/a.ts b/src/new.ts')
+    expect(out).toContain('+const bad = old()')
+    expect(out).toContain('diff --git a/src/b.ts b/src/b.ts\n[patch omitted by GitHub — added, +800/-0]')
+    expect(out).toContain('diff --git a/other.ts b/other.ts')
+    // Non-preferred files with patches come ahead of non-preferred files without patches.
+    expect(out.indexOf('src/a.ts')).toBeLessThan(out.indexOf('src/b.ts'))
+    expect(out.indexOf('src/b.ts')).toBeLessThan(out.indexOf('other.ts'))
+    expect(out).not.toContain('big.lock')
+    expect(out).toContain('1 file section(s) omitted for length')
+  })
+
+  it("clips a preferred file's patch too long for the budget rather than dropping it", () => {
+    const out = clipPrFilesPreferring(
+      [
+        { filename: 'other.ts', patch: '@@ -1 +1 @@\n+x' },
+        { filename: 'src/a.ts', patch: '@@ -0,0 +1,50 @@\n' + '+const bad = old()\n'.repeat(50) },
+      ],
+      new Set(['src/a.ts']),
+      200,
+    )
+    expect(out).toContain('diff --git a/src/a.ts b/src/a.ts')
+    expect(out).toContain('+const bad = old()')
+    expect(out).toContain('…[clipped]')
+    expect(out).not.toContain('other.ts')
   })
 })

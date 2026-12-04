@@ -50,7 +50,7 @@ import type { DB } from '@tuneloop/cp-store'
 import type { IssueText, JiraGateway } from '@tuneloop/cp-store/jira-gateway'
 import {
   cleanCulprits,
-  clipDiffPreferring,
+  fetchPrDiffSection,
   investigateOrigin,
   type AgentOutcome,
   type CulpritRef,
@@ -795,16 +795,8 @@ async function originDossier(
     const subjects = await fetchCommitSubjects(deps, coord)
     if (subjects.length) parts.push(`Commits:\n${subjects.map((s) => `- ${s}`).join('\n')}`)
     if (deps.github) {
-      try {
-        const diff = await deps.github.raw(
-          `/repos/${coord.repoOwner}/${coord.repoName}/pulls/${coord.number}`,
-          'application/vnd.github.v3.diff',
-        )
-        if (diff)
-          parts.push(`Diff (sections touching the fix's files first):\n${clipDiffPreferring(diff, paths, 6000)}`)
-      } catch (err) {
-        deps.log.debug(`defect-trace: origin diff fetch failed (${(err as Error).message})`)
-      }
+      const diff = await fetchPrDiffSection({ github: deps.github, log: deps.log }, coord, coord.number, paths, 6000)
+      if (diff) parts.push(diff)
     }
   } else if (gate.sha && deps.github) {
     const c = await fetchCommit({ github: deps.github, log: deps.log }, fix, gate.sha).catch((err: Error) => {

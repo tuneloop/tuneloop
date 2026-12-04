@@ -433,28 +433,27 @@ async function toolGetPr(
   }>(`/repos/${repo.repoOwner}/${repo.repoName}/pulls/${number}`)
   if (!pr) return `PR #${number} not found in ${repo.repoOwner}/${repo.repoName}`
   ctx.seenPrs.add(number)
-  const commits = await deps.github.paged<{ commit?: { message?: string } }>(
-    `/repos/${repo.repoOwner}/${repo.repoName}/pulls/${number}/commits?per_page=100`,
-    { maxPages: 1 },
-  )
+  const commits = await deps.github
+    .paged<{ commit?: { message?: string } }>(
+      `/repos/${repo.repoOwner}/${repo.repoName}/pulls/${number}/commits?per_page=100`,
+      { maxPages: 1 },
+    )
+    .catch((err: Error) => {
+      deps.log.debug(`defect-agent: PR #${number} commits fetch failed (${err.message})`)
+      return []
+    })
   const subjects = [
     ...new Set(commits.map((c) => (c.commit?.message ?? '').split('\n')[0]!.trim()).filter(Boolean)),
   ].slice(0, 15)
-  const diff = await deps.github.raw(
-    `/repos/${repo.repoOwner}/${repo.repoName}/pulls/${number}`,
-    'application/vnd.github.v3.diff',
-  )
   const evidencePaths = new Set(input.evidence.files.flatMap((f) => [f.oldPath, f.newPath]))
+  const diffSection = await fetchPrDiffSection(deps, repo, number, evidencePaths, MAX_RESULT_CHARS - 2000)
   const parts = [
     `PR #${number} "${pr.title ?? ''}" — ${pr.merged_at ? `merged ${pr.merged_at}` : `state ${pr.state ?? 'unknown'}, NOT merged`}` +
       ` (${pr.head?.ref ?? '?'} → ${pr.base?.ref ?? '?'})`,
   ]
   if (pr.body) parts.push(`Description:\n${clip(pr.body, 1500)}`)
   if (subjects.length) parts.push(`Commits:\n${subjects.map((s) => `- ${s}`).join('\n')}`)
-  if (diff)
-    parts.push(
-      `Diff (sections touching the fix's files first):\n${clipDiffPreferring(diff, evidencePaths, MAX_RESULT_CHARS - 2000)}`,
-    )
+  if (diffSection) parts.push(diffSection)
   return parts.join('\n')
 }
 
@@ -598,6 +597,85 @@ async function toolBlameBefore(
   return `before ${before}, ${path}:${at} ("${clip(text.trim(), 80)}") was owned by ${who} (${(range.commit.committedDate ?? '').slice(0, 10)})`
 }
 
+export interface PrFile {
+  filename: string
+  previous_filename?: string
+  status?: string
+  additions?: number
+  deletions?: number
+  patch?: string
+}
+
+/** GitHub's `/pulls/{n}/files` endpoint caps at 3,000 files (30 pages of 100). */
+const MAX_PR_FILES_PAGES = 30
+
+function isDiffTooLarge(err: Error): boolean {
+  return (err as { status?: number }).status === 406 || /:\s*406\b|too_large/i.test(err.message)
+}
+
+/**
+ * Fetch a PR's diff, keeping sections touching `prefer` paths first and clipped
+ * to `maxChars`. GitHub refuses the whole diff (`application/vnd.github.v3.diff`)
+ * with 406 past 20,000 lines (AL-319); when it fails, fall back to the paginated
+ * `/files` patches, and if those fail too, return an honest note so the caller
+ * still keeps the PR's title, description and commits.
+ */
+export async function fetchPrDiffSection(
+  deps: { github: GithubApi; log: Logger },
+  repo: { repoOwner: string; repoName: string },
+  number: number,
+  prefer: Set<string>,
+  maxChars: number,
+): Promise<string | null> {
+  const base = `/repos/${repo.repoOwner}/${repo.repoName}/pulls/${number}`
+  let rawErr: Error
+  try {
+    const diff = await deps.github.raw(base, 'application/vnd.github.v3.diff')
+    return diff
+      ? `Diff (sections touching the fix's files first):\n${clipDiffPreferring(diff, prefer, maxChars)}`
+      : null
+  } catch (err) {
+    rawErr = err as Error
+    deps.log.debug(`defect-agent: PR #${number} diff fetch failed (${rawErr.message}); trying /files`)
+  }
+
+  const tooLarge = isDiffTooLarge(rawErr)
+  try {
+    const files = await deps.github.paged<PrFile>(`${base}/files?per_page=100`, { maxPages: MAX_PR_FILES_PAGES })
+    if (files.length) {
+      const header = tooLarge
+        ? "Diff (too large to read whole; per-file patches, sections touching the fix's files first):"
+        : "Diff (whole diff unavailable; per-file patches, sections touching the fix's files first):"
+      return `${header}\n${clipPrFilesPreferring(files, prefer, maxChars)}`
+    }
+    return tooLarge
+      ? 'Diff: too large to read whole (GitHub returned no per-file patches).'
+      : `Diff: unavailable (${rawErr.message}).`
+  } catch (filesErr) {
+    deps.log.debug(`defect-agent: PR #${number} /files fallback failed (${(filesErr as Error).message})`)
+    return tooLarge
+      ? `Diff: too large to read whole (per-file patches unavailable: ${(filesErr as Error).message}).`
+      : `Diff: unavailable (${rawErr.message}).`
+  }
+}
+
+function clipSections(sections: Array<{ s: string; hit: boolean }>, maxChars: number): string {
+  let out = ''
+  let dropped = 0
+  for (const { s, hit } of sections) {
+    if (out.length + s.length > maxChars) {
+      if (hit && maxChars - out.length >= 200) out += `${s.slice(0, maxChars - out.length)}\n…[clipped]\n`
+      else dropped++
+      continue
+    }
+    out += s
+  }
+  if (!dropped) return out
+  return out
+    ? `${out}\n…[${dropped} file section(s) omitted for length]`
+    : `…[${dropped} file section(s) omitted for length]`
+}
+
 /**
  * Keep diff sections touching `prefer` paths first, then the rest, clipped. A
  * preferred section too long for what's left is cut to fit rather than dropped
@@ -612,17 +690,30 @@ export function clipDiffPreferring(diff: string, prefer: Set<string>, maxChars: 
     return { s, hit }
   })
   scored.sort((a, b) => Number(b.hit) - Number(a.hit))
-  let out = ''
-  let dropped = 0
-  for (const { s, hit } of scored) {
-    if (out.length + s.length > maxChars) {
-      if (hit && maxChars - out.length >= 200) out += `${s.slice(0, maxChars - out.length)}\n…[clipped]\n`
-      else dropped++
-      continue
-    }
-    out += s
-  }
-  return dropped ? `${out}\n…[${dropped} file section(s) omitted for length]` : out
+  return clipSections(scored, maxChars)
+}
+
+/**
+ * Same ranking and budget as `clipDiffPreferring`, over `/pulls/{n}/files`
+ * entries when GitHub refuses the whole diff. Preferred files come first
+ * (keeping a stub when GitHub omitted a single file's patch, so the reader
+ * still sees the PR touched it); non-preferred files with patches come before
+ * those without.
+ */
+export function clipPrFilesPreferring(files: PrFile[], prefer: Set<string>, maxChars: number): string {
+  const scored = files.map((f) => {
+    const oldPath = f.previous_filename ?? f.filename
+    const hit = prefer.has(oldPath) || prefer.has(f.filename)
+    const hasPatch = !!f.patch
+    const body = f.patch
+      ? f.patch.endsWith('\n')
+        ? f.patch
+        : `${f.patch}\n`
+      : `[patch omitted by GitHub — ${f.status ?? 'changed'}, +${f.additions ?? 0}/-${f.deletions ?? 0}]\n`
+    return { s: `diff --git a/${oldPath} b/${f.filename}\n${body}`, hit, hasPatch }
+  })
+  scored.sort((a, b) => Number(b.hit) - Number(a.hit) || Number(b.hasPatch) - Number(a.hasPatch))
+  return clipSections(scored, maxChars)
 }
 
 // ---------------------------------------------------------------------------
