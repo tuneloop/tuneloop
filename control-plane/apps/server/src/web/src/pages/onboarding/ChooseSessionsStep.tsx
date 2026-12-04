@@ -91,7 +91,7 @@ export function ChooseSessionsStep({
             <PresetCard
               selected={preset === 'recent-1'}
               disabled={!available?.length}
-              title="Replay your most recent session"
+              title="Replay 1 recent session"
               badge="Recommended"
               description={
                 offersDocker ? 'Fastest first run on local Docker (~10–15 min cold start).' : 'Quickest first check.'
@@ -120,7 +120,7 @@ export function ChooseSessionsStep({
 
           {preset === 'custom' ? (
             <div className="border-t border-border pt-4">
-              <SessionChooser value={chosen} onChange={onChange} />
+              <SessionChooser value={chosen} onChange={onChange} defaultOpen />
             </div>
           ) : (
             <div className="flex flex-col gap-2.5 border-t border-border pt-4">
@@ -195,8 +195,8 @@ function PresetCard({
         disabled && 'cursor-not-allowed opacity-50',
       )}
     >
-      <div className="flex w-full items-center justify-between gap-2">
-        <span className="font-heading text-[14px] font-semibold text-fg">{title}</span>
+      <div className="flex w-full items-start justify-between gap-2">
+        <span className="font-heading text-[14px] font-semibold leading-snug text-fg">{title}</span>
         {badge ? <Badge tone="primary">{badge}</Badge> : null}
       </div>
       <span className="text-[12.5px] leading-snug text-muted-fg">{description}</span>
