@@ -264,6 +264,8 @@ export async function createHarness(
     /** The blob store imported repos are written to; none when absent, as with neither variable set. */
     blobWriter?: BlobWriter | null
     maxRepoBundleBytes?: number
+    publicGatewayUrl?: string | null
+    gatewayUrl?: string | null
   } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
@@ -291,6 +293,8 @@ export async function createHarness(
     ...(options.blobs ? { blobs: options.blobs } : {}),
     ...(options.blobWriter ? { blobWriter: options.blobWriter } : {}),
     ...(options.maxRepoBundleBytes ? { maxRepoBundleBytes: options.maxRepoBundleBytes } : {}),
+    ...(options.publicGatewayUrl !== undefined ? { publicGatewayUrl: options.publicGatewayUrl } : {}),
+    ...(options.gatewayUrl !== undefined ? { gatewayUrl: options.gatewayUrl } : {}),
   })
   return {
     app,

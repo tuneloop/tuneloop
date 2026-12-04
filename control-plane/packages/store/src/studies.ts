@@ -64,6 +64,7 @@ import {
   type ValidatedDraft,
 } from './routing-drafts'
 import { miningModels, sandboxSetup } from './sandbox'
+import { setOnboardingStatus } from './onboarding'
 import {
   MAX_STUDY_CONFIGS,
   MAX_STUDY_RUNS,
@@ -956,6 +957,7 @@ export async function createStudy(
       const runs = config.model ? { model: config.model } : { draft: drafts[i]! }
       await insertConfig(i + 1, 'candidate', config.label, runs, config.choice, config.effort)
     }
+    await setOnboardingStatus(tx, input.orgId, 'completed')
   })
   return (await readStudy(db, input.orgId, id))!
 }

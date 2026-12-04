@@ -36,6 +36,7 @@ import { registerJiraRoutes } from './routes/jira'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerMetricRoutes } from './routes/metrics'
+import { registerOnboardingRoutes } from './routes/onboarding'
 import { registerOrgRoutes } from './routes/org'
 import { registerRoutingDraftRoutes } from './routes/routing-drafts'
 import { registerSandboxRoutes } from './routes/sandbox'
@@ -137,6 +138,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     publicOrigin,
   })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
+  registerOnboardingRoutes(app, {
+    db: deps.db,
+    publicOrigin,
+    publicGatewayUrl: deps.publicGatewayUrl ?? null,
+    gatewayUrl: deps.gatewayUrl ?? null,
+  })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerArtifactRoutes(app, { db: deps.db })
