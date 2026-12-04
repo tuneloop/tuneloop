@@ -56,21 +56,21 @@ build):
 docker compose -f docker-compose.yml -f docker-compose.build.yml up --build -d
 ```
 
-Then open <http://localhost:4400> and go through the UI in this order:
+Then open <http://localhost:4400>. First-run setup walks you through creating
+your admin account and either:
 
-1. **Sign up.** That creates your organization, with you as its owner.
-2. **Gateway:** add a provider with an API key and pick its models, then
-   **Publish**. Studies spend on it, so it has to be one billed per token,
-   not a subscription.
-3. **Benchmarks → Sandboxes:** choose Docker, and the mining model,
-   which preps sessions and grades and judges runs. Saving mints the key it
-   is asked with.
-4. **Sessions → Import transcripts from your machine:** run the command it
-   gives you on this machine. It sends your Claude Code, Codex, pi and
-   OpenCode sessions, and the repos they ran in.
-5. **Benchmarks → New study:** your imported sessions, the models to
-   try, and the one to compare them with. A study spends real money: each
-   model's runs, and the models that play the user, grade and judge.
+1. **Replaying existing sessions (recommended):** run the `npx` command shown
+   on screen to import your local Claude Code, Codex, pi and OpenCode
+   transcripts (plus the git repos they ran in), pick 1–3 sessions, connect one
+   or more per-token API providers, and start a side-by-side study on local
+   Docker sandboxes. *(Studies spend real money on your connected API keys for
+   replays, user simulation, grading and judging.)*
+2. **Capturing live sessions through the Gateway:** connect providers
+   (including pass-through Claude or ChatGPT subscriptions), get a gateway key,
+   and point your coding agents at `http://localhost:4318`.
+
+You can also skip setup at any time and configure providers, keys (`Gateway`),
+transcript imports (`Sessions`), and sandboxes/studies (`Benchmarks`) directly.
 
 | | |
 |---|---|
