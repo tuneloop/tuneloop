@@ -1,0 +1,162 @@
+import { describe, expect, it } from 'vitest'
+import type { Draft, ProviderType, Vocabulary } from './api'
+import {
+  defaultEnabledCatalogModels,
+  isReplayProviderType,
+  pickSupportAndJudgeModels,
+  resolveBaseline,
+  searchUnconfiguredCatalogModels,
+  servableModelsFromDraft,
+} from './onboarding-models'
+
+function ptype(overrides: Partial<ProviderType> & { id: string }): ProviderType {
+  return {
+    transport: 'http',
+    billing: 'metered',
+    allow_client_credential: false,
+    endpoint_example: null,
+    custom_upstream_ids: false,
+    models: ['claude-sonnet-5', 'claude-haiku-4-5'],
+    decision_models: [],
+    decision_only_models: [],
+    ...overrides,
+  }
+}
+
+describe('isReplayProviderType and defaultEnabledCatalogModels', () => {
+  it('accepts metered API providers and excludes subscription providers', () => {
+    expect(isReplayProviderType(ptype({ id: 'anthropic-platform', billing: 'metered' }))).toBe(true)
+    expect(
+      isReplayProviderType(
+        ptype({ id: 'anthropic-subscription', billing: 'subscription', allow_client_credential: true }),
+      ),
+    ).toBe(false)
+    expect(isReplayProviderType(ptype({ id: 'opencode-go', billing: 'subscription' }))).toBe(false)
+  })
+
+  it('enables traffic-serving catalog models automatically while omitting decision-only and Azure undeployed models', () => {
+    expect(
+      defaultEnabledCatalogModels(
+        ptype({
+          id: 'openai-platform',
+          models: ['gpt-6-sol', 'gpt-5.6-luna', 'codex-auto-review'],
+          decision_only_models: ['codex-auto-review'],
+        }),
+      ),
+    ).toEqual(['gpt-6-sol', 'gpt-5.6-luna'])
+
+    expect(
+      defaultEnabledCatalogModels(
+        ptype({
+          id: 'azure',
+          custom_upstream_ids: true,
+          models: ['claude-opus-5'],
+        }),
+      ),
+    ).toEqual([])
+  })
+})
+
+describe('servableModelsFromDraft and resolveBaseline', () => {
+  const vocab: Vocabulary = {
+    harness_prompt: [],
+    method: [],
+    reserved_signal_value: 'not-enough-data',
+    classifier_defaults: { system_prompt: '', user_template: '' },
+    wire: [],
+    transport: [],
+    billing: [],
+    credential_kind: [],
+    reasoning_effort: [],
+    provider_type: [
+      ptype({ id: 'anthropic-platform', models: ['claude-opus-5', 'claude-sonnet-5'] }),
+      ptype({ id: 'openai-platform', models: ['gpt-6-sol', 'gpt-5.6-luna'] }),
+      ptype({ id: 'anthropic-subscription', billing: 'subscription', allow_client_credential: true }),
+    ],
+  }
+
+  it('lists models only from providers that hold their own credential', () => {
+    const draft = {
+      rows: {
+        providers: [
+          {
+            id: 'p1',
+            providerKey: 'openai',
+            providerType: 'openai-platform',
+            credentialSet: true,
+            models: [
+              { modelId: 'gpt-6-sol', position: 0 },
+              { modelId: 'gpt-5.6-luna', position: 1 },
+            ],
+          },
+          {
+            id: 'p2',
+            providerKey: 'unsealed',
+            providerType: 'anthropic-platform',
+            credentialSet: false,
+            models: [{ modelId: 'claude-sonnet-5', position: 0 }],
+          },
+          {
+            id: 'p3',
+            providerKey: 'sub',
+            providerType: 'anthropic-subscription',
+            credentialSet: false,
+            models: [{ modelId: 'claude-opus-5', position: 0 }],
+          },
+        ],
+      },
+    } as unknown as Draft
+
+    expect(servableModelsFromDraft(draft, vocab)).toEqual(['openai/gpt-5.6-luna', 'openai/gpt-6-sol'])
+  })
+
+  it('matches the chosen sessions usual model when served, and reports originalModel + fallback when unserved', () => {
+    const chosen = [{ models: ['claude-opus-5'] }, { models: ['claude-opus-5'] }, { models: ['gpt-6-sol'] }]
+    expect(resolveBaseline(chosen, ['anthropic/claude-opus-5', 'openai/gpt-6-sol'])).toEqual({
+      matched: 'anthropic/claude-opus-5',
+      originalModel: 'claude-opus-5',
+      defaultBaseline: 'anthropic/claude-opus-5',
+    })
+
+    // User used Claude subscription locally, connected only OpenAI + Gemini:
+    expect(resolveBaseline(chosen, ['openai/gpt-5.6-luna', 'openai/gpt-6-sol'])).toEqual({
+      matched: null,
+      originalModel: 'claude-opus-5',
+      defaultBaseline: 'openai/gpt-6-sol',
+    })
+  })
+
+  it('finds unconfigured catalog provider types matching a model search query', () => {
+    const hits = searchUnconfiguredCatalogModels('sonnet', vocab, new Set(['openai-platform']), true)
+    expect(hits).toHaveLength(1)
+    expect(hits[0]!.model).toBe('claude-sonnet-5')
+    expect(hits[0]!.providerTypes.map((t) => t.id)).toEqual(['anthropic-platform'])
+  })
+})
+
+describe('pickSupportAndJudgeModels', () => {
+  it('prefers Tier 1 mid-tier workhorses over lightweight haiku/flash and ultra-costly opus for miningModel', () => {
+    const picked = pickSupportAndJudgeModels([
+      'anthropic/claude-haiku-4-5',
+      'anthropic/claude-opus-5-5',
+      'anthropic/claude-sonnet-5',
+    ])
+    expect(picked.miningModel).toBe('anthropic/claude-sonnet-5')
+    // Single model family (`claude`) -> empty `judges` so miningModel judges without pretending to be a panel.
+    expect(picked.judges).toEqual([])
+  })
+
+  it('forms a balanced cross-family judge panel (up to 3 families) when multiple model families are configured', () => {
+    const picked = pickSupportAndJudgeModels([
+      'anthropic/claude-haiku-4-5',
+      'anthropic/claude-sonnet-5',
+      'openai/gpt-5.6-luna',
+      'openai/gpt-6-sol',
+      'gemini/gemini-3.8-flash',
+      'gemini/gemini-4-carbon',
+      'together/deepseek-v4-pro',
+    ])
+    expect(picked.miningModel).toBe('anthropic/claude-sonnet-5')
+    expect(picked.judges).toEqual(['anthropic/claude-sonnet-5', 'openai/gpt-6-sol', 'gemini/gemini-4-carbon'])
+  })
+})

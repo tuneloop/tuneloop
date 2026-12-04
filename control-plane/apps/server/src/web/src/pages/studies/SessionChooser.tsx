@@ -18,11 +18,13 @@ import { money } from '../benchmarks/parts'
 export function SessionChooser({
   value,
   onChange,
+  defaultOpen = false,
 }: {
   value: SessionListItem[]
   onChange: (next: SessionListItem[]) => void
+  defaultOpen?: boolean
 }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(defaultOpen)
   const [text, setText] = useState('')
   const [q, setQ] = useState('')
   const [rows, setRows] = useState<SessionListItem[] | null>(null)
