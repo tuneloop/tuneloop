@@ -30,6 +30,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
+import type { Validator } from '@tuneloop/cp-config'
 import {
   canReadKeys,
   canRevokeKey,
@@ -46,6 +47,7 @@ import { viewerOf } from '../auth-hook'
 
 export interface KeyDeps {
   db: PgHandle
+  validator?: Pick<Validator, 'reconcile'> | null
 }
 
 /**
@@ -141,6 +143,9 @@ export function registerKeyRoutes(app: FastifyInstance, deps: KeyDeps): void {
       expiresInDays: body.data.expiresInDays,
     })
     if (!created) return reply.code(404).send({ error: 'no such member' })
+    await deps.validator?.reconcile().catch((err: unknown) => {
+      request.log.warn({ err }, 'gateway reconcile nudge after key mint failed')
+    })
     return reply.code(201).send({
       ...publicKey(created, Date.now()),
       key: created.raw,
@@ -167,6 +172,9 @@ export function registerKeyRoutes(app: FastifyInstance, deps: KeyDeps): void {
     }
     const outcome = await revokeKey(deps.db, viewer.orgId, id)
     if (outcome === 'missing') return reply.code(404).send({ error: 'no such key' })
+    await deps.validator?.reconcile().catch((err: unknown) => {
+      request.log.warn({ err }, 'gateway reconcile nudge after key revoke failed')
+    })
     return reply.send({
       ok: true,
       alreadyRevoked: outcome === 'already-revoked',

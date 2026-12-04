@@ -109,7 +109,19 @@ impl FromRef<AppState> for Orgs {
     }
 }
 
+#[cfg(test)]
 pub fn router(state: AppState) -> Router {
+    router_inner(state, None)
+}
+
+pub fn router_with_reconcile(
+    state: AppState,
+    reconcile: crate::reconcile::ReconcileTrigger,
+) -> Router {
+    router_inner(state, Some(reconcile))
+}
+
+fn router_inner(state: AppState, reconcile: Option<crate::reconcile::ReconcileTrigger>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/messages", post(messages))
@@ -126,6 +138,7 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/config/vocabulary", get(config_vocabulary))
         .route("/internal/config/parse", post(parse_config_source))
         .route("/internal/config/convert", post(convert_config))
+        .route("/internal/config/reconcile", post(reconcile_now))
         // What calls cost by the price table: an imported session's.
         .route("/internal/price", post(price_calls))
         // One read from a custom provider's gateway, for its model list.
@@ -134,10 +147,40 @@ pub fn router(state: AppState) -> Router {
         // patch, its recorded calls' inputs and outputs.
         .route("/internal/blobs/{digest}", get(read_blob))
         .fallback(catch_all)
+        .layer(axum::Extension(reconcile))
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
+}
+
+/// Wake the reconcile loop immediately so a configuration publish, routing
+/// draft or newly minted key takes effect without waiting out the 30-second
+/// schedule. `Store` and `ConfigKey` remain inside the background task alone;
+/// `AppState` never holds them.
+async fn reconcile_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Extension(reconcile): axum::Extension<Option<crate::reconcile::ReconcileTrigger>>,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let Some(trigger) = reconcile else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::error::api_error("api_error", "this gateway has no reconcile loop"),
+        )
+            .into_response();
+    };
+    if !trigger.now().await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::error::api_error("api_error", "the reconcile loop is no longer running"),
+        )
+            .into_response();
+    }
+    axum::Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 /// Check a candidate configuration, for the control plane.
@@ -9088,6 +9131,66 @@ providers:
         }
         let (status, _) = call_internal("/internal/config/vocabulary", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call_internal(
+            "/internal/config/reconcile",
+            None,
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn internal_reconcile_wakes_the_loop_and_refuses_when_unwired() {
+        use tower::ServiceExt;
+
+        // Plain `router(state)` has no reconcile loop behind it: 503.
+        let (status, _) = call_internal(
+            "/internal/config/reconcile",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Wired with `router_with_reconcile`, it wakes the receiver and waits
+        // for the acknowledgement before answering 200.
+        let (trigger, mut rx) = crate::reconcile::channel();
+        let handled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handled_bg = handled.clone();
+        tokio::spawn(async move {
+            if let Some(waiter) = rx.recv().await {
+                handled_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = waiter.send(());
+            }
+        });
+        let app = router_with_reconcile(
+            AppState {
+                orgs: Orgs::default(),
+                pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+                prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+                client: crate::client::build(),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
+                capture: None,
+                health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
+                blobs: None,
+            },
+            trigger,
+        );
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/internal/config/reconcile")
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Bearer {TEST_VALIDATOR_TOKEN}"),
+            )
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let response = app.oneshot(request).await.expect("router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(handled.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// An imported session's calls (docs/local-session-import.md, piece 4):

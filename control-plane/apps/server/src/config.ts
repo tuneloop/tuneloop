@@ -34,6 +34,14 @@ export interface ServerConfig {
    */
   gatewayUrl: string | null
   /**
+   * The gateway URL a developer's coding agent reaches from outside the
+   * container network (`PUBLIC_GATEWAY_URL`), for onboarding's copy-paste
+   * setup snippets. Optional: under compose `TUNELOOP_GATEWAY_URL` is
+   * `http://gateway:4318` (Docker internal DNS) while the host reaches
+   * `http://localhost:4318`.
+   */
+  publicGatewayUrl: string | null
+  /**
    * The master key: 64 hex characters, the same value the gateway holds.
    *
    * Two jobs since C2, and they are deliberately one variable. It seals every
@@ -86,6 +94,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     port: Number.isFinite(port) ? port : 4400,
     publicOrigin: env.CONTROL_PLANE_ORIGIN?.replace(/\/+$/, '') || null,
     gatewayUrl: env.TUNELOOP_GATEWAY_URL?.replace(/\/+$/, '') || null,
+    publicGatewayUrl: env.PUBLIC_GATEWAY_URL?.trim().replace(/\/+$/, '') || null,
     configKeyHex: env.TUNELOOP_CONFIG_KEY || null,
     routerBin: env.ROUTER_BIN?.trim() || 'router',
     sandboxProviders: parseSandboxProviders(env.SANDBOX_PROVIDERS),
@@ -114,4 +123,37 @@ function parseSandboxProviders(raw: string | undefined): DeploymentSandboxProvid
     if (!offered.includes(name as DeploymentSandboxProvider)) offered.push(name as DeploymentSandboxProvider)
   }
   return offered
+}
+
+export function resolveGatewayOrigin(
+  requestOrigin: string,
+  options: { publicGatewayUrl?: string | null; gatewayUrl?: string | null },
+): string {
+  const explicit = options.publicGatewayUrl?.trim().replace(/\/+$/, '')
+  if (explicit) return explicit
+
+  const internal = options.gatewayUrl?.trim().replace(/\/+$/, '')
+  if (internal) {
+    try {
+      const gw = new URL(internal)
+      const req = new URL(requestOrigin)
+      const isDockerServiceHost = !gw.hostname.includes('.') && gw.hostname !== 'localhost'
+      const isLoopbackViewer = req.hostname === 'localhost' || req.hostname === '127.0.0.1'
+      if (isDockerServiceHost && isLoopbackViewer) {
+        gw.hostname = req.hostname
+        return gw.origin
+      }
+      return internal
+    } catch {
+      return internal
+    }
+  }
+
+  try {
+    const req = new URL(requestOrigin)
+    req.port = '4318'
+    return req.origin
+  } catch {
+    return 'http://localhost:4318'
+  }
 }

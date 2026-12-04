@@ -537,9 +537,11 @@ describe('publishing', () => {
   }, 60_000)
 
   it('validates the compiled document, then writes a version and moves the pointer', async () => {
+    const reconcilesBefore = h.validator.reconciles
     const res = await as(h.app, pub, { method: 'POST', url: '/api/config/publish', payload: { label: 'first' } })
     expect(res.statusCode).toBe(201)
     expect((res.json() as { version: number }).version).toBe(1)
+    expect(h.validator.reconciles).toBe(reconcilesBefore + 1)
 
     // What it asked the validator is the authored document, compiled from the rows.
     expect(h.validator.seen).toHaveLength(1)

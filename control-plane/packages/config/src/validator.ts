@@ -189,6 +189,12 @@ export interface Validator {
    * publish would refuse.
    */
   fetchCustom(request: CustomFetch): Promise<FetchedList>
+  /**
+   * Wake the gateway's reconcile loop so a newly published configuration,
+   * routing draft or API key takes effect immediately rather than on the next
+   * 30-second pass.
+   */
+  reconcile(): Promise<void>
 }
 
 /** What `fetchCustom` asks for. `apiKey` goes no further than the request. */
@@ -364,6 +370,9 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
         body: answer.body ?? null,
         problem: typeof answer.problem === 'string' ? answer.problem : null,
       }
+    },
+    async reconcile() {
+      await call<{ ok?: boolean }>('/internal/config/reconcile', {})
     },
   }
 }

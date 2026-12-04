@@ -35,3 +35,21 @@ describe('pricing calls through the gateway', () => {
     await expect(client.price(calls)).rejects.toBeInstanceOf(ValidatorUnavailable)
   })
 })
+
+describe('reconciling the gateway immediately', () => {
+  it('posts to /internal/config/reconcile with the derived bearer token', async () => {
+    const { asked, client } = answering({ ok: true })
+    await client.reconcile()
+    expect(asked).toHaveLength(1)
+    expect(asked[0]!.url).toBe('http://gw:4000/internal/config/reconcile')
+    expect(asked[0]!.init.method).toBe('POST')
+    expect((asked[0]!.init.headers as Record<string, string>).authorization).toBe('Bearer t0k')
+    expect(JSON.parse(String(asked[0]!.init.body))).toEqual({})
+  })
+
+  it('surfaces a non-200 answer as ValidatorUnavailable', async () => {
+    const fetchImpl = (async () => new Response('{}', { status: 503 })) as unknown as typeof fetch
+    const client = httpValidator({ baseUrl: 'http://gw:4000', token: 't0k', fetchImpl })
+    await expect(client.reconcile()).rejects.toBeInstanceOf(ValidatorUnavailable)
+  })
+})

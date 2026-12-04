@@ -115,6 +115,68 @@ pub async fn reconcile<S: ConfigSource>(
     outcome
 }
 
+/// Handle held by the HTTP layer to ask the reconcile loop for an immediate
+/// pass, without putting `Store` or `ConfigKey` into `AppState`.
+#[derive(Clone)]
+pub struct ReconcileTrigger {
+    tx: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
+}
+
+pub type ReconcileReceiver = tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>;
+
+pub fn channel() -> (ReconcileTrigger, ReconcileReceiver) {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    (ReconcileTrigger { tx }, rx)
+}
+
+impl ReconcileTrigger {
+    /// Wake the reconcile loop and wait until a pass that began *after* this
+    /// call arrived has finished. Returns `false` only when the loop has shut
+    /// down.
+    pub async fn now(&self) -> bool {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(done_tx).await.is_err() {
+            return false;
+        }
+        done_rx.await.is_ok()
+    }
+}
+
+/// Run the periodic + on-demand reconcile loop until `rx` closes.
+///
+/// Waiters drained *before* a pass starts were all queued after their callers'
+/// database writes committed, so that pass sees every one of their writes and
+/// answers them all together. A waiter arriving *while* the pass is running may
+/// have committed after `org_pointers` or `active_keys` ran, so it stays in the
+/// channel and triggers an immediate follow-up pass on the next iteration.
+pub async fn run_loop<S: ConfigSource>(
+    source: S,
+    orgs: Orgs,
+    keys: KeySet,
+    config_key: ConfigKey,
+    client: TransportClient,
+    interval: std::time::Duration,
+    mut rx: ReconcileReceiver,
+) {
+    loop {
+        let mut waiters = Vec::new();
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            msg = rx.recv() => match msg {
+                Some(waiter) => waiters.push(waiter),
+                None => break,
+            },
+        }
+        while let Ok(waiter) = rx.try_recv() {
+            waiters.push(waiter);
+        }
+        reconcile(&source, &orgs, &keys, &config_key, &client).await;
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+    }
+}
+
 async fn reconcile_orgs<S: ConfigSource>(
     source: &S,
     orgs: &Orgs,
@@ -1323,5 +1385,146 @@ mod tests {
         let after = orgs.runtime(ORG).expect("still serving");
 
         assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    #[tokio::test]
+    async fn triggering_the_loop_runs_a_pass_without_waiting_out_the_interval() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let source = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![snapshot(ORG, 1, "claude-opus-5")],
+            keys: Some(vec![identity(ORG)]),
+            ..Default::default()
+        };
+        let (trigger, rx) = channel();
+        let task = tokio::spawn(run_loop(
+            source,
+            orgs.clone(),
+            keys.clone(),
+            key(),
+            crate::client::build(),
+            std::time::Duration::from_secs(3600),
+            rx,
+        ));
+
+        let ok = tokio::time::timeout(std::time::Duration::from_secs(2), trigger.now())
+            .await
+            .expect("returns promptly instead of sleeping an hour");
+        assert!(ok, "reconcile loop answered");
+        assert!(orgs.runtime(ORG).is_ok(), "snapshot is live immediately");
+        assert!(
+            keys.identify("tl_sk_test").is_some(),
+            "key is live immediately"
+        );
+
+        drop(trigger);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
+    }
+
+    /// A caller whose database commit finished while a pass was already in
+    /// flight must not be answered by that earlier pass, which queried Postgres
+    /// before the commit. Its waiter stays queued for a follow-up pass.
+    #[tokio::test]
+    async fn a_trigger_arriving_mid_pass_waits_for_a_fresh_pass_after_it() {
+        struct Gated {
+            state: std::sync::Mutex<Faked>,
+            entered_first: tokio::sync::Notify,
+            release_first: tokio::sync::Notify,
+            passes: std::sync::atomic::AtomicUsize,
+        }
+        impl ConfigSource for Arc<Gated> {
+            async fn org_pointers(&self) -> Result<Vec<OrgPointer>, StoreError> {
+                let n = self
+                    .passes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let res = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pointers
+                    .clone()
+                    .ok_or_else(failure);
+                if n == 0 {
+                    // Read pointers BEFORE the caller mutates state, then pause.
+                    self.entered_first.notify_one();
+                    self.release_first.notified().await;
+                }
+                res
+            }
+            async fn snapshots(
+                &self,
+                pairs: &[(String, i64)],
+            ) -> Result<Vec<Snapshot>, StoreError> {
+                let snapshots = self.state.lock().unwrap().snapshots.clone();
+                Ok(snapshots
+                    .into_iter()
+                    .filter(|s| pairs.iter().any(|(o, v)| o == &s.org_id && *v == s.version))
+                    .collect())
+            }
+            async fn active_keys(&self) -> Result<Vec<(String, KeyIdentity)>, StoreError> {
+                self.state.lock().unwrap().keys.clone().ok_or_else(failure)
+            }
+            async fn routing_drafts(&self) -> Result<Vec<RoutingDraft>, StoreError> {
+                Ok(self.state.lock().unwrap().drafts.clone())
+            }
+        }
+
+        let gated = Arc::new(Gated {
+            state: std::sync::Mutex::new(Faked {
+                pointers: Some(Vec::new()),
+                snapshots: Vec::new(),
+                keys: Some(Vec::new()),
+                ..Default::default()
+            }),
+            entered_first: tokio::sync::Notify::new(),
+            release_first: tokio::sync::Notify::new(),
+            passes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let (trigger, rx) = channel();
+        let loop_task = tokio::spawn(run_loop(
+            gated.clone(),
+            orgs.clone(),
+            keys.clone(),
+            key(),
+            crate::client::build(),
+            std::time::Duration::from_secs(3600),
+            rx,
+        ));
+
+        let t1 = trigger.clone();
+        let first_call = tokio::spawn(async move { t1.now().await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            gated.entered_first.notified(),
+        )
+        .await
+        .expect("first pass started");
+
+        // Commit new state while pass 1 has already read the empty pointers,
+        // then ask for a reconcile before pass 1 finishes.
+        {
+            let mut st = gated.state.lock().unwrap();
+            st.pointers = Some(vec![pointer(ORG, Some(1))]);
+            st.snapshots = vec![snapshot(ORG, 1, "claude-opus-5")];
+            st.keys = Some(vec![identity(ORG)]);
+        }
+        let t2 = trigger.clone();
+        let second_call = tokio::spawn(async move { t2.now().await });
+        tokio::task::yield_now().await;
+
+        gated.release_first.notify_one();
+        assert!(first_call.await.unwrap());
+        assert!(second_call.await.unwrap());
+        assert!(
+            orgs.runtime(ORG).is_ok(),
+            "second caller only returned once a pass started after its commit finished"
+        );
+        assert!(keys.identify("tl_sk_test").is_some());
+
+        drop(trigger);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), loop_task).await;
     }
 }

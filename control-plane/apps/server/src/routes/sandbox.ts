@@ -29,7 +29,7 @@
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import type { MasterKey } from '@tuneloop/cp-config'
+import type { MasterKey, Validator } from '@tuneloop/cp-config'
 import {
   DEFAULT_MAX_SANDBOXES,
   RecipeRefused,
@@ -53,6 +53,7 @@ import { parseOr400 } from './validate'
 export interface SandboxDeps {
   db: DB
   configKey: MasterKey | null
+  validator?: Pick<Validator, 'reconcile'> | null
   /** What this deployment offers, from `SANDBOX_PROVIDERS`. Modal is offered on top. */
   sandboxProviders: readonly DeploymentSandboxProvider[]
   /** The image sandboxes start from when an organization names none (`SANDBOX_BASE_IMAGE`). */
@@ -146,6 +147,9 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
         judges: body.judges,
         updatedBy: v.userId,
       })
+      await deps.validator?.reconcile().catch((err: unknown) => {
+        request.log.warn({ err }, 'gateway reconcile nudge after sandbox save failed')
+      })
       return reply.send({
         offered,
         defaultBaseImage: deps.defaultBaseImage,
@@ -162,7 +166,13 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
   app.delete('/api/sandbox', async (request, reply) => {
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
-    return reply.send({ deleted: await deleteSandboxSetup(deps.db, v.orgId) })
+    const deleted = await deleteSandboxSetup(deps.db, v.orgId)
+    if (deleted) {
+      await deps.validator?.reconcile().catch((err: unknown) => {
+        request.log.warn({ err }, 'gateway reconcile nudge after sandbox delete failed')
+      })
+    }
+    return reply.send({ deleted })
   })
 
   const repoSchema = z.object({ repo: z.string({ required_error: 'the repo' }).min(1, 'the repo') })
