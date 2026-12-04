@@ -44,9 +44,12 @@ export function SessionReplay() {
   // `?new=imported`: the list opens New study on the viewer's imported sessions. Read once and
   // dropped from the address, so going back or reloading doesn't open it again.
   const [startImported] = useState(() => new URLSearchParams(window.location.search).get('new') === 'imported')
+  const [welcomeStudy, setWelcomeStudy] = useState(
+    () => new URLSearchParams(window.location.search).get('welcome') === '1',
+  )
   useEffect(() => {
-    if (startImported) window.history.replaceState({}, '', urlOf(placeOfUrl()))
-  }, [startImported])
+    if (startImported || welcomeStudy) window.history.replaceState({}, '', urlOf(placeOfUrl()))
+  }, [startImported, welcomeStudy])
 
   useEffect(() => {
     const onPop = () => setPlace(placeOfUrl())
@@ -88,6 +91,8 @@ export function SessionReplay() {
     return (
       <StudyPage
         id={study}
+        welcome={welcomeStudy}
+        onDismissWelcome={() => setWelcomeStudy(false)}
         onBack={home}
         onSession={(session) => go({ study, session })}
         onRun={(run) => go({ study, run })}

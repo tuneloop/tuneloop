@@ -18,6 +18,8 @@ import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
 import { ChooseSessionsStep } from './ChooseSessionsStep'
 import { ImportStep } from './ImportStep'
+import { ModelsStep } from './ModelsStep'
+import { ReviewRunStep } from './ReviewRunStep'
 
 type Track = 'replay' | 'gateway'
 type ReplayStep = 1 | 2 | 3 | 4
@@ -36,6 +38,8 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
   const [initialized, setInitialized] = useState(false)
   const [status, setStatus] = useState<OnboardingStateResponse | null>(null)
   const [chosenSessions, setChosenSessions] = useState<SessionListItem[]>([])
+  const [candidates, setCandidates] = useState<string[]>([])
+  const [baselineModel, setBaselineModel] = useState('')
   const [skipping, setSkipping] = useState(false)
   const [error, setError] = useState<Error | null>(null)
 
@@ -186,20 +190,28 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
             onBack={() => setStep(1)}
             onContinue={() => setStep(3)}
           />
+        ) : step === 3 ? (
+          <ModelsStep
+            chosenSessions={chosenSessions}
+            candidates={candidates}
+            onChangeCandidates={setCandidates}
+            baselineModel={baselineModel}
+            onChangeBaseline={setBaselineModel}
+            onBack={() => setStep(2)}
+            onContinue={() => setStep(4)}
+          />
         ) : (
-          <Card>
-            <CardBody className="flex flex-col gap-4 p-6">
-              <h1 className="font-heading text-[22px] font-semibold">Models & study setup</h1>
-              <p className="text-[13.5px] text-muted-fg">
-                {chosenSessions.length} session{chosenSessions.length === 1 ? '' : 's'} selected for replay.
-              </p>
-              <div className="flex items-center justify-between pt-2">
-                <Button type="button" variant="ghost" onClick={() => setStep(2)}>
-                  ← Back
-                </Button>
-              </div>
-            </CardBody>
-          </Card>
+          <ReviewRunStep
+            chosenSessions={chosenSessions}
+            candidates={candidates}
+            baselineModel={baselineModel}
+            onBack={() => setStep(3)}
+            onStudyCreated={async (studyId) => {
+              await onboardingApi.complete()
+              await refresh()
+              onExit(`/benchmarks?study=${encodeURIComponent(studyId)}&welcome=1`)
+            }}
+          />
         )}
       </main>
     </div>
