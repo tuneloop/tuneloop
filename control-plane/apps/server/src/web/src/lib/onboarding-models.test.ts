@@ -160,6 +160,50 @@ describe('pickSupportAndJudgeModels', () => {
     expect(picked.miningModel).toBe('anthropic/claude-sonnet-5')
     expect(picked.judges).toEqual(['anthropic/claude-sonnet-5', 'openai/gpt-6-sol', 'gemini/gemini-4-carbon'])
   })
+
+  it('ranks newer model versions ahead of older ones within each family (AL-324)', () => {
+    // Bedrock + Gemini scenario from AL-324: claude-sonnet-5-5 > claude-sonnet-5 and gpt-6-sol > gpt-5.6-sol.
+    const bedrockGemini = pickSupportAndJudgeModels([
+      'bedrock/claude-haiku-4-5',
+      'bedrock/claude-sonnet-5',
+      'bedrock/claude-sonnet-5-5',
+      'bedrock/gpt-5.6-sol',
+      'bedrock/gpt-6-sol',
+      'gemini/gemini-3.8-flash',
+      'gemini/gemini-4-carbon',
+    ])
+    expect(bedrockGemini.miningModel).toBe('bedrock/claude-sonnet-5-5')
+    expect(bedrockGemini.judges).toEqual(['bedrock/claude-sonnet-5-5', 'bedrock/gpt-6-sol', 'gemini/gemini-4-carbon'])
+
+    // Full catalog version ordering across Tier 1 & Tier 2 families:
+    const full = pickSupportAndJudgeModels([
+      'anthropic/claude-sonnet-4-5',
+      'anthropic/claude-sonnet-4-6',
+      'anthropic/claude-sonnet-5',
+      'anthropic/claude-sonnet-5-5',
+      'openai/gpt-5.6-sol',
+      'openai/gpt-6-sol',
+      'openai/gpt-6.1-sol',
+      'openai/gpt-6.2-sol',
+      'moonshot/kimi-k3',
+      'moonshot/kimi-k3.1-pro',
+    ])
+    expect(full.miningModel).toBe('anthropic/claude-sonnet-5-5')
+    expect(full.judges).toEqual(['anthropic/claude-sonnet-5-5', 'openai/gpt-6.2-sol', 'moonshot/kimi-k3.1-pro'])
+
+    // Tier 2 frontier families also rank newer versions first:
+    const tier2 = pickSupportAndJudgeModels([
+      'anthropic/claude-opus-4-8',
+      'anthropic/claude-opus-5',
+      'anthropic/claude-opus-5-5',
+      'openai/gpt-6-astra',
+      'openai/gpt-6.2-astra',
+      'bedrock/grok-4.6',
+      'bedrock/grok-4.7',
+    ])
+    expect(tier2.miningModel).toBe('anthropic/claude-opus-5-5')
+    expect(tier2.judges).toEqual(['anthropic/claude-opus-5-5', 'openai/gpt-6.2-astra', 'bedrock/grok-4.7'])
+  })
 })
 
 describe('applyAutoSelectedModels', () => {
