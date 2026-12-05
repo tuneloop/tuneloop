@@ -10,6 +10,7 @@ import {
   readOnboardingState,
   setOnboardingStatus,
   type DB,
+  type DeploymentSandboxProvider,
   type OnboardingStatus,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
@@ -20,6 +21,7 @@ export interface OnboardingDeps {
   publicOrigin: string | null
   publicGatewayUrl: string | null
   gatewayUrl: string | null
+  sandboxProviders?: readonly DeploymentSandboxProvider[]
 }
 
 function originOf(request: FastifyRequest, publicOrigin: string | null): string {
@@ -42,7 +44,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, deps: OnboardingD
       publicGatewayUrl: deps.publicGatewayUrl,
       gatewayUrl: deps.gatewayUrl,
     })
-    return reply.send({ ...state, gatewayOrigin })
+    const offersDocker = (deps.sandboxProviders ?? []).includes('docker')
+    return reply.send({ ...state, gatewayOrigin, offersDocker })
   })
 
   function transition(path: string, status: OnboardingStatus) {

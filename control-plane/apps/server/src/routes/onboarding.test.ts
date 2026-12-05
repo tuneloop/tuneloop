@@ -192,21 +192,54 @@ describe('authorization and isolation', () => {
 
     const res = await as(h.app, admin, { method: 'GET', url: '/api/onboarding/status' })
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({
+    const body = res.json() as Record<string, unknown>
+    expect(body).toEqual({
       status: 'in_progress',
       hasStudies: false,
       gatewayOrigin: 'http://localhost:4318',
+      offersDocker: false,
+      serverNow: expect.any(String),
       imports: {
         uploadsTotal: 1,
         uploadsPending: 1,
         sessionsImported: 2,
         runnableSessions: 1,
         reposImported: 1,
+        lastUploadAt: expect.any(String),
       },
       capture: {
         requestsCaptured: 1,
       },
     })
+  })
+
+  it('reports offersDocker from SANDBOX_PROVIDERS and null lastUploadAt before any uploads', async () => {
+    const dockerHarness = await createHarness({
+      publicGatewayUrl: 'http://localhost:4318',
+      sandboxProviders: ['docker'],
+    })
+    try {
+      const dockerOwner = await signup(dockerHarness.app, {
+        email: 'docker-owner@onboard.test',
+        orgName: 'Docker Co',
+      })
+      const res = await as(dockerHarness.app, dockerOwner, { method: 'GET', url: '/api/onboarding/status' })
+      expect(res.statusCode).toBe(200)
+      expect(res.json()).toMatchObject({
+        offersDocker: true,
+        serverNow: expect.any(String),
+        imports: {
+          uploadsTotal: 0,
+          uploadsPending: 0,
+          sessionsImported: 0,
+          runnableSessions: 0,
+          reposImported: 0,
+          lastUploadAt: null,
+        },
+      })
+    } finally {
+      await dockerHarness.close()
+    }
   })
 })
 

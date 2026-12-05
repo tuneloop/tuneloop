@@ -119,12 +119,15 @@ export interface OnboardingStateResponse {
   status: OnboardingStatus
   hasStudies: boolean
   gatewayOrigin: string
+  offersDocker: boolean
+  serverNow: string
   imports: {
     uploadsTotal: number
     uploadsPending: number
     sessionsImported: number
     runnableSessions: number
     reposImported: number
+    lastUploadAt: string | null
   }
   capture: {
     requestsCaptured: number

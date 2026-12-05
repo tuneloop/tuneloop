@@ -26,7 +26,6 @@ export function AuthShell({
           <div className="text-center font-heading text-[26px] font-semibold tracking-[-0.01em] text-primary">
             tuneloop
           </div>
-          <div className="mt-0.5 text-center text-[13px] text-muted-fg">control plane</div>
           <h1 className="mt-7 text-center font-heading text-[19px] font-semibold">{title}</h1>
           <p className="mt-1 text-center text-[13px] text-muted-fg">{description}</p>
           <div className="mt-6">{children}</div>
