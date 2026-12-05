@@ -20,6 +20,7 @@ from test_snapshot import Scripted as ScriptedDriver
 from test_worker import KEY_HEX, GitHub, at, document, mirrors, requested, stored, with_mining_model  # noqa: F401
 from tuneloop_mining import worker
 from tuneloop_mining.blobs import LocalBlobs
+from tuneloop_mining.llm import ModelError, Unavailable
 from tuneloop_mining.sandbox.base import Exec, Recorded, SandboxUnavailable
 from tuneloop_mining.sealed import ConfigKey
 from tuneloop_mining.study import db as study_db
@@ -177,7 +178,7 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
 
     # The developer's decisions, from the prod session's conversation, by the mining model: one call.
     (asked,) = model.asked
-    assert asked["tool"] == "decisions"
+    assert asked["tool"] == "record_decisions"
     assert "[turn 1] USER: read a.py" in asked["context"][0] and "[turn 2] USER: now set x to 2" in asked["context"][0]
     kept = conn.execute("select decisions from session_prep where session_id = 's1'").fetchone()[0]
     assert kept == [{"id": "D1", **decided}]
@@ -933,7 +934,9 @@ def test_a_session_that_worked_in_a_sibling_worktree_of_its_repo_has_it_everywhe
     model = ScriptedModel(NO_DECISIONS)
     line = prep_one(conn, root, tmp_path, box, model=model, replay=replay)
     assert "ok" in line, line
-    assert [a["tool"] for a in model.asked] == ["decisions"], "no call asked about: the worktree is the project's"
+    assert [a["tool"] for a in model.asked] == ["record_decisions"], (
+        "no call asked about: the worktree is the project's"
+    )
 
     # The snapshot: the start's checkout laid in, and the worktree made from it, on `x`.
     assert set(box.files) == {f"{HOME}/<tar>"}
@@ -1050,3 +1053,32 @@ def test_a_prep_goes_ahead_on_the_base_image_when_its_repos_version_failed(conn,
     assert "ok" in line, line
     assert started[0] == "base:1"
     assert not any("make deps" in c for c in box.commands), "the rules' installs, as with no recipe"
+
+
+def test_decision_extraction_model_error_falls_back_to_empty_list(conn, mirrors, tmp_path, capsys):  # noqa: F811
+    """AL-326: a non-transient ModelError from decision extraction logs a warning and finishes prep with []."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    model = ScriptedModel(ModelError("called record_decisions with invalid input"))
+    line = prep_one(conn, root, tmp_path, Recorded(), model=model)
+    assert "ok" in line, line
+    status, decisions = conn.execute(
+        "select status, decisions from session_prep where session_id = 's1' and version = %s",
+        (prep.VERSION,),
+    ).fetchone()
+    assert (status, decisions) == ("ok", [])
+    assert "decision list skipped" in capsys.readouterr().out
+
+
+def test_decision_extraction_unavailable_still_fails_prep_for_retry(conn, mirrors, tmp_path):  # noqa: F811
+    """AL-326: transient Unavailable (429/5xx/unreachable) still fails prep so it retries rather than caching []."""
+    root, commit = mirrors
+    kept_in_a_study(conn, commit, talked(commit))
+    model = ScriptedModel(Unavailable("503: overloaded"))
+    line = prep_one(conn, root, tmp_path, Recorded(), model=model)
+    assert "failed" in line, line
+    status, error = conn.execute(
+        "select status, error from session_prep where session_id = 's1' and version = %s",
+        (prep.VERSION,),
+    ).fetchone()
+    assert status == "failed" and "503: overloaded" in error

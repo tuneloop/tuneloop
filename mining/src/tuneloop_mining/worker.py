@@ -65,7 +65,7 @@ from . import (
 )
 from .blobs import Blobs
 from .draft import Candidate, draft, start_reads
-from .llm import Model, ModelError
+from .llm import Model, ModelError, Unavailable
 from .mirror import Mirrors
 from .plan import anchored
 from .replay import cell as cell_mod
@@ -624,7 +624,13 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
             kept = {k: v for k, v in reference.items() if k != "steps_blob"}
             references.keep(conn, job.org_id, job.session_id, content_hash, kept, reference["steps_blob"], lines)
         steps.step("decisions")
-        decided = study_decisions.extract(model, raw, cand.first_request_id)
+        try:
+            decided = study_decisions.extract(model, raw, cand.first_request_id)
+        except Unavailable:
+            raise
+        except ModelError as e:
+            print(f"{name}: decision list skipped ({e}); continuing with none"[:500], flush=True)
+            decided = []
     except snapshot.RunError as e:
         return fail(f"its replay did not finish: {e}")
     except (SpanError, ModelError) as e:

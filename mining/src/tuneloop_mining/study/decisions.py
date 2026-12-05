@@ -45,7 +45,7 @@ Include the choices and constraints in the first message, but not the task itsel
 For each: the turn it was made in (the [turn N] mark of the developer's message, or of the message the answer came after), what was decided, and whether it was unprompted (the developer volunteered it) or a reply (answering the agent's question, options or proposal)."""
 
 TOOL = {
-    "name": "decisions",
+    "name": "record_decisions",
     "description": "The developer's decisions in the session, in the order they were made.",
     "input_schema": {
         "type": "object",
@@ -161,7 +161,7 @@ def extract(model, session: dict, first: str | None) -> list[dict]:
     answer = model.structured(
         SYSTEM,
         [text],
-        "The session is above. Call decisions with the developer's decisions.",
+        "The session is above. Call record_decisions with the developer's decisions.",
         TOOL,
         effort="medium",
         max_tokens=16_000,

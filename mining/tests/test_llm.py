@@ -352,3 +352,73 @@ def test_a_call_can_say_which_context_blocks_end_cache_entries_and_which_live_an
         None,
         None,
     ]
+
+
+DECISIONS_TOOL = {
+    "name": "record_decisions",
+    "description": "Record decisions",
+    "input_schema": {
+        "type": "object",
+        "required": ["decisions"],
+        "properties": {
+            "decisions": {"type": "array"},
+            "meta": {"type": "object"},
+        },
+    },
+}
+
+
+def test_stringified_json_array_and_wrapped_property_are_coerced_without_retry(gateway):
+    """AL-326: models sometimes stringify an array or double-wrap `{prop: [...]}` as a JSON string."""
+    url, replies, sent = gateway
+    item = {"turn": 1, "decided": "Use postgres.", "made": "unprompted"}
+    # Redundant `{prop: [...]}` wrapper inside a JSON string (the exact Bedrock failure from AL-326):
+    replies.append(stream(("tool", "record_decisions", {"decisions": json.dumps({"decisions": [item]})})))
+    got = model(url).structured("sys", [], "p", DECISIONS_TOOL)
+    assert got.data == {"decisions": [item]}
+    assert len(sent) == 1
+
+    # Direct stringified array + stringified object (wrapped and direct):
+    replies.append(
+        stream(
+            (
+                "tool",
+                "record_decisions",
+                {"decisions": json.dumps([item]), "meta": json.dumps({"meta": {"k": "v"}})},
+            )
+        )
+    )
+    got2 = model(url).structured("sys", [], "p", DECISIONS_TOOL)
+    assert got2.data == {"decisions": [item], "meta": {"k": "v"}}
+    assert len(sent) == 2
+
+
+def test_schema_violation_sends_one_tool_result_retry_and_raises_if_still_invalid(gateway):
+    """AL-326: an input that still fails top-level schema validation gets one tool_result repair turn."""
+    url, replies, sent = gateway
+    item = {"turn": 1, "decided": "Keep it simple.", "made": "reply"}
+    replies += [
+        stream(("thinking", "hmm"), ("tool", "record_decisions", {"decisions": "not valid json"})),
+        stream(("tool", "record_decisions", {"decisions": [item]})),
+    ]
+    got = model(url).structured("sys", ["ctx"], "p", DECISIONS_TOOL)
+    assert got.data == {"decisions": [item]}
+    assert len(sent) == 2
+    follow_up = sent[1]["body"]["messages"]
+    assert follow_up[-2]["role"] == "assistant"
+    # Unsigned thinking block is stripped so Anthropic/Bedrock won't reject the retry turn:
+    assert [b["type"] for b in follow_up[-2]["content"]] == ["tool_use"]
+    assert follow_up[-1]["role"] == "user"
+    (result,) = follow_up[-1]["content"]
+    assert result["type"] == "tool_result"
+    assert result["tool_use_id"] == follow_up[-2]["content"][0]["id"]
+    assert result["is_error"] is True
+
+    # Missing required key twice -> raises ModelError after the single repair turn:
+    replies += [
+        stream(("tool", "record_decisions", {})),
+        stream(("tool", "record_decisions", {})),
+    ]
+    with pytest.raises(ModelError, match="invalid input.*decisions"):
+        model(url).structured("sys", [], "p", DECISIONS_TOOL)
+    assert len(sent) == 4
