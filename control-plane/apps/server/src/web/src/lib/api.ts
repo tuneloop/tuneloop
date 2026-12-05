@@ -811,6 +811,8 @@ export interface SessionQuery {
   artifact_id?: string
   /** `1`: with `artifact_id`, to it or anything under it in the ticket tree. */
   artifact_subtree?: '1'
+  /** `1`: with `artifact_id`, include `session_artifacts` links even without charged blocks. */
+  artifact_linked?: '1'
 }
 
 export const sessions = {
@@ -1590,8 +1592,28 @@ export const studyRuns = {
 // ---- Metrics ----------------------------------------------------------------
 // The server's routes/metrics.ts (docs/metrics.md §4, §5).
 
-export type MetricWindow = '7' | '14' | '30' | '90' | 'all'
+export type MetricWindow = '7' | '14' | '30' | '90' | 'all' | 'custom'
 export type PrSize = 'trivial' | 'small' | 'medium' | 'large' | 'xl'
+
+export interface CostThroughputPoint {
+  bucket: string
+  count: number
+  spend: number
+  costPerUnit: number | null
+}
+
+export interface CostGroup {
+  key: string
+  label: string
+  count: number
+  spend: number
+  costPerUnit: number | null
+}
+
+export interface CostKpiPair {
+  current: ArtifactSummary
+  previous: ArtifactSummary | null
+}
 
 export interface CostArtifactMetric {
   kind: ArtifactKind
@@ -1599,14 +1621,33 @@ export interface CostArtifactMetric {
   bucket: 'day' | 'week' | 'month'
   complexity: PrSize[] | null
   itypes: string[] | null
-  /** The Jira issue types closed in the window, for the throughput's Type filter. Tickets only. */
+  by: ShipGroupBy | null
+  /** The Jira issue types closed in the window, for the Type filter. Tickets only. */
   itypeOptions: Array<{ key: string; label: string; count: number }>
-  window: { from: string; to: string } | null
-  kpi: { current: ArtifactSummary; previous: ArtifactSummary | null }
+  window: { from?: string; to?: string } | null
+  kpi: CostKpiPair
+  tile: { pr: CostKpiPair; ticket: CostKpiPair }
   burn: Array<{ bucket: string; spend: number; attributedSpend: number; shippedSpend: number }>
-  throughput: Array<{ bucket: string; count: number }>
+  throughput: CostThroughputPoint[]
+  breakdown: CostGroup[]
+  series: Array<{ key: string; label: string; points: CostThroughputPoint[] }>
   buckets: string[]
   scope: MetricScope
+}
+
+export interface CostArtifactItem {
+  id: string
+  ident: string | null
+  externalId: string | null
+  repo: string | null
+  title: string | null
+  status: string | null
+  wontDo: boolean
+  complexity: number | null
+  issueType: string | null
+  spend: number
+  sessions: number
+  lastTs: string | null
 }
 
 export interface UnconvertedRow {
@@ -1625,6 +1666,8 @@ export interface UnconvertedRow {
 export interface MetricQuery {
   kind: ArtifactKind
   days: MetricWindow
+  from?: string
+  to?: string
   team?: string
   complexity?: PrSize[]
   itypes?: string[]
@@ -1648,7 +1691,7 @@ export interface ShipPoint {
   hours: number | null
 }
 
-/** What time to ship's breakdown splits by: a PR's repo or size, a ticket's Jira type. */
+/** What time to ship's and cost's breakdown splits by: a PR's repo or size, a ticket's Jira type. */
 export type ShipGroupBy = 'repo' | 'size' | 'type'
 
 export interface TimeToShipMetric {
@@ -1660,10 +1703,11 @@ export interface TimeToShipMetric {
   by: ShipGroupBy | null
   /** The Jira types of the tickets shipped in the window, for the Type filter. Tickets only. */
   itypeOptions: Array<{ key: string; label: string; count: number }>
-  window: { from: string; to: string } | null
+  window: { from?: string; to?: string } | null
   kpi: ShipKpi
   /** The other kind's headline, unfiltered, for the tile. */
   other: ShipKpi & { kind: ArtifactKind }
+  tile: { pr: ShipKpi; ticket: ShipKpi }
   points: ShipPoint[]
   buckets: string[]
   /** Fastest first. A size key is a `PrSize` or `none`. */
@@ -1688,6 +1732,8 @@ export interface ShippedItem {
 
 function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string {
   const params = new URLSearchParams({ kind: q.kind, days: q.days, ...extra })
+  if (q.from) params.set('from', q.from)
+  if (q.to) params.set('to', q.to)
   if (q.team) params.set('team', q.team)
   if (q.complexity?.length) params.set('complexity', q.complexity.join(','))
   if (q.itypes) params.set('itypes', q.itypes.join(','))
@@ -1748,6 +1794,13 @@ export interface DefectSummary {
   fix: DefectPrSide | null
 }
 
+export interface DefectArtifactBug {
+  ticketKey: string
+  ticketTitle: string | null
+  ticketUrl: string | null
+  daysToDefect: number | null
+}
+
 export interface DefectArtifactRow {
   repo: string
   number: number
@@ -1759,6 +1812,7 @@ export interface DefectArtifactRow {
   harness: string
   mergedAt: string
   defectRef: string
+  bugs: DefectArtifactBug[]
   category: string | null
   daysToDefect: number | null
 }
@@ -1769,6 +1823,7 @@ export interface DefectRateMetric {
   by: DefectGroupBy | null
   lookback: number | null
   kpi: { current: DefectRateKpi; previous: DefectRateKpi }
+  tileKpi: { current: DefectRateKpi; previous: DefectRateKpi }
   buckets: string[]
   points: DefectRatePoint[]
   series: Array<{ label: string; points: DefectRatePoint[] }>
@@ -1779,6 +1834,9 @@ export interface DefectRateMetric {
   defects: DefectSummary[]
   artifacts: DefectArtifactRow[]
   scope: MetricScope
+  githubConnected: boolean
+  jiraConnected: boolean
+  llmDefectsEnabled: boolean
 }
 
 /** One bug's whole chain, as the store keeps it. */
@@ -1792,6 +1850,8 @@ export interface DefectDetail {
   originHarness: string | null
   originSessionId: string | null
   fixSessionId: string | null
+  originSessionOpenable: boolean
+  fixSessionOpenable: boolean
   /** The model's answer, when defect origin tracking asked it: a veto's confirms / disputes, or the agent's pick. */
   llmVerdict: { verdict: 'confirms' | 'disputes' | 'picked' | 'none'; rationale?: string } | null
   /** The model's read of the bug itself. */
@@ -1815,6 +1875,8 @@ export interface DefectDetail {
 
 export interface DefectQuery {
   days: MetricWindow
+  from?: string
+  to?: string
   lookback: DefectLookback
   team?: string
   by?: DefectGroupBy
@@ -1822,6 +1884,8 @@ export interface DefectQuery {
 
 function defectQuery(q: DefectQuery): string {
   const p = new URLSearchParams({ days: q.days, lookback: q.lookback })
+  if (q.from) p.set('from', q.from)
+  if (q.to) p.set('to', q.to)
   if (q.team) p.set('team', q.team)
   if (q.by) p.set('by', q.by)
   return p.toString()
@@ -1839,10 +1903,26 @@ export const metrics = {
       `/api/metrics/defects/${encodeURIComponent(key)}${team ? `?team=${encodeURIComponent(team)}` : ''}`,
     ),
   costArtifact: (q: MetricQuery) => api.get<CostArtifactMetric>(`/api/metrics/cost-artifact?${metricQuery(q)}`),
-  /** The headline alone, for the tile while another metric is open. */
-  costKpi: (q: MetricQuery) =>
-    api.get<{ current: ArtifactSummary; previous: ArtifactSummary | null }>(
-      `/api/metrics/cost-artifact/kpi?${metricQuery(q)}`,
+  /** Both kinds' headlines, unfiltered, for the tile while another metric is open. */
+  costKpi: (q: { days: MetricWindow; from?: string; to?: string; team?: string }) => {
+    const p = new URLSearchParams({ days: q.days })
+    if (q.from) p.set('from', q.from)
+    if (q.to) p.set('to', q.to)
+    if (q.team) p.set('team', q.team)
+    return api.get<{
+      current: ArtifactSummary
+      previous: ArtifactSummary | null
+      pr: CostKpiPair
+      ticket: CostKpiPair
+      scope: MetricScope
+    }>(`/api/metrics/cost-artifact/kpi?${p}`)
+  },
+  costItems: (q: MetricQuery, opts: { status?: 'shipped' | 'unmerged'; limit?: number } = {}) =>
+    api.get<{ rows: CostArtifactItem[]; totalRows: number; totalSpend: number }>(
+      `/api/metrics/cost-artifact/items?${metricQuery(q, {
+        ...(opts.status ? { status: opts.status } : {}),
+        ...(opts.limit ? { limit: String(opts.limit) } : {}),
+      })}`,
     ),
   unconverted: (q: MetricQuery, limit?: number) =>
     api.get<{ rows: UnconvertedRow[]; totalRows: number; totalSpend: number }>(
@@ -1850,10 +1930,13 @@ export const metrics = {
     ),
   timeToShip: (q: MetricQuery) => api.get<TimeToShipMetric>(`/api/metrics/time-to-ship?${metricQuery(q)}`),
   /** Both kinds' headlines, unfiltered, for the tile while another metric is open. */
-  timeToShipKpi: (q: { days: MetricWindow; team?: string }) =>
-    api.get<{ pr: ShipKpi; ticket: ShipKpi; scope: MetricScope }>(
-      `/api/metrics/time-to-ship/kpi?${new URLSearchParams({ days: q.days, ...(q.team ? { team: q.team } : {}) })}`,
-    ),
+  timeToShipKpi: (q: { days: MetricWindow; from?: string; to?: string; team?: string }) => {
+    const p = new URLSearchParams({ days: q.days })
+    if (q.from) p.set('from', q.from)
+    if (q.to) p.set('to', q.to)
+    if (q.team) p.set('team', q.team)
+    return api.get<{ pr: ShipKpi; ticket: ShipKpi; scope: MetricScope }>(`/api/metrics/time-to-ship/kpi?${p}`)
+  },
   shipped: (q: MetricQuery, opts: { sort?: 'shipped' | 'time'; limit?: number } = {}) =>
     api.get<{ rows: ShippedItem[]; totalRows: number }>(
       `/api/metrics/time-to-ship/shipped?${metricQuery(q, {

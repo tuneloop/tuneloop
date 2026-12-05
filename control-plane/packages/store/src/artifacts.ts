@@ -117,6 +117,8 @@ interface WindowOptions {
   scope?: MetricScope
   /** PRs of these sizes only (enterprise's `complexity`); tickets ignore it. Absent: every size. */
   complexity?: ComplexityBucket[]
+  /** Tickets of these Jira issue types only; PRs ignore it. Absent: every type. */
+  itypes?: string[]
 }
 
 /** Postgres placeholders, numbered as they are bound; `$1` is always the organization. Shared with defect-rate.ts. */
@@ -175,10 +177,15 @@ function scopeCostPredicate(scope: MetricScope, p: Params, blockAlias = 'ba'): s
  * (metric-scope.ts `scopeCostPopulation`), without the repo opt-out, as
  * `scopeCostPredicate`.
  */
-function scopeCostPopulation(scope: MetricScope, p: Params, artifactAlias = 'a'): string {
+function scopeCostPopulation(
+  scope: MetricScope,
+  p: Params,
+  artifactAlias = 'a',
+  resolved = 'block_artifacts_resolved',
+): string {
   const spender = spenderPredicate(scope, 'bap', p)
   if (!spender) return NO_CONSTRAINT
-  return `EXISTS (SELECT 1 FROM block_artifacts_resolved bap
+  return `EXISTS (SELECT 1 FROM ${resolved} bap
                    WHERE bap.org_id = ${artifactAlias}.org_id AND bap.artifact_id = ${artifactAlias}.id AND ${spender})`
 }
 
@@ -339,8 +346,13 @@ export async function costPerArtifact(
   // The window, reach and contribution, which both queries share. Built once
   // per query, since Postgres refuses a bound parameter a statement never uses.
   const cx = complexityWhere(opts.complexity, 'a', kind)
+  const itypeFilter = (p: Params) => {
+    const itypes = kind === 'ticket' ? opts.itypes : undefined
+    if (!itypes) return ''
+    return itypes.length === 0 ? 'AND 1 = 0' : `AND ${itypeKeySql('a')} = ANY(${p.bind(itypes)}::text[])`
+  }
   const range2 = (p: Params) =>
-    `${completionWindow(opts, p)} AND ${artifactReach(scope, p)} ${contributed} ${cx} AND ${reachableRepo('a')}`
+    `${completionWindow(opts, p)} AND ${artifactReach(scope, p)} ${contributed} ${cx} ${itypeFilter(p)} AND ${reachableRepo('a')}`
 
   // The denominator is sliced too: a ticket another scope paid for entirely
   // may be visible to you, and counting it while its cost contributes nothing
@@ -754,6 +766,21 @@ export function parseItypes(raw: string | undefined | null): string[] | undefine
   return [...new Set(raw.split(',').map(canonItype).filter(Boolean))]
 }
 
+export type CostThroughputPoint = {
+  bucket: string
+  count: number
+  spend: number
+  costPerUnit: number | null
+}
+
+export type CostGroup = {
+  key: string
+  label: string
+  count: number
+  spend: number
+  costPerUnit: number | null
+}
+
 export interface CostCurves {
   /**
    * Spend per bucket, dated when it was spent, three nested sums: all of the
@@ -761,32 +788,94 @@ export interface CostCurves {
    * `shippedSpend`, what reached one that shipped.
    */
   burn: Array<{ bucket: string; spend: number; attributedSpend: number; shippedSpend: number }>
-  /** Artifacts of the kind shipped per bucket, dated when they shipped: the headline's denominator, over time. */
-  throughput: Array<{ bucket: string; count: number }>
+  /** Artifacts of the kind shipped per bucket, dated when they shipped, with their lifetime session spend. */
+  throughput: CostThroughputPoint[]
+  /** Dimensional breakdown of shipped artifacts (highest cost per unit first) when `by` is requested. */
+  breakdown: CostGroup[]
+  /** Per-group bucketed cost series when `by` is requested. */
+  series: Array<{ key: string; label: string; points: CostThroughputPoint[] }>
   /** The x-axis: every bucket of the window, or the data's own with none. */
   buckets: string[]
 }
 
+export interface CostKpisResult {
+  pr: { current: CostPerArtifact; previous: CostPerArtifact | null }
+  ticket: { current: CostPerArtifact; previous: CostPerArtifact | null }
+}
+
 /**
- * store.ts `costCurves`: the two decomposition curves of cost per shipped
- * artifact. Enterprise's third series, `reviewed`, is not ported: no panel
- * draws it, and it reads an outcomes table this repo doesn't have
- * (docs/metrics.md §4).
- *
- * Each series scopes at its own grain, as there. The burn is spend, so the
- * scope narrows whose sessions spent it, and a dollar converts when it
- * reached a shipped artifact, whoever else worked on that artifact. The
- * throughput counts artifacts, by the headline's population: what the
- * scope's sessions touched and paid into. A ticket's type filter (`itypes`)
- * narrows the throughput alone; the money is shared between levels of the
- * tree, and filtering it by type would count it twice.
+ * Both PR and ticket headline cost KPIs (`current` and `previous`) in a single
+ * SQL pass, materializing `block_artifacts_resolved` once instead of 8 queries.
  */
+export async function costKpis(
+  db: DB,
+  orgId: string,
+  opts: { from?: Date | string; to?: Date | string; previousFrom?: Date | string; scope?: MetricScope } = {},
+): Promise<CostKpisResult> {
+  const scope = opts.scope ?? ORG_SCOPE
+  const hasPrev = Boolean(opts.previousFrom && opts.from)
+  const p = new Params(orgId)
+  const span = { from: hasPrev ? opts.previousFrom : opts.from, to: opts.to }
+  const winSql = completionWindow(span, p, 'a')
+  const splitSql = hasPrev
+    ? `CASE WHEN a.completed_at < ${p.bind(new Date(opts.from!))} THEN 'prev' ELSE 'cur' END`
+    : `'cur'`
+  const reachSql = artifactReach(scope, p, 'a', 'res')
+  const popScope = scopeCostPopulation(scope, p, 'a', 'res')
+  const paidFor = popScope === NO_CONSTRAINT ? '' : `AND ${popScope}`
+  const scopedCost = scopeCostPredicate(scope, p, 'r')
+  const rows = await db.all<{ kind: ArtifactKind; span: 'cur' | 'prev'; n: number; s: number; e: boolean }>(
+    `WITH res AS MATERIALIZED (
+       SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1
+     ),
+     pop AS MATERIALIZED (
+       SELECT a.id, a.kind, ${splitSql} AS span
+         FROM artifacts a
+        WHERE a.org_id = $1
+          AND ((a.kind = 'pr' AND a.completed_at IS NOT NULL
+                AND EXISTS (SELECT 1 FROM session_artifacts spx WHERE spx.org_id = a.org_id AND spx.artifact_id = a.id)
+                AND ${reachableRepo('a')})
+               OR (a.kind = 'ticket' AND a.status = 'done' AND a.completed_at IS NOT NULL))
+          ${winSql} AND ${reachSql} ${paidFor}
+     ),
+     counts AS (
+       SELECT kind, span, COUNT(*)::int AS n FROM pop GROUP BY kind, span
+     ),
+     sums AS (
+       SELECT kind, span, COALESCE(SUM(cost_usd), 0) AS s, COALESCE(bool_or(estimated), false) AS e
+         FROM (
+           SELECT DISTINCT pop.kind, pop.span, u.session_id, u.idx AS uidx, u.cost_usd, u.estimated
+             FROM pop
+             JOIN res r ON r.artifact_id = pop.id
+             JOIN block_usage bu ON bu.org_id = $1 AND bu.session_id = r.session_id AND bu.block_idx = r.block_idx
+             JOIN usage_facts u ON u.org_id = $1 AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+            WHERE ${scopedCost}
+         ) dedup
+        GROUP BY kind, span
+     )
+     SELECT c.kind, c.span, c.n, COALESCE(s.s, 0) AS s, COALESCE(s.e, false) AS e
+       FROM counts c
+       LEFT JOIN sums s ON s.kind = c.kind AND s.span = c.span`,
+    p.values,
+  )
+  const pick = (kind: ArtifactKind, sp: 'cur' | 'prev'): CostPerArtifact => {
+    const row = rows.find((r) => r.kind === kind && r.span === sp)
+    if (!row || Number(row.n) === 0) return { count: 0, costPerUnit: null, estimated: false }
+    const count = Number(row.n)
+    return { count, costPerUnit: Number(row.s) / count, estimated: Boolean(row.e) }
+  }
+  return {
+    pr: { current: pick('pr', 'cur'), previous: hasPrev ? pick('pr', 'prev') : null },
+    ticket: { current: pick('ticket', 'cur'), previous: hasPrev ? pick('ticket', 'prev') : null },
+  }
+}
+
 export async function costCurves(
   db: DB,
   orgId: string,
   kind: ArtifactKind,
   bucket: Bucket,
-  opts: WindowOptions & { itypes?: string[] } = {},
+  opts: WindowOptions & { itypes?: string[]; by?: ShipGroupBy } = {},
 ): Promise<CostCurves> {
   const scope = opts.scope ?? ORG_SCOPE
 
@@ -814,7 +903,8 @@ export async function costCurves(
     kind === 'pr'
       ? 'AND EXISTS (SELECT 1 FROM session_artifacts spx WHERE spx.org_id = a.org_id AND spx.artifact_id = a.id)'
       : ''
-  const popScope = scopeCostPopulation(scope, pt)
+  const reachSql = artifactReach(scope, pt, 'a', 'res')
+  const popScope = scopeCostPopulation(scope, pt, 'a', 'res')
   const paidFor = popScope === NO_CONSTRAINT ? '' : `AND ${popScope}`
   const itypes = kind === 'ticket' ? opts.itypes : undefined
   const itypeSql = !itypes
@@ -822,15 +912,63 @@ export async function costCurves(
     : itypes.length === 0
       ? 'AND 1 = 0'
       : `AND ${itypeKeySql('a')} = ANY(${pt.bind(itypes)}::text[])`
-  const throughputRows = await db.all<{ bucket: string; count: number }>(
-    `SELECT ${bucketExpr('a.completed_at', bucket)} AS bucket, COUNT(*)::int AS count
+
+  const shippedItemsRows = await db.all<{
+    id: string
+    bucket: string
+    repo: string | null
+    complexity: number | null
+    issueType: string | null
+    issueKey: string
+  }>(
+    `WITH res AS MATERIALIZED (
+       SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1
+     )
+     SELECT a.id, ${bucketExpr('a.completed_at', bucket)} AS bucket, a.repo, a.complexity,
+            a.details->>'issuetype' AS "issueType", ${itypeKeySql('a')} AS "issueKey"
        FROM artifacts a
       WHERE a.org_id = $1 AND ${pop} ${completionWindow(opts, pt)} ${contributed}
-            ${complexityWhere(opts.complexity, 'a', kind)} AND ${artifactReach(scope, pt)} ${paidFor} ${itypeSql}
-            AND ${reachableRepo('a')}
-      GROUP BY 1 ORDER BY 1`,
+            ${complexityWhere(opts.complexity, 'a', kind)} AND ${reachSql} ${paidFor} ${itypeSql}
+            AND ${reachableRepo('a')}`,
     pt.values,
   )
+
+  const artifactIds = shippedItemsRows.map((r) => r.id)
+  const chargeRows = artifactIds.length
+    ? await (() => {
+        const pc = new Params(orgId)
+        const idsParam = pc.bind(artifactIds)
+        const costPred = scopeCostPredicate(scope, pc, 'ba')
+        return db.all<{ artifactId: string; uid: string; cost: number }>(
+          `SELECT DISTINCT ba.artifact_id AS "artifactId", (u.session_id || ':' || u.idx::text) AS uid, u.cost_usd AS cost
+             FROM block_artifacts_resolved ba
+             JOIN block_usage bu ON bu.org_id = ba.org_id AND bu.session_id = ba.session_id AND bu.block_idx = ba.block_idx
+             JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+            WHERE ba.org_id = $1 AND ba.artifact_id = ANY(${idsParam}::text[]) AND ${costPred}`,
+          pc.values,
+        )
+      })()
+    : []
+
+  const chargesByArtifact = new Map<string, Array<{ uid: string; cost: number }>>()
+  for (const c of chargeRows) {
+    const entry = { uid: c.uid, cost: Number(c.cost) }
+    const list = chargesByArtifact.get(c.artifactId)
+    if (list) list.push(entry)
+    else chargesByArtifact.set(c.artifactId, [entry])
+  }
+
+  const dedupCost = (ids: readonly string[]): number => {
+    const seen = new Map<string, number>()
+    for (const id of ids) {
+      for (const c of chargesByArtifact.get(id) ?? []) {
+        if (!seen.has(c.uid)) seen.set(c.uid, c.cost)
+      }
+    }
+    let total = 0
+    for (const v of seen.values()) total += v
+    return total
+  }
 
   const burn = burnRows.map((r) => ({
     bucket: r.bucket,
@@ -838,12 +976,64 @@ export async function costCurves(
     attributedSpend: Number(r.attributedSpend),
     shippedSpend: Number(r.shippedSpend),
   }))
-  const throughput = throughputRows.map((r) => ({ bucket: r.bucket, count: Number(r.count) }))
+
   const set = new Set<string>()
   if (opts.from && opts.to) (await bucketAxis(db, opts.from, opts.to, bucket)).forEach((b) => set.add(b))
   burn.forEach((r) => set.add(r.bucket))
-  throughput.forEach((r) => set.add(r.bucket))
-  return { burn, throughput, buckets: [...set].sort() }
+  shippedItemsRows.forEach((r) => set.add(r.bucket))
+  const buckets = [...set].sort()
+
+  const buildPoints = (items: typeof shippedItemsRows): CostThroughputPoint[] => {
+    const byB = new Map<string, string[]>()
+    for (const r of items) {
+      const list = byB.get(r.bucket)
+      if (list) list.push(r.id)
+      else byB.set(r.bucket, [r.id])
+    }
+    return buckets.map((b) => {
+      const ids = byB.get(b) ?? []
+      const count = ids.length
+      const spend = count > 0 ? dedupCost(ids) : 0
+      return { bucket: b, count, spend, costPerUnit: count > 0 ? spend / count : null }
+    })
+  }
+
+  // Keep `throughput` emitting non-empty buckets where items shipped (plus full series alignment via `buckets`).
+  const allPoints = buildPoints(shippedItemsRows)
+  const throughput = allPoints.filter((p) => p.count > 0)
+
+  const breakdown: CostGroup[] = []
+  const series: CostCurves['series'] = []
+  const by = opts.by && (opts.by === 'type' ? kind === 'ticket' : kind === 'pr') ? opts.by : undefined
+  if (by) {
+    const groups = new Map<string, { label: string; rows: typeof shippedItemsRows }>()
+    for (const r of shippedItemsRows) {
+      const g =
+        by === 'repo'
+          ? { key: r.repo ?? 'none', label: r.repo ?? 'none' }
+          : by === 'size'
+            ? (() => {
+                const k = sizeOf(r.complexity == null ? null : Number(r.complexity))
+                return { key: k, label: k }
+              })()
+            : { key: r.issueKey || 'none', label: r.issueKey ? itypeLabel(r.issueKey, r.issueType) : 'none' }
+      const entry = groups.get(g.key)
+      if (entry) entry.rows.push(r)
+      else groups.set(g.key, { label: g.label, rows: [r] })
+    }
+    for (const [key, g] of groups) {
+      const ids = g.rows.map((r) => r.id)
+      const count = ids.length
+      const spend = count > 0 ? dedupCost(ids) : 0
+      breakdown.push({ key, label: g.label, count, spend, costPerUnit: count > 0 ? spend / count : null })
+      series.push({ key, label: g.label, points: buildPoints(g.rows) })
+    }
+    breakdown.sort((a, b) => (b.costPerUnit ?? -1) - (a.costPerUnit ?? -1) || a.key.localeCompare(b.key))
+    const order = new Map(breakdown.map((g, i) => [g.key, i]))
+    series.sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0))
+  }
+
+  return { burn, throughput, breakdown, series, buckets }
 }
 
 export interface UnconvertedRow {
@@ -939,6 +1129,209 @@ export async function unconvertedDetail(
       spend: Number(r.spend),
       sessions: Number(r.sessions),
       lastTs: r.lastTs ? new Date(r.lastTs).toISOString() : null,
+    })),
+    totalRows: Number(rows[0]?.totalRows ?? 0),
+    totalSpend: Number(rows[0]?.totalSpend ?? 0),
+  }
+}
+
+export interface CostArtifactItem {
+  id: string
+  ident: string | null
+  externalId: string | null
+  repo: string | null
+  title: string | null
+  status: string | null
+  wontDo: boolean
+  complexity: number | null
+  issueType: string | null
+  spend: number
+  sessions: number
+  lastTs: string | null
+}
+
+/**
+ * Shipped or open/unmerged artifacts sorted by session spend descending, for
+ * the Cost tab's unified items-by-spend table.
+ */
+export async function costArtifactItems(
+  db: DB,
+  orgId: string,
+  kind: ArtifactKind,
+  opts: WindowOptions & { status?: 'shipped' | 'unmerged'; limit?: number } = {},
+): Promise<{ rows: CostArtifactItem[]; totalRows: number; totalSpend: number }> {
+  const mode = opts.status ?? 'shipped'
+  const scope = opts.scope ?? ORG_SCOPE
+  const limit = opts.limit && opts.limit > 0 ? `LIMIT ${Math.floor(opts.limit)}` : ''
+
+  if (mode === 'unmerged') {
+    const p = new Params(orgId)
+    const spentBy = sessionInScope(scope, 's', 'k', p) ?? NO_CONSTRAINT
+    const itypes = kind === 'ticket' ? opts.itypes : undefined
+    const itypeSql = !itypes
+      ? ''
+      : itypes.length === 0
+        ? 'AND 1 = 0'
+        : `AND ${itypeKeySql('a')} = ANY(${p.bind(itypes)}::text[])`
+    const rows = await db.all<{
+      id: string
+      ident: string | null
+      externalId: string | null
+      repo: string | null
+      title: string | null
+      status: string | null
+      complexity: number | null
+      issueType: string | null
+      spend: number
+      sessions: number
+      lastTs: Date | null
+      totalRows: number
+      totalSpend: number
+    }>(
+      `WITH ${usageFlagsCtes(kind, opts.complexity)},
+       pale AS (
+         SELECT u.session_id, u.idx, u.cost_usd, COALESCE(u.ts, s.started_at) AS ts
+           FROM usage_facts u
+           JOIN sessions s ON s.org_id = u.org_id AND s.session_id = u.session_id
+           LEFT JOIN api_keys k ON k.org_id = s.org_id AND k.id = s.key_id
+           JOIN flags f ON f.session_id = u.session_id AND f.usage_idx = u.idx AND NOT f.shipped
+          WHERE u.org_id = $1 AND s.synthetic IS NULL AND COALESCE(u.ts, s.started_at) IS NOT NULL
+                ${spendWindow(opts, p)} AND ${spentBy}
+       ),
+       x AS (
+         SELECT DISTINCT r.artifact_id, pl.session_id, pl.idx, pl.cost_usd, pl.ts
+           FROM pale pl
+           JOIN block_usage bu ON bu.org_id = $1 AND bu.session_id = pl.session_id AND bu.usage_idx = pl.idx
+           JOIN res r ON r.session_id = bu.session_id AND r.block_idx = bu.block_idx
+       )
+       SELECT a.id, a.ident, a.external_id AS "externalId", a.repo, a.title, a.status,
+              a.complexity, a.details->>'issuetype' AS "issueType",
+              SUM(x.cost_usd) AS spend,
+              COUNT(DISTINCT x.session_id)::int AS sessions,
+              MAX(x.ts) AS "lastTs",
+              COUNT(*) OVER ()::int AS "totalRows",
+              SUM(SUM(x.cost_usd)) OVER () AS "totalSpend"
+         FROM x
+         JOIN artifacts a ON a.org_id = $1 AND a.id = x.artifact_id
+        WHERE ${attributedPopulation(kind, 'a')} ${complexityWhere(opts.complexity, 'a', kind)} ${itypeSql}
+              AND ${reachableRepo('a')}
+        GROUP BY a.id, a.ident, a.external_id, a.repo, a.title, a.status, a.complexity, a.details
+        ORDER BY spend DESC, a.id
+        ${limit}`,
+      p.values,
+    )
+    return {
+      rows: rows.map((r) => ({
+        id: r.id,
+        ident: r.ident,
+        externalId: r.externalId,
+        repo: r.repo,
+        title: r.title,
+        status: r.status,
+        wontDo: r.status === 'wont_do',
+        complexity: r.complexity == null ? null : Number(r.complexity),
+        issueType: r.issueType,
+        spend: Number(r.spend),
+        sessions: Number(r.sessions),
+        lastTs: r.lastTs ? new Date(r.lastTs).toISOString() : null,
+      })),
+      totalRows: Number(rows[0]?.totalRows ?? 0),
+      totalSpend: Number(rows[0]?.totalSpend ?? 0),
+    }
+  }
+
+  const p = new Params(orgId)
+  const pop = shippedPopulation(kind, 'a')
+  const contributed =
+    kind === 'pr'
+      ? 'AND EXISTS (SELECT 1 FROM session_artifacts spx WHERE spx.org_id = a.org_id AND spx.artifact_id = a.id)'
+      : ''
+  const reachSql = artifactReach(scope, p, 'a', 'res')
+  const popScope = scopeCostPopulation(scope, p, 'a', 'res')
+  const paidFor = popScope === NO_CONSTRAINT ? '' : `AND ${popScope}`
+  const itypes = kind === 'ticket' ? opts.itypes : undefined
+  const itypeSql = !itypes
+    ? ''
+    : itypes.length === 0
+      ? 'AND 1 = 0'
+      : `AND ${itypeKeySql('a')} = ANY(${p.bind(itypes)}::text[])`
+  const scopedCost = scopeCostPredicate(scope, p, 'r')
+  const rows = await db.all<{
+    id: string
+    ident: string | null
+    externalId: string | null
+    repo: string | null
+    title: string | null
+    status: string | null
+    complexity: number | null
+    issueType: string | null
+    completedAt: Date | null
+    spend: number
+    sessions: number
+    totalRows: number
+    totalSpend: number
+  }>(
+    `WITH res AS MATERIALIZED (
+       SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1
+     ),
+     pop AS MATERIALIZED (
+       SELECT a.id, a.ident, a.external_id AS "externalId", a.repo, a.title, a.status,
+              a.complexity, a.details->>'issuetype' AS "issueType", a.completed_at AS "completedAt"
+         FROM artifacts a
+        WHERE a.org_id = $1 AND ${pop} ${completionWindow(opts, p)} ${contributed}
+              ${complexityWhere(opts.complexity, 'a', kind)} ${itypeSql} AND ${reachSql} ${paidFor}
+              AND ${reachableRepo('a')}
+     ),
+     dedup AS (
+       SELECT DISTINCT pop.id, u.session_id, u.idx, u.cost_usd
+         FROM pop
+         LEFT JOIN res r ON r.artifact_id = pop.id AND ${scopedCost}
+         LEFT JOIN block_usage bu ON bu.org_id = $1 AND bu.session_id = r.session_id AND bu.block_idx = r.block_idx
+         LEFT JOIN usage_facts u ON u.org_id = $1 AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+     ),
+     sess AS (
+       SELECT pop.id, COUNT(DISTINCT sid)::int AS sessions
+         FROM pop
+         LEFT JOIN (
+           SELECT artifact_id, session_id AS sid FROM session_artifacts WHERE org_id = $1
+           UNION
+           SELECT artifact_id, session_id AS sid FROM res
+         ) l ON l.artifact_id = pop.id
+        GROUP BY pop.id
+     ),
+     agg AS (
+       SELECT pop.id, pop.ident, pop."externalId", pop.repo, pop.title, pop.status,
+              pop.complexity, pop."issueType", pop."completedAt",
+              COALESCE(SUM(dedup.cost_usd), 0) AS spend,
+              COALESCE(sess.sessions, 0) AS sessions
+         FROM pop
+         LEFT JOIN dedup ON dedup.id = pop.id
+         LEFT JOIN sess ON sess.id = pop.id
+        GROUP BY pop.id, pop.ident, pop."externalId", pop.repo, pop.title, pop.status,
+                 pop.complexity, pop."issueType", pop."completedAt", sess.sessions
+     )
+     SELECT agg.*,
+            COUNT(*) OVER ()::int AS "totalRows",
+            COALESCE(SUM(agg.spend) OVER (), 0) AS "totalSpend"
+       FROM agg
+      ORDER BY agg.spend DESC, agg."completedAt" DESC NULLS LAST, agg.id
+      ${limit}`,
+    p.values,
+  )
+  return {
+    rows: rows.map((r) => ({
+      id: r.id,
+      ident: r.ident,
+      externalId: r.externalId,
+      repo: r.repo,
+      title: r.title,
+      status: r.status,
+      wontDo: r.status === 'wont_do',
+      complexity: r.complexity == null ? null : Number(r.complexity),
+      issueType: r.issueType,
+      spend: Number(r.spend),
+      sessions: Number(r.sessions),
+      lastTs: r.completedAt ? new Date(r.completedAt).toISOString() : null,
     })),
     totalRows: Number(rows[0]?.totalRows ?? 0),
     totalSpend: Number(rows[0]?.totalSpend ?? 0),
@@ -1278,6 +1671,82 @@ export async function timeToShipKpi(
   const current = byItypes(spans.current, kind, opts.itypes)
   const previous = spans.previous ? byItypes(spans.previous, kind, opts.itypes) : null
   return { current: shipStat(current), previous: previous ? shipStat(previous) : null }
+}
+
+/** Both PR and ticket Time to Ship headline KPIs in one SQL pass (one `block_artifacts_resolved` materialization). */
+export async function timeToShipBothKpis(
+  db: DB,
+  orgId: string,
+  opts: ShipOptions = {},
+): Promise<{ pr: TimeToShip['kpi']; ticket: TimeToShip['kpi'] }> {
+  const scope = opts.scope ?? ORG_SCOPE
+  const p = new Params(orgId)
+  const span = { from: opts.previousFrom && opts.from ? opts.previousFrom : opts.from, to: opts.to }
+  const rows = await db.all<{ kind: ArtifactKind; completedAt: Date; hours: number }>(
+    `WITH res AS MATERIALIZED (
+       SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1
+     ),
+     pop AS MATERIALIZED (
+       SELECT a.id, a.kind, a.created_at, a.completed_at
+         FROM artifacts a
+        WHERE a.org_id = $1
+          AND ((a.kind = 'pr' AND a.completed_at IS NOT NULL
+                AND EXISTS (SELECT 1 FROM session_artifacts spx WHERE spx.org_id = a.org_id AND spx.artifact_id = a.id)
+                AND ${reachableRepo('a')})
+               OR (a.kind = 'ticket' AND a.status = 'done' AND a.completed_at IS NOT NULL))
+          ${completionWindow(span, p, 'a')} AND ${artifactReach(scope, p, 'a', 'res')}
+     ),
+     charged AS (
+       SELECT r.artifact_id, MIN(COALESCE(u.ts, s.started_at)) AS first_at
+         FROM pop
+         JOIN res r ON r.artifact_id = pop.id
+         JOIN block_usage bu ON bu.org_id = $1 AND bu.session_id = r.session_id AND bu.block_idx = r.block_idx
+         JOIN usage_facts u ON u.org_id = $1 AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+         JOIN sessions s ON s.org_id = $1 AND s.session_id = u.session_id
+        WHERE s.synthetic IS NULL
+        GROUP BY r.artifact_id
+     ),
+     linked AS (
+       SELECT sa.artifact_id, MIN(s.started_at) AS first_at
+         FROM pop
+         JOIN session_artifacts sa ON sa.org_id = $1 AND sa.artifact_id = pop.id
+         JOIN sessions s ON s.org_id = $1 AND s.session_id = sa.session_id
+        WHERE s.synthetic IS NULL
+        GROUP BY sa.artifact_id
+     ),
+     timed AS (
+       SELECT pop.*, COALESCE(c.first_at, l.first_at) AS ai_at
+         FROM pop
+         LEFT JOIN charged c ON c.artifact_id = pop.id
+         LEFT JOIN linked l ON l.artifact_id = pop.id
+     ),
+     clocked AS (
+       SELECT timed.*, LEAST(created_at, ai_at) AS started_at FROM timed WHERE ai_at < completed_at
+     )
+     SELECT kind, completed_at AS "completedAt",
+            EXTRACT(EPOCH FROM (completed_at - started_at)) / 3600.0 AS hours
+       FROM clocked`,
+    p.values,
+  )
+  const mapped = rows.map((r) => ({
+    kind: r.kind,
+    completedAt: new Date(r.completedAt).toISOString(),
+    hours: Number(r.hours),
+  }))
+  const statFor = (kind: ArtifactKind): TimeToShip['kpi'] => {
+    const sub = mapped.filter((r) => r.kind === kind)
+    if (!opts.previousFrom || !opts.from) {
+      return { current: { hours: median(sub.map((r) => r.hours)), count: sub.length }, previous: null }
+    }
+    const cut = new Date(opts.from).getTime()
+    const cur = sub.filter((r) => Date.parse(r.completedAt) >= cut)
+    const prev = sub.filter((r) => Date.parse(r.completedAt) < cut)
+    return {
+      current: { hours: median(cur.map((r) => r.hours)), count: cur.length },
+      previous: { hours: median(prev.map((r) => r.hours)), count: prev.length },
+    }
+  }
+  return { pr: statFor('pr'), ticket: statFor('ticket') }
 }
 
 /**

@@ -33,14 +33,17 @@
  */
 import { artifactReach, ORG_SCOPE, Params } from './artifacts'
 import type { DB } from './db'
-import { DEFECT_COLUMNS, hydrateDefect, type DefectRow } from './defects'
+import { DEFECT_COLUMNS, DEFECT_SUMMARY_COLUMNS, hydrateDefect, type DefectRow } from './defects'
 import type { MetricScope } from './policy'
 
 export type DefectRateDimension = '' | 'harness' | 'complexity' | 'repo'
 
 export interface DefectRateQuery {
-  /** The window in days, or 'all'. */
+  /** The window in days, or 'all'. Ignored when `from` or `to` is given. */
   days: number | 'all'
+  /** Optional custom range bounds (ISO strings). */
+  from?: string | null
+  to?: string | null
   /** W: a defect counts against its origin only when its ticket was created within W days of the origin's merge. Null: every linked defect counts, and nothing is maturing. */
   lookback: number | null
   bucket: 'day' | 'week' | 'month'
@@ -125,7 +128,14 @@ export interface DefectPrSide {
   harness: string | null
 }
 
-/** One row of the "PRs that led to defects" table. */
+export interface DefectArtifactBug {
+  ticketKey: string
+  ticketTitle: string | null
+  ticketUrl: string | null
+  daysToDefect: number | null
+}
+
+/** One row of the "PRs that led to defects" table, grouped by distinct origin PR. */
 export interface DefectArtifactRow {
   kind: 'pr'
   repo: string
@@ -138,6 +148,7 @@ export interface DefectArtifactRow {
   harness: string
   mergedAt: string
   defectRef: string
+  bugs: DefectArtifactBug[]
   category: string | null
   daysToDefect: number | null
 }
@@ -317,19 +328,25 @@ export function composeDefectRate(
   defects: DefectListRow[],
   jiraSite: string | null = null,
 ): DefectRateResponse {
+  const custom = Boolean(q.from || q.to)
+  const end = q.to ? new Date(q.to) : new Date(q.now)
   const now = new Date(q.now)
+  const earliestMerge = () => denoms.reduce((min, p) => Math.min(min, Date.parse(p.mergedAt)), end.getTime())
   // 'all' spans back to the earliest merge, with a 90-day floor so a near-empty deployment's axis isn't a sliver.
-  const days =
-    q.days === 'all'
-      ? Math.max(
-          90,
-          Math.ceil(
-            (now.getTime() - denoms.reduce((min, p) => Math.min(min, Date.parse(p.mergedAt)), now.getTime())) / DAY_MS,
-          ) + 1,
-        )
+  const days = custom
+    ? Math.max(1, Math.ceil((end.getTime() - (q.from ? Date.parse(q.from) : earliestMerge())) / DAY_MS))
+    : q.days === 'all'
+      ? Math.max(90, Math.ceil((end.getTime() - earliestMerge()) / DAY_MS) + 1)
       : q.days
-  const cutoff = now.getTime() - days * DAY_MS
-  const prevCutoff = now.getTime() - 2 * days * DAY_MS
+  const cutoff = custom ? (q.from ? Date.parse(q.from) : -Infinity) : end.getTime() - days * DAY_MS
+  const endMs = end.getTime()
+  const prevCutoff = custom
+    ? q.from && q.to
+      ? cutoff - (endMs - cutoff)
+      : null
+    : q.days === 'all'
+      ? null
+      : endMs - 2 * days * DAY_MS
 
   // Defects per origin PR, so "defective" is a fact about a PR (the distinct-PR numerator).
   const defectsByOrigin = new Map<string, DefectListRow[]>()
@@ -343,9 +360,12 @@ export function composeDefectRate(
   const defective = (pr: DenominatorPr): boolean =>
     (defectsByOrigin.get(prKey(pr)) ?? []).some((d) => countsWithinLookback(d, q.lookback))
 
-  const current = denoms.filter((p) => Date.parse(p.mergedAt) >= cutoff)
+  const current = denoms.filter((p) => {
+    const t = Date.parse(p.mergedAt)
+    return t >= cutoff && (!custom || !q.to || t < endMs)
+  })
   const previous =
-    q.days === 'all'
+    prevCutoff == null
       ? []
       : denoms.filter((p) => {
           const t = Date.parse(p.mergedAt)
@@ -356,7 +376,7 @@ export function composeDefectRate(
     return { rate: rateOf(num, xs.length), num, denom: xs.length }
   }
 
-  const buckets = axis(now, days, q.bucket)
+  const buckets = axis(end, days, q.bucket)
   const pointsFor = (xs: DenominatorPr[]): DefectRatePoint[] => {
     const byBucket = new Map<string, DenominatorPr[]>()
     for (const p of xs) {
@@ -399,7 +419,12 @@ export function composeDefectRate(
 
   // The lists window on what they anchor on: a linked defect on its origin's merge (or its commit's date), an
   // unchained one on its ticket's creation. W plays no part, and All lists every one.
-  const inWindow = (iso: string | null): boolean => q.days === 'all' || (iso != null && Date.parse(iso) >= cutoff)
+  const inWindow = (iso: string | null): boolean => {
+    if (!custom && q.days === 'all') return true
+    if (iso == null) return false
+    const t = Date.parse(iso)
+    return t >= cutoff && (!custom || !q.to || t < endMs)
+  }
   const visible = defects.filter((d) =>
     d.status === 'linked'
       ? inWindow(d.originMergedAt ?? d.originCommitDate ?? d.ticketCreatedAt)
@@ -426,27 +451,55 @@ export function composeDefectRate(
   const composition = [...catCounts].map(([type, count]) => ({ type, count })).sort((a, b) => b.count - a.count)
 
   const linked = visible
-    .filter((d) => d.status === 'linked' && d.originMergedAt)
+    .filter(
+      (d) =>
+        d.status === 'linked' && d.originMergedAt && d.originRepoOwner && d.originRepoName && d.originNumber != null,
+    )
     .sort((a, b) => (a.originMergedAt! < b.originMergedAt! ? 1 : -1))
-  const artifacts: DefectArtifactRow[] = linked.map((d) => ({
-    kind: 'pr' as const,
-    repo: `${d.originRepoOwner}/${d.originRepoName}`,
-    number: d.originNumber!,
-    title: d.originTitle,
-    url: d.originUrl,
-    author: d.originAuthor,
-    complexity: d.originLines ?? 0,
-    cxBand: bandOf(d.originLines ?? 0),
-    harness: harnessLabel(d.originHarness),
-    mergedAt: d.originMergedAt!,
-    defectRef: d.ticketKey,
-    category: d.llmInsight?.category ?? null,
-    daysToDefect: d.latentDays,
-  }))
+  const byOriginPr = new Map<string, DefectListRow[]>()
+  for (const d of linked) {
+    const k = prKey({ repoOwner: d.originRepoOwner!, repoName: d.originRepoName!, number: d.originNumber! })
+    const list = byOriginPr.get(k)
+    if (list) list.push(d)
+    else byOriginPr.set(k, [d])
+  }
+  const browseUrl = (key: string) => (jiraSite ? `${jiraSite.replace(/\/$/, '')}/browse/${key}` : null)
+  const artifacts: DefectArtifactRow[] = [...byOriginPr.values()].map((group) => {
+    const first = group[0]!
+    const bugs: DefectArtifactBug[] = group
+      .slice()
+      .sort((a, b) => (a.latentDays ?? Infinity) - (b.latentDays ?? Infinity) || a.ticketKey.localeCompare(b.ticketKey))
+      .map((d) => ({
+        ticketKey: d.ticketKey,
+        ticketTitle: d.ticketTitle,
+        ticketUrl: browseUrl(d.ticketKey),
+        daysToDefect: d.latentDays,
+      }))
+    const earliest = bugs.find((b) => b.daysToDefect != null)?.daysToDefect ?? null
+    return {
+      kind: 'pr' as const,
+      repo: `${first.originRepoOwner}/${first.originRepoName}`,
+      number: first.originNumber!,
+      title: first.originTitle,
+      url: first.originUrl,
+      author: first.originAuthor,
+      complexity: first.originLines ?? 0,
+      cxBand: bandOf(first.originLines ?? 0),
+      harness: harnessLabel(first.originHarness),
+      mergedAt: first.originMergedAt!,
+      defectRef: bugs[0]!.ticketKey,
+      bugs,
+      category: group.find((d) => d.llmInsight?.category)?.llmInsight?.category ?? null,
+      daysToDefect: earliest,
+    }
+  })
 
   return {
     lookback: q.lookback,
-    kpi: { current: tally(current), previous: q.days === 'all' ? { rate: null, num: 0, denom: 0 } : tally(previous) },
+    kpi: {
+      current: tally(current),
+      previous: prevCutoff == null ? { rate: null, num: 0, denom: 0 } : tally(previous),
+    },
     buckets,
     points,
     series,
@@ -481,18 +534,19 @@ function prInScope(scope: MetricScope, p: Params, prAlias: string): string {
 export async function defectRateDenominators(
   db: DB,
   orgId: string,
-  q: { from: string | null; now: string; scope?: MetricScope },
+  q: { from: string | null; now: string; scope?: MetricScope; includeHarness?: boolean },
 ): Promise<DenominatorPr[]> {
   const p = new Params(orgId)
   const conds = [`pr.merged_at < ${p.bind(new Date(q.now))}`]
   if (q.from) conds.push(`pr.merged_at >= ${p.bind(new Date(q.from))}`)
   conds.push(prInScope(q.scope ?? ORG_SCOPE, p, 'pr'))
+  const withHarness = q.includeHarness !== false
   const rows = await db.all<Omit<DenominatorPr, 'mergedAt'> & { mergedAt: Date }>(
     `SELECT pr.repo_owner AS "repoOwner", pr.repo_name AS "repoName", pr.number,
             pr.merged_at AS "mergedAt",
             COALESCE(pa.added_total + pa.removed_total, COALESCE(pr.additions, 0) + COALESCE(pr.deletions, 0))::int
               AS lines,
-            hs.source AS harness
+            ${withHarness ? 'hs.source' : 'NULL::text'} AS harness
        FROM pull_requests pr
        JOIN github_repos gr
          ON gr.org_id = pr.org_id AND lower(gr.repo_owner) = lower(pr.repo_owner)
@@ -500,7 +554,9 @@ export async function defectRateDenominators(
        LEFT JOIN pr_attributions pa
          ON pa.org_id = pr.org_id AND pa.repo_owner = pr.repo_owner AND pa.repo_name = pr.repo_name
         AND pa.number = pr.number
-       LEFT JOIN LATERAL (
+       ${
+         withHarness
+           ? `LEFT JOIN LATERAL (
          SELECT s.source
            FROM pr_attribution_lines l
            JOIN sessions s ON s.org_id = l.org_id AND s.session_id = l.session_id
@@ -509,7 +565,9 @@ export async function defectRateDenominators(
           GROUP BY s.source
           ORDER BY count(*) DESC, s.source
           LIMIT 1
-       ) hs ON true
+       ) hs ON true`
+           : ''
+       }
       WHERE pr.org_id = $1 AND pr.merged_at IS NOT NULL AND pr.state = 'merged'
         AND ${conds.join(' AND ')}`,
     p.values,
@@ -532,8 +590,9 @@ export async function listDefectsEnriched(
   const conds = ['d.org_id = $1']
   if (ticketKey !== undefined) conds.push(`d.ticket_key = ${p.bind(ticketKey)}`)
   const reach = artifactReach(scope, p, 'art')
+  const cols = ticketKey !== undefined ? DEFECT_COLUMNS : DEFECT_SUMMARY_COLUMNS
   const rows = await db.all<Record<string, unknown>>(
-    `SELECT ${DEFECT_COLUMNS},
+    `SELECT ${cols},
             opr.author_login AS "originAuthor",
             COALESCE(opa.added_total + opa.removed_total, COALESCE(opr.additions, 0) + COALESCE(opr.deletions, 0))::int
               AS "originLines",
@@ -558,6 +617,23 @@ export async function listDefectsEnriched(
   return rows.map((r) => hydrateDefect(r) as unknown as DefectListRow)
 }
 
+function queryReadBounds(q: Pick<DefectRateQuery, 'days' | 'from' | 'to' | 'now'>): {
+  from: string | null
+  end: string
+} {
+  const custom = Boolean(q.from || q.to)
+  const end = q.to ?? q.now
+  if (custom) {
+    if (q.from && q.to) {
+      const span = Date.parse(q.to) - Date.parse(q.from)
+      return { from: new Date(Date.parse(q.from) - span).toISOString(), end }
+    }
+    return { from: q.from ?? null, end }
+  }
+  const from = q.days === 'all' ? null : new Date(Date.parse(end) - 2 * q.days * DAY_MS).toISOString()
+  return { from, end }
+}
+
 /** The page's read: two flat queries and the composition. */
 export async function defectRate(
   db: DB,
@@ -565,10 +641,86 @@ export async function defectRate(
   q: DefectRateQuery,
   jiraSite: string | null = null,
 ): Promise<DefectRateResponse> {
-  const from = q.days === 'all' ? null : new Date(Date.parse(q.now) - 2 * q.days * DAY_MS).toISOString()
+  const { from, end } = queryReadBounds(q)
   const [denoms, defects] = await Promise.all([
-    defectRateDenominators(db, orgId, { from, now: q.now, scope: q.scope }),
+    defectRateDenominators(db, orgId, { from, now: end, scope: q.scope, includeHarness: q.by === 'harness' }),
     listDefectsEnriched(db, orgId, q.scope),
   ])
   return composeDefectRate(q, denoms, defects, jiraSite)
+}
+
+/**
+ * Lightweight headline read for the closed Defect Rate tile: skips `listDefectsEnriched`
+ * (and its JSONB/PR joins) and skips `pr_attribution_lines` lateral scans.
+ */
+export async function defectRateKpi(
+  db: DB,
+  orgId: string,
+  q: Omit<DefectRateQuery, 'by' | 'bucket'>,
+): Promise<{ current: Kpi; previous: Kpi; lookback: number | null }> {
+  const { from, end } = queryReadBounds(q)
+  const scope = q.scope ?? ORG_SCOPE
+  const p = new Params(orgId)
+  const reach = artifactReach(scope, p, 'art')
+  const [denoms, linkedRows] = await Promise.all([
+    defectRateDenominators(db, orgId, { from, now: end, scope, includeHarness: false }),
+    db.all<{ repoOwner: string; repoName: string; number: number; latentDays: number | null }>(
+      `SELECT d.origin_repo_owner AS "repoOwner", d.origin_repo_name AS "repoName",
+              d.origin_number AS number, d.latent_days AS "latentDays"
+         FROM defects d
+         LEFT JOIN pull_requests opr
+           ON opr.org_id = d.org_id AND opr.repo_owner = d.origin_repo_owner
+          AND opr.repo_name = d.origin_repo_name AND opr.number = d.origin_number
+         LEFT JOIN pull_requests fpr
+           ON fpr.org_id = d.org_id AND fpr.repo_owner = d.fix_repo_owner
+          AND fpr.repo_name = d.fix_repo_name AND fpr.number = d.fix_number
+         CROSS JOIN LATERAL (SELECT d.org_id AS org_id, COALESCE(opr.artifact_id, fpr.artifact_id) AS id) art
+        WHERE d.org_id = $1 AND d.status = 'linked'
+          AND d.origin_repo_owner IS NOT NULL AND d.origin_repo_name IS NOT NULL AND d.origin_number IS NOT NULL
+          AND ${reach}`,
+      p.values,
+    ),
+  ])
+  const hitSet = new Set<string>()
+  for (const r of linkedRows) {
+    if (r.latentDays != null && (q.lookback == null || r.latentDays <= q.lookback)) {
+      hitSet.add(prKey(r))
+    }
+  }
+  const custom = Boolean(q.from || q.to)
+  const endMs = Date.parse(end)
+  const cutoff = custom
+    ? q.from
+      ? Date.parse(q.from)
+      : -Infinity
+    : q.days === 'all'
+      ? -Infinity
+      : endMs - q.days * DAY_MS
+  const prevCutoff = custom
+    ? q.from && q.to
+      ? cutoff - (endMs - cutoff)
+      : null
+    : q.days === 'all'
+      ? null
+      : endMs - 2 * q.days * DAY_MS
+  const current = denoms.filter((pr) => {
+    const t = Date.parse(pr.mergedAt)
+    return t >= cutoff && (!custom || !q.to || t < endMs)
+  })
+  const previous =
+    prevCutoff == null
+      ? []
+      : denoms.filter((pr) => {
+          const t = Date.parse(pr.mergedAt)
+          return t >= prevCutoff && t < cutoff
+        })
+  const tally = (xs: DenominatorPr[]): Kpi => {
+    const num = xs.filter((pr) => hitSet.has(prKey(pr))).length
+    return { rate: rateOf(num, xs.length), num, denom: xs.length }
+  }
+  return {
+    current: tally(current),
+    previous: prevCutoff == null ? { rate: null, num: 0, denom: 0 } : tally(previous),
+    lookback: q.lookback,
+  }
 }

@@ -74,6 +74,8 @@ interface Filters extends TimeWindow {
   artifactLabel: string
   /** With `artifact`: anything under it in the ticket tree too. */
   subtree: boolean
+  /** With `artifact`: include `session_artifacts` links even without charged blocks. */
+  linked: boolean
 }
 
 function readFilters(): Filters {
@@ -89,6 +91,7 @@ function readFilters(): Filters {
     artifact: p.get('artifact') ?? '',
     artifactLabel: p.get('artifactLabel') ?? '',
     subtree: p.get('subtree') === '1',
+    linked: p.get('linked') === '1',
   }
 }
 
@@ -108,6 +111,7 @@ function urlFor(f: Filters, session: string | null, importing = false): string {
     p.set('artifact', f.artifact)
     if (f.artifactLabel) p.set('artifactLabel', f.artifactLabel)
     if (f.subtree) p.set('subtree', '1')
+    if (f.linked) p.set('linked', '1')
   }
   if (session) p.set('session', session)
   if (importing) p.set('import', '1')
@@ -125,6 +129,7 @@ function queryFor(f: Filters): SessionQuery {
     synthetic: f.synthetic ? '1' : undefined,
     artifact_id: f.artifact || undefined,
     artifact_subtree: f.artifact && f.subtree ? '1' : undefined,
+    artifact_linked: f.artifact && f.linked ? '1' : undefined,
   }
 }
 
@@ -322,7 +327,7 @@ export function Sessions() {
               className="ml-0.5 text-muted-fg hover:text-primary"
               aria-label="Clear"
               title="Clear"
-              onClick={() => update({ artifact: '', artifactLabel: '', subtree: false })}
+              onClick={() => update({ artifact: '', artifactLabel: '', subtree: false, linked: false })}
             >
               ×
             </button>

@@ -64,6 +64,8 @@ const listSchema = z
     artifact_id: z.string().min(1).max(512).optional(),
     /** `1`: with `artifact_id`, to it or anything under it in the ticket tree. */
     artifact_subtree: z.enum(['0', '1']).optional(),
+    /** `1`: with `artifact_id`, include `session_artifacts` links even without charged blocks. */
+    artifact_linked: z.enum(['0', '1']).optional(),
     limit: z.coerce.number().int().min(1).max(200).default(50),
     beforeAt: z.string().datetime({ offset: true }).optional(),
     beforeId: z.string().max(512).optional(),
@@ -89,6 +91,7 @@ const listSchema = z
       synthetic: q.synthetic === '1',
       artifactId: q.artifact_id,
       artifactSubtree: q.artifact_subtree === '1',
+      artifactLinked: q.artifact_linked === '1',
       limit: q.limit,
       before: q.beforeAt && q.beforeId ? { startedAt: new Date(q.beforeAt), id: q.beforeId } : undefined,
     }
@@ -139,6 +142,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
       synthetic: query.synthetic,
       artifactId: query.artifactId,
       artifactSubtree: query.artifactSubtree,
+      artifactLinked: query.artifactLinked,
       limit: query.limit,
       before: query.before,
     })

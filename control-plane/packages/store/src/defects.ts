@@ -182,6 +182,15 @@ export const DEFECT_COLUMNS = [
   `d.updated_at AS "updatedAt"`,
 ].join(', ')
 
+/** Summary select list without `origin_candidates` (diffs and code blocks), for list views that never render them. */
+export const DEFECT_SUMMARY_COLUMNS = [
+  ...COLUMNS.map(([field, column]) =>
+    field === 'originCandidates' ? `'[]'::jsonb AS "${field}"` : `d.${column} AS "${field}"`,
+  ),
+  `d.created_at AS "createdAt"`,
+  `d.updated_at AS "updatedAt"`,
+].join(', ')
+
 /** A row as Postgres hands it back: timestamps as dates, JSON parsed. */
 export function hydrateDefect<T extends Record<string, unknown>>(raw: T): T & DefectRow {
   const out: Record<string, unknown> = { ...raw }

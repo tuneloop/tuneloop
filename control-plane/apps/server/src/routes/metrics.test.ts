@@ -120,7 +120,7 @@ type Body = {
     previous: { count: number; costPerUnit: number | null } | null
   }
   burn: Array<{ spend: number; attributedSpend: number; shippedSpend: number }>
-  throughput: Array<{ count: number }>
+  throughput: Array<{ count: number; spend: number }>
   bucket: string
   scope: { team: string | null; userId: string | null }
 }
@@ -186,6 +186,55 @@ describe('cost per shipped artifact', () => {
     expect([b.totalRows, b.totalSpend]).toEqual([1, 5])
     const asX = (await get(x, '/api/metrics/cost-artifact/unconverted?kind=pr&days=7')).json() as { rows: unknown[] }
     expect(asX.rows).toEqual([])
+  })
+
+  it('returns dual-kind tile KPIs, per-bucket cost, breakdown by size, and shipped/unmerged items by spend', async () => {
+    const res = await get(owner, '/api/metrics/cost-artifact?kind=pr&days=7&by=size')
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as Body & {
+      tile: { pr: Body['kpi']; ticket: Body['kpi'] }
+      breakdown: Array<{ key: string; count: number; spend: number; costPerUnit: number | null }>
+    }
+    expect(b.tile.pr.current).toMatchObject({ count: 2, costPerUnit: 20 })
+    expect(b.tile.ticket.current).toMatchObject({ count: 0, costPerUnit: null })
+    expect(b.throughput.reduce((n, r) => n + r.spend, 0)).toBe(40)
+    expect(b.breakdown.map((g) => [g.key, g.costPerUnit])).toEqual([
+      ['small', 30],
+      ['large', 10],
+    ])
+
+    const shipped = (await get(owner, '/api/metrics/cost-artifact/items?kind=pr&days=7&status=shipped')).json() as {
+      rows: Array<{ id: string; spend: number; sessions: number }>
+      totalRows: number
+    }
+    expect(shipped.totalRows).toBe(2)
+    expect(shipped.rows.map((r) => [r.id, r.spend])).toEqual([
+      ['pr:o/r:1', 30],
+      ['pr:o/r:2', 10],
+    ])
+
+    const unmerged = (await get(owner, '/api/metrics/cost-artifact/items?kind=pr&days=7&status=unmerged')).json() as {
+      rows: Array<{ id: string; spend: number }>
+      totalRows: number
+    }
+    expect(unmerged.rows.map((r) => [r.id, r.spend])).toEqual([['pr:o/r:3', 5]])
+  })
+
+  it('supports custom date ranges and rejects inverted bounds', async () => {
+    const from = ago(5).toISOString()
+    const to = new Date().toISOString()
+    const res = await get(
+      owner,
+      `/api/metrics/cost-artifact?kind=pr&days=custom&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+    )
+    expect(res.statusCode).toBe(200)
+    const b = res.json() as Body
+    expect(b.kpi.current).toMatchObject({ count: 2, costPerUnit: 20 })
+    const bad = await get(
+      owner,
+      `/api/metrics/cost-artifact?kind=pr&days=custom&from=${encodeURIComponent(to)}&to=${encodeURIComponent(from)}`,
+    )
+    expect(bad.statusCode).toBe(400)
   })
 })
 
@@ -365,15 +414,39 @@ describe('defect rate', () => {
     expect(res.json()).toMatchObject({ current: { num: 1, denom: 3 }, lookback: null })
   })
 
-  it("one bug's chain, only where the viewer's scope reaches it", async () => {
+  it("one bug's chain, only where the viewer's scope reaches it, with session openability", async () => {
+    await h.db.run(`UPDATE defects SET origin_session_id = 's1' WHERE org_id = $1 AND ticket_key = 'AL-1'`, [
+      owner.orgId,
+    ])
     const res = await get(owner, '/api/metrics/defects/al-1')
     expect(res.statusCode).toBe(200)
-    expect((res.json() as { defect: { ticketKey: string; originNumber: number } }).defect).toMatchObject({
+    expect(
+      (res.json() as { defect: { ticketKey: string; originNumber: number; originSessionOpenable: boolean } }).defect,
+    ).toMatchObject({
       ticketKey: 'AL-1',
       originNumber: 1,
+      originSessionOpenable: true,
     })
     expect((await get(y, '/api/metrics/defects/AL-1')).statusCode).toBe(404)
     expect((await get(rival, '/api/metrics/defects/AL-1')).statusCode).toBe(404)
+  })
+
+  it('lists link-only sessions when artifact_linked=1 is passed', async () => {
+    const linkedPr = await pr(owner.orgId, 99, ago(1), 15)
+    await spend(owner.orgId, 's_link_only', 'k_x', 2, ago(1))
+    await h.db.run(
+      `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, producer)
+       VALUES ($1, 's_link_only', $2, 'reviewed', 'explicit', 'outcomes-git')`,
+      [owner.orgId, linkedPr],
+    )
+    const chargedOnly = (await get(owner, `/api/sessions?artifact_id=${encodeURIComponent(linkedPr)}`)).json() as {
+      sessions: Array<{ id: string }>
+    }
+    expect(chargedOnly.sessions).toEqual([])
+    const withLinked = (
+      await get(owner, `/api/sessions?artifact_id=${encodeURIComponent(linkedPr)}&artifact_linked=1`)
+    ).json() as { sessions: Array<{ id: string }> }
+    expect(withLinked.sessions.map((s) => s.id)).toEqual(['s_link_only'])
   })
 
   it('refuses a lookback or a breakdown it does not know', async () => {

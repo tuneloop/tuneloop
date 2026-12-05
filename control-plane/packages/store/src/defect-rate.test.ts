@@ -10,6 +10,7 @@ import {
   composeDefectRate,
   defectBucketKey,
   defectRateDenominators,
+  defectRateKpi,
   listDefectsEnriched,
   type DefectListRow,
   type DenominatorPr,
@@ -88,10 +89,15 @@ describe('composeDefectRate', () => {
       denom(3, '2026-08-12T00:00:00Z'),
     ]
     // Two defects tracing to the SAME origin PR count once.
-    const defects = [linkedDefect(), linkedDefect({ ticketKey: 'AL-2' })]
-    const r = composeDefectRate(Q, denoms, defects)
+    const defects = [linkedDefect(), linkedDefect({ ticketKey: 'AL-2', latentDays: 5 })]
+    const r = composeDefectRate(Q, denoms, defects, 'https://jira.example.com')
     expect(r.kpi.current).toMatchObject({ num: 1, denom: 3 })
     expect(r.kpi.current.rate).toBeCloseTo(1 / 3)
+    // Deduplicated by origin PR, with all linked bugs attached and earliest daysToDefect kept.
+    expect(r.artifacts).toHaveLength(1)
+    expect(r.artifacts[0]!.bugs.map((b) => b.ticketKey)).toEqual(['AL-1', 'AL-2'])
+    expect(r.artifacts[0]!.daysToDefect).toBe(2)
+    expect(r.artifacts[0]!.bugs[0]!.ticketUrl).toBe('https://jira.example.com/browse/AL-1')
   })
 
   it('W gates the rate, not the lists: a slow-burn defect stays visible', () => {
@@ -364,5 +370,15 @@ describe('the reads, on the spender rule', () => {
     )
     const [d] = await listDefectsEnriched(t.db, org, ORG_SCOPE, 'AL-3')
     expect(d).toMatchObject({ originLines: 37 })
+  })
+
+  it('computes the lightweight KPI identically to the full read across org and team scopes', async () => {
+    const { org, a, b } = await world()
+    const fullOrg = await defectRateKpi(t.db, org, { days: 30, lookback: 14, now: NOW, scope: ORG_SCOPE })
+    expect(fullOrg.current).toMatchObject({ num: 1, denom: 4 })
+    const teamAKpi = await defectRateKpi(t.db, org, { days: 30, lookback: 14, now: NOW, scope: team(a) })
+    expect(teamAKpi.current).toMatchObject({ num: 1, denom: 1 })
+    const teamBKpi = await defectRateKpi(t.db, org, { days: 30, lookback: 14, now: NOW, scope: team(b) })
+    expect(teamBKpi.current).toMatchObject({ num: 0, denom: 1 })
   })
 })

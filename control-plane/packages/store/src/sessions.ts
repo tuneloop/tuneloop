@@ -91,6 +91,8 @@ export interface SessionListOptions {
   artifactId?: string
   /** With `artifactId`: to it or to anything under it in the ticket tree. */
   artifactSubtree?: boolean
+  /** With `artifactId`: include sessions linked via `session_artifacts` even when no block was charged. */
+  artifactLinked?: boolean
   limit?: number
   /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
   before?: { startedAt: Date; id: string }
@@ -214,9 +216,18 @@ export async function listSessions(
     // mention, not work. Each session keeps its own whole cost.
     const id = bind(options.artifactId)
     const ids = options.artifactSubtree ? artifactSubtreeSql('s.org_id', id) : id
-    where.push(`EXISTS (SELECT 1 FROM block_artifacts_resolved ba3
+    const charged = `EXISTS (SELECT 1 FROM block_artifacts_resolved ba3
                          WHERE ba3.org_id = s.org_id AND ba3.session_id = s.session_id
-                           AND ba3.artifact_id IN (${ids}))`)
+                           AND ba3.artifact_id IN (${ids}))`
+    if (options.artifactLinked) {
+      where.push(
+        `(${charged} OR EXISTS (SELECT 1 FROM session_artifacts sa3
+                                 WHERE sa3.org_id = s.org_id AND sa3.session_id = s.session_id
+                                   AND sa3.artifact_id IN (${ids})))`,
+      )
+    } else {
+      where.push(charged)
+    }
   }
   if (options.before) {
     where.push(`(s.started_at, s.session_id) < (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)

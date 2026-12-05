@@ -1,36 +1,28 @@
 /**
- * Time to ship's panels on the Metrics tab (docs/metrics.md §5): the shape of
- * enterprise's mocked section (apps/server/src/client/metrics/timeToShip.ts,
- * its V2), less its "where the time goes" stages, its author and team
- * breakdowns, and its AI-assisted tag:
+ * Time to ship panels on the Metrics tab (docs/metrics.md §5, docs/metrics-ux.md):
  *
- * - shipping rate and speed: how many shipped per bucket, and their median
- *   time to ship;
- * - the breakdown: the median per repo or size (PRs) or per Jira type
- *   (tickets), fastest first;
- * - the shipped items, newest first or slowest first.
- *
- * The tile, the window, the team and the PR | Ticket switch are the page's
- * (Metrics.tsx).
+ * - Median time to ship over time (single-axis line chart; shipped count in tooltip)
+ * - Time to ship by repository / size / type (populated by default with inline selector)
+ * - Merged PRs / Closed tickets table (scrollable with sticky header and linked `Sessions →`)
  */
 import { useEffect, useState } from 'react'
 import {
   metrics as metricsApi,
   type ArtifactKind,
   type MetricQuery,
-  type MetricWindow,
   type ShipGroupBy,
   type ShippedItem,
   type TimeToShipMetric,
 } from '@/lib/api'
-import { BreakdownBars, ComboChart, dur, seriesColor } from '@/components/charts'
+import { BreakdownBars, dur, formatDateShort, seriesColor, ShipTrendChart } from '@/components/charts'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { COMPLEXITY_LABELS } from '@/lib/pr-table'
+import { Select } from '@/components/ui/input'
+import { Badge } from '@/components/ui/misc'
+import { complexityBucket, SIZE_LABELS } from '@/lib/pr-table'
 import { navigate } from '@/router'
 import { cn } from '@/lib/utils'
 
-/** How many shipped items show before "Show all". */
 const SHIPPED_PAGE = 25
 
 export interface ShipWords {
@@ -40,7 +32,6 @@ export interface ShipWords {
   flow: string
 }
 
-/** The breakdowns each kind offers, as the page's "Break down by" options. */
 export const SHIP_GROUPS: Record<ArtifactKind, ReadonlyArray<{ value: ShipGroupBy; label: string }>> = {
   pr: [
     { value: 'repo', label: 'Repository' },
@@ -49,140 +40,169 @@ export const SHIP_GROUPS: Record<ArtifactKind, ReadonlyArray<{ value: ShipGroupB
   ticket: [{ value: 'type', label: 'Type' }],
 }
 
-/** A group's label: a size bucket's name, and a word for the items with none. */
-function groupLabel(by: ShipGroupBy, key: string, label: string): string {
-  if (by === 'size')
-    return key === 'none' ? 'No size' : (COMPLEXITY_LABELS[key as keyof typeof COMPLEXITY_LABELS] ?? key)
-  if (key === 'none') return by === 'type' ? 'No type' : 'No repository'
-  return label
+export function defaultShipGroup(kind: ArtifactKind): ShipGroupBy {
+  return kind === 'pr' ? 'repo' : 'type'
 }
 
-function windowText(win: MetricWindow): string {
-  return win === 'all' ? 'all time' : `last ${win} days`
+function groupLabel(by: ShipGroupBy, key: string, label: string): string {
+  if (by === 'size') return key === 'none' ? 'No size' : (SIZE_LABELS[key as keyof typeof SIZE_LABELS] ?? key)
+  if (key === 'none') return by === 'type' ? 'No type' : 'No repository'
+  return label
 }
 
 export function TimeToShipPanels({
   data,
   query,
   words,
-  win,
+  windowDesc,
+  filtered,
+  by,
+  onBy,
 }: {
   data: TimeToShipMetric
   query: MetricQuery
   words: ShipWords
-  win: MetricWindow
+  windowDesc: string
+  filtered: boolean
+  by: ShipGroupBy
+  onBy: (next: ShipGroupBy) => void
 }) {
+  const [splitChart, setSplitChart] = useState(false)
+  const canSplit = data.series.length > 1
   return (
     <>
-      <RatePanel data={data} words={words} win={win} />
-      <BreakdownPanel data={data} win={win} />
-      <ShippedPanel query={query} words={words} win={win} />
-      <p className="text-[12px] text-muted-fg">
-        Time to ship runs from when a {words.unit} was {query.kind === 'pr' ? 'opened' : 'created'} or when AI work on
-        it began, whichever came first, to when it was {words.verb}. AI work begins at the first spend that reached it,
-        or, for a {words.unit} sessions were only linked to, when the first of those sessions started. {words.units} no
-        session worked on before they were {words.verb} aren&apos;t counted.
-        {query.kind === 'pr'
-          ? null
-          : " A Jira item's time includes its wait in the backlog. Every level of the Jira tree counts: break down by Type to read epics apart from stories."}
-      </p>
+      <RatePanel
+        data={data}
+        words={words}
+        windowDesc={windowDesc}
+        filtered={filtered}
+        splitChart={splitChart && canSplit}
+        canSplit={canSplit}
+        onToggleSplit={() => setSplitChart((s) => !s)}
+      />
+      <BreakdownPanel data={data} windowDesc={windowDesc} by={by} onBy={onBy} />
+      <ShippedPanel query={query} words={words} windowDesc={windowDesc} />
     </>
   )
 }
 
-/** How many shipped per bucket, and how fast (enterprise's "Shipping rate & speed"). */
-function RatePanel({ data, words, win }: { data: TimeToShipMetric; words: ShipWords; win: MetricWindow }) {
-  const by = data.by
-  const series = by ? data.series.map((s) => ({ ...s, label: groupLabel(by, s.key, s.label) })) : []
+function RatePanel({
+  data,
+  words,
+  windowDesc,
+  filtered,
+  splitChart,
+  canSplit,
+  onToggleSplit,
+}: {
+  data: TimeToShipMetric
+  words: ShipWords
+  windowDesc: string
+  filtered: boolean
+  splitChart: boolean
+  canSplit: boolean
+  onToggleSplit: () => void
+}) {
+  const activeBy = data.by ?? defaultShipGroup(data.kind)
+  const series = splitChart ? data.series.map((s) => ({ ...s, label: groupLabel(activeBy, s.key, s.label) })) : []
   const cur = data.kpi.current
-  const prev = data.kpi.previous
-  // The window's own length: the axis has one bucket more, the partial first one.
-  const weeks = win === 'all' ? 0 : Number(win) / 7
-  const rate = weeks > 0 ? Math.round((cur.count / weeks) * 10) / 10 : null
   return (
     <Card>
-      <CardHeader>
-        <CardTitle>Shipping rate &amp; speed</CardTitle>
-        <CardDescription>
-          {windowText(win)} · bars: {words.flow} · line: median time to ship
-        </CardDescription>
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+        <div>
+          <CardTitle>Median time to ship</CardTitle>
+          <CardDescription>
+            {windowDesc}
+            {filtered && cur.count > 0
+              ? ` · ${dur(cur.hours)} median across ${cur.count} ${cur.count === 1 ? words.unit : words.units}`
+              : ''}
+          </CardDescription>
+        </div>
+        {canSplit ? (
+          <button
+            type="button"
+            onClick={onToggleSplit}
+            aria-pressed={splitChart}
+            className={cn(
+              'rounded-control border px-2.5 py-1 text-[12px] transition-colors',
+              splitChart ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-fg hover:text-fg',
+            )}
+          >
+            {splitChart ? 'Grouped lines' : 'Split by group'}
+          </button>
+        ) : null}
       </CardHeader>
       <CardBody className="flex flex-col gap-3">
-        <ComboChart buckets={data.buckets} points={data.points} series={series} noun={words.flow} />
-        <div className="flex flex-wrap gap-4 text-[12px] text-muted-fg">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-sm bg-primary opacity-30" />
-            {words.flow}
-          </span>
-          {series.length ? (
-            series.map((s, i) => (
+        <ShipTrendChart buckets={data.buckets} points={data.points} series={series} noun={words.flow} />
+        {series.length ? (
+          <div className="flex flex-wrap gap-4 text-[12px] text-muted-fg">
+            {series.map((s, i) => (
               <span key={s.key} className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-sm" style={{ background: seriesColor(i) }} />
                 {s.label}
               </span>
-            ))
-          ) : (
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-sm bg-primary" />
-              median time to ship
-            </span>
-          )}
-        </div>
-        <p className="text-[12px] text-muted-fg">
-          {cur.count} {cur.count === 1 ? words.unit : words.units} {words.verb} in the {windowText(win)}
-          {rate != null && win !== 'all' ? ` (about ${rate} a week)` : ''}
-          {cur.hours != null ? `, median ${dur(cur.hours)} each` : ''}
-          {prev ? ` · the ${win} days before: ${prev.count} at ${dur(prev.hours)}` : ''}. Rising bars with a flat or
-          falling line is the healthy shape: shipping more without slowing down.
-        </p>
+            ))}
+          </div>
+        ) : null}
       </CardBody>
     </Card>
   )
 }
 
-/** The median per group, fastest first (enterprise's "Ship time by dimension"). */
-function BreakdownPanel({ data, win }: { data: TimeToShipMetric; win: MetricWindow }) {
-  const by = data.by
-  const option = by ? SHIP_GROUPS[data.kind].find((o) => o.value === by) : undefined
+function BreakdownPanel({
+  data,
+  windowDesc,
+  by,
+  onBy,
+}: {
+  data: TimeToShipMetric
+  windowDesc: string
+  by: ShipGroupBy
+  onBy: (next: ShipGroupBy) => void
+}) {
+  const options = SHIP_GROUPS[data.kind]
+  const activeBy = data.by ?? by
+  const option = options.find((o) => o.value === activeBy) ?? options[0]!
   return (
     <Card>
-      <CardHeader>
-        <CardTitle>{option ? `Time to ship by ${option.label.toLowerCase()}` : 'Time to ship by group'}</CardTitle>
-        {option ? <CardDescription>{windowText(win)} · fastest first</CardDescription> : null}
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+        <div>
+          <CardTitle>{`Time to ship by ${option.label.toLowerCase()}`}</CardTitle>
+          <CardDescription>{windowDesc}</CardDescription>
+        </div>
+        {options.length > 1 ? (
+          <label className="flex items-center gap-2 text-[13px] text-muted-fg">
+            By
+            <Select className="w-[150px]" value={by} onChange={(e) => onBy(e.target.value as ShipGroupBy)}>
+              {options.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </Select>
+          </label>
+        ) : null}
       </CardHeader>
       <CardBody className="flex flex-col gap-3">
-        {!by ? (
-          <p className="text-[13px] text-muted-fg">
-            Pick a <strong>Break down by</strong> above to split time to ship{' '}
-            {data.kind === 'pr' ? 'by repository or by size' : 'by Jira type'}. The chart above splits with it.
-          </p>
-        ) : (
-          <>
-            <BreakdownBars
-              rows={data.breakdown.map((g) => ({ ...g, label: groupLabel(by, g.key, g.label) }))}
-              overall={data.kpi.current.hours}
-            />
-            <p className="text-[12px] text-muted-fg">
-              {data.kpi.current.hours != null
-                ? `Dashed line: the window's overall median (${dur(data.kpi.current.hours)}).`
-                : ''}
-              {by === 'size' ? " Size is the PR's changed lines, in the size filter's buckets." : ''}
-            </p>
-          </>
-        )}
+        <BreakdownBars
+          rows={data.breakdown.map((g) => ({ ...g, label: groupLabel(activeBy, g.key, g.label) }))}
+          overall={data.kpi.current.hours}
+        />
+        {data.kpi.current.hours != null && data.breakdown.length > 0 ? (
+          <p className="text-[12px] text-muted-fg">{`Dashed line: overall median (${dur(data.kpi.current.hours)})`}</p>
+        ) : null}
       </CardBody>
     </Card>
   )
 }
 
-/** The items behind the numbers (enterprise's "Shipped artifacts"). */
-function ShippedPanel({ query, words, win }: { query: MetricQuery; words: ShipWords; win: MetricWindow }) {
+function ShippedPanel({ query, words, windowDesc }: { query: MetricQuery; words: ShipWords; windowDesc: string }) {
   const [sort, setSort] = useState<'shipped' | 'time'>('shipped')
   const [showAll, setShowAll] = useState(false)
   const [data, setData] = useState<{ rows: ShippedItem[]; totalRows: number } | null>(null)
-  const key = JSON.stringify(query)
+  const { by: _by, ...listQuery } = query
+  const key = JSON.stringify(listQuery)
 
-  // A new kind, window, team or filter starts the list over at its first page.
   useEffect(() => {
     setShowAll(false)
   }, [key])
@@ -199,7 +219,8 @@ function ShippedPanel({ query, words, win }: { query: MetricQuery; words: ShipWo
   }, [key, sort, showAll])
 
   const pr = query.kind === 'pr'
-  const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'
+  const th =
+    'sticky top-0 z-10 border-b border-border bg-surface px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'
   const td = 'border-b border-border px-2.5 py-2 align-middle'
   const num = 'text-right font-mono text-[12px]'
   const sortHead = (value: 'shipped' | 'time', label: string) => (
@@ -218,20 +239,20 @@ function ShippedPanel({ query, words, win }: { query: MetricQuery; words: ShipWo
       <CardHeader>
         <CardTitle>{words.flow}</CardTitle>
         <CardDescription>
-          {windowText(win)}
+          {windowDesc}
           {data ? ` · ${data.totalRows} ${words.verb}` : ''}
         </CardDescription>
       </CardHeader>
       <CardBody className="flex flex-col gap-3">
         {!data ? (
-          <div className="text-sm text-muted-fg">Loading…</div>
+          <div className="h-24 animate-pulse rounded-control bg-muted/60" />
         ) : !data.rows.length ? (
           <p className="py-4 text-center text-sm italic text-muted-fg">
-            No {words.units} {words.verb} in this window. Try a wider one.
+            No {words.verb} {words.units} in this time range.
           </p>
         ) : (
           <>
-            <div className="overflow-x-auto">
+            <div className="max-h-[420px] overflow-auto">
               <table className="w-full border-collapse text-[13.5px]">
                 <thead>
                   <tr>
@@ -246,6 +267,7 @@ function ShippedPanel({ query, words, win }: { query: MetricQuery; words: ShipWo
                 <tbody>
                   {data.rows.map((r) => {
                     const label = pr ? `#${r.ident ?? ''}` : (r.ident ?? r.id)
+                    const sizeBand = pr ? complexityBucket(r.complexity) : null
                     return (
                       <tr key={r.id} className="hover:bg-muted">
                         <td className={td}>
@@ -261,11 +283,16 @@ function ShippedPanel({ query, words, win }: { query: MetricQuery; words: ShipWo
                           ) : (
                             <span className="font-semibold">{label}</span>
                           )}
+                          {sizeBand ? (
+                            <Badge className="ml-1.5" title={`${r.complexity} lines`}>
+                              {SIZE_LABELS[sizeBand]}
+                            </Badge>
+                          ) : null}
                           {r.title ? <span className="ml-2 text-muted-fg">{r.title}</span> : null}
                         </td>
                         <td className={cn(td, 'text-muted-fg')}>{pr ? r.repo : (r.issueType ?? '—')}</td>
-                        <td className={cn(td, num)}>{r.startedAt.slice(0, 10)}</td>
-                        <td className={cn(td, num)}>{r.completedAt.slice(0, 10)}</td>
+                        <td className={cn(td, num)}>{formatDateShort(r.startedAt)}</td>
+                        <td className={cn(td, num)}>{formatDateShort(r.completedAt)}</td>
                         <td className={cn(td, num, 'font-semibold')}>{dur(r.hours)}</td>
                         <td className={cn(td, 'text-right')}>
                           <button
@@ -276,7 +303,9 @@ function ShippedPanel({ query, words, win }: { query: MetricQuery; words: ShipWo
                                 win: 'all',
                                 artifact: r.id,
                                 artifactLabel: pr ? `${r.repo ?? ''} #${r.ident ?? ''}` : (r.ident ?? r.id),
+                                linked: '1',
                               })
+                              if (!pr) p.set('subtree', '1')
                               navigate(`/sessions?${p}`)
                             }}
                           >
