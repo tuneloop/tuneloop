@@ -189,9 +189,12 @@ export type KeyState = 'active' | 'expired' | 'revoked'
  * stored, so no route can return the material -- the one response that carries
  * it is the 201 from `create`, below.
  */
+export type KeyKind = 'gateway' | 'import'
+
 export interface GatewayKey {
   id: string
   name: string
+  kind: KeyKind
   prefix: string
   createdAt: string
   /** Null means no expiry. */
