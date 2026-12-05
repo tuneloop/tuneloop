@@ -27,6 +27,7 @@ one call mining makes needs no SDK.
 
 from __future__ import annotations
 
+import json
 import random
 import time
 from dataclasses import dataclass
@@ -161,7 +162,19 @@ class Model:
                 None,
             )
             if call is not None:
-                return Answer(call["input"], used)
+                data = _coerce_input(call["input"], tool.get("input_schema"))
+                err = _schema_error(data, tool.get("input_schema"))
+                if err is None:
+                    return Answer(data, used)
+                missed += 1
+                if missed == 2:
+                    raise ModelError(f"{self.model} called {tool['name']} with invalid input: {err}")
+                body["messages"] = [
+                    *body["messages"],
+                    {"role": "assistant", "content": _assistant_blocks(reply.blocks)},
+                    {"role": "user", "content": _tool_error_results(reply.blocks, call["id"], tool["name"], err)},
+                ]
+                continue
             if reply.stop_reason == "max_tokens" and not grown:  # thinking counts against the limit
                 body["max_tokens"], grown = body["max_tokens"] * 2, True
                 continue
@@ -222,6 +235,102 @@ class Model:
             if attempt < self.retries:
                 time.sleep(min(BACKOFF_CAP_S, self.backoff * 2**attempt) * random.uniform(0.5, 1.0))
         raise Unavailable(last)
+
+
+def _matches_type(value: object, expected: object) -> bool:
+    if isinstance(expected, list):
+        return any(_matches_type(value, t) for t in expected)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def _coerce_input(data: object, schema: dict | None) -> object:
+    """Parse JSON-stringified array/object tool properties (and unwrap a redundant `{prop: ...}` wrapper)."""
+    if not isinstance(data, dict) or not isinstance(schema, dict):
+        return data
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return data
+    out = dict(data)
+    for key, prop in props.items():
+        if key not in out or not isinstance(prop, dict):
+            continue
+        expected = prop.get("type")
+        val = out[key]
+        if expected not in ("array", "object") or not isinstance(val, str):
+            continue
+        try:
+            parsed = json.loads(val)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and set(parsed) == {key} and _matches_type(parsed[key], expected):
+            out[key] = parsed[key]
+        elif _matches_type(parsed, expected):
+            out[key] = parsed
+    return out
+
+
+def _schema_error(data: object, schema: dict | None) -> str | None:
+    """Validate top-level `required` keys/types and any present array/object properties against `input_schema`."""
+    if not isinstance(data, dict):
+        return f"tool input must be an object, got {type(data).__name__}"
+    if not isinstance(schema, dict):
+        return None
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+    for key in required:
+        if key not in data:
+            return f"missing required field '{key}'"
+        prop = props.get(key)
+        if isinstance(prop, dict) and "type" in prop and not _matches_type(data[key], prop["type"]):
+            return f"field '{key}' must be {prop['type']}, got {type(data[key]).__name__}"
+    for key, prop in props.items():
+        if key in required or key not in data or data[key] is None or not isinstance(prop, dict):
+            continue
+        expected = prop.get("type")
+        if expected in ("array", "object") and not _matches_type(data[key], expected):
+            return f"field '{key}' must be {expected}, got {type(data[key]).__name__}"
+    return None
+
+
+def _assistant_blocks(blocks: list[dict]) -> list[dict]:
+    """Blocks safe to echo back in a follow-up assistant turn (drops unsigned thinking blocks and `cut`)."""
+    out = []
+    for b in blocks:
+        kind = b.get("type")
+        if kind == "thinking" and not b.get("signature"):
+            continue
+        if kind in ("thinking", "redacted_thinking", "text", "tool_use"):
+            out.append({k: v for k, v in b.items() if k != "cut"})
+    return out
+
+
+def _tool_error_results(blocks: list[dict], target_id: str, tool_name: str, err: str) -> list[dict]:
+    """A `tool_result` for every `tool_use` in the assistant turn so the follow-up message stays wire-valid."""
+    results = []
+    for b in blocks:
+        if b.get("type") != "tool_use" or not b.get("id"):
+            continue
+        msg = (
+            f"Invalid {tool_name} input: {err}. Call {tool_name} again matching the JSON schema."
+            if b["id"] == target_id
+            else f"Ignored: call {tool_name} again with valid input."
+        )
+        results.append({"type": "tool_result", "tool_use_id": b["id"], "is_error": True, "content": msg})
+    return results
 
 
 def _system(text: str) -> list[dict]:

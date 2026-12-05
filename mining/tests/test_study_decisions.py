@@ -113,7 +113,7 @@ def test_the_mining_model_lists_the_decisions_each_with_an_id_a_turn_and_how_it_
         {"id": "D3", "turn": None, "decided": "Everything is in one file.", "made": "unprompted"},
     ], "a turn the session doesn't have is unknown; one with nothing decided is left out"
     (asked,) = model.asked
-    assert asked["tool"] == "decisions"
+    assert asked["tool"] == "record_decisions"
     assert asked["context"] == [decisions.conversation(SESSION, "r1", agent_clip=decisions.AGENT_CLIP)]
 
 
