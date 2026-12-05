@@ -72,6 +72,15 @@ describe('importStepState and initialReplayStep', () => {
     ).toBe('ready')
     expect(
       initialReplayStep({
+        uploadsTotal: 0,
+        uploadsPending: 0,
+        sessionsImported: 0,
+        runnableSessions: 0,
+        reposImported: 0,
+      }),
+    ).toBe('welcome')
+    expect(
+      initialReplayStep({
         uploadsTotal: 5,
         uploadsPending: 0,
         sessionsImported: 5,

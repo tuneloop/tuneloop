@@ -67,7 +67,7 @@ export function Auth() {
       title={firstRunSignup ? 'Set up your admin account' : mode === 'signup' ? 'Create an organization' : 'Sign in'}
       description={
         firstRunSignup
-          ? 'Creates your local admin account on this Tuneloop instance.'
+          ? 'Creates your admin account on this Tuneloop instance.'
           : mode === 'signup'
             ? 'Your account becomes its owner. Everyone else joins by invitation.'
             : 'Use the address your organization invited.'

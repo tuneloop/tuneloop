@@ -9,8 +9,12 @@ export function importStepState(imports: OnboardingStateResponse['imports']): Im
   return 'no_runnable'
 }
 
-export function initialReplayStep(imports: OnboardingStateResponse['imports']): 1 | 2 {
-  return imports.runnableSessions >= 1 && imports.reposImported >= 1 ? 2 : 1
+export type InitialReplayStep = 'welcome' | 1 | 2
+
+export function initialReplayStep(imports: OnboardingStateResponse['imports']): InitialReplayStep {
+  if (imports.runnableSessions >= 1 && imports.reposImported >= 1) return 2
+  if (imports.uploadsTotal > 0 || imports.sessionsImported > 0) return 1
+  return 'welcome'
 }
 
 /**

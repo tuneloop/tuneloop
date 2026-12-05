@@ -1,15 +1,16 @@
 /**
- * Onboarding Step 1: Welcome & import local transcripts (`docs/onboarding.md` §3.2).
+ * Onboarding Step 1: Import local transcripts (`docs/onboarding.md` §3.2).
  *
- * Shows a ready-to-copy `npx` command immediately (caching the one-time import
- * token in `sessionStorage` keyed by `userId` so reloads don't mint extra
- * tokens), reassures local-Docker users that transcripts and repos stay on
- * their machine, and polls `/api/onboarding/status` to show live progress
- * without jumping away mid-upload.
+ * Shows a ready-to-copy `npx` command immediately (pre-minted on the Welcome
+ * screen and cached in `sessionStorage` keyed by `userId` so reloads don't
+ * mint extra tokens), reassures local-Docker users that transcripts and repos
+ * stay on their machine, and polls `/api/onboarding/status` to show live
+ * progress without jumping away mid-upload.
  */
 import { useCallback, useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
-import { imports as importsApi, onboarding as onboardingApi, type OnboardingStateResponse } from '@/lib/api'
+import { onboarding as onboardingApi, type OnboardingStateResponse } from '@/lib/api'
+import { prepareImportCommand, readCachedImportCommand, type ImportCommandInfo } from '@/lib/onboarding-import-token'
 import { importStepState } from '@/lib/onboarding-sessions'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody } from '@/components/ui/card'
@@ -17,36 +18,6 @@ import { Alert, Badge } from '@/components/ui/misc'
 import { CommandBlock, isLoopbackHost } from './parts'
 
 const POLL_MS = 2_000
-
-interface CachedToken {
-  client: string
-  server: string
-  token: string
-}
-
-function cacheKey(userId: string): string {
-  return `tl_onboarding_import_token_${userId}`
-}
-
-function readCached(userId: string): CachedToken | null {
-  try {
-    const raw = window.sessionStorage.getItem(cacheKey(userId))
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<CachedToken>
-    if (parsed.client && parsed.server && parsed.token) return parsed as CachedToken
-    return null
-  } catch {
-    return null
-  }
-}
-
-function writeCached(userId: string, value: CachedToken): void {
-  try {
-    window.sessionStorage.setItem(cacheKey(userId), JSON.stringify(value))
-  } catch {
-    // Ignore private-mode storage errors; in-memory state still holds the token.
-  }
-}
 
 export function ImportStep({
   userId,
@@ -61,39 +32,47 @@ export function ImportStep({
   onContinue: () => void
   onSwitchToGateway: () => void
 }) {
-  const [cmdInfo, setCmdInfo] = useState<CachedToken | null>(() => readCached(userId))
+  const [cmdInfo, setCmdInfo] = useState<ImportCommandInfo | null>(() => readCachedImportCommand(userId))
   const [minting, setMinting] = useState(false)
   const [cmdError, setCmdError] = useState<Error | null>(null)
   const [flagsOpen, setFlagsOpen] = useState(false)
 
-  const mint = useCallback(
-    async (forceNew = false) => {
-      if (!forceNew) {
-        const cached = readCached(userId)
-        if (cached) {
-          setCmdInfo(cached)
-          return
-        }
-      }
-      setMinting(true)
-      setCmdError(null)
-      try {
-        const [client, minted] = await Promise.all([importsApi.client(), importsApi.mintToken()])
-        const next: CachedToken = { client: client.client, server: client.server, token: minted.token }
-        writeCached(userId, next)
-        setCmdInfo(next)
-      } catch (err) {
-        setCmdError(err as Error)
-      } finally {
-        setMinting(false)
-      }
-    },
-    [userId],
-  )
-
   useEffect(() => {
-    void mint(false)
-  }, [mint])
+    let live = true
+    const cached = readCachedImportCommand(userId)
+    if (cached) {
+      setCmdInfo(cached)
+      return
+    }
+    setMinting(true)
+    setCmdError(null)
+    prepareImportCommand(userId)
+      .then((next) => {
+        if (live) setCmdInfo(next)
+      })
+      .catch((err: unknown) => {
+        if (live) setCmdError(err as Error)
+      })
+      .finally(() => {
+        if (live) setMinting(false)
+      })
+    return () => {
+      live = false
+    }
+  }, [userId])
+
+  const regenerate = useCallback(async () => {
+    setMinting(true)
+    setCmdError(null)
+    try {
+      const next = await prepareImportCommand(userId, { forceNew: true })
+      setCmdInfo(next)
+    } catch (err) {
+      setCmdError(err as Error)
+    } finally {
+      setMinting(false)
+    }
+  }, [userId])
 
   // Poll onboarding status lightly while Step 1 is mounted, and immediately on tab focus.
   useEffect(() => {
@@ -143,41 +122,23 @@ export function ImportStep({
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-2">
-        <h1 className="font-heading text-[26px] font-semibold tracking-[-0.015em] text-fg">Welcome to Tuneloop</h1>
-        <p className="max-w-[680px] text-[14.5px] leading-relaxed text-muted-fg">
-          Tuneloop replays your coding agent sessions with different models, so you can see how models perform on your
-          own workloads.
+      <div className="flex flex-col gap-1.5">
+        <h1 className="font-heading text-[24px] font-semibold tracking-[-0.01em] text-fg">
+          Import transcripts from your machine
+        </h1>
+        <p className="max-w-[680px] text-[14px] leading-relaxed text-muted-fg">
+          {localInstall
+            ? 'Reads Claude Code, Codex, opencode, and pi transcripts and git repos on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
+            : `Reads Claude Code, Codex, opencode, and pi transcripts and git repos on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
         </p>
       </div>
 
       <Card>
         <CardBody className="flex flex-col gap-5 p-6">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h2 className="font-heading text-[17px] font-semibold text-fg">Import transcripts from your machine</h2>
-              <p className="mt-1 text-[13px] leading-relaxed text-muted-fg">
-                {localInstall
-                  ? 'Reads Claude Code, Codex, opencode, and pi transcripts and git repos on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
-                  : `Reads Claude Code, Codex, opencode, and pi transcripts and git repos on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
-              </p>
-            </div>
-            {cmdInfo && (
-              <button
-                type="button"
-                className="text-[12px] text-muted-fg underline hover:text-primary"
-                disabled={minting}
-                onClick={() => void mint(true)}
-              >
-                {minting ? 'Minting…' : 'Regenerate token'}
-              </button>
-            )}
-          </div>
-
           {cmdError ? (
             <Alert>
               Could not prepare the import command: {cmdError.message}{' '}
-              <button type="button" className="ml-1 font-medium underline" onClick={() => void mint(true)}>
+              <button type="button" className="ml-1 font-medium underline" onClick={() => void regenerate()}>
                 Try again
               </button>
             </Alert>
@@ -186,7 +147,19 @@ export function ImportStep({
               Preparing your import command…
             </div>
           ) : (
-            <CommandBlock label="Run this in your terminal (requires Node 22+):" text={uploadCmd} />
+            <div className="flex flex-col gap-2">
+              <CommandBlock label="Run this in your terminal (requires Node 22+):" text={uploadCmd} />
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  className="text-[12px] text-muted-fg underline hover:text-primary"
+                  disabled={minting}
+                  onClick={() => void regenerate()}
+                >
+                  {minting ? 'Minting…' : 'Regenerate token'}
+                </button>
+              </div>
+            </div>
           )}
 
           {cmdInfo && (
@@ -269,7 +242,7 @@ export function ImportStep({
           onClick={onSwitchToGateway}
           className="font-medium text-primary underline-offset-2 hover:underline"
         >
-          point your coding agents at our gateway to start capturing sessions going forward
+          point your coding agents at our gateway to capture sessions going forward
         </button>
         .
       </div>

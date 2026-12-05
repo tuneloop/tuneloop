@@ -7,6 +7,7 @@
  */
 import { useEffect, useState } from 'react'
 import { onboarding as onboardingApi, type OnboardingStateResponse, type SessionListItem } from '@/lib/api'
+import { prepareImportCommand } from '@/lib/onboarding-import-token'
 import { initialReplayStep } from '@/lib/onboarding-sessions'
 import { Logo } from '@/components/Logo'
 import { Button } from '@/components/ui/button'
@@ -18,8 +19,9 @@ import { GatewayTrack, type GatewayStep } from './GatewayTrack'
 import { ImportStep } from './ImportStep'
 import { ModelsStep } from './ModelsStep'
 import { ReviewRunStep } from './ReviewRunStep'
+import { WelcomeStep } from './WelcomeStep'
 
-type Track = 'replay' | 'gateway'
+type Track = 'welcome' | 'replay' | 'gateway'
 type ReplayStep = 1 | 2 | 3 | 4
 
 const REPLAY_STEPS: ReadonlyArray<{ step: ReplayStep; label: string }> = [
@@ -36,7 +38,7 @@ const GATEWAY_STEPS: ReadonlyArray<{ step: GatewayStep; label: string }> = [
 
 export function Onboarding({ onExit }: { onExit: (destination?: string) => void }) {
   const { me, refresh, signOut } = useSession()
-  const [track, setTrack] = useState<Track>('replay')
+  const [track, setTrack] = useState<Track>('welcome')
   const [step, setStep] = useState<ReplayStep>(1)
   const [gatewayStep, setGatewayStep] = useState<GatewayStep>(1)
   const [initialized, setInitialized] = useState(false)
@@ -54,7 +56,14 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
       .then((res) => {
         if (!live) return
         setStatus(res)
-        setStep(initialReplayStep(res.imports))
+        const initial = initialReplayStep(res.imports)
+        if (initial === 'welcome') {
+          setTrack('welcome')
+          setStep(1)
+        } else {
+          setTrack('replay')
+          setStep(initial)
+        }
       })
       .catch((err: unknown) => {
         if (live) setError(err as Error)
@@ -66,6 +75,16 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
       live = false
     }
   }, [])
+
+  // Pre-mint the import token in the background on the Welcome screen so the
+  // `npx` command is ready immediately when the user clicks "Let's go".
+  const userId = me?.user.id
+  useEffect(() => {
+    if (!initialized || track !== 'welcome' || !userId) return
+    void prepareImportCommand(userId).catch(() => {
+      // Welcome stays uncluttered; ImportStep retries or surfaces any error on open.
+    })
+  }, [initialized, track, userId])
 
   async function skip() {
     setSkipping(true)
@@ -91,49 +110,51 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
             <span className="font-heading text-[20px] font-semibold tracking-[-0.01em]">tuneloop-router</span>
           </div>
 
-          <ol className="flex items-center gap-2 text-[13px]" aria-label="Onboarding progress">
-            {(track === 'replay' ? REPLAY_STEPS : GATEWAY_STEPS).map(({ step: s, label }, index) => {
-              const current = track === 'replay' ? step : gatewayStep
-              const active = current === s
-              const done = current > s
-              return (
-                <li key={s} className="flex items-center gap-2">
-                  {index > 0 && <span className="text-border">·</span>}
-                  <button
-                    type="button"
-                    disabled={!done}
-                    onClick={() => {
-                      if (!done) return
-                      if (track === 'replay') setStep(s as ReplayStep)
-                      else setGatewayStep(s as GatewayStep)
-                    }}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-control px-2 py-1 transition-colors',
-                      active
-                        ? 'font-semibold text-fg'
-                        : done
-                          ? 'font-medium text-primary hover:underline'
-                          : 'text-muted-fg',
-                    )}
-                  >
-                    <span
+          {initialized && track !== 'welcome' && (
+            <ol className="flex items-center gap-2 text-[13px]" aria-label="Onboarding progress">
+              {(track === 'replay' ? REPLAY_STEPS : GATEWAY_STEPS).map(({ step: s, label }, index) => {
+                const current = track === 'replay' ? step : gatewayStep
+                const active = current === s
+                const done = current > s
+                return (
+                  <li key={s} className="flex items-center gap-2">
+                    {index > 0 && <span className="text-border">·</span>}
+                    <button
+                      type="button"
+                      disabled={!done}
+                      onClick={() => {
+                        if (!done) return
+                        if (track === 'replay') setStep(s as ReplayStep)
+                        else setGatewayStep(s as GatewayStep)
+                      }}
                       className={cn(
-                        'inline-flex size-5 items-center justify-center rounded-full text-[11px] font-semibold',
+                        'inline-flex items-center gap-1.5 rounded-control px-2 py-1 transition-colors',
                         active
-                          ? 'bg-primary text-white'
+                          ? 'font-semibold text-fg'
                           : done
-                            ? 'bg-tint-success text-primary'
-                            : 'bg-tint-neutral text-subtle',
+                            ? 'font-medium text-primary hover:underline'
+                            : 'text-muted-fg',
                       )}
                     >
-                      {done ? '✓' : s}
-                    </span>
-                    <span>{label}</span>
-                  </button>
-                </li>
-              )
-            })}
-          </ol>
+                      <span
+                        className={cn(
+                          'inline-flex size-5 items-center justify-center rounded-full text-[11px] font-semibold',
+                          active
+                            ? 'bg-primary text-white'
+                            : done
+                              ? 'bg-tint-success text-primary'
+                              : 'bg-tint-neutral text-subtle',
+                        )}
+                      >
+                        {done ? '✓' : s}
+                      </span>
+                      <span>{label}</span>
+                    </button>
+                  </li>
+                )
+              })}
+            </ol>
+          )}
 
           <div className="flex items-center gap-3 text-[12.5px]">
             <Button type="button" size="sm" variant="ghost" disabled={skipping} onClick={() => void skip()}>
@@ -159,6 +180,17 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
 
         {!initialized ? (
           <div className="py-12 text-center text-sm text-muted-fg">Loading setup…</div>
+        ) : track === 'welcome' ? (
+          <WelcomeStep
+            onStart={() => {
+              setStep(1)
+              setTrack('replay')
+            }}
+            onSwitchToGateway={() => {
+              setGatewayStep(1)
+              setTrack('gateway')
+            }}
+          />
         ) : track === 'gateway' ? (
           <GatewayTrack
             step={gatewayStep}
