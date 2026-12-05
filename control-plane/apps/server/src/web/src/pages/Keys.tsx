@@ -86,7 +86,7 @@ export function Keys() {
           </CardHeader>
           <CardBody>
             <form
-              className="flex flex-col gap-4 sm:flex-row sm:items-end"
+              className="flex flex-col gap-2"
               onSubmit={(event) => {
                 event.preventDefault()
                 const form = new FormData(event.currentTarget)
@@ -101,25 +101,28 @@ export function Keys() {
                 event.currentTarget.reset()
               }}
             >
-              <div className="flex-1">
-                <Field label="Name" hint="What this key is for — it labels the key's spend on Usage.">
-                  <Input name="name" required maxLength={64} placeholder="laptop, CI, staging" />
-                </Field>
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
+                <div className="flex-1">
+                  <Field label="Name">
+                    <Input name="name" required maxLength={64} placeholder="laptop, CI, staging" />
+                  </Field>
+                </div>
+                <div className="sm:w-40">
+                  <Field label="Expires">
+                    <Select name="expiry" defaultValue="never">
+                      {EXPIRY_CHOICES.map((choice) => (
+                        <option key={choice.value} value={choice.value}>
+                          {choice.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </div>
+                <Button type="submit" disabled={busy}>
+                  Mint
+                </Button>
               </div>
-              <div className="sm:w-40">
-                <Field label="Expires">
-                  <Select name="expiry" defaultValue="never">
-                    {EXPIRY_CHOICES.map((choice) => (
-                      <option key={choice.value} value={choice.value}>
-                        {choice.label}
-                      </option>
-                    ))}
-                  </Select>
-                </Field>
-              </div>
-              <Button type="submit" disabled={busy}>
-                Mint
-              </Button>
+              <p className="text-xs text-muted-fg">What this key is for — it labels the key's spend on Usage.</p>
             </form>
 
             {minted && (
