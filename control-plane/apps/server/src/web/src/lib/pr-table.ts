@@ -119,3 +119,12 @@ export const COMPLEXITY_LABELS: Record<ComplexityBucket, string> = {
   large: 'Complex',
   xl: 'Highly Complex',
 }
+
+/** Line-count size labels for the Metrics tab (AL-329). */
+export const SIZE_LABELS: Record<ComplexityBucket, string> = {
+  trivial: 'XS',
+  small: 'S',
+  medium: 'M',
+  large: 'L',
+  xl: 'XL',
+}

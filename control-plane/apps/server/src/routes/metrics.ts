@@ -1,40 +1,45 @@
 /**
- * The Metrics tab (docs/metrics.md): cost per shipped artifact (§4),
- * enterprise's `/api/cost-artifact` and `/api/cost-artifact-unconverted`
- * (apps/server/src/routes/dashboard.ts), and time to ship (§5), the shape of
- * enterprise's mocked `/api/time-to-ship` (its V2), with this repository's
- * scope in place of its team and repo filters, and defect rate (§6),
- * enterprise's `/api/defect-rate` and `/api/defect`. Each metric also has a
- * `kpi` route, for its tile while another metric's panels are open.
+ * The Metrics tab (docs/metrics.md, docs/metrics-ux.md): cost per shipped
+ * artifact (§4), time to ship (§5), and defect rate (§6), with fast dual-kind
+ * `kpi` routes for the closed tiles.
  *
  * Whose numbers is `resolveMetricScope` (§3): owners and admins the
  * organization's or a team's (`team`, an id or `none`), a team lead their
  * team's, a member their own. Every role reads the tab.
- *
- * The window is the tab's: the last 7, 14, 30 or 90 days, or all time, and
- * the headline is also computed over the same span before it, for its change.
- * The headline counts artifacts completed in the window; the curves date
- * spend when it was spent and artifacts when they shipped (enterprise's
- * `caParams`).
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import {
+  analysisSetups,
+  canOpenSession,
+  costArtifactItems,
   costCurves,
+  costKpis,
   costPerArtifact,
+  githubConnection,
+  isTeamLead,
+  loadSession,
   parseComplexity,
   parseItypes,
   resolveMetricScope,
+  sessionTeamId,
   shippedItems,
   ticketItypes,
   timeToShip,
+  timeToShipBothKpis,
   timeToShipKpi,
   unconvertedDetail,
   type ArtifactKind,
   type Bucket,
   type DB,
+  type Viewer,
 } from '@tuneloop/cp-store'
-import { defectRate, listDefectsEnriched, type DefectRateDimension } from '@tuneloop/cp-store/defect-rate'
+import {
+  defectRate,
+  defectRateKpi,
+  listDefectsEnriched,
+  type DefectRateDimension,
+} from '@tuneloop/cp-store/defect-rate'
 import { jiraConnection } from '@tuneloop/cp-store/jira'
 import { policyViewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
@@ -45,11 +50,17 @@ export interface MetricDeps {
 
 const DAY_MS = 86_400_000
 
-/** The tab's windows, in days. */
-export const WINDOWS = ['7', '14', '30', '90', 'all'] as const
+/** The tab's windows, in days, plus `all` and `custom`. */
+export const WINDOWS = ['7', '14', '30', '90', 'all', 'custom'] as const
 
 /** Enterprise's `bucketForWindow`: a fine bucket for a short window. */
-export function bucketForWindow(days: (typeof WINDOWS)[number]): Bucket {
+export function bucketForWindow(days: (typeof WINDOWS)[number], from?: Date, to?: Date): Bucket {
+  if (days === 'custom' || from || to) {
+    if (!from) return 'month'
+    const endMs = to ? to.getTime() : Date.now()
+    const spanDays = Math.max(1, Math.ceil((endMs - from.getTime()) / DAY_MS))
+    return spanDays <= 31 ? 'day' : spanDays <= 180 ? 'week' : 'month'
+  }
   if (days === 'all') return 'month'
   const n = Number(days)
   return n <= 31 ? 'day' : n <= 180 ? 'week' : 'month'
@@ -58,58 +69,120 @@ export function bucketForWindow(days: (typeof WINDOWS)[number]): Bucket {
 const queryFields = {
   kind: z.enum(['pr', 'ticket']),
   days: z.enum(WINDOWS).default('30'),
+  from: z.string().datetime({ offset: true }).optional(),
+  to: z.string().datetime({ offset: true }).optional(),
   bucket: z.enum(['day', 'week', 'month']).optional(),
   /** PR sizes, comma-separated: trivial, small, medium, large, xl. */
   complexity: z.string().max(100).optional(),
-  /** Jira issue types for the throughput, comma-separated; tickets only. */
+  /** Jira issue types, comma-separated; tickets only. */
   itypes: z.string().max(500).optional(),
   /** A team id, or `none` for No team. Owners and admins only; anyone else's scope is their own. */
   team: z.string().min(1).max(64).optional(),
-  /** The unconverted table's page size, or the shipped list's. */
+  /** The unconverted/items table's page size, or the shipped list's. */
   limit: z.coerce.number().int().min(1).max(500).optional(),
-  /** Time to ship's breakdown: a PR's repo or size, a ticket's Jira type. */
+  /** Dimensional breakdown: a PR's repo or size, a ticket's Jira type. */
   by: z.enum(['repo', 'size', 'type']).optional(),
   /** Time to ship's list: newest first (`shipped`) or slowest first (`time`). */
   sort: z.enum(['shipped', 'time']).optional(),
 }
 
-function withWindow(q: z.output<z.ZodObject<typeof queryFields>>) {
+function withWindow(q: z.output<z.ZodObject<typeof queryFields>>, ctx: z.RefinementCtx) {
+  if (q.from && q.to && !(new Date(q.from) < new Date(q.to))) {
+    ctx.addIssue({ code: 'custom', message: '`from` must be before `to`', path: ['from'] })
+    return z.NEVER
+  }
   const now = Date.now()
-  const span = q.days === 'all' ? null : Number(q.days) * DAY_MS
+  const custom = q.days === 'custom' || Boolean(q.from || q.to)
+  const fromDate = q.from ? new Date(q.from) : undefined
+  const toDate = q.to ? new Date(q.to) : undefined
+  const span = custom ? null : q.days === 'all' ? null : Number(q.days) * DAY_MS
+  const window = custom
+    ? fromDate || toDate
+      ? { ...(fromDate ? { from: fromDate } : {}), ...(toDate ? { to: toDate } : {}) }
+      : null
+    : span
+      ? { from: new Date(now - span), to: new Date(now) }
+      : null
+  const previous = custom
+    ? fromDate && toDate
+      ? (() => {
+          const len = toDate.getTime() - fromDate.getTime()
+          return { from: new Date(fromDate.getTime() - len), to: fromDate }
+        })()
+      : null
+    : span
+      ? { from: new Date(now - 2 * span), to: new Date(now - span) }
+      : null
   return {
     kind: q.kind,
     days: q.days,
-    bucket: q.bucket ?? bucketForWindow(q.days),
+    bucket: q.bucket ?? bucketForWindow(q.days, fromDate, toDate),
     complexity: q.kind === 'pr' ? parseComplexity(q.complexity) : undefined,
     itypes: q.kind === 'ticket' ? parseItypes(q.itypes) : undefined,
     team: q.team,
     limit: q.limit,
     by: q.by,
     sort: q.sort,
-    window: span ? { from: new Date(now - span), to: new Date(now) } : null,
-    previous: span ? { from: new Date(now - 2 * span), to: new Date(now - span) } : null,
+    window,
+    previous,
   }
 }
 
 const querySchema = z.object(queryFields).transform(withWindow)
 
+const costItemsSchema = z
+  .object({
+    ...queryFields,
+    status: z.enum(['shipped', 'unmerged']).default('shipped'),
+  })
+  .transform((q, ctx) => {
+    const base = withWindow(q, ctx)
+    if (base === z.NEVER) return z.NEVER
+    return { ...base, status: q.status }
+  })
+
 /** Defect rate's lookbacks (W), in days, or none. */
 export const LOOKBACKS = ['7', '14', '30', '90', 'none'] as const
 
 /** Defect rate's query: PRs only, so no kind; its W and its breakdown. */
-const defectSchema = z.object({
-  days: z.enum(WINDOWS).default('30'),
-  lookback: z.enum(LOOKBACKS).default('14'),
-  by: z.enum(['harness', 'complexity', 'repo']).optional(),
-  team: z.string().min(1).max(64).optional(),
-})
+const defectSchema = z
+  .object({
+    days: z.enum(WINDOWS).default('30'),
+    from: z.string().datetime({ offset: true }).optional(),
+    to: z.string().datetime({ offset: true }).optional(),
+    lookback: z.enum(LOOKBACKS).default('14'),
+    by: z.enum(['harness', 'complexity', 'repo']).optional(),
+    team: z.string().min(1).max(64).optional(),
+  })
+  .transform((q, ctx) => {
+    if (q.from && q.to && !(new Date(q.from) < new Date(q.to))) {
+      ctx.addIssue({ code: 'custom', message: '`from` must be before `to`', path: ['from'] })
+      return z.NEVER
+    }
+    return q
+  })
 
-/** For time to ship's tile, which shows both kinds: no kind needed. */
+/** For tiles showing both kinds: `kind` defaults to `'pr'`. */
 const bothKindsSchema = z.object({ ...queryFields, kind: queryFields.kind.default('pr') }).transform(withWindow)
 
-/** Time to ship's window, with the span before it read in the same pass. */
+/** Window + previousFrom span for single-pass current+previous reads. */
 function shipSpan(q: z.infer<typeof querySchema>) {
-  return q.window ? { from: q.window.from, to: q.window.to, previousFrom: q.previous?.from } : {}
+  if (!q.window) return {}
+  return {
+    ...(q.window.from ? { from: q.window.from } : {}),
+    ...(q.window.to ? { to: q.window.to } : {}),
+    ...(q.previous?.from ? { previousFrom: q.previous.from } : {}),
+  }
+}
+
+async function canViewerOpenSession(db: DB, viewer: Viewer, sessionId: string | null): Promise<boolean> {
+  if (!sessionId) return false
+  const loaded = await loadSession(db, viewer.orgId, sessionId)
+  if (!loaded) return false
+  const ownerId = loaded.summary.owner?.id ?? null
+  const teamId =
+    isTeamLead(viewer) && ownerId !== viewer.userId ? await sessionTeamId(db, viewer.orgId, sessionId) : null
+  return canOpenSession(viewer, { ownerId, teamId })
 }
 
 export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): void {
@@ -118,31 +191,55 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
     if (!q) return
     const viewer = policyViewerOf(request)
     const scope = resolveMetricScope(viewer, { team: q.team })
-    const base = { scope, complexity: q.complexity }
-    const [current, previous, curves, itypeOptions] = await Promise.all([
-      costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.window }),
-      q.previous ? costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.previous }) : null,
-      costCurves(deps.db, viewer.orgId, q.kind, q.bucket, { ...base, ...q.window, itypes: q.itypes }),
-      // The Type filter's options, from the same window and scope, so each one has rows behind it.
+    const hasSubFilter = Boolean(q.complexity?.length || q.itypes)
+    const base = { scope, complexity: q.complexity, itypes: q.itypes }
+    const [tile, filteredCur, filteredPrev, curves, itypeOptions] = await Promise.all([
+      costKpis(deps.db, viewer.orgId, { scope, ...shipSpan(q) }),
+      hasSubFilter ? costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.window }) : null,
+      hasSubFilter && q.previous ? costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.previous }) : null,
+      costCurves(deps.db, viewer.orgId, q.kind, q.bucket, { ...base, ...q.window, by: q.by }),
       q.kind === 'ticket' ? ticketItypes(deps.db, viewer.orgId, { scope, ...q.window }) : [],
     ])
+    const kpi = hasSubFilter ? { current: filteredCur!, previous: filteredPrev } : tile[q.kind]
     return reply.send({
       kind: q.kind,
       days: q.days,
       bucket: q.bucket,
       complexity: q.complexity ?? null,
       itypes: q.itypes ?? null,
+      by: q.by ?? null,
       itypeOptions,
       window: q.window,
-      kpi: { current, previous },
+      kpi,
+      tile,
       burn: curves.burn,
       throughput: curves.throughput,
+      breakdown: curves.breakdown,
+      series: curves.series,
       buckets: curves.buckets,
       scope,
     })
   })
 
-  /** The burn's pale band as a table: the same kind, window, sizes and scope as the chart above it. */
+  /** Unified items-by-spend table (`status=shipped` or `status=unmerged`). */
+  app.get('/api/metrics/cost-artifact/items', async (request, reply) => {
+    const q = parseOr400(costItemsSchema, request.query, reply)
+    if (!q) return
+    const viewer = policyViewerOf(request)
+    const scope = resolveMetricScope(viewer, { team: q.team })
+    return reply.send(
+      await costArtifactItems(deps.db, viewer.orgId, q.kind, {
+        scope,
+        complexity: q.complexity,
+        itypes: q.itypes,
+        status: q.status,
+        limit: q.limit,
+        ...q.window,
+      }),
+    )
+  })
+
+  /** The burn's pale band as a table: preserved for backwards compatibility. */
   app.get('/api/metrics/cost-artifact/unconverted', async (request, reply) => {
     const q = parseOr400(querySchema, request.query, reply)
     if (!q) return
@@ -158,24 +255,29 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
     )
   })
 
-  /** The headline alone, for the tile while time to ship's panels are open. */
+  /** Both kinds' cost headlines for the tile while another metric is open. */
   app.get('/api/metrics/cost-artifact/kpi', async (request, reply) => {
-    const q = parseOr400(querySchema, request.query, reply)
+    const q = parseOr400(bothKindsSchema, request.query, reply)
     if (!q) return
     const viewer = policyViewerOf(request)
-    const base = { scope: resolveMetricScope(viewer, { team: q.team }), complexity: q.complexity }
-    const [current, previous] = await Promise.all([
-      costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.window }),
-      q.previous ? costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.previous }) : null,
-    ])
-    return reply.send({ current, previous })
+    const scope = resolveMetricScope(viewer, { team: q.team })
+    if (q.complexity?.length || q.itypes) {
+      const base = { scope, complexity: q.complexity, itypes: q.itypes }
+      const [current, previous, tile] = await Promise.all([
+        costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.window }),
+        q.previous ? costPerArtifact(deps.db, viewer.orgId, q.kind, { ...base, ...q.previous }) : null,
+        costKpis(deps.db, viewer.orgId, { scope, ...shipSpan(q) }),
+      ])
+      return reply.send({ current, previous, pr: tile.pr, ticket: tile.ticket, scope })
+    }
+    const tile = await costKpis(deps.db, viewer.orgId, { scope, ...shipSpan(q) })
+    const chosen = tile[q.kind]
+    return reply.send({ current: chosen.current, previous: chosen.previous, pr: tile.pr, ticket: tile.ticket, scope })
   })
 
   /**
    * Time to ship for the kind: its headline and the span before, the trend,
-   * the breakdown, and the other kind's headline for the tile, which shows
-   * both. Filters apply to their own kind (a size to PRs, a type to tickets),
-   * so the other kind's figure is unfiltered.
+   * the breakdown, and both kinds' unfiltered headlines for the tile.
    */
   app.get('/api/metrics/time-to-ship', async (request, reply) => {
     const q = parseOr400(querySchema, request.query, reply)
@@ -183,7 +285,8 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
     const viewer = policyViewerOf(request)
     const scope = resolveMetricScope(viewer, { team: q.team })
     const other: ArtifactKind = q.kind === 'pr' ? 'ticket' : 'pr'
-    const [ship, otherKpi] = await Promise.all([
+    const hasSubFilter = Boolean(q.complexity?.length || q.itypes)
+    const [ship, otherKpi, unfilteredTile] = await Promise.all([
       timeToShip(deps.db, viewer.orgId, q.kind, q.bucket, {
         scope,
         complexity: q.complexity,
@@ -191,8 +294,16 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
         by: q.by,
         ...shipSpan(q),
       }),
-      timeToShipKpi(deps.db, viewer.orgId, other, { scope, ...shipSpan(q) }),
+      hasSubFilter ? null : timeToShipKpi(deps.db, viewer.orgId, other, { scope, ...shipSpan(q) }),
+      hasSubFilter ? timeToShipBothKpis(deps.db, viewer.orgId, { scope, ...shipSpan(q) }) : null,
     ])
+    const tile =
+      unfilteredTile ??
+      ({ [q.kind]: ship.kpi, [other]: otherKpi! } as {
+        pr: typeof ship.kpi
+        ticket: typeof ship.kpi
+      })
+    const resolvedOther = otherKpi ?? tile[other]
     return reply.send({
       kind: q.kind,
       days: q.days,
@@ -203,7 +314,8 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
       itypeOptions: ship.itypeOptions,
       window: q.window,
       kpi: ship.kpi,
-      other: { kind: other, ...otherKpi },
+      other: { kind: other, ...resolvedOther },
+      tile,
       points: ship.points,
       buckets: ship.buckets,
       breakdown: ship.breakdown,
@@ -212,17 +324,14 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
     })
   })
 
-  /** Time to ship's tile while cost per artifact's panels are open: both kinds, unfiltered. */
+  /** Time to ship's tile while another metric's panels are open: single SQL pass for both kinds. */
   app.get('/api/metrics/time-to-ship/kpi', async (request, reply) => {
     const q = parseOr400(bothKindsSchema, request.query, reply)
     if (!q) return
     const viewer = policyViewerOf(request)
     const scope = resolveMetricScope(viewer, { team: q.team })
-    const [pr, ticket] = await Promise.all([
-      timeToShipKpi(deps.db, viewer.orgId, 'pr', { scope, ...shipSpan(q) }),
-      timeToShipKpi(deps.db, viewer.orgId, 'ticket', { scope, ...shipSpan(q) }),
-    ])
-    return reply.send({ pr, ticket, scope })
+    const both = await timeToShipBothKpis(deps.db, viewer.orgId, { scope, ...shipSpan(q) })
+    return reply.send({ pr: both.pr, ticket: both.ticket, scope })
   })
 
   /**
@@ -234,21 +343,54 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
     if (!q) return
     const viewer = policyViewerOf(request)
     const scope = resolveMetricScope(viewer, { team: q.team })
-    const jira = await jiraConnection(deps.db, viewer.orgId)
-    const body = await defectRate(
-      deps.db,
-      viewer.orgId,
-      {
-        days: q.days === 'all' ? 'all' : Number(q.days),
-        lookback: q.lookback === 'none' ? null : Number(q.lookback),
-        bucket: bucketForWindow(q.days),
-        by: (q.by ?? '') as DefectRateDimension,
-        now: new Date().toISOString(),
-        scope,
-      },
-      jira?.siteUrl ?? null,
-    )
-    return reply.send({ ...body, days: q.days, bucket: bucketForWindow(q.days), by: q.by ?? null, scope })
+    const nowIso = new Date().toISOString()
+    const bucket = bucketForWindow(q.days, q.from ? new Date(q.from) : undefined, q.to ? new Date(q.to) : undefined)
+    const [jira, github, hasRepoRow, analysis] = await Promise.all([
+      jiraConnection(deps.db, viewer.orgId),
+      githubConnection(deps.db, viewer.orgId),
+      deps.db.get('SELECT 1 FROM github_repos WHERE org_id = $1 LIMIT 1', [viewer.orgId]),
+      analysisSetups(deps.db, viewer.orgId),
+    ])
+    const custom = q.days === 'custom' || Boolean(q.from || q.to)
+    const daysVal = custom ? 30 : q.days === 'all' ? ('all' as const) : Number(q.days)
+    const [body, pinnedTileKpi] = await Promise.all([
+      defectRate(
+        deps.db,
+        viewer.orgId,
+        {
+          days: daysVal,
+          from: custom ? (q.from ?? null) : null,
+          to: custom ? (q.to ?? null) : null,
+          lookback: q.lookback === 'none' ? null : Number(q.lookback),
+          bucket,
+          by: (q.by ?? '') as DefectRateDimension,
+          now: nowIso,
+          scope,
+        },
+        jira?.siteUrl ?? null,
+      ),
+      q.lookback === '14'
+        ? null
+        : defectRateKpi(deps.db, viewer.orgId, {
+            days: daysVal,
+            from: custom ? (q.from ?? null) : null,
+            to: custom ? (q.to ?? null) : null,
+            lookback: 14,
+            now: nowIso,
+            scope,
+          }),
+    ])
+    return reply.send({
+      ...body,
+      tileKpi: pinnedTileKpi ? { current: pinnedTileKpi.current, previous: pinnedTileKpi.previous } : body.kpi,
+      days: q.days,
+      bucket,
+      by: q.by ?? null,
+      scope,
+      githubConnected: Boolean(github?.installed || hasRepoRow),
+      jiraConnected: jira != null,
+      llmDefectsEnabled: analysis.defects != null,
+    })
   })
 
   /** Defect rate's headline alone, for its tile while another metric is open. */
@@ -256,25 +398,31 @@ export function registerMetricRoutes(app: FastifyInstance, deps: MetricDeps): vo
     const q = parseOr400(defectSchema, request.query, reply)
     if (!q) return
     const viewer = policyViewerOf(request)
-    const body = await defectRate(deps.db, viewer.orgId, {
-      days: q.days === 'all' ? 'all' : Number(q.days),
+    const custom = q.days === 'custom' || Boolean(q.from || q.to)
+    const daysVal = custom ? 30 : q.days === 'all' ? ('all' as const) : Number(q.days)
+    const body = await defectRateKpi(deps.db, viewer.orgId, {
+      days: daysVal,
+      from: custom ? (q.from ?? null) : null,
+      to: custom ? (q.to ?? null) : null,
       lookback: q.lookback === 'none' ? null : Number(q.lookback),
-      bucket: bucketForWindow(q.days),
-      by: '',
       now: new Date().toISOString(),
       scope: resolveMetricScope(viewer, { team: q.team }),
     })
-    return reply.send({ ...body.kpi, lookback: body.lookback })
+    return reply.send(body)
   })
 
-  /** One bug's whole chain, its evidence included (enterprise's `/api/defect`), if the viewer's scope reaches it. */
+  /** One bug's whole chain, its evidence included, if the viewer's scope reaches it. */
   app.get('/api/metrics/defects/:key', async (request, reply) => {
     const { key } = request.params as { key: string }
     const viewer = policyViewerOf(request)
     const scope = resolveMetricScope(viewer, { team: (request.query as { team?: string }).team })
     const [defect] = await listDefectsEnriched(deps.db, viewer.orgId, scope, key.toUpperCase())
-    if (!defect) return reply.code(404).send({ error: 'not_found', message: 'No such bug here.' })
-    return reply.send({ defect })
+    if (!defect) return reply.code(404).send({ error: 'not_found', message: 'Bug not found.' })
+    const [originSessionOpenable, fixSessionOpenable] = await Promise.all([
+      canViewerOpenSession(deps.db, viewer, defect.originSessionId),
+      canViewerOpenSession(deps.db, viewer, defect.fixSessionId),
+    ])
+    return reply.send({ defect: { ...defect, originSessionOpenable, fixSessionOpenable } })
   })
 
   /** The items behind time to ship: the same kind, window, filters and scope. */

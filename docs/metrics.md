@@ -19,7 +19,8 @@ own section here when its turn comes.
 Status (2026-12-01): teams (§1–3), cost per shipped artifact (§4) and time
 to ship (§5) built, in three stacked PRs; defect rate (§6) in two more,
 its pipeline and its page. Its model steps (2026-12-02) behind their own
-switch under Settings → Analysis.
+switch under Settings → Analysis. UX overhaul (2026-12-05, AL-329): see
+`docs/metrics-ux.md`.
 
 ## 1. Why teams come first
 
@@ -378,10 +379,13 @@ does.
   artifacts; there is no such table here, and nothing reads them.
 - **Scope is the spender rule** (§3), where enterprise reached a PR through
   its repo; and there is no team breakdown (§1).
-- **Week buckets are labelled as the tab's other charts** (`2026-W29`, UTC),
-  where enterprise used each week's Monday.
-- **The bug opens in its row,** not a drawer, and without its sessions'
-  spend or links: Sessions has no link to a single session.
+- **Week buckets are keyed `2026-W29` (UTC) in the API** and formatted as
+  calendar dates (`Jul 20`, `Jul 20 – Jul 26, 2026`) on chart axes and hover
+  popovers (AL-329).
+- **The bug opens in its row,** not a drawer, and links `origin_session_id` /
+  `fix_session_id` to `/sessions?win=all&session=<id>` when the viewer has
+  permission to open that session; `artifacts` deduplicates origin PRs when
+  one PR caused multiple bugs (`docs/metrics-ux.md`, AL-329).
 - **Not shown yet:** the bugs by root-cause category (enterprise's
   composition chart), and the insight's category on a bug.
 

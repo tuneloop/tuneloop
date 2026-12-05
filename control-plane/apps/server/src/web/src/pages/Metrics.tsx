@@ -1,28 +1,13 @@
 /**
- * Metrics (docs/metrics.md): enterprise's Metrics tab
- * (apps/server/src/client/kpis.ts and metrics/), one metric at a time. A row
- * of tiles, one per metric; clicking one shows its panels below, as
- * enterprise's tiles do. Time to ship's panels are in TimeToShip.tsx (§5),
- * defect rate's in DefectRate.tsx (§6). Cost per shipped artifact's
- * (metrics/costArtifact.ts, §4):
+ * Metrics tab (docs/metrics.md, docs/metrics-ux.md):
  *
- * - the headline tile: cost per merged PR, or per closed Jira item, with the
- *   change against the window before;
- * - spend, converted vs unconverted: what reached an artifact of the kind,
- *   and the part of it that shipped;
- * - throughput: PRs merged or Jira items closed, with a Type filter on
- *   tickets that narrows this panel alone;
- * - the unconverted spend, by artifact.
- *
- * Enterprise's treemap, epic breakdown and team comparisons are left out
- * (§1, §4). Whose numbers the server decides (§3): owners and admins pick a
- * team or see the organization's, a team lead sees their team's, a member
- * their own.
- *
- * The URL carries the metric, the kind, the window, the team, defect rate's
- * lookback and the filters, replacing the history entry as they change.
- * Switching metrics keeps the kind, the window, the team and the lookback,
- * and clears the filters, which are each metric's own.
+ * - 3 full-width headline KPI tiles (`grid-cols-3`), with Option A dual-column
+ *   PR | Ticket figures on both Cost and Time to Ship, governed strictly by
+ *   global scope controls (`WindowPicker` + `Team`).
+ * - Metric-scoped filter bar below the tiles (`Pull requests | Tickets`, `Size`,
+ *   `Type`, or `Detection window`).
+ * - Clean, jargon-free panels for Cost per shipped artifact, Time to ship, and
+ *   Defect rate.
  */
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -31,7 +16,9 @@ import {
   NO_TEAM,
   teams as teamsApi,
   type ArtifactKind,
+  type CostArtifactItem,
   type CostArtifactMetric,
+  type CostKpiPair,
   type DefectGroupBy,
   type DefectLookback,
   type DefectRateKpi,
@@ -44,9 +31,20 @@ import {
   type ShipStat,
   type Team,
   type TimeToShipMetric,
-  type UnconvertedRow,
 } from '@/lib/api'
-import { dur, LineChart, pct, StackChart, usd } from '@/components/charts'
+import {
+  CostBreakdown,
+  CostTrendChart,
+  dur,
+  formatDateShort,
+  LineChart,
+  pct,
+  seriesColor,
+  sharePct,
+  SpendOutcomeChart,
+  usd,
+} from '@/components/charts'
+import { WindowPicker } from '@/components/WindowPicker'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select } from '@/components/ui/input'
@@ -54,89 +52,94 @@ import { Alert, Badge } from '@/components/ui/misc'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { Seg } from '@/components/ui/seg'
 import { Tile, TileGrid } from '@/components/ui/tile'
-import { COMPLEXITY_LABELS } from '@/lib/pr-table'
+import { complexityBucket, SIZE_LABELS } from '@/lib/pr-table'
 import { isAdmin } from '@/lib/roles'
+import { readWin, windowRange, type TimeWindow, type Win } from '@/lib/time-window'
+import { navigate } from '@/router'
 import { cn } from '@/lib/utils'
 import { useSession } from '@/session'
-import { DEFAULT_LOOKBACK, DEFECT_GROUPS, DefectPanels, LOOKBACKS } from './DefectRate'
-import { SHIP_GROUPS, TimeToShipPanels } from './TimeToShip'
+import { DEFAULT_DEFECT_GROUP, DEFAULT_LOOKBACK, DEFECT_GROUPS, DefectPanels, LOOKBACKS } from './DefectRate'
+import { defaultShipGroup, SHIP_GROUPS, TimeToShipPanels } from './TimeToShip'
 
-/** The metrics built so far, in their tiles' order. */
 type Metric = 'cost' | 'ship' | 'defects'
 const METRIC_PARAM: Record<Metric, string> = { cost: '', ship: 'time-to-ship', defects: 'defect-rate' }
 
-/** The breakdowns the open metric offers. */
-function groupsOf(metric: Metric, kind: ArtifactKind): ReadonlyArray<{ value: string; label: string }> {
-  return metric === 'ship' ? SHIP_GROUPS[kind] : metric === 'defects' ? DEFECT_GROUPS : []
-}
-
-const WINDOWS: ReadonlyArray<{ value: MetricWindow; label: string }> = [
-  { value: '7', label: '7d' },
-  { value: '14', label: '14d' },
-  { value: '30', label: '30d' },
-  { value: '90', label: '90d' },
-  { value: 'all', label: 'All' },
-]
-const DEFAULT_WIN: MetricWindow = '30'
+const DEFAULT_WIN: Win = '30'
+const ITEMS_PAGE = 15
 
 const KINDS: ReadonlyArray<{ value: ArtifactKind; label: string }> = [
-  { value: 'pr', label: 'PR' },
-  { value: 'ticket', label: 'Ticket' },
+  { value: 'pr', label: 'Pull requests' },
+  { value: 'ticket', label: 'Tickets' },
 ]
 
-/** Enterprise's size buckets, with their line ranges. */
 const SIZES: ReadonlyArray<{ value: PrSize; label: string }> = [
-  { value: 'trivial', label: `${COMPLEXITY_LABELS.trivial} (1–10 lines)` },
-  { value: 'small', label: `${COMPLEXITY_LABELS.small} (11–100)` },
-  { value: 'medium', label: `${COMPLEXITY_LABELS.medium} (101–500)` },
-  { value: 'large', label: `${COMPLEXITY_LABELS.large} (501–1.5k)` },
-  { value: 'xl', label: `${COMPLEXITY_LABELS.xl} (1.5k+)` },
+  { value: 'trivial', label: `${SIZE_LABELS.trivial} (1–10 lines)` },
+  { value: 'small', label: `${SIZE_LABELS.small} (11–100)` },
+  { value: 'medium', label: `${SIZE_LABELS.medium} (101–500)` },
+  { value: 'large', label: `${SIZE_LABELS.large} (501–1.5k)` },
+  { value: 'xl', label: `${SIZE_LABELS.xl} (1.5k+)` },
 ]
 
-/** Per-kind wording, in one place so the panels can't disagree (enterprise's `CA_KINDS`). */
 const WORDS = {
-  pr: { unit: 'PR', units: 'PRs', verb: 'merged', per: 'per merged PR', flow: 'PRs merged' },
+  pr: {
+    unit: 'PR',
+    units: 'PRs',
+    verb: 'merged',
+    costTitle: 'Cost per merged PR',
+    flow: 'PRs merged',
+    tableTitle: 'Pull requests by spend',
+  },
   ticket: {
-    unit: 'Jira item',
-    units: 'Jira items',
+    unit: 'ticket',
+    units: 'tickets',
     verb: 'closed',
-    per: 'per closed Jira item',
-    flow: 'Jira items closed',
+    costTitle: 'Cost per closed ticket',
+    flow: 'Tickets closed',
+    tableTitle: 'Tickets by spend',
   },
 } as const
 
-/** How many unconverted rows show before "Show all". */
-const UNCONVERTED_PAGE = 10
+type Words = (typeof WORDS)[ArtifactKind]
 
-interface View {
+interface View extends TimeWindow {
   metric: Metric
   kind: ArtifactKind
-  win: MetricWindow
   team: string
   sizes: PrSize[]
   itypes: string[]
-  /** The open metric's breakdown: time to ship's or defect rate's. */
-  by: string
-  /** Defect rate's W. */
+  shipBy: ShipGroupBy
+  defectBy: DefectGroupBy
   lookback: DefectLookback
+}
+
+function validShipBy(kind: ArtifactKind, raw: string | null): ShipGroupBy {
+  const found = SHIP_GROUPS[kind].find((o) => o.value === raw)
+  return found ? found.value : defaultShipGroup(kind)
+}
+
+function validDefectBy(raw: string | null): DefectGroupBy {
+  const found = DEFECT_GROUPS.find((o) => o.value === raw)
+  return found ? found.value : DEFAULT_DEFECT_GROUP
 }
 
 function readView(): View {
   const p = new URLSearchParams(window.location.search)
-  const win = p.get('win') as MetricWindow | null
   const kind: ArtifactKind = p.get('kind') === 'ticket' ? 'ticket' : 'pr'
-  const by = p.get('by')
+  const byParam = p.get('by')
   const lookback = p.get('lookback') as DefectLookback | null
   const metric: Metric =
     p.get('metric') === METRIC_PARAM.ship ? 'ship' : p.get('metric') === METRIC_PARAM.defects ? 'defects' : 'cost'
   return {
     metric,
     kind,
-    win: win && WINDOWS.some((w) => w.value === win) ? win : DEFAULT_WIN,
+    win: readWin(p.get('win'), Boolean(p.get('from') || p.get('to')), DEFAULT_WIN),
+    from: p.get('from') ?? '',
+    to: p.get('to') ?? '',
     team: p.get('team') ?? '',
     sizes: (p.get('size') ?? '').split(',').filter((s): s is PrSize => SIZES.some((o) => o.value === s)),
     itypes: (p.get('type') ?? '').split(',').filter(Boolean),
-    by: groupsOf(metric, kind).find((o) => o.value === by)?.value ?? '',
+    shipBy: validShipBy(kind, metric !== 'defects' ? byParam : null),
+    defectBy: validDefectBy(metric === 'defects' ? byParam : null),
     lookback: lookback && LOOKBACKS.some((l) => l.value === lookback) ? lookback : DEFAULT_LOOKBACK,
   }
 }
@@ -145,37 +148,55 @@ function urlFor(v: View): string {
   const p = new URLSearchParams()
   if (METRIC_PARAM[v.metric]) p.set('metric', METRIC_PARAM[v.metric])
   if (v.kind !== 'pr') p.set('kind', v.kind)
-  if (v.win !== DEFAULT_WIN) p.set('win', v.win)
+  if (v.win !== DEFAULT_WIN && v.win !== 'custom') p.set('win', v.win)
+  if (v.win === 'custom') {
+    if (v.from) p.set('from', v.from)
+    if (v.to) p.set('to', v.to)
+  }
   if (v.team) p.set('team', v.team)
   if (v.sizes.length) p.set('size', v.sizes.join(','))
   if (v.itypes.length) p.set('type', v.itypes.join(','))
-  if (v.by) p.set('by', v.by)
+  const activeBy = v.metric === 'defects' ? v.defectBy : v.shipBy
+  const defaultBy = v.metric === 'defects' ? DEFAULT_DEFECT_GROUP : defaultShipGroup(v.kind)
+  if (activeBy !== defaultBy) p.set('by', activeBy)
   if (v.lookback !== DEFAULT_LOOKBACK) p.set('lookback', v.lookback)
   const qs = p.toString()
   return window.location.pathname + (qs ? `?${qs}` : '')
 }
 
-function windowText(win: MetricWindow): string {
-  return win === 'all' ? 'all time' : `last ${win} days`
+function windowDescription(v: Pick<TimeWindow, 'win' | 'from' | 'to'>): string {
+  if (v.win === 'all') return 'All time'
+  if (v.win === 'custom') {
+    if (v.from && v.to) return `${formatDateShort(v.from)} – ${formatDateShort(v.to)}`
+    if (v.from) return `Since ${formatDateShort(v.from)}`
+    if (v.to) return `Through ${formatDateShort(v.to)}`
+    return 'Custom range'
+  }
+  return `Last ${v.win} days`
 }
 
-/** Enterprise's `kpiDelta`, relative, for a number where lower is better. */
-function Delta({ cur, prev }: { cur: number | null; prev: number | null | undefined }) {
+function deltaTooltip(v: Pick<TimeWindow, 'win'>): string {
+  return v.win === 'custom' ? 'vs. previous period of equal length' : `vs. previous ${v.win} days`
+}
+
+function Delta({ cur, prev, tip }: { cur: number | null; prev: number | null | undefined; tip: string }) {
   if (cur == null || prev == null || !prev) return null
   const diff = ((cur - prev) / Math.abs(prev)) * 100
-  if (Math.abs(diff) < 0.5) return <span className="ml-2 text-[12px] text-muted-fg">±0%</span>
+  if (Math.abs(diff) < 0.5) {
+    return (
+      <span className="ml-1.5 text-[12px] text-muted-fg" title={tip}>
+        ±0%
+      </span>
+    )
+  }
   const good = diff < 0
   return (
-    <span
-      className={cn('ml-2 text-[12px]', good ? 'text-primary' : 'text-danger')}
-      title="Change against the same span before"
-    >
+    <span className={cn('ml-1.5 text-[12px]', good ? 'text-primary' : 'text-danger')} title={tip}>
       {diff > 0 ? '▲' : '▼'} {(diff > 0 ? '+' : '') + Math.round(diff)}%
     </span>
   )
 }
 
-/** A tile that opens its metric's panels: enterprise's clickable `.tile`. */
 function TileButton({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
     <button
@@ -189,15 +210,50 @@ function TileButton({ on, onClick, children }: { on: boolean; onClick: () => voi
   )
 }
 
-/** One kind's figure in time to ship's tile: the median, how many it rests on, and its change. */
-function ShipFigure({ kpi, noun }: { kpi: ShipKpi; noun: [string, string] }) {
+function TileSkeleton() {
+  return (
+    <div className="flex flex-col gap-1.5 py-0.5">
+      <div className="h-7 w-28 animate-pulse rounded bg-muted" />
+      <div className="h-3.5 w-36 animate-pulse rounded bg-muted/70" />
+    </div>
+  )
+}
+
+function PanelSkeleton() {
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="h-64 animate-pulse rounded-panel border border-border bg-surface" />
+      <div className="h-40 animate-pulse rounded-panel border border-border bg-surface" />
+    </div>
+  )
+}
+
+function CostFigure({ kpi, noun, deltaTip }: { kpi: CostKpiPair; noun: [string, string]; deltaTip: string }) {
+  const c = kpi.current
+  return (
+    <span className="flex min-w-0 flex-1 flex-col">
+      <span
+        className="text-[22px]"
+        title={c.estimated ? 'Includes estimated token costs from imported local sessions' : undefined}
+      >
+        {c.costPerUnit != null ? usd(c.costPerUnit) : '—'}
+      </span>
+      <span className="whitespace-nowrap font-sans text-[12px] text-muted-fg">
+        {c.count} {c.count === 1 ? noun[0] : noun[1]}
+        <Delta cur={c.costPerUnit} prev={kpi.previous?.costPerUnit} tip={deltaTip} />
+      </span>
+    </span>
+  )
+}
+
+function ShipFigure({ kpi, noun, deltaTip }: { kpi: ShipKpi; noun: [string, string]; deltaTip: string }) {
   const c: ShipStat = kpi.current
   return (
-    <span className="flex flex-col">
+    <span className="flex min-w-0 flex-1 flex-col">
       <span className="text-[22px]">{dur(c.hours)}</span>
       <span className="whitespace-nowrap font-sans text-[12px] text-muted-fg">
         {c.count} {c.count === 1 ? noun[0] : noun[1]}
-        <Delta cur={c.hours} prev={kpi.previous?.hours} />
+        <Delta cur={c.hours} prev={kpi.previous?.hours} tip={deltaTip} />
       </span>
     </span>
   )
@@ -210,31 +266,46 @@ export function Metrics() {
   const [data, setData] = useState<CostArtifactMetric | null>(null)
   const [ship, setShip] = useState<TimeToShipMetric | null>(null)
   const [defects, setDefects] = useState<DefectRateMetric | null>(null)
-  // The tiles of the metrics whose panels aren't open.
-  const [costTile, setCostTile] = useState<CostArtifactMetric['kpi'] | null>(null)
+  const [costTile, setCostTile] = useState<{ pr: CostKpiPair; ticket: CostKpiPair } | null>(null)
   const [shipTile, setShipTile] = useState<{ pr: ShipKpi; ticket: ShipKpi } | null>(null)
   const [defectTile, setDefectTile] = useState<{ current: DefectRateKpi; previous: DefectRateKpi } | null>(null)
   const [error, setError] = useState<ApiError | null>(null)
   const [loading, setLoading] = useState(false)
   const [teams, setTeams] = useState<Team[]>([])
-  const [unconverted, setUnconverted] = useState<{ rows: UnconvertedRow[]; totalRows: number } | null>(null)
-  const [showAll, setShowAll] = useState(false)
+  const [itemMode, setItemMode] = useState<'shipped' | 'unmerged'>('shipped')
 
-  const { metric, kind, win, team, sizes, itypes, by, lookback } = view
+  const { metric, kind, win, from, to, team, sizes, itypes, shipBy, defectBy, lookback } = view
   const sizeKey = sizes.join(',')
   const itypeKey = itypes.join(',')
+
+  const rangeParams = useMemo(() => {
+    const r = windowRange({ win, from, to })
+    return {
+      days: win as MetricWindow,
+      from: win === 'custom' ? r.from : undefined,
+      to: win === 'custom' ? r.to : undefined,
+    }
+  }, [win, from, to])
+
   const query: MetricQuery = useMemo(
     () => ({
       kind,
-      days: win,
+      ...rangeParams,
       team: team || undefined,
       complexity: kind === 'pr' && sizeKey ? (sizeKey.split(',') as PrSize[]) : undefined,
       itypes: kind === 'ticket' && itypeKey ? itypeKey.split(',') : undefined,
+      by: shipBy,
     }),
-    [kind, win, team, sizeKey, itypeKey],
+    [kind, rangeParams, team, sizeKey, itypeKey, shipBy],
   )
 
-  // The open metric's panels.
+  useEffect(() => {
+    const onPop = () => setView(readView())
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  // Active metric's panels.
   useEffect(() => {
     let live = true
     setLoading(true)
@@ -249,13 +320,13 @@ export function Metrics() {
         .finally(done)
     } else if (metric === 'ship') {
       metricsApi
-        .timeToShip({ ...query, by: (by as ShipGroupBy) || undefined })
+        .timeToShip(query)
         .then((d) => live && setShip(d))
         .catch(fail)
         .finally(done)
     } else {
       metricsApi
-        .defectRate({ days: win, lookback, team: team || undefined, by: (by as DefectGroupBy) || undefined })
+        .defectRate({ ...rangeParams, lookback, team: team || undefined, by: defectBy })
         .then((d) => live && setDefects(d))
         .catch(fail)
         .finally(done)
@@ -263,56 +334,34 @@ export function Metrics() {
     return () => {
       live = false
     }
-  }, [metric, query, by, win, lookback, team])
+  }, [metric, query, rangeParams, lookback, team, defectBy])
 
-  // The other metrics' tiles, unfiltered: the filters are the open metric's.
+  // Closed metrics' tiles: governed solely by global window + team, so sub-panel filters never trigger refetches.
   useEffect(() => {
     let live = true
-    const base = { kind, days: win, team: team || undefined }
+    const scopeBase = { ...rangeParams, team: team || undefined }
     if (metric !== 'ship') {
       metricsApi
-        .timeToShipKpi(base)
-        .then((d) => live && setShipTile(d))
+        .timeToShipKpi(scopeBase)
+        .then((d) => live && setShipTile({ pr: d.pr, ticket: d.ticket }))
         .catch(() => live && setShipTile(null))
     }
     if (metric !== 'cost') {
       metricsApi
-        .costKpi(base)
-        .then((d) => live && setCostTile(d))
+        .costKpi(scopeBase)
+        .then((d) => live && setCostTile({ pr: d.pr, ticket: d.ticket }))
         .catch(() => live && setCostTile(null))
     }
     if (metric !== 'defects') {
       metricsApi
-        .defectKpi({ days: win, lookback, team: team || undefined })
-        .then((d) => live && setDefectTile(d))
+        .defectKpi({ ...scopeBase, lookback: DEFAULT_LOOKBACK })
+        .then((d) => live && setDefectTile({ current: d.current, previous: d.previous }))
         .catch(() => live && setDefectTile(null))
     }
     return () => {
       live = false
     }
-  }, [metric, kind, win, team, lookback])
-
-  // The table under the burn: the same kind, window, sizes and scope; not the Type filter, which is the
-  // throughput's alone.
-  useEffect(() => {
-    if (metric !== 'cost') return
-    let live = true
-    metricsApi
-      .unconverted(
-        {
-          kind,
-          days: win,
-          team: team || undefined,
-          complexity: kind === 'pr' && sizeKey ? (sizeKey.split(',') as PrSize[]) : undefined,
-        },
-        showAll ? undefined : UNCONVERTED_PAGE,
-      )
-      .then((d) => live && setUnconverted(d))
-      .catch(() => live && setUnconverted(null))
-    return () => {
-      live = false
-    }
-  }, [metric, kind, win, team, sizeKey, showAll])
+  }, [metric, rangeParams, team])
 
   useEffect(() => {
     if (!admin) return
@@ -322,56 +371,39 @@ export function Metrics() {
       .catch(() => setTeams([]))
   }, [admin])
 
-  function update(change: Partial<View>) {
+  function update(change: Partial<View>, push = false) {
     const next = { ...view, ...change }
     setView(next)
-    setShowAll(false)
-    window.history.replaceState({}, '', urlFor(next))
+    if (push) window.history.pushState({}, '', urlFor(next))
+    else window.history.replaceState({}, '', urlFor(next))
   }
 
   function pick(next: Metric) {
-    if (next !== metric) update({ metric: next, sizes: [], itypes: [], by: '' })
+    if (next !== metric) {
+      update({ metric: next, sizes: [], itypes: [] }, true)
+    }
   }
 
   const words = WORDS[kind]
-  const costKpi = metric === 'cost' ? data?.kpi : costTile
-  const cur = costKpi?.current
-  const shipKpis: { pr: ShipKpi; ticket: ShipKpi } | null =
-    metric === 'ship'
-      ? ship
-        ? ({ [ship.kind]: ship.kpi, [ship.other.kind]: ship.other } as { pr: ShipKpi; ticket: ShipKpi })
-        : null
-      : shipTile
-  const defectKpi = metric === 'defects' ? defects?.kpi : defectTile
-  const scope = metric === 'cost' ? data?.scope : metric === 'ship' ? ship?.scope : defects?.scope
-  const teamName = me?.user.team ? `: ${me.user.team.name}` : ''
-  const scopeNote = admin
-    ? null
-    : metric === 'cost'
-      ? scope?.team
-        ? `Your team's numbers${teamName}. Spend is what your team's sessions spent.`
-        : 'Your own numbers: what your sessions spent, on what they worked on.'
-      : metric === 'ship'
-        ? scope?.team
-          ? `Your team's numbers${teamName}: what your team's sessions worked on, each at its whole time to ship.`
-          : 'Your own numbers: what your sessions worked on, each at its whole time to ship.'
-        : scope?.team
-          ? `Your team's numbers${teamName}: the PRs your team's sessions worked on, and the bugs that came from them.`
-          : 'Your own numbers: the PRs your sessions worked on, and the bugs that came from them.'
+  const costTiles = metric === 'cost' ? (data?.tile ?? costTile) : costTile
+  const shipTiles = metric === 'ship' ? (ship?.tile ?? shipTile) : shipTile
+  const defectTileData = metric === 'defects' ? (defects?.tileKpi ?? defectTile) : defectTile
   const open = metric === 'cost' ? data : metric === 'ship' ? ship : defects
-  const groups = groupsOf(metric, kind)
-  const shipTypes = ship?.kind === 'ticket' ? ship.itypeOptions : []
+  const ticketTypeOptions =
+    kind === 'ticket' ? (metric === 'cost' ? (data?.itypeOptions ?? []) : (ship?.itypeOptions ?? [])) : []
+  const hasSubFilter = sizes.length > 0 || itypes.length > 0
+  const winDesc = windowDescription(view)
+  const dTip = deltaTooltip(view)
 
   return (
-    <div className={cn('flex flex-col gap-4', loading && open ? 'opacity-60' : '')}>
-      <h2 className="font-heading text-[19px] font-semibold">Metrics</h2>
-      <div className="flex flex-wrap items-center gap-3">
-        {/* The Type filter's options are the window's and team's own; one picked from another would filter
-            silently to nothing, under a picker that reads "All types". */}
-        <Seg options={WINDOWS} value={win} onChange={(w) => update({ win: w, itypes: [] })} />
-        <span className="text-[13px] text-muted-fg">
-          {win === 'all' ? 'All time' : `Last ${win} days · change vs the ${win} days before`}
-        </span>
+    <div className={cn('flex flex-col gap-4', loading && open ? 'opacity-65 transition-opacity' : '')}>
+      <div>
+        <h2 className="font-heading text-[19px] font-semibold">Metrics</h2>
+        <p className="text-[13px] text-muted-fg">Cost, speed, and quality across shipped pull requests and tickets.</p>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2.5">
+        <WindowPicker value={{ win, from, to }} onChange={(c) => update({ ...c, itypes: [] })} />
         {admin && teams.length ? (
           <Select
             className="ml-auto w-[200px]"
@@ -387,68 +419,73 @@ export function Metrics() {
             ))}
             <option value={NO_TEAM}>No team</option>
           </Select>
+        ) : !admin ? (
+          <div className="ml-auto">
+            <Badge>{me?.user.team ? `Team: ${me.user.team.name}` : 'My activity'}</Badge>
+          </div>
         ) : null}
       </div>
-      {scopeNote ? <p className="text-[13px] text-muted-fg">{scopeNote}</p> : null}
 
-      {/* Room for the metrics' tiles, so one doesn't stretch across the row while they're few. */}
-      <TileGrid className="[grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
+      <TileGrid className="grid-cols-1 md:grid-cols-3">
         <TileButton on={metric === 'cost'} onClick={() => pick('cost')}>
           <Tile
             label="Cost per shipped artifact"
             tone={metric === 'cost' ? 'primary' : undefined}
-            className={cn('h-full', metric === 'cost' ? 'border-primary' : 'hover:border-subtle')}
+            className={cn('h-full transition-colors', metric === 'cost' ? 'border-primary' : 'hover:border-subtle')}
             value={
-              <>
-                {cur?.costPerUnit != null ? usd(cur.costPerUnit) : '—'}
-                <Delta cur={cur?.costPerUnit ?? null} prev={costKpi?.previous?.costPerUnit} />
-              </>
+              costTiles ? (
+                <span className="flex items-stretch gap-4">
+                  <CostFigure kpi={costTiles.pr} noun={['PR', 'PRs']} deltaTip={dTip} />
+                  <span className="w-px bg-border" />
+                  <CostFigure kpi={costTiles.ticket} noun={['ticket', 'tickets']} deltaTip={dTip} />
+                </span>
+              ) : (
+                <TileSkeleton />
+              )
             }
-            sub={
-              cur
-                ? `${words.per} · ${cur.count} ${cur.count === 1 ? words.unit : words.units} ${words.verb}${
-                    cur.estimated ? ' · includes estimates' : ''
-                  }`
-                : 'Loading…'
-            }
+            sub={costTiles ? 'Average session spend per shipped item' : undefined}
           />
         </TileButton>
+
         <TileButton on={metric === 'ship'} onClick={() => pick('ship')}>
           <Tile
             label="Time to ship"
             tone={metric === 'ship' ? 'primary' : undefined}
-            className={cn('h-full', metric === 'ship' ? 'border-primary' : 'hover:border-subtle')}
+            className={cn('h-full transition-colors', metric === 'ship' ? 'border-primary' : 'hover:border-subtle')}
             value={
-              shipKpis ? (
+              shipTiles ? (
                 <span className="flex items-stretch gap-4">
-                  <ShipFigure kpi={shipKpis.pr} noun={['PR', 'PRs']} />
+                  <ShipFigure kpi={shipTiles.pr} noun={['PR', 'PRs']} deltaTip={dTip} />
                   <span className="w-px bg-border" />
-                  <ShipFigure kpi={shipKpis.ticket} noun={['Jira item', 'Jira items']} />
+                  <ShipFigure kpi={shipTiles.ticket} noun={['ticket', 'tickets']} deltaTip={dTip} />
                 </span>
               ) : (
-                '—'
+                <TileSkeleton />
               )
             }
-            sub={shipKpis ? 'median, from creation or first work to merged or closed' : 'Loading…'}
+            sub={shipTiles ? 'Median time from open to merge or close' : undefined}
           />
         </TileButton>
+
         <TileButton on={metric === 'defects'} onClick={() => pick('defects')}>
           <Tile
             label="Defect rate"
             tone={metric === 'defects' ? 'primary' : undefined}
-            className={cn('h-full', metric === 'defects' ? 'border-primary' : 'hover:border-subtle')}
+            className={cn('h-full transition-colors', metric === 'defects' ? 'border-primary' : 'hover:border-subtle')}
             value={
-              <>
-                {pct(defectKpi?.current.rate)}
-                <Delta cur={defectKpi?.current.rate ?? null} prev={defectKpi?.previous.rate} />
-              </>
+              defectTileData ? (
+                <>
+                  {pct(defectTileData.current.rate)}
+                  <Delta cur={defectTileData.current.rate} prev={defectTileData.previous.rate} tip={dTip} />
+                </>
+              ) : (
+                <TileSkeleton />
+              )
             }
             sub={
-              defectKpi
-                ? `${defectKpi.current.num} of ${defectKpi.current.denom} PRs led to a bug${
-                    lookback === 'none' ? '' : ` within ${lookback} days`
-                  }`
-                : 'Loading…'
+              defectTileData
+                ? `${defectTileData.current.num} of ${defectTileData.current.denom} PRs led to a bug within 14d`
+                : undefined
             }
           />
         </TileButton>
@@ -459,117 +496,420 @@ export function Metrics() {
       <div className="flex flex-wrap items-center gap-3">
         {metric === 'defects' ? (
           <>
-            {/* W decides how long after a merge a bug still counts against it; defect rate reads PRs alone. */}
-            <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Lookback</span>
+            <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Detection window</span>
             <Seg options={LOOKBACKS} value={lookback} tone="primary" onChange={(l) => update({ lookback: l })} />
           </>
         ) : (
           <>
-            <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Artifact</span>
             <Seg
               options={KINDS}
               value={kind}
               tone="primary"
-              onChange={(k) => k !== kind && update({ kind: k, sizes: [], itypes: [], by: '' })}
+              onChange={(k) => k !== kind && update({ kind: k, sizes: [], itypes: [], shipBy: defaultShipGroup(k) })}
             />
+            {kind === 'pr' ? (
+              <MultiSelect
+                className="w-[210px]"
+                all="All sizes"
+                noun="sizes"
+                options={SIZES.map((o) => ({ value: o.value, label: o.label }))}
+                value={sizes}
+                onChange={(v) => update({ sizes: v as PrSize[] })}
+              />
+            ) : ticketTypeOptions.length >= 2 ? (
+              <MultiSelect
+                className="w-[200px]"
+                all="All types"
+                noun="types"
+                options={ticketTypeOptions.map((o) => ({ value: o.key, label: `${o.label} (${o.count})` }))}
+                value={itypes}
+                onChange={(v) => update({ itypes: v })}
+              />
+            ) : null}
           </>
         )}
-        {metric === 'defects' ? null : kind === 'pr' ? (
-          <MultiSelect
-            className="w-[220px]"
-            all="All sizes"
-            noun="sizes"
-            options={SIZES.map((o) => ({ value: o.value, label: o.label }))}
-            value={sizes}
-            onChange={(v) => update({ sizes: v as PrSize[] })}
-          />
-        ) : metric === 'ship' && shipTypes.length >= 2 ? (
-          <MultiSelect
-            className="w-[200px]"
-            all="All types"
-            noun="types"
-            options={shipTypes.map((o) => ({ value: o.key, label: `${o.label} (${o.count})` }))}
-            value={itypes}
-            onChange={(v) => update({ itypes: v })}
-          />
-        ) : null}
-        {groups.length ? (
-          <label className="ml-auto flex items-center gap-2 text-[13px] text-muted-fg">
-            Break down by
-            <Select className="w-[160px]" value={by} onChange={(e) => update({ by: e.target.value })}>
-              <option value="">Nothing</option>
-              {groups.map((g) => (
-                <option key={g.value} value={g.value}>
-                  {g.label}
-                </option>
-              ))}
-            </Select>
-          </label>
-        ) : null}
       </div>
 
       {metric === 'ship' ? (
         ship ? (
-          <TimeToShipPanels data={ship} query={query} words={words} win={win} />
+          <TimeToShipPanels
+            data={ship}
+            query={query}
+            words={words}
+            windowDesc={winDesc}
+            filtered={hasSubFilter}
+            by={shipBy}
+            onBy={(next) => update({ shipBy: next })}
+          />
         ) : !error ? (
-          <div className="text-sm text-muted-fg">Loading…</div>
+          <PanelSkeleton />
         ) : null
       ) : null}
 
       {metric === 'defects' ? (
         defects ? (
-          <DefectPanels data={defects} win={win} lookback={lookback} team={team} />
+          <DefectPanels
+            data={defects}
+            windowDesc={winDesc}
+            lookback={lookback}
+            team={team}
+            admin={admin}
+            by={defectBy}
+            onBy={(next) => update({ defectBy: next })}
+          />
         ) : !error ? (
-          <div className="text-sm text-muted-fg">Loading…</div>
+          <PanelSkeleton />
         ) : null
       ) : null}
 
       {metric !== 'cost' ? null : data ? (
-        <>
-          <BurnPanel data={data} words={words} win={win} sized={kind === 'pr' && sizes.length > 0} />
-          <ThroughputPanel
-            data={data}
-            words={words}
-            win={win}
-            itypes={itypes}
-            onItypes={(v) => update({ itypes: v })}
-          />
-          <UnconvertedPanel
-            data={unconverted}
-            kind={kind}
-            words={words}
-            win={win}
-            showAll={showAll}
-            onShowAll={() => setShowAll(true)}
-          />
-          <p className="text-[12px] text-muted-fg">
-            The cost per {words.unit} counts every session that worked on the {words.units} {words.verb} in this window,
-            even spend from before it, so it won&apos;t match the spend in the window.
-            {kind === 'pr'
-              ? ' A PR counts once a session worked on it, a review included; PRs merged with no session aren’t counted.'
-              : ' Every level of the Jira tree counts as one item, so an epic and its stories are each a unit, and spend shared between them is charged to both.'}
-          </p>
-        </>
+        <CostPanels
+          data={data}
+          query={query}
+          words={words}
+          windowDesc={winDesc}
+          filtered={hasSubFilter}
+          by={shipBy}
+          onBy={(next) => update({ shipBy: next })}
+          itemMode={itemMode}
+          onItemMode={setItemMode}
+        />
       ) : !error ? (
-        <div className="text-sm text-muted-fg">Loading…</div>
+        <PanelSkeleton />
       ) : null}
     </div>
   )
 }
 
-type Words = (typeof WORDS)[ArtifactKind]
+function costGroupLabel(by: ShipGroupBy, key: string, label: string): string {
+  if (by === 'size') return key === 'none' ? 'No size' : (SIZE_LABELS[key as keyof typeof SIZE_LABELS] ?? key)
+  if (key === 'none') return by === 'type' ? 'No type' : 'No repository'
+  return label
+}
 
-/** Spend that reached an artifact of the kind, and the part of it that shipped (enterprise's burn). */
+function CostPanels({
+  data,
+  query,
+  words,
+  windowDesc,
+  filtered,
+  by,
+  onBy,
+  itemMode,
+  onItemMode,
+}: {
+  data: CostArtifactMetric
+  query: MetricQuery
+  words: Words
+  windowDesc: string
+  filtered: boolean
+  by: ShipGroupBy
+  onBy: (next: ShipGroupBy) => void
+  itemMode: 'shipped' | 'unmerged'
+  onItemMode: (mode: 'shipped' | 'unmerged') => void
+}) {
+  const [splitChart, setSplitChart] = useState(false)
+  const activeBy = data.by ?? by
+  const canSplit = data.series.length > 1
+  const mappedSeries =
+    splitChart && canSplit ? data.series.map((s) => ({ ...s, label: costGroupLabel(activeBy, s.key, s.label) })) : []
+  const cur = data.kpi.current
+  const options = SHIP_GROUPS[data.kind]
+  const option = options.find((o) => o.value === activeBy) ?? options[0]!
+
+  return (
+    <>
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+          <div>
+            <CardTitle>{words.costTitle}</CardTitle>
+            <CardDescription>
+              {windowDesc}
+              {filtered && cur.count > 0 && cur.costPerUnit != null
+                ? ` · ${usd(cur.costPerUnit)} avg across ${cur.count} ${cur.count === 1 ? words.unit : words.units}`
+                : ''}
+            </CardDescription>
+          </div>
+          {canSplit ? (
+            <button
+              type="button"
+              onClick={() => setSplitChart((s) => !s)}
+              aria-pressed={splitChart}
+              className={cn(
+                'rounded-control border px-2.5 py-1 text-[12px] transition-colors',
+                splitChart ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-fg hover:text-fg',
+              )}
+            >
+              {splitChart ? 'Grouped lines' : 'Split by group'}
+            </button>
+          ) : null}
+        </CardHeader>
+        <CardBody className="flex flex-col gap-3">
+          <CostTrendChart buckets={data.buckets} points={data.throughput} series={mappedSeries} noun={words.flow} />
+          {mappedSeries.length ? (
+            <div className="flex flex-wrap gap-4 text-[12px] text-muted-fg">
+              {mappedSeries.map((s, i) => (
+                <span key={s.key} className="inline-flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-sm" style={{ background: seriesColor(i) }} />
+                  {s.label}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </CardBody>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+          <div>
+            <CardTitle>{`${words.costTitle} by ${option.label.toLowerCase()}`}</CardTitle>
+            <CardDescription>{windowDesc}</CardDescription>
+          </div>
+          {options.length > 1 ? (
+            <label className="flex items-center gap-2 text-[13px] text-muted-fg">
+              By
+              <Select className="w-[150px]" value={by} onChange={(e) => onBy(e.target.value as ShipGroupBy)}>
+                {options.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          ) : null}
+        </CardHeader>
+        <CardBody className="flex flex-col gap-3">
+          <CostBreakdown
+            rows={data.breakdown.map((g) => ({ ...g, label: costGroupLabel(activeBy, g.key, g.label) }))}
+            overall={cur.costPerUnit}
+          />
+          {cur.costPerUnit != null && data.breakdown.length > 0 ? (
+            <p className="text-[12px] text-muted-fg">{`Dashed line: overall average (${usd(cur.costPerUnit)})`}</p>
+          ) : null}
+        </CardBody>
+      </Card>
+
+      <CostItemsPanel
+        query={query}
+        kind={data.kind}
+        words={words}
+        windowDesc={windowDesc}
+        mode={itemMode}
+        onMode={onItemMode}
+      />
+
+      <BurnPanel
+        data={data}
+        words={words}
+        windowDesc={windowDesc}
+        onViewUnmerged={() => {
+          onItemMode('unmerged')
+          document.getElementById('cost-items')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        }}
+      />
+
+      <ThroughputPanel data={data} words={words} windowDesc={windowDesc} />
+    </>
+  )
+}
+
+function statusBadge(kind: ArtifactKind, status: string | null, wontDo: boolean) {
+  if (wontDo) return <Badge tone="warn">Won&apos;t do</Badge>
+  const s = (status ?? '').toLowerCase()
+  if (s === 'merged' || s === 'done') return <Badge tone="primary">{s === 'merged' ? 'Merged' : 'Done'}</Badge>
+  if (s === 'closed') return <Badge>Closed</Badge>
+  if (s === 'open') return <Badge>Open</Badge>
+  const label = status ? status.charAt(0).toUpperCase() + status.slice(1) : kind === 'pr' ? 'Open' : 'In progress'
+  return <Badge>{label}</Badge>
+}
+
+function CostItemsPanel({
+  query,
+  kind,
+  words,
+  windowDesc,
+  mode,
+  onMode,
+}: {
+  query: MetricQuery
+  kind: ArtifactKind
+  words: Words
+  windowDesc: string
+  mode: 'shipped' | 'unmerged'
+  onMode: (next: 'shipped' | 'unmerged') => void
+}) {
+  const [showAll, setShowAll] = useState(false)
+  const [data, setData] = useState<{ rows: CostArtifactItem[]; totalRows: number; totalSpend: number } | null>(null)
+  const { by: _by, ...listQuery } = query
+  const key = JSON.stringify({ ...listQuery, mode })
+
+  useEffect(() => {
+    setShowAll(false)
+  }, [key])
+
+  useEffect(() => {
+    let live = true
+    metricsApi
+      .costItems(JSON.parse(JSON.stringify(listQuery)) as MetricQuery, {
+        status: mode,
+        limit: showAll ? undefined : ITEMS_PAGE,
+      })
+      .then((d) => live && setData(d))
+      .catch(() => live && setData(null))
+    return () => {
+      live = false
+    }
+  }, [key, showAll, listQuery, mode])
+
+  const pr = kind === 'pr'
+  const maxSpend = useMemo(() => Math.max(...(data?.rows.map((r) => r.spend) ?? [0]), 0.01), [data])
+  const th =
+    'sticky top-0 z-10 border-b border-border bg-surface px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'
+  const td = 'border-b border-border px-2.5 py-2 align-middle'
+  const num = 'text-right font-mono text-[12px]'
+
+  return (
+    <Card id="cost-items">
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+        <div>
+          <CardTitle>{words.tableTitle}</CardTitle>
+          <CardDescription>
+            {windowDesc}
+            {data ? ` · ${data.totalRows} ${data.totalRows === 1 ? words.unit : words.units}` : ''}
+          </CardDescription>
+        </div>
+        <Seg
+          options={[
+            { value: 'shipped' as const, label: 'Shipped' },
+            { value: 'unmerged' as const, label: pr ? 'Open & unmerged' : 'Open & unfinished' },
+          ]}
+          value={mode}
+          onChange={onMode}
+        />
+      </CardHeader>
+      <CardBody className="flex flex-col gap-3">
+        {!data ? (
+          <div className="h-24 animate-pulse rounded-control bg-muted/60" />
+        ) : !data.rows.length ? (
+          <p className="py-4 text-center text-sm italic text-muted-fg">
+            {mode === 'shipped'
+              ? `No ${words.verb} ${words.units} in this time range.`
+              : `No open or unmerged ${words.units} with spend in this time range.`}
+          </p>
+        ) : (
+          <>
+            <div className="max-h-[420px] overflow-auto">
+              <table className="w-full border-collapse text-[13.5px]">
+                <thead>
+                  <tr>
+                    <th className={cn(th, 'text-left')}>{pr ? 'Pull request' : 'Ticket'}</th>
+                    <th className={cn(th, 'text-left')}>Status</th>
+                    <th className={cn(th, 'text-left')}>{pr ? 'Size' : 'Type'}</th>
+                    <th className={cn(th, 'text-right')}>Spend</th>
+                    <th className={cn(th, 'text-right')}>
+                      {mode === 'shipped' ? (pr ? 'Merged' : 'Closed') : 'Last activity'}
+                    </th>
+                    <th className={cn(th, 'text-right')}>Sessions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.rows.map((r) => {
+                    const label = pr ? `${r.repo ?? ''} #${r.ident ?? ''}`.trim() : (r.ident ?? r.id)
+                    const sizeBand = pr ? complexityBucket(r.complexity) : null
+                    const pctWidth = Math.min(100, Math.max(2, (r.spend / maxSpend) * 100))
+                    return (
+                      <tr key={r.id} className="hover:bg-muted">
+                        <td className={td}>
+                          {r.externalId ? (
+                            <a
+                              href={r.externalId}
+                              target="_blank"
+                              rel="noopener"
+                              className="font-semibold text-primary hover:underline"
+                            >
+                              {label}
+                            </a>
+                          ) : (
+                            <span className="font-semibold">{label}</span>
+                          )}
+                          {r.title ? <span className="ml-2 text-muted-fg">{r.title}</span> : null}
+                        </td>
+                        <td className={td}>{statusBadge(kind, r.status, r.wontDo)}</td>
+                        <td className={cn(td, 'text-muted-fg')}>
+                          {pr ? (
+                            sizeBand ? (
+                              <Badge title={`${r.complexity} lines`}>{SIZE_LABELS[sizeBand]}</Badge>
+                            ) : (
+                              '—'
+                            )
+                          ) : (
+                            (r.issueType ?? '—')
+                          )}
+                        </td>
+                        <td className={cn(td, num, 'min-w-[140px]')}>
+                          <div className="flex items-center justify-end gap-2">
+                            <span className="hidden h-2 w-14 overflow-hidden rounded-xs bg-muted sm:inline-block">
+                              <span
+                                className="block h-full bg-primary/70"
+                                style={{ width: `${pctWidth.toFixed(0)}%` }}
+                              />
+                            </span>
+                            <span className="font-semibold">{usd(r.spend)}</span>
+                          </div>
+                        </td>
+                        <td className={cn(td, num)}>{formatDateShort(r.lastTs)}</td>
+                        <td className={cn(td, 'text-right')}>
+                          {r.sessions > 0 ? (
+                            <button
+                              type="button"
+                              className="whitespace-nowrap font-mono text-[12px] text-primary hover:underline"
+                              onClick={() => {
+                                const p = new URLSearchParams({
+                                  win: 'all',
+                                  artifact: r.id,
+                                  artifactLabel: label,
+                                  linked: '1',
+                                })
+                                if (!pr) p.set('subtree', '1')
+                                navigate(`/sessions?${p}`)
+                              }}
+                            >
+                              {r.sessions} →
+                            </button>
+                          ) : (
+                            <span className="font-mono text-[12px] text-muted-fg">0</span>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {!showAll && data.totalRows > data.rows.length ? (
+              <div>
+                <Button variant="outline" size="sm" onClick={() => setShowAll(true)}>
+                  Show all {data.totalRows}
+                </Button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </CardBody>
+    </Card>
+  )
+}
+
 function BurnPanel({
   data,
   words,
-  win,
-  sized,
+  windowDesc,
+  onViewUnmerged,
 }: {
   data: CostArtifactMetric
   words: Words
-  win: MetricWindow
-  sized: boolean
+  windowDesc: string
+  onViewUnmerged: () => void
 }) {
   const totals = useMemo(() => {
     let spend = 0
@@ -580,200 +920,96 @@ function BurnPanel({
       attributed += r.attributedSpend
       shipped += r.shippedSpend
     }
-    return { spend, attributed, shipped }
+    const unmerged = Math.max(0, attributed - shipped)
+    const unlinked = Math.max(0, spend - attributed)
+    return { spend, shipped, unmerged, unlinked }
   }, [data])
-  const points = data.burn.map((r) => ({ bucket: r.bucket, total: r.attributedSpend, filled: r.shippedSpend }))
-  const outside = totals.spend - totals.attributed
+
+  const points = useMemo(
+    () =>
+      data.burn.map((r) => ({
+        bucket: r.bucket,
+        shipped: r.shippedSpend,
+        unmerged: Math.max(0, r.attributedSpend - r.shippedSpend),
+        unlinked: Math.max(0, r.spend - r.attributedSpend),
+      })),
+    [data],
+  )
+
+  const kindLabel = {
+    shipped: `Shipped ${words.units}`,
+    unmerged: data.kind === 'pr' ? 'Open / unmerged PRs' : 'Open / unfinished tickets',
+    unlinked: `No ${words.unit} linked`,
+  }
+
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Spend: converted vs unconverted</CardTitle>
-        <CardDescription>{windowText(win)} · dated when it was spent</CardDescription>
+        <CardTitle>Session spend by outcome</CardTitle>
+        <CardDescription>{windowDesc}</CardDescription>
       </CardHeader>
       <CardBody className="flex flex-col gap-3">
-        {totals.attributed > 0 ? (
-          <div className="text-[13px]">
-            {usd(totals.attributed)} spent · {Math.round((totals.shipped / totals.attributed) * 100)}% converted ·{' '}
-            <a href="#unconverted" className="text-primary hover:underline">
-              {usd(totals.attributed - totals.shipped)} unconverted →
-            </a>
+        {totals.spend > 0 ? (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
+            <span className="font-medium">{usd(totals.spend)} total</span>
+            <span className="text-muted-fg">·</span>
+            <span>
+              {usd(totals.shipped)} shipped ({sharePct(totals.shipped, totals.spend)})
+            </span>
+            {totals.unmerged > 0.005 ? (
+              <>
+                <span className="text-muted-fg">·</span>
+                <button type="button" onClick={onViewUnmerged} className="text-primary hover:underline">
+                  {usd(totals.unmerged)} {data.kind === 'pr' ? 'open/unmerged' : 'open/unfinished'} →
+                </button>
+              </>
+            ) : null}
+            {totals.unlinked > 0.005 ? (
+              <>
+                <span className="text-muted-fg">·</span>
+                <span className="text-muted-fg">{usd(totals.unlinked)} unlinked</span>
+              </>
+            ) : null}
           </div>
         ) : null}
-        <StackChart
-          buckets={data.buckets}
-          points={points}
-          tip={(b, p) => `${b}: ${usd(p.filled)} converted of ${usd(p.total)} spent`}
-        />
+        <SpendOutcomeChart buckets={data.buckets} points={points} kindLabel={kindLabel} />
         <div className="flex flex-wrap gap-4 text-[12px] text-muted-fg">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-sm bg-primary" />
-            converted (on a {words.verb} {words.unit})
+            {kindLabel.shipped}
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-sm bg-muted ring-1 ring-border" />
-            unconverted: still open, or never {words.verb}
+            <span className="h-2.5 w-2.5 rounded-sm bg-warn" />
+            {kindLabel.unmerged}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm" style={{ background: '#d0d5dd' }} />
+            {kindLabel.unlinked}
           </span>
         </div>
-        <p className="text-[12px] text-muted-fg">
-          Counts spend that reached a {words.unit}: {usd(totals.attributed)}, not all spend.
-          {outside > 0.005
-            ? ` A further ${usd(outside)} in this window reached no ${words.unit} at all; that isn't unconverted work here, it's work of another kind.`
-            : ''}
-          {sized ? ` With a size filter on, only spend on ${words.units} of those sizes counts.` : ''}
-          {words.unit === 'Jira item'
-            ? ' Converted means the Jira item the spend was charged to is itself closed: an epic closing does not convert spend on its open children.'
-            : ''}
-        </p>
       </CardBody>
     </Card>
   )
 }
 
-/** Artifacts shipped per bucket; on tickets, a Type filter for this panel alone. */
-function ThroughputPanel({
-  data,
-  words,
-  win,
-  itypes,
-  onItypes,
-}: {
-  data: CostArtifactMetric
-  words: Words
-  win: MetricWindow
-  itypes: string[]
-  onItypes: (v: string[]) => void
-}) {
-  const ticket = data.kind === 'ticket'
-  const options = data.itypeOptions
-  const filtered = ticket && itypes.length > 0
-  const typeText = filtered
-    ? options
-        .filter((o) => itypes.includes(o.key))
-        .map((o) => o.label)
-        .join(', ')
-    : ''
+function ThroughputPanel({ data, words, windowDesc }: { data: CostArtifactMetric; words: Words; windowDesc: string }) {
   return (
     <Card>
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-        <div>
-          <CardTitle>{words.flow}</CardTitle>
-          <CardDescription>
-            {windowText(win)} · dated when {words.verb}
-            {typeText ? ` · ${typeText}` : ''}
-          </CardDescription>
-        </div>
-        {ticket && options.length >= 2 ? (
-          <MultiSelect
-            className="w-[200px]"
-            all="All types"
-            noun="types"
-            options={options.map((o) => ({ value: o.key, label: `${o.label} (${o.count})` }))}
-            value={itypes}
-            onChange={onItypes}
-          />
-        ) : null}
+      <CardHeader>
+        <CardTitle>{words.flow}</CardTitle>
+        <CardDescription>{windowDesc}</CardDescription>
       </CardHeader>
-      <CardBody className="flex flex-col gap-3">
+      <CardBody>
         <LineChart
           buckets={data.buckets}
-          points={data.throughput.map((r) => ({ bucket: r.bucket, y: r.count }))}
+          points={data.throughput.map((r) => ({
+            bucket: r.bucket,
+            y: r.count,
+            spend: r.spend,
+            costPerUnit: r.costPerUnit,
+          }))}
           label={words.flow}
         />
-        <p className="text-[12px] text-muted-fg">
-          {ticket
-            ? 'Counts every level of the Jira tree: an epic closing counts beside the stories and subtasks that did its work, so read this as items closed, not increments delivered.'
-            : 'Every merged PR a session worked on, a review included.'}
-        </p>
-      </CardBody>
-    </Card>
-  )
-}
-
-/** The burn's pale band, by artifact (enterprise's unconverted table). */
-function UnconvertedPanel({
-  data,
-  kind,
-  words,
-  win,
-  showAll,
-  onShowAll,
-}: {
-  data: { rows: UnconvertedRow[]; totalRows: number } | null
-  kind: ArtifactKind
-  words: Words
-  win: MetricWindow
-  showAll: boolean
-  onShowAll: () => void
-}) {
-  const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'
-  const td = 'border-b border-border px-2.5 py-2 align-middle'
-  const num = 'text-right font-mono text-[12px]'
-  return (
-    <Card id="unconverted">
-      <CardHeader>
-        <CardTitle>Unconverted spend</CardTitle>
-        <CardDescription>
-          {windowText(win)} · the {words.units} still open, or never {words.verb}, that the unconverted spend went into.
-          A dollar charged to two of them shows under both.
-        </CardDescription>
-      </CardHeader>
-      <CardBody className="flex flex-col gap-3">
-        {!data ? (
-          <div className="text-sm text-muted-fg">Loading…</div>
-        ) : !data.rows.length ? (
-          <p className="py-4 text-center text-sm italic text-muted-fg">No unconverted spend in this window.</p>
-        ) : (
-          <>
-            <table className="w-full border-collapse text-[13.5px]">
-              <thead>
-                <tr>
-                  <th className={cn(th, 'text-left')}>{kind === 'pr' ? 'Pull request' : 'Ticket'}</th>
-                  <th className={cn(th, 'text-left')}>Status</th>
-                  <th className={cn(th, 'text-right')}>Sessions</th>
-                  <th className={cn(th, 'text-right')}>Spend</th>
-                  <th className={cn(th, 'text-right')}>Last spent</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.rows.map((r) => {
-                  const label = kind === 'pr' ? `${r.repo ?? ''} #${r.ident ?? ''}` : (r.ident ?? r.id)
-                  return (
-                    <tr key={r.id} className="hover:bg-muted">
-                      <td className={td}>
-                        {r.externalId ? (
-                          <a
-                            href={r.externalId}
-                            target="_blank"
-                            rel="noopener"
-                            className="font-semibold text-primary hover:underline"
-                          >
-                            {label}
-                          </a>
-                        ) : (
-                          <span className="font-semibold">{label}</span>
-                        )}
-                        {r.title ? <span className="ml-2 text-muted-fg">{r.title}</span> : null}
-                      </td>
-                      <td className={td}>
-                        {r.wontDo ? <Badge tone="warn">won&apos;t do</Badge> : <Badge>{r.status ?? 'open'}</Badge>}
-                      </td>
-                      <td className={cn(td, num)}>{r.sessions}</td>
-                      <td className={cn(td, num)}>{usd(r.spend)}</td>
-                      <td className={cn(td, num)}>{r.lastTs ? r.lastTs.slice(0, 10) : '—'}</td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-            {!showAll && data.totalRows > data.rows.length ? (
-              <div>
-                <Button variant="outline" size="sm" onClick={onShowAll}>
-                  Show all {data.totalRows}
-                </Button>
-              </div>
-            ) : null}
-          </>
-        )}
       </CardBody>
     </Card>
   )
