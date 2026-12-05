@@ -3,12 +3,15 @@
  *
  * Step B1 (`step === 1`): Connect providers (including pass-through subscriptions
  * like Claude Pro/Max and ChatGPT Plus) and auto-publish the gateway config.
- * Step B2 (`step === 2`): Auto-mint a `tl_sk_…` key (cached in `sessionStorage`
- * per user so page reloads don't mint duplicates), show ready-to-paste setup
- * snippets for Claude Code, Codex, opencode, and pi, and listen non-blockingly
- * for the first captured request.
+ * Step B2 (`step === 2`): Check existing keys via `GET /api/keys` — auto-mint a
+ * `Default` `tl_sk_…` key once when the user has no active gateway key yet
+ * (keeping the raw value strictly in component memory, never `sessionStorage`),
+ * or show the existing key's prefix without re-displaying a stored secret or
+ * minting duplicates. Render ready-to-paste setup snippets for Claude Code,
+ * Codex, opencode, and pi, and listen non-blockingly for the first captured
+ * request.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, RefreshCw } from 'lucide-react'
 import {
   config as configApi,
@@ -18,6 +21,7 @@ import {
 } from '@/lib/api'
 import { useConfig } from '@/config-state'
 import { buildHarnessConfig, cleanGatewayOrigin, type GatewayHarness } from '@/lib/onboarding-gateway'
+import { resolveInitialGatewayKey, type InitialGatewayKey } from '@/lib/onboarding-gateway-key'
 import { isReady, typeOf } from '@/lib/providers'
 import { useSession } from '@/session'
 import { Button } from '@/components/ui/button'
@@ -29,8 +33,13 @@ import { CommandBlock } from './parts'
 
 export type GatewayStep = 1 | 2
 
-interface CachedGatewayKey {
+interface MintedGatewayKey {
   key: string
+  prefix: string
+}
+
+interface ExistingGatewayKey {
+  name: string
   prefix: string
 }
 
@@ -40,32 +49,6 @@ const HARNESS_TABS: ReadonlyArray<SegOption<GatewayHarness>> = [
   { value: 'opencode', label: 'opencode' },
   { value: 'pi', label: 'pi' },
 ]
-
-function keyStorageSlot(userId: string): string {
-  return `tuneloop.onboarding.gatewayKey.${userId}`
-}
-
-function readCachedKey(userId: string): CachedGatewayKey | null {
-  try {
-    const raw = window.sessionStorage.getItem(keyStorageSlot(userId))
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<CachedGatewayKey>
-    if (typeof parsed.key === 'string' && parsed.key.length > 0 && typeof parsed.prefix === 'string') {
-      return { key: parsed.key, prefix: parsed.prefix }
-    }
-  } catch {
-    // Ignore storage read errors.
-  }
-  return null
-}
-
-function writeCachedKey(userId: string, value: CachedGatewayKey): void {
-  try {
-    window.sessionStorage.setItem(keyStorageSlot(userId), JSON.stringify(value))
-  } catch {
-    // Ignore storage quota / privacy mode errors.
-  }
-}
 
 export function GatewayTrack({
   step,
@@ -89,11 +72,13 @@ export function GatewayTrack({
   const [publishing, setPublishing] = useState(false)
   const [publishError, setPublishError] = useState<string | null>(null)
 
-  const [mintedKey, setMintedKey] = useState<CachedGatewayKey | null>(() => readCachedKey(userId))
+  const [mintedKey, setMintedKey] = useState<MintedGatewayKey | null>(null)
+  const [existingKey, setExistingKey] = useState<ExistingGatewayKey | null>(null)
   const [minting, setMinting] = useState(false)
   const [mintError, setMintError] = useState<string | null>(null)
   const [harness, setHarness] = useState<GatewayHarness>('claude-code')
   const [completing, setCompleting] = useState(false)
+  const initPromiseRef = useRef<{ userId: string; promise: Promise<InitialGatewayKey> } | null>(null)
 
   const readyCount = useMemo(() => {
     if (!draft) return 0
@@ -103,34 +88,52 @@ export function GatewayTrack({
     }).length
   }, [draft, vocabulary])
 
-  const mintGatewayKey = useCallback(
-    async (name: string) => {
-      setMinting(true)
-      setMintError(null)
-      try {
-        const res = await keysApi.create(name, null)
-        const cached: CachedGatewayKey = { key: res.key, prefix: res.prefix }
-        setMintedKey(cached)
-        writeCachedKey(userId, cached)
-      } catch (err) {
-        setMintError(`Could not mint a gateway key: ${(err as Error).message}`)
-      } finally {
-        setMinting(false)
-      }
-    },
-    [userId],
-  )
-
-  // Auto-mint a default gateway key once when entering Step B2.
-  useEffect(() => {
-    if (step !== 2) return
-    const existing = readCachedKey(userId)
-    if (existing) {
-      setMintedKey(existing)
-      return
+  const mintGatewayKey = useCallback(async (name: string) => {
+    setMinting(true)
+    setMintError(null)
+    try {
+      const res = await keysApi.create(name, null)
+      setMintedKey({ key: res.key, prefix: res.prefix })
+      setExistingKey(null)
+    } catch (err) {
+      setMintError(`Could not mint a gateway key: ${(err as Error).message}`)
+    } finally {
+      setMinting(false)
     }
-    void mintGatewayKey('Default')
-  }, [step, userId, mintGatewayKey])
+  }, [])
+
+  // On entering Step B2, check existing active gateway keys: auto-mint Default once if
+  // none exist, or show the existing key prefix without re-displaying a stored secret.
+  useEffect(() => {
+    if (step !== 2 || mintedKey || existingKey) return
+    let live = true
+    setMinting(true)
+    setMintError(null)
+    if (!initPromiseRef.current || initPromiseRef.current.userId !== userId) {
+      initPromiseRef.current = { userId, promise: resolveInitialGatewayKey(userId) }
+    }
+    const { promise } = initPromiseRef.current
+    promise
+      .then((result) => {
+        if (!live) return
+        if (result.kind === 'minted') {
+          setMintedKey({ key: result.key, prefix: result.prefix })
+          setExistingKey(null)
+        } else {
+          setExistingKey({ name: result.name, prefix: result.prefix })
+        }
+      })
+      .catch((err: unknown) => {
+        if (initPromiseRef.current?.promise === promise) initPromiseRef.current = null
+        if (live) setMintError(`Could not prepare a gateway key: ${(err as Error).message}`)
+      })
+      .finally(() => {
+        if (live) setMinting(false)
+      })
+    return () => {
+      live = false
+    }
+  }, [step, userId, mintedKey, existingKey])
 
   // Non-blocking 3s poller on Step B2 to detect the first live request captured.
   useEffect(() => {
@@ -251,7 +254,7 @@ export function GatewayTrack({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <h2 className="text-[14.5px] font-semibold">Your gateway key</h2>
-              {mintedKey && <Badge tone="primary">{mintedKey.prefix}…</Badge>}
+              {(mintedKey ?? existingKey) && <Badge tone="primary">{(mintedKey ?? existingKey)!.prefix}…</Badge>}
             </div>
             <Button
               type="button"
@@ -272,8 +275,16 @@ export function GatewayTrack({
                 <span className="font-medium text-fg">Gateway → Keys</span>.
               </p>
             </>
+          ) : existingKey ? (
+            <p className="text-[13px] leading-relaxed text-muted-fg">
+              Active key <span className="font-medium text-fg">{existingKey.name}</span> (
+              <code className="font-mono text-fg">{existingKey.prefix}…</code>) already exists. Its full value was shown
+              once when created and cannot be recovered — paste your saved key into the snippets below, or click{' '}
+              <span className="font-medium text-fg">Mint new key</span> to create a fresh one. Manage keys anytime under{' '}
+              <span className="font-medium text-fg">Gateway → Keys</span>.
+            </p>
           ) : (
-            <p className="text-[13px] text-muted-fg">Minting your gateway key…</p>
+            <p className="text-[13px] text-muted-fg">Preparing your gateway key…</p>
           )}
         </CardBody>
       </Card>
