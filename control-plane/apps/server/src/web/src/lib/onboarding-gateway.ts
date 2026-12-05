@@ -126,9 +126,24 @@ export function buildHarnessConfig(
   const resolved = resolveGatewayModels(params.draft, params.vocabulary)
 
   if (harness === 'claude-code') {
+    const env: Record<string, string> = {
+      ANTHROPIC_BASE_URL: origin,
+      ...(!resolved.hasAnthropicSubscription ? { ANTHROPIC_API_KEY: key } : {}),
+      ANTHROPIC_CUSTOM_HEADERS: `x-tuneloop-key: ${key}`,
+      ENABLE_TOOL_SEARCH: 'true',
+      CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
+    }
+    if (resolved.routingEnabled) {
+      env.CLAUDE_CODE_SUBAGENT_MODEL = resolved.defaultModel
+      env.ANTHROPIC_MODEL = resolved.defaultModel
+    } else if (!resolved.hasAnthropicSubscription) {
+      env.ANTHROPIC_MODEL = resolved.defaultModel
+    }
+
     const lines = [
       'unset CLAUDE_CODE_USE_BEDROCK',
       `export ANTHROPIC_BASE_URL=${origin}`,
+      ...(!resolved.hasAnthropicSubscription ? [`export ANTHROPIC_API_KEY="${key}"`] : []),
       `export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: ${key}"`,
       'export ENABLE_TOOL_SEARCH=true',
       'export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1',
@@ -140,12 +155,19 @@ export function buildHarnessConfig(
       lines.push(`export ANTHROPIC_MODEL=${resolved.defaultModel}`)
     }
     lines.push('', 'claude')
+
+    const settingsJson = JSON.stringify({ env }, null, 2)
+    const overrideNote =
+      '"env" entries in ~/.claude/settings.json override shell exports — check it for conflicting ANTHROPIC_BASE_URL or CLAUDE_CODE_USE_BEDROCK entries if traffic does not appear below.'
     return {
       harness,
-      blocks: [{ label: 'Run in your terminal (or add exports to ~/.zshrc)', text: lines.join('\n') }],
+      blocks: [
+        { label: 'Run in your terminal (or add exports to ~/.zshrc)', text: lines.join('\n') },
+        { label: 'Or persist in ~/.claude/settings.json (merge into "env")', text: settingsJson },
+      ],
       footnote: resolved.hasAnthropicSubscription
-        ? 'Your Claude Pro/Max login is forwarded automatically for claude-* models while Tuneloop captures your session.'
-        : undefined,
+        ? `Your Claude Pro/Max login is forwarded automatically for claude-* models while Tuneloop captures your session. Note: ${overrideNote}`
+        : `Note: ${overrideNote}`,
     }
   }
 

@@ -240,4 +240,62 @@ describe('buildHarnessConfig', () => {
     expect(codex.blocks[0]!.text).not.toContain('model_catalog_json')
     expect(codex.blocks).toHaveLength(2)
   })
+
+  it('includes ~/.claude/settings.json snippet, ANTHROPIC_API_KEY when non-subscription, and env-override footnote (AL-327)', () => {
+    const meteredDraft = makeDraft([
+      makeProvider({
+        id: 'p1',
+        providerType: 'openai-platform',
+        providerKey: 'openai',
+        credentialSet: true,
+        models: modelRows(['gpt-5.6-sol']),
+      }),
+    ])
+    const metered = buildHarnessConfig('claude-code', {
+      gatewayOrigin: 'http://localhost:4318',
+      apiKey: 'tl_sk_metered',
+      draft: meteredDraft,
+      vocabulary: VOCAB,
+    })
+    expect(metered.blocks).toHaveLength(2)
+    expect(metered.blocks[0]!.text).toContain('export ANTHROPIC_API_KEY="tl_sk_metered"')
+    expect(metered.blocks[0]!.text).toContain('x-tuneloop-key: tl_sk_metered')
+    const meteredSettings = JSON.parse(metered.blocks[1]!.text) as { env: Record<string, string> }
+    expect(meteredSettings.env).toEqual({
+      ANTHROPIC_BASE_URL: 'http://localhost:4318',
+      ANTHROPIC_API_KEY: 'tl_sk_metered',
+      ANTHROPIC_CUSTOM_HEADERS: 'x-tuneloop-key: tl_sk_metered',
+      ENABLE_TOOL_SEARCH: 'true',
+      CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
+      ANTHROPIC_MODEL: 'openai/gpt-5.6-sol',
+    })
+    expect(metered.footnote).toContain('~/.claude/settings.json')
+
+    const subDraft = makeDraft([
+      makeProvider({
+        id: 'p_sub',
+        providerType: 'anthropic-subscription',
+        providerKey: 'anthropic-subscription',
+        credentialSet: false,
+        models: modelRows(['claude-sonnet-5']),
+      }),
+    ])
+    const sub = buildHarnessConfig('claude-code', {
+      gatewayOrigin: 'http://localhost:4318',
+      apiKey: 'tl_sk_sub',
+      draft: subDraft,
+      vocabulary: VOCAB,
+    })
+    expect(sub.blocks).toHaveLength(2)
+    expect(sub.blocks[0]!.text).not.toContain('ANTHROPIC_API_KEY')
+    const subSettings = JSON.parse(sub.blocks[1]!.text) as { env: Record<string, string> }
+    expect(subSettings.env).toEqual({
+      ANTHROPIC_BASE_URL: 'http://localhost:4318',
+      ANTHROPIC_CUSTOM_HEADERS: 'x-tuneloop-key: tl_sk_sub',
+      ENABLE_TOOL_SEARCH: 'true',
+      CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
+    })
+    expect(sub.footnote).toContain('~/.claude/settings.json')
+    expect(sub.footnote).toContain('Claude Pro/Max')
+  })
 })
