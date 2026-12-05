@@ -143,6 +143,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     publicOrigin,
     publicGatewayUrl: deps.publicGatewayUrl ?? null,
     gatewayUrl: deps.gatewayUrl ?? null,
+    sandboxProviders: deps.sandboxProviders ?? [],
   })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })

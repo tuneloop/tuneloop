@@ -15,12 +15,14 @@ export type OnboardingStatus = (typeof ONBOARDING_STATUSES)[number]
 export interface OnboardingState {
   status: OnboardingStatus
   hasStudies: boolean
+  serverNow: string
   imports: {
     uploadsTotal: number
     uploadsPending: number
     sessionsImported: number
     runnableSessions: number
     reposImported: number
+    lastUploadAt: string | null
   }
   capture: {
     requestsCaptured: number
@@ -54,9 +56,11 @@ export async function setOnboardingStatus(db: DB, orgId: string, status: Onboard
 export async function readOnboardingState(db: DB, orgId: string): Promise<OnboardingState> {
   const [summary, uploads, sessions, repos, requests] = await Promise.all([
     readOnboardingSummary(db, orgId),
-    db.get<{ total: number; pending: number }>(
+    db.get<{ total: number; pending: number; lastUploadAt: Date | null; serverNow: Date }>(
       `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE parsed_at IS NULL)::int AS pending
+              COUNT(*) FILTER (WHERE parsed_at IS NULL)::int AS pending,
+              MAX(GREATEST(received_at, COALESCE(parsed_at, received_at))) AS "lastUploadAt",
+              now() AS "serverNow"
          FROM session_uploads
         WHERE org_id = $1`,
       [orgId],
@@ -91,12 +95,14 @@ export async function readOnboardingState(db: DB, orgId: string): Promise<Onboar
   return {
     status: summary.onboardingStatus,
     hasStudies: summary.hasStudies,
+    serverNow: (uploads?.serverNow ?? new Date()).toISOString(),
     imports: {
       uploadsTotal: uploads?.total ?? 0,
       uploadsPending: uploads?.pending ?? 0,
       sessionsImported: sessions?.imported ?? 0,
       runnableSessions: sessions?.runnable ?? 0,
       reposImported: repos?.n ?? 0,
+      lastUploadAt: uploads?.lastUploadAt ? uploads.lastUploadAt.toISOString() : null,
     },
     capture: {
       requestsCaptured: requests?.n ?? 0,

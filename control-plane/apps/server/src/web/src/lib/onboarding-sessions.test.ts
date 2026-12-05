@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionListItem } from './api'
-import { importStepState, initialReplayStep, pickPresetSessions } from './onboarding-sessions'
+import {
+  REPO_BUNDLE_GRACE_MS,
+  importStepState,
+  initialReplayStep,
+  isLocalDockerInstall,
+  isWaitingForRepoBundles,
+  pickPresetSessions,
+} from './onboarding-sessions'
 
 function sess(id: string, nToolCalls: number | null): SessionListItem {
   return {
@@ -20,55 +27,97 @@ function sess(id: string, nToolCalls: number | null): SessionListItem {
 
 describe('importStepState and initialReplayStep', () => {
   it('distinguishes waiting, uploading, no_runnable, and ready states', () => {
+    const now = Date.parse('2026-12-05T10:00:00Z')
+    const recent = new Date(now - 5_000).toISOString()
+    const stale = new Date(now - REPO_BUNDLE_GRACE_MS - 1_000).toISOString()
+
     expect(
-      importStepState({
-        uploadsTotal: 0,
-        uploadsPending: 0,
-        sessionsImported: 0,
-        runnableSessions: 0,
-        reposImported: 0,
-      }),
+      importStepState(
+        {
+          uploadsTotal: 0,
+          uploadsPending: 0,
+          sessionsImported: 0,
+          runnableSessions: 0,
+          reposImported: 0,
+          lastUploadAt: null,
+        },
+        now,
+      ),
     ).toBe('waiting')
 
     expect(
-      importStepState({
-        uploadsTotal: 3,
-        uploadsPending: 2,
-        sessionsImported: 1,
-        runnableSessions: 0,
-        reposImported: 0,
-      }),
+      importStepState(
+        {
+          uploadsTotal: 3,
+          uploadsPending: 2,
+          sessionsImported: 1,
+          runnableSessions: 0,
+          reposImported: 0,
+          lastUploadAt: recent,
+        },
+        now,
+      ),
     ).toBe('uploading')
 
-    // Parsed everything, but no repo bundle or no runnable session:
+    // Transcripts just finished parsing, repo bundles are still building/uploading:
+    // stays in `uploading` during the grace window instead of flashing `no_runnable`.
+    const awaitingRepos = {
+      uploadsTotal: 2,
+      uploadsPending: 0,
+      sessionsImported: 2,
+      runnableSessions: 2,
+      reposImported: 0,
+      lastUploadAt: recent,
+    }
+    expect(isWaitingForRepoBundles(awaitingRepos, now)).toBe(true)
+    expect(importStepState(awaitingRepos, now)).toBe('uploading')
+
+    // Once the grace window expires without a repo bundle, transition to `no_runnable`:
+    const expiredRepos = { ...awaitingRepos, lastUploadAt: stale }
+    expect(isWaitingForRepoBundles(expiredRepos, now)).toBe(false)
+    expect(importStepState(expiredRepos, now)).toBe('no_runnable')
+
+    // Parsed everything with no timestamp or with repos present but unsupported harness:
     expect(
-      importStepState({
-        uploadsTotal: 2,
-        uploadsPending: 0,
-        sessionsImported: 2,
-        runnableSessions: 2,
-        reposImported: 0,
-      }),
+      importStepState(
+        {
+          uploadsTotal: 2,
+          uploadsPending: 0,
+          sessionsImported: 2,
+          runnableSessions: 2,
+          reposImported: 0,
+          lastUploadAt: null,
+        },
+        now,
+      ),
     ).toBe('no_runnable')
     expect(
-      importStepState({
-        uploadsTotal: 2,
-        uploadsPending: 0,
-        sessionsImported: 2,
-        runnableSessions: 0,
-        reposImported: 1,
-      }),
+      importStepState(
+        {
+          uploadsTotal: 2,
+          uploadsPending: 0,
+          sessionsImported: 2,
+          runnableSessions: 0,
+          reposImported: 1,
+          lastUploadAt: recent,
+        },
+        now,
+      ),
     ).toBe('no_runnable')
 
     // Ready as soon as >=1 runnable session and >=1 repo exist, even while more uploads parse:
     expect(
-      importStepState({
-        uploadsTotal: 5,
-        uploadsPending: 2,
-        sessionsImported: 3,
-        runnableSessions: 2,
-        reposImported: 1,
-      }),
+      importStepState(
+        {
+          uploadsTotal: 5,
+          uploadsPending: 2,
+          sessionsImported: 3,
+          runnableSessions: 2,
+          reposImported: 1,
+          lastUploadAt: recent,
+        },
+        now,
+      ),
     ).toBe('ready')
     expect(
       initialReplayStep({
@@ -77,6 +126,7 @@ describe('importStepState and initialReplayStep', () => {
         sessionsImported: 0,
         runnableSessions: 0,
         reposImported: 0,
+        lastUploadAt: null,
       }),
     ).toBe('welcome')
     expect(
@@ -86,6 +136,7 @@ describe('importStepState and initialReplayStep', () => {
         sessionsImported: 5,
         runnableSessions: 4,
         reposImported: 1,
+        lastUploadAt: recent,
       }),
     ).toBe(2)
     expect(
@@ -95,8 +146,20 @@ describe('importStepState and initialReplayStep', () => {
         sessionsImported: 1,
         runnableSessions: 1,
         reposImported: 0,
+        lastUploadAt: recent,
       }),
     ).toBe(1)
+  })
+})
+
+describe('isLocalDockerInstall', () => {
+  it('requires both a loopback host and docker in SANDBOX_PROVIDERS', () => {
+    expect(isLocalDockerInstall('localhost', true)).toBe(true)
+    expect(isLocalDockerInstall('127.0.0.1', true)).toBe(true)
+    expect(isLocalDockerInstall('localhost', false)).toBe(false)
+    expect(isLocalDockerInstall('127.0.0.1', false)).toBe(false)
+    expect(isLocalDockerInstall('tuneloop.example.com', true)).toBe(false)
+    expect(isLocalDockerInstall('tuneloop.example.com', false)).toBe(false)
   })
 })
 
