@@ -11,11 +11,11 @@ import { useCallback, useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { onboarding as onboardingApi, type OnboardingStateResponse } from '@/lib/api'
 import { prepareImportCommand, readCachedImportCommand, type ImportCommandInfo } from '@/lib/onboarding-import-token'
-import { importStepState } from '@/lib/onboarding-sessions'
+import { importStepState, isLocalDockerInstall } from '@/lib/onboarding-sessions'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody } from '@/components/ui/card'
 import { Alert, Badge } from '@/components/ui/misc'
-import { CommandBlock, isLoopbackHost } from './parts'
+import { CommandBlock } from './parts'
 
 const POLL_MS = 2_000
 
@@ -109,15 +109,18 @@ export function ImportStep({
   const uploadCmd = cmdInfo ? `npx -y ${cmdInfo.client} --server ${cmdInfo.server} --token ${cmdInfo.token}` : ''
   const dryRunCmd = uploadCmd ? `${uploadCmd} --dry-run` : ''
 
-  const localInstall = isLoopbackHost(window.location.hostname)
+  const localDocker = isLocalDockerInstall(window.location.hostname, status?.offersDocker === true)
   const imports = status?.imports ?? {
     uploadsTotal: 0,
     uploadsPending: 0,
     sessionsImported: 0,
     runnableSessions: 0,
     reposImported: 0,
+    lastUploadAt: null,
   }
-  const state = importStepState(imports)
+  const parsedServerNow = status?.serverNow ? Date.parse(status.serverNow) : Number.NaN
+  const nowMs = Number.isFinite(parsedServerNow) ? parsedServerNow : undefined
+  const state = importStepState(imports, nowMs)
   const canContinue = state === 'ready'
 
   return (
@@ -127,7 +130,7 @@ export function ImportStep({
           Import transcripts from your machine
         </h1>
         <p className="max-w-[680px] text-[14px] leading-relaxed text-muted-fg">
-          {localInstall
+          {localDocker
             ? 'Reads Claude Code, Codex, opencode, and pi transcripts and git repos on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
             : `Reads Claude Code, Codex, opencode, and pi transcripts and git repos on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
         </p>
@@ -198,8 +201,9 @@ export function ImportStep({
                 <>
                   <Badge tone="warn">Importing</Badge>
                   <span>
-                    Processing uploaded transcripts ({imports.uploadsPending} remaining, {imports.sessionsImported}{' '}
-                    parsed)…
+                    {imports.uploadsPending > 0
+                      ? `Processing uploaded transcripts (${imports.uploadsPending} remaining, ${imports.sessionsImported} parsed)…`
+                      : `Imported ${imports.sessionsImported} session${imports.sessionsImported === 1 ? '' : 's'} — waiting for git repository bundles…`}
                   </span>
                 </>
               )}
