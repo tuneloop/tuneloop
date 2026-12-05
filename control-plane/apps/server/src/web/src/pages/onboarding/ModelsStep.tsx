@@ -10,7 +10,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { config as configApi, type SessionListItem } from '@/lib/api'
 import { useConfig } from '@/config-state'
-import { resolveBaseline, searchUnconfiguredCatalogModels, servableModelsFromDraft } from '@/lib/onboarding-models'
+import {
+  applyAutoSelectedModels,
+  resolveBaseline,
+  searchUnconfiguredCatalogModels,
+  servableModelsFromDraft,
+} from '@/lib/onboarding-models'
 import { MAX_STUDY_CONFIGS } from '@/lib/study-rule'
 import { useSession } from '@/session'
 import { Button } from '@/components/ui/button'
@@ -41,7 +46,13 @@ export function ModelsStep({
   const { refresh } = useSession()
   const { draft, vocabulary, gatewayError, reload } = useConfig()
   const [search, setSearch] = useState('')
+  const [candidateSearch, setCandidateSearch] = useState('')
   const [requestedTypeId, setRequestedTypeId] = useState<string | null>(null)
+  const [pendingAutoSelect, setPendingAutoSelect] = useState<{
+    providerType: string
+    modelIds: string[]
+    connectedProviderId?: string
+  } | null>(null)
   const [baselineManuallySet, setBaselineManuallySet] = useState(false)
   const [nudgeDismissed, setNudgeDismissed] = useState(false)
   const [publishing, setPublishing] = useState(false)
@@ -52,26 +63,45 @@ export function ModelsStep({
 
   const baselineInfo = useMemo(() => resolveBaseline(chosenSessions, servable), [chosenSessions, servable])
 
-  // Keep baseline & candidate selections valid as providers are added or removed.
+  // Keep baseline & candidate selections valid as providers are added or removed,
+  // and auto-select a searched catalog model once its provider is connected.
   useEffect(() => {
-    if (candidates.some((c) => !servableSet.has(c))) {
-      onChangeCandidates(candidates.filter((c) => servableSet.has(c)))
+    const validCandidates = candidates.filter((c) => servableSet.has(c))
+    const nextBaseline = !servable.length
+      ? ''
+      : !baselineManuallySet || !servableSet.has(baselineModel)
+        ? (baselineInfo.defaultBaseline ?? servable[0] ?? '')
+        : baselineModel
+
+    let nextCandidates = validCandidates
+    if (pendingAutoSelect?.connectedProviderId) {
+      const connected = draft?.rows.providers.find((p) => p.id === pendingAutoSelect.connectedProviderId)
+      if (connected) {
+        nextCandidates = applyAutoSelectedModels({
+          providerKey: connected.providerKey,
+          modelIds: pendingAutoSelect.modelIds,
+          servableSet,
+          baseline: nextBaseline,
+          candidates: validCandidates,
+          maxCandidates: MAX_STUDY_CONFIGS,
+        })
+        setPendingAutoSelect(null)
+      }
     }
-    if (!servable.length) {
-      if (baselineModel) onChangeBaseline('')
-      return
-    }
-    if (!baselineManuallySet || !servableSet.has(baselineModel)) {
-      const next = baselineInfo.defaultBaseline ?? servable[0] ?? ''
-      if (next !== baselineModel) onChangeBaseline(next)
+
+    if (nextBaseline !== baselineModel) onChangeBaseline(nextBaseline)
+    if (nextCandidates.length !== candidates.length || nextCandidates.some((c, i) => c !== candidates[i])) {
+      onChangeCandidates(nextCandidates)
     }
   }, [
+    draft,
     servable,
     servableSet,
     baselineInfo.defaultBaseline,
     baselineManuallySet,
     baselineModel,
     candidates,
+    pendingAutoSelect,
     onChangeBaseline,
     onChangeCandidates,
   ])
@@ -85,11 +115,13 @@ export function ModelsStep({
     [search, vocabulary, connectedTypeIds],
   )
 
-  const filteredServable = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    if (!q) return servable
-    return servable.filter((m) => m.toLowerCase().includes(q))
-  }, [servable, search])
+  const availableCandidates = useMemo(() => servable.filter((m) => m !== baselineModel), [servable, baselineModel])
+
+  const filteredCandidates = useMemo(() => {
+    const q = candidateSearch.trim().toLowerCase()
+    if (!q) return availableCandidates
+    return availableCandidates.filter((m) => m.toLowerCase().includes(q))
+  }, [availableCandidates, candidateSearch])
 
   const distinctCandidates = candidates.filter((m) => m !== baselineModel)
   const tooMany = distinctCandidates.length > MAX_STUDY_CONFIGS
@@ -174,6 +206,7 @@ export function ModelsStep({
                           variant="outline"
                           onClick={() => {
                             setRequestedTypeId(pt.id)
+                            setPendingAutoSelect({ providerType: pt.id, modelIds: [model] })
                             setSearch('')
                           }}
                         >
@@ -192,7 +225,14 @@ export function ModelsStep({
             existing={draft?.rows.providers ?? []}
             allowSubscriptions={false}
             requestedTypeId={requestedTypeId}
+            requestedModelId={pendingAutoSelect?.modelIds[0] ?? null}
             onClearRequestedType={() => setRequestedTypeId(null)}
+            onCancelRequestedType={() => setPendingAutoSelect(null)}
+            onProviderConnected={({ id, providerType }) => {
+              setPendingAutoSelect((prev) =>
+                prev && prev.providerType === providerType ? { ...prev, connectedProviderId: id } : null,
+              )
+            }}
           />
 
           {servable.length > 0 && (
@@ -251,21 +291,53 @@ export function ModelsStep({
                 hint={`Click 1 to ${MAX_STUDY_CONFIGS} models to benchmark against ${baselineModel || 'your baseline'}.`}
                 error={tooMany ? `Select at most ${MAX_STUDY_CONFIGS} candidate models.` : undefined}
               >
-                {filteredServable.length === 0 ? (
-                  <p className="py-2 text-[13px] italic text-muted-fg">
-                    No connected models match “{search}”. Clear the search or connect another provider above.
-                  </p>
-                ) : (
-                  <div className="flex max-h-[240px] flex-wrap gap-1.5 overflow-y-auto rounded-control border border-border bg-muted/15 p-3">
-                    {filteredServable
-                      .filter((m) => m !== baselineModel)
-                      .map((m) => (
+                <div className="flex flex-col gap-2">
+                  {availableCandidates.length > 0 && (
+                    <div className="relative">
+                      <Input
+                        aria-label="Filter models to try"
+                        value={candidateSearch}
+                        onChange={(e) => setCandidateSearch(e.target.value)}
+                        placeholder="Filter connected models (e.g. neon, sonnet, gpt-6)…"
+                        className={candidateSearch ? 'pr-14' : undefined}
+                      />
+                      {candidateSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setCandidateSearch('')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[12px] text-muted-fg hover:text-fg"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {availableCandidates.length === 0 ? (
+                    <p className="py-2 text-[13px] italic text-muted-fg">
+                      No other connected models available besides {baselineModel}. Connect another provider above to add
+                      models to try.
+                    </p>
+                  ) : filteredCandidates.length === 0 ? (
+                    <p className="py-2 text-[13px] italic text-muted-fg">
+                      No connected models match “{candidateSearch}”.{' '}
+                      <button
+                        type="button"
+                        onClick={() => setCandidateSearch('')}
+                        className="not-italic font-medium text-primary hover:underline"
+                      >
+                        Clear filter
+                      </button>
+                    </p>
+                  ) : (
+                    <div className="flex max-h-[240px] flex-wrap gap-1.5 overflow-y-auto rounded-control border border-border bg-muted/15 p-3">
+                      {filteredCandidates.map((m) => (
                         <Chip key={m} selected={candidates.includes(m)} onClick={() => toggleCandidate(m)}>
                           <span className="font-mono">{m}</span>
                         </Chip>
                       ))}
-                  </div>
-                )}
+                    </div>
+                  )}
+                </div>
               </Field>
             </div>
           )}

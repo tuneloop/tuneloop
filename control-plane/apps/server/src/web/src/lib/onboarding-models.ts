@@ -63,11 +63,15 @@ const TIER_1_PATTERNS: readonly RegExp[] = [
 ]
 
 const TIER_2_PATTERNS: readonly RegExp[] = [
-  /^claude-(opus|fable)-/,
+  /^claude-fable-/,
+  /^claude-opus-/,
   /^gpt-6(\.\d+)?-astra$/,
   /^gpt-5\.5$/,
-  /^gemini-4-(argon|hydrogen|neon)$/,
-  /^muse-(wonder|spark)-/,
+  /^gemini-4-argon$/,
+  /^gemini-4-hydrogen$/,
+  /^gemini-4-neon$/,
+  /^muse-wonder-/,
+  /^muse-spark-/,
   /^grok-4/,
   /^amazon-ergo-/,
 ]
@@ -85,11 +89,33 @@ function supportTier(modelRef: string): { tier: number; order: number } {
   return { tier: 2, order: 0 }
 }
 
+/**
+ * Leading numeric version tuple from a bare model id (e.g. `claude-sonnet-5-5`
+ * -> `[5, 5]`, `gpt-6.2-sol` -> `[6, 2]`, `gpt-6-sol` -> `[6]`).
+ */
+function modelVersion(bare: string): number[] {
+  const match = bare.match(/\d+(?:[.-]\d+)*/)
+  return match ? match[0].split(/[.-]/).map(Number) : []
+}
+
+function compareVersionDesc(a: string, b: string): number {
+  const va = modelVersion(bareModelId(a))
+  const vb = modelVersion(bareModelId(b))
+  const len = Math.max(va.length, vb.length)
+  for (let i = 0; i < len; i++) {
+    const diff = (vb[i] ?? 0) - (va[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
+
 function compareForSupport(a: string, b: string): number {
   const ra = supportTier(a)
   const rb = supportTier(b)
   if (ra.tier !== rb.tier) return ra.tier - rb.tier
   if (ra.order !== rb.order) return ra.order - rb.order
+  const ver = compareVersionDesc(a, b)
+  if (ver !== 0) return ver
   return a.localeCompare(b)
 }
 
@@ -170,4 +196,35 @@ export function searchUnconfiguredCatalogModels(
     }
   }
   return [...map.entries()].slice(0, 8).map(([model, providerTypes]) => ({ model, providerTypes }))
+}
+
+/**
+ * Append catalog model(s) the user searched for when connecting a provider to
+ * `candidates`, skipping any model that isn't servable, becomes the baseline /
+ * sole servable model, is already selected, or would exceed `maxCandidates`.
+ */
+export function applyAutoSelectedModels(params: {
+  providerKey: string
+  modelIds: readonly string[]
+  servableSet: ReadonlySet<string>
+  baseline: string
+  candidates: readonly string[]
+  maxCandidates: number
+}): string[] {
+  const { providerKey, modelIds, servableSet, baseline, candidates, maxCandidates } = params
+  if (servableSet.size <= 1) return [...candidates]
+
+  const next = [...candidates]
+  let distinctCount = next.filter((m) => m !== baseline).length
+
+  for (const modelId of modelIds) {
+    const ref = `${providerKey}/${modelId}`
+    if (!servableSet.has(ref)) continue
+    if (ref === baseline) continue
+    if (next.includes(ref)) continue
+    if (distinctCount >= maxCandidates) break
+    next.push(ref)
+    distinctCount += 1
+  }
+  return next
 }

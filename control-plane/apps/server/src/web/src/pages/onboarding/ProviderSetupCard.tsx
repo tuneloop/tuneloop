@@ -69,13 +69,19 @@ export function ProviderSetupCard({
   existing,
   allowSubscriptions,
   requestedTypeId,
+  requestedModelId,
   onClearRequestedType,
+  onCancelRequestedType,
+  onProviderConnected,
 }: {
   vocabulary: Vocabulary | null
   existing: ProviderRow[]
   allowSubscriptions: boolean
   requestedTypeId?: string | null
+  requestedModelId?: string | null
   onClearRequestedType?: () => void
+  onCancelRequestedType?: () => void
+  onProviderConnected?: (info: { id: string; providerType: string }) => void
 }) {
   const { run, busy, error, setError } = useMutate()
   const [adding, setAdding] = useState(existing.length === 0)
@@ -103,15 +109,23 @@ export function ProviderSetupCard({
     if (!next) return
     setAdding(true)
     setSelectedTypeId(requestedTypeId)
-    setAzureModels([])
+    const preselectedAzure =
+      next.custom_upstream_ids &&
+      requestedModelId &&
+      next.models.includes(requestedModelId) &&
+      !next.decision_only_models.includes(requestedModelId)
+        ? [requestedModelId]
+        : []
+    setAzureModels(preselectedAzure)
     setAzureNames({})
     setKind(kindsFor(next.transport)[0]!)
     onClearRequestedType?.()
-  }, [requestedTypeId, vocabulary, onClearRequestedType])
+  }, [requestedTypeId, requestedModelId, vocabulary, onClearRequestedType])
 
   function pickCatalogType(id: string) {
     if (!vocabulary) return
     const next = typeOf(vocabulary, id)
+    onCancelRequestedType?.()
     setError(null)
     setNotice(null)
     setSelectedTypeId(id)
@@ -121,6 +135,7 @@ export function ProviderSetupCard({
   }
 
   function pickCustom(preset: CustomPreset) {
+    onCancelRequestedType?.()
     setError(null)
     setNotice(null)
     setCustomPreset(preset)
@@ -144,6 +159,7 @@ export function ProviderSetupCard({
       : {}
     const chosenKey = str('providerKey') ?? (prefixTaken ? null : defaultPrefix || null)
 
+    let createdId: string | null = null
     let problem: string | null = null
     const ok = await run(async () => {
       const { id } = await config.createProvider({
@@ -154,6 +170,7 @@ export function ProviderSetupCard({
         models,
         upstreamIds,
       })
+      createdId = id
       if (credential) {
         try {
           await config.setCredential(id, credential)
@@ -166,6 +183,11 @@ export function ProviderSetupCard({
       setNotice(problem)
       setSelectedTypeId(null)
       setAdding(false)
+      if (createdId && !problem) {
+        onProviderConnected?.({ id: createdId, providerType: selectedTypeId })
+      } else {
+        onCancelRequestedType?.()
+      }
     }
   }
 
@@ -237,7 +259,15 @@ export function ProviderSetupCard({
               {readyCount > 0 ? 'Add another model provider' : 'Connect a model provider'}
             </span>
             {readyCount > 0 && (
-              <Button type="button" size="sm" variant="ghost" onClick={() => setAdding(false)}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  onCancelRequestedType?.()
+                  setAdding(false)
+                }}
+              >
                 Done
               </Button>
             )}
@@ -315,7 +345,15 @@ export function ProviderSetupCard({
               <span className="text-[14px] font-semibold">{PRESETS[customPreset].label}</span>
               <span className="text-[12px] text-muted-fg">{PRESETS[customPreset].facts}</span>
             </div>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedTypeId(null)}>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                onCancelRequestedType?.()
+                setSelectedTypeId(null)
+              }}
+            >
               ← Choose another provider
             </Button>
           </div>
@@ -343,7 +381,15 @@ export function ProviderSetupCard({
                 <Badge tone="primary">{defaultEnabledCatalogModels(chosenType).length} models enabled</Badge>
               )}
             </div>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedTypeId(null)}>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                onCancelRequestedType?.()
+                setSelectedTypeId(null)
+              }}
+            >
               ← Choose another provider
             </Button>
           </div>
