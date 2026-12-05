@@ -171,3 +171,34 @@ export function searchUnconfiguredCatalogModels(
   }
   return [...map.entries()].slice(0, 8).map(([model, providerTypes]) => ({ model, providerTypes }))
 }
+
+/**
+ * Append catalog model(s) the user searched for when connecting a provider to
+ * `candidates`, skipping any model that isn't servable, becomes the baseline /
+ * sole servable model, is already selected, or would exceed `maxCandidates`.
+ */
+export function applyAutoSelectedModels(params: {
+  providerKey: string
+  modelIds: readonly string[]
+  servableSet: ReadonlySet<string>
+  baseline: string
+  candidates: readonly string[]
+  maxCandidates: number
+}): string[] {
+  const { providerKey, modelIds, servableSet, baseline, candidates, maxCandidates } = params
+  if (servableSet.size <= 1) return [...candidates]
+
+  const next = [...candidates]
+  let distinctCount = next.filter((m) => m !== baseline).length
+
+  for (const modelId of modelIds) {
+    const ref = `${providerKey}/${modelId}`
+    if (!servableSet.has(ref)) continue
+    if (ref === baseline) continue
+    if (next.includes(ref)) continue
+    if (distinctCount >= maxCandidates) break
+    next.push(ref)
+    distinctCount += 1
+  }
+  return next
+}

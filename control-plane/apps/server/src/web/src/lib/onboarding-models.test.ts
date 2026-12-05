@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Draft, ProviderType, Vocabulary } from './api'
 import {
+  applyAutoSelectedModels,
   defaultEnabledCatalogModels,
   isReplayProviderType,
   pickSupportAndJudgeModels,
@@ -158,5 +159,89 @@ describe('pickSupportAndJudgeModels', () => {
     ])
     expect(picked.miningModel).toBe('anthropic/claude-sonnet-5')
     expect(picked.judges).toEqual(['anthropic/claude-sonnet-5', 'openai/gpt-6-sol', 'gemini/gemini-4-carbon'])
+  })
+})
+
+describe('applyAutoSelectedModels', () => {
+  it('auto-selects a searched catalog model under its connected provider key when distinct from baseline', () => {
+    const servableSet = new Set(['gemini/gemini-3.8-flash', 'gemini/gemini-4-carbon', 'gemini/gemini-4-neon'])
+    expect(
+      applyAutoSelectedModels({
+        providerKey: 'gemini',
+        modelIds: ['gemini-4-neon'],
+        servableSet,
+        baseline: 'gemini/gemini-4-carbon',
+        candidates: [],
+        maxCandidates: 8,
+      }),
+    ).toEqual(['gemini/gemini-4-neon'])
+  })
+
+  it('skips auto-selection when the matched model is the sole servable model or becomes the baseline', () => {
+    expect(
+      applyAutoSelectedModels({
+        providerKey: 'gemini',
+        modelIds: ['gemini-4-carbon'],
+        servableSet: new Set(['gemini/gemini-4-carbon', 'gemini/gemini-4-neon']),
+        baseline: 'gemini/gemini-4-carbon',
+        candidates: [],
+        maxCandidates: 8,
+      }),
+    ).toEqual([])
+
+    expect(
+      applyAutoSelectedModels({
+        providerKey: 'azure',
+        modelIds: ['claude-opus-5'],
+        servableSet: new Set(['azure/claude-opus-5']),
+        baseline: 'azure/claude-opus-5',
+        candidates: [],
+        maxCandidates: 8,
+      }),
+    ).toEqual([])
+  })
+
+  it('appends without duplicating existing candidates, handles custom provider keys, and respects maxCandidates', () => {
+    const servableSet = new Set([
+      'anthropic/claude-opus-5',
+      'openai/gpt-6-sol',
+      'gemini-2/gemini-4-neon',
+      'gemini-2/gemini-4-argon',
+    ])
+
+    expect(
+      applyAutoSelectedModels({
+        providerKey: 'gemini-2',
+        modelIds: ['gemini-4-neon', 'not-enabled'],
+        servableSet,
+        baseline: 'anthropic/claude-opus-5',
+        candidates: ['openai/gpt-6-sol'],
+        maxCandidates: 8,
+      }),
+    ).toEqual(['openai/gpt-6-sol', 'gemini-2/gemini-4-neon'])
+
+    // Already selected -> no duplicate:
+    expect(
+      applyAutoSelectedModels({
+        providerKey: 'gemini-2',
+        modelIds: ['gemini-4-neon'],
+        servableSet,
+        baseline: 'anthropic/claude-opus-5',
+        candidates: ['gemini-2/gemini-4-neon'],
+        maxCandidates: 8,
+      }),
+    ).toEqual(['gemini-2/gemini-4-neon'])
+
+    // Respects maxCandidates cap:
+    expect(
+      applyAutoSelectedModels({
+        providerKey: 'gemini-2',
+        modelIds: ['gemini-4-neon', 'gemini-4-argon'],
+        servableSet,
+        baseline: 'anthropic/claude-opus-5',
+        candidates: ['openai/gpt-6-sol'],
+        maxCandidates: 2,
+      }),
+    ).toEqual(['openai/gpt-6-sol', 'gemini-2/gemini-4-neon'])
   })
 })
