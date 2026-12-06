@@ -1,7 +1,6 @@
 /**
- * A range on session start, as the New study dialog takes one: presets that count back from when the dialog opened, or a custom
- * from–to of local days. Sent as `since`/`until` instants, an end left out
- * open.
+ * Time-window range picker for random session sampling in `NewStudy`, aligned
+ * visually with `<WindowPicker>` (`7d | 14d | 30d | 90d | All | Custom` + `→`).
  */
 import { useMemo, useState } from 'react'
 import { Input } from '@/components/ui/input'
@@ -10,16 +9,16 @@ import { Seg } from '@/components/ui/seg'
 
 const DAY = 86_400_000
 
-export type Preset = '7' | '30' | '90' | 'all' | 'custom'
+export type Preset = '7' | '14' | '30' | '90' | 'all' | 'custom'
 const PRESETS: ReadonlyArray<{ value: Preset; label: string }> = [
   { value: '7', label: '7d' },
+  { value: '14', label: '14d' },
   { value: '30', label: '30d' },
   { value: '90', label: '90d' },
   { value: 'all', label: 'All' },
   { value: 'custom', label: 'Custom' },
 ]
 
-/** A `yyyy-mm-dd` date's local midnight, `days` later, as an instant. */
 function midnight(date: string, days = 0): string {
   const [y, m, d] = date.split('-').map(Number)
   return new Date(y!, m! - 1, d! + days).toISOString()
@@ -32,11 +31,8 @@ export interface SessionRange {
   setFrom: (d: string) => void
   to: string
   setTo: (d: string) => void
-  /** What is sent: an end left out is open. */
   range: { since?: string; until?: string }
-  /** The range by value, for keying a load on it. */
   key: string
-  /** It ends before it starts. */
   bad: boolean
 }
 
@@ -44,7 +40,6 @@ export function useSessionRange(initial: Preset = '30'): SessionRange {
   const [preset, setPreset] = useState<Preset>(initial)
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
-  // Presets count back from when the dialog opened, so the range holds still while it is open.
   const [opened] = useState(() => Date.now())
   const range = useMemo((): { since?: string; until?: string } => {
     if (preset === 'all') return {}
@@ -66,22 +61,22 @@ export function useSessionRange(initial: Preset = '30'): SessionRange {
   }
 }
 
-export function SessionRangeField({ state, label = 'Sessions started' }: { state: SessionRange; label?: string }) {
+export function SessionRangeField({ state, label = 'Time window' }: { state: SessionRange; label?: string }) {
   return (
     <Field label={label}>
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center gap-2.5">
         <Seg options={PRESETS} value={state.preset} onChange={state.setPreset} />
         {state.preset === 'custom' ? (
-          <div className="flex items-center gap-2 text-[13px] text-muted-fg">
+          <div className="flex items-center gap-1.5 text-[13px] text-muted-fg">
             <Input
               type="date"
               className="w-[150px]"
               value={state.from}
               onChange={(e) => state.setFrom(e.target.value)}
             />
-            to
+            →
             <Input type="date" className="w-[150px]" value={state.to} onChange={(e) => state.setTo(e.target.value)} />
-            {!state.to ? <span className="text-[12px]">(open: sessions to come count too)</span> : null}
+            {!state.to ? <span className="text-[12px]">(open-ended)</span> : null}
           </div>
         ) : null}
       </div>

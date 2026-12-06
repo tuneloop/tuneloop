@@ -1,35 +1,37 @@
 /**
- * One kept session of a study: what it is (its title, harness, repo,
- * start, how many of its turns the rule touches), a link to the original in
- * the Sessions view, its reference (what the session's own calls changed,
- * replayed, with its flags, in a frame that scrolls on its own), and its run
- * under each config, the baseline first, each opening its run page. Links to
- * both sit under its header, as a run's page has them. Read again while the
- * study is picking or running; a running run says what it is doing where an
- * ended one says why it stopped.
+ * Study session page (`/benchmarks?study=<id>&session=<id>`):
+ * Leads with the `Runs` comparison table across models/routing configs,
+ * followed by the original session's reference diff and collapsible replay
+ * fidelity notes.
  */
 import { useEffect, useState } from 'react'
 import { studies as studiesApi, type Study } from '@/lib/api'
-import { Alert } from '@/components/ui/misc'
+import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Alert, Badge } from '@/components/ui/misc'
 import { cn } from '@/lib/utils'
+import { HARNESS_LABEL } from '../benchmarks/sides'
 import {
   OnThisPage,
   PageHead,
   Pill,
   POLL_MS,
   Reconnecting,
+  ScoreBar,
   Section,
-  TableCard,
+  SessionLink,
+  TableSkeleton,
   day,
   duration,
   money,
-  sessionHref,
+  plural,
   td,
   th,
   transient,
 } from '../benchmarks/parts'
-import { RunProgress, live, runTone } from './parts'
+import { getCachedStudy, setCachedStudy } from './cache'
+import { RunProgress, live, prepStatusLabel, runStatusLabel, runTone, shortLabel, studyUnitNoun } from './parts'
 import { Reference } from './Reference'
+import { isSignalStudy } from './results'
 
 export function SessionPage({
   study: studyId,
@@ -44,10 +46,11 @@ export function SessionPage({
   onStudy: () => void
   onRun: (run: string) => void
 }) {
-  const [study, setStudy] = useState<Study | null>(null)
+  const [study, setStudy] = useState<Study | null>(() => getCachedStudy(studyId))
   const [error, setError] = useState<Error | null>(null)
 
   useEffect(() => {
+    setStudy(getCachedStudy(studyId))
     let on = true
     let timer: number | undefined
     const load = () =>
@@ -55,6 +58,7 @@ export function SessionPage({
         .get(studyId)
         .then((res) => {
           if (!on) return
+          setCachedStudy(res.study)
           setStudy(res.study)
           setError(null)
           if (live(res.study.status)) timer = window.setTimeout(load, POLL_MS)
@@ -78,12 +82,14 @@ export function SessionPage({
       <div className="flex flex-col gap-4">
         <PageHead
           trail={trail}
-          title={study ? 'This study did not keep that session' : error ? 'Could not load this study' : 'Loading…'}
+          title={study ? 'Session not found in this study' : error ? 'Could not load study' : 'Loading session…'}
         />
-        {error ? <Alert>{error.message}</Alert> : null}
+        {error ? <Alert>{error.message}</Alert> : !study ? <TableSkeleton rows={4} cols={6} /> : null}
       </div>
     )
   }
+
+  const bySignals = isSignalStudy(study)
 
   return (
     <div className="flex flex-col gap-6">
@@ -97,53 +103,56 @@ export function SessionPage({
           }
           chips={error && transient(error) ? <Reconnecting /> : null}
           facts={[
-            s.harness,
-            s.repo ?? 'no repo',
-            s.startedAt ? `started ${day(s.startedAt)}` : null,
-            `${s.touched ?? 0} of ${s.turns ?? 0} turns touched`,
-            s.prep === 'queued' ? 'waiting for a prep' : `prep ${s.prep}`,
+            HARNESS_LABEL[s.harness] ?? s.harness,
+            s.repo ?? 'No repository',
+            s.startedAt ? `Started ${day(s.startedAt)}` : null,
+            bySignals
+              ? `${s.touched ?? 0} of ${s.turns ?? 0} turns re-routed`
+              : s.turns
+                ? plural(s.turns, 'turn')
+                : null,
+            `Prep: ${prepStatusLabel(s.prep)}`,
           ]}
           actions={
-            <a href={sessionHref(s.sessionId)} className="text-[13px] text-primary hover:underline">
-              The original session →
-            </a>
+            <SessionLink id={s.sessionId} className="text-[13px] font-medium">
+              View original session →
+            </SessionLink>
           }
         />
         <OnThisPage
           sections={[
-            ['bmReference', 'Reference'],
             ['bmRuns', 'Runs'],
+            ['bmReference', 'Original changes'],
           ]}
         />
       </div>
-      {s.prepError ? <Alert>Its prep failed: {s.prepError}</Alert> : null}
 
-      <Section
-        id="bmReference"
-        title="Reference"
-        sub="what the session's own calls changed, replayed from where it started: what its runs are graded against"
-      >
-        <Reference study={study.id} session={s} />
-      </Section>
+      {s.prepError ? <Alert>Session preparation failed: {s.prepError}</Alert> : null}
 
-      <Section id="bmRuns" title="Runs" sub="one per config, the baseline first">
-        <TableCard>
+      <Card id="bmRuns" className="scroll-mt-4 overflow-hidden">
+        <CardHeader>
+          <CardTitle className="text-[16px]">Runs</CardTitle>
+          <CardDescription>
+            Baseline first · click any row to inspect its rubric grade, pairwise comparisons, replay timeline, and diff
+          </CardDescription>
+        </CardHeader>
+        <div className="overflow-x-auto">
           <table className="w-full border-collapse text-[13.5px]">
             <thead>
               <tr>
-                <th className={th}>Config</th>
+                <th className={th}>{studyUnitNoun(bySignals)}</th>
                 <th className={th}>Status</th>
-                <th className={cn(th, 'text-right')}>Score</th>
-                <th className={th}>Why it stopped</th>
-                <th className={cn(th, 'text-right')}>Time</th>
-                <th className={cn(th, 'text-right')}>Agent</th>
-                <th className={cn(th, 'text-right')}>Support</th>
-                <th className={cn(th, 'text-right')}>Grading</th>
+                <th className={th}>Score</th>
+                <th className={th}>Summary</th>
+                <th className={cn(th, 'text-right')}>Duration</th>
+                <th className={cn(th, 'text-right')}>Agent spend</th>
+                <th className={cn(th, 'text-right')}>Eval spend</th>
               </tr>
             </thead>
             <tbody>
               {study.configs.map((c, i) => {
                 const run = s.runs[c.id]
+                const evalCost = run ? run.costs.support + run.costs.grade : null
                 return (
                   <tr
                     key={c.id}
@@ -151,16 +160,21 @@ export function SessionPage({
                     onClick={run ? () => onRun(run.id) : undefined}
                   >
                     <td className={td}>
-                      <span className="mr-2 font-medium">{c.role === 'baseline' ? 'Baseline' : `#${i}`}</span>
-                      <span className={cn(c.role === 'baseline' && 'text-muted-fg')}>{c.label}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {bySignals && c.role === 'candidate' ? (
+                          <span className="font-mono text-[12px] font-semibold text-muted-fg">#{i}</span>
+                        ) : null}
+                        <span className="font-mono text-[13px] font-medium">{shortLabel(c.label)}</span>
+                        {c.role === 'baseline' ? <Badge>Baseline</Badge> : null}
+                      </div>
                     </td>
                     <td className={td}>
                       {run ? (
                         <>
-                          <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                          <Pill tone={runTone(run.status)}>{runStatusLabel(run.status)}</Pill>
                           {run.reusedFrom ? (
-                            <div className="mt-1 text-[12px] text-muted-fg">
-                              reused from {run.reusedFrom.studyLabel}
+                            <div className="mt-1 text-[11.5px] text-muted-fg">
+                              Reused from {run.reusedFrom.studyLabel}
                             </div>
                           ) : null}
                         </>
@@ -168,24 +182,48 @@ export function SessionPage({
                         <span className="text-subtle">—</span>
                       )}
                     </td>
-                    <td className={cn(td, 'text-right font-mono')} title={run?.verdict ?? undefined}>
-                      {run?.score != null ? Math.round(run.score * 100) : ''}
+                    <td className={td} title={run?.verdict ?? undefined}>
+                      {run?.score != null ? <ScoreBar score={run.score} /> : <span className="text-subtle">—</span>}
                     </td>
                     <td className={cn(td, 'max-w-[420px] text-[12.5px]', run?.status === 'error' && 'text-danger')}>
-                      {run?.progress ? <RunProgress progress={run.progress} /> : (run?.reason ?? '')}
+                      {run?.progress ? (
+                        <RunProgress progress={run.progress} />
+                      ) : run?.reason ? (
+                        run.reason
+                      ) : (
+                        <span className="text-subtle">—</span>
+                      )}
                     </td>
                     <td className={cn(td, 'whitespace-nowrap text-right font-mono text-[12.5px]')}>
-                      {run ? duration(run.seconds) : ''}
+                      {run ? duration(run.seconds) : <span className="text-subtle">—</span>}
                     </td>
-                    <td className={cn(td, 'text-right font-mono')}>{run ? money(run.costs.agent) : ''}</td>
-                    <td className={cn(td, 'text-right font-mono')}>{run ? money(run.costs.support) : ''}</td>
-                    <td className={cn(td, 'text-right font-mono')}>{run ? money(run.costs.grade) : ''}</td>
+                    <td className={cn(td, 'whitespace-nowrap text-right font-mono')}>
+                      {run ? money(run.costs.agent) : <span className="text-subtle">—</span>}
+                    </td>
+                    <td
+                      className={cn(td, 'whitespace-nowrap text-right font-mono')}
+                      title={
+                        run
+                          ? `Grading: ${money(run.costs.grade)} · Simulated user & environment: ${money(run.costs.support)}`
+                          : undefined
+                      }
+                    >
+                      {evalCost !== null ? money(evalCost) : <span className="text-subtle">—</span>}
+                    </td>
                   </tr>
                 )
               })}
             </tbody>
           </table>
-        </TableCard>
+        </div>
+      </Card>
+
+      <Section
+        id="bmReference"
+        title="Original session changes"
+        sub="File changes replayed from the original session — used as the grading reference for each run"
+      >
+        <Reference study={study.id} session={s} />
       </Section>
     </div>
   )

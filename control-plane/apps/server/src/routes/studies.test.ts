@@ -265,7 +265,7 @@ describe('what a study can be made with', () => {
   it('needs its repos from a GitHub App or an import, either one', async () => {
     const importer = await signup(h.app, { email: 'owner@importer-studies.test', orgName: 'Importer Co' })
     await setUp(importer, COMPILED, false)
-    expect((await options(importer)).json().unready).toMatch(/Import tab.*GitHub App/)
+    expect((await options(importer)).json().unready).toMatch(/Sessions → Import transcripts.*GitHub App/)
     await h.db.run(
       `INSERT INTO repo_bundles (org_id, id, user_id, key_id, machine_id, repo, refs)
        VALUES ($1, 'rb_1', $2, 'k', 'ee55ee55ee55', 'acme/app', '{}')`,
@@ -720,7 +720,7 @@ describe('the base routing, and models the Mining key cannot be served', () => {
     const res = await create(subscribed, REVIEWING)
     expect(res.statusCode).toBe(400)
     const { error } = res.json()
-    expect(error).toMatch(/Mining key/)
+    expect(error).toMatch(/Organization API keys/i)
     // The base's own lists are checked, since the baseline runs them, a rule with an entry's match included.
     expect(error).toContain(`${SUB_OPUS} (default, rule coding:implement)`)
     expect(error).toContain(`${SUB_HAIKU} (rule coding:review)`)
@@ -874,6 +874,12 @@ describe('reading studies', () => {
       runsFailed: 1,
       // the runs' calls (the candidate's, the support agents', the grader's), the judge's and the labelling
       spentUsd: 2.25,
+      outcome: {
+        label: `coding:plan: ${SONNET} · default: ${OPUS}`,
+        call: 'better',
+        gap: 80,
+        savings: null,
+      },
     })
   })
 
@@ -1972,6 +1978,58 @@ describe('reusing runs (AL-245)', () => {
     )
     const { run } = (await as(h.app, owner, { method: 'GET', url: '/api/study-runs/srun_made' })).json()
     expect(run.studyId).toBe(first.id)
+    expect(run.siblings).toEqual([
+      {
+        configId: base1!.id,
+        role: 'baseline',
+        label: base1!.label,
+        position: 0,
+        runId: 'srun_made',
+        status: 'ok',
+        score: 0.6,
+        verdict: 'partial',
+      },
+      {
+        configId: first.configs[1]!.id,
+        role: 'candidate',
+        label: first.configs[1]!.label,
+        position: 1,
+        runId: null,
+        status: null,
+        score: null,
+        verdict: null,
+      },
+    ])
+    const { run: inSecond } = (
+      await as(h.app, owner, { method: 'GET', url: `/api/study-runs/srun_made?study=${second.id}` })
+    ).json()
+    expect(inSecond).toMatchObject({
+      studyId: second.id,
+      studyLabel: 'second',
+      config: { id: base2!.id, role: 'baseline', label: base2!.label },
+      siblings: [
+        {
+          configId: base2!.id,
+          role: 'baseline',
+          label: base2!.label,
+          position: 0,
+          runId: 'srun_made',
+          status: 'ok',
+          score: 0.6,
+          verdict: 'partial',
+        },
+        {
+          configId: sonnet2!.id,
+          role: 'candidate',
+          label: sonnet2!.label,
+          position: 1,
+          runId: 'srun_own',
+          status: 'ok',
+          score: 0.4,
+          verdict: null,
+        },
+      ],
+    })
     expect(run.comparisons).toEqual([
       expect.objectContaining({
         id: 'scmp_reuse',

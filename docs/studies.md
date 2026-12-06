@@ -2,7 +2,8 @@
 
 Status (2026-11-13): built in PR #143, merged 2026-11-10, and running in prod
 since then. See [Implementation notes](#implementation-notes) for the calls
-the design left open. It covers pieces 2 to 4 of
+the design left open, and [benchmarks-ux.md](benchmarks-ux.md) for the Dec 2026
+Benchmarks tab UX overhaul. It covers pieces 2 to 4 of
 [session-config-replay.md](session-config-replay.md). Grading, judging and
 results (pieces 5 to 8) are in [session-grading.md](session-grading.md),
 built under AL-212.

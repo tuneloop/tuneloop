@@ -1,74 +1,100 @@
 /**
- * Benchmarks → Sandbox image: each repo's sandbox recipe (docs/sandbox-images.md, AL-289), under the sandbox
- * setup. The recipe agent writes a repo's as the first step of a study that needs it: a Dockerfile for the image the
- * repo's sessions are replayed in, built from the base image, and its install script. The mining service builds
- * each version; a session snapshot runs the script and records the steps that failed.
- *
- * A row per repo: where its latest version stands, and the version sessions use when that is another. Below it, on
- * request, the agent's note, the install script, the install steps that failed in its sessions since its current
- * version was built, the Dockerfile, and the history. "Edit" saves a new version, queued to build; "Write it again"
- * asks the agent to start the repo over. It looks again every 15 seconds while a version is being built or the agent
- * is writing.
+ * Benchmarks → Repository sandbox images (`SandboxImage`): each repository's
+ * auto-detected or custom Dockerfile & install script used during session replay.
  */
 import { useEffect, useState } from 'react'
 import { sandboxRecipe, type RecipeShown, type RecipeVersion, type RepoRecipe } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
+import { SessionLink } from '@/pages/benchmarks/parts'
+import { getCachedRecipe, setCachedRecipe } from '@/pages/studies/cache'
 
 const POLL_MS = 15_000
 
 const when = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 
-const author = (w: RecipeVersion['writtenBy']) => (w.agent ? 'the recipe agent' : (w.name ?? 'a person'))
+const author = (w: RecipeVersion['writtenBy']) => (w.agent ? 'auto-detected' : (w.name ?? 'edited'))
 
-/** Where a repo's recipe stands, in words. */
 function standing(r: RepoRecipe): { tone: 'primary' | 'warn' | 'danger'; badge: string; line: string } {
   const v = r.latest
   if (!v) {
-    if (r.asking) return { tone: 'warn', badge: 'being written', line: 'The recipe agent is writing it.' }
+    if (r.asking) return { tone: 'warn', badge: 'Detecting tools', line: 'Detecting repository tools and versions…' }
     return {
       tone: 'danger',
-      badge: 'not written',
-      line: `Not written: ${r.unwritten ?? 'the recipe agent wrote none'}`,
+      badge: 'Not built',
+      line: r.unwritten ? `Could not detect tools: ${r.unwritten}` : 'Image could not be generated.',
     }
   }
   if (v.status === 'ready') {
     const asIs = v.imageRef === v.baseImage
     return {
       tone: 'primary',
-      badge: 'ready',
-      line: asIs ? 'Ready: your base image as it is' : 'Ready: built from your base image',
+      badge: 'Ready',
+      line: asIs ? 'Uses base image directly' : 'Built from base image',
     }
   }
-  if (v.status === 'failed') return { tone: 'danger', badge: 'failed', line: `Failed: ${v.error ?? 'it failed'}` }
-  return { tone: 'warn', badge: 'being built', line: 'Being built' }
+  if (v.status === 'failed')
+    return { tone: 'danger', badge: 'Failed', line: `Build failed: ${v.error ?? 'unknown error'}` }
+  return { tone: 'warn', badge: 'Building', line: 'Building container image…' }
 }
 
-/** What the agent is doing, in words, beside a version already written. */
 function asking(a: NonNullable<RepoRecipe['asking']>): string {
-  if (a.reason === 'failed') return 'The recipe agent is fixing what failed.'
-  if (a.reason === 'asked') return 'The recipe agent is writing it again.'
-  return 'The recipe agent is writing it.'
+  if (a.reason === 'failed') return 'Updating Dockerfile after build failure…'
+  if (a.reason === 'asked') return 'Re-detecting repository tools…'
+  return 'Detecting repository tools…'
+}
+
+export const isRecipeBusyOrUnhealthy = (shown: RecipeShown | undefined): boolean => {
+  if (!shown) return false
+  return shown.repos.some(
+    (r) =>
+      Boolean(r.asking) ||
+      !r.latest ||
+      r.latest.status === 'failed' ||
+      r.latest.status === 'queued' ||
+      r.latest.status === 'running',
+  )
 }
 
 const busyNow = (shown: RecipeShown | undefined) =>
   !shown || shown.repos.some((r) => r.asking || ['queued', 'running'].includes(r.latest?.status ?? ''))
 
-export function SandboxImage() {
-  const [shown, setShown] = useState<RecipeShown | undefined>(undefined)
+export function SandboxImage({
+  shown: controlledShown,
+  onChange,
+}: {
+  shown?: RecipeShown
+  onChange?: (next: RecipeShown) => void
+} = {}) {
+  const [internalShown, setInternalShown] = useState<RecipeShown | undefined>(
+    () => controlledShown ?? getCachedRecipe(),
+  )
+  const shown = controlledShown ?? internalShown
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
+
+  const update = (next: RecipeShown) => {
+    setCachedRecipe(next)
+    setInternalShown(next)
+    onChange?.(next)
+  }
 
   useEffect(() => {
     let live = true
     const load = () =>
       sandboxRecipe
         .get()
-        .then((next) => live && (setShown(next), setError(null)))
+        .then((next) => {
+          if (!live) return
+          setCachedRecipe(next)
+          setInternalShown(next)
+          onChange?.(next)
+          setError(null)
+        })
         .catch((e) => live && setError(e as Error))
-    void load()
+    if (!controlledShown) void load()
     const timer = setInterval(() => {
       if (!busyNow(shown)) return
       void load()
@@ -77,13 +103,13 @@ export function SandboxImage() {
       live = false
       clearInterval(timer)
     }
-  }, [shown])
+  }, [controlledShown, shown, onChange])
 
   async function act(run: () => Promise<RecipeShown>): Promise<boolean> {
     setBusy(true)
     setError(null)
     try {
-      setShown(await run())
+      update(await run())
       return true
     } catch (e) {
       setError(e as Error)
@@ -96,14 +122,16 @@ export function SandboxImage() {
   if (!shown) return error ? <Alert>{error.message}</Alert> : null
 
   return (
-    <div className="flex flex-col gap-3 rounded-control border border-border bg-surface p-4">
+    <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4 shadow-card">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Sandbox image</span>
+        <span className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
+          Repository sandbox images
+        </span>
         {shown.repos.length ? null : (
           <>
-            <Badge>not written yet</Badge>
+            <Badge>Built on first study</Badge>
             <span className="min-w-0 text-[13px] text-muted-fg">
-              Not written yet: the recipe agent writes each repo’s image when a study first needs it.
+              Each repository’s toolchain image is built automatically when a study first replays it.
             </span>
           </>
         )}
@@ -137,33 +165,35 @@ function RepoRow({
         <span className="min-w-0 text-[13px] text-muted-fg">
           {state.line}
           {current && latest && current.version !== latest.version
-            ? ` Sessions use version ${current.version} meanwhile.`
+            ? ` (active sessions use v${current.version} meanwhile)`
             : ''}
-          {recipe.asking && latest ? ` ${asking(recipe.asking)}` : ''}
+          {recipe.asking && latest ? ` · ${asking(recipe.asking)}` : ''}
         </span>
-        {latest ? (
-          <span className="ml-auto flex gap-1">
-            <Button size="sm" variant="outline" onClick={() => setOpen(!open)} disabled={editing}>
-              {open ? 'Hide' : 'Show'}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => (setEditing(true), setOpen(true))}
-              disabled={busy || editing}
-            >
-              Edit
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void act(() => sandboxRecipe.again(repo))}
-              disabled={busy || editing || Boolean(recipe.asking)}
-            >
-              Write it again
-            </Button>
-          </span>
-        ) : null}
+        <span className="ml-auto flex gap-1">
+          {latest ? (
+            <>
+              <Button size="sm" variant="outline" onClick={() => setOpen(!open)} disabled={editing}>
+                {open ? 'Hide' : 'Details'}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => (setEditing(true), setOpen(true))}
+                disabled={busy || editing}
+              >
+                Edit
+              </Button>
+            </>
+          ) : null}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => void act(() => sandboxRecipe.again(repo))}
+            disabled={busy || editing || Boolean(recipe.asking)}
+          >
+            Rebuild image
+          </Button>
+        </span>
       </div>
       {latest && open ? (
         editing ? (
@@ -186,7 +216,6 @@ function RepoRow({
 const pre =
   'max-h-[320px] overflow-auto rounded-control border border-border bg-tint-neutral p-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all'
 
-/** The agent's note, the install script, its failed steps, the Dockerfile, and the history. */
 function RecipeShownAs({ version, recipe }: { version: RecipeVersion; recipe: RepoRecipe }) {
   const note = version.note
   return (
@@ -194,24 +223,24 @@ function RecipeShownAs({ version, recipe }: { version: RecipeVersion; recipe: Re
       <div className="flex flex-col gap-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[13px] font-medium">Install script</span>
-          {note?.status === 'blocked' ? <Badge tone="warn">blocked</Badge> : null}
+          {note?.status === 'blocked' ? <Badge tone="warn">Blocked</Badge> : null}
         </div>
         {note ? <div className="text-[13px] text-muted-fg">{note.note}</div> : null}
         <pre className={pre}>{version.install}</pre>
       </div>
       <div className="flex flex-col gap-1.5">
-        <span className="text-[13px] font-medium">Install steps that failed</span>
+        <span className="text-[13px] font-medium">Failed install steps</span>
         {recipe.failedSteps.length ? (
           recipe.failedSteps.map((f) => (
             <div key={`${f.sessionId}-${f.step}`} className="flex flex-col gap-0.5">
               <span className="text-[12px] text-muted-fg">
-                Session {f.sessionId} · {when(f.at)}
+                <SessionLink id={f.sessionId}>Session {f.sessionId}</SessionLink> · {when(f.at)}
               </span>
               <pre className={pre}>{f.step}</pre>
             </div>
           ))
         ) : (
-          <div className="text-[13px] text-muted-fg">None so far.</div>
+          <div className="text-[13px] text-muted-fg">None recorded.</div>
         )}
       </div>
       <div className="flex flex-col gap-1.5">
@@ -219,11 +248,11 @@ function RecipeShownAs({ version, recipe }: { version: RecipeVersion; recipe: Re
         <pre className={pre}>{version.dockerfile}</pre>
       </div>
       <div className="flex flex-col gap-1">
-        <span className="text-[13px] font-medium">History</span>
+        <span className="text-[13px] font-medium">Version history</span>
         {recipe.versions.map((v) => (
           <div key={v.version} className="text-[13px] text-muted-fg">
-            Version {v.version} · {author(v.writtenBy)} · {when(v.createdAt)} ·{' '}
-            {v.status === 'ready' ? 'built' : v.status === 'failed' ? 'failed' : 'being built'}
+            v{v.version} · {author(v.writtenBy)} · {when(v.createdAt)} ·{' '}
+            {v.status === 'ready' ? 'Ready' : v.status === 'failed' ? 'Failed' : 'Building'}
           </div>
         ))}
       </div>
@@ -231,7 +260,6 @@ function RecipeShownAs({ version, recipe }: { version: RecipeVersion; recipe: Re
   )
 }
 
-/** The Dockerfile and the install script as text; saving makes a new version, queued to build. */
 function RecipeEditor({
   version,
   busy,

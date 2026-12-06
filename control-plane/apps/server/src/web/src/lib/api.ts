@@ -1366,6 +1366,26 @@ export interface StudyConfigStat {
   secondsPerSession: number | null
 }
 
+/** Sibling run on the same study and session, for switching models/configs on the run page. */
+export interface StudyRunSibling {
+  configId: string
+  role: 'baseline' | 'candidate'
+  label: string
+  position: number
+  runId: string | null
+  status: string | null
+  score: number | null
+  verdict: string | null
+}
+
+/** Top candidate headline for a rated study in `listStudies`. */
+export interface StudyListOutcome {
+  label: string
+  call: 'better' | 'worse' | 'unclear'
+  gap: number
+  savings: number | null
+}
+
 /** One run, for its page: what it ran, how it ended, and what it kept (`replay/cell.py`). */
 export interface StudyRunResult {
   id: string
@@ -1394,6 +1414,7 @@ export interface StudyRunResult {
   /** Its session's decisions: what its grade marks. */
   decisions: StudyDecision[]
   comparisons: StudyRunComparison[]
+  siblings: StudyRunSibling[]
   /** What it is doing, while it runs; null otherwise. */
   progress: StudyRunProgress | null
   /** Its latest model calls, oldest first, while it runs; null otherwise, when its transcript has them all. */
@@ -1442,6 +1463,7 @@ export interface StudyListItem {
   runsReused: number
   spentUsd: number
   createdAt: string
+  outcome: StudyListOutcome | null
 }
 
 export interface Study extends Omit<StudyListItem, 'configs'> {
@@ -1580,7 +1602,10 @@ export const studies = {
 }
 
 export const studyRuns = {
-  get: (id: string) => api.get<{ run: StudyRunResult }>(`/api/study-runs/${encodeURIComponent(id)}`),
+  get: (id: string, studyId?: string | null) =>
+    api.get<{ run: StudyRunResult }>(
+      `/api/study-runs/${encodeURIComponent(id)}${studyId ? `?study=${encodeURIComponent(studyId)}` : ''}`,
+    ),
   blob: (id: string, name: string) =>
     api.get<TaskBlob>(`/api/study-runs/${encodeURIComponent(id)}/blob?name=${encodeURIComponent(name)}`),
   transcript: (id: string) =>

@@ -1,10 +1,7 @@
 /**
- * "+ Add sessions" on a study's page (AL-286): sessions chosen by hand, from
- * any time, and how many more to pick at random from the study's own range.
- * Each runs under every config the study has, the baseline included; then the
- * study is judged and rated again with the rest. A session an earlier study
- * already ran a config of the same way reuses that run, unless the study runs
- * every config again, so the runs shown are the most it makes.
+ * `+ Add sessions` dialog on `StudyPage` (AL-286):
+ * Defaults random session count to `0` from the start so hand-picking specific
+ * sessions never queues unexpected extra random sessions.
  */
 import { useEffect, useState } from 'react'
 import { ApiError, studies as studiesApi, type SessionListItem, type Study, type StudyAddOptions } from '@/lib/api'
@@ -14,12 +11,14 @@ import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Alert, Field, Label } from '@/components/ui/misc'
 import { money, plural } from '../benchmarks/parts'
+import { isSignalStudy } from './results'
 import { SessionChooser } from './SessionChooser'
 import { EstimateTiles } from './study-form'
 
 export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose: () => void; onAdded: () => void }) {
+  const bySignals = isSignalStudy(study)
   const [chosen, setChosen] = useState<SessionListItem[]>([])
-  const [sessions, setSessions] = useState('5')
+  const [sessions, setSessions] = useState('0')
   const [options, setOptions] = useState<StudyAddOptions | null>(null)
   const [loadError, setLoadError] = useState<Error | null>(null)
   const [error, setError] = useState<Error | null>(null)
@@ -36,11 +35,10 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
     }
   }, [study.id])
 
-  // Those picked at random, besides the chosen.
   const wanted = Math.round(Number(sessions))
   const random = wanted > 0 ? wanted : 0
   const total = chosen.length + random
-  const configs = study.configs.length // the baseline too
+  const configs = study.configs.length
   const estimate =
     options && total > 0
       ? studyEstimate({
@@ -64,11 +62,11 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
       : options.unready
         ? options.unready
         : !(wanted >= 0)
-          ? 'Ask for 0 or more sessions at random.'
+          ? 'Random session count must be 0 or greater.'
           : total < 1
-            ? 'Choose a session, or ask for some at random.'
+            ? 'Choose at least one session, or set random sessions above 0.'
             : runs > options.limits.runs
-              ? `${runs} runs: a study runs at most ${options.limits.runs}.`
+              ? `${runs} runs exceeds the limit of ${options.limits.runs} per study.`
               : null
 
   async function submit() {
@@ -118,42 +116,45 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
             ) : null}
           </Alert>
         ) : null}
-        {loadError ? <Alert>Could not load what this study can be added to with: {loadError.message}</Alert> : null}
+        {loadError ? <Alert>Could not load study options: {loadError.message}</Alert> : null}
         <p className="text-[13px] text-muted-fg">
-          New sessions run under every config in this study, the baseline included, then are judged and rated with the
-          rest.
+          New sessions run across every {bySignals ? 'routing config' : 'model'} in this study (including the baseline),
+          then ratings update automatically.
         </p>
 
-        <div className="flex flex-col gap-2">
-          <Label>Sessions</Label>
-          <SessionChooser value={chosen} onChange={setChosen} />
-        </div>
-        <Field label={chosen.length ? 'And at random' : 'At random'}>
-          <Input
-            type="number"
-            min={0}
-            className="w-[100px] font-mono"
-            value={sessions}
-            onChange={(e) => setSessions(e.target.value)}
-          />
-        </Field>
-        <div className="-mt-2 text-[13px] text-muted-fg">
-          {options ? (
-            <>
-              <b className="font-mono text-fg">{options.sessionsLeft}</b>{' '}
-              {options.sessionsLeft === 1 ? 'session' : 'sessions'} in this study&rsquo;s range it hasn&rsquo;t looked
-              at yet
-              {options.sessions.meanCostUsd !== null ? (
-                <> · {money(options.sessions.meanCostUsd)} each on average</>
-              ) : null}
-              . Those at random are picked from the ones its configs change.
-            </>
-          ) : (
-            'Loading the sessions in its range…'
-          )}
+        <div className="flex flex-col gap-3 rounded-control border border-border p-3.5">
+          <div className="flex flex-col gap-1.5">
+            <Label>Sessions to add</Label>
+            <SessionChooser value={chosen} onChange={setChosen} />
+          </div>
+          <div className="border-t border-border pt-3">
+            <Field label={chosen.length ? 'Additional random sessions' : 'Random sessions'}>
+              <Input
+                type="number"
+                min={0}
+                className="w-[96px] font-mono"
+                value={sessions}
+                onChange={(e) => setSessions(e.target.value)}
+              />
+            </Field>
+          </div>
+          <div className="text-[12.5px] text-muted-fg">
+            {random === 0 ? (
+              '0 random sessions — only the sessions you pick above will be added.'
+            ) : options ? (
+              <>
+                <b className="font-mono text-fg">{options.sessionsLeft}</b>{' '}
+                {options.sessionsLeft === 1 ? 'session' : 'sessions'} remaining in this study&rsquo;s range
+                {options.sessions.meanCostUsd !== null ? <> · {money(options.sessions.meanCostUsd)} avg spend</> : null}
+                .
+              </>
+            ) : (
+              'Checking remaining sessions in range…'
+            )}
+          </div>
         </div>
 
-        <EstimateTiles estimate={estimate} configs={configs} force={study.force} />
+        <EstimateTiles estimate={estimate} configs={configs} force={study.force} bySignals={bySignals} />
       </div>
     </Dialog>
   )

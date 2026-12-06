@@ -1,10 +1,11 @@
 /**
  * What the Benchmarks pages share: a page's header (where it sits, its
- * name, chips and facts, its actions) and the row of links to its sections, a
- * section, and how dates and money read. Enterprise's `replay/head.ts`,
- * `crumbs.ts` and `fmt.ts`, in the control plane's look.
+ * name, chips and facts, its actions), section jump links, sortable sticky
+ * table headers, loading skeletons, and currency/date/session-link helpers.
  */
 import { ApiError } from '@/lib/api'
+import { usd } from '@/components/charts'
+import { navigate } from '@/router'
 import { cn } from '@/lib/utils'
 
 /** How often a page whose study is still running is read again. */
@@ -12,14 +13,13 @@ export const POLL_MS = 4000
 
 /**
  * A failure worth trying again: the server unreachable or failing, as across a
- * deploy, rather than refusing. A refusal (signed out, not permitted) will say
- * the same thing next time.
+ * deploy, rather than refusing.
  */
 export const transient = (e: unknown) => !(e instanceof ApiError) || e.status >= 500
 
 /** Shown beside what the page last read while it tries again. */
 export function Reconnecting() {
-  return <span className="text-[12px] italic text-muted-fg">reconnecting…</span>
+  return <span className="text-[12px] italic text-muted-fg">Reconnecting…</span>
 }
 
 /** Task types, with a short name (enterprise's). */
@@ -65,13 +65,13 @@ export function day(iso: string | null | undefined): string {
  */
 export function rangeText(since: string | null, until: string | null): string {
   const last = until ? day(new Date(Date.parse(until) - 1).toISOString()) : ''
-  if (since && until) return `sessions from ${day(since)} to ${last}`
-  if (since) return `sessions from ${day(since)}`
-  if (until) return `sessions to ${last}`
-  return 'sessions from any time'
+  if (since && until) return `Sessions from ${day(since)} to ${last}`
+  if (since) return `Sessions from ${day(since)}`
+  if (until) return `Sessions to ${last}`
+  return 'Sessions from any time'
 }
 
-export const money = (x: number) => (x > 0 && x < 0.01 ? '<$0.01' : `$${x.toFixed(2)}`)
+export const money = (x: number) => (x > 0 && x < 0.01 ? '<$0.01' : usd(x))
 
 export { duration, plural } from './fmt'
 
@@ -203,8 +203,66 @@ export function TableCard({ children, className }: { children: React.ReactNode; 
 }
 
 export const th =
-  'border-b border-border px-3 py-2 text-left text-[11.5px] font-medium uppercase tracking-[0.05em] text-muted-fg whitespace-nowrap'
+  'border-b border-border bg-surface px-3 py-2 text-left text-[11.5px] font-medium uppercase tracking-[0.05em] text-muted-fg whitespace-nowrap'
 export const td = 'border-b border-border px-3 py-2.5 align-middle'
+
+/** Accessible sortable sticky table header matching Metrics and Artifacts. */
+export function SortTh({
+  label,
+  active,
+  dir,
+  align = 'left',
+  title,
+  className,
+  onClick,
+}: {
+  label: React.ReactNode
+  active: boolean
+  dir: 'asc' | 'desc'
+  align?: 'left' | 'right'
+  title?: string
+  className?: string
+  onClick: () => void
+}) {
+  return (
+    <th
+      aria-sort={active ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+      title={title}
+      className={cn(th, 'sticky top-0 z-10', align === 'right' && 'text-right', className)}
+    >
+      <button
+        type="button"
+        onClick={onClick}
+        className={cn(
+          'inline-flex items-center gap-1 uppercase tracking-[0.05em] transition-colors hover:text-fg',
+          active ? 'font-semibold text-fg' : 'text-muted-fg',
+        )}
+      >
+        <span>{label}</span>
+        <span aria-hidden className="text-[10px]">
+          {active ? (dir === 'asc' ? '▲' : '▼') : ''}
+        </span>
+      </button>
+    </th>
+  )
+}
+
+/** Pulse skeleton for table cards while initial data loads. */
+export function TableSkeleton({ rows = 4, cols = 5 }: { rows?: number; cols?: number }) {
+  return (
+    <div className="overflow-hidden rounded-panel border border-border bg-surface p-4 shadow-card">
+      <div className="flex flex-col gap-3">
+        {Array.from({ length: rows }, (_, r) => (
+          <div key={r} className="grid gap-4" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+            {Array.from({ length: cols }, (_, c) => (
+              <div key={c} className="h-4 animate-pulse rounded-control bg-muted" />
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
 
 /** A pill for a state: good, middling, bad or none. */
 export function Pill({ tone, children }: { tone: 'good' | 'mid' | 'bad' | 'none'; children: React.ReactNode }) {
@@ -231,7 +289,7 @@ const BAR = { good: 'bg-primary', mid: 'bg-warn', bad: 'bg-danger' }
 
 /** A score from 0 to 1, as a bar and its value out of 100; a dash when ungraded. */
 export function ScoreBar({ score }: { score: number | null }) {
-  if (score === null) return <span className="text-[12.5px] italic text-muted-fg">ungraded</span>
+  if (score === null) return <span className="text-[12.5px] text-subtle">—</span>
   return (
     <span className="inline-flex items-center gap-2">
       <span className="relative inline-block h-1.5 w-16 overflow-hidden rounded-full bg-muted">
@@ -245,5 +303,32 @@ export function ScoreBar({ score }: { score: number | null }) {
   )
 }
 
-/** Open a session in the Sessions view, in a new tab. */
-export const sessionHref = (id: string) => `/sessions?session=${encodeURIComponent(id)}`
+/** Open a session in the Sessions view across all time (`win=all`) so older sessions always show. */
+export const sessionHref = (id: string) => `/sessions?win=all&session=${encodeURIComponent(id)}`
+
+/** Client-side SPA link to a session that also preserves Cmd/Ctrl/middle-click in a new tab. */
+export function SessionLink({
+  id,
+  children,
+  className,
+}: {
+  id: string
+  children: React.ReactNode
+  className?: string
+}) {
+  const href = sessionHref(id)
+  return (
+    <a
+      href={href}
+      onClick={(e) => {
+        if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+          e.preventDefault()
+          navigate(href)
+        }
+      }}
+      className={cn('text-primary hover:underline', className)}
+    >
+      {children}
+    </a>
+  )
+}

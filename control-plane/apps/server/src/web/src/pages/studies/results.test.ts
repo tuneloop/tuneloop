@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Study } from '@/lib/api'
-import { againstBaseline, studyView } from './results'
+import { againstBaseline, isSignalStudy, resultRows, studyView } from './results'
 
 const rating = (elo: number, low: number | null, high: number | null) => ({
   elo,
@@ -74,5 +74,34 @@ describe("a study's results", () => {
     expect(v.names?.get('cfg_2')).toBe('#2 planning: haiku')
     expect(v.unit).toBe('session')
     expect(v.stats.get('cfg_1')).toEqual({ tasks: 4, meanScore: 0.8, costPerTask: 1, secondsPerTask: 500 })
+  })
+
+  it('detects model-only vs signal-routed studies', () => {
+    expect(
+      isSignalStudy({ baselineModel: 'anthropic/claude-opus-4-6', rule: { rules: [], default: ['openai/gpt-5.4'] } }),
+    ).toBe(false)
+    expect(isSignalStudy({ baselineModel: null, rule: { rules: [], default: ['openai/gpt-5.4'] } })).toBe(true)
+    expect(
+      isSignalStudy({
+        baselineModel: 'anthropic/claude-opus-4-6',
+        rule: {
+          rules: [{ match: { task_type: ['coding:plan'] }, candidates: ['anthropic/claude-sonnet-4-6'] }],
+          default: ['anthropic/claude-opus-4-6'],
+        },
+      }),
+    ).toBe(true)
+  })
+
+  it('builds unified result rows with baseline comparison, score, cost delta, and pairwise/rubric breakdown', () => {
+    const s = study()
+    s.results.ratings.pairwise = { overall: { cfg_b: rating(1000, null, null), cfg_1: rating(1080, null, null) } }
+    s.results.ratings['per-cell'] = { overall: { cfg_b: rating(1000, null, null), cfg_1: rating(1030, null, null) } }
+    const rows = resultRows(s)
+    expect(rows.map((r) => [r.id, r.call, r.elo, r.gap, r.savings, r.pairwiseElo, r.perCellElo])).toEqual([
+      ['cfg_1', 'better', 1060, 60, 0.5, 1080, 1030],
+      ['cfg_b', 'baseline', 1000, 0, null, 1000, 1000],
+      ['cfg_3', 'unclear', 990, -10, null, null, null],
+      ['cfg_2', 'worse', 930, -70, 0.75, null, null],
+    ])
   })
 })
