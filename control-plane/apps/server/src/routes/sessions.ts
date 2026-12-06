@@ -159,7 +159,14 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
         query.artifactId,
         query.artifactSubtree,
       ))
-        ? await artifactSessionsHidden(deps.db, viewer.orgId, query.artifactId, query.artifactSubtree, visible)
+        ? await artifactSessionsHidden(
+            deps.db,
+            viewer.orgId,
+            query.artifactId,
+            query.artifactSubtree,
+            visible,
+            query.artifactLinked,
+          )
         : null
     return reply.send({
       sessions: rows,

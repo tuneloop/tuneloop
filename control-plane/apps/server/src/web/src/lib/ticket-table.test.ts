@@ -24,6 +24,7 @@ import {
   issueTypeRank,
   issueTypeLabel,
   TICKET_COLS,
+  ticketColumns,
   type DrawerTicket,
   type TicketRow,
 } from './ticket-table'
@@ -88,8 +89,9 @@ describe('ticketTitleText (empty state 1)', () => {
 })
 
 describe('ticketCostText (empty state 2)', () => {
-  it('formats a measured cost as dollars', () => {
+  it('formats a measured cost as dollars with thousands separators', () => {
     expect(ticketCostText(row({ costUsd: 26.320939, costMeasured: true }))).toBe('$26.32')
+    expect(ticketCostText(row({ costUsd: 2154.67, costMeasured: true }))).toBe('$2,154.67')
   })
 
   it('reads unmeasured as prose, never as $0.00', () => {
@@ -120,22 +122,47 @@ describe('TICKET_COLS', () => {
     expect(points?.[2]).toBe(1)
   })
 
-  it('lists columns in the order the hand-written body row emits cells', () => {
-    // The load-bearing assertion. renderTicketTable maps THIS list for the colgroup and
-    // the header, but writes the body <td>s out by hand — so the two can disagree, and
-    // when they do every cell after the divergence lands under the wrong header. That
-    // reads as corrupt data, not as a layout bug, which is what makes it worth a test.
-    // Update this list ONLY together with the body row in artifacts.ts.
-    expect(TICKET_COLS.map((c) => c[0])).toEqual(['key', 'status', 'sessions', 'cost', 'points', 'created'])
+  it('lists columns in the order the hand-written body row emits cells, and hides Points when unused', () => {
+    expect(TICKET_COLS.map((c) => c[0])).toEqual(['key', 'status', 'cost', 'points', 'created', 'closed', 'sessions'])
+    expect(ticketColumns(false, null).map((c) => c[0])).toEqual([
+      'key',
+      'status',
+      'cost',
+      'created',
+      'closed',
+      'sessions',
+    ])
+    expect(ticketColumns(true, 'Your share').map((c) => c[0])).toEqual([
+      'key',
+      'status',
+      'cost',
+      'share',
+      'points',
+      'created',
+      'closed',
+      'sessions',
+    ])
   })
 
   it('every column is a sort key ticketVal actually understands', () => {
-    // A header is clickable on `data-sort`, so a column whose key ticketVal doesn't
-    // handle would sort by the '' fallback — i.e. silently not sort at all.
-    const r = row({ storyPoints: 5 })
+    const r = row({ storyPoints: 5, completedAt: '2026-08-05T00:00:00Z' })
     TICKET_COLS.forEach((c) => {
       expect(ticketVal(r, c[0]), c[0]).not.toBe('')
     })
+    // Unclosed tickets sink last on `closed` sort in both directions.
+    const openRow = row({ ident: 'AL-1', completedAt: null })
+    const doneOld = row({ ident: 'AL-2', completedAt: '2026-08-01T00:00:00Z' })
+    const doneNew = row({ ident: 'AL-3', completedAt: '2026-08-10T00:00:00Z' })
+    expect(ticketSort([openRow, doneOld, doneNew], 'closed', 'desc').map((x) => x.ident)).toEqual([
+      'AL-3',
+      'AL-2',
+      'AL-1',
+    ])
+    expect(ticketSort([openRow, doneNew, doneOld], 'closed', 'asc').map((x) => x.ident)).toEqual([
+      'AL-2',
+      'AL-3',
+      'AL-1',
+    ])
   })
 })
 
@@ -187,10 +214,35 @@ describe('ticketVal / ticketSort', () => {
     expect(ticketSort(rows, 'status', 'asc').map((r) => r.ident)).toEqual(['o', 'p', 'd', 'w'])
   })
 
-  it('sorts key and sessions', () => {
-    const rows = [row({ ident: 'AL-9', sessions: 1 }), row({ ident: 'AL-10', sessions: 7 })]
-    expect(ticketSort(rows, 'sessions', 'desc').map((r) => r.ident)).toEqual(['AL-10', 'AL-9'])
-    expect(ticketSort(rows.slice(), 'key', 'asc').map((r) => r.ident)).toEqual(['AL-10', 'AL-9']) // lexical, mirrors the PR table
+  it('sorts key naturally (AL-2 before AL-10 before AL-106) and sessions numerically', () => {
+    const rows = [
+      row({ ident: 'AL-106', sessions: 2 }),
+      row({ ident: 'AL-67', sessions: 1 }),
+      row({ ident: 'AL-10', sessions: 7 }),
+      row({ ident: 'AL-2', sessions: 3 }),
+      row({ ident: 'AG-9', sessions: 0 }),
+    ]
+    expect(ticketSort(rows.slice(), 'sessions', 'desc').map((r) => r.ident)).toEqual([
+      'AL-10',
+      'AL-2',
+      'AL-106',
+      'AL-67',
+      'AG-9',
+    ])
+    expect(ticketSort(rows.slice(), 'key', 'asc').map((r) => r.ident)).toEqual([
+      'AG-9',
+      'AL-2',
+      'AL-10',
+      'AL-67',
+      'AL-106',
+    ])
+    expect(ticketSort(rows.slice(), 'key', 'desc').map((r) => r.ident)).toEqual([
+      'AL-106',
+      'AL-67',
+      'AL-10',
+      'AL-2',
+      'AG-9',
+    ])
   })
 })
 
@@ -407,6 +459,29 @@ describe('ticketFilterKeepingAncestors', () => {
     const a = row({ id: 'jira:A', ident: 'A', parentId: 'jira:B' })
     const b = row({ id: 'jira:B', ident: 'B', parentId: 'jira:A' })
     expect(ticketFilterKeepingAncestors([a, b], 'A').length).toBe(2)
+  })
+
+  it('filters by status and issue type while keeping ancestor chains intact', () => {
+    const rowsWithMeta = [
+      epic({ status: 'open', issueType: 'Epic' }),
+      story('AL-111', { status: 'done', issueType: 'Story' }),
+      sub('AL-126', 'AL-111', { status: 'in_progress', issueType: 'Sub-task' }),
+      story('AL-107', { status: 'wont_do', issueType: 'Bug' }),
+    ]
+    // Active filter keeps open/in_progress items and the Done story AL-111 ONLY because AL-126 is under it.
+    expect(ticketFilterKeepingAncestors(rowsWithMeta, { status: 'active' }).map((r) => r.ident)).toEqual([
+      'AL-106',
+      'AL-111',
+      'AL-126',
+    ])
+    expect(ticketFilterKeepingAncestors(rowsWithMeta, { status: 'wont_do' }).map((r) => r.ident)).toEqual([
+      'AL-106',
+      'AL-107',
+    ])
+    expect(ticketFilterKeepingAncestors(rowsWithMeta, { itypes: ['bug'] }).map((r) => r.ident)).toEqual([
+      'AL-106',
+      'AL-107',
+    ])
   })
 })
 

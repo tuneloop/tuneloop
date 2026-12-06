@@ -46,6 +46,7 @@ import {
   type SessionQuery,
 } from '@/lib/api'
 import { ImportSessions } from '@/components/ImportSessions'
+import { usd } from '@/components/charts'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
@@ -363,12 +364,18 @@ export function Sessions() {
           <div className="text-sm text-muted-fg">Loading…</div>
         )
       ) : (
-        <SessionTable rows={rows} me={me?.user.email ?? null} onOpen={openSession} />
+        <SessionTable
+          rows={rows}
+          me={me?.user.email ?? null}
+          artifactFiltered={Boolean(filters.artifact)}
+          onOpen={openSession}
+        />
       )}
       {rows && filters.artifact && hidden && hidden.sessions > 0 && !cursor ? (
         <p className="text-[13px] text-muted-fg">
-          And {hidden.sessions} other {hidden.sessions === 1 ? 'session' : 'sessions'} you can&apos;t open, which spent
-          ${hidden.costUsd.toFixed(2)} on {filters.artifactLabel || 'it'}.
+          {hidden.costUsd > 0
+            ? `And ${hidden.sessions} other ${hidden.sessions === 1 ? 'session' : 'sessions'} you can't open, which spent ${usd(hidden.costUsd)} on ${filters.artifactLabel || 'it'}.`
+            : `And ${hidden.sessions} other linked ${hidden.sessions === 1 ? 'session' : 'sessions'} you can't open.`}
         </p>
       ) : null}
       {rows && cursor ? (
@@ -392,10 +399,12 @@ export function Sessions() {
 function SessionTable({
   rows,
   me,
+  artifactFiltered,
   onOpen,
 }: {
   rows: SessionListItem[]
   me: string | null
+  artifactFiltered: boolean
   onOpen: (id: string) => void
 }) {
   if (!rows.length) return <p className="py-6 text-center text-sm italic text-muted-fg">No sessions match.</p>
@@ -408,27 +417,51 @@ function SessionTable({
           <th className={cn(th, 'text-left')}>Session</th>
           <th className={cn(th, 'text-left')}>Owner</th>
           <th className={cn(th, 'text-left')}>Date</th>
-          <th className={cn(th, 'text-right')}>Cost</th>
+          <th className={cn(th, 'text-right')}>{artifactFiltered ? 'Attributed / Total' : 'Cost'}</th>
         </tr>
       </thead>
       <tbody>
-        {rows.map((s) => (
-          <tr key={s.id} className="cursor-pointer hover:bg-muted" onClick={() => onOpen(s.id)}>
-            <td className={td}>
-              <span className="flex max-w-[460px] items-center gap-2">
-                <span className="truncate" title={s.firstPrompt ?? s.title ?? ''}>
-                  {clipLine(s.title, 200) || <span className="italic text-muted-fg">(untitled)</span>}
+        {rows.map((s) => {
+          const total = s.costUsd ?? 0
+          const showSplit = artifactFiltered && s.artifactCostUsd !== undefined
+          return (
+            <tr key={s.id} className="cursor-pointer hover:bg-muted" onClick={() => onOpen(s.id)}>
+              <td className={td}>
+                <span className="flex max-w-[460px] items-center gap-2">
+                  <span className="truncate" title={s.firstPrompt ?? s.title ?? ''}>
+                    {clipLine(s.title, 200) || <span className="italic text-muted-fg">(untitled)</span>}
+                  </span>
+                  {s.synthetic ? <Badge title="Not developer work, as its client declared">{s.synthetic}</Badge> : null}
                 </span>
-                {s.synthetic ? <Badge title="Not developer work, as its client declared">{s.synthetic}</Badge> : null}
-              </span>
-            </td>
-            <td className={td} title={s.owner?.email ?? ''}>
-              {!s.owner ? '—' : s.owner.email === me ? '(you)' : s.owner.name || s.owner.email}
-            </td>
-            <td className={cn(td, 'font-mono text-[12px]')}>{s.startedAt ? s.startedAt.slice(0, 10) : '—'}</td>
-            <td className={cn(td, 'text-right font-mono text-[12px]')}>${(s.costUsd ?? 0).toFixed(2)}</td>
-          </tr>
-        ))}
+              </td>
+              <td className={td} title={s.owner?.email ?? ''}>
+                {!s.owner ? '—' : s.owner.email === me ? '(you)' : s.owner.name || s.owner.email}
+              </td>
+              <td className={cn(td, 'font-mono text-[12px]')}>{s.startedAt ? s.startedAt.slice(0, 10) : '—'}</td>
+              <td className={cn(td, 'text-right font-mono text-[12px]')}>
+                {showSplit ? (
+                  s.artifactCostUsd != null ? (
+                    <>
+                      <span className="font-semibold">{usd(s.artifactCostUsd)}</span>
+                      {Math.abs(total - s.artifactCostUsd) >= 0.005 ? (
+                        <span className="ml-1.5 font-sans text-[11.5px] text-muted-fg">of {usd(total)}</span>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      <span className="font-sans italic text-muted-fg">No spend</span>
+                      {total > 0 ? (
+                        <span className="ml-1.5 font-sans text-[11.5px] text-muted-fg">· {usd(total)} total</span>
+                      ) : null}
+                    </>
+                  )
+                ) : (
+                  usd(total)
+                )}
+              </td>
+            </tr>
+          )
+        })}
       </tbody>
     </table>
   )

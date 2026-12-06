@@ -16,7 +16,15 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { artifactList, costPerArtifact, githubConnection, resolveMetricScope, type DB } from '@tuneloop/cp-store'
+import {
+  analysisSetups,
+  artifactListWithTotals,
+  costPerArtifact,
+  githubConnection,
+  resolveMetricScope,
+  type DB,
+} from '@tuneloop/cp-store'
+import { jiraConnection } from '@tuneloop/cp-store/jira'
 import { policyViewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 
@@ -31,6 +39,8 @@ const querySchema = z
     to: z.string().datetime({ offset: true }).optional(),
     /** A team id, or `none` for No team. Owners and admins only; anyone else's scope is their own. */
     team: z.string().min(1).max(64).optional(),
+    /** `1`: include open/active items with session activity or creation in `[from, to)` alongside completed items. */
+    include_active: z.enum(['0', '1']).optional(),
   })
   .transform((q, ctx) => {
     if (q.from && q.to && !(new Date(q.from) < new Date(q.to))) {
@@ -42,6 +52,7 @@ const querySchema = z
       from: q.from ? new Date(q.from) : undefined,
       to: q.to ? new Date(q.to) : undefined,
       team: q.team,
+      includeActive: q.include_active === '1',
     }
   })
 
@@ -55,15 +66,26 @@ export function registerArtifactRoutes(app: FastifyInstance, deps: ArtifactDeps)
     if (!query) return
     const viewer = policyViewerOf(request)
     const scope = scopeOf(request, query.team)
-    const artifacts = await artifactList(deps.db, viewer.orgId, query.kind, {
-      from: query.from,
-      to: query.to,
+    const [res, github, hasRepoRow, jira, analysis] = await Promise.all([
+      artifactListWithTotals(deps.db, viewer.orgId, query.kind, {
+        from: query.from,
+        to: query.to,
+        scope,
+        includeActive: query.includeActive,
+      }),
+      githubConnection(deps.db, viewer.orgId),
+      deps.db.get('SELECT 1 FROM github_repos WHERE org_id = $1 LIMIT 1', [viewer.orgId]),
+      jiraConnection(deps.db, viewer.orgId),
+      analysisSetups(deps.db, viewer.orgId),
+    ])
+    return reply.send({
+      artifacts: res.artifacts,
+      totals: res.totals,
+      githubConnected: Boolean(github?.installed || hasRepoRow),
+      jiraConnected: jira != null,
+      llmSessionsEnabled: analysis.sessions != null,
       scope,
     })
-    // Without the App installed there are no PR records, and every PR is in a repo it doesn't reach, so the PRs view
-    // is empty: the page says why.
-    const github = await githubConnection(deps.db, viewer.orgId)
-    return reply.send({ artifacts, githubConnected: github?.installed ?? false, scope })
   })
 
   app.get('/api/artifacts/summary', async (request, reply) => {

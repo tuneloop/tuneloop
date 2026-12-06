@@ -487,6 +487,11 @@ from `artifactList` and `costPerArtifact`.
   - drill-in over the subtree.
 - **The tab lists the last 14 days by default** (merged or closed in them);
   **All** lists open ones too.
+  - **Revised 2026-12-05 (AL-330, [artifacts-ux.md](artifacts-ux.md)):** the
+    tab defaults to `30d` with `include_active=1` and an explicit `Status`
+    filter, listing open/active items with session activity in the window
+    alongside completed ones, reconciles `{n} →` drill-ins via `linked=1` and
+    per-session `artifactCostUsd`, and switches PR size pills to `XS`–`XL`.
 - **The headline numbers, for the chosen window** (taken off the tab on
   2026-12-01, for a metrics view of their own; the query and route stay):
   - cost per merged PR (`costPerArtifact('pr')`): the merged PRs with a

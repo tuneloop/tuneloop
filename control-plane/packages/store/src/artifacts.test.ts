@@ -25,6 +25,7 @@ import { gzipSync } from 'node:zlib'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   artifactList,
+  artifactListWithTotals,
   costCurves,
   costPerArtifact,
   ORG_SCOPE,
@@ -92,13 +93,13 @@ async function world() {
     async session(
       id: string,
       costs: number[],
-      opts: { user?: string; ts?: string; estimated?: boolean } = {},
+      opts: { user?: string; ts?: string; estimated?: boolean; synthetic?: string } = {},
     ): Promise<void> {
       const ts = opts.ts ?? JUN
       await t.db.run(
         `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
-                               started_at, ended_at, cost_usd, cost_source, content_hash)
-         VALUES ($1, $2, 'claude-code', $3, $4, $4, $4, $4, $5, $6, 'h')`,
+                               started_at, ended_at, cost_usd, cost_source, content_hash, synthetic)
+         VALUES ($1, $2, 'claude-code', $3, $4, $4, $4, $4, $5, $6, 'h', $7)`,
         [
           org,
           id,
@@ -106,6 +107,7 @@ async function world() {
           ts,
           costs.reduce((a, b) => a + b, 0),
           opts.estimated ? 'import' : 'gateway',
+          opts.synthetic ?? null,
         ],
       )
       await t.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, $3)`, [
@@ -1779,5 +1781,116 @@ describe('time to ship', () => {
     ])
     const page = await shippedItems(t.db, w.org, 'pr', { limit: 2 })
     expect([page.rows.length, page.totalRows]).toEqual([2, 3])
+  })
+})
+
+describe('AL-330: active windowing, synthetic session exclusion, linkedSessions, and deduplicated totals', () => {
+  it('excludes synthetic sessions from link counts, linkedSessions, and artifact visibility', async () => {
+    const w = await world()
+    await w.session('s:real', [4])
+    await w.session('s:syn', [10], { synthetic: 'replay' })
+    const pr1 = await w.pr(1)
+    const prSynOnly = await w.pr(2)
+    await w.link('s:real', pr1, 'created')
+    await w.block('s:real', 0, pr1)
+    await w.link('s:syn', pr1, 'created')
+    await w.block('s:syn', 0, pr1)
+    await w.link('s:syn', prSynOnly, 'created')
+    await w.block('s:syn', 0, prSynOnly)
+
+    const rows = await artifactList(t.db, w.org, 'pr')
+    expect(rows.map((r) => r.id)).toEqual([pr1])
+    expect(rows[0]).toMatchObject({ sessions: 1, linkedSessions: 1, costUsd: 4 })
+  })
+
+  it('tracks subtree linkedSessions alongside charged sessions on tickets', async () => {
+    const w = await world()
+    await w.session('s:1', [5])
+    await w.session('s:2', [3])
+    await w.ticket('EP-1', { itype: 'Epic' })
+    await w.ticket('ST-1', { parent: 'EP-1', itype: 'Story' })
+    await w.ticket('NAMED-1', { parent: 'EP-1', itype: 'Task' })
+    await w.charge('s:1', 0, 'ST-1')
+    await w.sight('s:2', 'NAMED-1')
+
+    const rows = await artifactList(t.db, w.org, 'ticket')
+    expect(rows.find((r) => r.ident === 'NAMED-1')).toMatchObject({
+      costMeasured: false,
+      sessions: 0,
+      linkedSessions: 1,
+    })
+    expect(rows.find((r) => r.ident === 'EP-1')).toMatchObject({
+      costMeasured: true,
+      sessions: 1,
+      linkedSessions: 2,
+    })
+  })
+
+  it('includes active open items, keeps open parent epics, drops stale open items, and deduplicates totals', async () => {
+    const w = await world()
+    const ua = await w.user('a')
+    const ub = await w.user('b')
+    await w.session('s:apr', [8], { user: ua, ts: '2026-04-02T00:00:00Z' })
+    await w.session('s:jun_a', [10, 6], { user: ua, ts: '2026-06-10T00:00:00Z' })
+    await w.session('s:jun_b', [12, 5], { user: ub, ts: '2026-06-12T00:00:00Z' })
+
+    const prMerged = await w.pr(1, { createdAt: '2026-05-20T00:00:00Z', completedAt: '2026-06-05T00:00:00Z' })
+    const prOpenActive = await w.pr(2, { createdAt: '2026-05-01T00:00:00Z', completedAt: null })
+    const prOpenStale = await w.pr(3, { createdAt: '2026-04-01T00:00:00Z', completedAt: null })
+
+    await w.link('s:jun_a', prMerged, 'created')
+    await w.block('s:jun_a', 0, prMerged)
+    await w.link('s:jun_a', prOpenActive, 'created')
+    await w.block('s:jun_a', 1, prOpenActive)
+    await w.link('s:apr', prOpenStale, 'created')
+    await w.block('s:apr', 0, prOpenStale)
+
+    const prRes = await artifactListWithTotals(t.db, w.org, 'pr', {
+      from: '2026-06-01T00:00:00Z',
+      to: '2026-06-30T00:00:00Z',
+      includeActive: true,
+    })
+    expect(prRes.artifacts.map((r) => r.id).sort()).toEqual([prMerged, prOpenActive].sort())
+    expect(prRes.totals).toEqual({ costUsd: 16, shareUsd: null })
+
+    await w.ticket('EP-OPEN', {
+      itype: 'Epic',
+      status: 'open',
+      createdAt: '2026-04-01T00:00:00Z',
+      completedAt: null,
+    })
+    await w.ticket('ST-DONE', {
+      parent: 'EP-OPEN',
+      itype: 'Story',
+      status: 'done',
+      createdAt: '2026-05-25T00:00:00Z',
+      completedAt: '2026-06-08T00:00:00Z',
+    })
+    await w.ticket('ST-WIP', {
+      parent: 'EP-OPEN',
+      itype: 'Story',
+      status: 'in_progress',
+      createdAt: '2026-05-15T00:00:00Z',
+      completedAt: null,
+    })
+    await w.ticket('ST-STALE', {
+      itype: 'Story',
+      status: 'open',
+      createdAt: '2026-04-01T00:00:00Z',
+      completedAt: null,
+    })
+    await w.charge('s:jun_b', 0, 'ST-DONE')
+    await w.charge('s:jun_b', 1, 'ST-WIP')
+    await w.sight('s:apr', 'ST-STALE')
+
+    const tixRes = await artifactListWithTotals(t.db, w.org, 'ticket', {
+      from: '2026-06-01T00:00:00Z',
+      to: '2026-06-30T00:00:00Z',
+      includeActive: true,
+      scope: mine(ub),
+    })
+    expect(tixRes.artifacts.map((r) => r.ident).sort()).toEqual(['EP-OPEN', 'ST-DONE', 'ST-WIP'])
+    // Totals must NOT double-count EP-OPEN ($17) + ST-DONE ($12) + ST-WIP ($5).
+    expect(tixRes.totals).toEqual({ costUsd: 17, shareUsd: 17 })
   })
 })

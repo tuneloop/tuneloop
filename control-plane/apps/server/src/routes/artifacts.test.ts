@@ -223,7 +223,10 @@ describe('without the GitHub App', () => {
     const none = await signup(h.app, { email: 'owner@no-github.test', orgName: 'No GitHub Co' })
     expect((await get(none, '/api/artifacts?kind=pr')).body).toEqual({
       artifacts: [],
+      totals: { costUsd: 0, shareUsd: null },
       githubConnected: false,
+      jiraConnected: false,
+      llmSessionsEnabled: false,
       scope: { team: null, userId: null },
     })
     await h.db.run(
@@ -279,6 +282,37 @@ describe('Sessions →', () => {
     expect(await drill(owner, 'artifact_id=jira:AL-0')).toEqual([])
     expect(await drill(owner, 'artifact_id=jira:AL-0&artifact_subtree=1')).toEqual(['s:x', 's:y'])
     expect(await drill(y, 'artifact_id=jira:AL-0&artifact_subtree=1')).toEqual(['s:y'])
+  })
+
+  it('reports per-session artifactCostUsd and includes link-only sessions with artifact_linked=1', async () => {
+    // s:owner links to pr:o/r:1 as reviewer without any charged block on it.
+    await h.db.run(
+      `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, producer)
+       VALUES ($1, 's:owner', 'pr:o/r:1', 'reviewed', 'explicit', 'outcomes-git')`,
+      [owner.orgId],
+    )
+    try {
+      const res = await get(owner, '/api/sessions?artifact_id=pr:o/r:1&artifact_linked=1')
+      const byId = Object.fromEntries(
+        res.body.sessions.map((s: { id: string; costUsd: number; artifactCostUsd: number | null }) => [
+          s.id,
+          [s.costUsd, s.artifactCostUsd],
+        ]),
+      )
+      expect(byId).toEqual({
+        's:x': [30, 30],
+        's:y': [20, 20],
+        's:owner': [7, null],
+      })
+      // Member x cannot open s:y or s:owner, so hidden counts both when artifact_linked=1.
+      const xRes = await get(x, '/api/sessions?artifact_id=pr:o/r:1&artifact_linked=1')
+      expect(xRes.body.hidden).toEqual({ sessions: 2, costUsd: 20 })
+    } finally {
+      await h.db.run(
+        `DELETE FROM session_artifacts WHERE org_id = $1 AND session_id = 's:owner' AND artifact_id = 'pr:o/r:1'`,
+        [owner.orgId],
+      )
+    }
   })
 })
 
