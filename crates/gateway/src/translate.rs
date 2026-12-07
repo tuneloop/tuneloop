@@ -19,6 +19,7 @@ use http::StatusCode;
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
+use tuneloop_core::config::Wire;
 use tuneloop_core::eventstream::{transcode, EventStreamDecoder};
 use tuneloop_core::fold;
 use tuneloop_core::translate::Encoder;
@@ -129,31 +130,48 @@ impl TranslatedBody {
             }
         }
 
+        let client_wire = self
+            .state
+            .as_ref()
+            .map_or(Wire::AnthropicMessages, |s| s.in_flight.wire);
         let (status, body, error_kind) = match self.encoder.failure() {
-            Some(failure) => (
-                StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY),
-                error_body(failure.kind, &failure.message),
-                None,
-            ),
-            None => match fold::anthropic_message(&sse) {
-                Some(message) => (
-                    StatusCode::from_u16(self.state.as_ref().map_or(200, |s| s.status))
-                        .unwrap_or(StatusCode::OK),
-                    Bytes::from(serde_json::to_vec(&message).unwrap_or_default()),
-                    None,
-                ),
-                // The encoder answered and the fold could not read it. Only a
-                // bug between the two gets here, so it is named rather than
-                // dressed up as the upstream's failure.
-                None => (
-                    StatusCode::BAD_GATEWAY,
-                    error_body(
-                        "api_error",
-                        "the upstream's answer could not be assembled into a message",
+            Some(failure) => {
+                let status =
+                    StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                let body = if client_wire == Wire::GeminiGenerateContent {
+                    gemini_error_body(status.as_u16(), &failure.message)
+                } else {
+                    error_body(failure.kind, &failure.message)
+                };
+                (status, body, None)
+            }
+            None => {
+                let folded = if client_wire == Wire::GeminiGenerateContent {
+                    fold::gemini_response(&sse)
+                } else {
+                    fold::anthropic_message(&sse)
+                };
+                match folded {
+                    Some(message) => (
+                        StatusCode::from_u16(self.state.as_ref().map_or(200, |s| s.status))
+                            .unwrap_or(StatusCode::OK),
+                        Bytes::from(serde_json::to_vec(&message).unwrap_or_default()),
+                        None,
                     ),
-                    Some("unfoldable_stream"),
-                ),
-            },
+                    // The encoder answered and the fold could not read it. Only a
+                    // bug between the two gets here, so it is named rather than
+                    // dressed up as the upstream's failure.
+                    None => {
+                        let msg = "the upstream's answer could not be assembled into a message";
+                        let body = if client_wire == Wire::GeminiGenerateContent {
+                            gemini_error_body(StatusCode::BAD_GATEWAY.as_u16(), msg)
+                        } else {
+                            error_body("api_error", msg)
+                        };
+                        (StatusCode::BAD_GATEWAY, body, Some("unfoldable_stream"))
+                    }
+                }
+            }
         };
         if let Some(state) = self.state.as_mut() {
             state.status = status.as_u16();
@@ -241,6 +259,29 @@ fn error_body(kind: &str, message: &str) -> Bytes {
         serde_json::to_vec(&serde_json::json!({
             "type": "error",
             "error": {"type": kind, "message": message},
+        }))
+        .unwrap_or_default(),
+    )
+}
+
+fn gemini_error_body(code: u16, message: &str) -> Bytes {
+    let status = match code {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        501 => "UNIMPLEMENTED",
+        503 | 529 => "UNAVAILABLE",
+        _ => "INTERNAL",
+    };
+    Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "error": {
+                "code": code,
+                "message": message,
+                "status": status,
+            }
         }))
         .unwrap_or_default(),
     )

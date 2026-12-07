@@ -558,6 +558,7 @@ fn land_rerun(
 fn carries_a_decision(captured: &Captured) -> bool {
     !captured.in_flight.unmatched_route
         && !captured.in_flight.path.ends_with("/count_tokens")
+        && !captured.in_flight.path.ends_with(":countTokens")
         && (200..300).contains(&captured.status)
 }
 

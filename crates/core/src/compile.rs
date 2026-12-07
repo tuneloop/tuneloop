@@ -1238,7 +1238,7 @@ fn parse_wires(value: &Value) -> Result<Vec<crate::config::Wire>, String> {
         .iter()
         .enumerate()
         .all(|(i, wire)| !list[..i].contains(wire));
-    if list.is_empty() || !distinct {
+    if list.is_empty() || !distinct || list.contains(&crate::config::Wire::GeminiGenerateContent) {
         return Err(problem.to_string());
     }
     Ok(list)
@@ -2566,5 +2566,36 @@ providers:
         let provider = &compiled.document["providers"][0];
         assert_eq!(provider["auth_header"], json!("ocp-apim-subscription-key"));
         assert!(provider.get("bearer_auth").is_none());
+    }
+
+    #[test]
+    fn gemini_type_serves_native_genai_via_other_wires_and_keeps_chat_for_others() {
+        let out = compiled(&format!(
+            "providers:\n  - id: gemini\n    type: gemini\n    credential: {KEY}\n    models: [gemini-4-carbon]\n"
+        ));
+        let r = registry(&out);
+
+        let agy = r
+            .resolve(
+                "gemini/gemini-4-carbon",
+                crate::config::Wire::GeminiGenerateContent,
+            )
+            .expect("native gemini wire resolves");
+        assert_eq!(agy.wire, crate::config::Wire::GeminiGenerateContent);
+        assert_eq!(agy.translate, None);
+        assert_eq!(agy.base_url, "https://generativelanguage.googleapis.com");
+
+        let claude = r
+            .resolve(
+                "gemini/gemini-4-carbon",
+                crate::config::Wire::AnthropicMessages,
+            )
+            .expect("anthropic caller resolves via chat completions");
+        assert_eq!(claude.wire, crate::config::Wire::OpenaiChatCompletions);
+        assert!(claude.translate.is_some());
+        assert_eq!(
+            claude.base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
     }
 }

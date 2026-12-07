@@ -41,7 +41,7 @@ pub fn reply(turn: &Turn) -> Result<Option<Reply>, RebuildError> {
     // Messages and Responses: the formats the gateway takes requests in.
     let client = turn
         .client()
-        .filter(|wire| *wire != Wire::OpenaiChatCompletions)
+        .filter(|wire| matches!(wire, Wire::AnthropicMessages | Wire::OpenaiResponses))
         .ok_or_else(unsupported)?;
     if !matches!(turn.transport.as_str(), "http" | "bedrock") {
         return Err(unsupported());

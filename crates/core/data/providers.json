@@ -854,6 +854,12 @@
     },
     "gemini": {
       "wire": "openai_chat_completions",
+      "other_wires": [
+        {
+          "wire": "gemini_generate_content",
+          "base_url": "https://generativelanguage.googleapis.com"
+        }
+      ],
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
       "strip_path_prefix": "/v1",
       "billing": "metered",

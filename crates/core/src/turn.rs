@@ -498,7 +498,9 @@ pub fn read_of<'a>(
         Wire::OpenaiResponses => read_responses(header, value),
         // Nothing we serve sends one, and guessing at a shape we have never
         // captured would be a decision made on no evidence.
-        Wire::OpenaiChatCompletions => TurnRead::plain(Turn::Indeterminate),
+        Wire::OpenaiChatCompletions | Wire::GeminiGenerateContent => {
+            TurnRead::plain(Turn::Indeterminate)
+        }
     }
 }
 

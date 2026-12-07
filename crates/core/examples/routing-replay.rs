@@ -531,6 +531,7 @@ fn parse_wire(name: &str) -> Option<Wire> {
         "anthropic_messages" => Some(Wire::AnthropicMessages),
         "openai_responses" => Some(Wire::OpenaiResponses),
         "openai_chat_completions" => Some(Wire::OpenaiChatCompletions),
+        "gemini_generate_content" => Some(Wire::GeminiGenerateContent),
         _ => None,
     }
 }

@@ -1223,12 +1223,15 @@ mod tests {
                 "{id}"
             );
         }
-        // Only Moonshot, DeepSeek and z.ai have a second address, so no other
-        // type names one.
+        // Only Moonshot, DeepSeek, z.ai and Gemini have a second address, so
+        // no other type names one.
         for ty in ProviderType::ALL.into_iter().filter(|ty| {
             !matches!(
                 ty,
-                ProviderType::Moonshot | ProviderType::DeepSeek | ProviderType::Zai
+                ProviderType::Moonshot
+                    | ProviderType::DeepSeek
+                    | ProviderType::Zai
+                    | ProviderType::Gemini
             )
         }) {
             let spec = ty.spec();

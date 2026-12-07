@@ -277,6 +277,7 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "x-api-key",
+    "x-goog-api-key",
     "api-key",
     "cookie",
     "set-cookie",
@@ -679,6 +680,7 @@ impl Shape {
             Wire::AnthropicMessages => Shape::from_anthropic_request(body),
             Wire::OpenaiResponses => crate::openai::shape_from_responses(body),
             Wire::OpenaiChatCompletions => crate::openai::shape_from_chat(body),
+            Wire::GeminiGenerateContent => crate::gemini::shape_from_gemini(body),
         }
     }
 

@@ -92,6 +92,112 @@ pub fn anthropic_message(sse: &[u8]) -> Option<Value> {
     Some(Value::Object(message))
 }
 
+/// The `GenerateContentResponse` a Gemini `:streamGenerateContent` SSE stream
+/// describes.
+pub fn gemini_response(sse: &[u8]) -> Option<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    let mut finish_reason: Option<String> = None;
+    let mut usage_metadata: Option<Value> = None;
+    let mut model_version: Option<String> = None;
+    let mut response_id: Option<String> = None;
+    let mut saw_chunk = false;
+
+    for line in sse.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(payload) = line.strip_prefix(b"data:") else {
+            continue;
+        };
+        let payload = trim_ascii_bytes(payload);
+        if payload.is_empty() || payload == b"[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_slice(payload).ok()?;
+        if chunk.get("error").is_some() {
+            return None;
+        }
+        saw_chunk = true;
+        if let Some(id) = chunk.get("responseId").and_then(Value::as_str) {
+            response_id = Some(id.to_string());
+        }
+        if let Some(mv) = chunk.get("modelVersion").and_then(Value::as_str) {
+            model_version = Some(mv.to_string());
+        }
+        if let Some(u) = chunk.get("usageMetadata") {
+            usage_metadata = Some(u.clone());
+        }
+        if let Some(cand) = chunk
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        {
+            if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+                finish_reason = Some(fr.to_string());
+            }
+            if let Some(chunk_parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in chunk_parts {
+                    append_gemini_part(&mut parts, part);
+                }
+            }
+        }
+    }
+
+    if !saw_chunk || finish_reason.is_none() {
+        return None;
+    }
+
+    let mut cand = Map::new();
+    let mut content = Map::new();
+    content.insert("role".into(), Value::String("model".into()));
+    content.insert("parts".into(), Value::Array(parts));
+    cand.insert("content".into(), Value::Object(content));
+    cand.insert("index".into(), Value::from(0));
+    if let Some(fr) = finish_reason {
+        cand.insert("finishReason".into(), Value::String(fr));
+    }
+
+    let mut out = Map::new();
+    out.insert("candidates".into(), Value::Array(vec![Value::Object(cand)]));
+    if let Some(usage) = usage_metadata {
+        out.insert("usageMetadata".into(), usage);
+    }
+    if let Some(mv) = model_version {
+        out.insert("modelVersion".into(), Value::String(mv));
+    }
+    if let Some(id) = response_id {
+        out.insert("responseId".into(), Value::String(id));
+    }
+    Some(Value::Object(out))
+}
+
+fn append_gemini_part(parts: &mut Vec<Value>, incoming: &Value) {
+    let is_thought = incoming.get("thought").and_then(Value::as_bool) == Some(true);
+    let incoming_text = incoming.get("text").and_then(Value::as_str);
+    let has_call = incoming.get("functionCall").is_some();
+
+    if !has_call {
+        if let Some(more) = incoming_text {
+            if let Some(Value::Object(last)) = parts.last_mut() {
+                let last_thought = last.get("thought").and_then(Value::as_bool) == Some(true);
+                let last_has_call = last.get("functionCall").is_some();
+                if !last_has_call && last_thought == is_thought && last.contains_key("text") {
+                    if let Some(Value::String(existing)) = last.get_mut("text") {
+                        existing.push_str(more);
+                    }
+                    if let Some(sig) = incoming.get("thoughtSignature") {
+                        last.insert("thoughtSignature".into(), sig.clone());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    parts.push(incoming.clone());
+}
+
 /// One content block, and the argument fragments it has been sent so far.
 struct Block {
     block: Map<String, Value>,
@@ -352,5 +458,33 @@ data: {\"type\":\"message_stop\"}\n\n";
         let text = String::from_utf8(sse).unwrap();
         let cut = &text[..text.rfind("event: error").unwrap()];
         assert_eq!(anthropic_message(cut.as_bytes()), None);
+    }
+
+    #[test]
+    fn gemini_sse_folds_thoughts_text_tool_calls_and_usage_into_one_response() {
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Plan \"},{\"thought\":true,\"text\":\"first.\",\"thoughtSignature\":\"sig_1\"}]}}],\"modelVersion\":\"claude-opus-5-5\",\"responseId\":\"resp_1\"}\r\n\r\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Let me \"},{\"text\":\"read it.\"}]}}]}\r\n\r\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"c1\",\"name\":\"read_file\",\"args\":{\"Path\":\"/a\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"cachedContentTokenCount\":80,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":25,\"totalTokenCount\":160}}\r\n\r\n"
+        );
+        let folded = gemini_response(sse.as_bytes()).expect("gemini stream folds");
+        assert_eq!(folded["responseId"], json!("resp_1"));
+        assert_eq!(folded["modelVersion"], json!("claude-opus-5-5"));
+        assert_eq!(folded["candidates"][0]["finishReason"], json!("STOP"));
+        assert_eq!(
+            folded["candidates"][0]["content"]["parts"],
+            json!([
+                {"thought": true, "text": "Plan first.", "thoughtSignature": "sig_1"},
+                {"text": "Let me read it."},
+                {"functionCall": {"id": "c1", "name": "read_file", "args": {"Path": "/a"}}}
+            ])
+        );
+        assert_eq!(folded["usageMetadata"]["promptTokenCount"], json!(120));
+        assert_eq!(folded["usageMetadata"]["thoughtsTokenCount"], json!(25));
+        assert_eq!(gemini_response(b""), None);
+        assert_eq!(
+            gemini_response(b"data: {\"error\":{\"code\":502,\"message\":\"boom\"}}\r\n\r\n"),
+            None
+        );
     }
 }

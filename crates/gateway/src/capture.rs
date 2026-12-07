@@ -932,6 +932,8 @@ fn summarize(in_flight: &InFlight, body: &[u8]) -> StreamSummary {
         (Wire::OpenaiChatCompletions, true) => openai::summarize_chat_sse(body),
         (Wire::OpenaiResponses, false) => openai::summarize_responses_json(body),
         (Wire::OpenaiChatCompletions, false) => openai::summarize_chat_json(body),
+        (Wire::GeminiGenerateContent, true) => tuneloop_core::gemini::summarize_gemini_sse(body),
+        (Wire::GeminiGenerateContent, false) => tuneloop_core::gemini::summarize_gemini_json(body),
         (Wire::AnthropicMessages, false) => {
             let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
             StreamSummary {
@@ -976,6 +978,11 @@ fn really_aborted(captured: &Captured, stop_reason: &Option<String>) -> bool {
 /// that will eventually not. Both assemblers leave these `None` — which is not
 /// a derivation and so cannot drift — and the single derivation lives at the
 /// one call site both shapes pass through.
+#[cfg(test)]
+pub(crate) fn build_record_for_test(captured: &Captured) -> CaptureRecord {
+    build_record(captured)
+}
+
 fn build_record(captured: &Captured) -> CaptureRecord {
     let mut record = assemble(captured);
     let in_flight = &captured.in_flight;

@@ -58,6 +58,7 @@ const NEVER_FORWARD: &[&str] = &[
     "accept-encoding",
     "authorization",
     "x-api-key",
+    "x-goog-api-key",
     "api-key",
     // Ours, and meaningless upstream.
     "x-tuneloop-key",
@@ -133,10 +134,18 @@ pub fn upstream_headers(
     }
 
     match plan {
-        CredentialPlan::Provider(credential) => {
-            apply_credential(&mut out, credential, wire != Wire::AnthropicMessages)
+        CredentialPlan::Provider(credential) => apply_credential(
+            &mut out,
+            credential,
+            match wire {
+                Wire::AnthropicMessages => WireAuth::AnthropicKey,
+                Wire::GeminiGenerateContent => WireAuth::GoogleKey,
+                Wire::OpenaiResponses | Wire::OpenaiChatCompletions => WireAuth::Bearer,
+            },
+        ),
+        CredentialPlan::ProviderBearer(credential) => {
+            apply_credential(&mut out, credential, WireAuth::Bearer)
         }
-        CredentialPlan::ProviderBearer(credential) => apply_credential(&mut out, credential, true),
         CredentialPlan::ProviderHeader(Credential::ApiKey(key), name) => {
             if let (Ok(name), Ok(mut value)) = (
                 HeaderName::from_bytes(name.as_bytes()),
@@ -295,16 +304,28 @@ fn connection_scoped_names(inbound: &HeaderMap) -> Vec<String> {
 /// AWS is deliberately absent: SigV4 derives `authorization` and the
 /// `x-amz-*` set from the finished request, so signing happens after the body
 /// is final rather than here.
-fn apply_credential(headers: &mut HeaderMap, credential: &Credential, bearer: bool) {
-    match credential {
-        Credential::ApiKey(key) if bearer => {
+#[derive(Clone, Copy)]
+enum WireAuth {
+    Bearer,
+    AnthropicKey,
+    GoogleKey,
+}
+
+fn apply_credential(headers: &mut HeaderMap, credential: &Credential, auth: WireAuth) {
+    match (credential, auth) {
+        (Credential::ApiKey(key), WireAuth::Bearer) => {
             if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 insert_secret(headers, "authorization", value);
             }
         }
-        Credential::ApiKey(key) => {
+        (Credential::ApiKey(key), WireAuth::AnthropicKey) => {
             if let Ok(value) = HeaderValue::from_str(key) {
                 insert_secret(headers, "x-api-key", value);
+            }
+        }
+        (Credential::ApiKey(key), WireAuth::GoogleKey) => {
+            if let Ok(value) = HeaderValue::from_str(key) {
+                insert_secret(headers, "x-goog-api-key", value);
             }
         }
         // Bedrock signs later; None has nothing to attach.

@@ -234,6 +234,16 @@ fn presented_key(parts: &Parts) -> Option<Presented> {
             dedicated_header: false,
         });
     }
+    if let Some(value) = parts
+        .headers
+        .get("x-goog-api-key")
+        .and_then(|v| v.to_str().ok())
+    {
+        return Some(Presented {
+            key: value.trim().to_string(),
+            dedicated_header: false,
+        });
+    }
     parts
         .headers
         .get(http::header::AUTHORIZATION)
@@ -538,6 +548,7 @@ mod tests {
         for (name, value) in [
             ("x-tuneloop-key", "tl_sk_one"),
             ("x-api-key", "tl_sk_one"),
+            ("x-goog-api-key", "tl_sk_one"),
             ("authorization", "Bearer tl_sk_one"),
         ] {
             let found = presented_key(&parts_with(&[(name, value)])).expect(name);
