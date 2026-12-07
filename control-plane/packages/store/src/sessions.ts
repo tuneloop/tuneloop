@@ -51,8 +51,15 @@ export interface SessionListItem {
   nToolCalls: number | null
   /** Every request in the session, side calls included, billed and notional together. */
   costUsd: number | null
+  /** `'gateway'` when rebuilt from live gateway captures; `'import'` when uploaded from local transcripts. */
+  costSource: 'gateway' | 'import'
   /** Attributed spend on `artifactId` when filtered by an artifact; null when link-only. */
   artifactCostUsd?: number | null
+  repo: string | null
+  branch: string | null
+  cwd: string | null
+  /** Whether a Benchmark study can replay this session (`RUNNABLE`). */
+  runnable: boolean
   owner: SessionOwner | null
   /** Why it isn't developer work, as its client declared (docs/synthetic-traffic.md); null when it is. */
   synthetic: string | null
@@ -63,9 +70,28 @@ export interface SessionSummary extends SessionListItem {
   tokens: TokenUsage
 }
 
+export type SessionSort = 'started' | 'cost' | 'tools'
+export type SessionSortDir = 'asc' | 'desc'
+
+export interface SessionListTotals {
+  count: number
+  costUsd: number
+  hasAnySessions: boolean
+  pendingCaptures: number
+}
+
+export interface SessionListFacets {
+  sources: string[]
+  repos: string[]
+  hasGateway: boolean
+  hasImported: boolean
+}
+
 export interface SessionListOptions {
   from?: Date
   to?: Date
+  /** Specific session ids to resolve (`ids=a,b,c`, e.g. for `/benchmarks?sessions=…`). */
+  ids?: string[]
   /** Only sessions run on this person's keys. */
   ownerId?: string
   /**
@@ -78,7 +104,13 @@ export interface SessionListOptions {
    * lead's team's (docs/metrics.md §2). Absent: no narrowing.
    */
   visibleTo?: SessionVisibility
-  /** A substring of the title or the first prompt, matched literally and without case. */
+  /** Filter by coding-agent harness (`claude-code`, `codex`, `opencode`, `pi`, `antigravity`). */
+  sources?: string[]
+  /** Filter by repository (`owner/repo`). */
+  repos?: string[]
+  /** Filter by capture source (`gateway` vs `import`). */
+  costSource?: 'gateway' | 'import'
+  /** A substring of the title, first prompt, or repo, matched literally and without case. */
   q?: string
   /** Only sessions a study can run (`RUNNABLE`), for the New study dialog to choose from. */
   runnable?: boolean
@@ -95,8 +127,11 @@ export interface SessionListOptions {
   artifactSubtree?: boolean
   /** With `artifactId`: include sessions linked via `session_artifacts` even when no block was charged. */
   artifactLinked?: boolean
+  sort?: SessionSort
+  dir?: SessionSortDir
   limit?: number
-  /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
+  offset?: number
+  /** Keyset cursor: the `startedAt` and `id` of the last row already seen (used when `sort` is `'started'`). */
   before?: { startedAt: Date; id: string }
 }
 
@@ -128,11 +163,6 @@ export function sessionTitle(alias: string): string {
                      WHERE st.org_id = ${alias}.org_id AND st.session_id = ${alias}.session_id), ${alias}.first_prompt)`
 }
 
-const COLUMNS = `s.session_id AS id, ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
-                 s.started_at AS "startedAt", s.ended_at AS "endedAt",
-                 s.source, s.models, s.n_tool_calls AS "nToolCalls", s.cost_usd AS "costUsd",
-                 u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail", s.synthetic`
-
 /** Only sessions the rebuild has written a document for. */
 export const REBUILT = `EXISTS (SELECT 1 FROM session_blobs b WHERE b.org_id = s.org_id AND b.session_id = s.session_id)`
 
@@ -142,6 +172,12 @@ export const REBUILT = `EXISTS (SELECT 1 FROM session_blobs b WHERE b.org_id = s
  * picks from, anywhere in time.
  */
 const RUNNABLE = `s.synthetic IS NULL AND s.source = ANY('{${HARNESSES.join(',')}}'::text[])`
+
+const COLUMNS = `s.session_id AS id, ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
+                 s.started_at AS "startedAt", s.ended_at AS "endedAt",
+                 s.source, s.models, s.n_tool_calls AS "nToolCalls", s.cost_usd AS "costUsd",
+                 s.cost_source AS "costSource", s.repo, s.branch, s.cwd, (${RUNNABLE}) AS runnable,
+                 u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail", s.synthetic`
 
 interface ListRow {
   id: string
@@ -153,6 +189,11 @@ interface ListRow {
   models: string[] | null
   nToolCalls: number | null
   costUsd: number | null
+  costSource: string | null
+  repo: string | null
+  branch: string | null
+  cwd: string | null
+  runnable: boolean
   ownerId: string | null
   ownerName: string | null
   ownerEmail: string | null
@@ -170,6 +211,11 @@ function item(row: ListRow): SessionListItem {
     models: row.models ?? [],
     nToolCalls: row.nToolCalls == null ? null : Number(row.nToolCalls),
     costUsd: row.costUsd == null ? null : Number(row.costUsd),
+    costSource: row.costSource === 'import' ? 'import' : 'gateway',
+    repo: row.repo ?? null,
+    branch: row.branch ?? null,
+    cwd: row.cwd ?? null,
+    runnable: Boolean(row.runnable),
     owner: row.ownerId && row.ownerEmail ? { id: row.ownerId, name: row.ownerName, email: row.ownerEmail } : null,
     synthetic: row.synthetic,
   }
@@ -180,22 +226,7 @@ function literal(q: string): string {
   return q.replace(/[\\%_]/g, (c) => `\\${c}`)
 }
 
-/**
- * An organization's rebuilt sessions, newest first. Keyset paginated on
- * `(started_at, session_id)`, the `sessions_org_started` index's order.
- */
-export async function listSessions(
-  db: DB,
-  orgId: string,
-  options: SessionListOptions = {},
-): Promise<SessionListItem[]> {
-  const limit = Math.min(Math.max(options.limit ?? 50, 1), 200)
-  const params: unknown[] = [orgId]
-  const where = ['s.org_id = $1', REBUILT]
-  const bind = (value: unknown) => {
-    params.push(value)
-    return `$${params.length}`
-  }
+function appendScopeWhere(where: string[], bind: (v: unknown) => string, options: SessionListOptions): void {
   if (options.from) where.push(`s.started_at >= ${bind(options.from)}`)
   if (options.to) where.push(`s.started_at < ${bind(options.to)}`)
   if (options.ownerId) where.push(`k.user_id = ${bind(options.ownerId)}`)
@@ -205,17 +236,11 @@ export async function listSessions(
   if (options.runnable) where.push(RUNNABLE)
   if (options.imported) where.push(`s.cost_source = 'import'`)
   if (!options.synthetic) where.push('s.synthetic IS NULL')
-  if (options.q) {
-    const q = bind(literal(options.q))
-    where.push(`(${sessionTitle('s')} ILIKE '%' || ${q} || '%' OR s.first_prompt ILIKE '%' || ${q} || '%')`)
-  }
   if (options.artifactId) {
     // Enterprise's drill-in (store.ts `sessionList`, `artifactId`): one
     // artifact by its id, never a substring of its key (`AL-1` would match
     // AL-10 and AL-100), and "worked on" read from charged blocks, the rows
-    // its Cost column sums, so the list and the money are one population. A
-    // session that only named the artifact is not listed: a link is a
-    // mention, not work. Each session keeps its own whole cost.
+    // its Cost column sums, so the list and the money are one population.
     const id = bind(options.artifactId)
     const ids = options.artifactSubtree ? artifactSubtreeSql('s.org_id', id) : id
     const charged = `EXISTS (SELECT 1 FROM block_artifacts_resolved ba3
@@ -231,16 +256,62 @@ export async function listSessions(
       where.push(charged)
     }
   }
-  if (options.before) {
-    where.push(`(s.started_at, s.session_id) < (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)
+}
+
+function appendFilterWhere(where: string[], bind: (v: unknown) => string, options: SessionListOptions): void {
+  if (options.ids?.length) where.push(`s.session_id = ANY(${bind(options.ids)}::text[])`)
+  if (options.sources?.length) where.push(`s.source = ANY(${bind(options.sources)}::text[])`)
+  if (options.repos?.length) where.push(`s.repo = ANY(${bind(options.repos)}::text[])`)
+  if (options.costSource) where.push(`s.cost_source = ${bind(options.costSource)}`)
+  if (options.q) {
+    const q = bind(literal(options.q))
+    where.push(
+      `(${sessionTitle('s')} ILIKE '%' || ${q} || '%' OR s.first_prompt ILIKE '%' || ${q} || '%' OR COALESCE(s.repo, '') ILIKE '%' || ${q} || '%')`,
+    )
   }
+}
+
+/**
+ * An organization's rebuilt sessions, newest first by default. Keyset paginated on
+ * `(started_at, session_id)` when sorted by `started` descending; supports
+ * sorting by `cost` and `tools` with `offset` pagination.
+ */
+export async function listSessions(
+  db: DB,
+  orgId: string,
+  options: SessionListOptions = {},
+): Promise<SessionListItem[]> {
+  const limit = Math.min(Math.max(options.limit ?? 50, 1), 200)
+  const sort: SessionSort = options.sort ?? 'started'
+  const dir: SessionSortDir = options.dir ?? 'desc'
+  const sqlDir = dir === 'asc' ? 'ASC' : 'DESC'
+  const params: unknown[] = [orgId]
+  const where = ['s.org_id = $1', REBUILT]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  appendScopeWhere(where, bind, options)
+  appendFilterWhere(where, bind, options)
+  if (options.before && sort === 'started') {
+    const op = dir === 'asc' ? '>' : '<'
+    where.push(`(s.started_at, s.session_id) ${op} (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)
+  }
+  const orderBy =
+    sort === 'cost'
+      ? `COALESCE(s.cost_usd, -1) ${sqlDir}, s.started_at DESC, s.session_id DESC`
+      : sort === 'tools'
+        ? `COALESCE(s.n_tool_calls, -1) ${sqlDir}, s.started_at DESC, s.session_id DESC`
+        : `s.started_at ${sqlDir}, s.session_id ${sqlDir}`
+  const offsetSql =
+    !options.before && options.offset && options.offset > 0 ? ` OFFSET ${bind(Math.min(options.offset, 10_000))}` : ''
   const rows = await db.all<ListRow>(
     `SELECT ${COLUMNS}
        FROM sessions s
        ${OWNER}
       WHERE ${where.join(' AND ')}
-      ORDER BY s.started_at DESC, s.session_id DESC
-      LIMIT ${limit}`,
+      ORDER BY ${orderBy}
+      LIMIT ${limit}${offsetSql}`,
     params,
   )
   const mapped = rows.map(item)
@@ -264,6 +335,85 @@ export async function listSessions(
     }
   }
   return mapped
+}
+
+/**
+ * Matching count, total spend, available filter facets in the current scope,
+ * and org/viewer empty-state signals (`hasAnySessions`, `pendingCaptures`).
+ */
+export async function sessionListMeta(
+  db: DB,
+  orgId: string,
+  options: SessionListOptions = {},
+): Promise<{ totals: SessionListTotals; facets: SessionListFacets }> {
+  const filterParams: unknown[] = [orgId]
+  const filterWhere = ['s.org_id = $1', REBUILT]
+  const bindFilter = (v: unknown) => {
+    filterParams.push(v)
+    return `$${filterParams.length}`
+  }
+  appendScopeWhere(filterWhere, bindFilter, options)
+  appendFilterWhere(filterWhere, bindFilter, options)
+
+  const scopeParams: unknown[] = [orgId]
+  const scopeWhere = ['s.org_id = $1', REBUILT]
+  const bindScope = (v: unknown) => {
+    scopeParams.push(v)
+    return `$${scopeParams.length}`
+  }
+  appendScopeWhere(scopeWhere, bindScope, options)
+
+  const orgParams: unknown[] = [orgId]
+  const orgWhere = ['s.org_id = $1']
+  const bindOrg = (v: unknown) => {
+    orgParams.push(v)
+    return `$${orgParams.length}`
+  }
+  if (!options.synthetic) orgWhere.push('s.synthetic IS NULL')
+  if (options.visibleTo) orgWhere.push(visibleSql(options.visibleTo, bindOrg))
+
+  const [agg, facetRow, orgRow] = await Promise.all([
+    db.get<{ count: number; costUsd: number }>(
+      `SELECT COUNT(*)::int AS count, COALESCE(SUM(s.cost_usd), 0) AS "costUsd"
+         FROM sessions s
+         ${OWNER}
+        WHERE ${filterWhere.join(' AND ')}`,
+      filterParams,
+    ),
+    db.get<{ sources: string[] | null; repos: string[] | null; hasGateway: boolean; hasImported: boolean }>(
+      `SELECT ARRAY_AGG(DISTINCT s.source ORDER BY s.source) AS sources,
+              ARRAY_AGG(DISTINCT s.repo ORDER BY s.repo) FILTER (WHERE s.repo IS NOT NULL AND s.repo <> '') AS repos,
+              COALESCE(BOOL_OR(s.cost_source <> 'import'), false) AS "hasGateway",
+              COALESCE(BOOL_OR(s.cost_source = 'import'), false) AS "hasImported"
+         FROM sessions s
+         ${OWNER}
+        WHERE ${scopeWhere.join(' AND ')}`,
+      scopeParams,
+    ),
+    db.get<{ hasAny: boolean; pending: number }>(
+      `SELECT COALESCE(BOOL_OR(${REBUILT}), false) AS "hasAny",
+              COUNT(*) FILTER (WHERE NOT ${REBUILT} AND s.cost_source = 'gateway')::int AS pending
+         FROM sessions s
+         ${OWNER}
+        WHERE ${orgWhere.join(' AND ')}`,
+      orgParams,
+    ),
+  ])
+
+  return {
+    totals: {
+      count: Number(agg?.count ?? 0),
+      costUsd: Number(agg?.costUsd ?? 0),
+      hasAnySessions: Boolean(orgRow?.hasAny),
+      pendingCaptures: Number(orgRow?.pending ?? 0),
+    },
+    facets: {
+      sources: facetRow?.sources ?? [],
+      repos: facetRow?.repos ?? [],
+      hasGateway: Boolean(facetRow?.hasGateway),
+      hasImported: Boolean(facetRow?.hasImported),
+    },
+  }
 }
 
 /**

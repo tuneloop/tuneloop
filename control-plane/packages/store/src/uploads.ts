@@ -11,6 +11,8 @@
  */
 import { randomBytes } from 'node:crypto'
 import type { DB } from './db'
+import { HARNESSES } from './replay'
+import { REBUILT } from './sessions'
 
 export interface UploadInput {
   orgId: string
@@ -115,6 +117,9 @@ export interface ImportedSession {
   models: string[]
   tokens: { input: number; output: number; cacheCreate5m: number; cacheCreate1h: number; cacheRead: number }
   firstPrompt: string | null
+  cwd?: string | null
+  repo?: string | null
+  branch?: string | null
   /** Its calls at the gateway's price table; null when none could be priced. */
   costUsd: number | null
   contentHash: string
@@ -139,9 +144,11 @@ export async function writeImportedSession(
        INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
                              provider, started_at, ended_at, n_tool_calls, models,
                              tok_input, tok_output, tok_cache_create_5m, tok_cache_create_1h, tok_cache_read,
-                             cost_source, content_hash, first_prompt, captures, rebuilt_captures, cost_usd)
+                             cost_source, content_hash, first_prompt, captures, rebuilt_captures, cost_usd,
+                             cwd, repo, branch)
        VALUES ($1, $2, $3, $4, coalesce($6, $7, now()), coalesce($7, $6, now()),
-               $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'import', $15, $16, 0, 0, $18)
+               $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'import', $15, $16, 0, 0, $18,
+               $19, $20, $21)
        ON CONFLICT (org_id, session_id) DO UPDATE SET
            source = excluded.source, key_id = excluded.key_id,
            first_request_at = excluded.first_request_at, last_request_at = excluded.last_request_at,
@@ -151,7 +158,10 @@ export async function writeImportedSession(
            tok_cache_create_5m = excluded.tok_cache_create_5m, tok_cache_create_1h = excluded.tok_cache_create_1h,
            tok_cache_read = excluded.tok_cache_read,
            content_hash = excluded.content_hash, first_prompt = excluded.first_prompt,
-           cost_usd = excluded.cost_usd
+           cost_usd = excluded.cost_usd,
+           cwd = coalesce(excluded.cwd, sessions.cwd),
+           repo = coalesce(excluded.repo, sessions.repo),
+           branch = coalesce(excluded.branch, sessions.branch)
        WHERE sessions.cost_source = 'import' AND sessions.captures = 0
          AND (sessions.ended_at IS NULL OR excluded.ended_at IS NULL OR excluded.ended_at >= sessions.ended_at)
          AND (sessions.key_id = excluded.key_id
@@ -184,9 +194,65 @@ export async function writeImportedSession(
       s.firstPrompt,
       s.gz,
       s.costUsd,
+      s.cwd ?? null,
+      s.repo ?? null,
+      s.branch ?? null,
     ],
   )
   return written !== undefined
+}
+
+export interface UserImportStatus {
+  serverNow: string
+  uploadsTotal: number
+  uploadsPending: number
+  sessionsImported: number
+  runnableSessions: number
+  reposImported: number
+  lastUploadAt: string | null
+}
+
+/** Live upload & parse status scoped to a single signed-in user (`GET /api/import/status`). */
+export async function readUserImportStatus(db: DB, orgId: string, userId: string): Promise<UserImportStatus> {
+  const [uploads, sessions, repos] = await Promise.all([
+    db.get<{ total: number; pending: number; lastUploadAt: Date | null; serverNow: Date }>(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE parsed_at IS NULL)::int AS pending,
+              MAX(GREATEST(received_at, COALESCE(parsed_at, received_at))) AS "lastUploadAt",
+              now() AS "serverNow"
+         FROM session_uploads
+        WHERE org_id = $1 AND user_id = $2`,
+      [orgId, userId],
+    ),
+    db.get<{ imported: number; runnable: number }>(
+      `SELECT COUNT(*)::int AS imported,
+              COUNT(*) FILTER (
+                WHERE ${REBUILT}
+                  AND s.synthetic IS NULL
+                  AND s.source = ANY($3)
+              )::int AS runnable
+         FROM sessions s
+         JOIN api_keys k ON k.org_id = s.org_id AND k.id = s.key_id
+        WHERE s.org_id = $1 AND k.user_id = $2 AND s.cost_source = 'import'`,
+      [orgId, userId, [...HARNESSES]],
+    ),
+    db.get<{ n: number }>(
+      `SELECT COUNT(DISTINCT repo)::int AS n
+         FROM repo_bundles
+        WHERE org_id = $1 AND user_id = $2
+          AND (taken_at IS NOT NULL OR error IS NULL)`,
+      [orgId, userId],
+    ),
+  ])
+  return {
+    serverNow: (uploads?.serverNow ?? new Date()).toISOString(),
+    uploadsTotal: uploads?.total ?? 0,
+    uploadsPending: uploads?.pending ?? 0,
+    sessionsImported: sessions?.imported ?? 0,
+    runnableSessions: sessions?.runnable ?? 0,
+    reposImported: repos?.n ?? 0,
+    lastUploadAt: uploads?.lastUploadAt ? uploads.lastUploadAt.toISOString() : null,
+  }
 }
 
 /**

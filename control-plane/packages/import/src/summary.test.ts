@@ -88,6 +88,26 @@ describe('the summary', () => {
       models: ['claude-opus-5-5'],
       tokens: { ...none, input: 7 },
       firstPrompt: 'go',
+      cwd: null,
+      repo: null,
+      branch: null,
+    })
+  })
+
+  it('extracts normalized repo, branch, and cwd from git.start or project', () => {
+    const d = doc([said('ship')])
+    d.git = {
+      start: {
+        source: 'codex_session_meta',
+        cwd: '/Users/dev/app',
+        remote: 'git@github.com:acme/router.git',
+        branch: 'feat/ux',
+      },
+    }
+    expect(summaryOf(d)).toMatchObject({
+      cwd: '/Users/dev/app',
+      repo: 'acme/router',
+      branch: 'feat/ux',
     })
   })
 

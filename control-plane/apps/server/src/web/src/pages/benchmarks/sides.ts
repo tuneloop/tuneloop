@@ -5,13 +5,9 @@
  * `fmt.ts`, for sides rather than models.
  */
 import type { Harness } from '@/lib/api'
+import { HARNESS_LABEL } from '@/lib/harnesses'
 
-export const HARNESS_LABEL: Record<string, string> = {
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
-  opencode: 'opencode',
-  pi: 'pi',
-}
+export { HARNESS_LABEL }
 
 export function sideParts(key: string): { harness: Harness; model: string } {
   const at = key.indexOf('/')

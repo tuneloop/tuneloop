@@ -17,11 +17,19 @@ import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
 import type { FastifyInstance } from 'fastify'
 import { isFormat, opencodeRowsOf, parseBundle } from '@tuneloop/cp-import/upload'
-import { createKey, findImportToken, recordUpload, type PgHandle } from '@tuneloop/cp-store'
+import {
+  createKey,
+  findImportToken,
+  readUserImportStatus,
+  recordUpload,
+  type DeploymentSandboxProvider,
+  type PgHandle,
+} from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
 
 export interface IngestDeps {
   db: PgHandle
+  sandboxProviders?: readonly DeploymentSandboxProvider[]
 }
 
 /** The largest gzipped bundle taken. A day of heavy agent use compresses to a few MB. */
@@ -45,6 +53,13 @@ export function registerIngestRoutes(app: FastifyInstance, deps: IngestDeps): vo
     })
     if (!created) return reply.code(404).send({ error: 'no such member' })
     return reply.code(201).send({ id: created.id, prefix: created.prefix, token: created.raw })
+  })
+
+  app.get('/api/import/status', async (request, reply) => {
+    const viewer = viewerOf(request)
+    const status = await readUserImportStatus(deps.db, viewer.orgId, viewer.id)
+    const offersDocker = (deps.sandboxProviders ?? []).includes('docker')
+    return reply.send({ ...status, offersDocker })
   })
 
   app.post('/api/ingest/transcript', async (request, reply) => {

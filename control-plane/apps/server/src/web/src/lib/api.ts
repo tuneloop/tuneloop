@@ -224,12 +224,25 @@ export const keys = {
     ),
 }
 
+export interface UserImportStatusResponse {
+  serverNow: string
+  uploadsTotal: number
+  uploadsPending: number
+  sessionsImported: number
+  runnableSessions: number
+  reposImported: number
+  lastUploadAt: string | null
+  offersDocker: boolean
+}
+
 /** Importing a developer's local sessions (docs/local-session-import.md). */
 export const imports = {
   /** The client this deployment serves, and the server it uploads to; a 503 when it was built without one. */
   client: () => api.get<{ client: string; server: string; version: string }>('/api/import/client'),
   /** An import token for the viewer, shown once: it can upload sessions and do nothing else. */
   mintToken: () => api.post<{ id: string; prefix: string; token: string }>('/api/import/tokens'),
+  /** Live upload & parse progress scoped to the signed-in viewer. */
+  status: () => api.get<UserImportStatusResponse>('/api/import/status'),
 }
 
 export const invites = {
@@ -743,8 +756,15 @@ export interface SessionListItem {
   nToolCalls: number | null
   /** Every request in the session, side calls included, billed and notional together. */
   costUsd: number | null
+  /** `'gateway'` when rebuilt from live gateway captures; `'import'` when uploaded from local transcripts. */
+  costSource?: 'gateway' | 'import'
   /** Attributed spend on `artifact_id` when filtered by an artifact; null when link-only. */
   artifactCostUsd?: number | null
+  repo?: string | null
+  branch?: string | null
+  cwd?: string | null
+  /** Whether a Benchmark study can replay this session. */
+  runnable?: boolean
   owner: SessionOwner | null
   /** Why it isn't developer work (a replay, the mining model), as its client declared; null when it is. */
   synthetic: string | null
@@ -816,12 +836,42 @@ export interface FileEdit {
   userTurn: number
 }
 
+export type SessionSort = 'started' | 'cost' | 'tools'
+export type SessionSortDir = 'asc' | 'desc'
+
+export interface SessionListTotals {
+  count: number
+  costUsd: number
+  hasAnySessions: boolean
+  pendingCaptures: number
+}
+
+export interface SessionListFacets {
+  sources: string[]
+  repos: string[]
+  hasGateway: boolean
+  hasImported: boolean
+}
+
+export interface SessionListResponse {
+  sessions: SessionListItem[]
+  nextCursor: SessionCursor | null
+  nextOffset?: number | null
+  hidden: { sessions: number; costUsd: number } | null
+  totals?: SessionListTotals
+  facets?: SessionListFacets
+}
+
 export interface SessionQuery {
   from?: string
   to?: string
+  ids?: string
   q?: string
   /** `me`, or a user id. */
   user?: string
+  source?: string
+  repo?: string
+  cost_source?: 'gateway' | 'import'
   /** `1`: only sessions a study can run, for the New study dialog to choose from. */
   runnable?: '1'
   /** `1`: only sessions imported from a developer's machine, for `?new=imported` to start a study of. */
@@ -836,22 +886,21 @@ export interface SessionQuery {
   artifact_subtree?: '1'
   /** `1`: with `artifact_id`, include `session_artifacts` links even without charged blocks. */
   artifact_linked?: '1'
+  sort?: SessionSort
+  dir?: SessionSortDir
+  limit?: string
+  offset?: string
 }
 
 export const sessions = {
   list: (query: SessionQuery, cursor?: SessionCursor | null) => {
     const params = new URLSearchParams()
-    for (const [k, v] of Object.entries(query)) if (v) params.set(k, v)
+    for (const [k, v] of Object.entries(query)) if (v) params.set(k, String(v))
     if (cursor) {
       params.set('beforeAt', cursor.beforeAt)
       params.set('beforeId', cursor.beforeId)
     }
-    return api.get<{
-      sessions: SessionListItem[]
-      nextCursor: SessionCursor | null
-      /** A drill-in by someone who can't open every session: the others on it, and what they spent on it. */
-      hidden: { sessions: number; costUsd: number } | null
-    }>(`/api/sessions?${params}`)
+    return api.get<SessionListResponse>(`/api/sessions?${params}`)
   },
   get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),

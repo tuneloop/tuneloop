@@ -314,6 +314,65 @@ describe('the list', () => {
     expect(third.ids).toEqual([])
     expect(third.body.nextCursor).toBeNull()
   })
+
+  it('returns totals, facets, runnable/costSource/repo metadata, and filters by ids, source, repo, cost_source, and sort', async () => {
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
+                             provider, started_at, ended_at, n_tool_calls, models,
+                             tok_input, tok_output, tok_cache_create_5m, tok_cache_create_1h, tok_cache_read,
+                             cost_usd, cost_source, content_hash, first_prompt, repo, branch, cwd, captures, rebuilt_captures)
+       VALUES ($1, 's_imported_codex', 'codex', 'k_member', $2, $2,
+               'openai', $2, $2, 12, '{gpt-5.4}', 100, 50, 0, 0, 0,
+               4.50, 'import', 'h_imp', 'optimize sql query', 'acme/router', 'main', '/work/router', 0, 0)`,
+      [owner.orgId, at(2.5)],
+    )
+    await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, 's_imported_codex', $2)`, [
+      owner.orgId,
+      gzipSync(JSON.stringify(document('s_imported_codex', 'optimize sql query'))),
+    ])
+    try {
+      const all = await list(owner)
+      expect(all.body.totals).toMatchObject({
+        count: 5,
+        costUsd: 5.5,
+        hasAnySessions: true,
+        pendingCaptures: 1, // s_waiting
+      })
+      expect(all.body.facets).toMatchObject({
+        sources: ['claude-code', 'codex'],
+        repos: ['acme/router'],
+        hasGateway: true,
+        hasImported: true,
+      })
+      const imp = all.body.sessions.find((s: any) => s.id === 's_imported_codex')
+      expect(imp).toMatchObject({
+        costSource: 'import',
+        repo: 'acme/router',
+        branch: 'main',
+        cwd: '/work/router',
+        runnable: true,
+      })
+
+      expect((await list(owner, `${WINDOW}&ids=s_member,s_owner_old`)).ids).toEqual(['s_member', 's_owner_old'])
+      expect((await list(member, `${WINDOW}&ids=s_owner_old,s_member`)).ids).toEqual(['s_member'])
+      expect((await list(owner, `${WINDOW}&source=codex`)).ids).toEqual(['s_imported_codex'])
+      expect((await list(owner, `${WINDOW}&repo=acme/router`)).ids).toEqual(['s_imported_codex'])
+      expect((await list(owner, `${WINDOW}&cost_source=import`)).ids).toEqual(['s_imported_codex'])
+      expect((await list(owner, `${WINDOW}&q=acme/router`)).ids).toEqual(['s_imported_codex'])
+      expect((await list(owner, `${WINDOW}&sort=cost&dir=desc`)).ids[0]).toBe('s_imported_codex')
+      expect((await list(owner, `${WINDOW}&sort=tools&dir=desc`)).ids[0]).toBe('s_imported_codex')
+
+      const impStatus = await as(h.app, member, { method: 'GET', url: '/api/import/status' })
+      expect(impStatus.statusCode).toBe(200)
+      expect(impStatus.json()).toMatchObject({
+        sessionsImported: 1,
+        runnableSessions: 1,
+        uploadsPending: 0,
+      })
+    } finally {
+      await h.db.run(`DELETE FROM sessions WHERE org_id = $1 AND session_id = 's_imported_codex'`, [owner.orgId])
+    }
+  })
 })
 
 describe('one session', () => {

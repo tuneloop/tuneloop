@@ -26,6 +26,7 @@ import {
   loadSession,
   resolveMetricScope,
   sessionArtifacts,
+  sessionListMeta,
   sessionTeamId,
   teamMemberIds,
   viewOf,
@@ -45,15 +46,31 @@ export interface SessionDeps {
  * means all, and sessions are few enough per organization that the cap the
  * usage window has is not needed to bound a page that is itself bounded.
  */
+const csvList = (maxItems: number, maxLen: number) =>
+  z
+    .string()
+    .max(maxItems * (maxLen + 1))
+    .transform((s) =>
+      s
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean)
+        .slice(0, maxItems),
+    )
+
 const listSchema = z
   .object({
     from: z.string().datetime({ offset: true }).optional(),
     to: z.string().datetime({ offset: true }).optional(),
+    ids: csvList(50, 512).optional(),
     q: z.string().trim().max(200).optional(),
     /** `me`, or a user id. */
     user: z.string().max(128).optional(),
     /** A team id, or `none`: owners and admins only. */
     team: z.string().min(1).max(64).optional(),
+    source: csvList(20, 64).optional(),
+    repo: csvList(50, 256).optional(),
+    cost_source: z.enum(['gateway', 'import']).optional(),
     /** `1`: only sessions a study can run, for the New study dialog to choose from. */
     runnable: z.enum(['0', '1']).optional(),
     /** `1`: only sessions imported from a developer's machine, for the Import tab to start a study of. */
@@ -66,7 +83,10 @@ const listSchema = z
     artifact_subtree: z.enum(['0', '1']).optional(),
     /** `1`: with `artifact_id`, include `session_artifacts` links even without charged blocks. */
     artifact_linked: z.enum(['0', '1']).optional(),
+    sort: z.enum(['started', 'cost', 'tools']).optional(),
+    dir: z.enum(['asc', 'desc']).optional(),
     limit: z.coerce.number().int().min(1).max(200).default(50),
+    offset: z.coerce.number().int().min(0).max(10_000).optional(),
     beforeAt: z.string().datetime({ offset: true }).optional(),
     beforeId: z.string().max(512).optional(),
   })
@@ -83,16 +103,23 @@ const listSchema = z
     return {
       from: q.from ? new Date(q.from) : undefined,
       to: q.to ? new Date(q.to) : undefined,
+      ids: q.ids?.length ? q.ids : undefined,
       q: q.q || undefined,
       user: q.user,
       team: q.team,
+      sources: q.source?.length ? q.source : undefined,
+      repos: q.repo?.length ? q.repo : undefined,
+      costSource: q.cost_source,
       runnable: q.runnable === '1',
       imported: q.imported === '1',
       synthetic: q.synthetic === '1',
       artifactId: q.artifact_id,
       artifactSubtree: q.artifact_subtree === '1',
       artifactLinked: q.artifact_linked === '1',
+      sort: q.sort ?? 'started',
+      dir: q.dir ?? 'desc',
       limit: q.limit,
+      offset: q.offset ?? 0,
       before: q.beforeAt && q.beforeId ? { startedAt: new Date(q.beforeAt), id: q.beforeId } : undefined,
     }
   })
@@ -129,23 +156,34 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
       const teammates = visible.teamId ? await teamMemberIds(deps.db, viewer.orgId, visible.teamId) : []
       if (!teammates.includes(asked)) return reply.code(403).send({ error: 'not permitted' })
     }
-    const rows = await listSessions(deps.db, viewer.orgId, {
+    const listOpts = {
       from: query.from,
       to: query.to,
+      ids: query.ids,
       q: query.q,
       ownerId: visible && !visible.teamId ? viewer.userId : asked,
       // A team is an owner's or admin's filter; anyone else's list is already narrowed.
       teamId: visible ? undefined : query.team,
       visibleTo: visible ?? undefined,
+      sources: query.sources,
+      repos: query.repos,
+      costSource: query.costSource,
       runnable: query.runnable,
       imported: query.imported,
       synthetic: query.synthetic,
       artifactId: query.artifactId,
       artifactSubtree: query.artifactSubtree,
       artifactLinked: query.artifactLinked,
+      sort: query.sort,
+      dir: query.dir,
       limit: query.limit,
+      offset: query.offset,
       before: query.before,
-    })
+    }
+    const [rows, meta] = await Promise.all([
+      listSessions(deps.db, viewer.orgId, listOpts),
+      sessionListMeta(deps.db, viewer.orgId, listOpts),
+    ])
     const last = rows.at(-1)
     // A drill-in by someone who can't open every session: what the rest spent on it. Only on an artifact the
     // viewer's own scope reaches, the rule the Artifacts tab lists by; an id is easy to guess.
@@ -168,12 +206,21 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
             query.artifactLinked,
           )
         : null
+    const useKeyset = query.sort === 'started' && query.offset === 0
     return reply.send({
       sessions: rows,
       hidden,
+      totals: meta.totals,
+      facets: meta.facets,
       // Null on a short page, which is how a caller knows to stop.
       nextCursor:
-        rows.length === query.limit && last?.startedAt ? { beforeAt: last.startedAt, beforeId: last.id } : null,
+        useKeyset && rows.length === query.limit && last?.startedAt
+          ? { beforeAt: last.startedAt, beforeId: last.id }
+          : null,
+      nextOffset:
+        !useKeyset && rows.length === query.limit && query.offset + rows.length < meta.totals.count
+          ? query.offset + rows.length
+          : null,
     })
   })
 

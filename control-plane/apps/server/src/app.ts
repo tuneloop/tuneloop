@@ -133,7 +133,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     publicGatewayUrl: deps.publicGatewayUrl ?? null,
     gatewayUrl: deps.gatewayUrl ?? null,
   })
-  registerIngestRoutes(app, { db: deps.db })
+  registerIngestRoutes(app, { db: deps.db, sandboxProviders: deps.sandboxProviders ?? [] })
   registerImportRepoRoutes(app, {
     db: deps.db,
     blobs: deps.blobWriter ?? null,

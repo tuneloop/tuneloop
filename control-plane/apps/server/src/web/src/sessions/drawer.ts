@@ -14,8 +14,16 @@
  * enterprise's buttons to add and remove links. Added: the rebuild's marks,
  * as a divider where a thread's history was rewound, compacted or broken.
  */
-import type { FileEdit, SessionArtifact, SessionDetail, SubagentInfo, TranscriptTool, TranscriptTurn } from '@/lib/api'
+import type { FileEdit, SessionArtifact, SessionDetail, SubagentInfo, TranscriptTool, TranscriptTurn } from '../lib/api'
 // Relative, not `@/`: the unit tests import this module without the app's aliases.
+import { formatHarness } from '../lib/harnesses'
+import {
+  formatSessionDuration,
+  formatSessionSpend,
+  formatSessionStarted,
+  formatSessionStartedFull,
+  shortWorkingDir,
+} from '../lib/session-format'
 import { drawerTicketTree, TICKET_STATUS_LABELS } from '../lib/ticket-table'
 import { esc, renderMd } from './markdown'
 
@@ -27,6 +35,11 @@ export interface DrawerOptions {
   detail: SessionDetail
   loadFiles: () => Promise<FileEdit[]>
   onClose: () => void
+  isSelected?: boolean
+  selectedCount?: number
+  onToggleSelect?: () => void
+  onTryModels?: () => void
+  onDrillArtifact?: (artifact: { id: string; label: string; subtree: boolean }) => void
 }
 
 const MARK_LABEL: Record<string, string> = {
@@ -46,68 +59,97 @@ function clipLine(s: string | null | undefined, n: number): string {
   return t.length > n ? t.slice(0, n) + '…' : t
 }
 
-function usd(n: number | null | undefined): string {
-  return '$' + (Number(n) || 0).toFixed(2)
-}
-
-function dayOf(s: string | null | undefined): string {
-  return s ? String(s).slice(0, 10) : ''
+const PR_STATUS_LABELS: Record<string, string> = {
+  open: 'Open',
+  merged: 'Merged',
+  closed: 'Closed',
 }
 
 // ---- The Summary's PRs and tickets --------------------------------------------
 
-/** The first `cap` chips, and the rest behind "show all N ›" (enterprise's `chipList`). */
+/** The first `cap` chips, and the rest behind "Show all N ›" (enterprise's `chipList`). */
 function chipList<T>(items: T[], cap: number, render: (item: T) => string): string {
   if (!items.length) return ''
   const head = items.slice(0, cap).map(render).join('')
   if (items.length <= cap) return head
   const rest = '<span class="chip-rest">' + items.slice(cap).map(render).join('') + '</span>'
   const more =
-    '<button class="chip-more" type="button" data-n="' + items.length + '">show all ' + items.length + ' ›</button>'
+    '<button class="chip-more" type="button" data-n="' + items.length + '">Show all ' + items.length + ' ›</button>'
   return head + rest + more
 }
 
 /**
- * A chip. Enterprise's focused the transcript on the artifact's blocks, a
- * filter this drawer doesn't have; this one opens the PR or the ticket.
+ * A chip linking out to GitHub/Jira when an external URL is available, paired
+ * with an inline drill-in button to filter `/sessions` to that artifact.
  */
-function artifactChip(a: SessionArtifact, inner: string): string {
+function artifactChip(a: SessionArtifact, inner: string, drillLabel: string, subtree = false): string {
   const id = ' data-id="' + esc(a.id) + '"'
-  return a.externalId
+  const chip = a.externalId
     ? '<a class="tag click" href="' + esc(a.externalId) + '" target="_blank" rel="noopener"' + id + '>' + inner + '</a>'
     : '<span class="tag"' + id + '>' + inner + '</span>'
+  const drill =
+    '<button class="tag-drill" type="button" data-drill-id="' +
+    esc(a.id) +
+    '" data-drill-label="' +
+    esc(drillLabel) +
+    '" data-drill-subtree="' +
+    (subtree ? '1' : '0') +
+    '" title="Show sessions that worked on ' +
+    esc(drillLabel) +
+    '">Sessions →</button>'
+  return '<span class="tag-group">' + chip + drill + '</span>'
 }
 
 /**
  * The Summary's Pull requests and Tickets sections (enterprise's
  * `openDetail`). Tickets nest parent before child, each on a line of its own
- * so the indent reads as a tree.
+ * so the indent reads as a tree. Empty sections are omitted rather than
+ * rendering `(0)` headings.
  */
 export function artifactChipsHtml(arts: SessionArtifact[]): string {
   const prs = arts.filter((x) => x.kind === 'pr')
-  let h = '<div class="sect-h">Pull requests (' + prs.length + ')</div>'
-  h += chipList(prs, 8, (p) => {
-    const label =
-      (p.repo ? esc(p.repo) + ' ' : '') + '#' + esc(p.ident || '') + (p.status ? ' (' + esc(p.status) + ')' : '')
-    return artifactChip(p, label)
-  })
   // Copies: the tree writes each one's depth.
   const tix = drawerTicketTree(
     arts.filter((x) => x.kind === 'ticket').map((x): SessionArtifact & { _depth?: number } => ({ ...x })),
   )
-  h += '<div class="sect-h">Tickets (' + tix.length + ')</div>'
-  h += chipList(tix, 8, (t) => {
-    const pad = t._depth ? '<span class="tix-indent" style="width:' + t._depth * 14 + 'px"></span>' : ''
-    const status = t.status ? TICKET_STATUS_LABELS[t.status] || t.status : ''
-    const label = esc(t.ident || '') + (t.title ? ' — ' + esc(t.title) : '') + (status ? ' (' + esc(status) + ')' : '')
-    // Jira's own type label, verbatim, and its estimate when there is one.
-    const itype = t.issuetype ? '<span class="ai-note"> · ' + esc(t.issuetype) + '</span>' : ''
-    const pts =
-      typeof t.storyPoints === 'number'
-        ? '<span class="ai-note" title="Story-point estimate in Jira"> · ' + esc(String(t.storyPoints)) + ' pts</span>'
-        : ''
-    return '<span class="tix-row">' + pad + artifactChip(t, label + itype + pts) + '</span>'
-  })
+  if (!prs.length && !tix.length) {
+    return '<div class="sect-h">Linked artifacts</div><div class="empty">No linked pull requests or tickets.</div>'
+  }
+  let h = ''
+  if (prs.length) {
+    h += '<div class="sect-h">Pull requests (' + prs.length + ')</div>'
+    h += chipList(prs, 8, (p) => {
+      const st = p.status ? PR_STATUS_LABELS[p.status] || p.status : ''
+      const drillLabel = (p.repo ? p.repo + ' ' : '') + (p.ident ? '#' + p.ident : p.title || p.id)
+      const label = (p.repo ? esc(p.repo) + ' ' : '') + '#' + esc(p.ident || '') + (st ? ' (' + esc(st) + ')' : '')
+      return artifactChip(p, label, drillLabel, false)
+    })
+  }
+  if (tix.length) {
+    const parentIds = new Set(tix.map((t) => t.parentArtifactId).filter(Boolean))
+    h += '<div class="sect-h">Tickets (' + tix.length + ')</div>'
+    h += chipList(tix, 8, (t) => {
+      const pad = t._depth ? '<span class="tix-indent" style="width:' + t._depth * 14 + 'px"></span>' : ''
+      const status = t.status ? TICKET_STATUS_LABELS[t.status] || t.status : ''
+      const drillLabel = t.ident || t.title || t.id
+      const label =
+        esc(t.ident || '') + (t.title ? ' — ' + esc(t.title) : '') + (status ? ' (' + esc(status) + ')' : '')
+      // Jira's own type label, verbatim, and its estimate when there is one.
+      const itype = t.issuetype ? '<span class="ai-note"> · ' + esc(t.issuetype) + '</span>' : ''
+      const pts =
+        typeof t.storyPoints === 'number'
+          ? '<span class="ai-note" title="Story-point estimate in Jira"> · ' +
+            esc(String(t.storyPoints)) +
+            ' pts</span>'
+          : ''
+      return (
+        '<span class="tix-row">' +
+        pad +
+        artifactChip(t, label + itype + pts, drillLabel, parentIds.has(t.id)) +
+        '</span>'
+      )
+    })
+  }
   return h
 }
 
@@ -304,7 +346,7 @@ function editHtml(e: PreparedEdit, showNarr: boolean): string {
   )
 }
 
-function fileCardHtml(path: string, edits: PreparedEdit[], bodyHtml: string): string {
+function fileCardHtml(path: string, edits: PreparedEdit[], bodyHtml: string, expanded = false): string {
   let add = 0
   let del = 0
   for (const e of edits) {
@@ -312,7 +354,9 @@ function fileCardHtml(path: string, edits: PreparedEdit[], bodyHtml: string): st
     del += e._del
   }
   return (
-    '<div class="fc-file collapsed" data-path="' +
+    '<div class="fc-file' +
+    (expanded ? '' : ' collapsed') +
+    '" data-path="' +
     esc(path) +
     '"><button class="fc-head" type="button"><span class="fc-caret">▾</span><span class="fc-path" title="' +
     esc(path) +
@@ -355,7 +399,7 @@ function promptSegmentsHtml(edits: PreparedEdit[], transcript: TranscriptTurn[])
         ut >= 0
           ? '<button class="fc-jump" type="button" data-u="' +
             ut +
-            '" title="Open this prompt in the transcript">→ transcript</button>'
+            '" title="Open this prompt in the transcript">View in transcript →</button>'
           : ''
       let lastNarr = ''
       const body = g.items
@@ -380,9 +424,31 @@ function promptSegmentsHtml(edits: PreparedEdit[], transcript: TranscriptTurn[])
 
 function filesHtml(edits: PreparedEdit[], transcript: TranscriptTurn[]): string {
   if (!edits.length) return '<div class="empty">No file changes in this session.</div>'
-  return groupBy(edits, (e) => e.path)
-    .map((g) => fileCardHtml(g.key, g.items, promptSegmentsHtml(g.items, transcript)))
-    .join('')
+  const groups = groupBy(edits, (e) => e.path)
+  const autoExpand = groups.length <= 3
+  let totalAdd = 0
+  let totalDel = 0
+  for (const e of edits) {
+    totalAdd += e._add
+    totalDel += e._del
+  }
+  const bar =
+    '<div class="fc-bar"><span class="fc-bar-stat"><b>' +
+    groups.length +
+    '</b> ' +
+    (groups.length === 1 ? 'file' : 'files') +
+    ' changed · <span class="fc-add">+' +
+    totalAdd.toLocaleString('en-US') +
+    '</span> <span class="fc-del">−' +
+    totalDel.toLocaleString('en-US') +
+    '</span></span>' +
+    (groups.length > 1
+      ? '<button class="btn fc-toggle-all" type="button">' + (autoExpand ? 'Collapse all' : 'Expand all') + '</button>'
+      : '') +
+    '</div>'
+  return (
+    bar + groups.map((g) => fileCardHtml(g.key, g.items, promptSegmentsHtml(g.items, transcript), autoExpand)).join('')
+  )
 }
 
 // ---- The drawer --------------------------------------------------------------
@@ -814,39 +880,115 @@ export function renderSession(opts: DrawerOptions): () => void {
   const byId = (id: string) => document.getElementById(id)
   const s = d.session
   const allTurns = d.transcript.turns
+  const canReplay = s.runnable !== false && !s.synthetic
+  const batchCount = opts.isSelected && (opts.selectedCount ?? 0) > 1 ? opts.selectedCount! : 0
+  const tryLabel = batchCount ? `Try models or routing configs (${batchCount}) →` : 'Try models or routing configs →'
+  const actionsHtml =
+    '<div class="drawer-actions">' +
+    (canReplay && opts.onToggleSelect
+      ? '<button class="btn drawer-act' +
+        (opts.isSelected ? ' on' : '') +
+        '" type="button" data-toggle-select title="' +
+        (opts.isSelected ? 'Remove from selection' : 'Select this session to compare models or routing configs') +
+        '">' +
+        (opts.isSelected ? 'Selected ✓' : '+ Select') +
+        '</button>'
+      : '') +
+    (canReplay && opts.onTryModels
+      ? '<button class="btn drawer-act primary" type="button" data-try-models>' + esc(tryLabel) + '</button>'
+      : '') +
+    '<button class="btn drawer-act" type="button" data-copy-link title="Copy direct link to this session">Copy link</button>' +
+    '<button class="x" type="button" aria-label="Close" title="Close (Esc)" data-close>✕</button>' +
+    '</div>'
 
   const headTop =
     '<div class="drawer-head-top"><h2 title="' +
     esc(s.firstPrompt || s.title || '') +
     '">' +
-    esc(clipLine(s.title, 120) || '(untitled)') +
-    '</h2><button class="x" type="button" data-close>close</button></div>'
+    esc(clipLine(s.title, 120) || 'Untitled session') +
+    '</h2>' +
+    actionsHtml +
+    '</div>'
+
+  const duration = formatSessionDuration(s.startedAt, s.endedAt)
+  const spendText = formatSessionSpend(s.costUsd) + (s.costSource === 'import' && s.costUsd != null ? ' est.' : '')
+  const metaParts: string[] = [esc(formatHarness(s.source))]
+  if (s.costSource === 'import') metaParts.push('<span class="drawer-pill">Imported</span>')
+  if (s.synthetic) {
+    metaParts.push(
+      '<span class="drawer-pill warn" title="Internal benchmark or background run">' + esc(s.synthetic) + '</span>',
+    )
+  }
+  if (s.repo) {
+    metaParts.push('<span class="num">' + esc(s.repo) + (s.branch ? ' (' + esc(s.branch) + ')' : '') + '</span>')
+  } else if (s.cwd) {
+    const shortDir = shortWorkingDir(s.cwd)
+    if (shortDir) metaParts.push('<span class="num" title="' + esc(s.cwd) + '">' + esc(shortDir) + '</span>')
+  }
+  if (s.models.length) {
+    const shownModels = s.models.slice(0, 2).join(', ') + (s.models.length > 2 ? ` +${s.models.length - 2}` : '')
+    metaParts.push('<span title="' + esc(s.models.join(', ')) + '">' + esc(shownModels) + '</span>')
+  }
+  if (s.startedAt) metaParts.push(esc(formatSessionStarted(s.startedAt)))
+  if (duration) metaParts.push(esc(duration))
+  metaParts.push('<span class="num">' + esc(spendText) + '</span>')
+  if (s.owner) metaParts.push(esc(s.owner.name || s.owner.email))
+  const headMeta = '<div class="drawer-meta">' + metaParts.join('<span class="drawer-sep">·</span>') + '</div>'
+
   const fileCount = d.files
   const tabs =
     '<div class="drawer-tabs"><button class="dtab on" type="button" data-dtab="transcript">Transcript</button>' +
     (fileCount ? '<button class="dtab" type="button" data-dtab="files">Files (' + fileCount + ')</button>' : '') +
     '<button class="dtab" type="button" data-dtab="summary">Summary</button></div>'
 
-  // Summary: when and cost, as enterprise has them, then what this app knows
-  // that enterprise's facets would have shown.
-  const owner = s.owner ? s.owner.name || s.owner.email : '—'
+  // Summary: consistent Title-Case labels, human timestamps/duration, formatted spend, agent, and repo context.
+  const owner = s.owner
+    ? s.owner.name && s.owner.name !== s.owner.email
+      ? `${s.owner.name} (${s.owner.email})`
+      : s.owner.email
+    : '—'
   const t = s.tokens
   let sum = '<div class="kv">'
-  sum += '<span class="k">when</span><span class="num">' + esc(dayOf(s.startedAt)) + '</span>'
-  sum += '<span class="k">cost</span><span class="num">' + usd(s.costUsd) + '</span>'
+  sum += '<span class="k">Started</span><span class="num">' + esc(formatSessionStartedFull(s.startedAt)) + '</span>'
+  sum += '<span class="k">Duration</span><span class="num">' + esc(duration ?? '—') + '</span>'
+  sum +=
+    '<span class="k">Spend</span><span class="num">' +
+    esc(formatSessionSpend(s.costUsd)) +
+    (s.costSource === 'import' && s.costUsd != null
+      ? ' <span class="muted-note">(estimated from token counts)</span>'
+      : '') +
+    '</span>'
+  sum +=
+    '<span class="k">Source</span><span>' +
+    (s.costSource === 'import' ? 'Imported transcript' : 'Captured via gateway') +
+    '</span>'
   sum += '<span class="k">Owner</span><span>' + esc(owner) + '</span>'
-  sum += '<span class="k">Harness</span><span>' + esc(s.source) + '</span>'
-  sum += '<span class="k">Model</span><span>' + (s.models.length ? s.models.map(esc).join(', ') : '—') + '</span>'
-  sum += '<span class="k">Tool calls</span><span class="num">' + (s.nToolCalls ?? '—') + '</span>'
+  sum += '<span class="k">Agent</span><span>' + esc(formatHarness(s.source)) + '</span>'
+  sum +=
+    '<span class="k">Repository</span><span>' +
+    (s.repo
+      ? '<span class="num">' + esc(s.repo) + (s.branch ? ' · ' + esc(s.branch) : '') + '</span>'
+      : s.cwd
+        ? '<span class="num">' + esc(s.cwd) + '</span>'
+        : '—') +
+    '</span>'
+  if (s.repo && s.cwd) {
+    sum += '<span class="k">Directory</span><span class="num">' + esc(s.cwd) + '</span>'
+  }
+  sum += '<span class="k">Models</span><span>' + (s.models.length ? s.models.map(esc).join(', ') : '—') + '</span>'
+  sum +=
+    '<span class="k">Tool calls</span><span class="num">' +
+    (s.nToolCalls != null ? s.nToolCalls.toLocaleString('en-US') : '—') +
+    '</span>'
   sum +=
     '<span class="k">Tokens</span><span class="num">' +
-    t.input.toLocaleString() +
-    ' in · ' +
-    t.output.toLocaleString() +
-    ' out · ' +
-    t.cacheRead.toLocaleString() +
+    t.input.toLocaleString('en-US') +
+    ' input · ' +
+    t.output.toLocaleString('en-US') +
+    ' output · ' +
+    t.cacheRead.toLocaleString('en-US') +
     ' cache read · ' +
-    (t.cacheCreate5m + t.cacheCreate1h).toLocaleString() +
+    (t.cacheCreate5m + t.cacheCreate1h).toLocaleString('en-US') +
     ' cache write</span>'
   sum += '</div>'
   sum += artifactChipsHtml(d.artifacts ?? [])
@@ -1008,17 +1150,17 @@ export function renderSession(opts: DrawerOptions): () => void {
     '<div class="tx-outline">' +
     outlineHtml(userTurns) +
     '</div></div></div>' +
-    '<div class="tx-grp tx-search"><input class="tx-search-input" type="text" placeholder="Search — press Enter" />' +
-    '<div class="tx-search-results"><button class="btn tx-search-prev" type="button" title="Previous match">‹</button>' +
+    '<div class="tx-grp tx-search"><input class="tx-search-input" type="text" placeholder="Search transcript…" />' +
+    '<div class="tx-search-results"><button class="btn tx-search-prev" type="button" title="Previous match (Shift+Enter)">‹</button>' +
     '<span class="tx-pos"><b class="tx-search-pos">0</b>/<span class="tx-search-total">0</span></span>' +
-    '<button class="btn tx-search-next" type="button" title="Next match">›</button>' +
-    '<button class="btn tx-search-x" type="button" title="Clear">×</button></div></div>' +
+    '<button class="btn tx-search-next" type="button" title="Next match (Enter)">›</button>' +
+    '<button class="btn tx-search-x" type="button" title="Clear (Esc)">×</button></div></div>' +
     (errCount
       ? '<div class="tx-grp tx-errs"><span class="tx-grp-lbl">⚠ Errors</span><button class="btn tx-err-prev" type="button">‹</button>' +
         '<span class="tx-pos"><b class="tx-err-pos">—</b>/<span class="tx-err-total">' +
         errIds.length +
         '</span></span><button class="btn tx-err-next" type="button">›</button></div>'
-      : '<span class="tx-grp none">no tool errors</span>') +
+      : '') +
     '</div><div class="tx-now"></div></div>'
 
   function subPaneHeader(sc: Scope): string {
@@ -1054,6 +1196,7 @@ export function renderSession(opts: DrawerOptions): () => void {
   body.innerHTML =
     '<div class="drawer-head">' +
     headTop +
+    headMeta +
     tabs +
     (hasTx ? scopeBar : '') +
     (hasTx ? nav : '') +
@@ -1100,11 +1243,26 @@ export function renderSession(opts: DrawerOptions): () => void {
         const pane = $('[data-pane="files"]')
         if (!pane) return
         const prepared = prepEdits(edits, allTurns)
-        pane.innerHTML =
-          '<div class="fc-hint">Grouped by file · click a file to see its diff, where edits are headed by the prompt that drove them (▸ is the agent’s note) · → opens the transcript.</div>' +
-          filesHtml(prepared, allTurns)
+        pane.innerHTML = filesHtml(prepared, allTurns)
+        const cards = () => Array.from(pane.querySelectorAll<HTMLElement>('.fc-file'))
+        const toggleAllBtn = pane.querySelector<HTMLElement>('.fc-toggle-all')
+        const syncToggleAllLabel = () => {
+          if (!toggleAllBtn) return
+          const anyCollapsed = cards().some((c) => c.classList.contains('collapsed'))
+          toggleAllBtn.textContent = anyCollapsed ? 'Expand all' : 'Collapse all'
+        }
+        if (toggleAllBtn) {
+          toggleAllBtn.onclick = () => {
+            const anyCollapsed = cards().some((c) => c.classList.contains('collapsed'))
+            for (const c of cards()) c.classList.toggle('collapsed', !anyCollapsed)
+            syncToggleAllLabel()
+          }
+        }
         for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-head')))
-          b.onclick = () => b.parentElement?.classList.toggle('collapsed')
+          b.onclick = () => {
+            b.parentElement?.classList.toggle('collapsed')
+            syncToggleAllLabel()
+          }
         for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-rows-more')))
           b.onclick = () => {
             b.previousElementSibling?.classList.add('on')
@@ -1138,14 +1296,38 @@ export function renderSession(opts: DrawerOptions): () => void {
     })
   }
 
+  let copyTimer = 0
   const closeBtn = $('[data-close]')
   if (closeBtn) closeBtn.onclick = () => opts.onClose()
+  const toggleSelectBtn = $('[data-toggle-select]')
+  if (toggleSelectBtn && opts.onToggleSelect) toggleSelectBtn.onclick = () => opts.onToggleSelect!()
+  const tryModelsBtn = $('[data-try-models]')
+  if (tryModelsBtn && opts.onTryModels) tryModelsBtn.onclick = () => opts.onTryModels!()
+  const copyLinkBtn = $('[data-copy-link]')
+  if (copyLinkBtn) {
+    copyLinkBtn.onclick = () => {
+      const url = `${window.location.origin}${window.location.pathname}?win=all&session=${encodeURIComponent(s.id)}`
+      void navigator.clipboard?.writeText(url)
+      copyLinkBtn.textContent = 'Copied ✓'
+      window.clearTimeout(copyTimer)
+      copyTimer = window.setTimeout(() => {
+        copyLinkBtn.textContent = 'Copy link'
+      }, 1600)
+    }
+  }
   for (const b of $$('.dtab')) b.onclick = () => showTab(b.getAttribute('data-dtab') || 'transcript')
-  // The Summary's capped chip lists.
+  // The Summary's capped chip lists and inline artifact drill-ins.
   for (const b of $$('.chip-more'))
     b.onclick = () => {
       const open = b.previousElementSibling?.classList.toggle('on')
-      b.textContent = open ? 'show fewer ‹' : 'show all ' + b.getAttribute('data-n') + ' ›'
+      b.textContent = open ? 'Show fewer ‹' : 'Show all ' + b.getAttribute('data-n') + ' ›'
+    }
+  for (const b of $$('.tag-drill'))
+    b.onclick = () => {
+      const id = b.getAttribute('data-drill-id') || ''
+      const label = b.getAttribute('data-drill-label') || id
+      const subtree = b.getAttribute('data-drill-subtree') === '1'
+      if (id && opts.onDrillArtifact) opts.onDrillArtifact({ id, label, subtree })
     }
   const txPane = $('[data-pane="transcript"]')
   if (txPane) wireBlocks(txPane, () => refreshSearch())
@@ -1382,22 +1564,32 @@ export function renderSession(opts: DrawerOptions): () => void {
     updateSearchUI(searchMatches.length ? 1 : 0, searchMatches.length)
     if (searchMatches.length) jumpToSearchMatch(0)
   }
+  let searchTimer = 0
   function refreshSearch() {
     const q = searchInput?.value.trim()
     if (q) transcriptSearch(q)
   }
   if (searchInput) {
     searchInput.oninput = () => {
-      if (!searchInput.value.trim()) transcriptSearch('')
+      window.clearTimeout(searchTimer)
+      const q = searchInput.value.trim()
+      if (!q) {
+        transcriptSearch('')
+        return
+      }
+      searchTimer = window.setTimeout(() => transcriptSearch(q), 180)
     }
     searchInput.onkeydown = (e) => {
       if (e.key === 'Enter') {
         e.preventDefault()
+        window.clearTimeout(searchTimer)
         const q = searchInput.value.trim()
         if (q !== lastSearched) transcriptSearch(q)
         else if (searchMatches.length) jumpToSearchMatch(searchIdx + (e.shiftKey ? -1 : 1))
       }
       if (e.key === 'Escape') {
+        e.stopPropagation()
+        window.clearTimeout(searchTimer)
         searchInput.value = ''
         transcriptSearch('')
         searchInput.blur()
@@ -1411,6 +1603,7 @@ export function renderSession(opts: DrawerOptions): () => void {
   if (snBtn) snBtn.onclick = () => jumpToSearchMatch(searchIdx + 1)
   if (sxBtn)
     sxBtn.onclick = () => {
+      window.clearTimeout(searchTimer)
       if (searchInput) searchInput.value = ''
       transcriptSearch('')
     }
@@ -1424,6 +1617,7 @@ export function renderSession(opts: DrawerOptions): () => void {
     errIds = scopeByKey[key]!.errIds
     errIdx = -1
     curTurn = 0
+    window.clearTimeout(searchTimer)
     if (searchInput) searchInput.value = ''
     clearHighlights()
     updateSearchUI(0, 0)
@@ -1493,6 +1687,8 @@ export function renderSession(opts: DrawerOptions): () => void {
     drawer.removeEventListener('scroll', onScroll)
     document.removeEventListener('mousedown', onDocDown)
     window.clearTimeout(muteTimer)
+    window.clearTimeout(searchTimer)
+    window.clearTimeout(copyTimer)
     if (spyRAF) cancelAnimationFrame(spyRAF)
     body.innerHTML = ''
   }

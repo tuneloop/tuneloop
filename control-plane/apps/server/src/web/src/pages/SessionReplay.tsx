@@ -44,12 +44,21 @@ function urlOf(p: Place): string {
 export function SessionReplay() {
   const [place, setPlace] = useState<Place>(placeOfUrl)
   const [startImported] = useState(() => new URLSearchParams(window.location.search).get('new') === 'imported')
+  const [pickedSessionIds] = useState(() =>
+    (new URLSearchParams(window.location.search).get('sessions') ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 50),
+  )
   const [welcomeStudy, setWelcomeStudy] = useState(
     () => new URLSearchParams(window.location.search).get('welcome') === '1',
   )
   useEffect(() => {
-    if (startImported || welcomeStudy) window.history.replaceState({}, '', urlOf(placeOfUrl()))
-  }, [startImported, welcomeStudy])
+    if (startImported || welcomeStudy || pickedSessionIds.length > 0) {
+      window.history.replaceState({}, '', urlOf(placeOfUrl()))
+    }
+  }, [startImported, welcomeStudy, pickedSessionIds])
 
   useEffect(() => {
     const onPop = () => setPlace(placeOfUrl())
@@ -109,5 +118,7 @@ export function SessionReplay() {
       />
     )
   }
-  return <StudyList onOpen={(id) => go({ study: id })} startImported={startImported} />
+  return (
+    <StudyList onOpen={(id) => go({ study: id })} startImported={startImported} pickedSessionIds={pickedSessionIds} />
+  )
 }

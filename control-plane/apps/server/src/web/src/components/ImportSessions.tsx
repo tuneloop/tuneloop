@@ -1,109 +1,207 @@
 /**
- * Import sessions from a developer's machine (docs/local-session-import.md).
+ * Import session transcripts from a developer's machine (`docs/local-session-import.md`),
+ * aligned with Onboarding Step 1 (`ImportStep.tsx`):
  *
- * The sessions Claude Code, Codex, pi and OpenCode keep on disk can be studied like captured ones, so a deployment
- * the gateway has never seen traffic through still has something to study. This hands out the one command that
- * uploads them: the client this control plane serves, run by `npx` on the developer's own machine, with the server
- * and a fresh import token filled in.
- *
- * The token is minted when the developer asks for the command, not when this opens: it is shown once (only its hash
- * is stored), and a dialog left open should not leave tokens behind. It can upload sessions and their repos, nothing
- * else, and Gateway → Keys revokes it.
- *
- * No heading of its own: Sessions shows it in a dialog that carries one, and the onboarding walkthrough is to show it
- * as one of its steps.
+ * - Auto-prepares the `npx` import command on open (cached in `sessionStorage`
+ *   keyed by `userId` so reopening the dialog does not mint duplicate tokens),
+ *   with a one-click `Regenerate token` action.
+ * - Leads with the upload command and tucks `--dry-run` and CLI filter flags
+ *   into a collapsible disclosure.
+ * - Polls `/api/import/status` every 2s while open to display live upload/parse
+ *   progress and notify the `Sessions` list as new transcripts finish parsing.
  */
-import { useEffect, useState } from 'react'
-import { imports } from '@/lib/api'
-import { Button } from '@/components/ui/button'
-import { Panel } from '@/components/ui/panel'
-import { Alert } from '@/components/ui/misc'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
+import { imports as importsApi, type UserImportStatusResponse } from '@/lib/api'
+import { prepareImportCommand, readCachedImportCommand, type ImportCommandInfo } from '@/lib/onboarding-import-token'
+import { isLocalDockerInstall } from '@/lib/onboarding-sessions'
+import { CommandBlock } from '@/pages/onboarding/parts'
+import { Alert, Badge } from '@/components/ui/misc'
+import { useSession } from '@/session'
 
-function Command({ label, text }: { label: string; text: string }) {
-  const [copied, setCopied] = useState(false)
-  return (
-    <div className="mt-3">
-      <div className="mb-1 flex items-center justify-between gap-2">
-        <span className="text-xs text-muted-fg">{label}</span>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          onClick={() => {
-            void navigator.clipboard?.writeText(text)
-            setCopied(true)
-          }}
-        >
-          {copied ? 'Copied' : 'Copy'}
-        </Button>
-      </div>
-      <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-border bg-surface p-3 font-mono text-xs">
-        {text}
-      </pre>
-    </div>
-  )
-}
+const POLL_MS = 2_000
 
-export function ImportSessions() {
-  const [client, setClient] = useState<{ client: string; server: string } | null>(null)
-  const [token, setToken] = useState<string | null>(null)
-  const [error, setError] = useState<Error | null>(null)
-  const [busy, setBusy] = useState(false)
+export function ImportSessions({ onImported }: { onImported?: () => void } = {}) {
+  const { me } = useSession()
+  const userId = me?.user.id ?? 'viewer'
+  const [cmdInfo, setCmdInfo] = useState<ImportCommandInfo | null>(() => readCachedImportCommand(userId))
+  const [minting, setMinting] = useState(false)
+  const [cmdError, setCmdError] = useState<Error | null>(null)
+  const [flagsOpen, setFlagsOpen] = useState(false)
+  const [status, setStatus] = useState<UserImportStatusResponse | null>(null)
+  const baselineRef = useRef<number | null>(null)
+  const lastNotifiedRef = useRef<number | null>(null)
 
   useEffect(() => {
-    imports.client().then(setClient, (err: Error) => setError(err))
-  }, [])
+    let live = true
+    const cached = readCachedImportCommand(userId)
+    if (cached) {
+      setCmdInfo(cached)
+      return
+    }
+    setMinting(true)
+    setCmdError(null)
+    prepareImportCommand(userId)
+      .then((next) => {
+        if (live) setCmdInfo(next)
+      })
+      .catch((err: unknown) => {
+        if (live) setCmdError(err as Error)
+      })
+      .finally(() => {
+        if (live) setMinting(false)
+      })
+    return () => {
+      live = false
+    }
+  }, [userId])
 
-  const command = (dryRun: boolean) =>
-    client && token
-      ? `npx -y ${client.client} --server ${client.server} --token ${token}${dryRun ? ' --dry-run' : ''}`
-      : ''
+  const regenerate = useCallback(async () => {
+    setMinting(true)
+    setCmdError(null)
+    try {
+      const next = await prepareImportCommand(userId, { forceNew: true })
+      setCmdInfo(next)
+    } catch (err) {
+      setCmdError(err as Error)
+    } finally {
+      setMinting(false)
+    }
+  }, [userId])
+
+  useEffect(() => {
+    let live = true
+    let timer: number | undefined
+
+    const poll = () => {
+      importsApi
+        .status()
+        .then((res) => {
+          if (!live) return
+          if (baselineRef.current === null) {
+            baselineRef.current = res.sessionsImported
+            lastNotifiedRef.current = res.sessionsImported
+          } else if (res.sessionsImported !== lastNotifiedRef.current) {
+            lastNotifiedRef.current = res.sessionsImported
+            onImported?.()
+          }
+          setStatus(res)
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (live) timer = window.setTimeout(poll, POLL_MS)
+        })
+    }
+
+    const onFocus = () => {
+      window.clearTimeout(timer)
+      poll()
+    }
+
+    poll()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      live = false
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [onImported])
+
+  const uploadCmd = cmdInfo ? `npx -y ${cmdInfo.client} --server ${cmdInfo.server} --token ${cmdInfo.token}` : ''
+  const dryRunCmd = uploadCmd ? `${uploadCmd} --dry-run` : ''
+  const localDocker = isLocalDockerInstall(window.location.hostname, status?.offersDocker === true)
+  const newlyImported =
+    status && baselineRef.current !== null ? Math.max(0, status.sessionsImported - baselineRef.current) : 0
 
   return (
-    <div className="flex flex-col gap-5">
-      {error && <Alert>{error.message}</Alert>}
-      <div className="flex flex-col gap-4">
-        <p className="text-[13px] text-muted-fg">
-          Upload Claude Code, Codex, Pi and Opencode transcripts on your machine. Run the command below: needs Node 22
-          or later.
-        </p>
-        <div>
-          {!token ? (
-            <Button
-              type="button"
-              disabled={busy || !client}
-              onClick={async () => {
-                setBusy(true)
-                setError(null)
-                try {
-                  setToken((await imports.mintToken()).token)
-                } catch (err) {
-                  setError(err as Error)
-                } finally {
-                  setBusy(false)
-                }
-              }}
-            >
-              Make my import command
-            </Button>
-          ) : (
-            <Panel
-              title="Your import command"
-              caption="The token in it is shown once and can only upload sessions and their repos. Revoke it under Gateway → Keys."
-            >
-              <Command label="First, see what would be sent (nothing is uploaded):" text={command(true)} />
-              <Command label="Then upload:" text={command(false)} />
-            </Panel>
-          )}
+    <div className="flex flex-col gap-4">
+      <p className="text-[13.5px] leading-relaxed text-muted-fg">
+        {localDocker
+          ? 'Reads Claude Code, Codex, opencode, and pi transcripts and git repositories on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
+          : `Reads Claude Code, Codex, opencode, and pi transcripts and git repositories on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
+      </p>
+
+      {cmdError ? (
+        <Alert>
+          Could not prepare the import command: {cmdError.message}{' '}
+          <button type="button" className="ml-1 font-medium underline" onClick={() => void regenerate()}>
+            Try again
+          </button>
+        </Alert>
+      ) : !cmdInfo ? (
+        <div className="rounded-control border border-border bg-muted/30 px-4 py-4 text-[13px] text-muted-fg">
+          Preparing your import command…
         </div>
-        <div className="text-xs text-muted-fg">
-          Every harness is read by default. Narrow it with <code className="font-mono">--since 14</code> (days),{' '}
-          <code className="font-mono">--dir ~/work/repo</code> (only sessions that ran there),{' '}
-          <code className="font-mono">--harness claude-code,codex</code> and{' '}
-          <code className="font-mono">--limit 20</code>. A repo sends the branches in use while its sessions ran;{' '}
-          <code className="font-mono">--no-repos</code> sends the sessions alone. Claude Code deletes its transcripts
-          after 30 days unless told otherwise, so older sessions may be gone. Imported sessions appear in this list,
-          owned by you.
+      ) : (
+        <div className="flex flex-col gap-1.5">
+          <CommandBlock label="Run this in your terminal (requires Node 22+):" text={uploadCmd} />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted-fg">
+            <span>This token can only upload sessions and repositories. Revoke it anytime under Gateway → Keys.</span>
+            <button
+              type="button"
+              className="underline hover:text-primary"
+              disabled={minting}
+              onClick={() => void regenerate()}
+            >
+              {minting ? 'Minting…' : 'Regenerate token'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {cmdInfo ? (
+        <div className="border-t border-border pt-3 text-[12.5px]">
+          <button
+            type="button"
+            onClick={() => setFlagsOpen((v) => !v)}
+            className="inline-flex items-center gap-1 font-medium text-muted-fg hover:text-fg"
+          >
+            {flagsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            Preview or narrow what gets imported
+          </button>
+          {flagsOpen ? (
+            <div className="mt-2.5 flex flex-col gap-3 pl-4 text-muted-fg">
+              <CommandBlock label="Dry-run preview (uploads nothing):" text={dryRunCmd} />
+              <p className="leading-relaxed">
+                Narrow with <code className="font-mono text-fg">--since 14</code> (days),{' '}
+                <code className="font-mono text-fg">--dir ~/work/repo</code>,{' '}
+                <code className="font-mono text-fg">--harness claude-code,codex</code>,{' '}
+                <code className="font-mono text-fg">--limit 20</code>, or{' '}
+                <code className="font-mono text-fg">--no-repos</code> (transcripts only, without git history for
+                replay).
+              </p>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-control border border-border bg-muted/30 px-4 py-2.5 text-[13px]">
+        <div className="flex items-center gap-2.5">
+          {status && status.uploadsPending > 0 ? (
+            <>
+              <Badge tone="warn">Importing</Badge>
+              <span>
+                Processing uploaded transcripts ({status.uploadsPending} remaining
+                {newlyImported > 0 ? `, ${newlyImported} added` : ''})…
+              </span>
+            </>
+          ) : newlyImported > 0 ? (
+            <>
+              <Badge tone="primary">Imported</Badge>
+              <span>
+                Added <span className="font-semibold">{newlyImported}</span> new{' '}
+                {newlyImported === 1 ? 'session' : 'sessions'} to your list.
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="size-2 animate-pulse rounded-full bg-muted-fg" aria-hidden />
+              <span className="text-muted-fg">
+                Waiting for you to run the import command…
+                {status && status.sessionsImported > 0 ? ` (${status.sessionsImported} previously imported)` : ''}
+              </span>
+            </>
+          )}
         </div>
       </div>
     </div>
