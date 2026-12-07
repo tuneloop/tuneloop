@@ -1265,7 +1265,9 @@ export interface StudyConfig {
 
 export interface StudySession {
   sessionId: string
-  /** Its title, else its first prompt. */
+  /** Whether this viewer may inspect the session's prompts, patches, and replay runs. */
+  openable: boolean
+  /** Its title, else its first prompt; null when `!openable`. */
   title: string | null
   firstPrompt: string | null
   harness: string

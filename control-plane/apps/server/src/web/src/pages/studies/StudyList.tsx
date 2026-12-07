@@ -22,7 +22,9 @@ import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/ca
 import { Input } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
+import { isAdmin } from '@/lib/roles'
 import { cn } from '@/lib/utils'
+import { useSession } from '@/session'
 import { costDeltaText, signed } from '../benchmarks/Judging'
 import {
   POLL_MS,
@@ -75,6 +77,8 @@ export function StudyList({
   onOpen: (id: string) => void
   startImported?: boolean
 }) {
+  const { me } = useSession()
+  const canConfigure = isAdmin(me?.user.role)
   const [rows, setRows] = useState<StudyListItem[] | null>(getCachedStudyList)
   const [error, setError] = useState<Error | null>(null)
   const [creating, setCreating] = useState(false)
@@ -230,7 +234,42 @@ export function StudyList({
       {setupError ? <Alert>{setupError.message}</Alert> : null}
 
       {sandbox ? (
-        showFullInfra ? (
+        !canConfigure ? (
+          !setup ? (
+            <div id="sandbox-setup-card">
+              <Alert tone="info">
+                Ask an organization admin to configure the replay environment before starting a study.
+              </Alert>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-panel border border-border bg-surface px-4 py-2.5 text-[13px] shadow-card">
+              <span className="text-[11.5px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
+                Replay environment
+              </span>
+              <Badge tone={setup.checkError ? 'warn' : 'primary'}>{SANDBOX_PROVIDER_NAMES[setup.provider]}</Badge>
+              <span className="text-muted-fg">
+                {setup.miningModel ? (
+                  <>
+                    Prep & grading:{' '}
+                    <span className="font-mono text-[12px] text-fg">{shortModel(setup.miningModel)}</span>
+                  </>
+                ) : (
+                  'Preparation & grading model not configured'
+                )}
+                {setup.judges.length ? (
+                  <>
+                    {' '}
+                    · Judges:{' '}
+                    <span className="font-mono text-[12px] text-fg">{setup.judges.map(shortModel).join(', ')}</span>
+                  </>
+                ) : null}
+                {' · '}
+                {readyRepos > 0 ? `${plural(readyRepos, 'repo image')} ready` : 'Images built on first study'}
+                {setup.checkError ? ` · ${setup.checkError}` : ''}
+              </span>
+            </div>
+          )
+        ) : showFullInfra ? (
           <div className="flex flex-col gap-3">
             {setup && !infraNeedsAttention ? (
               <div className="flex items-center justify-between">
@@ -299,7 +338,9 @@ export function StudyList({
             <div className="font-heading text-[16px] font-semibold text-fg">No studies yet</div>
             <p className="max-w-[460px] text-[13.5px] text-muted-fg">
               {sandbox && !sandbox.setup
-                ? 'Configure your replay sandboxes and preparation model above to start benchmarking sessions.'
+                ? canConfigure
+                  ? 'Configure your replay sandboxes and preparation model above to start benchmarking sessions.'
+                  : 'Ask an organization admin to configure the replay environment before starting a study.'
                 : 'Pick one or more recorded coding sessions and compare candidate models or signal-based routing configs side by side.'}
             </p>
             {(!sandbox || sandbox.setup) && (

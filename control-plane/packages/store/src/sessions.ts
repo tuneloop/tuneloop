@@ -108,12 +108,12 @@ export interface SessionVisibility {
 }
 
 /**
- * "The viewer may open this session", over the list's `s` and its LEFT
- * JOINed key `k`. Never null: a session with no key is no one's.
+ * "The viewer may open this session", over a `sessions` row `sAlias` and its
+ * LEFT JOINed `api_keys` row `kAlias`. Never null: a session with no key is no one's.
  */
-function visibleSql(v: SessionVisibility, bind: (value: unknown) => string): string {
-  const own = `COALESCE(k.user_id = ${bind(v.userId)}, false)`
-  return v.teamId ? `(${own} OR COALESCE(${sessionTeamSql('s')} = ${bind(v.teamId)}, false))` : own
+export function visibleSql(v: SessionVisibility, bind: (value: unknown) => string, sAlias = 's', kAlias = 'k'): string {
+  const own = `COALESCE(${kAlias}.user_id = ${bind(v.userId)}, false)`
+  return v.teamId ? `(${own} OR COALESCE(${sessionTeamSql(sAlias)} = ${bind(v.teamId)}, false))` : own
 }
 
 const OWNER = `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id

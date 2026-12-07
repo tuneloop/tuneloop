@@ -53,7 +53,7 @@ import { studySteps, type StudySteps } from './study-steps'
 import { checkRubrics, withEdits, type RubricEdits, type StudyRubrics } from './study-rubrics'
 import { hasImportedRepo } from './repo-bundles'
 import { newStudyConfigId, newStudyId } from './ids'
-import { REBUILT, sessionTitle } from './sessions'
+import { REBUILT, sessionTitle, visibleSql, type SessionVisibility } from './sessions'
 import { FROM_SIDE, HARNESSES, MAX_PARALLEL, ratingsOf, type CellCheck, type Ratings } from './replay'
 import {
   RoutingDraftRefused,
@@ -101,6 +101,8 @@ export interface StudySettings {
    * made while the mining service had written no defaults, which its replay loop gives them as it starts.
    */
   rubrics?: StudyRubrics
+  /** Non-admin creator scope (`{ userId, teamId }`), restricting random session picks. */
+  scope?: SessionVisibility
 }
 
 export type StudyBaseline = Baseline
@@ -128,7 +130,9 @@ export interface StudyConfig {
 
 export interface StudySession {
   sessionId: string
-  /** Its title, else its first prompt (`sessionTitle`). */
+  /** Whether this viewer may inspect the session's prompts, patches, and replay runs (`canOpenSession`). */
+  openable: boolean
+  /** Its title, else its first prompt (`sessionTitle`); null when `!openable`. */
   title: string | null
   firstPrompt: string | null
   harness: string
@@ -514,6 +518,8 @@ export interface NewStudy {
   /** Run every config of every session again, reusing no earlier study's run (AL-245). */
   force?: boolean
   createdBy: string
+  /** Non-admin creator visibility, scoping chosen validation and random session picks. */
+  visibleTo?: SessionVisibility
 }
 
 /** Why a study could not be made: a 400 for what was asked, a 409 for what the organization must do first, a 422 for a config the gateway refused. */
@@ -623,13 +629,21 @@ async function readiness(db: DB, orgId: string) {
 }
 
 /** Sessions a study could pick in the range: mineable (`tr_mineable_sessions`), in a harness replay runs. */
-async function pickable(db: DB, orgId: string, since: Date | null, until: Date | null) {
+async function pickable(db: DB, orgId: string, since: Date | null, until: Date | null, visible?: SessionVisibility) {
+  const params: unknown[] = [orgId, since, until, [...HARNESSES]]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  const join = visible ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
+  const vis = visible ? ` AND ${visibleSql(visible, bind)}` : ''
   const row = await db.get<{ n: number; mean: string | number | null }>(
     `SELECT count(*)::int AS n, avg(s.cost_usd) AS mean
        FROM tr_mineable_sessions($1, $2, $3) m
        JOIN sessions s ON s.org_id = $1 AND s.session_id = m.session_id
-      WHERE s.source = ANY($4)`,
-    [orgId, since, until, [...HARNESSES]],
+       ${join}
+      WHERE s.source = ANY($4)${vis}`,
+    params,
   )
   return { pickable: row?.n ?? 0, meanCostUsd: row?.mean == null ? null : Number(row.mean) }
 }
@@ -637,14 +651,21 @@ async function pickable(db: DB, orgId: string, since: Date | null, until: Date |
 /**
  * Why each of the chosen sessions can't be run in a study, or null when every
  * one can: what `pickable` counts, anywhere in time. Another organization's
- * session is one there is not.
+ * session (or one outside `visible`) is one there is not.
  */
-async function unrunnable(db: DB, orgId: string, ids: string[]): Promise<string | null> {
+async function unrunnable(db: DB, orgId: string, ids: string[], visible?: SessionVisibility): Promise<string | null> {
   if (!ids.length) return null
+  const params: unknown[] = [orgId, ids]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  const join = visible ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
+  const vis = visible ? ` AND ${visibleSql(visible, bind)}` : ''
   const rows = await db.all<{ id: string; source: string; synthetic: string | null; rebuilt: boolean }>(
     `SELECT s.session_id AS id, s.source, s.synthetic, ${REBUILT} AS rebuilt
-       FROM sessions s WHERE s.org_id = $1 AND s.session_id = ANY($2)`,
-    [orgId, ids],
+       FROM sessions s ${join} WHERE s.org_id = $1 AND s.session_id = ANY($2)${vis}`,
+    params,
   )
   const found = new Map(rows.map((r) => [r.id, r]))
   const why = ids.flatMap((id) => {
@@ -719,12 +740,13 @@ export async function studyOptions(
   orgId: string,
   since: Date | null,
   until: Date | null,
+  visible?: SessionVisibility,
 ): Promise<StudyOptions> {
   const { why, signalsWhy, setup, routing } = await readiness(db, orgId)
   const [signals, models, sessions, planning, rubrics] = await Promise.all([
     publishedSignals(db, orgId),
     miningModels(db, orgId),
-    pickable(db, orgId, since, until),
+    pickable(db, orgId, since, until, visible),
     supportMeans(db, orgId),
     rubricDefaults(db),
   ])
@@ -844,6 +866,7 @@ export async function createStudy(
     grader: input.settings.grader ?? m,
     simulator: input.settings.simulator ?? m,
     environment: input.settings.environment ?? m,
+    ...(input.visibleTo ? { scope: { userId: input.visibleTo.userId, teamId: input.visibleTo.teamId } } : {}),
   }
   for (const role of ['grader', 'simulator', 'environment'] as const) {
     if (!served.has(settings[role])) {
@@ -916,7 +939,7 @@ export async function createStudy(
   if (runs > MAX_STUDY_RUNS) {
     throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
   }
-  const cannot = await unrunnable(db, input.orgId, chosen)
+  const cannot = await unrunnable(db, input.orgId, chosen, input.visibleTo)
   if (cannot) throw new StudyRefused(400, cannot)
 
   // Every draft validated before any is written, one at a time, so the first
@@ -985,7 +1008,21 @@ export async function createStudy(
     }
     await setOnboardingStatus(tx, input.orgId, 'completed')
   })
-  return (await readStudy(db, input.orgId, id))!
+  return (await readStudy(db, input.orgId, id, input.visibleTo))!
+}
+
+/** Lightweight creator & scope check for authorization before study mutations. */
+export async function studyMeta(
+  db: DB,
+  orgId: string,
+  id: string,
+): Promise<{ createdBy: string; scope?: SessionVisibility } | undefined> {
+  const row = await db.get<{ createdBy: string; scope: SessionVisibility | null }>(
+    `SELECT created_by AS "createdBy", settings -> 'scope' AS scope FROM studies WHERE org_id = $1 AND id = $2`,
+    [orgId, id],
+  )
+  if (!row) return undefined
+  return { createdBy: row.createdBy, ...(row.scope ? { scope: row.scope } : {}) }
 }
 
 // ---- adding to a study (AL-286) ----
@@ -1007,6 +1044,7 @@ interface Addable {
   baselineModel: string | null
   since: Date | null
   until: Date | null
+  scope: SessionVisibility | null
   /** Those it picks at random, and those it was given by hand: what it means to keep. */
   sessionsWanted: number
   sessionsChosen: number
@@ -1017,6 +1055,7 @@ interface Addable {
 async function addable(db: DB, orgId: string, id: string): Promise<Addable | undefined> {
   const row = await db.get<Addable>(
     `SELECT s.label, s.status, s.baseline_model AS "baselineModel", s.since, s.until,
+            s.settings -> 'scope' AS scope,
             s.sessions_wanted AS "sessionsWanted",
             (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.chosen)
               AS "sessionsChosen",
@@ -1074,19 +1113,33 @@ async function reopen(tx: DB, orgId: string, id: string): Promise<boolean> {
 const ENDED_MEANWHILE = 'The study was cancelled or failed meanwhile.'
 
 /** The options for adding to a study: the New study dialog's over its range, and what it has left to add. */
-export async function studyAddOptions(db: DB, orgId: string, id: string): Promise<StudyAddOptions | undefined> {
+export async function studyAddOptions(
+  db: DB,
+  orgId: string,
+  id: string,
+  visible?: SessionVisibility,
+): Promise<StudyAddOptions | undefined> {
   const study = await addable(db, orgId, id)
   if (!study) return undefined
+  const pickScope = visible ?? study.scope ?? undefined
+  const leftParams: unknown[] = [orgId, study.since, study.until, [...HARNESSES], id]
+  const bind = (value: unknown) => {
+    leftParams.push(value)
+    return `$${leftParams.length}`
+  }
+  const join = pickScope ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
+  const vis = pickScope ? ` AND ${visibleSql(pickScope, bind)}` : ''
   const [options, left, configsRefused] = await Promise.all([
-    studyOptions(db, orgId, study.since, study.until),
+    studyOptions(db, orgId, study.since, study.until, pickScope),
     db.get<{ n: number }>(
       `SELECT count(*)::int AS n
          FROM tr_mineable_sessions($1, $2, $3) m
          JOIN sessions s ON s.org_id = $1 AND s.session_id = m.session_id
-        WHERE s.source = ANY($4)
+         ${join}
+        WHERE s.source = ANY($4)${vis}
           AND NOT EXISTS (SELECT 1 FROM study_sessions x
                            WHERE x.org_id = $1 AND x.study_id = $5 AND x.session_id = m.session_id)`,
-      [orgId, study.since, study.until, [...HARNESSES], id],
+      leftParams,
     ),
     versionsRefusal(db, orgId, id),
   ])
@@ -1100,6 +1153,7 @@ export interface StudySessionsToAdd {
   chosen: string[]
   /** How many more to pick at random from its range. */
   sessions: number
+  visibleTo?: SessionVisibility
 }
 
 /**
@@ -1131,7 +1185,7 @@ export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promi
   if (runs > MAX_STUDY_RUNS) {
     throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
   }
-  const cannot = await unrunnable(db, input.orgId, chosen)
+  const cannot = await unrunnable(db, input.orgId, chosen, input.visibleTo ?? study.scope ?? undefined)
   if (cannot) throw new StudyRefused(400, cannot)
 
   await db.tx(async (tx) => {
@@ -1153,7 +1207,7 @@ export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promi
       )
     }
   })
-  return readStudy(db, input.orgId, input.id)
+  return readStudy(db, input.orgId, input.id, input.visibleTo)
 }
 
 export interface StudyConfigsToAdd {
@@ -1162,6 +1216,7 @@ export interface StudyConfigsToAdd {
   /** As a new study's: several models on an entry are a config each, every combination made. */
   rule: StudyRule
   createdBy: string
+  visibleTo?: SessionVisibility
 }
 
 /** A draft's routing as it was made, served under the id it was made from rather than the draft's own. */
@@ -1279,7 +1334,7 @@ export async function addStudyConfigs(
       })
     }
   })
-  return readStudy(db, input.orgId, input.id)
+  return readStudy(db, input.orgId, input.id, input.visibleTo)
 }
 
 interface StudyRow {
@@ -1476,12 +1531,25 @@ const LATEST_PREP = `LEFT JOIN LATERAL (
          ) p ON true`
 
 /** One study, with its configs, its kept sessions and their runs; undefined for one the organization doesn't have. */
-export async function readStudy(db: DB, orgId: string, id: string): Promise<Study | undefined> {
+export async function readStudy(
+  db: DB,
+  orgId: string,
+  id: string,
+  visible?: SessionVisibility,
+): Promise<Study | undefined> {
   const row = await db.get<StudyRow>(`SELECT ${STUDY_COLUMNS} ${STUDY_FROM} WHERE s.org_id = $1 AND s.id = $2`, [
     orgId,
     id,
   ])
   if (!row) return undefined
+  const sessParams: unknown[] = [orgId, id]
+  const bindSess = (value: unknown) => {
+    sessParams.push(value)
+    return `$${sessParams.length}`
+  }
+  const openableJoin = visible ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
+  const openableExpr = visible ? visibleSql(visible, bindSess) : 'true'
+  const pickScope = row.settings.scope ?? visible
   const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats, rangePickable, support, steps] =
     await Promise.all([
       db.all<{
@@ -1513,6 +1581,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       ),
       db.all<{
         sessionId: string
+        openable: boolean
         title: string | null
         firstPrompt: string | null
         harness: string | null
@@ -1529,7 +1598,8 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       }>(
         // Its flags without their detail, which the session's own page reads. Its prep's progress only while the
         // prep runs: what an ended one last wrote is left in its row.
-        `SELECT x.session_id AS "sessionId", ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
+        `SELECT x.session_id AS "sessionId", (${openableExpr}) AS openable,
+                ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
                 s.source AS harness, s.repo,
                 s.started_at AS "startedAt", x.chosen, x.turns, x.touched,
                 coalesce(p.status, 'queued') AS prep, p.error AS "prepError",
@@ -1545,10 +1615,11 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
                 ) END AS reference
            FROM study_sessions x
            LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+           ${openableJoin}
            ${LATEST_PREP}
           WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept
           ORDER BY x.labelled_at, x.session_id`,
-        [orgId, id],
+        sessParams,
       ),
       db.all<RunSummaryRow & { sessionId: string; configId: string }>(
         `SELECT x.session_id AS "sessionId", x.config_id AS "configId", ${RUN_SUMMARY}, ${REUSED_FROM} ${READS}`,
@@ -1587,7 +1658,9 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
           GROUP BY x.config_id ORDER BY avg(r.score) DESC, x.config_id`,
         [orgId, id],
       ),
-      row.sessionsWanted && !row.sessionsKept ? pickable(db, orgId, row.since, row.until) : Promise.resolve(null),
+      row.sessionsWanted && !row.sessionsKept
+        ? pickable(db, orgId, row.since, row.until, pickScope)
+        : Promise.resolve(null),
       supportMeans(db, orgId),
       studySteps(db, orgId, id, {
         createdAt: iso(row.createdAt)!,
@@ -1610,7 +1683,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
           atRandom: row.sessionsWanted,
           rangeMeanUsd:
             rangePickable?.meanCostUsd ??
-            (row.sessionsWanted ? (await pickable(db, orgId, row.since, row.until)).meanCostUsd : null),
+            (row.sessionsWanted ? (await pickable(db, orgId, row.since, row.until, pickScope)).meanCostUsd : null),
         })
   return {
     ...listItem(row),
@@ -1625,8 +1698,11 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     finishedAt: iso(row.finishedAt),
     createdBy: row.createdBy,
     configs: configs.map((c) => ({ ...c, servedAs: c.model ?? c.servedAs ?? '' })),
-    sessions: sessions.map(({ prepProgressAt, ...s }) => ({
+    sessions: sessions.map(({ prepProgressAt, openable, ...s }) => ({
       ...s,
+      openable: Boolean(openable),
+      title: openable ? s.title : null,
+      firstPrompt: openable ? s.firstPrompt : null,
       harness: s.harness ?? 'unknown',
       startedAt: iso(s.startedAt),
       prepProgress: prepProgressOf(s.prepProgress, prepProgressAt),
@@ -1774,13 +1850,21 @@ function prepProgressOf(p: Record<string, unknown> | null, at: Date | null): Stu
   }
 }
 
-/** One run of the organization's, for its page; undefined when it has none by that id. */
+/** One run of the organization's, for its page; undefined when it has none by that id (or viewer cannot open its session). */
 export async function readStudyRun(
   db: DB,
   orgId: string,
   id: string,
   contextStudyId?: string | null,
+  visible?: SessionVisibility,
 ): Promise<StudyRunResult | undefined> {
+  const params: unknown[] = [orgId, id]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  const visJoin = visible ? `LEFT JOIN api_keys k ON k.id = x.key_id AND k.org_id = x.org_id` : ''
+  const visWhere = visible ? ` AND ${visibleSql(visible, bind, 'x', 'k')}` : ''
   const row = await db.get<
     RunSummaryRow & {
       studyId: string
@@ -1817,8 +1901,9 @@ export async function readStudyRun(
        JOIN study_configs c ON c.org_id = r.org_id AND c.study_id = r.study_id AND c.id = r.config_id
        LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
        LEFT JOIN sessions x ON x.org_id = r.org_id AND x.session_id = r.session_id
-      WHERE r.org_id = $1 AND r.id = $2`,
-    [orgId, id],
+       ${visJoin}
+      WHERE r.org_id = $1 AND r.id = $2${visWhere}`,
+    params,
   )
   if (!row) return undefined
   const ctx =
@@ -1956,11 +2041,27 @@ export async function readStudyRun(
   }
 }
 
-/** The digest of a blob a run's row names; null when it names none by that name, or there is no such run. */
-export async function studyRunBlobDigest(db: DB, orgId: string, id: string, name: string): Promise<string | null> {
+/** The digest of a blob a run's row names; null when it names none by that name, or there is no such run (or viewer cannot open its session). */
+export async function studyRunBlobDigest(
+  db: DB,
+  orgId: string,
+  id: string,
+  name: string,
+  visible?: SessionVisibility,
+): Promise<string | null> {
+  const params: unknown[] = [orgId, id, name]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  const visJoin = visible
+    ? `LEFT JOIN sessions x ON x.org_id = r.org_id AND x.session_id = r.session_id
+       LEFT JOIN api_keys k ON k.id = x.key_id AND k.org_id = x.org_id`
+    : ''
+  const visWhere = visible ? ` AND ${visibleSql(visible, bind, 'x', 'k')}` : ''
   const row = await db.get<{ digest: string | null }>(
-    `SELECT blobs ->> $3 AS digest FROM study_runs WHERE org_id = $1 AND id = $2`,
-    [orgId, id, name],
+    `SELECT r.blobs ->> $3 AS digest FROM study_runs r ${visJoin} WHERE r.org_id = $1 AND r.id = $2${visWhere}`,
+    params,
   )
   return row?.digest ?? null
 }
@@ -1983,25 +2084,37 @@ interface StoredReference {
   summary?: Record<string, unknown>
 }
 
-const KEPT_SESSION = `FROM study_sessions x ${LATEST_PREP}
-  WHERE x.org_id = $1 AND x.study_id = $2 AND x.session_id = $3 AND x.kept`
+function keptSessionFrom(visible: SessionVisibility | undefined, bind: (value: unknown) => string): string {
+  const visJoin = visible
+    ? `LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+       LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id`
+    : ''
+  const visWhere = visible ? ` AND ${visibleSql(visible, bind)}` : ''
+  return `FROM study_sessions x ${visJoin} ${LATEST_PREP}
+    WHERE x.org_id = $1 AND x.study_id = $2 AND x.session_id = $3 AND x.kept${visWhere}`
+}
 
 /**
  * A kept session's reference, from its latest prep; null when that prep made
  * none (it is running, failed, or is from before references), undefined when
- * the study did not keep the session or the organization has no such study.
+ * the study did not keep the session or the organization has no such study (or viewer cannot open the session).
  */
 export async function readStudySessionReference(
   db: DB,
   orgId: string,
   studyId: string,
   sessionId: string,
+  visible?: SessionVisibility,
 ): Promise<StudySessionReference | null | undefined> {
-  const row = await db.get<{ reference: StoredReference | null }>(`SELECT p.reference ${KEPT_SESSION}`, [
-    orgId,
-    studyId,
-    sessionId,
-  ])
+  const params: unknown[] = [orgId, studyId, sessionId]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  const row = await db.get<{ reference: StoredReference | null }>(
+    `SELECT p.reference ${keptSessionFrom(visible, bind)}`,
+    params,
+  )
   if (!row) return undefined
   const r = row.reference
   if (!r) return null
@@ -2025,7 +2138,7 @@ export async function readStudySessionReference(
 /**
  * The digest of one of a kept session's reference patches, by its place
  * (`patches[n]`); null when there is none there, or the study did not keep
- * the session.
+ * the session (or viewer cannot open the session).
  */
 export async function studySessionPatchDigest(
   db: DB,
@@ -2033,10 +2146,16 @@ export async function studySessionPatchDigest(
   studyId: string,
   sessionId: string,
   n: number,
+  visible?: SessionVisibility,
 ): Promise<string | null> {
+  const params: unknown[] = [orgId, studyId, sessionId, n]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
   const row = await db.get<{ digest: string | null }>(
-    `SELECT p.reference -> 'patches' -> $4::int ->> 'patch_blob' AS digest ${KEPT_SESSION}`,
-    [orgId, studyId, sessionId, n],
+    `SELECT p.reference -> 'patches' -> $4::int ->> 'patch_blob' AS digest ${keptSessionFrom(visible, bind)}`,
+    params,
   )
   return row?.digest ?? null
 }

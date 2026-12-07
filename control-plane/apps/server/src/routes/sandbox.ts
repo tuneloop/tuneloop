@@ -39,6 +39,7 @@ import {
   sandboxRecipe,
   saveSandboxRecipe,
   canEditConfig,
+  canReadConfig,
   deleteSandboxSetup,
   miningModels,
   offeredSandboxProviders,
@@ -114,7 +115,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
 
   app.get('/api/sandbox', async (request, reply) => {
     const v = viewer(request)
-    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    if (!canReadConfig(v)) return reply.code(403).send({ error: 'not permitted' })
     return reply.send({
       offered,
       defaultBaseImage: deps.defaultBaseImage,
@@ -183,7 +184,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
 
   app.get('/api/sandbox/recipe', async (request, reply) => {
     const v = viewer(request)
-    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    if (!canReadConfig(v)) return reply.code(403).send({ error: 'not permitted' })
     return reply.send(await sandboxRecipe(deps.db, v.orgId, deps.defaultBaseImage))
   })
 
