@@ -115,7 +115,7 @@ export function Routing() {
             </div>
             <CardDescription>
               Requests naming an explicit model are routed directly to that model. Enable auto-routing so coding agents
-              configured with <span className="font-mono">model: auto</span> are matched against your signals and
+              configured with <span className="font-mono">tuneloop-auto</span> are matched against your signals and
               routing rules.
             </CardDescription>
           </CardHeader>
@@ -1152,7 +1152,7 @@ function RoutingSettings({
             const num = (k: string, d: number) => Number(f.get(k) ?? d)
             onSave(
               routingPayload(routing, {
-                modelId: String(f.get('modelId')).trim() || 'auto',
+                modelId: String(f.get('modelId')).trim(),
                 horizonCalls: num('horizonCalls', 3),
                 outputTokensPerCall: num('outputTokensPerCall', 350),
                 switchThresholdUsd: num('switchThresholdUsd', 0),
@@ -1165,7 +1165,7 @@ function RoutingSettings({
           }}
         >
           <Field label="Auto-routing model ID">
-            <Input {...NO_AUTOFILL_PROPS} name="modelId" defaultValue={routing.modelId} disabled={!canEdit} />
+            <Input {...NO_AUTOFILL_PROPS} name="modelId" defaultValue={routing.modelId} disabled={!canEdit} required />
           </Field>
           <Field
             label="Prioritize subscriptions"

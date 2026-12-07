@@ -947,6 +947,16 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
         stage: 'plan',
       })
     }
+    if (plan.signals && !plan.routing) {
+      const ruleInUse = await deps.db.get(`SELECT 1 FROM org_rule_matches WHERE org_id = $1 LIMIT 1`, [viewer.orgId])
+      if (ruleInUse) {
+        return reply.code(409).send({
+          error:
+            'auto-routing rules reference existing signals: include `routing:` in the imported document, or edit signals on the Signals page',
+          stage: 'write',
+        })
+      }
+    }
     const warnings = [...notes, ...plan.warnings]
 
     // Everything below is one transaction, and the two deliberate throws are

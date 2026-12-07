@@ -383,6 +383,15 @@ describe('refusals a person can act on', () => {
     expect(res.statusCode).toBe(403)
   })
 
+  it('refuses a signals-only import with a 409 when active routing rules match on signals', async () => {
+    await importDoc(owner, FULL)
+    const res = await importDoc(owner, {
+      signals: [{ name: 'task_type', method: 'llm', values: [{ name: 'coding:explore' }] }],
+    })
+    expect(res.statusCode).toBe(409)
+    expect((res.json() as { error: string }).error).toMatch(/include `routing:`/)
+  })
+
   it('refuses a caller with no session', async () => {
     const res = await h.app.inject({
       method: 'POST',

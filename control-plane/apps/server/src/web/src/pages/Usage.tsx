@@ -614,7 +614,7 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
           <CardTitle>Auto-routing</CardTitle>
           <CardDescription>
             No auto-routed requests in this period. Configure coding agents with{' '}
-            <span className="font-mono">model: auto</span> and enable Auto-routing to track rule matches and savings.
+            <span className="font-mono">tuneloop-auto</span> and enable Auto-routing to track rule matches and savings.
           </CardDescription>
         </CardHeader>
       </Card>
