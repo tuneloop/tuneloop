@@ -15,7 +15,7 @@ const OUTCOMES: Record<string, { title: string; description: string; body: strin
   installed: {
     title: 'Installed on GitHub',
     description: 'The GitHub App is installed.',
-    body: 'Whoever connected GitHub to tuneloop will see it in Settings → GitHub. There is nothing else to do here, and you can close this tab.',
+    body: 'Whoever connected GitHub to tuneloop will see it in Settings → Integrations. There is nothing else to do here, and you can close this tab.',
   },
   connected: {
     title: 'Already connected',

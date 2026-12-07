@@ -156,10 +156,67 @@ export async function acceptInvite(
   return { ok: true, userId: invite.userId, orgId: invite.orgId }
 }
 
-/** Outstanding invitations for an organization, keyed by the pending user id
- * so the member list can attach an expiry to the row it already has. */
+/** Live outstanding invitations for an organization, keyed by the pending user
+ * id so the member list can attach an expiry to the row it already has. */
 export async function listOutstandingInvites(db: DB, orgId: string): Promise<Invite[]> {
-  return db.all<Invite>(`${SELECT_INVITE} WHERE org_id = $1 AND accepted_at IS NULL ORDER BY created_at DESC`, [orgId])
+  return db.all<Invite>(
+    `${SELECT_INVITE} WHERE org_id = $1 AND accepted_at IS NULL AND expires_at > now() ORDER BY created_at DESC`,
+    [orgId],
+  )
+}
+
+export interface ReissuedInvite extends CreatedInvite {
+  email: string
+  role: OrgRole
+}
+
+/**
+ * Reissue a fresh invitation token for an existing `pending` user row in
+ * place, replacing any previous unaccepted token and preserving the pending
+ * account's id, role, and team membership. Returns `null` if the user is not
+ * pending in `orgId`.
+ */
+export async function reissueInvite(
+  db: DB,
+  input: { orgId: string; userId: string; invitedBy: string | null },
+): Promise<ReissuedInvite | null> {
+  const token = newSecret()
+  return db.tx(async (tx) => {
+    const pending = await tx.get<{ id: string; email: string; role: OrgRole }>(
+      `SELECT id, email, role FROM users WHERE id = $1 AND org_id = $2 AND status = 'pending' FOR UPDATE`,
+      [input.userId, input.orgId],
+    )
+    if (!pending) return null
+
+    await tx.run(`DELETE FROM invites WHERE org_id = $1 AND user_id = $2 AND accepted_at IS NULL`, [
+      input.orgId,
+      pending.id,
+    ])
+    const inviteId = newInviteId()
+    const row = await tx.get<{ expiresAt: Date }>(
+      `INSERT INTO invites (id, org_id, user_id, email, token_hash, role, invited_by, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now() + $8::double precision * interval '1 millisecond')
+       RETURNING expires_at AS "expiresAt"`,
+      [
+        inviteId,
+        input.orgId,
+        pending.id,
+        pending.email,
+        hashToken(token),
+        pending.role,
+        input.invitedBy,
+        String(INVITE_TTL_MS),
+      ],
+    )
+    return {
+      inviteId,
+      userId: pending.id,
+      email: pending.email,
+      role: pending.role,
+      token,
+      expiresAt: row!.expiresAt,
+    }
+  })
 }
 
 /**

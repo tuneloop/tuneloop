@@ -24,6 +24,7 @@ import { Settings } from '@/pages/Settings'
 import { ConfigProvider } from '@/config-state'
 import { onboarding as onboardingApi } from '@/lib/api'
 import { gatewayTabFor } from '@/lib/gateway-route'
+import { defaultSettingsTab, settingsTabFor } from '@/lib/settings-route'
 import { Logo } from '@/components/Logo'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/misc'
@@ -56,7 +57,7 @@ const TABS = [
  */
 function tabFor(path: string): string {
   if (TABS.some((tab) => tab.path === path)) return path
-  if (path === '/members') return '/settings'
+  if (path.startsWith('/settings/') || path === '/members' || path === '/teams') return '/settings'
   if (path === '/import') return '/sessions'
   if (path === '/session-replay') return '/benchmarks'
   return '/gateway'
@@ -161,7 +162,9 @@ export function App() {
         ) : tab === '/benchmarks' ? (
           <SessionReplay />
         ) : (
-          <Settings />
+          <Settings
+            tab={settingsTabFor(path, me.user.role, window.location.search) ?? defaultSettingsTab(me.user.role)}
+          />
         )}
       </main>
       <footer className="mt-9 flex flex-wrap items-center justify-center gap-2.5 border-t border-border px-7 pb-9 pt-7 text-[13px] text-muted-fg">

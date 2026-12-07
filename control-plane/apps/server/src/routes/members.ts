@@ -32,6 +32,7 @@ import {
   listMembers,
   listOutstandingInvites,
   normalizeEmail,
+  reissueInvite,
   revokeInvite,
   setMemberTeam,
   setRole,
@@ -170,6 +171,36 @@ export function registerMemberRoutes(app: FastifyInstance, deps: MemberDeps): vo
       return reply.code(404).send({ error: 'no outstanding invitation for that member' })
     }
     return reply.send({ ok: true })
+  })
+
+  /** Rotate a pending or expired invitation's token in place, preserving the member's id, role and team. */
+  app.post('/api/members/invite/reissue', async (request, reply) => {
+    if (!requireManage(request, reply)) return
+    const body = UserIdBody.safeParse(request.body ?? {})
+    if (!body.success) return reply.code(400).send({ error: 'userId is required' })
+    const viewer = policyViewer(request)
+    const target = await findOrgUser(deps.db, viewer.orgId, body.data.userId)
+    if (!target || target.status !== 'pending') {
+      return reply.code(404).send({ error: 'no outstanding invitation for that member' })
+    }
+    if (!canGrantRole(viewer, target.role)) {
+      return reply.code(403).send({ error: 'only an owner can invite another owner' })
+    }
+    const reissued = await reissueInvite(deps.db, {
+      orgId: viewer.orgId,
+      userId: target.id,
+      invitedBy: viewer.userId,
+    })
+    if (!reissued) {
+      return reply.code(404).send({ error: 'no outstanding invitation for that member' })
+    }
+    return reply.send({
+      userId: reissued.userId,
+      email: reissued.email,
+      role: reissued.role,
+      expiresAt: reissued.expiresAt,
+      acceptUrl: acceptUrl(request, deps.publicOrigin, reissued.token),
+    })
   })
 
   app.post('/api/members/role', async (request, reply) => {

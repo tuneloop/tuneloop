@@ -149,6 +149,11 @@ export const members = {
       { email, role },
     ),
   revoke: (userId: string) => api.post<{ ok: true }>('/api/members/invite/revoke', { userId }),
+  reissue: (userId: string) =>
+    api.post<{ userId: string; email: string; role: OrgRole; expiresAt: string; acceptUrl: string }>(
+      '/api/members/invite/reissue',
+      { userId },
+    ),
   setRole: (userId: string, role: OrgRole) => api.post<{ ok: true }>('/api/members/role', { userId, role }),
   remove: (userId: string) => api.post<{ ok: true }>('/api/members/remove', { userId }),
   /** Put them on a team, or none, from now (docs/metrics.md §2). */

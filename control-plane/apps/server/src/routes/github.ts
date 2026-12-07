@@ -68,7 +68,7 @@ const setupSchema = z.object({
 })
 
 /** Where Settings shows what happened, after GitHub's redirect. */
-const settings = (outcome: string) => `/settings?github=${outcome}`
+const settings = (outcome: string) => `/settings/integrations?github=${outcome}`
 
 /** Where someone with no session here, sent a setup link, is told what happened. */
 const done = (outcome: string) => `/github/done?outcome=${outcome}`
