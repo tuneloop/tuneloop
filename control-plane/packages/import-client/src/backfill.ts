@@ -10,6 +10,7 @@ import { existsSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import { collectAntigravityBundles } from './antigravity'
 import { cwdFromContent, cwdsFromContent, groupIntoSessions, sessionFiles, startOfContent } from './bundle'
 import { codexSessionsRoot, groupCodexSessions } from './codex'
 import { repoName } from './git'
@@ -19,7 +20,7 @@ import { repoAbove } from './repos'
 import { upload, uploadBundle, type UploadResult } from './upload'
 import { walkFiles } from './walk'
 
-export const HARNESSES = ['claude-code', 'codex', 'pi', 'opencode'] as const
+export const HARNESSES = ['claude-code', 'codex', 'pi', 'opencode', 'antigravity'] as const
 export type Harness = (typeof HARNESSES)[number]
 
 interface FileSource {
@@ -172,6 +173,11 @@ export async function backfill(opts: BackfillOptions): Promise<SourceSummary[]> 
 
   if (wanted('opencode')) {
     const summary = await uploadOpencode(opts)
+    if (summary) summaries.push(summary)
+  }
+
+  if (wanted('antigravity')) {
+    const summary = await uploadAntigravity(opts)
     if (summary) summaries.push(summary)
   }
 
@@ -379,6 +385,95 @@ async function uploadOpencode(opts: BackfillOptions): Promise<SourceSummary | nu
           bundle,
           format: 'opencode-raw',
           sourcePath: collected.dbPath,
+        })
+        if (result.deduped) summary.deduped++
+        else {
+          summary.uploaded++
+          summary.bytesUploaded += result.gzipBytes
+        }
+        emit(result.deduped ? 'deduped' : 'uploaded', { bytes: result.bytes })
+      } catch (err) {
+        summary.failed++
+        emit('failed', { error: (err as Error).message })
+      }
+    }
+  })
+
+  await Promise.all(workers)
+  return summary
+}
+
+async function uploadAntigravity(opts: BackfillOptions): Promise<SourceSummary | null> {
+  let families
+  try {
+    families = await collectAntigravityBundles()
+  } catch (err) {
+    const error = (err as Error).message
+    opts.onProgress?.({ source: 'antigravity', index: 0, total: 1, label: 'antigravity', status: 'failed', error })
+    return { source: 'antigravity', found: 0, uploaded: 0, deduped: 0, failed: 1, bytesUploaded: 0, skipped: {} }
+  }
+  if (!families.length) return null
+
+  const skipped: Record<string, number> = {}
+  const cutoff = opts.sinceDays ? Date.now() - opts.sinceDays * 86_400_000 : null
+  let ordered = cutoff ? families.filter((f) => f.updatedAt >= cutoff) : families
+  const unused = ordered.filter((f) => f.unused).length
+  if (unused) skipped[UNUSED] = unused
+  ordered = ordered.filter((f) => !f.unused)
+
+  if (opts.dirs?.length) {
+    const kept = ordered.filter((f) => cwdAllowed(f.cwd, opts.dirs!))
+    if (ordered.length > kept.length) skipped[OUTSIDE] = ordered.length - kept.length
+    ordered = kept
+  }
+
+  const selected = opts.limit ? ordered.slice(0, opts.limit) : ordered
+  const count = selected.length
+  const summary: SourceSummary = {
+    source: 'antigravity',
+    found: count,
+    uploaded: 0,
+    deduped: 0,
+    failed: 0,
+    bytesUploaded: 0,
+    skipped,
+  }
+  if (count === 0) return Object.keys(skipped).length ? summary : null
+
+  const repo = reposOf()
+  let next = 0
+  const workers = Array.from({ length: Math.max(1, opts.concurrency ?? 3) }, async () => {
+    for (;;) {
+      const index = next++
+      if (index >= selected.length) return
+      const fam = selected[index]!
+      const placed = {
+        cwds: fam.cwds,
+        startedAt: fam.startedAt,
+        reads: opts.noRepos
+          ? []
+          : readsOf(
+              'antigravity-jsonl',
+              fam.bundle.files.filter((f) => f.name.endsWith('.jsonl')).map((f) => f.content),
+            ),
+      }
+      const emit = (status: BackfillProgress['status'], extra?: Partial<BackfillProgress>) =>
+        opts.onProgress?.({ source: 'antigravity', index, total: count, label: fam.id, status, ...placed, ...extra })
+
+      if (opts.dryRun) {
+        const bytes = fam.bundle.files.reduce((n, f) => n + Buffer.byteLength(f.content), 0)
+        emit('planned', { bytes, ...(await repo(fam.cwd)) })
+        continue
+      }
+
+      try {
+        const result = await uploadBundle({
+          server: opts.server,
+          token: opts.token,
+          bundle: fam.bundle,
+          format: 'antigravity-jsonl',
+          sourcePath: fam.primaryPath,
+          ...(fam.cwd ? { cwd: fam.cwd } : {}),
         })
         if (result.deduped) summary.deduped++
         else {

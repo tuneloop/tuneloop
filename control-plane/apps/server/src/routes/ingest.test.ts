@@ -360,3 +360,108 @@ describe('an OpenCode session', () => {
     expect(await row('ses_child')).toBeUndefined()
   })
 })
+
+describe('an Antigravity session', () => {
+  it('uploads root and subagents in one antigravity-jsonl bundle, normalises model tiers for pricing, and opens', async () => {
+    h.validator.prices = { 'gemini-3.1-pro': 0.01 }
+    const agy = bundle('agy-e2e', 'transcript.jsonl', {
+      'meta.json': JSON.stringify({
+        sessionId: 'agy-e2e',
+        cwd: '/Users/b/router',
+        repo: 'tuneloop/router',
+        remote: 'git@github.com:tuneloop/router.git',
+        branch: 'main',
+        commit: 'b90d300111111111111111111111111111111111',
+        subagents: [
+          {
+            conversationId: 'agy-child',
+            parentId: 'agy-e2e',
+            typeName: 'research',
+            role: 'Auditor',
+            spawnStepIndex: 1,
+          },
+        ],
+      }),
+      'transcript.jsonl': jsonl([
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-07T05:56:00Z',
+          content: '<USER_REQUEST>\nAudit the router.\n</USER_REQUEST>',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-07T05:56:05Z',
+          model: 'gemini-3.1-pro-high',
+          input_tokens: 100,
+          cache_read_tokens: 0,
+          output_tokens: 20,
+          response: 'Spawning auditor.',
+          tool_calls: [
+            {
+              name: 'invoke_subagent',
+              args: {
+                TypeName: 'research',
+                Role: 'Auditor',
+                Prompt: 'Check crates',
+              },
+            },
+          ],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-07T05:56:06Z',
+          content:
+            'Created At: 2026-12-07T11:26:06+05:30\nCompleted At: 2026-12-07T11:26:07+05:30\n{"conversationId":"agy-child"}',
+        },
+      ]),
+      'subagents/agy-child.jsonl': jsonl([
+        {
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-07T05:56:08Z',
+          content:
+            '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:56:08Z sender=agy-e2e priority=HIGH content=Check crates\n</SYSTEM_MESSAGE>',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-07T05:56:10Z',
+          model: 'gemini-3.1-pro-low',
+          input_tokens: 50,
+          cache_read_tokens: 0,
+          output_tokens: 10,
+          response: 'All crates clean.',
+        },
+      ]),
+    })
+
+    const res = await upload(ownerToken, agy, { format: 'antigravity-jsonl' })
+    expect(res.statusCode).toBe(202)
+    await parseAll()
+
+    expect(await row('agy-e2e')).toMatchObject({
+      source: 'antigravity',
+      costSource: 'import',
+      firstPrompt: 'Audit the router.',
+      nToolCalls: 1,
+    })
+    expect((await row('agy-e2e'))?.costUsd).toBeCloseTo(1.8) // (120 + 60) * 0.01
+    const opened = await as(h.app, owner, { method: 'GET', url: '/api/sessions/agy-e2e' })
+    expect(opened.statusCode).toBe(200)
+    const doc = await documentOf('agy-e2e')
+    expect(doc.subagents).toMatchObject([{ agentId: 'agy-child', agentType: 'research', description: 'Auditor' }])
+  })
+})
