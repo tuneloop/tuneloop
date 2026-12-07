@@ -264,7 +264,7 @@ fn error_body(kind: &str, message: &str) -> Bytes {
     )
 }
 
-fn gemini_error_body(code: u16, message: &str) -> Bytes {
+pub(crate) fn gemini_error_body(code: u16, message: &str) -> Bytes {
     let status = match code {
         400 => "INVALID_ARGUMENT",
         401 => "UNAUTHENTICATED",
@@ -285,6 +285,38 @@ fn gemini_error_body(code: u16, message: &str) -> Bytes {
         }))
         .unwrap_or_default(),
     )
+}
+
+/// Normalize a non-2xx error body from a translated upstream (OpenAI's string
+/// `error.code`, Anthropic's `error.type`, or Bedrock's top-level `message`)
+/// into Google's `v1beta` `google.rpc.Status` shape so Go's `genai` SDK (`agy`)
+/// can unmarshal `error.code` (`int`) and surface `error.message`.
+pub(crate) fn normalize_gemini_upstream_error(code: u16, raw: &Bytes) -> Bytes {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) {
+        if val
+            .pointer("/error/code")
+            .is_some_and(serde_json::Value::is_i64)
+            && val
+                .pointer("/error/message")
+                .is_some_and(serde_json::Value::is_string)
+        {
+            return raw.clone();
+        }
+        if let Some(msg) = val
+            .pointer("/error/message")
+            .or_else(|| val.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            return gemini_error_body(code, msg);
+        }
+    }
+    let fallback = std::str::from_utf8(raw)
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("upstream error");
+    gemini_error_body(code, fallback)
 }
 
 /// Index just past the blank line ending the first complete event, if any.

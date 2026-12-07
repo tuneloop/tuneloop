@@ -726,9 +726,10 @@ async fn models(key: ApiKey) -> Response {
     .into_response()
 }
 
-fn gemini_model_entry(registry: &Registry, id: &str) -> serde_json::Value {
+fn gemini_model_entry(registry: &Registry, id: &str, context_1m: bool) -> serde_json::Value {
     let caps = registry.capabilities(id);
-    let input_limit = caps.max_input_tokens.unwrap_or(200_000);
+    let default_window = if context_1m { 1_000_000 } else { 200_000 };
+    let input_limit = caps.max_input_tokens.unwrap_or(default_window);
     serde_json::json!({
         "name": format!("models/{id}"),
         "baseModelId": id,
@@ -752,12 +753,27 @@ fn gemini_model_entry(registry: &Registry, id: &str) -> serde_json::Value {
 async fn gemini_models(key: ApiKey) -> Response {
     let registry = &key.org.registry;
     let drafts = key.org.draft_ids_for(&key.key_id).map(str::to_string);
-    let models: Vec<_> = registry
-        .advertised_models()
+    let mut ordered: Vec<String> = Vec::new();
+    let mut is_1m: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for advertised in registry.advertised_models().into_iter().chain(drafts) {
+        let (base, has_1m) = match advertised.strip_suffix("[1m]") {
+            Some(stripped) => (stripped.to_string(), true),
+            None => (advertised, false),
+        };
+        match is_1m.get_mut(&base) {
+            Some(flag) => *flag |= has_1m,
+            None => {
+                is_1m.insert(base.clone(), has_1m);
+                ordered.push(base);
+            }
+        }
+    }
+    let models: Vec<_> = ordered
         .into_iter()
-        .filter(|id| !id.ends_with("[1m]"))
-        .chain(drafts)
-        .map(|id| gemini_model_entry(registry, &id))
+        .map(|id| {
+            let c1m = is_1m.get(&id).copied().unwrap_or(false);
+            gemini_model_entry(registry, &id, c1m)
+        })
         .collect();
 
     axum::Json(serde_json::json!({
@@ -767,13 +783,21 @@ async fn gemini_models(key: ApiKey) -> Response {
 }
 
 async fn gemini_get_model(key: ApiKey, OriginalUri(uri): OriginalUri) -> Response {
-    let Some(id) = uri
+    let Some(raw_id) = uri
         .path()
         .strip_prefix("/v1beta/models/")
         .filter(|s| !s.is_empty())
     else {
         return not_found("missing model name");
     };
+    let decoded = tuneloop_core::gemini::decode_model_id(raw_id);
+    let id = decoded.as_ref();
+    let c1m = key
+        .org
+        .registry
+        .advertised_models()
+        .iter()
+        .any(|m| m.strip_suffix("[1m]") == Some(id));
     if key.org.routing_for(&key.key_id, id).is_some()
         || key
             .org
@@ -781,10 +805,10 @@ async fn gemini_get_model(key: ApiKey, OriginalUri(uri): OriginalUri) -> Respons
             .resolve(id, Wire::GeminiGenerateContent)
             .is_ok()
     {
-        return axum::Json(gemini_model_entry(&key.org.registry, id)).into_response();
+        return axum::Json(gemini_model_entry(&key.org.registry, id, c1m)).into_response();
     }
     match key.org.registry.resolve(id, Wire::GeminiGenerateContent) {
-        Ok(_) => axum::Json(gemini_model_entry(&key.org.registry, id)).into_response(),
+        Ok(_) => axum::Json(gemini_model_entry(&key.org.registry, id, c1m)).into_response(),
         Err(error) => not_found(&error.to_string()),
     }
 }
@@ -800,7 +824,7 @@ async fn gemini_post_model(
     let Some((model, action)) = tuneloop_core::gemini::parse_model_action(uri.path()) else {
         return catch_all(State(state), key, Method::POST, OriginalUri(uri)).await;
     };
-    let model = model.to_string();
+    let model = model.into_owned();
     match action {
         tuneloop_core::gemini::GeminiAction::CountTokens => {
             gemini_count_tokens(state, key, uri, headers, body, model, timings).await
@@ -3440,8 +3464,14 @@ fn outbound_for(
             action.as_str(),
         );
         if let Some(query) = inbound.uri.query() {
-            upstream_path.push('?');
-            upstream_path.push_str(query);
+            let filtered: Vec<&str> = query
+                .split('&')
+                .filter(|pair| !pair.is_empty() && !pair.starts_with("key="))
+                .collect();
+            if !filtered.is_empty() {
+                upstream_path.push('?');
+                upstream_path.push_str(&filtered.join("&"));
+            }
         }
         (upstream_path, client_body.clone(), action.is_stream())
     } else {
@@ -3789,7 +3819,25 @@ async fn relay(
                 first_byte_at_ms: None,
                 client_aborted: false,
             };
-            let response = build_response(status, &headers, axum::body::Body::from(body), &served);
+            let reshape_gemini_err = captured.in_flight.wire == Wire::GeminiGenerateContent
+                && captured.in_flight.response_wire.is_some();
+            let client_body = if reshape_gemini_err {
+                crate::translate::normalize_gemini_upstream_error(status.as_u16(), &body)
+            } else {
+                body
+            };
+            let mut response = build_response(
+                status,
+                &headers,
+                axum::body::Body::from(client_body),
+                &served,
+            );
+            if reshape_gemini_err {
+                response.headers_mut().remove(http::header::CONTENT_LENGTH);
+                response
+                    .headers_mut()
+                    .remove(http::header::CONTENT_ENCODING);
+            }
             // This arm is the only one that *can* be retried, and only for the
             // statuses §3.6 names. `Relay::Failed` has already drained the body
             // whole, so nothing is committed to the client and there is a real

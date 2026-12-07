@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 use crate::config::Wire;
@@ -29,6 +30,12 @@ fn normalize_schema_inner(schema: Value) -> Value {
         Value::Object(mut map) => {
             map.remove("propertyOrdering");
             map.remove("property_ordering");
+
+            // OpenAPI 3.0 singular `example` is not part of JSON Schema draft 2020-12.
+            if let Some(ex) = map.remove("example") {
+                map.entry("examples".to_string())
+                    .or_insert_with(|| Value::Array(vec![ex]));
+            }
 
             let nullable = map
                 .remove("nullable")
@@ -65,21 +72,52 @@ fn normalize_schema_inner(schema: Value) -> Value {
                 }
             }
 
-            let out = map
-                .into_iter()
-                .map(|(k, v)| {
-                    let next = match (k.as_str(), v) {
-                        ("properties", Value::Object(props)) => Value::Object(
-                            props
-                                .into_iter()
-                                .map(|(pk, pv)| (pk, normalize_schema_inner(pv)))
-                                .collect(),
-                        ),
-                        (_, other) => normalize_schema_inner(other),
-                    };
-                    (k, next)
-                })
-                .collect();
+            let mut out = Map::new();
+            for (raw_key, v) in map {
+                // Google's `v1beta.Schema` protobuf defines integer bounds as
+                // `int64`, which ProtoJSON serializes as strings (`"maxItems": "12"`,
+                // `"minLength": "1"`). Draft 2020-12 validators on Anthropic,
+                // Bedrock, and OpenAI reject stringified integers with HTTP 400.
+                let key = match raw_key.as_str() {
+                    "min_items" => "minItems",
+                    "max_items" => "maxItems",
+                    "min_length" => "minLength",
+                    "max_length" => "maxLength",
+                    "min_properties" => "minProperties",
+                    "max_properties" => "maxProperties",
+                    "any_of" => "anyOf",
+                    "additional_properties" => "additionalProperties",
+                    other => other,
+                };
+                let next = match (key, v) {
+                    ("properties", Value::Object(props)) => Value::Object(
+                        props
+                            .into_iter()
+                            .map(|(pk, pv)| (pk, normalize_schema_inner(pv)))
+                            .collect(),
+                    ),
+                    (
+                        "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties"
+                        | "maxProperties",
+                        Value::String(s),
+                    ) => match s.trim().parse::<u64>() {
+                        Ok(n) => json!(n),
+                        Err(_) => match s.trim().parse::<i64>() {
+                            Ok(n) => json!(n),
+                            Err(_) => Value::String(s),
+                        },
+                    },
+                    ("minimum" | "maximum", Value::String(s)) => match s.trim().parse::<i64>() {
+                        Ok(n) => json!(n),
+                        Err(_) => match s.trim().parse::<f64>() {
+                            Ok(n) => json!(n),
+                            Err(_) => Value::String(s),
+                        },
+                    },
+                    (_, other) => normalize_schema_inner(other),
+                };
+                out.insert(key.to_string(), next);
+            }
             Value::Object(out)
         }
         Value::Array(items) => {
@@ -208,19 +246,55 @@ fn is_supported_image_mime(mime: &str) -> bool {
     )
 }
 
-fn carried_anthropic_signature(sig: &str, upstream: &Upstream) -> Option<String> {
-    let payload = sig.strip_prefix(ANTHROPIC_SIGNATURE_PREFIX)?;
+/// Decode a `thoughtSignature` into raw `tuneloop:...` carrier lines.
+///
+/// ProtoJSON declares `Part.thought_signature` as `bytes`, so Go's `genai` SDK
+/// (`agy`) base64-decodes it on read and re-encodes it on write. Raw
+/// `tuneloop:...` strings are also accepted so unencoded fixtures round-trip.
+fn decode_signature_carriers(sig: &str) -> Vec<String> {
+    if sig.starts_with("tuneloop:") {
+        return sig
+            .lines()
+            .filter(|l| l.starts_with("tuneloop:"))
+            .map(str::to_string)
+            .collect();
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(sig.trim()) else {
+        return Vec::new();
+    };
+    let Ok(decoded) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    decoded
+        .lines()
+        .filter(|l| l.starts_with("tuneloop:"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn carried_anthropic_thinking(
+    carrier: &str,
+    fallback_text: &str,
+    upstream: &Upstream,
+) -> Option<(String, String)> {
+    let payload = carrier.strip_prefix(ANTHROPIC_SIGNATURE_PREFIX)?;
     let parsed: Value = serde_json::from_str(payload).ok()?;
     if parsed["provider"] != upstream.provider.as_str()
         || parsed["model"] != upstream.model.as_str()
     {
         return None;
     }
-    parsed.get("signature")?.as_str().map(str::to_string)
+    let signature = parsed.get("signature")?.as_str()?.to_string();
+    let thinking = parsed
+        .get("thinking")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_text)
+        .to_string();
+    Some((thinking, signature))
 }
 
-fn carried_responses_item(sig: &str, upstream: &Upstream) -> Option<Value> {
-    let payload = sig.strip_prefix(REASONING_SIGNATURE_PREFIX)?;
+fn carried_responses_item(carrier: &str, upstream: &Upstream) -> Option<Value> {
+    let payload = carrier.strip_prefix(REASONING_SIGNATURE_PREFIX)?;
     let parsed: Value = serde_json::from_str(payload).ok()?;
     if parsed["provider"] != upstream.provider.as_str()
         || parsed["model"] != upstream.model.as_str()
@@ -369,21 +443,33 @@ pub fn gemini_to_anthropic(body: &[u8], upstream: &Upstream) -> Result<Translate
             if role == "assistant" {
                 let mut call_idx = 0usize;
                 for part in parts {
-                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                        let text = part.get("text").and_then(Value::as_str).unwrap_or("");
-                        let sig = part
-                            .get("thoughtSignature")
-                            .or_else(|| part.get("thought_signature"))
-                            .and_then(Value::as_str);
-                        if let Some(restored) =
-                            sig.and_then(|s| carried_anthropic_signature(s, upstream))
-                        {
-                            blocks.push(json!({
-                                "type": "thinking",
-                                "thinking": text,
-                                "signature": restored,
-                            }));
-                        } else {
+                    let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                    let fallback_thought = if is_thought {
+                        part.get("text").and_then(Value::as_str).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let mut restored_any = false;
+                    if let Some(sig) = part
+                        .get("thoughtSignature")
+                        .or_else(|| part.get("thought_signature"))
+                        .and_then(Value::as_str)
+                    {
+                        for carrier in decode_signature_carriers(sig) {
+                            if let Some((thinking, signature)) =
+                                carried_anthropic_thinking(&carrier, fallback_thought, upstream)
+                            {
+                                blocks.push(json!({
+                                    "type": "thinking",
+                                    "thinking": thinking,
+                                    "signature": signature,
+                                }));
+                                restored_any = true;
+                            }
+                        }
+                    }
+                    if is_thought {
+                        if !restored_any {
                             note_once("thought", &mut dropped);
                         }
                         continue;
@@ -653,15 +739,23 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
                     }
                 };
                 for part in parts {
-                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                        let sig = part
-                            .get("thoughtSignature")
-                            .or_else(|| part.get("thought_signature"))
-                            .and_then(Value::as_str);
-                        if let Some(item) = sig.and_then(|s| carried_responses_item(s, upstream)) {
-                            flush_assistant(&mut input, &mut assistant_parts);
-                            input.push(item);
-                        } else {
+                    let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                    let mut restored_any = false;
+                    if let Some(sig) = part
+                        .get("thoughtSignature")
+                        .or_else(|| part.get("thought_signature"))
+                        .and_then(Value::as_str)
+                    {
+                        for carrier in decode_signature_carriers(sig) {
+                            if let Some(item) = carried_responses_item(&carrier, upstream) {
+                                flush_assistant(&mut input, &mut assistant_parts);
+                                input.push(item);
+                                restored_any = true;
+                            }
+                        }
+                    }
+                    if is_thought {
+                        if !restored_any {
                             note_once("thought", &mut dropped);
                         }
                         continue;
@@ -781,11 +875,9 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
         }
     }
 
-    if let Some(effort) = gemini::effort_from_gemini(&value) {
-        out.insert(
-            "reasoning".into(),
-            json!({"effort": effort.openai_label(), "summary": "auto"}),
-        );
+    let effort = gemini::effort_from_gemini(&value);
+    if let Some(effort) = effort {
+        out.insert("reasoning".into(), json!({"effort": effort.openai_label()}));
     }
     if let Some(schema) = response_schema_of(gen_config) {
         out.insert(
@@ -808,11 +900,22 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
         {
             out.insert("max_output_tokens".into(), json!(max));
         }
-        if let Some(temp) = gc.get("temperature") {
-            out.insert("temperature".into(), temp.clone());
-        }
-        if let Some(top_p) = gc.get("topP").or_else(|| gc.get("top_p")) {
-            out.insert("top_p".into(), top_p.clone());
+        // OpenAI Responses reasoning models reject `temperature` and `top_p`
+        // unless reasoning is explicitly disabled (`effort: "none"`).
+        if effort == Some(crate::translate::Effort::None) {
+            if let Some(temp) = gc.get("temperature") {
+                out.insert("temperature".into(), temp.clone());
+            }
+            if let Some(top_p) = gc.get("topP").or_else(|| gc.get("top_p")) {
+                out.insert("top_p".into(), top_p.clone());
+            }
+        } else {
+            if gc.get("temperature").is_some() {
+                note_once("temperature", &mut dropped);
+            }
+            if gc.get("topP").is_some() || gc.get("top_p").is_some() {
+                note_once("topP", &mut dropped);
+            }
         }
     }
 
@@ -1126,6 +1229,7 @@ fn chat_media_part(part: &Value, dropped: &mut Vec<String>) -> Option<Value> {
 
 enum AnthropicOpenBlock {
     Thinking {
+        thinking: String,
         signature: String,
     },
     Text,
@@ -1158,6 +1262,11 @@ pub struct GeminiEncoder {
     cached_tokens: u64,
     candidates_tokens: u64,
     thoughts_tokens: u64,
+    // Pending wrapped carrier lines (`tuneloop:anthropic:{...}` or
+    // `tuneloop:reasoning:{...}`) to attach as base64 `thoughtSignature` onto
+    // the next `functionCall` part (or the closing part when the turn has no
+    // tool call), matching where `agy` and `gemini-cli` preserve signatures.
+    pending_carriers: Vec<String>,
     // Anthropic reader state
     anth_blocks: BTreeMap<u64, AnthropicOpenBlock>,
     anth_input_disjoint: u64,
@@ -1186,6 +1295,7 @@ impl GeminiEncoder {
             cached_tokens: 0,
             candidates_tokens: 0,
             thoughts_tokens: 0,
+            pending_carriers: Vec::new(),
             anth_blocks: BTreeMap::new(),
             anth_input_disjoint: 0,
             anth_cache_read: 0,
@@ -1277,8 +1387,20 @@ impl GeminiEncoder {
             .finish_reason
             .clone()
             .unwrap_or_else(|| "STOP".to_string());
-        out.extend(self.chunk(Vec::new(), Some(&reason), true));
+        let closing_parts = match self.take_thought_signature() {
+            Some(sig) => vec![json!({"text": "", "thoughtSignature": sig})],
+            None => Vec::new(),
+        };
+        out.extend(self.chunk(closing_parts, Some(&reason), true));
         out
+    }
+
+    fn take_thought_signature(&mut self) -> Option<String> {
+        if self.pending_carriers.is_empty() {
+            return None;
+        }
+        let joined = std::mem::take(&mut self.pending_carriers).join("\n");
+        Some(base64::engine::general_purpose::STANDARD.encode(joined))
     }
 
     fn push_anthropic(&mut self, event: &Value) -> Vec<u8> {
@@ -1312,8 +1434,13 @@ impl GeminiEncoder {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        self.anth_blocks
-                            .insert(idx, AnthropicOpenBlock::Thinking { signature: sig });
+                        self.anth_blocks.insert(
+                            idx,
+                            AnthropicOpenBlock::Thinking {
+                                thinking: initial.to_string(),
+                                signature: sig,
+                            },
+                        );
                         if !initial.is_empty() {
                             return self.chunk(
                                 vec![json!({"thought": true, "text": initial})],
@@ -1371,9 +1498,13 @@ impl GeminiEncoder {
                     self.anth_blocks.get_mut(&idx),
                     delta.get("type").and_then(Value::as_str),
                 ) {
-                    (Some(AnthropicOpenBlock::Thinking { .. }), Some("thinking_delta")) => {
+                    (
+                        Some(AnthropicOpenBlock::Thinking { thinking, .. }),
+                        Some("thinking_delta"),
+                    ) => {
                         let t = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
                         if !t.is_empty() {
+                            thinking.push_str(t);
                             return self.chunk(
                                 vec![json!({"thought": true, "text": t})],
                                 None,
@@ -1381,7 +1512,10 @@ impl GeminiEncoder {
                             );
                         }
                     }
-                    (Some(AnthropicOpenBlock::Thinking { signature }), Some("signature_delta")) => {
+                    (
+                        Some(AnthropicOpenBlock::Thinking { signature, .. }),
+                        Some("signature_delta"),
+                    ) => {
                         if let Some(s) = delta.get("signature").and_then(Value::as_str) {
                             signature.push_str(s);
                         }
@@ -1406,29 +1540,31 @@ impl GeminiEncoder {
                     return Vec::new();
                 };
                 match self.anth_blocks.remove(&idx) {
-                    Some(AnthropicOpenBlock::Thinking { signature }) if !signature.is_empty() => {
+                    Some(AnthropicOpenBlock::Thinking {
+                        thinking,
+                        signature,
+                    }) if !signature.is_empty() => {
                         let wrapped = format!(
                             "{ANTHROPIC_SIGNATURE_PREFIX}{}",
                             json!({
                                 "provider": self.upstream.provider,
                                 "model": self.upstream.model,
+                                "thinking": thinking,
                                 "signature": signature,
                             })
                         );
-                        self.chunk(
-                            vec![json!({"thought": true, "text": "", "thoughtSignature": wrapped})],
-                            None,
-                            false,
-                        )
+                        self.pending_carriers.push(wrapped);
+                        Vec::new()
                     }
                     Some(AnthropicOpenBlock::Tool { id, name, args }) if !name.is_empty() => {
                         let parsed: Value =
                             serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
-                        self.chunk(
-                            vec![json!({"functionCall": {"id": id, "name": name, "args": parsed}})],
-                            None,
-                            false,
-                        )
+                        let mut part =
+                            json!({"functionCall": {"id": id, "name": name, "args": parsed}});
+                        if let Some(sig) = self.take_thought_signature() {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        self.chunk(vec![part], None, false)
                     }
                     _ => Vec::new(),
                 }
@@ -1588,11 +1724,8 @@ impl GeminiEncoder {
                                 "item": item,
                             })
                         );
-                        self.chunk(
-                            vec![json!({"thought": true, "text": "", "thoughtSignature": wrapped})],
-                            None,
-                            false,
-                        )
+                        self.pending_carriers.push(wrapped);
+                        Vec::new()
                     }
                     Some("function_call") => {
                         let idx = event.get("output_index").and_then(Value::as_u64);
@@ -1622,11 +1755,12 @@ impl GeminiEncoder {
                         }
                         let args: Value =
                             serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
-                        self.chunk(
-                            vec![json!({"functionCall": {"id": id, "name": name, "args": args}})],
-                            None,
-                            false,
-                        )
+                        let mut part =
+                            json!({"functionCall": {"id": id, "name": name, "args": args}});
+                        if let Some(sig) = self.take_thought_signature() {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        self.chunk(vec![part], None, false)
                     }
                     _ => Vec::new(),
                 }
@@ -1845,5 +1979,139 @@ impl GeminiEncoder {
         out.extend(serde_json::to_vec(payload).unwrap_or_default());
         out.extend_from_slice(b"\r\n\r\n");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protojson_stringified_schema_integers_become_json_schema_integers() {
+        let raw_schema = json!({
+            "type": "OBJECT",
+            "propertyOrdering": ["steps"],
+            "properties": {
+                "steps": {
+                    "type": "ARRAY",
+                    "maxItems": "12",
+                    "min_items": "1",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "title": {
+                                "type": "STRING",
+                                "minLength": "1",
+                                "max_length": "80",
+                                "example": "Run unit tests"
+                            }
+                        },
+                        "required": ["title"]
+                    }
+                }
+            },
+            "required": ["steps"]
+        });
+        let normalized = normalize_gemini_schema(raw_schema);
+        assert_eq!(normalized["type"], json!("object"));
+        assert!(normalized.get("propertyOrdering").is_none());
+        assert_eq!(normalized["properties"]["steps"]["maxItems"], json!(12));
+        assert_eq!(normalized["properties"]["steps"]["minItems"], json!(1));
+        assert_eq!(
+            normalized["properties"]["steps"]["items"]["properties"]["title"]["minLength"],
+            json!(1)
+        );
+        assert_eq!(
+            normalized["properties"]["steps"]["items"]["properties"]["title"]["maxLength"],
+            json!(80)
+        );
+        assert_eq!(
+            normalized["properties"]["steps"]["items"]["properties"]["title"]["examples"],
+            json!(["Run unit tests"])
+        );
+    }
+
+    #[test]
+    fn responses_translation_drops_temperature_when_reasoning_is_active() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"maxOutputTokens": 64, "temperature": 0.0}
+        });
+        let up = Upstream::new("openai", "gpt-5.6-luna");
+        let translated = gemini_to_responses(&serde_json::to_vec(&req).unwrap(), &up).unwrap();
+        let out: Value = serde_json::from_slice(&translated.body).unwrap();
+        assert!(out.get("temperature").is_none());
+        assert!(translated.dropped.contains(&"temperature".to_string()));
+    }
+
+    #[test]
+    fn carried_signatures_ride_on_function_calls_in_base64_and_restore_thinking_text() {
+        let up = Upstream::new("bedrock", "us.anthropic.claude-sonnet-4-6");
+        let mut enc = GeminiEncoder::new(
+            Wire::AnthropicMessages,
+            "bedrock/claude-sonnet-4-6",
+            "1".into(),
+            up.clone(),
+        );
+        let mut sse = Vec::new();
+        for ev in [
+            json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"First "}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thought."}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"real_anth_sig"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"Path\":\"/a\"}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}),
+            json!({"type":"message_stop"}),
+        ] {
+            sse.extend(enc.push(&ev));
+        }
+        sse.extend(enc.finish());
+        let folded = crate::fold::gemini_response(&sse).expect("folded");
+        let parts = folded["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        let call_part = parts
+            .iter()
+            .find(|p| p.get("functionCall").is_some())
+            .expect("functionCall part");
+        let sig_b64 = call_part["thoughtSignature"]
+            .as_str()
+            .expect("signature attached to functionCall");
+        // Must be valid standard base64 for Go's `google.golang.org/genai` (`agy`).
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode(sig_b64)
+            .is_ok());
+
+        // Simulate `agy`'s Round 2 history: `thought` part dropped, `id` dropped,
+        // only `{functionCall: {name, args}, thoughtSignature}` retained.
+        let round2 = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "read /a"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "read_file", "args": {"Path": "/a"}},
+                    "thoughtSignature": sig_b64
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"name": "read_file", "response": {"output": "hi"}}
+                }]}
+            ]
+        });
+        let restored = gemini_to_anthropic(&serde_json::to_vec(&round2).unwrap(), &up).unwrap();
+        let anth: Value = serde_json::from_slice(&restored.body).unwrap();
+        let assistant_blocks = anth["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            assistant_blocks[0],
+            json!({
+                "type": "thinking",
+                "thinking": "First thought.",
+                "signature": "real_anth_sig"
+            })
+        );
+        assert_eq!(assistant_blocks[1]["type"], json!("tool_use"));
+        assert_eq!(assistant_blocks[1]["name"], json!("read_file"));
     }
 }

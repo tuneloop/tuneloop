@@ -48,8 +48,38 @@ impl GeminiAction {
     }
 }
 
+/// Percent-decode `%2F` / `%2f` (and `%3A` / `%3a`) in a `/v1beta/models/...`
+/// model segment so SDKs that URL-encode namespaced model ids
+/// (`gemini%2Fgemini-3.5-flash-lite`) resolve identically to literal slashes.
+pub fn decode_model_id(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.as_bytes().contains(&b'%') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(decoded) => std::borrow::Cow::Owned(decoded),
+        Err(_) => std::borrow::Cow::Borrowed(raw),
+    }
+}
+
 /// Split `/v1beta/models/{model}:{action}[?...]` into `(model, action)`.
-pub fn parse_model_action(path: &str) -> Option<(&str, GeminiAction)> {
+pub fn parse_model_action(path: &str) -> Option<(std::borrow::Cow<'_, str>, GeminiAction)> {
     let clean = path.split('?').next().unwrap_or(path).trim_end_matches('/');
     let rest = clean.strip_prefix("/v1beta/models/")?;
     let (model, action) = if let Some(m) = rest.strip_suffix(":streamGenerateContent") {
@@ -60,7 +90,8 @@ pub fn parse_model_action(path: &str) -> Option<(&str, GeminiAction)> {
         let m = rest.strip_suffix(":countTokens")?;
         (m, GeminiAction::CountTokens)
     };
-    (!model.is_empty()).then_some((model, action))
+    let decoded = decode_model_id(model);
+    (!decoded.is_empty()).then_some((decoded, action))
 }
 
 /// Format an `Effort` rung as Gemini's `thinkingLevel` enum string.
@@ -117,7 +148,14 @@ pub fn effort_from_gemini(body: &Value) -> Option<Effort> {
         .and_then(Value::as_i64)
     {
         return if budget == 0 {
-            Some(Effort::None)
+            // Antigravity (`agy` 1.5.25) sends `{"includeThoughts": false,
+            // "thinkingBudget": 0}` on every model id without `"gemini"` in its
+            // name (`openai/*`, `bedrock/*`, `tuneloop-auto`). Treating that
+            // fallback as `Effort::None` would disable adaptive thinking on
+            // Claude and send `reasoning.effort: "none"` to OpenAI models that
+            // reject `"none"`. Explicit `thinkingLevel: "NONE"` above still
+            // maps to `Effort::None`.
+            None
         } else if budget > 0 {
             Some(Effort::from_thinking_budget(budget as u64))
         } else {
@@ -347,25 +385,60 @@ mod tests {
     #[test]
     fn parses_model_and_action_across_namespaced_and_colon_bearing_ids() {
         assert_eq!(
-            parse_model_action("/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"),
-            Some(("gemini-4-carbon", GeminiAction::StreamGenerateContent))
+            parse_model_action("/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse")
+                .map(|(m, a)| (m.into_owned(), a)),
+            Some((
+                "gemini-4-carbon".to_string(),
+                GeminiAction::StreamGenerateContent
+            ))
         );
         assert_eq!(
-            parse_model_action("/v1beta/models/bedrock/claude-opus-5-5:generateContent"),
-            Some(("bedrock/claude-opus-5-5", GeminiAction::GenerateContent))
+            parse_model_action("/v1beta/models/bedrock/claude-opus-5-5:generateContent")
+                .map(|(m, a)| (m.into_owned(), a)),
+            Some((
+                "bedrock/claude-opus-5-5".to_string(),
+                GeminiAction::GenerateContent
+            ))
+        );
+        assert_eq!(
+            parse_model_action("/v1beta/models/gemini%2Fgemini-3.5-flash-lite:generateContent")
+                .map(|(m, a)| (m.into_owned(), a)),
+            Some((
+                "gemini/gemini-3.5-flash-lite".to_string(),
+                GeminiAction::GenerateContent
+            ))
         );
         assert_eq!(
             parse_model_action(
                 "/v1beta/models/custom/anthropic/claude-opus-5:thinking:countTokens"
-            ),
+            )
+            .map(|(m, a)| (m.into_owned(), a)),
             Some((
-                "custom/anthropic/claude-opus-5:thinking",
+                "custom/anthropic/claude-opus-5:thinking".to_string(),
                 GeminiAction::CountTokens
             ))
         );
         assert_eq!(parse_model_action("/v1beta/models/:generateContent"), None);
         assert_eq!(parse_model_action("/v1beta/models/gemini-4-carbon"), None);
         assert_eq!(parse_model_action("/v1/messages"), None);
+    }
+
+    #[test]
+    fn zero_thinking_budget_without_thinking_level_leaves_effort_unset() {
+        let agy_fallback = json!({
+            "generationConfig": {
+                "maxOutputTokens": 4096,
+                "thinkingConfig": {"includeThoughts": false, "thinkingBudget": 0}
+            }
+        });
+        assert_eq!(effort_from_gemini(&agy_fallback), None);
+
+        let explicit_none = json!({
+            "generationConfig": {
+                "thinkingConfig": {"thinkingLevel": "NONE"}
+            }
+        });
+        assert_eq!(effort_from_gemini(&explicit_none), Some(Effort::None));
     }
 
     #[test]
