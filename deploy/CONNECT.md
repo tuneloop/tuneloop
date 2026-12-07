@@ -467,10 +467,73 @@ Send it on every request, as a static header:
   }
   ```
 
+- **Antigravity (`agy` CLI / Antigravity IDE):** add it to `AGY_LLM_GATEWAY_HEADERS`:
+
+  ```bash
+  export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-synthetic: replay"
+  ```
+
 - **A pipeline running one of these in a container:** set it in the
   container's environment or config, the same way.
 
 The mining service marks its own calls `x-tuneloop-synthetic: mining`.
+
+---
+
+## Google Antigravity (`agy` CLI, Antigravity IDE, Antigravity 2.0)
+
+Antigravity speaks Google GenAI (`v1beta`, `genai` wire protocol) natively against the gateway's `/v1beta/models` endpoints, relaying Gemini models directly and translating cross-wire to Claude, OpenAI, Bedrock, Azure, Together, and Fireworks models.
+
+```bash
+export AGY_LLM_GATEWAY_URL=https://gateway-int.tuneloop.io
+export AGY_LLM_GATEWAY_API_KEY="<your-gateway-key>"
+export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
+export AGY_LLM_GATEWAY_MODELS="tuneloop-auto,anthropic/claude-sonnet-5,gemini/gemini-4-carbon"
+export AGY_LLM_GATEWAY_TIER_PRO=tuneloop-auto
+export AGY_LLM_GATEWAY_TIER_FLASH=tuneloop-auto
+export AGY_LLM_GATEWAY_TIER_FLASH_LITE=tuneloop-auto
+export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"
+
+agy --model tuneloop-auto
+```
+
+> **HTTPS requirement:** Antigravity requires `https://` for non-loopback `AGY_LLM_GATEWAY_URL` addresses. Plain `http://` is accepted only for `localhost` / `127.0.0.1` / `::1`.
+
+For the **Antigravity 2.0 desktop application** (when launched outside a shell environment), configure `admin_settings.json` (`~/Library/Application Support/Antigravity/admin_settings.json` on macOS, `~/.config/Antigravity/admin_settings.json` on Linux):
+
+```json
+{
+  "gateway": {
+    "url": "https://gateway-int.tuneloop.io",
+    "apiKey": "<your-gateway-key>",
+    "wireProtocol": "genai",
+    "models": ["tuneloop-auto", "anthropic/claude-sonnet-5", "gemini/gemini-4-carbon"],
+    "tiers": {
+      "pro": "tuneloop-auto",
+      "flash": "tuneloop-auto",
+      "flashLite": "tuneloop-auto"
+    }
+  }
+}
+```
+
+### Seeing what auto-routing chose in `agy`
+
+```bash
+cp deploy/agy-statusline.sh ~/.gemini/antigravity-cli/statusline-tuneloop.sh
+chmod +x ~/.gemini/antigravity-cli/statusline-tuneloop.sh
+```
+
+Then in `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "command": "~/.gemini/antigravity-cli/statusline-tuneloop.sh",
+    "stack_with_default": true
+  }
+}
+```
 
 ---
 

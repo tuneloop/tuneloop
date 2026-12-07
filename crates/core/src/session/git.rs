@@ -132,7 +132,17 @@ pub fn working_directory(text: &str) -> Option<String> {
     // sentence mentioning "the current working directory" is not one.
     pattern(
         &LINE,
-        r"(?m)^[ \t]*(?:-[ \t]*)?(?:Primary working directory|Working directory|Current working directory):[ \t]*(\S[^\n]*?)[ \t]*$",
+        r"(?m)^[ \t]*(?:-[ \t]*)?(?:Primary working directory|Working directory|Current working directory|Command Working Directory):[ \t]*(\S[^\n]*?)[ \t]*$",
+    )
+    .captures(text)
+    .map(|c| c[1].to_string())
+}
+
+fn active_workspace_directory(text: &str) -> Option<String> {
+    static WORKSPACE: OnceLock<Regex> = OnceLock::new();
+    pattern(
+        &WORKSPACE,
+        r"(?m)^[ \t]*Active Workspaces:\r?\n[ \t]*-[ \t]*(\S[^\r\n]*?)[ \t]*$",
     )
     .captures(text)
     .map(|c| c[1].to_string())
@@ -160,6 +170,12 @@ pub fn prompt_working_directory(body: &Value) -> Option<String> {
     let mut asked = Vec::new();
     texts(body.get("system"), &mut prompt);
     texts(body.get("instructions"), &mut prompt);
+    for sys_key in ["systemInstruction", "system_instruction"] {
+        if let Some(sys) = body.get(sys_key) {
+            texts(Some(sys), &mut prompt);
+            texts(sys.get("parts"), &mut prompt);
+        }
+    }
     for list in ["messages", "input"] {
         for item in body
             .get(list)
@@ -175,8 +191,10 @@ pub fn prompt_working_directory(body: &Value) -> Option<String> {
         }
     }
     prompt
-        .into_iter()
+        .iter()
+        .copied()
         .find_map(working_directory)
+        .or_else(|| prompt.iter().copied().find_map(active_workspace_directory))
         .or_else(|| asked.into_iter().find_map(codex_environment_cwd))
 }
 

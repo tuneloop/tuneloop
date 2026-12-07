@@ -39,7 +39,7 @@ use super::model::{
     Raw, Session, SubagentMeta, SystemEvent, TokenUsage, ToolCall, ToolResult, UserMessage,
 };
 use super::responses::Continues;
-use super::{codex, exec, git, opencode, pi};
+use super::{antigravity, codex, exec, git, opencode, pi};
 use super::{decode, read, Item, RebuildError, Role, Turn, PARSE_VERSION};
 use crate::store::{RebuiltSession, SessionOutcome};
 use crate::time::iso8601_of;
@@ -364,7 +364,13 @@ impl Thread {
             }
             // Nothing carried over: a new history, not a changed one.
             None if tip.is_some() && request.continues.is_none() => {
-                let subtype = if self.compacting {
+                let carries_context_summary = sent.first().is_some_and(|first| {
+                    first.role == Role::Context
+                        && first.blocks.iter().any(|b| {
+                            matches!(b, ContentBlock::Text { text } if text.starts_with("<CONTEXT_SUMMARY>"))
+                        })
+                });
+                let subtype = if self.compacting || carries_context_summary {
                     "compact_boundary"
                 } else {
                     "history_break"
@@ -889,7 +895,7 @@ fn is_machinery(text: &str) -> bool {
     MACHINERY
         .get_or_init(|| {
             regex::Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^</?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^Tool loaded\.$|^<SYSTEM_MESSAGE>|^The following is a <SYSTEM_MESSAGE>",
             )
             .expect("literal pattern")
         })
@@ -901,6 +907,7 @@ fn provider_of(source: &str) -> &'static str {
     match source {
         "claude-code" => "anthropic",
         "codex" => "openai",
+        "antigravity" => "google",
         _ => "unknown",
     }
 }
@@ -1016,7 +1023,11 @@ fn linked(
                 }
             };
             let prompted = |call: &&&ToolCall| {
-                let prompt = call.input.get("prompt").and_then(Value::as_str);
+                let prompt = call
+                    .input
+                    .get("prompt")
+                    .or_else(|| call.input.get("Prompt"))
+                    .and_then(Value::as_str);
                 matches!((prompt, first), (Some(p), Some(f)) if !p.trim().is_empty() && f.contains(p.trim()))
             };
             let spawn = spawns
@@ -1037,9 +1048,13 @@ fn linked(
             SubagentMeta {
                 agent_id: id.clone(),
                 // Claude Code's `Agent` names the type `subagent_type`;
-                // opencode's `subagent`, `agent`.
-                agent_type: string("subagent_type").or_else(|| string("agent")),
+                // opencode's `subagent`, `agent`; Antigravity's `invoke_subagent`, `TypeName`.
+                agent_type: string("subagent_type")
+                    .or_else(|| string("agent"))
+                    .or_else(|| string("TypeName")),
                 description: string("description")
+                    .or_else(|| string("Role"))
+                    .or_else(|| string("Description"))
                     .or_else(|| string("task_name").map(|name| name.replace('_', " "))),
                 tool_use_id: spawn.map(|call| call.id.clone()),
             }
@@ -1068,6 +1083,7 @@ enum Vocabulary {
     /// pi, which reaches the gateway through the Anthropic JS SDK and so is
     /// labelled `Anthropic`.
     Pi,
+    Antigravity,
     /// A client with no vocabulary of its own: its tools are not classified,
     /// rather than read as some other harness's.
     Unknown,
@@ -1080,6 +1096,7 @@ impl Vocabulary {
             "codex" => Vocabulary::Codex,
             "opencode" => Vocabulary::OpenCode,
             "Anthropic" => Vocabulary::Pi,
+            "antigravity" => Vocabulary::Antigravity,
             _ => Vocabulary::Unknown,
         }
     }
@@ -1090,6 +1107,7 @@ impl Vocabulary {
             Vocabulary::Codex => codex::map_action(name, input),
             Vocabulary::OpenCode => opencode::map_action(name, input),
             Vocabulary::Pi => pi::map_action(name, input),
+            Vocabulary::Antigravity => antigravity::map_action(name, input),
             Vocabulary::Unknown => MappedAction {
                 action: CanonicalAction::Other,
                 target: Default::default(),
@@ -3630,5 +3648,200 @@ mod tests {
         assert_eq!(doc["toolCalls"][0]["action"], "file_read");
         assert_eq!(doc["toolCalls"][0]["result"]["isError"], false);
         assert_eq!(doc["raw"]["contentHash"], session.raw.content_hash.as_str());
+    }
+
+    #[test]
+    fn an_antigravity_session_rebuilds_from_gemini_turns_unwraps_user_requests_maps_tools_and_links_subagents(
+    ) {
+        let sys_root = json!({
+            "parts": [{
+                "text": "<user_information>\nActive Workspaces:\n- /Users/b/router\nCommand Working Directory: /Users/b/router\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: root-conv\n</user_information>"
+            }]
+        });
+        let user_0 = json!({
+            "role": "user",
+            "parts": [{
+                "text": "<USER_REQUEST>\nRead the ops skill, update steps, edit src/lib.rs, and spawn a subagent.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-07T11:23:05+05:30.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel Selection changed.\n</USER_SETTINGS_CHANGE>"
+            }]
+        });
+        let model_0_parts = json!([
+            {"thought": true, "text": "Let me read the skill and edit the file."},
+            {"functionCall": {"name": "read_file", "args": {"Path": "/Users/b/.gemini/config/skills/ops/SKILL.md"}}},
+            {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Edit lib.rs", "status": "in_progress"}]}}},
+            {"functionCall": {"name": "edit_file", "args": {"Path": "/Users/b/router/src/lib.rs", "Target": "old()", "Replacement": "new()"}}},
+            {"functionCall": {"name": "run_command", "args": {"CommandLine": "cargo test", "WaitMsBeforeAsync": 5000, "toolSummary": "Run tests"}}},
+            {"functionCall": {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "Repo Auditor", "Prompt": "Audit crates/"}}}
+        ]);
+
+        let t0 = Turn {
+            id: "req_0".into(),
+            received_at_ms: T0,
+            duration_ms: 500,
+            status: 200,
+            path: "/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent".into(),
+            inbound_protocol: "gemini_generate_content".into(),
+            wire: "gemini_generate_content".into(),
+            transport: "http".into(),
+            provider_id: "gemini".into(),
+            model_upstream: "gemini-4-carbon".into(),
+            turn_kind: Some("user".into()),
+            request_headers: json!({"x-tuneloop-repo": "tuneloop/router"}),
+            request_body: Bytes::from(
+                json!({"systemInstruction": sys_root, "contents": [user_0]}).to_string(),
+            ),
+            response_body: Bytes::from(format!(
+                "data: {}\n\n",
+                json!({
+                    "candidates": [{"content": {"role": "model", "parts": model_0_parts}, "finishReason": "STOP"}],
+                    "modelVersion": "gemini-4-carbon",
+                    "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 80, "totalTokenCount": 580}
+                })
+            )),
+            cost_usd: Some(0.02),
+            ..Default::default()
+        };
+
+        // Subagent turn running on its own `agent_id`
+        let sub_turn = Turn {
+            id: "req_sub_0".into(),
+            agent_id: Some("child-conv-1".into()),
+            received_at_ms: T0 + 600,
+            duration_ms: 300,
+            status: 200,
+            path: "/v1beta/models/gemini/gemini-4-flash:streamGenerateContent".into(),
+            inbound_protocol: "gemini_generate_content".into(),
+            wire: "gemini_generate_content".into(),
+            transport: "http".into(),
+            provider_id: "gemini".into(),
+            model_upstream: "gemini-4-flash".into(),
+            turn_kind: Some("subagent".into()),
+            request_body: Bytes::from(
+                json!({
+                    "systemInstruction": {
+                        "parts": [{"text": "<user_information>\nCommand Working Directory: /Users/b/router\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: child-conv-1\n</user_information>"}]
+                    },
+                    "contents": [{
+                        "role": "user",
+                        "parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:56Z sender=root-conv priority=MESSAGE_PRIORITY_HIGH content=Audit crates/\n</SYSTEM_MESSAGE>"}]
+                    }]
+                })
+                .to_string(),
+            ),
+            response_body: Bytes::from(format!(
+                "data: {}\n\n",
+                json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "All crates look clean."}]}, "finishReason": "STOP"}],
+                    "modelVersion": "gemini-4-flash"
+                })
+            )),
+            cost_usd: Some(0.005),
+            ..Default::default()
+        };
+
+        // Continuation turn on root returning all 5 tool responses
+        let user_1 = json!({
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"output": "# Ops Skill"}}},
+                {"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}},
+                {"functionResponse": {"name": "edit_file", "response": {"output": "Edited 1 hunk"}}},
+                {"functionResponse": {"name": "run_command", "response": {"output": "test result: ok"}}},
+                {"functionResponse": {"name": "invoke_subagent", "response": {"conversationId": "child-conv-1", "status": "launched"}}}
+            ]
+        });
+        let t1 = Turn {
+            id: "req_1".into(),
+            received_at_ms: T0 + 1_000,
+            duration_ms: 400,
+            status: 200,
+            path: "/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent".into(),
+            inbound_protocol: "gemini_generate_content".into(),
+            wire: "gemini_generate_content".into(),
+            transport: "http".into(),
+            provider_id: "gemini".into(),
+            model_upstream: "gemini-4-carbon".into(),
+            turn_kind: Some("continuation".into()),
+            request_body: Bytes::from(
+                json!({
+                    "systemInstruction": sys_root,
+                    "contents": [
+                        user_0,
+                        {"role": "model", "parts": model_0_parts},
+                        user_1
+                    ]
+                })
+                .to_string(),
+            ),
+            response_body: Bytes::from(format!(
+                "data: {}\n\n",
+                json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "Done!"}]}, "finishReason": "STOP"}],
+                    "modelVersion": "gemini-4-carbon"
+                })
+            )),
+            cost_usd: Some(0.01),
+            ..Default::default()
+        };
+
+        let outcome = rebuilt(crate::session::outcome_of(
+            "antigravity",
+            "root-conv",
+            &[t0, sub_turn, t1],
+        ));
+        assert_eq!(outcome.provider, "google");
+        assert_eq!(
+            outcome.first_prompt.as_deref(),
+            Some("Read the ops skill, update steps, edit src/lib.rs, and spawn a subagent."),
+            "ADDITIONAL_METADATA and USER_SETTINGS_CHANGE stripped from first_prompt"
+        );
+        assert_eq!(outcome.n_tool_calls, 5);
+
+        let mut raw_json = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(&outcome.gz[..]),
+            &mut raw_json,
+        )
+        .unwrap();
+        let session: Session = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(session.project.repo.as_deref(), Some("tuneloop/router"));
+        assert_eq!(
+            session
+                .git
+                .as_ref()
+                .and_then(|g| g.start.as_ref())
+                .and_then(|s| s.cwd.as_deref()),
+            Some("/Users/b/router")
+        );
+
+        let actions: Vec<CanonicalAction> = session.tool_calls.iter().map(|c| c.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                CanonicalAction::Skill,
+                CanonicalAction::Todo,
+                CanonicalAction::FileWrite,
+                CanonicalAction::Shell,
+                CanonicalAction::TaskSpawn,
+            ]
+        );
+        assert_eq!(session.tool_calls[0].name, "ops");
+        assert_eq!(
+            session.tool_calls[2].target.paths.as_deref(),
+            Some(&["/Users/b/router/src/lib.rs".to_string()][..])
+        );
+        assert_eq!(
+            session.tool_calls[3].target.command.as_deref(),
+            Some("cargo test")
+        );
+
+        let subagents = session.subagents.as_ref().expect("subagents");
+        assert_eq!(subagents.len(), 1);
+        assert_eq!(subagents[0].agent_id, "child-conv-1");
+        assert_eq!(subagents[0].agent_type.as_deref(), Some("research"));
+        assert_eq!(subagents[0].description.as_deref(), Some("Repo Auditor"));
+        assert_eq!(
+            subagents[0].tool_use_id.as_deref(),
+            Some(session.tool_calls[4].id.as_str())
+        );
     }
 }

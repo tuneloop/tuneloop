@@ -376,6 +376,120 @@ pub fn usage_from_metadata(metadata: &Value) -> Option<Usage> {
     })
 }
 
+/// All text slices inside `systemInstruction` / `system_instruction`.
+pub fn system_instruction_texts(body: &Value) -> Vec<&str> {
+    let Some(sys) = body
+        .get("systemInstruction")
+        .or_else(|| body.get("system_instruction"))
+    else {
+        return Vec::new();
+    };
+    match sys {
+        Value::String(s) => vec![s.as_str()],
+        Value::Object(map) => map
+            .get("parts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a Gemini `GenerateContentRequest` body carries Antigravity's
+/// `<user_information>` / `<identity>` system prompt markers.
+pub fn is_antigravity_body(body: &Value) -> bool {
+    system_instruction_texts(body).into_iter().any(|text| {
+        text.contains("You are Antigravity")
+            || (text.contains("<user_information>")
+                && text.to_ascii_lowercase().contains("antigravity"))
+    })
+}
+
+/// Extract `Conversation ID: <id>` from `<user_information>` in `systemInstruction`.
+pub fn antigravity_conversation_id(body: &Value) -> Option<String> {
+    for text in system_instruction_texts(body) {
+        let Some(start) = text.find("<user_information>") else {
+            continue;
+        };
+        let block = &text[start..];
+        let end = block.find("</user_information>").unwrap_or(block.len());
+        for line in block[..end].lines() {
+            if let Some(rest) = line.trim().strip_prefix("Conversation ID:") {
+                let id = rest.trim();
+                if !id.is_empty() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract `sender=<token>` from a `<SYSTEM_MESSAGE>` `[Message]` header.
+pub fn system_message_sender(text: &str) -> Option<&str> {
+    let start = text.find("<SYSTEM_MESSAGE>")?;
+    let inner = &text[start + "<SYSTEM_MESSAGE>".len()..];
+    let msg_line = inner
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("[Message]"))?;
+    let idx = msg_line.find("sender=")?;
+    let after = &msg_line[idx + "sender=".len()..];
+    let sender = after.split_whitespace().next().unwrap_or("");
+    (!sender.is_empty()).then_some(sender)
+}
+
+/// When `contents[0]` opens a subagent conversation via `<SYSTEM_MESSAGE>` from
+/// a parent agent (`sender=<parent-uuid>`, distinct from `conv_id` and not a
+/// `<conv_id>/task-...` background task), return `<parent-uuid>`.
+pub fn antigravity_subagent_parent_id(body: &Value, conv_id: Option<&str>) -> Option<String> {
+    let first = body.get("contents")?.as_array()?.first()?;
+    if first.get("role").and_then(Value::as_str).unwrap_or("user") != "user" {
+        return None;
+    }
+    let parts = first.get("parts")?.as_array()?;
+    for part in parts {
+        let Some(text) = part.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if text.contains("<USER_REQUEST>") {
+            return None;
+        }
+        if let Some(sender) = system_message_sender(text) {
+            if !sender.contains('/') && conv_id != Some(sender) {
+                return Some(sender.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract the inner prompt of `<USER_REQUEST>...</USER_REQUEST>`, discarding
+/// trailing `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` envelopes.
+pub fn unwrap_user_request(text: &str) -> Option<String> {
+    let start = text.find("<USER_REQUEST>")?;
+    let after = &text[start + "<USER_REQUEST>".len()..];
+    let end = after.find("</USER_REQUEST>")?;
+    Some(after[..end].trim_matches(['\r', '\n']).to_string())
+}
+
+/// Extract the briefing `content=...` from a subagent's opening `<SYSTEM_MESSAGE>`.
+pub fn unwrap_subagent_briefing(text: &str) -> Option<String> {
+    let sender = system_message_sender(text)?;
+    if sender.contains('/') {
+        return None;
+    }
+    let start = text.find("<SYSTEM_MESSAGE>")?;
+    let after = &text[start + "<SYSTEM_MESSAGE>".len()..];
+    let end = after.find("</SYSTEM_MESSAGE>").unwrap_or(after.len());
+    let inner = &after[..end];
+    let idx = inner.find("content=")?;
+    let content = inner[idx + "content=".len()..].trim();
+    (!content.is_empty()).then(|| content.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

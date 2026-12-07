@@ -697,9 +697,17 @@ fn pieces_gemini(body: &Value) -> Vec<Piece> {
                 {
                     pieces.push(Piece::Result(result_text(resp.get("response"))));
                 } else if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    let cleaned = strip_reminders(text);
-                    if !cleaned.trim().is_empty() {
-                        ask_texts.push(cleaned);
+                    if let Some(unwrapped) = crate::gemini::unwrap_user_request(text) {
+                        if !unwrapped.trim().is_empty() {
+                            ask_texts.push(unwrapped);
+                        }
+                    } else if !text.contains("<SYSTEM_MESSAGE>")
+                        && !text.trim_start().starts_with("<CONTEXT_SUMMARY>")
+                    {
+                        let cleaned = strip_reminders(text);
+                        if !cleaned.trim().is_empty() {
+                            ask_texts.push(cleaned);
+                        }
                     }
                 }
             }

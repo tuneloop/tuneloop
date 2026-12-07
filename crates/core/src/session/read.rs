@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use super::responses::{self, Continues};
-use super::{messages, Item, RebuildError, Turn};
+use super::{gemini, messages, Item, RebuildError, Turn};
 use crate::config::Wire;
 
 pub struct Request {
@@ -25,7 +25,9 @@ pub struct Request {
 
 pub fn request(turn: &Turn) -> Result<Request, RebuildError> {
     let wire = match turn.client() {
-        Some(wire @ (Wire::AnthropicMessages | Wire::OpenaiResponses)) => wire,
+        Some(
+            wire @ (Wire::AnthropicMessages | Wire::OpenaiResponses | Wire::GeminiGenerateContent),
+        ) => wire,
         _ => {
             return Err(RebuildError::UnsupportedRequest {
                 inbound: turn.inbound_protocol.clone(),
@@ -36,6 +38,7 @@ pub fn request(turn: &Turn) -> Result<Request, RebuildError> {
         serde_json::from_slice(&turn.request_body).map_err(|_| RebuildError::BadRequestBody)?;
     let (history, continues) = match wire {
         Wire::OpenaiResponses => (responses::history(&body), responses::continues(&body)),
+        Wire::GeminiGenerateContent => (gemini::history(&body), None),
         _ => (messages::history(&body), None),
     };
     // Codex says in its metadata header which thread a request is on, and
