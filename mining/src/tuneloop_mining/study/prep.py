@@ -381,4 +381,6 @@ def _bytes_of(part: dict) -> bytes | None:
         return _data_url(part.get("image_url"))
     if kind == "input_file":
         return _data_url(part.get("file_data"))
+    if isinstance(inline := part.get("inlineData") or part.get("inline_data"), dict):
+        return _b64(inline.get("data"))
     return None

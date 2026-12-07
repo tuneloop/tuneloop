@@ -44,8 +44,19 @@ PI_VERSION = "1.5.2"
 OPENCODE_VERSION = "1.19.6"
 RIPGREP_VERSION = "1.18.0"  # @vscode/ripgrep, for opencode
 CODEX_VERSION = "0.170.0"
+ANTIGRAVITY_VERSION = "1.5.25"
+ANTIGRAVITY_RELEASE = "1.5.25-4542227695927296"
+ANTIGRAVITY_AMD64_SHA512 = (
+    "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc411"
+    "2642bc0ce4d5a7637a6eef74edf85e0a"
+)
+ANTIGRAVITY_ARM64_SHA512 = (
+    "dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da"
+    "6fe60dd71d35dc3eb1dc5718b747d446"
+)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # the rungs a harness that asks is told every model has
 CLAUDE_CONFIG = "/root/.claude"
+GEMINI_CONFIG = "/root/.gemini"
 # Questions come as text and end the run; the web is the MCP stub's; plan mode would wait on a user.
 CLAUDE_CODE_OFF = ("AskUserQuestion", "WebFetch", "WebSearch", "EnterPlanMode", "ExitPlanMode")
 PLACEHOLDER_KEY = "replay-placeholder"  # a harness won't start without one; the relay drops it
@@ -575,8 +586,147 @@ class Codex:
         return Run(session, reply, True, None)
 
 
+class Antigravity:
+    """Antigravity CLI 1.5.25 (`agy`). Everything it reads is under `/root/.gemini` (`GEMINI_CONFIG`) and
+    `--settings /tr/agy/settings.json`: the relay on loopback over Google GenAI `v1beta` (`genai`), the candidate
+    pinned across its main model and every subagent tier (`PRO`, `FLASH`, `FLASH_LITE`), its nested terminal sandbox
+    disabled (`enableTerminalSandbox: false`), interactive/web/browser tools blocked in `hooks.json` so questions
+    come back as text and web calls use `mcp_stub.py`, `run_command`/`read_file`/`view_file` routed through
+    `hook.py`, and MCP servers offered from `mcp_config.json`.
+
+    Prompts are piped as one `stream-json` `user` event per turn so large histories never hit `ARG_MAX` and `-p`
+    flag parsing never eats adjacent flags; `--conversation` resumes across turns."""
+
+    name = "antigravity"
+    version = ANTIGRAVITY_VERSION
+    BLOCKED_TOOLS = (
+        "^(ask_question|search_web|read_url_content|browser_.*|open_browser_url|"
+        "read_browser_page|list_browser_pages|capture_browser_.*|click_browser_pixel|execute_browser_javascript)$"
+    )
+    HOOKED_TOOLS = "^(run_command|read_file|view_file)$"
+
+    @staticmethod
+    def _dir() -> str:
+        return f"{TR}/agy"
+
+    def model_id(self, model: str, listed: dict) -> str:
+        """The bare id: `agy` sends it in `/v1beta/models/<id>:streamGenerateContent`."""
+        return model
+
+    def files(
+        self, model_id: str, window: int, mcp_tools: dict[str, list[str]], memory: str | None = None
+    ) -> dict[str, bytes]:
+        d = self._dir()
+        settings = {
+            "agentMode": "",
+            "toolPermission": "always-proceed",
+            "artifactReviewPolicy": "always-proceed",
+            "allowNonWorkspaceAccess": True,
+            "enableTerminalSandbox": False,
+            "notifications": False,
+            "showTips": False,
+            "showFeedbackSurvey": False,
+            "disableSlashCommands": True,
+            "permissions": {
+                "deny": ["read_url(*)", "execute_url(*)", "download_url(*)"],
+            },
+        }
+        hooks = {
+            "tuneloop-replay": {
+                "PreToolUse": [
+                    {
+                        "matcher": self.BLOCKED_TOOLS,
+                        "hooks": [{"type": "command", "command": f"python3 {TR}/hook.py deny", "timeout": 60}],
+                    },
+                    {
+                        "matcher": self.HOOKED_TOOLS,
+                        "hooks": [{"type": "command", "command": f"python3 {TR}/hook.py", "timeout": 600}],
+                    },
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": self.HOOKED_TOOLS,
+                        "hooks": [{"type": "command", "command": f"python3 {TR}/hook.py after", "timeout": 600}],
+                    }
+                ],
+            }
+        }
+        servers = {
+            n: {
+                "command": "python3",
+                "args": [f"{TR}/mcp_stub.py", n],
+                "env": {"TR_ENV_URL": relay.ENV_URL},
+            }
+            for n in _servers(mcp_tools)
+        }
+        settings_bytes = json.dumps(settings).encode()
+        return {
+            f"{d}/settings.json": settings_bytes,
+            f"{GEMINI_CONFIG}/antigravity-cli/settings.json": settings_bytes,
+            f"{GEMINI_CONFIG}/config/hooks.json": json.dumps(hooks).encode(),
+            f"{GEMINI_CONFIG}/config/mcp_config.json": json.dumps({"mcpServers": servers}).encode(),
+            f"{TR}/mcp.json": json.dumps(mcp_tools).encode(),
+        }
+
+    def env(self, model: str) -> dict[str, str]:
+        return {
+            "AGY_LLM_GATEWAY_URL": relay.HARNESS_URL,
+            "AGY_LLM_GATEWAY_API_KEY": PLACEHOLDER_KEY,
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+            "AGY_LLM_GATEWAY_MODELS": model,
+            "AGY_LLM_GATEWAY_TIER_PRO": model,
+            "AGY_LLM_GATEWAY_TIER_FLASH": model,
+            "AGY_LLM_GATEWAY_TIER_FLASH_LITE": model,
+            "ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP": "true",
+            "ANTIGRAVITY_BROWSER_TOOLS_ENABLED": "false",
+            "TR_ENV_URL": relay.ENV_URL,
+            "TR_DIR": TR,
+        }
+
+    def command(
+        self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str, name: str = ""
+    ) -> str:
+        q = shlex.quote
+        feed = (
+            "python3 -c 'import json,sys; "
+            'print(json.dumps({"event":"user","message":{"content":open(sys.argv[1]).read()}}))\' '
+            f"{MESSAGE}"
+        )
+        return _reaped(
+            f"cd {q(cwd)} && {feed} | {_timed(limit, name)}agy "
+            "--input-format stream-json --output-format stream-json "
+            "--dangerously-skip-permissions --disable-slash-commands "
+            f"--settings {self._dir()}/settings.json "
+            + (f"--conversation {q(session)} " if session else "")
+            + f"--model {q(model)} "
+            + (f"--effort {q(effort)}" if effort else ""),
+            name,
+        )
+
+    def parse(self, stdout: str) -> Run:
+        session, deltas, result = None, [], None
+        for e in _lines(stdout):
+            kind = e.get("event")
+            session = e.get("conversation_id") or session
+            if kind == "step_update" and isinstance(step := e.get("step_update"), dict):
+                session = step.get("conversation_id") or session
+                if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
+                    deltas.append(step["text_delta"])
+            elif kind == "result" and isinstance(res := e.get("result"), dict):
+                session = res.get("conversation_id") or session
+                result = res
+        if result is None:
+            return Run(session, "".join(deltas), False, "no result from agy: killed, or crashed")
+        reply = result.get("response") if isinstance(result.get("response"), str) else "".join(deltas)
+        status = result.get("status")
+        ok = status == "SUCCESS"
+        err = None if ok else (result.get("error") or status or "failed")
+        return Run(session, reply, ok, err)
+
+
 CLAUDE_CODE = ClaudeCode()
 PI = Pi()
 OPENCODE = OpenCode()
 CODEX = Codex()
-ADAPTERS = {a.name: a for a in (CLAUDE_CODE, PI, OPENCODE, CODEX)}
+ANTIGRAVITY = Antigravity()
+ADAPTERS = {a.name: a for a in (CLAUDE_CODE, PI, OPENCODE, CODEX, ANTIGRAVITY)}

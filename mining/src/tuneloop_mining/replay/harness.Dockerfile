@@ -21,6 +21,9 @@ ARG CODEX_VERSION
 ARG OPENCODE_VERSION
 ARG RIPGREP_VERSION
 ARG PI_VERSION
+ARG ANTIGRAVITY_RELEASE
+ARG ANTIGRAVITY_AMD64_SHA512
+ARG ANTIGRAVITY_ARM64_SHA512
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
@@ -36,6 +39,19 @@ RUN npm install -g --prefix /opt/tuneloop/pkg --no-audit --no-fund @openai/codex
 RUN npm install -g --prefix /opt/tuneloop/pkg --no-audit --no-fund \
        opencode-ai@${OPENCODE_VERSION} @vscode/ripgrep@${RIPGREP_VERSION}
 RUN npm install -g --prefix /opt/tuneloop/pkg --no-audit --no-fund @earendil-works/pi-coding-agent@${PI_VERSION}
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) agy_dir=linux-x64; agy_tar=cli_linux_x64.tar.gz; agy_sha="${ANTIGRAVITY_AMD64_SHA512}" ;; \
+        arm64) agy_dir=linux-arm; agy_tar=cli_linux_arm64.tar.gz; agy_sha="${ANTIGRAVITY_ARM64_SHA512}" ;; \
+        *) echo "no Antigravity build for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+    && mkdir -p /opt/tuneloop/bin /tmp/agy \
+    && curl -fsSL "https://storage.googleapis.com/antigravity-public/antigravity-cli/${ANTIGRAVITY_RELEASE}/${agy_dir}/${agy_tar}" \
+       -o /tmp/agy/agy.tar.gz \
+    && echo "${agy_sha}  /tmp/agy/agy.tar.gz" | sha512sum -c - \
+    && tar -xzf /tmp/agy/agy.tar.gz -C /tmp/agy antigravity \
+    && mv /tmp/agy/antigravity /opt/tuneloop/bin/agy \
+    && chmod 755 /opt/tuneloop/bin/agy \
+    && rm -rf /tmp/agy
 # A command whose file starts `#!…node` runs on node/; a native one (Claude
 # Code's and opencode's, which their installs put in place) runs as it is.
 RUN mkdir -p /opt/tuneloop/bin \
@@ -48,7 +64,7 @@ RUN mkdir -p /opt/tuneloop/bin \
          "import { rgPath } from '/opt/tuneloop/pkg/lib/node_modules/@vscode/ripgrep/lib/index.js'; console.log(rgPath)")" \
          /opt/tuneloop/bin/rg
 # Each runs with no Node on PATH, as it will in a sandbox whose repo has none.
-RUN for c in claude codex opencode pi rg; do env PATH=/usr/bin:/bin "/opt/tuneloop/bin/$c" --version || exit 1; done
+RUN for c in claude codex opencode pi agy rg; do env PATH=/usr/bin:/bin "/opt/tuneloop/bin/$c" --version || exit 1; done
 
 FROM scratch
 COPY --from=build /opt/tuneloop/ /

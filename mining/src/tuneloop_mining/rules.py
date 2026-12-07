@@ -162,7 +162,7 @@ _MCP_LOCAL = ("mcp__node_repl__",)
 WORKTREE_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
 
 # Agents whose shell doesn't keep a `cd` from one command to the next.
-FRESH_SHELL = {"opencode", "Anthropic", "codex"}
+FRESH_SHELL = {"opencode", "Anthropic", "codex", "antigravity"}
 # The zsh options an agent runs each line with, beyond zsh's own defaults: Claude Code's wrapper sets these and leaves
 # `nomatch` on (2.1.326, `setopt` before its `eval`).
 ZSH_OPTIONS = {"claude-code": "NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST"}
@@ -364,7 +364,13 @@ def redact(value):
     return value
 
 
-def outside(name: str, action: str, command: str | None, programs: dict[str, str] | None = None) -> External | None:
+def outside(
+    name: str,
+    action: str,
+    command: str | None,
+    programs: dict[str, str] | None = None,
+    tool_input: dict | str | None = None,
+) -> External | None:
     """A call to a system the sandbox can't reach: an MCP server's tool, the
     web, or a shell command `reach.py` says goes out (`programs`: the ones
     classify-calls named for the organization, beyond its seed list)."""
@@ -374,6 +380,20 @@ def outside(name: str, action: str, command: str | None, programs: dict[str, str
         return External(
             f"mcp:{server}", tool, bool(reach.WRITE_HINT.search(spaced)) or tool.startswith(("create", "add"))
         )
+    if name == "call_mcp_tool" and isinstance(tool_input, dict):
+        server, tool = str(tool_input.get("ServerName") or ""), str(tool_input.get("ToolName") or "")
+        if server and tool:
+            spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|_", " ", tool)
+            return External(
+                f"mcp:{server}", tool, bool(reach.WRITE_HINT.search(spaced)) or tool.startswith(("create", "add"))
+            )
+    if name.startswith("mcp_") and not name.startswith("mcp__"):
+        server, _, tool = name[4:].partition("_")
+        if server and tool:
+            spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|_", " ", tool)
+            return External(
+                f"mcp:{server}", tool, bool(reach.WRITE_HINT.search(spaced)) or tool.startswith(("create", "add"))
+            )
     if name in ("WebFetch", "WebSearch", "webfetch", "websearch", "web__run") or action == "web":
         return External("web", name, False)
     if action != "shell" or not command:

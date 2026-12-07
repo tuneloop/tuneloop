@@ -48,6 +48,16 @@ SYNTHETIC = "replay"
 # The gateway's model calls, by path (its query left off); the rest a harness sends are not a step of its loop:
 # `/v1/messages/count_tokens`, `/v1/models`.
 MODEL_PATHS = ("/v1/messages", "/v1/responses")
+
+
+def is_model_path(path: str | None) -> bool:
+    """Whether `path` is a model generation call (and not `/v1/models`, `/v1beta/models`, or `:countTokens`)."""
+    bare = (path or "").split("?", 1)[0]
+    if bare in MODEL_PATHS:
+        return True
+    return bare.startswith("/v1beta/models/") and bare.endswith((":generateContent", ":streamGenerateContent"))
+
+
 # Where the relay server's code goes in the sandbox, and where it listens, on loopback.
 CODE = "/tr/relay"
 HARNESS_PORT, ENV_PORT = 8081, 8080
@@ -71,7 +81,7 @@ HOP = {
     "accept-encoding",
 }
 # The sandbox's credentials: placeholders the harness needs to start, never the key.
-CREDENTIALS = {"authorization", "x-api-key", "api-key"}
+CREDENTIALS = {"authorization", "x-api-key", "api-key", "x-goog-api-key"}
 # Not passed back: hop-by-hop, and an encoding `read1` has already undone.
 HOP_BACK = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"}
 
@@ -231,7 +241,7 @@ class Relay:
 
     def _answer(self, header: dict, body: bytes) -> None:
         rid, method, path = header["id"], header.get("method") or "POST", (header.get("path") or "/").split("?")[0]
-        if self.environment is None or path.startswith("/v1/"):
+        if self.environment is None or path.startswith(("/v1/", "/v1beta/")):
             status, reply = 404, {"error": "no such route"}
         else:
             try:
@@ -247,7 +257,8 @@ class Relay:
 
     def _forward(self, header: dict, body: bytes) -> None:
         part = self.tag()
-        call = {"part": part, "path": header.get("path"), "model": _model(body), "status": None, "at": time.time()}
+        path = header.get("path")
+        call = {"part": part, "path": path, "model": _model(body, path), "status": None, "at": time.time()}
         self.calls.append(call)
         try:
             self._relay(header, body, part, call)
@@ -302,10 +313,19 @@ class Relay:
                 call["reply"] = reading.reply()
 
 
-def _model(body: bytes) -> str | None:
+def _model(body: bytes, path: str | None = None) -> str | None:
     """The model a call asked for, for the cell's record of which models it used."""
     try:
         model = json.loads(body).get("model")
     except (ValueError, AttributeError):
-        return None
-    return model if isinstance(model, str) else None
+        model = None
+    if isinstance(model, str) and model:
+        return model
+    bare = (path or "").split("?", 1)[0]
+    if bare.startswith("/v1beta/models/"):
+        rest = bare[len("/v1beta/models/") :]
+        for suffix in (":streamGenerateContent", ":generateContent", ":countTokens"):
+            if rest.endswith(suffix):
+                named = rest[: -len(suffix)]
+                return named or None
+    return None

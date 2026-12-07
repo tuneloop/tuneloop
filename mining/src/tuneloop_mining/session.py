@@ -20,6 +20,7 @@ _TRAILING = re.compile(r"[ \t]+\n")
 _NUMBERED = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$")
 _OPENCODE_LINE = re.compile(r"^(\d+): ?(.*)$")
 _OPENCODE_END = re.compile(r"\(End of file - total (\d+) lines\)")
+_AGY_HEADER = re.compile(r"^Showing lines \d+-\d+ of (\d+)\b")
 # A Fernet token: version byte 0x80 and then a timestamp, in base64.
 _ENCRYPTED = "gAAAAA"
 
@@ -145,15 +146,23 @@ def _given(i: dict, *names):
 
 
 def path_of(call: Call) -> str | None:
-    """The file a call names: `file_path` (Claude Code), `filePath` (opencode), `path`."""
-    raw = _given(call.input if isinstance(call.input, dict) else {}, "file_path", "filePath", "path")
+    """The file a call names: `file_path` (Claude Code), `filePath` (opencode), `path`, or Antigravity's `Path` / `TargetFile` / `AbsolutePath`."""
+    raw = _given(
+        call.input if isinstance(call.input, dict) else {},
+        "file_path",
+        "filePath",
+        "path",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+    )
     return raw if isinstance(raw, str) and raw else None
 
 
 def command_of(call: Call) -> str:
-    """A shell call's command: `command`, or Codex's `cmd`."""
+    """A shell call's command: `command`, Codex's `cmd`, or Antigravity's `CommandLine`."""
     i = call.input if isinstance(call.input, dict) else {}
-    c = i.get("command", i.get("cmd"))
+    c = i.get("command", i.get("cmd", i.get("CommandLine")))
     return c if isinstance(c, str) else ""
 
 
@@ -161,17 +170,29 @@ def edit_pairs(i: dict) -> list[tuple[str, str, bool]] | None:
     """An edit's (old, new, replace_all) pairs, in order, as each agent names
     them: Claude Code's `old_string`/`new_string` (MultiEdit: a list of them,
     `edits`), which it also takes as `old_str`/`new_str`, each name on its own;
-    opencode's `oldString`/`newString`/`replaceAll`; pi's `oldText`/`newText`.
+    opencode's `oldString`/`newString`/`replaceAll`; pi's `oldText`/`newText`;
+    Antigravity's `Target`/`Replacement` (`Edits`, every match replaced) and
+    `TargetContent`/`ReplacementContent`/`AllowMultiple` (`ReplacementChunks`).
     None when one names no old or new text."""
 
     def pair(e: dict) -> tuple:
+        agy_every = "Target" in e and "Replacement" in e
         return (
-            _given(e, "old_string", "old_str", "oldString", "oldText"),
-            _given(e, "new_string", "new_str", "newString", "newText"),
-            bool(e.get("replace_all") or e.get("replaceAll")),
+            _given(e, "old_string", "old_str", "oldString", "oldText", "Target", "TargetContent"),
+            _given(e, "new_string", "new_str", "newString", "newText", "Replacement", "ReplacementContent"),
+            bool(agy_every or e.get("replace_all") or e.get("replaceAll") or e.get("AllowMultiple")),
         )
 
-    pairs = [pair(e) for e in i["edits"] if isinstance(e, dict)] if isinstance(i.get("edits"), list) else [pair(i)]
+    chunks = (
+        i["edits"]
+        if isinstance(i.get("edits"), list)
+        else i["Edits"]
+        if isinstance(i.get("Edits"), list)
+        else i["ReplacementChunks"]
+        if isinstance(i.get("ReplacementChunks"), list)
+        else None
+    )
+    pairs = [pair(e) for e in chunks if isinstance(e, dict)] if chunks is not None else [pair(i)]
     return pairs if all(isinstance(old, str) and isinstance(new, str) for old, new, _ in pairs) else None
 
 
@@ -183,6 +204,10 @@ def applied(text: str | None, call: Call) -> str | None:
     i = call.input if isinstance(call.input, dict) else {}
     if isinstance(i.get("content"), str):
         return i["content"]
+    if isinstance(i.get("Content"), str):
+        return (text + i["Content"]) if (i.get("Append") and text is not None) else i["Content"]
+    if isinstance(i.get("CodeContent"), str):
+        return i["CodeContent"]
     pairs = edit_pairs(i)
     if text is None or pairs is None:
         return text
@@ -203,6 +228,12 @@ def numbered_lines(text: str, source: str) -> tuple[list[tuple[int, str]], int |
         if m := _OPENCODE_END.search(body):
             total = int(m.group(1))
         pattern, rows = _OPENCODE_LINE, body.strip("\n").split("\n")
+    elif source == "antigravity" or _AGY_HEADER.match(text):
+        rows = text.rstrip("\n").split("\n")
+        if rows and (m := _AGY_HEADER.match(rows[0])):
+            total = int(m.group(1))
+            rows = rows[1:]
+        pattern = _OPENCODE_LINE
     else:
         pattern, rows = _NUMBERED, text.rstrip("\n").split("\n")
     out = []

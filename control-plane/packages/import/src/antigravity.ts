@@ -141,7 +141,7 @@ function mapAntigravityAction(
     const v = input[k]
     return typeof v === 'string' && v.length > 0 ? v : undefined
   }
-  const filePath = str('Path') ?? str('TargetFile') ?? str('path') ?? str('file_path')
+  const filePath = str('Path') ?? str('TargetFile') ?? str('AbsolutePath') ?? str('path') ?? str('file_path')
   const pathsTarget = filePath ? { paths: [filePath] } : {}
 
   if (toolName.startsWith('mcp__') || toolName.startsWith('mcp_')) {
@@ -149,7 +149,9 @@ function mapAntigravityAction(
   }
   switch (toolName) {
     case 'write_file':
+    case 'write_to_file':
     case 'edit_file':
+    case 'sed_file':
     case 'replace_file_content':
     case 'multi_replace_file_content':
       return { action: 'file_write', name: toolName, target: pathsTarget }

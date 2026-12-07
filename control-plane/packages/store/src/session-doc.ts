@@ -193,8 +193,11 @@ export function buildTranscript(session: SessionDoc): Transcript {
  */
 function editTexts(e: Record<string, unknown>, max: number): { del: string; ins: string } {
   return {
-    del: clip(String(e.old_string ?? e.old_str ?? e.oldString ?? e.oldText ?? e.Target ?? ''), max),
-    ins: clip(String(e.new_string ?? e.new_str ?? e.newString ?? e.newText ?? e.Replacement ?? ''), max),
+    del: clip(String(e.old_string ?? e.old_str ?? e.oldString ?? e.oldText ?? e.Target ?? e.TargetContent ?? ''), max),
+    ins: clip(
+      String(e.new_string ?? e.new_str ?? e.newString ?? e.newText ?? e.Replacement ?? e.ReplacementContent ?? ''),
+      max,
+    ),
   }
 }
 
@@ -218,8 +221,14 @@ export function fileChanges(session: SessionDoc): FileEdit[] {
     const input = (tc.input ?? {}) as Record<string, unknown>
     let op: FileEdit['op']
     let hunks: Array<{ del: string; ins: string }>
-    const editsList = Array.isArray(input.edits) ? input.edits : Array.isArray(input.Edits) ? input.Edits : null
-    const writtenContent = input.content ?? input.Content
+    const editsList = Array.isArray(input.edits)
+      ? input.edits
+      : Array.isArray(input.Edits)
+        ? input.Edits
+        : Array.isArray(input.ReplacementChunks)
+          ? input.ReplacementChunks
+          : null
+    const writtenContent = input.content ?? input.Content ?? input.CodeContent
     // By the input's shape, not the tool's name, which each harness spells its own way.
     if (editsList) {
       op = 'multiedit'

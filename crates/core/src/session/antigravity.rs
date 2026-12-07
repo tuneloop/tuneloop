@@ -25,6 +25,7 @@ pub fn map_action(name: &str, input: &Value) -> MappedAction {
 
     let file_path = string("Path")
         .or_else(|| string("TargetFile"))
+        .or_else(|| string("AbsolutePath"))
         .or_else(|| string("path"))
         .or_else(|| string("file_path"));
     let paths_target = || Target {
@@ -37,9 +38,12 @@ pub fn map_action(name: &str, input: &Value) -> MappedAction {
     }
 
     match name {
-        "write_file" | "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
-            mapped(CanonicalAction::FileWrite, paths_target())
-        }
+        "write_file"
+        | "write_to_file"
+        | "edit_file"
+        | "sed_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => mapped(CanonicalAction::FileWrite, paths_target()),
         "read_file" | "view_file" => match file_path.as_deref().and_then(skill_read) {
             Some(skill) => MappedAction {
                 action: CanonicalAction::Skill,

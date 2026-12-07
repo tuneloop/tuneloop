@@ -131,7 +131,7 @@ LOCAL_PROGRAMS = frozenset(
     ruby gem bundle rake rails perl php composer Rscript
     eslint prettier vitest jest mocha playwright biome shellcheck shfmt protoc buf
     sqlite3 brew apt apt-get dpkg asdf mise direnv hyperfine entr fswatch ffmpeg pandoc
-    claude codex opencode pi
+    claude codex opencode pi agy
     """.split()
 )
 
