@@ -106,8 +106,8 @@ function StatusCallouts({ data, admin }: { data: DefectRateMetric; admin: boolea
             resolved Jira bugs to merged GitHub pull requests.
           </span>
           {admin ? (
-            <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
-              Open Settings →
+            <Button variant="outline" size="sm" onClick={() => navigate('/settings/integrations')}>
+              Open Integrations →
             </Button>
           ) : null}
         </div>
@@ -122,7 +122,7 @@ function StatusCallouts({ data, admin }: { data: DefectRateMetric; admin: boolea
             {data.counts.untraced} resolved {data.counts.untraced === 1 ? 'bug' : 'bugs'} could not be linked from git
             history alone. Enable AI defect origin tracking in Settings → Analysis to analyze complex or additive fixes.
           </span>
-          <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
+          <Button variant="outline" size="sm" onClick={() => navigate('/settings/analysis')}>
             Configure →
           </Button>
         </div>

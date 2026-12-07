@@ -202,7 +202,7 @@ describe('connecting', () => {
     await created(owner, 'good-code', state)
     const res = await installed(owner, REAL_INSTALLATION)
     expect(res.statusCode).toBe(302)
-    expect(res.headers.location).toBe('/settings?github=connected')
+    expect(res.headers.location).toBe('/settings/integrations?github=connected')
     expect(await connection(owner)).toMatchObject({
       github: { appSlug: 'tuneloop-acme', ownerLogin: 'acme', installed: true },
     })
@@ -213,7 +213,7 @@ describe('connecting', () => {
     await created(owner, 'good-code', state)
     const res = await installed(owner, 31337)
     expect(res.statusCode).toBe(302)
-    expect(res.headers.location).toBe('/settings?github=not-installed')
+    expect(res.headers.location).toBe('/settings/integrations?github=not-installed')
     expect((await connection(owner)).github.installed).toBe(false)
     expect(github.lookedUp).toContain(31337)
   })
@@ -222,24 +222,24 @@ describe('connecting', () => {
 describe('the state binds a flow to whoever began it', () => {
   it('a state from another person, another organization, or reused, is refused', async () => {
     const state = new URL((await start(owner)).json().action).searchParams.get('state')!
-    expect((await created(admin, 'good-code', state)).headers.location).toBe('/settings?github=expired')
-    expect((await created(rival, 'good-code', state)).headers.location).toBe('/settings?github=expired')
+    expect((await created(admin, 'good-code', state)).headers.location).toBe('/settings/integrations?github=expired')
+    expect((await created(rival, 'good-code', state)).headers.location).toBe('/settings/integrations?github=expired')
 
     const mine = new URL((await start(owner)).json().action).searchParams.get('state')!
     expect((await created(owner, 'good-code', mine)).statusCode).toBe(302)
-    expect((await created(owner, 'good-code', mine)).headers.location).toBe('/settings?github=expired')
+    expect((await created(owner, 'good-code', mine)).headers.location).toBe('/settings/integrations?github=expired')
   })
 
   it('a state older than GitHub’s hour is refused', async () => {
     const state = new URL((await start(owner)).json().action).searchParams.get('state')!
     await h.db.run(`UPDATE github_setups SET created_at = now() - interval '61 minutes' WHERE state = $1`, [state])
-    expect((await created(owner, 'good-code', state)).headers.location).toBe('/settings?github=expired')
+    expect((await created(owner, 'good-code', state)).headers.location).toBe('/settings/integrations?github=expired')
     expect(await h.db.get(`SELECT 1 FROM org_github WHERE org_id = $1`, [owner.orgId])).toBeUndefined()
   })
 
   it('a code GitHub will not exchange leaves nothing behind', async () => {
     const state = new URL((await start(owner)).json().action).searchParams.get('state')!
-    expect((await created(owner, 'bad-code', state)).headers.location).toBe('/settings?github=failed')
+    expect((await created(owner, 'bad-code', state)).headers.location).toBe('/settings/integrations?github=failed')
     expect(await h.db.get(`SELECT 1 FROM org_github WHERE org_id = $1`, [owner.orgId])).toBeUndefined()
   })
 })
@@ -545,7 +545,9 @@ describe('who may', () => {
   it('a member can neither connect, see, nor disconnect the App', async () => {
     expect((await start(member)).statusCode).toBe(403)
     expect((await as(h.app, member, { method: 'GET', url: '/api/github' })).statusCode).toBe(403)
-    expect((await installed(member, REAL_INSTALLATION)).headers.location).toBe('/settings?github=forbidden')
+    expect((await installed(member, REAL_INSTALLATION)).headers.location).toBe(
+      '/settings/integrations?github=forbidden',
+    )
     expect((await as(h.app, member, { method: 'POST', url: '/api/github/disconnect' })).statusCode).toBe(403)
     expect((await check(member)).statusCode).toBe(403)
     expect((await repos(member)).statusCode).toBe(403)
@@ -557,7 +559,9 @@ describe('who may', () => {
     const state = new URL((await start(owner)).json().action).searchParams.get('state')!
     await created(owner, 'good-code', state)
     expect(await connection(rival)).toEqual({ github: null, link: null, pulls: { polledAt: null, error: null } })
-    expect((await installed(rival, REAL_INSTALLATION)).headers.location).toBe('/settings?github=not-connected')
+    expect((await installed(rival, REAL_INSTALLATION)).headers.location).toBe(
+      '/settings/integrations?github=not-connected',
+    )
     await as(h.app, rival, { method: 'POST', url: '/api/github/disconnect' })
     expect((await connection(owner)).github).not.toBeNull()
     expect((await check(rival)).json()).toEqual({ github: null, link: null, pulls: { polledAt: null, error: null } })

@@ -8,7 +8,7 @@
  * status code.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { as, cookieOf, createHarness, signup, type Harness, type Session } from './harness'
+import { as, cookieOf, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 let h: Harness
 let owner: Session
@@ -222,5 +222,98 @@ describe('accepting', () => {
     const list = await as(h.app, owner, { method: 'GET', url: '/api/members' })
     const emails = (list.json() as { members: { email: string }[] }).members.map((m) => m.email)
     expect(emails).toContain('settled@invites.test')
+  })
+
+  it('clears inviteExpiresAt in GET /api/members once an invitation has expired', async () => {
+    await invite('lapsed-list@invites.test')
+    await h.db.run(`UPDATE invites SET expires_at = now() - interval '1 minute' WHERE email = $1`, [
+      'lapsed-list@invites.test',
+    ])
+    const list = await as(h.app, owner, { method: 'GET', url: '/api/members' })
+    const row = (
+      list.json() as { members: { email: string; status: string; inviteExpiresAt: string | null }[] }
+    ).members.find((m) => m.email === 'lapsed-list@invites.test')
+    expect(row?.status).toBe('pending')
+    expect(row?.inviteExpiresAt).toBeNull()
+  })
+
+  it('reissues a fresh link for a pending or expired member, invalidating the old token and keeping their team', async () => {
+    const first = await invite('reissue@invites.test')
+    const firstBody = first.json() as { acceptUrl: string; userId: string }
+    const oldToken = tokenOf(firstBody.acceptUrl)
+
+    // Assign a team and expire the first invite before reissuing.
+    const teamRes = await as(h.app, owner, {
+      method: 'POST',
+      url: '/api/teams',
+      payload: { name: 'Platform' },
+    })
+    const teamId = (teamRes.json() as { id: string }).id
+    await as(h.app, owner, {
+      method: 'POST',
+      url: '/api/members/team',
+      payload: { userId: firstBody.userId, teamId },
+    })
+    await h.db.run(`UPDATE invites SET expires_at = now() - interval '1 day' WHERE email = $1`, [
+      'reissue@invites.test',
+    ])
+
+    const reissued = await as(h.app, owner, {
+      method: 'POST',
+      url: '/api/members/invite/reissue',
+      payload: { userId: firstBody.userId },
+    })
+    expect(reissued.statusCode).toBe(200)
+    const secondBody = reissued.json() as { acceptUrl: string; userId: string; expiresAt: string }
+    expect(secondBody.userId).toBe(firstBody.userId)
+    const newToken = tokenOf(secondBody.acceptUrl)
+    expect(newToken).not.toBe(oldToken)
+
+    // Old token remains dead; new token previews and keeps the member's team in GET /api/members.
+    const oldPreview = await h.app.inject({
+      method: 'GET',
+      url: `/api/invites/preview?token=${encodeURIComponent(oldToken)}`,
+    })
+    expect(oldPreview.statusCode).toBe(404)
+
+    const newPreview = await h.app.inject({
+      method: 'GET',
+      url: `/api/invites/preview?token=${encodeURIComponent(newToken)}`,
+    })
+    expect(newPreview.statusCode).toBe(200)
+
+    const list = await as(h.app, owner, { method: 'GET', url: '/api/members' })
+    const row = (
+      list.json() as {
+        members: { id: string; inviteExpiresAt: string | null; team: { id: string; name: string } | null }[]
+      }
+    ).members.find((m) => m.id === firstBody.userId)
+    expect(row?.inviteExpiresAt).toBeTruthy()
+    expect(row?.team).toEqual({ id: teamId, name: 'Platform' })
+  })
+
+  it('forbids an admin from reissuing an owner invitation, and refuses active members', async () => {
+    const adminSession = await inviteAndAccept(h.app, owner, {
+      email: 'reissue-admin@invites.test',
+      role: 'admin',
+    })
+
+    const ownerInvite = await invite('pending-coowner@invites.test', 'owner')
+    const ownerInviteUserId = (ownerInvite.json() as { userId: string }).userId
+
+    const escalated = await as(h.app, adminSession, {
+      method: 'POST',
+      url: '/api/members/invite/reissue',
+      payload: { userId: ownerInviteUserId },
+    })
+    expect(escalated.statusCode).toBe(403)
+
+    // Reissuing for an already-active member returns 404.
+    const activeReissue = await as(h.app, owner, {
+      method: 'POST',
+      url: '/api/members/invite/reissue',
+      payload: { userId: adminSession.userId },
+    })
+    expect(activeReissue.statusCode).toBe(404)
   })
 })
